@@ -1914,27 +1914,111 @@ impl LayoutPassState<'_> {
                         .map_or(usize::MAX, |lines| lines as usize)
                         .min(ancestor_left.unwrap_or(usize::MAX))
                 };
+                let mut group_balance_limits: Vec<Option<f32>> = Vec::new();
                 let balance_limit = if balance_wanted && !floats_involved {
                     let clamp = balance_clamp;
                     // pyro: with layout-changing `::first-line` styles each width tried has its
                     // own first line, built again for it (`plan_first_line`).
                     let first_line = inline_layout.first_line_layout;
                     let indent = resolved_text_indent * scale - hang_first;
-                    let limit = balanced_wrap_limit(
-                        |width| {
-                            if first_line {
-                                self.plan_first_line(node_id, &mut inline_layout, width, indent, indent_options);
-                            }
-                            break_counts(&mut inline_layout.layout, width, scale)
-                        },
-                        max_advance,
-                        scale,
-                        clamp,
-                    );
                     if first_line {
-                        self.plan_first_line(node_id, &mut inline_layout, limit.unwrap_or(width), indent, indent_options);
+                        self.plan_first_line(node_id, &mut inline_layout, max_advance, indent, indent_options);
                     }
-                    limit
+                    inline_layout.layout.break_all_lines(Some(max_advance));
+                    let has_forced_break = inline_layout
+                        .layout
+                        .lines()
+                        .take(inline_layout.layout.len().saturating_sub(1))
+                        .any(|line| line.break_reason() == parley::layout::BreakReason::Explicit);
+                    if !has_forced_break {
+                        let limit = balanced_wrap_limit(
+                            |width| {
+                                if first_line {
+                                    self.plan_first_line(node_id, &mut inline_layout, width, indent, indent_options);
+                                }
+                                break_counts(&mut inline_layout.layout, width, scale)
+                            },
+                            max_advance,
+                            scale,
+                            clamp,
+                        );
+                        if first_line {
+                            self.plan_first_line(node_id, &mut inline_layout, limit.unwrap_or(width), indent, indent_options);
+                        }
+                        limit
+                    } else {
+                        // pyro: CSS Text 4 § 6.2: groups of lines separated by a forced line break
+                        // are balanced separately.
+                        let mut group_state = {
+                            let mut b = inline_layout.layout.break_lines();
+                            b.state_mut().set_layout_max_advance(max_advance);
+                            b.state_mut().set_line_max_advance(max_advance);
+                            b.state().clone()
+                        };
+                        let mut lines_so_far = 0usize;
+                        loop {
+                            let start_state = group_state.clone();
+                            let group_idx = group_balance_limits.len();
+                            let limit = balanced_wrap_limit(
+                                |try_width| {
+                                    if first_line && group_idx == 0 {
+                                        self.plan_first_line(node_id, &mut inline_layout, try_width, indent, indent_options);
+                                    }
+                                    let mut b = inline_layout.layout.break_lines();
+                                    b.revert_to(start_state.clone());
+                                    b.state_mut().set_layout_max_advance(max_advance);
+                                    b.state_mut().set_line_max_advance(max_advance);
+                                    b.state_mut().set_wrap_limit(try_width);
+                                    let mut lines = 0usize;
+                                    let mut emergency = 0usize;
+                                    let mut overflows = 0usize;
+                                    while let Some(yd) = b.break_next() {
+                                        if let parley::layout::YieldData::LineBreak(d) = yd {
+                                            lines += 1;
+                                            emergency += usize::from(d.reason == parley::layout::BreakReason::Emergency);
+                                            overflows += usize::from(
+                                                d.metrics.indent + d.metrics.advance - d.metrics.hanging_advance
+                                                    > try_width + 0.01 * scale,
+                                            );
+                                            if d.reason == parley::layout::BreakReason::Explicit {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    (lines, emergency, overflows)
+                                },
+                                max_advance,
+                                scale,
+                                clamp.saturating_sub(lines_so_far),
+                            );
+                            group_balance_limits.push(limit);
+                            if first_line && group_idx == 0 {
+                                self.plan_first_line(node_id, &mut inline_layout, limit.unwrap_or(width), indent, indent_options);
+                            }
+                            let mut group_breaker = inline_layout.layout.break_lines();
+                            group_breaker.revert_to(start_state);
+                            group_breaker.state_mut().set_layout_max_advance(max_advance);
+                            group_breaker.state_mut().set_line_max_advance(max_advance);
+                            group_breaker.state_mut().set_wrap_limit(limit.unwrap_or(max_advance));
+                            let mut ended_explicit = false;
+                            let mut any_line = false;
+                            while let Some(yd) = group_breaker.break_next() {
+                                if let parley::layout::YieldData::LineBreak(d) = yd {
+                                    any_line = true;
+                                    lines_so_far += 1;
+                                    if d.reason == parley::layout::BreakReason::Explicit {
+                                        ended_explicit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !any_line || !ended_explicit {
+                                break;
+                            }
+                            group_state = group_breaker.state().clone();
+                        }
+                        group_balance_limits.first().copied().flatten()
+                    }
                 } else {
                     None
                 };
@@ -2022,7 +2106,7 @@ impl LayoutPassState<'_> {
                     });
                     // Lines after the first get x 0 and `max_advance` (see `YieldData::LineBreak`
                     // below).
-                    let kept = if !floats_involved && !is_justified && balance_limit.is_none() {
+                    let kept = if !floats_involved && !is_justified && balance_limit.is_none() && group_balance_limits.is_empty() {
                         breaker.resume(0.0, max_advance)
                     } else {
                         0
@@ -2049,6 +2133,7 @@ impl LayoutPassState<'_> {
                     #[cfg(feature = "floats")]
                     let mut row_max_y_end: Option<f64> = None;
 
+                    let mut balance_group_idx = 0usize;
                     while let Some(yield_data) = breaker.break_next() {
                         match yield_data {
                             YieldData::LineBreak(line_break_data) => {
@@ -2108,6 +2193,15 @@ impl LayoutPassState<'_> {
                                 }
 
                                 let state = breaker.state_mut();
+                                if line_break_data.reason == BreakReason::Explicit && !group_balance_limits.is_empty() {
+                                    balance_group_idx += 1;
+                                    let limit = group_balance_limits
+                                        .get(balance_group_idx)
+                                        .copied()
+                                        .flatten()
+                                        .unwrap_or(max_advance);
+                                    state.set_wrap_limit(limit);
+                                }
 
                                 // pyro: a `<br>` with `clear` ended the line: what follows starts
                                 // below the floats it clears.

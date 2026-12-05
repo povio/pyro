@@ -6343,10 +6343,10 @@ index 037a2d1c..aab051a4 100644
      tracks.last_mut().unwrap().collapse();
 diff --git a/src/compute/grid/masonry.rs b/src/compute/grid/masonry.rs
 new file mode 100644
-index 00000000..c64f2fc2
+index 00000000..aeadc6c6
 --- /dev/null
 +++ b/src/compute/grid/masonry.rs
-@@ -0,0 +1,1775 @@
+@@ -0,0 +1,1778 @@
 +//! pyro: grid lanes layout (css-grid-3, "masonry"; <https://drafts.csswg.org/css-grid-3/>).
 +//!
 +//! A grid lanes container has tracks in one axis (the grid axis), which are sized as a grid's are, but with
@@ -7375,7 +7375,10 @@ index 00000000..c64f2fc2
 +    };
 +    let used_grid_size: f32 = g_tracks.iter().map(|track| track.base_size).sum();
 +    let grid_free_space = container_content_box.get_abs(gaxis) - used_grid_size;
++    let overflow = tree.get_grid_container_style(node).overflow();
++    let is_grid_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
 +    let effective_grid_alignment = if lanes.track_reverse
++        && is_grid_scroll_container
 +        && grid_free_space < 0.0
 +        && matches!(grid_axis_alignment.keyword, AlignContentKeyword::Normal | AlignContentKeyword::Stretch)
 +    {

@@ -2543,15 +2543,22 @@ fn optgroup_label(
     let is_base = doc.nodes[select_id]
         .primary_styles()
         .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect);
-    // pyro: in customizable select, a child `<legend>` renders as its own box and takes precedence
-    // over the `label` attribute; in a native select, the first `<legend>`'s text supplies the
-    // optgroup label row instead (HTML § 4.10.11).
-    let legend_node = node.children.iter().copied().find(|&c| {
-        doc.nodes[c]
-            .data
-            .downcast_element()
-            .is_some_and(|e| e.name.local == local_name!("legend"))
-    });
+    // pyro: in customizable select, a first-element-child `<legend>` renders as its own box and
+    // takes precedence over the `label` attribute; in a native select, a first-element-child
+    // `<legend>`'s text supplies the optgroup label row instead (HTML § 4.10.11). A `<legend>`
+    // that is not the first element child renders as ordinary content and does not supply the
+    // optgroup label.
+    let legend_node = node
+        .children
+        .iter()
+        .copied()
+        .find(|&c| doc.nodes[c].data.downcast_element().is_some())
+        .filter(|&c| {
+            doc.nodes[c]
+                .data
+                .downcast_element()
+                .is_some_and(|e| e.name.local == local_name!("legend"))
+        });
     if is_base && legend_node.is_some() {
         return None;
     }

@@ -721,7 +721,7 @@ pub fn is_animated_image(bytes: &[u8]) -> bool {
     if bytes.len() >= 21 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" && &bytes[12..16] == b"VP8X" {
         return (bytes[20] & 0x02) != 0;
     }
-    if jxl::is_animated_jxl(bytes) {
+    if jxl::is_animated_jxl(bytes) || jxl::is_animated_avif(bytes) {
         return true;
     }
     false
@@ -791,10 +791,20 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
+    if format == RasterFormat::Image(image::ImageFormat::WebP) && is_animated_image(bytes) {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = contained(image::ImageFormat::WebP, || webp::decode_animated_webp(bytes, &mut charge_slot)) {
+            return Ok(raster);
+        }
+    }
     if format == RasterFormat::Jxl {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
         if let Ok(Some(raster)) = jxl::decode_animated_jxl(bytes, &mut charge_slot) {
+            return Ok(raster);
+        }
+        if let Ok(Some(raster)) = jxl::decode_animated_avif(bytes, &mut charge_slot) {
             return Ok(raster);
         }
     }

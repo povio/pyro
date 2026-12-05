@@ -977,6 +977,76 @@ fn in_group_container(node: &Node) -> bool {
         && matches!(&*parent.name.local, "svg" | "g" | "a" | "symbol" | "defs" | "mask" | "pattern" | "marker")
 }
 
+/// Whether a paint server or resource container is inside a valid SVG container element
+/// (and thus part of the render tree; e.g. a gradient inside `<text>` is not).
+fn in_svg_resource_container(node: &Node) -> bool {
+    let Some(parent) = node.parent.and_then(|id| node.tree()[id].element_data()) else {
+        return false;
+    };
+    parent.name.ns == ns!(svg)
+        && matches!(
+            &*parent.name.local,
+            "svg" | "g" | "a" | "symbol" | "defs" | "mask" | "pattern" | "marker" | "switch"
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintLayer {
+    Fill,
+    Stroke,
+    Markers,
+}
+
+fn parse_paint_order(val: &str) -> [PaintLayer; 3] {
+    let mut out = Vec::with_capacity(3);
+    for tok in val.split_ascii_whitespace() {
+        let layer = match tok {
+            "fill" => PaintLayer::Fill,
+            "stroke" => PaintLayer::Stroke,
+            "markers" => PaintLayer::Markers,
+            _ => continue,
+        };
+        if !out.contains(&layer) {
+            out.push(layer);
+        }
+    }
+    for d in [PaintLayer::Fill, PaintLayer::Stroke, PaintLayer::Markers] {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    [out[0], out[1], out[2]]
+}
+
+fn with_appended_svg_style(shape_xml: &str, decl: &str, strip_opacity: bool) -> String {
+    let mut s = shape_xml.to_string();
+    if strip_opacity {
+        // When wrapped in an outer `<g opacity="...">`, reset `opacity` on the split copies.
+        // Appending `opacity:1;` overrides any earlier `opacity` declaration in `style`.
+        return with_appended_svg_style(&s, &format!("{decl}opacity:1;"), false);
+    }
+    if let Some(style_pos) = s.find(" style=\"") {
+        let val_start = style_pos + " style=\"".len();
+        if let Some(rel_end) = s[val_start..].find('"') {
+            let insert_at = val_start + rel_end;
+            let needs_semi = insert_at > val_start && !s[val_start..insert_at].ends_with(';');
+            let mut ins = String::new();
+            if needs_semi {
+                ins.push(';');
+            }
+            ins.push_str(decl);
+            s.insert_str(insert_at, &ins);
+            return s;
+        }
+    }
+    // No `style="..."` attribute on the shape tag: insert before `/>` or `>`.
+    if let Some(gt) = s.find('>') {
+        let insert_at = if s[..gt].ends_with('/') { gt - 1 } else { gt };
+        s.insert_str(insert_at, &format!(" style=\"{decl}\""));
+    }
+    s
+}
+
 /// Encodes a CSS `backdrop-filter` list on an SVG element into a group id suffix for `anyrender_svg`.
 fn svg_backdrop_marker(filters: &[style::values::computed::Filter]) -> Option<String> {
     use style::values::computed::Filter as F;
@@ -2074,6 +2144,16 @@ impl<'a> Writer<'a> {
         let is_svg = data.name.ns == ns!(svg);
         let is_root = nesting == 0;
         let orig_tag = data.name.local.as_ref();
+        // SVG 2 / Blink: paint servers and resource containers placed inside non-container
+        // elements (e.g. `<linearGradient>` inside `<text>`) are not in the render tree and
+        // must not be referenced or inherited from.
+        if is_svg
+            && !is_root
+            && matches!(orig_tag, "linearGradient" | "radialGradient")
+            && !in_svg_resource_container(node)
+        {
+            return;
+        }
         // Consume any `<use>` size override handed to this direct shadow child.
         let direct_use_size = self.use_size_override.take();
         if is_svg && !is_root && orig_tag == "symbol" && direct_use_size.is_some() {
@@ -2341,8 +2421,18 @@ impl<'a> Writer<'a> {
                                 | "windowtext"
                         )
                     });
-                if author.contains(&id) || dashed || modern_color_attr || forced_svg_color {
-                    let value = if forced_svg_color {
+                let adjusted_fs = if id == LonghandId::FontSize
+                    && (author.contains(&LonghandId::FontSize)
+                        || author.contains(&LonghandId::FontSizeAdjust))
+                {
+                    super::svg_text_layout::adjusted_font_size_px(node, style)
+                } else {
+                    None
+                };
+                if author.contains(&id) || dashed || modern_color_attr || forced_svg_color || adjusted_fs.is_some() {
+                    let value = if let Some(px) = adjusted_fs {
+                        format!("{}px", num(px))
+                    } else if forced_svg_color {
                         format_srgb(style.clone_color())
                     } else if matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset) {
                         self.resolved_dash(id, style, dash_scale)
@@ -2439,7 +2529,7 @@ impl<'a> Writer<'a> {
                 && tag == "marker"
                 && data
                     .attr(markup5ever::LocalName::from("overflow"))
-                    .is_some_and(|v| matches!(v.trim(), "auto" | "clip" | "scroll"))
+                    .is_some_and(|v| matches!(v.trim(), "clip" | "scroll"))
             {
                 rewrites.push(Rewrite { name: "overflow", value: Some("hidden".into()), in_style: false });
             }
@@ -2884,6 +2974,13 @@ impl<'a> Writer<'a> {
         } else {
             None
         };
+        let paint_order = if expand_markers.is_some() {
+            styles
+                .as_ref()
+                .map(|s| parse_paint_order(&computed_value(s, LonghandId::PaintOrder)))
+        } else {
+            None
+        };
         if let Some(clip) = &marker_clip {
             let _ = write!(self.out, "<g clip-path=\"url(#{clip})\">");
         }
@@ -2895,6 +2992,25 @@ impl<'a> Writer<'a> {
             let id = self.new_id("compose");
             let _ = write!(self.out, "<g id=\"__pyro_compose_pluslighter_{}\">", &id["__pyro_compose_".len()..]);
         }
+        let mut expand_markers = expand_markers;
+        if paint_order.is_some_and(|o| o[0] == PaintLayer::Markers)
+            && let Some(expansion) = expand_markers.take()
+        {
+            self.emit_expanded_markers(expansion);
+        }
+        let split_markers_middle = paint_order.is_some_and(|o| o[1] == PaintLayer::Markers) && expand_markers.is_some();
+        let split_opacity_group = if split_markers_middle
+            && let Some(op) = expand_markers.as_ref().and_then(|e| e.shape_opacity)
+        {
+            let _ = write!(self.out, "<g opacity=\"{}\">", num(op));
+            if let Some(ref mut e) = expand_markers {
+                e.shape_opacity = None;
+            }
+            true
+        } else {
+            false
+        };
+        let shape_capture_start = split_markers_middle.then_some(self.out.len());
         if non_scaling_stroke {
             let id = self.new_id("nss");
             let _ = write!(self.out, "<g id=\"{id}\">");
@@ -3012,20 +3128,45 @@ impl<'a> Writer<'a> {
             }
             // pyro: `data:image/svg+xml,...#view` on `<image>`/`<feImage>`: usvg ignores fragments on
             // data URLs, so apply `#view` / `#svgView(...)` to the embedded SVG source directly.
+            // Also, SVG 2 § 10.2: `<image>` without `defer` in `preserveAspectRatio` ignores the
+            // referenced SVG root's `preserveAspectRatio` (treating it as `none`).
             if is_svg
                 && matches!(tag, "image" | "feImage")
                 && local == "href"
-                && let Some((base_data, fragment)) = attr.value.trim().rsplit_once('#')
-                && !fragment.is_empty()
+                && let Some((base_data, fragment_opt)) = match attr.value.trim().rsplit_once('#') {
+                    Some((b, f)) if !f.is_empty() => Some((b, Some(f))),
+                    _ => Some((attr.value.trim(), None)),
+                }
                 && base_data.get(..18).is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml"))
                 && let Some((header, payload)) = base_data.split_once(',')
                 && !header.to_ascii_lowercase().contains(";base64")
             {
-                let decoded = percent_encoding::percent_decode_str(payload).decode_utf8_lossy();
-                if let Some(rewritten) = super::svg::apply_svg_fragment(&decoded, fragment) {
-                    let encoded = percent_encoding::utf8_percent_encode(&rewritten, percent_encoding::NON_ALPHANUMERIC).to_string();
-                    self.write_attr(&attr.name, &format!("{header},{encoded}"), None);
-                    continue;
+                let ignore_root_par = tag == "image"
+                    && data
+                        .attr(markup5ever::LocalName::from("preserveAspectRatio"))
+                        .is_none_or(|p| !p.trim_start().starts_with("defer"));
+                if fragment_opt.is_some() || ignore_root_par {
+                    let decoded = percent_encoding::percent_decode_str(payload).decode_utf8_lossy();
+                    let mut rewritten = fragment_opt
+                        .and_then(|f| super::svg::apply_svg_fragment(&decoded, f))
+                        .unwrap_or_else(|| decoded.into_owned());
+                    let mut changed = fragment_opt.is_some();
+                    if ignore_root_par
+                        && let Some(par_rewritten) =
+                            super::svg::with_root_attrs(&rewritten, &[("preserveAspectRatio", "none".to_string())])
+                    {
+                        rewritten = par_rewritten;
+                        changed = true;
+                    }
+                    if changed {
+                        let encoded = percent_encoding::utf8_percent_encode(
+                            &rewritten,
+                            percent_encoding::NON_ALPHANUMERIC,
+                        )
+                        .to_string();
+                        self.write_attr(&attr.name, &format!("{header},{encoded}"), None);
+                        continue;
+                    }
                 }
             }
             if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
@@ -3247,7 +3388,11 @@ impl<'a> Writer<'a> {
             }
         }
 
-        if node.children.is_empty()
+        let empty_gradient = is_svg
+            && matches!(tag, "linearGradient" | "radialGradient")
+            && !invalid_server
+            && !self.gradient_has_effective_stops(node);
+        if (node.children.is_empty() && !empty_gradient)
             || foreign_object
             || unsized_foreign_object
             || disabled
@@ -3425,6 +3570,9 @@ impl<'a> Writer<'a> {
                         self.write_node(&node.tree()[child_id], nesting + 1);
                     }
                 }
+                if empty_gradient {
+                    self.out.push_str("<stop offset=\"0\" stop-opacity=\"0\"/>");
+                }
                 if let Some(prev) = prev_fl {
                     self.pending_first_letter = prev;
                 }
@@ -3444,6 +3592,20 @@ impl<'a> Writer<'a> {
         }
         if non_scaling_stroke {
             self.out.push_str("</g>");
+        }
+        if let Some(start) = shape_capture_start
+            && let Some(expansion) = expand_markers.take()
+        {
+            let shape_xml = self.out.split_off(start);
+            let first_is_fill = paint_order.is_some_and(|o| o[0] == PaintLayer::Fill);
+            let first_decl = if first_is_fill { "stroke:none;" } else { "fill:none;" };
+            let second_decl = if first_is_fill { "fill:none;" } else { "stroke:none;" };
+            self.out.push_str(&with_appended_svg_style(&shape_xml, first_decl, split_opacity_group));
+            self.emit_expanded_markers(expansion);
+            self.out.push_str(&with_appended_svg_style(&shape_xml, second_decl, split_opacity_group));
+            if split_opacity_group {
+                self.out.push_str("</g>");
+            }
         }
         if plus_lighter {
             self.out.push_str("</g>");
@@ -4438,6 +4600,48 @@ impl<'a> Writer<'a> {
             next = ancestor.parent;
         }
         [out[0].unwrap_or(Some(1.0)), out[1].unwrap_or(None)]
+    }
+
+    fn gradient_has_effective_stops(&mut self, node: &Node) -> bool {
+        let mut visited = Vec::new();
+        let mut cur_id = node.id;
+        loop {
+            if visited.contains(&cur_id) {
+                return false;
+            }
+            visited.push(cur_id);
+            let cur = &self.root.tree()[cur_id];
+            let has_own_stop = cur.children.iter().any(|&cid| {
+                cur.tree()[cid]
+                    .element_data()
+                    .is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "stop")
+            });
+            if has_own_stop {
+                return true;
+            }
+            let Some(data) = cur.element_data() else {
+                return false;
+            };
+            let href = data
+                .attr(local_name!("href"))
+                .or_else(|| data.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.as_str()));
+            let Some(frag) = href.and_then(|h| h.trim().strip_prefix('#')) else {
+                return false;
+            };
+            let Some(target) = self.element_node(frag) else {
+                return false;
+            };
+            let Some(tdata) = target.element_data() else {
+                return false;
+            };
+            if tdata.name.ns != ns!(svg)
+                || !matches!(&*tdata.name.local, "linearGradient" | "radialGradient")
+                || !in_svg_resource_container(target)
+            {
+                return false;
+            }
+            cur_id = target.id;
+        }
     }
 
     /// The local name of the element of the `<svg>` being written whose id is `id` (the first
@@ -6191,6 +6395,12 @@ impl<'a> Writer<'a> {
                 continue;
             }
 
+            if mdata
+                .attr(markup5ever::LocalName::from("viewBox"))
+                .is_some_and(is_degenerate_view_box)
+            {
+                continue;
+            }
             let vb_opt = mdata
                 .attr(markup5ever::LocalName::from("viewBox"))
                 .and_then(|s| s.parse::<svgtypes::ViewBox>().ok())
@@ -6246,14 +6456,17 @@ impl<'a> Writer<'a> {
                     .unwrap_or(0.0),
             };
 
-            let author_overflow_visible = marker_node.primary_styles().is_some_and(|s| {
+            let author_overflow_unclipped = marker_node.primary_styles().is_some_and(|s| {
                 self.guard.as_ref().is_some_and(|g| {
                     let a = author_longhands(&s, g);
                     a.contains(&LonghandId::OverflowX) || a.contains(&LonghandId::OverflowY)
-                }) && s.get_box().overflow_x == style::values::computed::Overflow::Visible
+                }) && matches!(
+                    s.get_box().overflow_x,
+                    style::values::computed::Overflow::Visible | style::values::computed::Overflow::Auto
+                )
             });
             let overflow_attr = mdata.attr(markup5ever::LocalName::from("overflow")).map(str::trim);
-            let clips = !author_overflow_visible && overflow_attr != Some("visible");
+            let clips = !author_overflow_unclipped && !matches!(overflow_attr, Some("visible" | "auto"));
             let clip_attr = if clips {
                 let clip_id = self.new_id("mc");
                 let _ = write!(

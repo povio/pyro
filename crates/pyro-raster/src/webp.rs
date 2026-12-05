@@ -9,7 +9,22 @@
 //! is decoded; it also returns the scratch memory decoding the first frame takes (what `decode`
 //! charges to the caller's budget besides the final RGBA pixels).
 
-use image::{error::DecodingError, ImageError, ImageFormat, ImageResult};
+use std::io::Cursor;
+use std::sync::Arc;
+
+use image::{
+    AnimationDecoder, ImageDecoder, ImageError, ImageFormat, ImageResult,
+    codecs::webp::WebPDecoder,
+    error::DecodingError,
+    metadata::LoopCount,
+};
+use linebender_resource_handle::Blob;
+
+use crate::{AnimatedFrame, AnimatedRaster, PageRasters, Pixels, Raster, Reservation, icc, limit, rgba_bytes};
+
+/// Maximum number of frames we pre-composite for a single animated WebP so hostile files cannot
+/// exhaust the page raster budget.
+const MAX_WEBP_FRAMES: usize = 256;
 
 fn invalid(message: &str) -> ImageError {
     ImageError::Decoding(DecodingError::new(ImageFormat::WebP.into(), message.to_owned()))
@@ -180,4 +195,155 @@ fn extended(bytes: &[u8], start: usize, size: usize) -> ImageResult<usize> {
         at = payload + anmf_size;
     }
     Ok(scratch)
+}
+
+/// Decodes an animated WebP (2+ frames) into a `Raster` whose `blob` is frame 0 and `animation`
+/// holds all composited frames. Returns `Ok(None)` for single-frame WebPs so they fall through to
+/// the standard still-image path.
+pub(crate) fn decode_animated_webp(
+    bytes: &[u8],
+    first_charge: &mut Option<Reservation>,
+) -> ImageResult<Option<Raster>> {
+    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+    let profile = decoder.icc_profile().ok().flatten();
+    let num_plays = match decoder.loop_count() {
+        LoopCount::Infinite => 0,
+        LoopCount::Finite(n) => n.get(),
+    };
+    let mut frames_iter = decoder.into_frames();
+
+    let first = match frames_iter.next() {
+        Some(Ok(frame)) => frame,
+        Some(Err(err)) => return Err(err),
+        None => return Ok(None),
+    };
+    let second = match frames_iter.next() {
+        Some(Ok(frame)) => frame,
+        Some(Err(err)) => return Err(err),
+        None => return Ok(None),
+    };
+
+    let (canvas_w, canvas_h) = first.buffer().dimensions();
+    let frame_bytes = rgba_bytes(u64::from(canvas_w), u64::from(canvas_h))?;
+    let charge_ref = first_charge.as_ref().ok_or_else(limit)?;
+    if frame_bytes != charge_ref.1 {
+        return Err(limit());
+    }
+    let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
+
+    let mut frames = Vec::with_capacity(4);
+    let mut total_duration_ms: u64 = 0;
+
+    let mut push_frame = |frame: image::Frame| -> ImageResult<()> {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay_ms = if den == 0 {
+            num
+        } else {
+            ((u64::from(num) + u64::from(den) / 2) / u64::from(den)).min(u64::from(u32::MAX)) as u32
+        };
+        let mut raw = frame.into_buffer().into_raw();
+        if raw.len() != frame_bytes {
+            return Err(invalid("WebP frame dimensions mismatch"));
+        }
+        if let Some(profile) = profile.as_deref() {
+            icc::to_srgb(profile, &mut raw);
+        }
+        let charge = match first_charge.take() {
+            Some(c) => c,
+            None => page.reserve(raw.capacity())?,
+        };
+        let pixels = Arc::new(Pixels(raw, charge, Default::default()));
+        let blob = Blob::new(pixels);
+        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+        frames.push(AnimatedFrame { blob, delay_ms });
+        Ok(())
+    };
+
+    push_frame(first)?;
+    push_frame(second)?;
+
+    for next in frames_iter.take(MAX_WEBP_FRAMES.saturating_sub(2)) {
+        match next {
+            Ok(frame) => push_frame(frame)?,
+            Err(_) => break,
+        }
+    }
+
+    let first_blob = frames[0].blob.clone();
+    let animation = Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }));
+    Ok(Some(Raster {
+        width: canvas_w,
+        height: canvas_h,
+        blob: first_blob,
+        orientation: 1,
+        density: (1.0, 1.0),
+        animation,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = fourcc.to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn u24(v: u32) -> [u8; 3] {
+        [v as u8, (v >> 8) as u8, (v >> 16) as u8]
+    }
+
+    fn vp8l_frame(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        img.write_to(&mut out, image::ImageFormat::WebP).unwrap();
+        let file = out.into_inner();
+        file[12..].to_vec()
+    }
+
+    fn anmf(w: u32, h: u32, delay_ms: u32, inner: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&u24(0));
+        p.extend_from_slice(&u24(0));
+        p.extend_from_slice(&u24(w - 1));
+        p.extend_from_slice(&u24(h - 1));
+        p.extend_from_slice(&u24(delay_ms));
+        p.push(0);
+        p.extend_from_slice(inner);
+        chunk(b"ANMF", &p)
+    }
+
+    #[test]
+    fn animated_webp_decodes_multiple_frames_with_delays() {
+        let mut vp8x = vec![0x12, 0, 0, 0];
+        vp8x.extend_from_slice(&u24(3));
+        vp8x.extend_from_slice(&u24(3));
+        let mut body = Vec::new();
+        body.extend_from_slice(&chunk(b"VP8X", &vp8x));
+        body.extend_from_slice(&chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+        body.extend_from_slice(&anmf(4, 4, 100, &vp8l_frame(4, 4, [255, 0, 0, 255])));
+        body.extend_from_slice(&anmf(4, 4, 200, &vp8l_frame(4, 4, [0, 255, 0, 255])));
+
+        let mut riff = b"RIFF".to_vec();
+        riff.extend_from_slice(&(4 + body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(b"WEBP");
+        riff.extend_from_slice(&body);
+
+        let page = PageRasters::default();
+        let raster = page.decode(&riff).expect("animated webp should decode");
+        let anim = raster.animation.expect("should have animation frames");
+        assert_eq!(anim.frames.len(), 2);
+        assert_eq!(anim.frames[0].delay_ms, 100);
+        assert_eq!(anim.frames[1].delay_ms, 200);
+        assert_eq!(anim.num_plays, 0);
+        assert_eq!(anim.total_duration_ms, 300);
+        assert!(anim.frame_at(50.0).data()[0] > 200);
+        assert!(anim.frame_at(150.0).data()[1] > 200);
+    }
 }

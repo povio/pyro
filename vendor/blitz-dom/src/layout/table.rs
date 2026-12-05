@@ -51,6 +51,76 @@ pub struct TableTreeWrapper<'a, 'doc> {
     pub(crate) grid_width: Option<f32>,
 }
 
+/// Subtracts outer border-spacing / collapsed-border gutters from explicit length sizes on a
+/// `content-box` table (its content box in Taffy is the inner grid, with the gutters as padding).
+fn subtract_content_box_spacing_lengths(style: &mut taffy::Style<Atom>, (x, y): (f32, f32)) {
+    if style.box_sizing != taffy::BoxSizing::ContentBox {
+        return;
+    }
+    let less = |raw: taffy::CompactLength, by: f32| -> Option<f32> {
+        (by != 0.0 && raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| (raw.value() - by).max(0.0))
+    };
+    if let Some(v) = less(style.size.width.into_raw(), x) {
+        style.size.width = style_helpers::length(v);
+    }
+    if let Some(v) = less(style.min_size.width.into_raw(), x) {
+        style.min_size.width = style_helpers::length(v);
+    }
+    if let Some(v) = less(style.max_size.width.into_raw(), x) {
+        style.max_size.width = style_helpers::length(v);
+    }
+    if let Some(v) = less(style.size.height.into_raw(), y) {
+        style.size.height = style_helpers::length(v);
+    }
+    if let Some(v) = less(style.min_size.height.into_raw(), y) {
+        style.min_size.height = style_helpers::length(v);
+    }
+    if let Some(v) = less(style.max_size.height.into_raw(), y) {
+        style.max_size.height = style_helpers::length(v);
+    }
+}
+
+/// Resolves percentage / `calc()` sizes on a `content-box` table against `parent_size` and
+/// subtracts outer border-spacing / collapsed-border gutters.
+fn resolve_content_box_spacing_sizes(
+    style: &mut taffy::Style<Atom>,
+    (x, y): (f32, f32),
+    parent_size: taffy::Size<Option<f32>>,
+) -> bool {
+    use taffy::MaybeResolve as _;
+    if style.box_sizing != taffy::BoxSizing::ContentBox || (x == 0.0 && y == 0.0) {
+        return false;
+    }
+    let mut changed = false;
+    let adjust_dim = |dim: &mut taffy::Dimension, basis: Option<f32>, by: f32| -> bool {
+        let raw = dim.into_raw();
+        if by != 0.0 && !dim.is_auto() && raw.tag() != taffy::CompactLength::LENGTH_TAG {
+            if let Some(v) = dim.maybe_resolve(basis, resolve_calc_value) {
+                *dim = style_helpers::length((v - by).max(0.0));
+                return true;
+            }
+        }
+        false
+    };
+    let adjust_lpa = |dim: &mut taffy::LengthPercentageAuto, basis: Option<f32>, by: f32| -> bool {
+        let raw = dim.into_raw();
+        if by != 0.0 && !dim.is_auto() && raw.tag() != taffy::CompactLength::LENGTH_TAG {
+            if let Some(v) = dim.maybe_resolve(basis, resolve_calc_value) {
+                *dim = style_helpers::length((v - by).max(0.0));
+                return true;
+            }
+        }
+        false
+    };
+    changed |= adjust_dim(&mut style.size.width, parent_size.width, x);
+    changed |= adjust_lpa(&mut style.min_size.width, parent_size.width, x);
+    changed |= adjust_lpa(&mut style.max_size.width, parent_size.width, x);
+    changed |= adjust_dim(&mut style.size.height, parent_size.height, y);
+    changed |= adjust_lpa(&mut style.min_size.height, parent_size.height, y);
+    changed |= adjust_lpa(&mut style.max_size.height, parent_size.height, y);
+    changed
+}
+
 impl TableTreeWrapper<'_, '_> {
     /// The table's style for a layout at `inputs`, with the column widths the
     /// automatic table layout algorithm gives its columns when they are all
@@ -62,9 +132,25 @@ impl TableTreeWrapper<'_, '_> {
         &mut self,
         inputs: &taffy::tree::LayoutInput,
     ) -> Option<taffy::Style<Atom>> {
-        use taffy::MaybeResolve as _;
+        let mut adjusted = None;
+        if self.ctx.spacing_less != (0.0, 0.0) {
+            let mut s = self.ctx.style.clone();
+            if resolve_content_box_spacing_sizes(&mut s, self.ctx.spacing_less, inputs.parent_size) {
+                adjusted = Some(s);
+            }
+        }
         let ctx = Arc::clone(&self.ctx);
-        let style = &ctx.style;
+        let style = adjusted.as_ref().unwrap_or(&ctx.style);
+        self.auto_column_widths_with_style(inputs, &ctx, style).or(adjusted)
+    }
+
+    fn auto_column_widths_with_style(
+        &mut self,
+        inputs: &taffy::tree::LayoutInput,
+        ctx: &TableContext,
+        style: &taffy::Style<Atom>,
+    ) -> Option<taffy::Style<Atom>> {
+        use taffy::MaybeResolve as _;
         let n = style.grid_template_columns.len();
         let all_auto = style.grid_template_columns.iter().all(|c| {
             matches!(c, taffy::GridTemplateComponent::Single(t) if t.min.is_auto() && t.max.is_auto())
@@ -73,8 +159,8 @@ impl TableTreeWrapper<'_, '_> {
             matches!(c, taffy::GridTemplateComponent::Single(t)
                 if t.min.is_min_content() && t.max.into_raw().tag() == taffy::CompactLength::FIT_CONTENT_PX_TAG)
         });
-        if !ctx.is_fixed && n > 0 && self.has_percent_cell(&ctx) {
-            return self.percent_column_widths(inputs, &ctx);
+        if !ctx.is_fixed && n > 0 && self.has_percent_cell(ctx) {
+            return self.percent_column_widths(inputs, ctx, style);
         }
         if ctx.is_fixed || n == 0 {
             return None;
@@ -82,7 +168,7 @@ impl TableTreeWrapper<'_, '_> {
         // pyro: columns of mixed kinds (a `<col>` width beside auto columns, say) get the automatic
         // table layout's widths too (`percent_column_widths`, Blink's distribution), not the grid's.
         if !all_auto {
-            return self.percent_column_widths(inputs, &ctx);
+            return self.percent_column_widths(inputs, ctx, style);
         }
         // The new hinted-track path inspects physical widths. Keep vertical
         // and orthogonal cells on the existing logical-axis grid fallback.
@@ -283,7 +369,7 @@ impl TableTreeWrapper<'_, '_> {
             if lo > sum(&min) + 0.01 || (hi > sum(&max) + 0.01 && !at_min) {
                 // pyro: distributed as Blink does (`percent_column_widths`), not by the grid, which
                 // shares a spanning cell's excess over fixed columns too (WPT css-tables `colspan-004`).
-                return self.percent_column_widths(inputs, &ctx);
+                return self.percent_column_widths(inputs, ctx, style);
             }
         }
         let (sum_min, sum_max) = (min.iter().sum::<f32>(), max.iter().sum::<f32>());
@@ -377,9 +463,9 @@ impl TableTreeWrapper<'_, '_> {
         &mut self,
         inputs: &taffy::tree::LayoutInput,
         ctx: &TableContext,
+        style: &taffy::Style<Atom>,
     ) -> Option<taffy::Style<Atom>> {
         use taffy::MaybeResolve as _;
-        let style = &ctx.style;
         let n = style.grid_template_columns.len();
         #[cfg(feature = "writing-mode")]
         if self.doc.layout_wm.is_vertical() {
@@ -689,6 +775,8 @@ pub struct TableContext {
     /// gutters the first cell's borders give.
     spare_edges: Option<CollapsedEdges>,
     collapse_gap: (f32, f32),
+    /// pyro: spacing/collapse-gutter sum subtracted from a `content-box` table's sizes.
+    pub(crate) spacing_less: (f32, f32),
     /// Laid out with the fixed table layout algorithm: cell contents don't size
     /// the columns, so cells have no intrinsic width.
     pub is_fixed: bool,
@@ -2275,30 +2363,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             };
             // pyro: a content-box table's lengths include the spacing around its cells (its content
             // box is its grid's), laid out here as padding: they are that much less.
-            if style.box_sizing == taffy::BoxSizing::ContentBox {
-                fn less(raw: taffy::CompactLength, by: f32) -> Option<f32> {
-                    (by != 0.0 && raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| (raw.value() - by).max(0.0))
-                }
-                let (x, y) = (2.0 * spacing_x, 2.0 * spacing_y);
-                if let Some(v) = less(style.size.width.into_raw(), x) {
-                    style.size.width = style_helpers::length(v);
-                }
-                if let Some(v) = less(style.min_size.width.into_raw(), x) {
-                    style.min_size.width = style_helpers::length(v);
-                }
-                if let Some(v) = less(style.max_size.width.into_raw(), x) {
-                    style.max_size.width = style_helpers::length(v);
-                }
-                if let Some(v) = less(style.size.height.into_raw(), y) {
-                    style.size.height = style_helpers::length(v);
-                }
-                if let Some(v) = less(style.min_size.height.into_raw(), y) {
-                    style.min_size.height = style_helpers::length(v);
-                }
-                if let Some(v) = less(style.max_size.height.into_raw(), y) {
-                    style.max_size.height = style_helpers::length(v);
-                }
-            }
+            subtract_content_box_spacing_lengths(&mut style, (2.0 * spacing_x, 2.0 * spacing_y));
             taffy::Size {
                 width: style_helpers::length(spacing_x),
                 height: style_helpers::length(spacing_y),
@@ -2391,31 +2456,22 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         // pyro: laid out as gutters, a uniform collapsed table's outer borders are its own border
         // whole, where its box (as Chromium's) holds half of each: a content-box table's lengths,
         // which count the half, are a half border less on each side.
-        if border_collapse == BorderCollapse::Collapse && style.box_sizing == taffy::BoxSizing::ContentBox {
-            fn less(raw: taffy::CompactLength, by: f32) -> Option<f32> {
-                (by != 0.0 && raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| (raw.value() - by).max(0.0))
-            }
-            let (x, y) = collapse_gap;
-            if let Some(v) = less(style.size.width.into_raw(), x) {
-                style.size.width = style_helpers::length(v);
-            }
-            if let Some(v) = less(style.min_size.width.into_raw(), x) {
-                style.min_size.width = style_helpers::length(v);
-            }
-            if let Some(v) = less(style.max_size.width.into_raw(), x) {
-                style.max_size.width = style_helpers::length(v);
-            }
-            if let Some(v) = less(style.size.height.into_raw(), y) {
-                style.size.height = style_helpers::length(v);
-            }
-            if let Some(v) = less(style.min_size.height.into_raw(), y) {
-                style.min_size.height = style_helpers::length(v);
-            }
-            if let Some(v) = less(style.max_size.height.into_raw(), y) {
-                style.max_size.height = style_helpers::length(v);
-            }
+        if border_collapse == BorderCollapse::Collapse {
+            subtract_content_box_spacing_lengths(&mut style, collapse_gap);
         }
     }
+
+    let spacing_less = if style.box_sizing == taffy::BoxSizing::ContentBox {
+        match border_collapse {
+            BorderCollapse::Separate => (
+                style.gap.width.into_raw().value() * 2.0,
+                style.gap.height.into_raw().value() * 2.0,
+            ),
+            BorderCollapse::Collapse => collapse_gap,
+        }
+    } else {
+        (0.0, 0.0)
+    };
 
     // pyro: a fixed table is never narrower than its columns' widths and the spacing between
     // them (CSS 2.1 §17.5.2.1: the greater of its `width` and that sum).
@@ -2513,6 +2569,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         group_borders,
         spare_edges,
         collapse_gap,
+        spacing_less,
         is_fixed,
         incremental,
         cursor_columns: cursor.num_columns,
@@ -4218,6 +4275,16 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
 impl TableTreeWrapper<'_, '_> {
     /// pyro: the table's grid layout at `inputs`, with `grid_width` known while it runs.
     pub(crate) fn layout_grid(&mut self, node_id: taffy::NodeId, inputs: taffy::tree::LayoutInput) -> taffy::LayoutOutput {
+        let saved_style = if self.style.is_none() && self.ctx.spacing_less != (0.0, 0.0) {
+            let mut s = self.ctx.style.clone();
+            if resolve_content_box_spacing_sizes(&mut s, self.ctx.spacing_less, inputs.parent_size) {
+                Some(std::mem::replace(&mut self.style, Some(s)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let grid_width = {
             use taffy::MaybeResolve as _;
             let style = self.style.as_ref().unwrap_or(&self.ctx.style);
@@ -4238,6 +4305,9 @@ impl TableTreeWrapper<'_, '_> {
         let outer = std::mem::replace(&mut self.grid_width, grid_width);
         let output = taffy::compute_grid_layout(self, node_id, inputs);
         self.grid_width = outer;
+        if let Some(prev) = saved_style {
+            self.style = prev;
+        }
         output
     }
 

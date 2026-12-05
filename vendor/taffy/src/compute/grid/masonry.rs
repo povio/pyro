@@ -1026,7 +1026,10 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     };
     let used_grid_size: f32 = g_tracks.iter().map(|track| track.base_size).sum();
     let grid_free_space = container_content_box.get_abs(gaxis) - used_grid_size;
+    let overflow = tree.get_grid_container_style(node).overflow();
+    let is_grid_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
     let effective_grid_alignment = if lanes.track_reverse
+        && is_grid_scroll_container
         && grid_free_space < 0.0
         && matches!(grid_axis_alignment.keyword, AlignContentKeyword::Normal | AlignContentKeyword::Stretch)
     {

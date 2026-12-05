@@ -1551,7 +1551,9 @@ impl Node {
                 stylo_taffy::convert::fieldset_display(display)
             } else if self.is_rendered_legend_candidate() {
                 stylo_taffy::convert::legend_display(display)
-            } else if (display == StyloDisplay::PyroRuby || display == StyloDisplay::PyroRubyText)
+            } else if (display == StyloDisplay::PyroRuby
+                || display == StyloDisplay::PyroRubyText
+                || display == StyloDisplay::PyroRubyBase)
                 && self
                     .parent
                     .is_some_and(|id| self.tree()[id].is_rendered_legend_candidate())

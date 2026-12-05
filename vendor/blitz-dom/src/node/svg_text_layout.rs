@@ -74,6 +74,36 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
+/// Returns the `font-size-adjust`-adjusted font size in CSS px for `node`, if `font-size-adjust` is active.
+pub(crate) fn adjusted_font_size_px(
+    node: &Node,
+    style: &style::properties::ComputedValues,
+) -> Option<f64> {
+    if style.get_font().font_size_adjust == style::values::computed::font::FontSizeAdjust::None {
+        return None;
+    }
+    let parley_style = crate::stylo_to_parley::style(node.id, style);
+    let mut font_ctx = node.tree().font_ctx.as_ref()?.lock().ok()?;
+    let mut adjusted = None;
+    SVG_TEXT_LAYOUT_CTX.with(|ctx| {
+        let mut layout_ctx = ctx.borrow_mut();
+        let mut builder = layout_ctx.tree_builder(&mut font_ctx, 1.0, true, &parley_style);
+        builder.push_text("x");
+        let (mut layout, _) = builder.build();
+        layout.break_all_lines(None);
+        if let Some(line) = layout.lines().next() {
+            for item in line.items() {
+                if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+                    adjusted = Some(f64::from(run.run().font_size()));
+                    break;
+                }
+            }
+        }
+    });
+    let zoom = f64::from(style.effective_zoom.value());
+    adjusted.map(|px| px / zoom)
+}
+
 /// Shapes `text` with `node`'s computed font/text style via `parley` and returns
 /// `(byte_range, advance)` for each glyph cluster in logical order.
 pub(crate) fn shape_cluster_advances(node: &Node, text: &str) -> Option<Vec<(std::ops::Range<usize>, f64)>> {

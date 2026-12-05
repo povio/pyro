@@ -1350,51 +1350,6 @@ fn parse_css_canvas_filter(value: &str) -> Option<anyrender::Filter> {
                 return None;
             }
             FilterEffect::blur(r)
-        } else if name.eq_ignore_ascii_case("drop-shadow") {
-            let mut parts = Vec::new();
-            let mut d = 0usize;
-            let mut start = None;
-            for (idx, ch) in arg.char_indices() {
-                match ch {
-                    '(' => d += 1,
-                    ')' => d = d.saturating_sub(1),
-                    c if c.is_ascii_whitespace() && d == 0 => {
-                        if let Some(s_idx) = start.take() {
-                            parts.push(&arg[s_idx..idx]);
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                if start.is_none() {
-                    start = Some(idx);
-                }
-            }
-            if let Some(s_idx) = start {
-                parts.push(&arg[s_idx..]);
-            }
-            let mut lengths = Vec::new();
-            let mut color_parts = Vec::new();
-            for p in parts {
-                if color_parts.is_empty() && lengths.len() < 3 {
-                    if let Some(v) = parse_signed_px(p) {
-                        lengths.push(v);
-                        continue;
-                    }
-                }
-                color_parts.push(p);
-            }
-            if lengths.len() < 2 {
-                return None;
-            }
-            let (dx, dy) = (lengths[0], lengths[1]);
-            let blur = lengths.get(2).copied().unwrap_or(0.0);
-            if blur < 0.0 || blur >= 8.0 {
-                return None;
-            }
-            let color_str = if color_parts.is_empty() { "black".to_string() } else { color_parts.join(" ") };
-            let parsed_color = pyro_dom::canvas_color::parse(&color_str, [0.0, 0.0, 0.0, 1.0])?;
-            FilterEffect::drop_shadow(dx, dy, blur, peniko::Color::new(parsed_color.rgba))
         } else if name.eq_ignore_ascii_case("brightness") {
             FilterEffect::brightness(parse_amount(arg, 1.0, None)?)
         } else if name.eq_ignore_ascii_case("contrast") {
