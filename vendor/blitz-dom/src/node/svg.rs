@@ -452,7 +452,32 @@ impl SvgImageData {
         let size = self.tree.size();
         let stretch = usvg::Transform::from_scale(width / size.width(), height / size.height());
         let Some(view_box) = self.intrinsic_dimensions.view_box else {
-            return stretch;
+            // For SVG-as-an-image (`inline_source.is_none()`) without a `viewBox`, a synthesized
+            // viewBox only scales axes with a positive absolute size, and only if neither declared
+            // size is zero (0 / 0%).
+            if self.inline_source.is_some() {
+                return stretch;
+            }
+            let has_zero = self
+                .intrinsic_dimensions
+                .width
+                .is_some_and(|l| l.number == 0.0)
+                || self
+                    .intrinsic_dimensions
+                    .height
+                    .is_some_and(|l| l.number == 0.0);
+            if has_zero {
+                return usvg::Transform::identity();
+            }
+            let sx = self
+                .intrinsic_width()
+                .filter(|&w| w > 0.0)
+                .map_or(1.0, |w| width / w);
+            let sy = self
+                .intrinsic_height()
+                .filter(|&h| h > 0.0)
+                .map_or(1.0, |h| height / h);
+            return usvg::Transform::from_scale(sx, sy);
         };
         let aspect = self.intrinsic_dimensions.preserve_aspect_ratio;
         // usvg has already mapped the `viewBox` onto `Tree::size`, so undo that first.
