@@ -67,6 +67,7 @@ struct Image {
     generation: u64,
     pending: bool,
     blocks_load: bool,
+    lazy: bool,
     cancel: Option<ResourceCancellation>,
     /// The request's CORS settings and referrer policy states: a change restarts it.
     request_state: (u8, Option<pyro_net::ReferrerPolicy>, Option<url::Url>),
@@ -103,7 +104,7 @@ impl Images {
     fn track(&mut self, node: NodeId, image: Image) {
         self.offers.retain(|(_, owner, ..)| *owner != node);
         self.failures.retain(|(_, owner, _)| *owner != node);
-        if self.requested.len() < 4096 {
+        if (!image.pending || !image.lazy) && self.requested.len() < 4096 {
             self.requested.insert(image.url.clone());
         }
         self.entries.insert(node, image);
@@ -117,6 +118,33 @@ fn image_cors(dom: &pyro_dom::Dom, node: NodeId) -> u8 {
         Some(v) if v.eq_ignore_ascii_case("use-credentials") => 2,
         Some(_) => 1,
     }
+}
+
+/// Concrete laid-out width of a rendered lazy `<img>` for `sizes="auto"`, accounting for
+/// `object-fit: cover` aspect ratios.
+fn lazy_auto_width(bindings: &PageDom, dom: &pyro_dom::Dom, node: NodeId) -> Option<f64> {
+    let (w, h) = bindings.layout().rendered_content_size(dom, node)?;
+    let cover = bindings.layout().style().computed_value(dom, node, "object-fit").is_some_and(|v| v == "cover");
+    if !cover {
+        return Some(w);
+    }
+    let from_h = dom.get_attribute(node, "srcset").ok().flatten().and_then(|srcset| {
+        srcset.split(',').find_map(|c| {
+            let (mut cw, mut ch) = (None, None);
+            for d in c.split_ascii_whitespace().skip(1) {
+                if let Some(v) = d.strip_suffix('w') {
+                    cw = v.parse::<f64>().ok();
+                }
+                if let Some(v) = d.strip_suffix('h') {
+                    ch = v.parse::<f64>().ok();
+                }
+            }
+            cw.zip(ch).filter(|(_, ch)| *ch > 0.0).map(|(cw, ch)| cw / ch)
+        })
+    });
+    let attr = |n: &str| dom.get_attribute(node, n).ok().flatten().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v > 0.0);
+    let ratio = from_h.or_else(|| attr("width").zip(attr("height")).map(|(aw, ah)| aw / ah));
+    Some(ratio.map_or(w, |r| w.max(h * r)))
 }
 
 #[derive(Default)]
@@ -143,6 +171,8 @@ pub(crate) struct Images {
     /// Each lazy image's last `sizes="auto"` width while it was rendered: what `auto` stays when
     /// it stops being rendered.
     auto_widths: HashMap<NodeId, f64>,
+    /// The document's observation stamp at the last `sizes="auto"` width check.
+    auto_stamp: Option<LazyStamp>,
     /// Deferred lazy images the lazy load check found intersecting: their next steps fetch.
     approved: HashSet<NodeId>,
     /// The observation stamps (DOM, style, viewport, scroll) of the document and of each
@@ -577,32 +607,10 @@ impl Browser {
             let laid_out = if connected && lazy { rendered_as_laid_out(&bindings.layout(), &dom, node) } else { None };
             let hidden = lazy && (!connected || laid_out == Some(false));
             let rendered = if laid_out == Some(true) && bindings.layout().style().engine_current(&dom) {
-                bindings.layout().rendered_content_size(&dom, node)
+                lazy_auto_width(&bindings, &dom, node)
             } else {
                 None
             };
-            // `object-fit: cover` (sizes-auto 2d, tentative): the width the image is drawn at,
-            // max(width, height x ratio), the ratio from `h` descriptors, else the dimension
-            // attributes.
-            let rendered = rendered.map(|(w, h)| {
-                let cover = bindings.layout().style().computed_value(&dom, node, "object-fit").is_some_and(|v| v == "cover");
-                let ratio = || {
-                    let from_h = dom.get_attribute(node, "srcset").ok().flatten().and_then(|srcset| {
-                        srcset.split(',').find_map(|c| {
-                            let mut parts = c.split_ascii_whitespace().skip(1);
-                            let (mut w, mut h) = (None, None);
-                            for d in parts.by_ref() {
-                                if let Some(v) = d.strip_suffix('w') { w = v.parse::<f64>().ok(); }
-                                if let Some(v) = d.strip_suffix('h') { h = v.parse::<f64>().ok(); }
-                            }
-                            w.zip(h).filter(|(_, h)| *h > 0.0).map(|(w, h)| w / h)
-                        })
-                    });
-                    let attr = |n: &str| dom.get_attribute(node, n).ok().flatten().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v > 0.0);
-                    from_h.or_else(|| attr("width").zip(attr("height")).map(|(w, h)| w / h))
-                };
-                if cover { ratio().map_or(w, |r| w.max(h * r)) } else { w }
-            });
             let attr = dom.get_attribute(node, "width").ok().flatten().and_then(|w| w.trim().parse::<f64>().ok());
             // Lazy images only: the style read flushes style, which an eager image's insertion
             // must not do (it started the layout engine's fetches during parsing).
@@ -840,6 +848,7 @@ impl Browser {
                             generation,
                             pending: false,
                             blocks_load: false,
+                            lazy: false,
                             cancel: None,
                             request_state: request_state.clone(),
                             outcome: Some(true),
@@ -921,6 +930,7 @@ impl Browser {
                     generation,
                     pending: true,
                     blocks_load: !loaded && !lazy && !from_deferral,
+                    lazy: lazy || from_deferral,
                     cancel: None,
                     request_state,
                     outcome: None,
@@ -1085,12 +1095,12 @@ impl Browser {
         let request_url = image.url.clone();
         let cors_state = image.request_state.0;
         let density = result.as_ref().ok().and_then(|r| r.content_dpr).unwrap_or(image.density);
-        // A CORS request (`crossorigin`): its response passed the CORS check, so its pixels may
-        // be read back, which is what the attribute is for (the bytes are kept for a canvas
-        // the script makes later).
         let cors = image.request_state.0 != 0;
         // Nothing needs the element pinned once its request completed.
         let hold = image._node.take();
+        if state.images.requested.len() < 4096 {
+            state.images.requested.insert(request_url.clone());
+        }
         drop(state);
         // `decode()` resolves for a parsed header or a format without a
         // header parser; a PNG/GIF/JPEG/WebP whose header does not parse is
@@ -1306,6 +1316,7 @@ impl Browser {
         if state.images.responsive.is_empty() {
             return;
         }
+        let loaded = state.main_frame.loaded;
         let Some(bindings) = state.main_frame.page_dom.clone() else { return };
         drop(state);
         // A store borrowed elsewhere: at the next checkpoint.
@@ -1313,15 +1324,15 @@ impl Browser {
             return;
         }
         let viewport = bindings.viewport();
-        let nodes: Vec<NodeId> = {
+        let mut nodes: Vec<NodeId> = {
             let Some(mut state) = self.doc_mut(page) else { return };
-            // (Every checkpoint asks: nothing is walked while each image has seen this viewport.)
-            if state.images.responsive.values().all(|seen| *seen == viewport) {
+            if state.images.responsive.values().all(|seen| *seen == viewport) && state.images.auto_widths.is_empty() {
                 return;
             }
             let dom = bindings.dom.borrow();
             // (Removed nodes, and those adopted into another document, leave the set here.)
             state.images.responsive.retain(|node, _| dom.is_alive(*node) && dom.node_document(*node).ok() == Some(bindings.document()));
+            state.images.auto_widths.retain(|node, _| dom.is_alive(*node) && dom.node_document(*node).ok() == Some(bindings.document()));
             // Each image's own selection viewport is compared: one selected after a change is current.
             let nodes: Vec<NodeId> = state.images.responsive.iter().filter(|(_, seen)| **seen != viewport).map(|(node, _)| *node).collect();
             for node in &nodes {
@@ -1329,6 +1340,47 @@ impl Browser {
             }
             nodes
         };
+        // `sizes="auto"` lazy images also react when their laid-out concrete width changes.
+        let has_auto = self.doc(page).is_some_and(|s| !s.images.auto_widths.is_empty());
+        if has_auto && (loaded || bindings.layout().style().engine_current(&bindings.dom.borrow())) {
+            let stamp = bindings.layout().observation_stamp(&bindings.dom.borrow());
+            if self.doc(page).is_some_and(|s| s.images.auto_stamp.as_ref() != Some(&stamp)) {
+                {
+                    let dom = bindings.dom.borrow();
+                    if !bindings.layout().style().engine_current(&dom) {
+                        bindings.layout().synced_geometry_source(&dom);
+                    }
+                }
+                let stamp = bindings.layout().observation_stamp(&bindings.dom.borrow());
+                if let Some(mut state) = self.doc_mut(page) {
+                    state.images.auto_stamp = Some(stamp);
+                    let dom = bindings.dom.borrow();
+                    let auto_nodes: Vec<NodeId> = state.images.auto_widths.keys().copied().collect();
+                    for node in auto_nodes {
+                        if nodes.contains(&node) || !state.images.responsive.contains_key(&node) {
+                            continue;
+                        }
+                        let is_auto = dom.is_connected(node).unwrap_or(false)
+                            && dom.get_attribute(node, "loading").ok().flatten().is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
+                            && dom.get_attribute(node, "sizes").ok().flatten().is_some_and(|s| {
+                                s.split(',').next().is_some_and(|first| first.trim().eq_ignore_ascii_case("auto"))
+                            });
+                        if !is_auto || rendered_as_laid_out(&bindings.layout(), &dom, node) != Some(true) {
+                            continue;
+                        }
+                        if let Some(new_w) = lazy_auto_width(&bindings, &dom, node) {
+                            let old_w = state.images.auto_widths.get(&node).copied().unwrap_or(0.0);
+                            if (new_w - old_w).abs() > f64::EPSILON {
+                                if pyro_webapi::intersection_observer::lazy_load_intersects(&bindings, node) {
+                                    state.images.approved.insert(node);
+                                }
+                                nodes.push(node);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for node in nodes {
             self.image_event_inner(page, node, false, true);
         }
@@ -1441,7 +1493,9 @@ impl Browser {
                     p.images.approved.insert(node);
                 }
                 self.image_event_with(key, node, false);
-                started.images.push((key, node));
+                if all {
+                    started.images.push((key, node));
+                }
             }
         }
         let frames: Vec<FrameKey> = host.lazy_frames.borrow().iter().map(|(k, _)| *k).collect();
@@ -1692,6 +1746,7 @@ impl Browser {
                     generation: 0,
                     pending: false,
                     blocks_load: false,
+                    lazy: false,
                     cancel: None,
                     request_state: (0, None, None),
                     outcome: None,
@@ -1798,6 +1853,7 @@ impl Browser {
                     generation,
                     pending: true,
                     blocks_load: !loaded,
+                    lazy: false,
                     cancel: None,
                     request_state: (cors, None, None),
                     outcome: None,
