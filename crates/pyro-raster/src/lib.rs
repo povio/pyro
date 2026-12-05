@@ -791,6 +791,13 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
+    if format == RasterFormat::Image(image::ImageFormat::WebP) && is_animated_image(bytes) {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = contained(image::ImageFormat::WebP, || webp::decode_animated_webp(bytes, &mut charge_slot)) {
+            return Ok(raster);
+        }
+    }
     if format == RasterFormat::Jxl {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
