@@ -177,6 +177,12 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         Some(_) => AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow,
         None => AutoRepeatStrategy::MinRepetitionsThatDoOverflow,
     };
+    let explicit_auto_repeat_fit_strategy = || match outer_node_size.or(max_size).get_abs(gaxis) {
+        Some(_) => AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow,
+        // Blink caps non-intrinsic vertical (row) auto-repeat tracks to not overflow `min-height` when `height`/`max-height` are indefinite.
+        None if gaxis == AbsoluteAxis::Vertical => AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow,
+        None => AutoRepeatStrategy::MinRepetitionsThatDoOverflow,
+    };
     drop(style);
     let subgrid_g_count = subgrid::subgrid_track_count(own_subgrid.as_ref(), gaxis);
     let (g_auto_repetitions, g_template_count) = match subgrid_g_count {
@@ -202,7 +208,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 compute_explicit_grid_size_in_axis(
                     &style,
                     auto_fit_container_size.get_abs(gaxis),
-                    auto_repeat_fit_strategy(),
+                    explicit_auto_repeat_fit_strategy(),
                     |val, basis| tree.calc(val, basis),
                     gaxis,
                 )
@@ -1026,7 +1032,10 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     };
     let used_grid_size: f32 = g_tracks.iter().map(|track| track.base_size).sum();
     let grid_free_space = container_content_box.get_abs(gaxis) - used_grid_size;
+    let overflow = tree.get_grid_container_style(node).overflow();
+    let is_grid_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
     let effective_grid_alignment = if lanes.track_reverse
+        && is_grid_scroll_container
         && grid_free_space < 0.0
         && matches!(grid_axis_alignment.keyword, AlignContentKeyword::Normal | AlignContentKeyword::Stretch)
     {
