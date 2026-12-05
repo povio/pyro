@@ -58,6 +58,8 @@ pub(crate) struct TopLayer {
     fullscreen: FxHashSet<NodeId>,
     /// The active WebXR DOM overlay root element (`:xr-overlay`).
     xr_overlay: Option<NodeId>,
+    /// Elements whose loaded image is animated (`:animated-image`).
+    animated_images: FxHashSet<NodeId>,
     /// Fullscreen elements a removal took out of fullscreen (their document at that time, the
     /// element), until the embedder queues the `fullscreenchange` the removing steps owe.
     removed_fullscreen: Vec<(NodeId, NodeId)>,
@@ -503,6 +505,25 @@ impl Dom {
 
     pub(crate) fn is_xr_overlay_idx(&self, idx: u32) -> bool {
         self.top_layer.xr_overlay == Some(self.id_of(idx))
+    }
+
+    /// Set or clear whether `el` has a loaded animated image (`:animated-image`).
+    pub fn set_animated_image(&mut self, el: NodeId, animated: bool) {
+        let changed = if animated {
+            self.top_layer.animated_images.insert(el)
+        } else {
+            self.top_layer.animated_images.remove(&el)
+        };
+        if changed {
+            self.bump();
+            if let Ok(idx) = self.check(el) {
+                self.note(crate::dom::Change::State(idx));
+            }
+        }
+    }
+
+    pub(crate) fn is_animated_image_idx(&self, idx: u32) -> bool {
+        !self.top_layer.animated_images.is_empty() && self.top_layer.animated_images.contains(&self.id_of(idx))
     }
 
     /// The target `invoker` has interest in.

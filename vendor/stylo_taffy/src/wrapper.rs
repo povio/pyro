@@ -904,6 +904,18 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
         };
         self.layout_wm().logical_clear(clear)
     }
+
+    #[cfg(feature = "floats")]
+    #[inline]
+    fn wrap_flow(&self) -> taffy::WrapFlow {
+        convert::wrap_flow(self.style.get_box().wrap_flow)
+    }
+
+    #[cfg(feature = "floats")]
+    #[inline]
+    fn wrap_through(&self) -> taffy::WrapThrough {
+        convert::wrap_through(self.style.get_box().wrap_through)
+    }
 }
 
 // FlexboxContainerStyle impl

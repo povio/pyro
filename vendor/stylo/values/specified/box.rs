@@ -2258,6 +2258,63 @@ pub enum Clear {
     InlineEnd,
 }
 
+/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum WrapFlow {
+    Auto,
+    Both,
+    Start,
+    End,
+    Minimum,
+    Maximum,
+    Clear,
+}
+
+/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-through
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum WrapThrough {
+    Wrap,
+    None,
+}
+
 /// https://drafts.csswg.org/css-ui/#propdef-resize
 #[allow(missing_docs)]
 #[derive(

@@ -2323,6 +2323,21 @@ impl StyleEngine {
         self.inline_declared_value(dom, el, name).map(|(value, _)| value)
     }
 
+    /// Returns `(is_display_none, image_animation)` for `el`, where `image_animation` is
+    /// `0 = normal | running`, `1 = paused`, `2 = stopped`.
+    pub fn image_animation_state(&self, dom: &Dom, el: NodeId) -> Option<(bool, u8)> {
+        use style::computed_values::display::T as D;
+        use style::values::computed::ImageAnimation as IA;
+        let style = self.stylo_style(dom, el)?;
+        let hidden = style.get_box().display == D::None;
+        let anim = match style.get_inherited_box().image_animation {
+            IA::Normal | IA::Running => 0,
+            IA::Paused => 1,
+            IA::Stopped => 2,
+        };
+        Some((hidden, anim))
+    }
+
     /// customPropertyValue (StyleManager.zig:1920-1957): the value of `--x`
     /// on `el` or its nearest flat-tree ancestor declaring it, as written.
     pub fn custom_property_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {

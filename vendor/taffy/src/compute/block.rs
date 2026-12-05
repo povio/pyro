@@ -315,6 +315,9 @@ impl BlockContext<'_> {
 
     /// Search a space suitable for laying out non-floated content of the given height into
     pub fn find_content_slot(&self, min_y: f32, height: f32, clear: Clear, after: Option<usize>) -> ContentSlot {
+        if self.has_exclusions() {
+            return self.find_content_slot_after_x(min_y, height, clear, after, None);
+        }
         let mut slot = self.bfc.float_context.find_content_slot(
             min_y + self.y_offset,
             height,
@@ -325,6 +328,104 @@ impl BlockContext<'_> {
         slot.y -= self.y_offset;
         slot.x -= self.insets.left;
         slot
+    }
+
+    /// Whether the BFC has any CSS exclusions (`wrap-flow != auto`).
+    #[inline(always)]
+    pub fn has_exclusions(&self) -> bool {
+        self.bfc.float_context.has_exclusions()
+    }
+
+    /// Register a CSS exclusion box in this block's border-box coordinates.
+    pub fn add_exclusion(
+        &mut self,
+        left: f32,
+        right: f32,
+        top: f32,
+        bottom: f32,
+        wrap_flow: crate::style::WrapFlow,
+        is_rtl: bool,
+    ) {
+        self.bfc.float_context.add_exclusion(super::float::ExclusionRect {
+            left: left + self.insets.left,
+            right: right + self.insets.left,
+            top: top + self.y_offset,
+            bottom: bottom + self.y_offset,
+            wrap_flow,
+            is_rtl,
+        });
+    }
+
+    /// Search for a content slot at or below `min_y` whose x-start is at least `min_x` (if given),
+    /// accounting for both floats and CSS exclusions.
+    pub fn find_content_slot_after_x(
+        &self,
+        min_y: f32,
+        height: f32,
+        clear: Clear,
+        after: Option<usize>,
+        mut min_x: Option<f32>,
+    ) -> ContentSlot {
+        let mut y = min_y;
+        for _ in 0..64 {
+            let mut slot = self.bfc.float_context.find_content_slot(
+                y + self.y_offset,
+                height,
+                self.content_box_insets,
+                clear,
+                after,
+            );
+            slot.y -= self.y_offset;
+            slot.x -= self.insets.left;
+            if !self.has_exclusions() {
+                return slot;
+            }
+            let left_bound = slot.x + self.insets.left;
+            let right_bound = left_bound + slot.width;
+            let abs_y = slot.y + self.y_offset;
+            let slots = self.bfc.float_context.exclusion_slots(abs_y, height, left_bound, right_bound);
+            if let Some((abs_x, w)) = slots.into_iter().find(|&(ax, w)| {
+                let lx = ax - self.insets.left;
+                w > 0.0 && min_x.is_none_or(|mx| lx >= mx - 0.01)
+            }) {
+                let ex_end = self
+                    .bfc
+                    .float_context
+                    .next_exclusion_end_y(abs_y, height)
+                    .map_or(f32::INFINITY, |b| b - self.y_offset - slot.y);
+                return ContentSlot {
+                    segment_id: Some(slot.segment_id.unwrap_or(0)),
+                    x: abs_x - self.insets.left,
+                    y: slot.y,
+                    width: w,
+                    height: slot.height.min(ex_end.max(0.0)),
+                };
+            }
+            let next_ex = self
+                .bfc
+                .float_context
+                .next_exclusion_end_y(abs_y, height)
+                .map(|b| b - self.y_offset);
+            let next_float = if slot.height.is_finite() { Some(slot.y + slot.height) } else { None };
+            let next_y = match (next_ex, next_float) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return slot,
+            };
+            if next_y <= y {
+                return slot;
+            }
+            y = next_y;
+            min_x = None;
+        }
+        ContentSlot {
+            segment_id: None,
+            x: self.content_box_insets.left - self.insets.left,
+            y,
+            width: 0.0,
+            height: f32::INFINITY,
+        }
     }
 
     /// Search for a space suitable for laying out a box that establishes an independent
@@ -448,6 +549,9 @@ struct BlockItem {
     #[cfg(feature = "float_layout")]
     /// The `clear` style of the node
     clear: Clear,
+    #[cfg(feature = "float_layout")]
+    /// The `wrap-flow` style of the node
+    wrap_flow: crate::style::WrapFlow,
 
     /// The size style of this item. Used to detect and resolve sizing keywords
     /// (`min-content`, `max-content`, `fit-content`, `fit-content(...)`, and `stretch`).
@@ -1640,6 +1744,8 @@ fn generate_item_list(
                         (a, _) => a,
                     }
                 },
+                #[cfg(feature = "float_layout")]
+                wrap_flow: child_style.wrap_flow(),
                 size_style: child_style.size(),
                 // pyro: a height the aspect ratio gives is the item's own layout's to settle
                 // (its content can make it taller): it is not handed down as known.
@@ -2292,7 +2398,56 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     let mut has_in_flow_box = false;
 
     #[cfg(feature = "float_layout")]
-    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset);
+    {
+        let cb_w = (container_outer_width - resolved_border.horizontal_axis_sum()).max(0.0);
+        let cb_h = container_percentage_resolution_height;
+        for item in items.iter() {
+            if item.position.is_out_of_flow() && item.wrap_flow != crate::style::WrapFlow::Auto {
+                let inset_left = item.inset.left.maybe_resolve(Some(cb_w), |val, basis| tree.calc(val, basis));
+                let inset_right = item.inset.right.maybe_resolve(Some(cb_w), |val, basis| tree.calc(val, basis));
+                let inset_top = item.inset.top.maybe_resolve(cb_h, |val, basis| tree.calc(val, basis));
+                let inset_bottom = item.inset.bottom.maybe_resolve(cb_h, |val, basis| tree.calc(val, basis));
+                let margin = item.margin.map(|m| m.maybe_resolve(Some(cb_w), |val, basis| tree.calc(val, basis)).unwrap_or(0.0));
+                let width = item.size.width.or_else(|| {
+                    match (inset_left, inset_right) {
+                        (Some(l), Some(r)) => Some((cb_w - l - r - margin.left - margin.right).max(0.0)),
+                        _ => None,
+                    }
+                });
+                let height = item.size.height.or_else(|| {
+                    match (inset_top, inset_bottom, cb_h) {
+                        (Some(t), Some(b), Some(h)) => Some((h - t - b - margin.top - margin.bottom).max(0.0)),
+                        _ => None,
+                    }
+                });
+                if let (Some(w), Some(h)) = (width, height) {
+                    let left = resolved_border.left
+                        + inset_left
+                            .or_else(|| inset_right.map(|r| cb_w - r - w - margin.left - margin.right))
+                            .unwrap_or(resolved_content_box_inset.left - resolved_border.left);
+                    let top = resolved_border.top
+                        + inset_top
+                            .or_else(|| match (inset_bottom, cb_h) {
+                                (Some(b), Some(ch)) => Some(ch - b - h - margin.top - margin.bottom),
+                                _ => None,
+                            })
+                            .unwrap_or(resolved_content_box_inset.top - resolved_border.top)
+                        - resolved_content_box_inset.top;
+                    block_ctx.add_exclusion(
+                        left,
+                        left + w + margin.left + margin.right,
+                        top,
+                        top + h + margin.top + margin.bottom,
+                        item.wrap_flow,
+                        direction == Direction::Rtl,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "float_layout")]
+    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset) || block_ctx.has_exclusions();
     #[cfg(not(feature = "float_layout"))]
     let has_active_floats = false;
 

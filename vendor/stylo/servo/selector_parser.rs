@@ -770,6 +770,9 @@ pub const GRANTED: ElementState = ElementState::SEEKING;
 /// pyro: the element state `:xr-overlay` matches (WebXR DOM Overlays Module).
 pub const XR_OVERLAY: ElementState = ElementState::MUTED;
 
+/// pyro: the element state `:animated-image` matches (CSS Image Animation 1).
+pub const ANIMATED_IMAGE: ElementState = ElementState::FULLSCREEN_KEYBOARD_LOCK;
+
 // pyro: `:active-view-transition` and `:active-view-transition-type()` (css-view-transitions-2): the
 // scope root (the document element, or the element of an element-scoped transition) while its view
 // transition is active. A Gecko-only bit Servo never sets stands for the state; the types the
@@ -886,6 +889,7 @@ pub enum NonTSPseudoClass {
     UserValid,
     Valid,
     Visited,
+    AnimatedImage,
 }
 
 impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
@@ -1037,6 +1041,7 @@ impl ToCss for NonTSPseudoClass {
             Self::UserValid => ":user-valid",
             Self::Valid => ":valid",
             Self::Visited => ":visited",
+            Self::AnimatedImage => ":animated-image",
             Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
         })
     }
@@ -1081,6 +1086,7 @@ impl NonTSPseudoClass {
             Self::InterestTarget => INTEREST_TARGET,
             Self::Granted => GRANTED,
             Self::XrOverlay => XR_OVERLAY,
+            Self::AnimatedImage => ANIMATED_IMAGE,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -1226,6 +1232,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "interest-target" => NonTSPseudoClass::InterestTarget,
             "granted" => NonTSPseudoClass::Granted,
             "xr-overlay" => NonTSPseudoClass::XrOverlay,
+            "animated-image" => NonTSPseudoClass::AnimatedImage,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,

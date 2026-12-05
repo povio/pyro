@@ -20,6 +20,7 @@ use style_traits::{CssWriter, ToCss};
 pub use crate::values::specified::box_::{
     AlignmentBaseline, Appearance, BackfaceVisibility, BaselineSource, BoxAlign, BoxCollapse,
     BoxDirection, BoxOrient, BoxPack, BreakBetween, BreakWithin, Clear, Contain, ContainerName,
+    WrapFlow, WrapThrough,
     ContainerType, ContentVisibility, DirectionProperty, Display, DominantBaseline, Float,
     ImageOrientation, InterpolateSize, Isolation, ReadingFlow, Speak, MarginTrim, Orient, Overflow, OverflowAnchor, OverscrollBehavior, ViewTransitionGroup, ViewTransitionScope,
     PositionProperty, ScrollAxisLock, ScrollBehavior, ScrollInitialTarget, ScrollMarkerGroup, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop,

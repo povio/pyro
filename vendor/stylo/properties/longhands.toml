@@ -1356,6 +1356,24 @@ spec = "https://drafts.csswg.org/css-image-animation-1/#image-animation"
 animation_type = "discrete"
 affects = "paint"
 
+[wrap-flow]
+type = "WrapFlow"
+initial = "computed::WrapFlow::Auto"
+struct = "box"
+engine = "servo"
+spec = "https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow"
+animation_type = "discrete"
+affects = "layout"
+
+[wrap-through]
+type = "WrapThrough"
+initial = "computed::WrapThrough::Wrap"
+struct = "box"
+engine = "servo"
+spec = "https://drafts.csswg.org/css-exclusions/#propdef-wrap-through"
+animation_type = "discrete"
+affects = "layout"
+
 [-moz-image-decoding]
 type = "ImageDecoding"
 initial = "specified::ImageDecoding::Auto"

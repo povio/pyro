@@ -1454,6 +1454,7 @@ impl Dom {
                 || self.is_interest_target_idx(n)
                 || self.is_granted_idx(n)
                 || self.is_xr_overlay_idx(n)
+                || self.is_animated_image_idx(n)
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1511,6 +1512,7 @@ impl Dom {
             (InterestTarget, "interest-target"),
             (Granted, "granted"),
             (XrOverlay, "xr-overlay"),
+            (AnimatedImage, "animated-image"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),

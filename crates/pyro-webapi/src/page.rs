@@ -508,8 +508,10 @@ pub struct PageDom {
     /// A 2D context, `OffscreenCanvas` or `createImageBitmap` was used:
     /// image bytes are worth keeping ([`PageDom::wants_image_bytes`]).
     pub(crate) canvas_used: Cell<bool>,
-    /// Per-element `image-animation` timeline: `(accumulated_ms, running_since_ms)`.
-    pub(crate) image_anim_state: RefCell<FxHashMap<NodeId, (f64, Option<f64>)>>,
+    /// Per-element `image-animation` timeline: `(accumulated_ms, running_since_ms, last_state)`.
+    /// `last_state`: `0 = normal/running`, `1 = paused`, `2 = stopped`, `3 = hidden (display: none)`.
+    pub(crate) image_anim_state: RefCell<FxHashMap<NodeId, (f64, Option<f64>, u8)>>,
+    pub(crate) image_anim_dom_version: Cell<u64>,
     /// HTMLMediaElement state of the elements script or a load touched.
     pub(crate) media: crate::media::MediaElements,
     /// The last mouse input's position and state, for boundary events when
@@ -1528,6 +1530,7 @@ impl PageDom {
             canvas_commits: RefCell::new(Vec::new()),
             canvas_used: Cell::new(false),
             image_anim_state: RefCell::new(FxHashMap::default()),
+            image_anim_dom_version: Cell::new(u64::MAX),
             media: Default::default(),
             pointer: RefCell::new(None),
             hover_update_queued: Cell::new(false),
@@ -3740,30 +3743,129 @@ impl PageDom {
     /// its animated image timeline accurately.
     pub(crate) fn note_image_animation(&self, node: NodeId, value: &str) {
         let now = self.document_now_ms();
-        let mut map = self.image_anim_state.borrow_mut();
-        let entry = map.entry(node).or_insert((0.0, None));
-        if value.eq_ignore_ascii_case("running") || value.eq_ignore_ascii_case("normal") {
-            if entry.1.is_none() {
-                entry.1 = Some(now);
-            }
+        let next = if value.eq_ignore_ascii_case("running") || value.eq_ignore_ascii_case("normal") {
+            0u8
         } else if value.eq_ignore_ascii_case("paused") {
-            if let Some(start) = entry.1.take() {
-                entry.0 += (now - start).max(0.0);
-            }
+            1u8
         } else if value.eq_ignore_ascii_case("stopped") {
-            entry.0 = 0.0;
-            entry.1 = None;
+            2u8
+        } else {
+            return;
+        };
+        let mut map = self.image_anim_state.borrow_mut();
+        let entry = map.entry(node).or_insert((0.0, None, 0));
+        match next {
+            0 => {
+                if entry.1.is_none() {
+                    entry.1 = Some(now);
+                }
+                entry.2 = 0;
+            }
+            1 => {
+                if let Some(start) = entry.1.take() {
+                    entry.0 += (now - start).max(0.0);
+                } else if entry.2 == 0 {
+                    // Was `normal`/`running` on the document clock since `0.0`.
+                    entry.0 = now;
+                }
+                entry.2 = 1;
+            }
+            _ => {
+                entry.0 = 0.0;
+                entry.1 = None;
+                entry.2 = 2;
+            }
+        }
+    }
+
+    /// Syncs `image_anim_state` with current computed `display` and `image-animation` styles
+    /// for all `<img>` / `<video>` elements and any already-tracked elements.
+    pub fn sync_image_animations(&self) {
+        let Ok(dom) = self.dom.try_borrow() else { return };
+        let ver = dom.version();
+        if ver == self.image_anim_dom_version.get() {
+            return;
+        }
+        let Some(layout) = self.try_layout() else { return };
+        self.image_anim_dom_version.set(ver);
+        let now = self.document_now_ms();
+        let style = layout.style();
+
+        let mut targets: Vec<NodeId> = Vec::new();
+        if let Ok(Some(root)) = dom.document_element(self.document.get()) {
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                if let Ok(el) = dom.element(id) {
+                    if el.is_html() && matches!(&*el.name.local, "img" | "video") {
+                        targets.push(id);
+                    }
+                }
+                if let Ok(children) = dom.children(id) {
+                    stack.extend(children);
+                }
+            }
+        }
+        {
+            let map = self.image_anim_state.borrow();
+            for &id in map.keys() {
+                if !targets.contains(&id) {
+                    targets.push(id);
+                }
+            }
+        }
+
+        let mut map = self.image_anim_state.borrow_mut();
+        for id in targets {
+            let connected = dom.is_connected(id).unwrap_or(false);
+            let (hidden, anim) = if connected {
+                style.image_animation_state(&dom, id).unwrap_or((true, 0))
+            } else {
+                (true, 0)
+            };
+            let next_state = if hidden { 3 } else { anim };
+            let entry = map.entry(id).or_insert_with(|| {
+                if next_state == 0 {
+                    (0.0, Some(0.0), 0)
+                } else {
+                    (0.0, None, next_state)
+                }
+            });
+            if entry.2 == next_state {
+                continue;
+            }
+            match next_state {
+                0 => {
+                    // Transitioned to normal/running.
+                    if entry.1.is_none() {
+                        entry.1 = Some(now);
+                    }
+                }
+                1 => {
+                    // Transitioned to paused.
+                    if let Some(start) = entry.1.take() {
+                        entry.0 += (now - start).max(0.0);
+                    }
+                }
+                2 | 3 => {
+                    // Stopped or display: none resets the animation timeline.
+                    entry.0 = 0.0;
+                    entry.1 = None;
+                }
+                _ => {}
+            }
+            entry.2 = next_state;
         }
     }
 
     /// Current elapsed animated-image time in milliseconds for each element with tracked
     /// `image-animation` transitions.
     pub fn image_anim_times(&self) -> Vec<(NodeId, f64)> {
+        self.sync_image_animations();
         let now = self.document_now_ms();
         self.image_anim_state
             .borrow()
             .iter()
-            .map(|(&node, &(acc, since))| {
+            .map(|(&node, &(acc, since, _))| {
                 let elapsed = acc + since.map_or(0.0, |s| (now - s).max(0.0));
                 (node, elapsed)
             })

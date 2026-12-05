@@ -559,6 +559,9 @@ impl PartialEq for PageRasters {
 }
 
 impl Reservation {
+    pub(crate) fn reserve_more(&self, size: usize) -> ImageResult<Reservation> {
+        PageRasters { used: self.0.clone(), ..Default::default() }.reserve(size)
+    }
     pub fn belongs_to(&self, page: &PageRasters) -> bool { Arc::ptr_eq(&self.0, &page.used) }
     pub fn grow_to(&mut self, page: &PageRasters, size: usize) -> ImageResult<()> {
         if !self.belongs_to(page) { return Err(limit()); }
@@ -707,6 +710,23 @@ impl PageRasters {
     }
 }
 
+/// Returns `true` when `bytes` is a multi-frame animated raster image (GIF, APNG, or WebP).
+pub fn is_animated_image(bytes: &[u8]) -> bool {
+    if gif::is_animated(bytes) {
+        return true;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && apng::is_apng(bytes) {
+        return true;
+    }
+    if bytes.len() >= 21 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" && &bytes[12..16] == b"VP8X" {
+        return (bytes[20] & 0x02) != 0;
+    }
+    if jxl::is_animated_jxl(bytes) {
+        return true;
+    }
+    false
+}
+
 struct Demand {
     size: usize,
     scratch_size: usize,
@@ -771,13 +791,22 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
+    if format == RasterFormat::Jxl {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = jxl::decode_animated_jxl(bytes, &mut charge_slot) {
+            return Ok(raster);
+        }
+    }
     let charge = charge_slot.ok_or_else(limit)?;
     let available = charge.1;
     let mut source = None;
+    let mut already_oriented = false;
     let (mut image, profile, orientation) = if format == RasterFormat::Jxl {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        let (width, height, exif_orientation, rgba) = jxl::decode_jxl_rgba(bytes, available)?;
+        let (width, height, exif_orientation, oriented, rgba) = jxl::decode_jxl_rgba(bytes, available)?;
+        already_oriented = oriented;
         if rgba_bytes(width.into(), height.into())? != available {
             return Err(limit());
         }
@@ -842,7 +871,9 @@ fn decode_reserved(
     } else {
         (1.0, 1.0)
     };
-    image.apply_orientation(orientation);
+    if !already_oriented {
+        image.apply_orientation(orientation);
+    }
     let (width, height) = (image.width(), image.height());
     let pixels = if let Some(profile) = profile.as_deref() {
         let converted16 = matches!(

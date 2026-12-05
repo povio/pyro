@@ -14,6 +14,8 @@
 use image::ImageError;
 use image::ImageResult;
 
+use crate::{Raster, Reservation};
+
 /// Bare JPEG XL codestream signature (`0xFF 0x0A`).
 const JXL_CODESTREAM_SIG: [u8; 2] = [0xff, 0x0a];
 
@@ -51,26 +53,65 @@ pub fn jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (dims.0 > 0 && dims.1 > 0).then_some(dims)
 }
 
-#[cfg(target_os = "macos")]
 pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
-    macos::geometry(bytes)
+    #[cfg(target_os = "macos")]
+    {
+        return macos::geometry(bytes).or_else(|err| {
+            if is_jxl(bytes) {
+                oxide::geometry(bytes)
+            } else {
+                Err(err)
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if is_jxl(bytes) {
+            return oxide::geometry(bytes);
+        }
+        Err(unsupported())
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
-    let _ = bytes;
-    Err(unsupported())
+pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, bool, Vec<u8>)> {
+    #[cfg(target_os = "macos")]
+    {
+        if is_jxl(bytes) && oxide::prefer_oxide_on_macos(bytes) {
+            let (w, h, o, rgba) = oxide::decode_rgba(bytes, max_alloc)?;
+            return Ok((w, h, o, true, rgba));
+        }
+        return match macos::decode_rgba(bytes, max_alloc) {
+            Ok((w, h, o, rgba)) => Ok((w, h, o, false, rgba)),
+            Err(_err) if is_jxl(bytes) => {
+                let (w, h, o, rgba) = oxide::decode_rgba(bytes, max_alloc)?;
+                Ok((w, h, o, true, rgba))
+            }
+            Err(err) => Err(err),
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if is_jxl(bytes) {
+            let (w, h, o, rgba) = oxide::decode_rgba(bytes, max_alloc)?;
+            return Ok((w, h, o, true, rgba));
+        }
+        let _ = max_alloc;
+        Err(unsupported())
+    }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
-    macos::decode_rgba(bytes, max_alloc)
+pub(crate) fn is_animated_jxl(bytes: &[u8]) -> bool {
+    is_jxl(bytes) && oxide::is_animated(bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
-    let _ = (bytes, max_alloc);
-    Err(unsupported())
+pub(crate) fn decode_animated_jxl(
+    bytes: &[u8],
+    charge_slot: &mut Option<Reservation>,
+) -> ImageResult<Option<Raster>> {
+    if !is_jxl(bytes) {
+        return Ok(None);
+    }
+    oxide::decode_animated(bytes, charge_slot)
 }
 
 #[cfg(target_os = "macos")]
@@ -579,5 +620,304 @@ mod macos {
             out_frames.push((rgba, delay_ms));
         }
         Some((canvas_w, canvas_h, out_frames))
+    }
+}
+
+mod oxide {
+    use std::sync::Arc;
+
+    use image::{ImageError, ImageResult};
+    use jxl_oxide::{EnumColourEncoding, InitializeResult, JxlImage, Moxcms, Render, RenderingIntent};
+    use linebender_resource_handle::Blob;
+
+    use crate::apng::{AnimatedFrame, AnimatedRaster};
+    use crate::{Pixels, Raster, Reservation, capture, limit, rgba_bytes};
+
+    const MAX_JXL_FRAMES: usize = 512;
+
+    fn decode_err(msg: String) -> ImageError {
+        ImageError::Decoding(image::error::DecodingError::new(
+            image::error::ImageFormatHint::Name("JPEG XL".into()),
+            msg,
+        ))
+    }
+
+    fn open_jxl(bytes: &[u8]) -> ImageResult<JxlImage> {
+        let mut uninit = JxlImage::builder().build_uninit();
+        let mut rest = bytes;
+        let mut image = loop {
+            if !rest.is_empty() {
+                let consumed = uninit
+                    .feed_bytes(rest)
+                    .map_err(|e| decode_err(e.to_string()))?;
+                rest = &rest[consumed..];
+            }
+            match uninit.try_init().map_err(|e| decode_err(e.to_string()))? {
+                InitializeResult::NeedMoreData(next) => {
+                    if rest.is_empty() {
+                        return Err(decode_err("truncated JPEG XL header".into()));
+                    }
+                    uninit = next;
+                }
+                InitializeResult::Initialized(img) => break img,
+            }
+        };
+        if !rest.is_empty() {
+            let _ = image.feed_bytes(rest);
+        }
+        // Ignore unexpected EOF during finalize so truncated progressive streams can still render.
+        let _ = image.finalize();
+        image.set_cms(Moxcms);
+        image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+        Ok(image)
+    }
+
+    #[inline]
+    fn f32_to_u8(v: f32) -> u8 {
+        if !v.is_finite() || v <= 0.0 {
+            0
+        } else if v >= 1.0 {
+            255
+        } else {
+            (v * 255.0).round() as u8
+        }
+    }
+
+    fn alpha_associated(image: &JxlImage) -> bool {
+        image
+            .image_header()
+            .metadata
+            .ec_info
+            .iter()
+            .any(|ec| matches!(ec.ty, jxl_oxide::ExtraChannelType::Alpha { alpha_associated: true, .. }))
+    }
+
+    fn render_to_rgba(image: &JxlImage, render: &Render, max_alloc: usize) -> ImageResult<(u32, u32, Vec<u8>)> {
+        let mut stream = render.stream();
+        let w = stream.width();
+        let h = stream.height();
+        let channels = stream.channels() as usize;
+        if w == 0 || h == 0 || channels == 0 {
+            return Err(decode_err("JPEG XL decoded zero dimensions".into()));
+        }
+        let expected_rgba = rgba_bytes(w.into(), h.into())?;
+        if expected_rgba > max_alloc {
+            return Err(limit());
+        }
+        let sample_count = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(channels))
+            .ok_or_else(limit)?;
+        let mut fbuf = vec![0.0f32; sample_count];
+        stream.write_to_buffer(&mut fbuf);
+
+        let premul = alpha_associated(image);
+        let mut rgba = Vec::with_capacity(expected_rgba);
+        for px in fbuf.chunks_exact(channels) {
+            match channels {
+                1 => {
+                    let v = f32_to_u8(px[0]);
+                    rgba.extend_from_slice(&[v, v, v, 255]);
+                }
+                2 => {
+                    let a = px[1];
+                    if premul && a > 0.0 && a < 1.0 {
+                        let inv = 1.0 / a;
+                        let v = f32_to_u8(px[0] * inv);
+                        rgba.extend_from_slice(&[v, v, v, f32_to_u8(a)]);
+                    } else if premul && a <= 0.0 {
+                        rgba.extend_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        let v = f32_to_u8(px[0]);
+                        rgba.extend_from_slice(&[v, v, v, f32_to_u8(a)]);
+                    }
+                }
+                3 => {
+                    rgba.push(f32_to_u8(px[0]));
+                    rgba.push(f32_to_u8(px[1]));
+                    rgba.push(f32_to_u8(px[2]));
+                    rgba.push(255);
+                }
+                _ => {
+                    let a = px[3];
+                    if premul && a > 0.0 && a < 1.0 {
+                        let inv = 1.0 / a;
+                        rgba.push(f32_to_u8(px[0] * inv));
+                        rgba.push(f32_to_u8(px[1] * inv));
+                        rgba.push(f32_to_u8(px[2] * inv));
+                        rgba.push(f32_to_u8(a));
+                    } else if premul && a <= 0.0 {
+                        rgba.extend_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        rgba.push(f32_to_u8(px[0]));
+                        rgba.push(f32_to_u8(px[1]));
+                        rgba.push(f32_to_u8(px[2]));
+                        rgba.push(f32_to_u8(a));
+                    }
+                }
+            }
+        }
+        Ok((w, h, rgba))
+    }
+
+    pub(super) fn geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
+        let image = open_jxl(bytes)?;
+        let hdr = image.image_header();
+        let w = hdr.size.width;
+        let h = hdr.size.height;
+        if w == 0 || h == 0 {
+            return Err(decode_err("JPEG XL image has zero dimensions".into()));
+        }
+        rgba_bytes(w.into(), h.into())?;
+        let orientation = (hdr.metadata.orientation as u8).clamp(1, 8);
+        Ok((w, h, orientation))
+    }
+
+    pub(super) fn decode_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+        let mut image = open_jxl(bytes)?;
+        let orientation = (image.image_header().metadata.orientation as u8).clamp(1, 8);
+        let render = if image.num_loaded_keyframes() > 0 {
+            image
+                .render_frame(0)
+                .map_err(|e| decode_err(e.to_string()))?
+        } else {
+            image
+                .render_loading_frame()
+                .map_err(|e| decode_err(e.to_string()))?
+        };
+        let (w, h, rgba) = render_to_rgba(&image, &render, max_alloc)?;
+        if !capture::surface(w.into(), h.into(), 5) {
+            return Err(limit());
+        }
+        Ok((w, h, orientation, rgba))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prefer_oxide_on_macos(bytes: &[u8]) -> bool {
+        let mut uninit = JxlImage::builder().build_uninit();
+        let mut rest = bytes;
+        let image = loop {
+            if !rest.is_empty() {
+                let Ok(consumed) = uninit.feed_bytes(rest) else { return false };
+                rest = &rest[consumed..];
+            }
+            match uninit.try_init() {
+                Ok(InitializeResult::NeedMoreData(next)) => {
+                    if rest.is_empty() {
+                        return false;
+                    }
+                    uninit = next;
+                }
+                Ok(InitializeResult::Initialized(img)) => break img,
+                Err(_) => return false,
+            }
+        };
+        if image.pixel_format().is_grayscale() {
+            return true;
+        }
+        if let Some(icc) = image.original_icc() {
+            if let Ok(prof) = moxcms::ColorProfile::new_from_slice(icc) {
+                if prof.color_space == moxcms::DataColorSpace::Gray
+                    || prof.lut_a_to_b_perceptual.is_some()
+                    || prof.lut_a_to_b_colorimetric.is_some()
+                    || prof.lut_a_to_b_saturation.is_some()
+                {
+                    return true;
+                }
+                // Uncommon ICC profiles (e.g. non-standard primaries/TRC not named ProPhoto/DisplayP3/AdobeRGB/Rec2020/sRGB):
+                let desc = prof.description.as_ref().map(|d| format!("{d:?}").to_lowercase()).unwrap_or_default();
+                let known = desc.contains("srgb")
+                    || desc.contains("display p3")
+                    || desc.contains("p3")
+                    || desc.contains("adobe")
+                    || desc.contains("prophoto")
+                    || desc.contains("romm")
+                    || desc.contains("rec.2020")
+                    || desc.contains("2020");
+                if !known {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn is_animated(bytes: &[u8]) -> bool {
+        let Ok(image) = open_jxl(bytes) else { return false };
+        image.image_header().metadata.animation.is_some() && image.num_loaded_keyframes() > 1
+    }
+
+    pub(super) fn decode_animated(
+        bytes: &[u8],
+        charge_slot: &mut Option<Reservation>,
+    ) -> ImageResult<Option<Raster>> {
+        let image = open_jxl(bytes)?;
+        let Some(anim) = &image.image_header().metadata.animation else {
+            return Ok(None);
+        };
+        let count = image.num_loaded_keyframes().min(MAX_JXL_FRAMES);
+        if count < 2 {
+            return Ok(None);
+        }
+        let orientation = (image.image_header().metadata.orientation as u8).clamp(1, 8);
+        let w = image.width();
+        let h = image.height();
+        let frame_bytes = rgba_bytes(w.into(), h.into())?;
+        let tps_num = anim.tps_numerator.max(1) as u64;
+        let tps_den = anim.tps_denominator.max(1) as u64;
+        let num_plays = anim.num_loops;
+
+        let mut frames = Vec::with_capacity(count);
+        let mut total_duration_ms = 0u64;
+        let anchor_charge = charge_slot.take().ok_or_else(limit)?;
+        let mut raw_frames = Vec::with_capacity(count);
+
+        for idx in 0..count {
+            let render = image
+                .render_frame(idx)
+                .map_err(|e| decode_err(e.to_string()))?;
+            let (fw, fh, rgba) = render_to_rgba(&image, &render, frame_bytes)?;
+            if fw != w || fh != h {
+                continue;
+            }
+            let delay_ms = if render.duration() == 0 {
+                100
+            } else {
+                ((u64::from(render.duration()) * 1000 * tps_den) / tps_num).max(10) as u32
+            };
+            total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+            raw_frames.push((rgba, delay_ms));
+        }
+
+        if raw_frames.len() < 2 {
+            *charge_slot = Some(anchor_charge);
+            return Ok(None);
+        }
+
+        let mut extra_charges = Vec::with_capacity(raw_frames.len().saturating_sub(1));
+        for (rgba, _) in raw_frames.iter().skip(1) {
+            extra_charges.push(anchor_charge.reserve_more(rgba.capacity())?);
+        }
+        let mut iter = raw_frames.into_iter();
+        let (first_rgba, first_delay) = iter.next().unwrap();
+        let first_blob = Blob::new(Arc::new(Pixels(first_rgba, anchor_charge, Default::default())));
+        frames.push(AnimatedFrame { blob: first_blob.clone(), delay_ms: first_delay });
+        for ((rgba, delay_ms), extra) in iter.zip(extra_charges) {
+            let blob = Blob::new(Arc::new(Pixels(rgba, extra, Default::default())));
+            frames.push(AnimatedFrame { blob, delay_ms });
+        }
+
+        Ok(Some(Raster {
+            width: w,
+            height: h,
+            blob: first_blob,
+            orientation,
+            animation: Some(Arc::new(AnimatedRaster {
+                frames,
+                num_plays,
+                total_duration_ms,
+            })),
+            density: (1.0, 1.0),
+        }))
     }
 }

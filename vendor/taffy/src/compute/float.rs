@@ -27,6 +27,7 @@
 //! <https://www.w3.org/TR/CSS22/visuren.html#floats>
 
 use core::ops::{Index, IndexMut, Range};
+use crate::style::WrapFlow;
 
 use crate::{debug::debug_log, sys::Vec, AvailableSpace, Clear, Direction, FloatDirection, FloatInsets, Point, Size};
 
@@ -260,6 +261,17 @@ impl FloatFitter {
     }
 }
 
+/// CSS Exclusions: an exclusion box's margin rect in BFC coordinates and its `wrap-flow` mode.
+#[derive(Debug, Clone, Copy)]
+pub struct ExclusionRect {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub wrap_flow: WrapFlow,
+    pub is_rtl: bool,
+}
+
 /// A context for placing floated boxes
 #[derive(Debug, Clone)]
 pub struct FloatContext {
@@ -287,6 +299,8 @@ pub struct FloatContext {
     /// pyro: the bottom of the lowest initial letter (CSS Inline 3 § 7) on each side (left in
     /// slot 0, right in slot 1). See [`Self::place_initial_letter`].
     initial_letter_bottoms: [Option<f32>; 2],
+    /// CSS Exclusions (`wrap-flow != auto`) in BFC coordinates.
+    exclusions: Vec<ExclusionRect>,
     // Left hwm in slot 0. Right hwm in slot 1.
     // high_water_marks: [usize; 2],
     // left_float_high_water_mark: usize,
@@ -305,6 +319,7 @@ impl Default for FloatContext {
             clear_bottoms: [None, None],
             float_ceiling: None,
             initial_letter_bottoms: [None, None],
+            exclusions: Vec::new(),
         }
     }
 }
@@ -313,6 +328,102 @@ impl FloatContext {
     /// Create a new empty `FloatContext`
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// Whether the float context contains any CSS exclusions
+    #[inline(always)]
+    pub fn has_exclusions(&self) -> bool {
+        !self.exclusions.is_empty()
+    }
+
+    /// Add a CSS exclusion box in BFC coordinates
+    pub fn add_exclusion(&mut self, exclusion: ExclusionRect) {
+        if exclusion.wrap_flow != WrapFlow::Auto && exclusion.bottom > exclusion.top && exclusion.right > exclusion.left {
+            self.exclusions.push(exclusion);
+        }
+    }
+
+    /// Computes available `(x, width)` intervals inside `[left_bound, right_bound]` for `[y, y + height)`
+    /// after subtracting any CSS exclusions that overlap vertically.
+    pub fn exclusion_slots(&self, y: f32, height: f32, left_bound: f32, right_bound: f32) -> Vec<(f32, f32)> {
+        if right_bound <= left_bound {
+            return Vec::new();
+        }
+        let end_y = y + height.max(0.001);
+        let mut blocked: Vec<(f32, f32)> = Vec::new();
+        for ex in &self.exclusions {
+            if ex.bottom <= y || ex.top >= end_y {
+                continue;
+            }
+            let (b_left, b_right) = match ex.wrap_flow {
+                WrapFlow::Auto => continue,
+                WrapFlow::Both => (ex.left, ex.right),
+                WrapFlow::Start => {
+                    if ex.is_rtl {
+                        (left_bound, ex.right)
+                    } else {
+                        (ex.left, right_bound)
+                    }
+                }
+                WrapFlow::End => {
+                    if ex.is_rtl {
+                        (ex.left, right_bound)
+                    } else {
+                        (left_bound, ex.right)
+                    }
+                }
+                WrapFlow::Minimum => {
+                    let left_space = (ex.left - left_bound).max(0.0);
+                    let right_space = (right_bound - ex.right).max(0.0);
+                    if left_space < right_space {
+                        (left_bound, ex.right)
+                    } else {
+                        (ex.left, right_bound)
+                    }
+                }
+                WrapFlow::Maximum => {
+                    let left_space = (ex.left - left_bound).max(0.0);
+                    let right_space = (right_bound - ex.right).max(0.0);
+                    if left_space >= right_space {
+                        (left_bound, ex.right)
+                    } else {
+                        (ex.left, right_bound)
+                    }
+                }
+                WrapFlow::Clear => (left_bound, right_bound),
+            };
+            let cl = b_left.max(left_bound);
+            let cr = b_right.min(right_bound);
+            if cr > cl {
+                blocked.push((cl, cr));
+            }
+        }
+        if blocked.is_empty() {
+            return vec![(left_bound, right_bound - left_bound)];
+        }
+        blocked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut slots = Vec::new();
+        let mut cur = left_bound;
+        for (bl, br) in blocked {
+            if bl > cur {
+                slots.push((cur, bl - cur));
+            }
+            cur = cur.max(br);
+        }
+        if cur < right_bound {
+            slots.push((cur, right_bound - cur));
+        }
+        slots
+    }
+
+    /// Returns the earliest `bottom > y` among exclusions overlapping `[y, y + height.max(0.001))`.
+    pub fn next_exclusion_end_y(&self, y: f32, height: f32) -> Option<f32> {
+        let end_y = y + height.max(0.001);
+        self.exclusions
+            .iter()
+            .filter(|ex| ex.bottom > y && ex.top < end_y)
+            .map(|ex| ex.bottom)
+            .min_by(|a, b| a.total_cmp(b))
     }
 
     /// Whether the float context contains any floats

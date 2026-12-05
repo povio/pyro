@@ -1568,13 +1568,18 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
                 drop(used);
                 if resource.bytes.starts_with(&[255, 216]) {
                     let (width, height, orientation) = pyro_raster::jpeg_geometry(&resource.bytes).ok()?;
-                    if orientation != 1 {
+                    let (dx, dy) = pyro_raster::jpeg_exif_density(&resource.bytes);
+                    if orientation != 1 || dx != 1.0 || dy != 1.0 {
                         let stored = raw.is_some() && !resource.opaque;
                         let swapped = !stored && (5..=8).contains(&orientation);
-                        let (outer_width, outer_height) = if swapped { (height, width) } else { (width, height) };
+                        let (disp_w, disp_h) = if swapped { (height, width) } else { (width, height) };
+                        let (dx, dy) = if stored && (5..=8).contains(&orientation) { (dy, dx) } else { (dx, dy) };
+                        let (outer_width, outer_height) = (disp_w as f32 / dx, disp_h as f32 / dy);
                         let matrix = if stored { pyro_raster::unturn(orientation, width, height) } else { [1., 0., 0., 1., 0., 0.] };
                         let [a, b, c, d, x, y] = matrix;
-                        let wrapper = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{outer_width}" height="{outer_height}"><image href="resource" width="{width}" height="{height}" transform="matrix({a} {b} {c} {d} {x} {y})"/></svg>"#);
+                        let wrapper = format!(
+                            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{outer_width}" height="{outer_height}" viewBox="0 0 {disp_w} {disp_h}" preserveAspectRatio="none"><image href="resource" width="{width}" height="{height}" transform="matrix({a} {b} {c} {d} {x} {y})"/></svg>"#
+                        );
                         let inner = usvg::Options { image_href_resolver: usvg::ImageHrefResolver {
                             resolve_string: Box::new(|_, _| Some(usvg::ImageKind::JPEG(resource.bytes.clone()))), ..Default::default()
                         }, ..Default::default() };

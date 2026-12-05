@@ -104,6 +104,7 @@ pub(crate) fn pyro_state_bits(value: Option<&str>) -> ElementState {
             "interest-target" => style::selector_parser::INTEREST_TARGET,
             "granted" => style::selector_parser::GRANTED,
             "xr-overlay" => style::selector_parser::XR_OVERLAY,
+            "animated-image" => style::selector_parser::ANIMATED_IMAGE,
             // pyro: an element whose fullscreen flag is set (`:fullscreen`).
             "fullscreen" => ElementState::FULLSCREEN,
             // pyro: the video in Picture-in-Picture (`:picture-in-picture`).

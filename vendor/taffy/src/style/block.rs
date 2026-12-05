@@ -14,6 +14,13 @@ pub trait BlockContainerStyle: CoreStyle {
         (Dimension::auto(), Dimension::auto())
     }
 
+    /// Whether the container wraps around inherited exclusions (`wrap-through: wrap | none`).
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn wrap_through(&self) -> super::WrapThrough {
+        super::WrapThrough::Wrap
+    }
+
     /// Defines which row in the grid the item should start and end at
     #[inline(always)]
     fn text_align(&self) -> TextAlign {
@@ -163,6 +170,20 @@ pub trait BlockItemStyle: CoreStyle {
     #[inline(always)]
     fn clear(&self) -> super::Clear {
         super::Clear::None
+    }
+
+    /// CSS Exclusions `wrap-flow`
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn wrap_flow(&self) -> super::WrapFlow {
+        super::WrapFlow::Auto
+    }
+
+    /// CSS Exclusions `wrap-through`
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn wrap_through(&self) -> super::WrapThrough {
+        super::WrapThrough::Wrap
     }
 }
 

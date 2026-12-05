@@ -702,6 +702,8 @@ class Longhand(Property):
                 "BorderStyle",
                 "table::CaptionSide",
                 "Clear",
+                "WrapFlow",
+                "WrapThrough",
                 "Contain",
                 "ContentVisibility",
                 "ContainerType",
