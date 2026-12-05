@@ -2583,6 +2583,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 } else {
                     committed_y_offset + active_collapsible_margin_set.resolve()
                 };
+                let floored = tree.block_child_min_top(item.node_id).filter(|&floor| floor - item_non_auto_margin.top > y_offset_for_float);
+                let y_offset_for_float = floored.map_or(y_offset_for_float, |floor| floor - item_non_auto_margin.top);
+                let adjoins_unresolved_strut = adjoins_unresolved_strut && floored.is_none();
 
                 // pyro: a float with a `shape-outside` float area
                 let mut location = match tree.float_shape_bands(item.node_id, margin_box, item_non_auto_margin, container_inner_width) {

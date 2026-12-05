@@ -7664,8 +7664,14 @@ impl ElementCx<'_, '_> {
             let node = &tree[id];
             if let Some(style) = node.primary_styles() {
                 let box_style = style.get_box();
+                let effects = style.get_effects();
                 if box_style.position != style::computed_values::position::T::Static
                     || !box_style.transform.0.is_empty()
+                    || !effects.filter.0.is_empty()
+                    || !effects.backdrop_filter.0.is_empty()
+                    || box_style.will_change.bits.intersects(
+                        style::values::specified::box_::WillChangeBits::FIXPOS_CB_NON_SVG,
+                    )
                     || box_style.used_containment().intersects(
                         style::values::specified::box_::Contain::LAYOUT | style::values::specified::box_::Contain::PAINT,
                     )
@@ -8393,7 +8399,7 @@ impl ElementCx<'_, '_> {
             }
             let Some(node) = tree.get(id) else { break };
             // (Out of a multi-column container's strip the walk is not a sum of offsets.)
-            if node.column_fragments().is_some() {
+            if node.column_fragments().is_some_and(|c| c.fragments.len() > 1) {
                 if in_columns {
                     clips.reverse();
                     return clips;
@@ -8424,7 +8430,7 @@ impl ElementCx<'_, '_> {
                 }
                 clips.push((id, parent_style_transform.pre_translate(origin), clip));
             }
-            current = node.containing_block();
+            current = node.containing_block().or_else(|| node.layout_parent.get());
         }
         Vec::new()
     }
@@ -10323,6 +10329,44 @@ fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: O
     }
 }
 
+/// pyro: relative block offset baked into an OOF box by a `split_inline` containing block.
+fn split_inline_cb_relative_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
+    let node = &tree[id];
+    if !node.is_out_of_flow() {
+        return 0.0;
+    }
+    let Some(cb) = node.containing_block() else {
+        return 0.0;
+    };
+    let mut cur = node.parent;
+    let mut steps = 0;
+    while let Some(anc) = cur.filter(|&a| a != cb) {
+        steps += 1;
+        if steps > 64 {
+            break;
+        }
+        let anc_node = &tree[anc];
+        if anc_node.is_split_inline()
+            && anc_node.layout_parent.get() == Some(cb)
+            && anc_node.primary_styles().is_some_and(|s| {
+                let pos = s.clone_position();
+                let is_abs = node.primary_styles().is_some_and(|ns| {
+                    ns.clone_position() == style::computed_values::position::T::Absolute
+                });
+                if is_abs {
+                    pos != style::computed_values::position::T::Static
+                } else {
+                    s.get_box().transform.0.len() > 0 || !s.get_effects().filter.0.is_empty()
+                }
+            })
+        {
+            return relative_offset_block(tree, anc, vertical_rtl);
+        }
+        cur = anc_node.parent;
+    }
+    0.0
+}
+
 /// pyro: whether `id` has a post-fragmentation offset (`position: relative` or CSS `transform`).
 fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> bool {
     let node = &tree[id];
@@ -10330,6 +10374,7 @@ fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rt
         return true;
     }
     relative_offset_block(tree, id, vertical_rtl).abs() > 0.01
+        || split_inline_cb_relative_block(tree, id, vertical_rtl).abs() > 0.01
 }
 
 /// pyro: whether `root` (if `include_root`) or any paint descendant has a post-fragmentation offset.
@@ -10366,7 +10411,9 @@ pub(super) fn subtree_has_post_frag_offset(
 fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
     let vertical_rtl = vertical.then(|| tree[container].vertical_column_fragments().is_some_and(|(_, rtl)| rtl));
     let layout = |nid: NodeId| if vertical { tree[nid].unrounded_layout() } else { tree[nid].final_layout() };
-    let mut top = layout(id).location.y - relative_offset_block(tree, id, vertical_rtl);
+    let mut top = layout(id).location.y
+        - relative_offset_block(tree, id, vertical_rtl)
+        - split_inline_cb_relative_block(tree, id, vertical_rtl);
     let mut at = tree[id].layout_parent.get();
     let mut steps = 0;
     while let Some(parent) = at.filter(|&p| p != container) {

@@ -1015,12 +1015,45 @@ impl LayoutPassState<'_> {
         // are laid out (`split_inline_containing_block`).
         if self.nodes[dom_id].is_split_inline() {
             let claims = self.split_inline_claims(dom_id);
-            if (claims.absolute || claims.fixed)
-                && output.oof_candidates.iter().all(|candidate| {
-                    candidate.containing_block.is_none() && claims.for_position(candidate.position)
-                })
-            {
-                self.clear_hoisted_children(node_id);
+            if claims.absolute || claims.fixed {
+                let mut child_held = Vec::new();
+                let mut deferred = taffy::OofCandidates::new();
+                for &candidate in output.oof_candidates.take().as_slice() {
+                    let mut candidate = candidate;
+                    if candidate.containing_block.is_none()
+                        && let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position)
+                        && let Some(cb) = self.split_inline_containing_block(dom_id, span)
+                    {
+                        candidate.containing_block = Some(cb);
+                        child_held.push(candidate);
+                    } else if candidate.containing_block.is_none() && claims.for_position(candidate.position) {
+                        deferred.push(candidate);
+                    } else {
+                        child_held.push(candidate);
+                    }
+                }
+                if !child_held.is_empty()
+                    && let Some(area) = output.oof_positioning_area
+                {
+                    let direction = self.get_core_container_style(node_id).direction();
+                    let result = taffy::compute_oof_layout_for_area(
+                        self,
+                        node_id,
+                        &child_held,
+                        area,
+                        direction,
+                        taffy::ContainingBlockClaims::NONE,
+                    );
+                    self.add_hoisted_children(node_id, &result.hoisted);
+                    let mut unclaimed = result.unclaimed;
+                    deferred.append(&mut unclaimed);
+                } else {
+                    for c in child_held {
+                        deferred.push(c);
+                    }
+                    self.clear_hoisted_children(node_id);
+                }
+                output.oof_candidates = deferred;
                 return;
             }
         }

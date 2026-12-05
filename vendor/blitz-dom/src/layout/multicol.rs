@@ -1444,7 +1444,7 @@ impl LayoutPassState<'_> {
                     continue;
                 }
             }
-            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty() || !breaks.parallel_inline_items.is_empty()) {
+            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_floats.is_empty() || !breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty() || !breaks.parallel_inline_items.is_empty()) {
                 let run = breaks.fill(height, MAX_COLUMNS);
                 let mut changed = false;
                 for &(id, parent_top, top, bottom) in &breaks.parallel_floats {
@@ -2288,6 +2288,11 @@ impl LayoutPassState<'_> {
                     // end of the container's height, unbalanced (only content followed by a
                     // spanner is balanced; WPT css-multicol `no-balancing-after-column-span`).
                     limit.map_or(0.0, |height| (height - (row_top - content_top)).max(0.0))
+                } else if matches!(multicol.fill, ColumnFill::Auto) && part == spanners.len() && limit.is_none() && self.multicol_strip_depth == 0 {
+                    // pyro: `column-fill: auto` with unconstrained height fills sequentially, so
+                    // without a forced break all content stays in one column (WPT css-break
+                    // `widows-orphans-017`).
+                    (run_end - run_start).max(0.0)
                 } else {
                     // pyro: a run between or after spanners balances within what is left of a
                     // definite height (css-multicol-1 § 7.2: the columns after a spanner fit
@@ -2304,7 +2309,11 @@ impl LayoutPassState<'_> {
                 // balance` balances the last row (of at most `count` columns), that height its
                 // limit; an explicit `column-height` keeps every row at it.
                 let last_row = (rows - 1).saturating_mul(per_row.min(columns.len().max(1)));
-                let mut last_height = column_height;
+                let mut last_height = if matches!(multicol.fill, ColumnFill::Auto) && part == spanners.len() && limit.is_none() && self.multicol_strip_depth == 0 {
+                    columns.iter().map(|&(a, b)| b - a).fold(0.0f32, f32::max)
+                } else {
+                    column_height
+                };
                 if fixed_height.is_some()
                     && (multicol.height.is_none() || multicol.wrap)
                     && matches!(multicol.fill, ColumnFill::Balance)
@@ -3553,15 +3562,12 @@ impl BaseDocument {
             floats.get(index).is_none_or(|&(start, _)| start >= b - EPSILON)
         });
         found.gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
-<<<<<<< HEAD
         found.alignment_gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
-=======
         found.interior_gaps.retain(|&(a, b)| {
             let index = floats.partition_point(|&(_, end)| end <= a + EPSILON);
             floats.get(index).is_none_or(|&(start, _)| start >= b - EPSILON)
         });
         found.interior_gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
->>>>>>> 8f9a083e1 (fix(css-gaps): guard spanned grid row gaps in multicol breaks and extend multicol RuleBreak::None across spanners)
         // What overflows a box of a fixed height is content of the strip too.
         let end = end.max(found.bottom);
         found.trims.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3950,10 +3956,17 @@ impl BaseDocument {
                 found.whole.extend_from_slice(&lines);
             }
             if found.parallel { return; }
-            let (orphans, widows) = node.primary_styles().map_or((2, 2), |s| {
-                let text = s.get_inherited_text();
-                (text.orphans.0.max(1) as usize, text.widows.0.max(1) as usize)
-            });
+            let (orphans, widows) = node
+                .primary_styles()
+                .or_else(|| {
+                    node.parent
+                        .filter(|_| node.is_anonymous())
+                        .and_then(|p| self.nodes[p].primary_styles())
+                })
+                .map_or((2, 2), |s| {
+                    let text = s.get_inherited_text();
+                    (text.orphans.0.max(1) as usize, text.widows.0.max(1) as usize)
+                });
             let n = lines.len();
             // The anonymous blocks around an inline split by block-level content hold lines of one
             // inline formatting context with the block between them, a line of it too (Chromium's
@@ -4178,7 +4191,13 @@ impl BaseDocument {
                     found.strict.push(margin_box);
                     found.loose.push(margin_box);
                 } else if avoids_column_break_inside(&style) {
-                    found.strict.push((child_top - m_top, child_bottom + m_bot));
+                    if found.container != Some(parent)
+                        && top + node.unrounded_layout().size.height > child_top + EPSILON
+                    {
+                        found.parallel_floats.push((child_id, top, child_top, child_bottom));
+                    } else {
+                        found.strict.push((child_top - m_top, child_bottom + m_bot));
+                    }
                 } else if m_bot > EPSILON {
                     let leaf = child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
                         && !child.flags.is_inline_root();
@@ -4272,7 +4291,13 @@ impl BaseDocument {
                 if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON {
                     found.overflow_continuations.insert(child_id, child_top + layout.scrollable_overflow_rect.bottom());
                 }
-                self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
+                let is_parallel_float = style.clone_float() != Float::None
+                    && avoids_column_break_inside(&style)
+                    && found.container != Some(parent)
+                    && top + node.unrounded_layout().size.height > child_top + EPSILON;
+                if !is_parallel_float {
+                    self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
+                }
                 // pyro: not into a column spanner: it is a row of its own, and what overflows it
                 // is no content of the columns after it (WPT css-multicol
                 // `spanner-fragmentation-005`).
@@ -4322,7 +4347,13 @@ impl BaseDocument {
                     }
                 }
             } else if fragmentable_flex_or_grid(child, &style) {
-                self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
+                let is_parallel_float = style.clone_float() != Float::None
+                    && avoids_column_break_inside(&style)
+                    && found.container != Some(parent)
+                    && top + node.unrounded_layout().size.height > child_top + EPSILON;
+                if !is_parallel_float {
+                    self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
+                }
                 let clips_y = style.get_box().overflow_y == Overflow::Clip;
                 let clip_mark = clips_y.then(|| (
                     found.bottom,
