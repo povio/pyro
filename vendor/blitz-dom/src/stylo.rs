@@ -1555,15 +1555,7 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
-            NonTSPseudoClass::Heading(ref levels) => {
-                let Some(level) = self.heading_level() else {
-                    return false;
-                };
-                match levels {
-                    None => true,
-                    Some(list) => list.contains(&level),
-                }
-            }
+            NonTSPseudoClass::Heading(_) => false,
         }
     }
 
@@ -2360,50 +2352,6 @@ impl Node {
         } else {
             1
         })
-    }
-
-    /// pyro: effective HTML heading level (1..=9) for `:heading` / `:heading(...)`,
-    /// accumulating `headingoffset` up to the nearest `headingreset` ancestor.
-    fn heading_level(&self) -> Option<i32> {
-        let el = self.element_data()?;
-        if el.name.ns != ns!(html) {
-            return None;
-        }
-        let base: i32 = match &*el.name.local {
-            "h1" => 1,
-            "h2" => 2,
-            "h3" => 3,
-            "h4" => 4,
-            "h5" => 5,
-            "h6" => 6,
-            _ => return None,
-        };
-        let mut offset: i32 = 0;
-        let mut cur: Option<&Node> = Some(self);
-        while let Some(node) = cur {
-            if let Some(e) = node.element_data() {
-                if let Some(val) = e
-                    .attrs
-                    .iter()
-                    .find(|a| &*a.name.local == "headingoffset")
-                    .map(|a| &*a.value)
-                {
-                    if let Ok(n) = val
-                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
-                        .parse::<i32>()
-                    {
-                        if n >= 0 {
-                            offset = (offset + n.min(8)).min(8);
-                        }
-                    }
-                }
-                if e.attrs.iter().any(|a| &*a.name.local == "headingreset") {
-                    break;
-                }
-            }
-            cur = selectors::Element::parent_element(&node);
-        }
-        Some((base + offset).min(9))
     }
 
     /// The declaration blocks the element's legacy attributes map to, one

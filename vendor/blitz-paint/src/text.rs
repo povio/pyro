@@ -708,6 +708,7 @@ struct LineDecoration {
     /// pyro: how far a relatively positioned box (or one in such boxes of the root) moves its
     /// line with its text (device px).
     shift: Option<Vec2>,
+    closed: bool,
 }
 
 /// pyro: what a glyph run of the line being drawn is drawn with, found by the pass over the
@@ -2042,6 +2043,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             .collect();
 
         // pyro: the line's decorations, and what each of its glyph runs is drawn with.
+        let mut prev_ruby_base: Option<NodeId> = None;
         for glyph_run in &glyph_runs {
             let run = glyph_run.run();
             let font_size = run.font_size();
@@ -2262,6 +2264,14 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                         .is_some_and(|el| el.name.local == blitz_dom::local_name!("table"))
                 })
             }).flatten();
+            let cur_ruby_base = path_scratch.iter().rev().copied().find(|&id| {
+                doc.get_node(id).is_some_and(|n| {
+                    n.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("rb"))
+                        || n.primary_styles().is_some_and(|s| s.clone_display().is_pyro_ruby_base())
+                })
+            });
+            let ruby_base_changed = (prev_ruby_base.is_some() || cur_ruby_base.is_some()) && prev_ruby_base != cur_ruby_base;
+            prev_ruby_base = cur_ruby_base;
             let boxes = outer
                 .iter()
                 .filter(|_| quirks_table_pos.is_none() && highlight_decorations_only.is_none())
@@ -2294,9 +2304,19 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 } else {
                     clamped_spans.push((run_x0, run_x1));
                 }
-                let idx = match deco_boxes.iter().position(|d| d.node_id == node_id && d.selection == sel_layer) {
+                let idx = match deco_boxes.iter().position(|d| {
+                    d.node_id == node_id
+                        && d.selection == sel_layer
+                        && !d.closed
+                        && !(ruby_base_changed && run_x0 > d.max_x + 0.5)
+                }) {
                     Some(idx) => idx,
                     None => {
+                        for d in deco_boxes.iter_mut() {
+                            if d.node_id == node_id && d.selection == sel_layer {
+                                d.closed = true;
+                            }
+                        }
                         deco_boxes.push(LineDecoration {
                             node_id,
                             deco: deco.clone(),
@@ -2313,6 +2333,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                                 .then(|| relative_offset(node_id))
                                 .filter(|&(dx, dy)| dx != 0.0 || dy != 0.0)
                                 .map(|(dx, dy)| Vec2::new(f64::from(dx) * scale, f64::from(dy) * scale)),
+                            closed: false,
                         });
                         deco_boxes.len() - 1
                     }

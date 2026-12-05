@@ -3786,11 +3786,6 @@ impl PageDom {
         if ver == self.image_anim_dom_version.get() {
             return;
         }
-        let Some(layout) = self.try_layout() else { return };
-        self.image_anim_dom_version.set(ver);
-        let now = self.document_now_ms();
-        let style = layout.style();
-
         let mut targets: Vec<NodeId> = Vec::new();
         if let Ok(Some(root)) = dom.document_element(self.document.get()) {
             let mut stack = vec![root];
@@ -3813,6 +3808,14 @@ impl PageDom {
                 }
             }
         }
+        if targets.is_empty() {
+            self.image_anim_dom_version.set(ver);
+            return;
+        }
+        let Some(layout) = self.try_layout() else { return };
+        self.image_anim_dom_version.set(ver);
+        let now = self.document_now_ms();
+        let style = layout.style();
 
         let mut map = self.image_anim_state.borrow_mut();
         for id in targets {

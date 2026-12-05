@@ -2598,11 +2598,9 @@ fn build_inline_layout_with(
                                         Some(RubySiblingKind::ExplicitBase) => {
                                             annotations.flush_anon_base(builder);
                                             annotations.ruby_state.reset_segment();
-                                            annotations.open_anon_base_if_needed(builder);
                                             let text = text_transformer.transform(&data.content, parent_text_transform, builder);
                                             let text = text.replace(['\n', '\r'], " ");
                                             push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s));
-                                            annotations.flush_anon_base(builder);
                                             return;
                                         }
                                         None => return,

@@ -30720,7 +30720,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  }
  
  /// A decoration accumulated across the runs of a single line for one decorating box.
-@@ -237,15 +684,60 @@
+@@ -237,15 +684,61 @@
  struct LineDecoration {
      node_id: NodeId,
      deco: ResolvedDecoration,
@@ -30748,6 +30748,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    /// pyro: how far a relatively positioned box (or one in such boxes of the root) moves its
 +    /// line with its text (device px).
 +    shift: Option<Vec2>,
++    closed: bool,
  }
  
 +/// pyro: what a glyph run of the line being drawn is drawn with, found by the pass over the
@@ -30781,7 +30782,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Reusable scratch storage for drawing text across all inline formatting contexts in a
  /// document. The vectors are cleared between uses without releasing their allocations.
  #[derive(Default)]
-@@ -253,172 +745,612 @@
+@@ -253,172 +746,612 @@
      stack: Vec<DecorationStackEntry>,
      path_scratch: Vec<NodeId>,
      deco_boxes: Vec<LineDecoration>,
@@ -31163,7 +31164,6 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 -    // Draw innermost boxes first so ancestors' decorations paint on top, matching the
 -    // per-run drawing order this replaced (`stack.iter().rev()`).
 -    for acc in deco_boxes.iter().rev() {
--        let deco = &acc.deco;
 +/// pyro: `text-decoration-inset` of `deco` on a line where its box's runs are `width` long (device
 +/// px), as (left, right) device px. With `box-decoration-break: slice` the insets cut the box's
 +/// fragments laid side by side as one strip ([`DecorationSpan`]): the start inset from the start of
@@ -31530,7 +31530,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    // Chromium paints a text fragment's applied decorations (WPT
 +    // `text-shadow/decorations-multiple-zorder`).
 +    for acc in deco_boxes.iter() {
-+        let deco = &acc.deco;
+         let deco = &acc.deco;
 +        if !deco.line.intersects(wanted) {
 +            continue;
 +        }
@@ -31542,7 +31542,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
          // Prefer the decorating box's own font; fall back to the first run it covers.
          let geom = match (&acc.own, &acc.first) {
              (Some(own), _) => own.clone(),
-@@ -426,9 +1358,14 @@
+@@ -426,9 +1359,14 @@
                  let mut geom = first.clone();
                  // A descendant run's baseline may be shifted by `vertical-align`, but the
                  // decoration is positioned from the decorating box's own baseline. For the
@@ -31560,7 +31560,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
                  }
                  geom
              }
-@@ -442,160 +1379,533 @@
+@@ -442,160 +1380,533 @@
          let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
  
          // `text-decoration-inset` shortens (or, when negative, extends) the line from the
@@ -32221,7 +32221,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      stack.clear();
      path_scratch.clear();
      deco_boxes.clear();
-@@ -608,152 +1918,1103 @@
+@@ -608,152 +1919,1123 @@
      // for each run, only resolve styles for the nodes newly descended into (popping
      // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
      for line in lines {
@@ -32376,6 +32376,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            .collect();
 +
 +        // pyro: the line's decorations, and what each of its glyph runs is drawn with.
++        let mut prev_ruby_base: Option<NodeId> = None;
 +        for glyph_run in &glyph_runs {
 +            let run = glyph_run.run();
 +            let font_size = run.font_size();
@@ -32606,6 +32607,14 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +                        .is_some_and(|el| el.name.local == blitz_dom::local_name!("table"))
 +                })
 +            }).flatten();
++            let cur_ruby_base = path_scratch.iter().rev().copied().find(|&id| {
++                doc.get_node(id).is_some_and(|n| {
++                    n.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("rb"))
++                        || n.primary_styles().is_some_and(|s| s.clone_display().is_pyro_ruby_base())
++                })
++            });
++            let ruby_base_changed = (prev_ruby_base.is_some() || cur_ruby_base.is_some()) && prev_ruby_base != cur_ruby_base;
++            prev_ruby_base = cur_ruby_base;
 +            let boxes = outer
 +                .iter()
 +                .filter(|_| quirks_table_pos.is_none() && highlight_decorations_only.is_none())
@@ -32639,9 +32648,19 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 -                    kurbo::Vec2::default()
 +                    clamped_spans.push((run_x0, run_x1));
 +                }
-+                let idx = match deco_boxes.iter().position(|d| d.node_id == node_id && d.selection == sel_layer) {
++                let idx = match deco_boxes.iter().position(|d| {
++                    d.node_id == node_id
++                        && d.selection == sel_layer
++                        && !d.closed
++                        && !(ruby_base_changed && run_x0 > d.max_x + 0.5)
++                }) {
 +                    Some(idx) => idx,
 +                    None => {
++                        for d in deco_boxes.iter_mut() {
++                            if d.node_id == node_id && d.selection == sel_layer {
++                                d.closed = true;
++                            }
++                        }
 +                        deco_boxes.push(LineDecoration {
 +                            node_id,
 +                            deco: deco.clone(),
@@ -32658,6 +32677,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +                                .then(|| relative_offset(node_id))
 +                                .filter(|&(dx, dy)| dx != 0.0 || dy != 0.0)
 +                                .map(|(dx, dy)| Vec2::new(f64::from(dx) * scale, f64::from(dy) * scale)),
++                            closed: false,
 +                        });
 +                        deco_boxes.len() - 1
 +                    }
@@ -33436,7 +33456,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      selection_start: usize,
      selection_end: usize,
  ) {
-@@ -761,10 +3022,52 @@
+@@ -761,12 +3043,54 @@
      let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
      let selection = Selection::new(anchor, focus);
  
@@ -33473,8 +33493,8 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +        }
 +    }
 +    kurbo::Vec2::new(side, side)
-+}
-+
+ }
+ 
 +/// pyro: which of its coverage tables Skia uses for text of a color on macOS, 0 (black) to 3
 +/// (white). Skia halves the color there (Core Graphics goes from a gamma of 2 for black text
 +/// to 1 for white), keeps the top three bits of each channel, repeated down the byte, and takes
@@ -33488,10 +33508,12 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    };
 +    let luminance = (canonical(rgba.r) * 54 + canonical(rgba.g) * 183 + canonical(rgba.b) * 19) >> 8;
 +    (luminance >> 5).min(3) as usize
- }
- 
++}
++
  /// Approximates macOS font smoothing (stem dilation). CoreGraphics dilates each side by an amount
-@@ -804,3 +3107,384 @@
+ /// in device pixels that grows with the device ppem up to 0.3px (fitted to Safari's ink at 9-72px
+ /// and 1x-3x scale), and keeps dilating at large sizes, so there is no ppem cutoff. glifo applies
+@@ -804,3 +3128,384 @@
      }
      prev.1
  }
