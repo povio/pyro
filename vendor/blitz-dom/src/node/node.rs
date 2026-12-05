@@ -2526,9 +2526,6 @@ impl Node {
             if el.name.ns == markup5ever::ns!(svg) && &*el.name.local == "foreignObject" {
                 flags |= stylo_taffy::StyleFlags::SPAN_ABSOLUTE_CB | stylo_taffy::StyleFlags::SPAN_FIXED_CB;
             }
-            if let Some(inline_layout) = el.inline_layout_data.as_deref() {
-                flags |= inline_layout.span_cb_flags;
-            }
         }
         if self.flags.contains(NodeFlags::IS_SPLIT_INLINE) {
             flags |= stylo_taffy::StyleFlags::IS_SPLIT_INLINE;
@@ -3758,6 +3755,16 @@ impl Node {
                             y0 + inline_box.height,
                         );
                     }
+                }
+            }
+
+            if use_span_box && !layout.is_rtl() && line_metrics.collapsed_advance > 0.0 {
+                let content_end = line_metrics.offset + line_metrics.advance - line_metrics.collapsed_advance;
+                if let Some(ref mut rect) = line_rect
+                    && rect.right > content_end
+                    && rect.right - content_end <= line_metrics.collapsed_advance + 0.01
+                {
+                    rect.right = content_end.max(rect.left);
                 }
             }
 

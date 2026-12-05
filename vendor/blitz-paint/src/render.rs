@@ -941,8 +941,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             Vec2::ZERO
         } else {
             // From the box's unrounded place, so that a box laid out at 10.5 (painted at 11) and
-            // held 9.5 further is painted at 20.
-            let unrounded = node.unrounded_layout().location;
+            // held 9.5 further is painted at 20. (Physical, as `location` and `sticky` are.)
+            let unrounded = self.dom.physical_unrounded_layout(node.id).location;
             let snap = |offset: f64, unrounded: f32, rounded: f32| {
                 ((unrounded as f64 + offset) * self.scale).round() - rounded as f64 * self.scale
             };

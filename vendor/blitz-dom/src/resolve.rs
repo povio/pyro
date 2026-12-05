@@ -1731,9 +1731,13 @@ impl BaseDocument {
                 self.nodes[node_id].set_transform(scale as f32, &containing.context);
             }
             let node = &self.nodes[node_id];
-            let location = layout.location.map(|v| v as f64 * scale);
+            let scroll = node.anchor_scroll_offset();
+            let location = (
+                (layout.location.x as f64 + scroll.x) * scale,
+                (layout.location.y as f64 + scroll.y) * scale,
+            );
             let overflow = self.overflow_contribution(node_id, *node.scrollable_overflow(), layout.size, scale);
-            return place_overflow(node, (location.x, location.y), scale, overflow);
+            return place_overflow(node, location, scale, overflow);
         }
 
         // pyro: the SVG shape an `offset-path: url()` names, for `set_transform`.
@@ -2122,8 +2126,9 @@ impl BaseDocument {
         self.nodes[node_id].flags.set(NodeFlags::HAS_INK_OVERFLOW, has_ink_overflow);
         *self.nodes[node_id].layout_children.get_mut() = layout_children;
 
-        let scaled_x = layout.location.x as f64 * scale;
-        let scaled_y = layout.location.y as f64 * scale;
+        let scroll = self.nodes[node_id].anchor_scroll_offset();
+        let scaled_x = (layout.location.x as f64 + scroll.x) * scale;
+        let scaled_y = (layout.location.y as f64 + scroll.y) * scale;
 
         let contribution = self.overflow_contribution(node_id, overflow, layout.size, scale);
         place_overflow(&self.nodes[node_id], (scaled_x, scaled_y), scale, contribution)

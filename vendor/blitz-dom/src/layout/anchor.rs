@@ -532,9 +532,16 @@ impl BaseDocument {
         if let Some(skipper) = self.skipping_ancestor(id) && !self.is_inclusive_ancestor(skipper, node.id) {
             return None;
         }
+        #[derive(Clone)]
+        struct AnchorPiece {
+            point: taffy::Point<f32>,
+            extent: taffy::Size<f32>,
+            strip: taffy::Point<f32>,
+            matrix: Transform3D<f64>,
+            own_anchor_transform: Option<taffy::Point<f32>>,
+        }
         let mut cursor = id;
-        let mut point = taffy::Point::ZERO;
-        let mut extent = self.anchor_physical_size(anchor);
+        let mut pieces: Vec<AnchorPiece> = Vec::new();
         if anchor.is_split_inline() {
             let parent = anchor.layout_parent.get()?;
             let parent_node = &self.nodes[parent];
@@ -542,12 +549,13 @@ impl BaseDocument {
             let children = children.as_ref()?;
             let at = children.iter().position(|&c| c == id)?;
             let own = self.anchor_physical_layout(anchor, parent_node);
-            let mut rect = taffy::Rect {
-                left: own.location.x,
-                top: own.location.y,
-                right: own.location.x + own.size.width,
-                bottom: own.location.y + own.size.height,
-            };
+            pieces.push(AnchorPiece {
+                point: own.location,
+                extent: own.size,
+                strip: own.location,
+                matrix: Transform3D::identity(),
+                own_anchor_transform: None,
+            });
             let mut include_anon = |anon_id: crate::NodeId| {
                 let anon = &self.nodes[anon_id];
                 if !anon.is_anonymous() {
@@ -556,10 +564,14 @@ impl BaseDocument {
                 let anon_layout = self.anchor_physical_layout(anon, parent_node);
                 if let Some(fragments) = anchor.inline_anchor_fragment_boxes_in(anon, anon_layout.size) {
                     for f in fragments {
-                        rect.left = rect.left.min(anon_layout.location.x + f.left);
-                        rect.top = rect.top.min(anon_layout.location.y + f.top);
-                        rect.right = rect.right.max(anon_layout.location.x + f.right);
-                        rect.bottom = rect.bottom.max(anon_layout.location.y + f.bottom);
+                        let pt = taffy::Point { x: anon_layout.location.x + f.left, y: anon_layout.location.y + f.top };
+                        pieces.push(AnchorPiece {
+                            point: pt,
+                            extent: taffy::Size { width: f.right - f.left, height: f.bottom - f.top },
+                            strip: pt,
+                            matrix: Transform3D::identity(),
+                            own_anchor_transform: None,
+                        });
                     }
                 }
             };
@@ -569,39 +581,50 @@ impl BaseDocument {
             if let Some(&after) = children.get(at + 1) {
                 include_anon(after);
             }
-            point = taffy::Point { x: rect.left, y: rect.top };
-            extent = taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top };
             cursor = parent;
         } else if anchor.is_non_atomic_inline() {
             let inline_root = anchor.inline_root_ancestor()?;
             let root_phys = self.anchor_physical_size(inline_root);
             if let Some(fragments) = anchor.inline_anchor_fragment_boxes(root_phys) {
-                let Some(rect) = fragments.reduce(|a, b| taffy::Rect {
-                    left: a.left.min(b.left),
-                    right: a.right.max(b.right),
-                    top: a.top.min(b.top),
-                    bottom: a.bottom.max(b.bottom),
-                }) else {
+                for f in fragments {
+                    let pt = taffy::Point { x: f.left, y: f.top };
+                    pieces.push(AnchorPiece {
+                        point: pt,
+                        extent: taffy::Size { width: f.right - f.left, height: f.bottom - f.top },
+                        strip: pt,
+                        matrix: Transform3D::identity(),
+                        own_anchor_transform: None,
+                    });
+                }
+                if pieces.is_empty() {
                     return None;
-                };
-                point = taffy::Point { x: rect.left, y: rect.top };
-                extent = taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top };
+                }
                 cursor = inline_root.id;
             }
         }
-        let mut matrix = Transform3D::identity();
+        if pieces.is_empty() {
+            pieces.push(AnchorPiece {
+                point: taffy::Point::ZERO,
+                extent: self.anchor_physical_size(anchor),
+                strip: taffy::Point::ZERO,
+                matrix: Transform3D::identity(),
+                own_anchor_transform: None,
+            });
+        }
         if let Some(&(canvas_id, [a, b, c, d, e, f])) = self.canvas_drawn_transforms.get(&id) {
             if let Some(canvas) = self.nodes.get(canvas_id) {
                 let cl = canvas.unrounded_layout();
                 let cx = (cl.border.left + cl.padding.left) as f64;
                 let cy = (cl.border.top + cl.padding.top) as f64;
-                matrix = Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e + cx, f + cy, 0., 1.);
+                let m = Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e + cx, f + cy, 0., 1.);
+                for p in &mut pieces {
+                    p.matrix = m;
+                    p.point = taffy::Point::ZERO;
+                    p.strip = taffy::Point::ZERO;
+                }
                 cursor = canvas_id;
-                point = taffy::Point::ZERO;
             }
         }
-        let mut strip = point;
-        let mut own_anchor_transform: Option<taffy::Point<f32>> = None;
         for _ in 0..self.nodes.len() {
             if cursor == container.id || cursor == node.id {
                 break;
@@ -616,106 +639,131 @@ impl BaseDocument {
                 && let Some(style) = current.primary_styles() {
                 self.anchor_transform_users.borrow_mut().entry(cursor).or_insert_with(|| (style.clone(), Default::default())).1.insert(container.id);
             }
-            if current.has_transform_style() {
-                use crate::stylo_to_kurbo::{ResolvedTransform, resolve_transform_zoomed};
+            use crate::stylo_to_kurbo::{ResolvedTransform, resolve_transform_zoomed};
+            let own_transform = if current.has_transform_style() {
                 let style = current.primary_styles()?;
                 let box_style = style.get_box();
                 let reference = Node::layout_transform_reference_box(layout, box_style.transform_box);
-                match resolve_transform_zoomed(box_style, reference, style.effective_zoom.value()) {
-                    ResolvedTransform::Spatial(own) => matrix = matrix.then(&own),
-                    ResolvedTransform::Flat(Some(own)) => {
-                        if cursor == id && matrix == Transform3D::identity() {
-                            own_anchor_transform = Some(taffy::Point::ZERO);
+                Some(resolve_transform_zoomed(box_style, reference, style.effective_zoom.value()))
+            } else {
+                None
+            };
+            let parent_node = &self.nodes[parent];
+            let parent_perspective = parent_node.primary_styles().and_then(|style| {
+                let box_style = style.get_box();
+                if matches!(box_style.perspective, style::values::generics::box_::GenericPerspective::None) {
+                    return None;
+                }
+                let reference = Node::layout_transform_reference_box(parent_node.unrounded_layout(), box_style.transform_box);
+                crate::stylo_to_kurbo::resolve_perspective_matrix(box_style, reference)
+            });
+            let flatten = !parent_node.is_preserve_3d();
+            for p in &mut pieces {
+                match &own_transform {
+                    Some(ResolvedTransform::Spatial(own)) => p.matrix = p.matrix.then(own),
+                    Some(ResolvedTransform::Flat(Some(own))) => {
+                        if cursor == id && p.matrix == Transform3D::identity() {
+                            p.own_anchor_transform = Some(taffy::Point::ZERO);
                         }
                         let [a, b, c, d, e, f] = own.as_coeffs();
-                        matrix = matrix.then(&Transform3D::new(a,b,0.,0.,c,d,0.,0.,0.,0.,1.,0.,e,f,0.,1.));
+                        p.matrix = p.matrix.then(&Transform3D::new(a,b,0.,0.,c,d,0.,0.,0.,0.,1.,0.,e,f,0.,1.));
                     }
-                    ResolvedTransform::Flat(None) => (),
+                    Some(ResolvedTransform::Flat(None)) => (),
+                    None => {
+                        if let Some(ref mut acc) = p.own_anchor_transform {
+                            acc.x += layout.location.x;
+                            acc.y += layout.location.y;
+                        }
+                    }
                 }
-            } else if let Some(ref mut acc) = own_anchor_transform {
-                acc.x += layout.location.x;
-                acc.y += layout.location.y;
-            }
-            if cursor == id && let Some(ref mut acc) = own_anchor_transform {
-                acc.x += layout.location.x;
-                acc.y += layout.location.y;
-            }
-            matrix = matrix.then_translate(euclid::vec3(layout.location.x.into(), layout.location.y.into(), 0.));
-            let parent_node = &self.nodes[parent];
-            if let Some(style) = parent_node.primary_styles() {
-                let box_style = style.get_box();
-                if !matches!(box_style.perspective, style::values::generics::box_::GenericPerspective::None) {
-                    let reference = Node::layout_transform_reference_box(parent_node.unrounded_layout(), box_style.transform_box);
-                    if let Some(perspective) = crate::stylo_to_kurbo::resolve_perspective_matrix(box_style, reference) { matrix = matrix.then(&perspective); }
+                if cursor == id && let Some(ref mut acc) = p.own_anchor_transform {
+                    acc.x += layout.location.x;
+                    acc.y += layout.location.y;
                 }
+                p.matrix = p.matrix.then_translate(euclid::vec3(layout.location.x.into(), layout.location.y.into(), 0.));
+                if let Some(ref perspective) = parent_perspective {
+                    p.matrix = p.matrix.then(perspective);
+                }
+                if flatten {
+                    p.matrix = p.matrix.then_scale(1.,1.,0.);
+                }
+                p.strip.x += layout.location.x;
+                p.strip.y += layout.location.y;
             }
-            if !parent_node.is_preserve_3d() { matrix = matrix.then_scale(1.,1.,0.); }
-            strip.x += layout.location.x;
-            strip.y += layout.location.y;
             if let Some(columns) = self.nodes[parent].column_fragments() {
-                let bottom = strip.y + extent.height;
-                let pieces = columns.hoisted_columns(strip.y, bottom).filter_map(|fragment| {
-                    let start = strip.y.max(fragment.start);
-                    let end = bottom.min(fragment.end);
-                    let frag_h = (end - start).max(0.0);
-                    let frag_matrix = if let Some(acc) = own_anchor_transform
-                        && (start > strip.y + 0.01 || end < bottom - 0.01)
-                        && let Some(style) = self.nodes[id].primary_styles()
-                        && let Some(t) = crate::stylo_to_kurbo::resolve_2d_transform_for_size(style.get_box(), extent.width, frag_h)
-                    {
-                        let shift = (start - strip.y) as f64;
-                        let moved = kurbo::Affine::translate((acc.x as f64, acc.y as f64 + shift))
-                            * t
-                            * kurbo::Affine::translate((0.0, -shift));
-                        let [a, b, c, d, e, f] = moved.as_coeffs();
-                        Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e, f, 0., 1.)
-                    } else {
-                        matrix
-                    };
-                    let rect = projected_bounds(&frag_matrix, taffy::Point { x: point.x, y: point.y + (start - strip.y) }, taffy::Size { width: extent.width, height: frag_h })?;
-                    Some(taffy::Rect { left: rect.left + fragment.offset.x, right: rect.right + fragment.offset.x, top: rect.top + fragment.offset.y, bottom: rect.bottom + fragment.offset.y })
-                });
-                if let Some(rect) = pieces.reduce(|a, b| taffy::Rect {
-                    left: a.left.min(b.left),
-                    right: a.right.max(b.right),
-                    top: a.top.min(b.top),
-                    bottom: a.bottom.max(b.bottom),
-                }) {
-                    point = taffy::Point { x: rect.left, y: rect.top };
-                    extent = taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top };
-                    strip = point;
-                    matrix = Transform3D::identity();
-                    own_anchor_transform = None;
+                let mut next = Vec::new();
+                for p in &pieces {
+                    let bottom = p.strip.y + p.extent.height;
+                    for fragment in columns.hoisted_columns(p.strip.y, bottom) {
+                        let start = p.strip.y.max(fragment.start);
+                        let end = bottom.min(fragment.end);
+                        let frag_h = (end - start).max(0.0);
+                        let frag_matrix = if let Some(acc) = p.own_anchor_transform
+                            && (start > p.strip.y + 0.01 || end < bottom - 0.01)
+                            && let Some(style) = self.nodes[id].primary_styles()
+                            && let Some(t) = crate::stylo_to_kurbo::resolve_2d_transform_for_size(style.get_box(), p.extent.width, frag_h)
+                        {
+                            let shift = (start - p.strip.y) as f64;
+                            let moved = kurbo::Affine::translate((acc.x as f64, acc.y as f64 + shift))
+                                * t
+                                * kurbo::Affine::translate((0.0, -shift));
+                            let [a, b, c, d, e, f] = moved.as_coeffs();
+                            Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e, f, 0., 1.)
+                        } else {
+                            p.matrix
+                        };
+                        let Some(rect) = projected_bounds(&frag_matrix, taffy::Point { x: p.point.x, y: p.point.y + (start - p.strip.y) }, taffy::Size { width: p.extent.width, height: frag_h }) else {
+                            continue;
+                        };
+                        let pt = taffy::Point { x: rect.left + fragment.offset.x, y: rect.top + fragment.offset.y };
+                        next.push(AnchorPiece {
+                            point: pt,
+                            extent: taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top },
+                            strip: pt,
+                            matrix: Transform3D::identity(),
+                            own_anchor_transform: None,
+                        });
+                    }
+                }
+                if !next.is_empty() {
+                    pieces = next;
                 }
             } else if let Some((columns, rtl)) = self.nodes[parent].vertical_column_fragments() {
                 let parent_w = self.anchor_physical_size(&self.nodes[parent]).width;
                 let (sign, origin) = if rtl { (-1.0f64, f64::from(parent_w)) } else { (1.0f64, 0.0f64) };
                 let axes = kurbo::Affine::new([0.0, 1.0, sign, 0.0, origin, 0.0]);
-                let phys_rect = projected_bounds(&matrix, point, extent)?;
-                let logical = axes.inverse().transform_rect_bbox(kurbo::Rect::new(
-                    phys_rect.left as f64,
-                    phys_rect.top as f64,
-                    phys_rect.right as f64,
-                    phys_rect.bottom as f64,
-                ));
-                let (ly0, ly1) = (logical.y0 as f32, logical.y1 as f32);
-                let pieces = columns.hoisted_columns(ly0, ly1).map(|fragment| {
-                    let start = ly0.max(fragment.start);
-                    let end = ly1.min(fragment.end);
-                    let frag_logical = kurbo::Rect::new(
-                        logical.x0 + fragment.offset.x as f64,
-                        (start + fragment.offset.y) as f64,
-                        logical.x1 + fragment.offset.x as f64,
-                        (end + fragment.offset.y) as f64,
-                    );
-                    axes.transform_rect_bbox(frag_logical)
-                });
-                if let Some(rect) = pieces.reduce(|a, b| a.union(b)) {
-                    point = taffy::Point { x: rect.x0 as f32, y: rect.y0 as f32 };
-                    extent = taffy::Size { width: (rect.x1 - rect.x0) as f32, height: (rect.y1 - rect.y0) as f32 };
-                    strip = point;
-                    matrix = Transform3D::identity();
-                    own_anchor_transform = None;
+                let mut next = Vec::new();
+                for p in &pieces {
+                    let Some(phys_rect) = projected_bounds(&p.matrix, p.point, p.extent) else { continue };
+                    let logical = axes.inverse().transform_rect_bbox(kurbo::Rect::new(
+                        phys_rect.left as f64,
+                        phys_rect.top as f64,
+                        phys_rect.right as f64,
+                        phys_rect.bottom as f64,
+                    ));
+                    let (ly0, ly1) = (logical.y0 as f32, logical.y1 as f32);
+                    for fragment in columns.hoisted_columns(ly0, ly1) {
+                        let start = ly0.max(fragment.start);
+                        let end = ly1.min(fragment.end);
+                        let frag_logical = kurbo::Rect::new(
+                            logical.x0 + fragment.offset.x as f64,
+                            (start + fragment.offset.y) as f64,
+                            logical.x1 + fragment.offset.x as f64,
+                            (end + fragment.offset.y) as f64,
+                        );
+                        let r = axes.transform_rect_bbox(frag_logical);
+                        let pt = taffy::Point { x: r.x0 as f32, y: r.y0 as f32 };
+                        next.push(AnchorPiece {
+                            point: pt,
+                            extent: taffy::Size { width: (r.x1 - r.x0) as f32, height: (r.y1 - r.y0) as f32 },
+                            strip: pt,
+                            matrix: Transform3D::identity(),
+                            own_anchor_transform: None,
+                        });
+                    }
+                }
+                if !next.is_empty() {
+                    pieces = next;
                 }
             }
             cursor = parent;
@@ -723,7 +771,15 @@ impl BaseDocument {
         if cursor != container.id {
             return None;
         }
-        let rect = projected_bounds(&matrix, point, extent)?;
+        let rect = pieces
+            .into_iter()
+            .filter_map(|p| projected_bounds(&p.matrix, p.point, p.extent))
+            .reduce(|a, b| taffy::Rect {
+                left: a.left.min(b.left),
+                right: a.right.max(b.right),
+                top: a.top.min(b.top),
+                bottom: a.bottom.max(b.bottom),
+            })?;
         self.record_cv_anchor_use(node.id, id);
         Some((id, taffy::Point { x: rect.left, y: rect.top }, taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top }))
     }

@@ -491,6 +491,7 @@ fn compute_oof_layout_for_area_with_origin(
         direction,
         claims,
         overflow,
+        Point { x: false, y: false },
         reversed,
         &mut hoisted,
         &mut unclaimed,
@@ -544,6 +545,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     area_offset: Point<f32>,
     direction: Direction,
     container_overflow: Point<Overflow>,
+    viewport_scrollable: Point<bool>,
     #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
     before_layout: impl FnOnce(&mut Tree, &LayoutInput),
 ) -> OofBoxLayout {
@@ -561,7 +563,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
             if option.is_some() && trials == MAX_VALID_FALLBACKS { break; }
             if (option.is_some() || preferred.is_some()) && !tree.set_position_try_option(candidate.node, option) { continue; }
             trials += usize::from(option.is_some());
-            let Err((fits, space)) = solve_oof_box(tree, candidate, anchor_container, area_size, area_offset, direction, container_overflow,
+            let Err((fits, space)) = solve_oof_box(tree, candidate, anchor_container, area_size, area_offset, direction, container_overflow, viewport_scrollable,
                 #[cfg(feature = "grid")] grid_owner, true, |_,_| {}) else { unreachable!() };
             let score = if order == Some(true) { space.width } else { space.height };
             if fits && best.is_none_or(|(_, old)| score > old) {
@@ -573,7 +575,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
         if order.is_some() || best.is_none() { tree.set_position_try_option(candidate.node, chosen); }
         tree.record_fitting_option(candidate.node, chosen);
     }
-    let result = solve_oof_box(tree, candidate, anchor_container, area_size, area_offset, direction, container_overflow,
+    let result = solve_oof_box(tree, candidate, anchor_container, area_size, area_offset, direction, container_overflow, viewport_scrollable,
         #[cfg(feature = "grid")] grid_owner, false, before_layout).ok().unwrap();
     if count != 0 { tree.set_position_try_option(candidate.node, None); }
     result
@@ -582,7 +584,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
 #[allow(clippy::too_many_arguments)]
 fn solve_oof_box<Tree: LayoutContainingBlock>(
     tree: &mut Tree, candidate: OofCandidate, anchor_container: Option<NodeId>, area_size: Size<f32>, area_offset: Point<f32>,
-    direction: Direction, container_overflow: Point<Overflow>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
+    direction: Direction, container_overflow: Point<Overflow>, viewport_scrollable: Point<bool>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
     trial: bool, before_layout: impl FnOnce(&mut Tree, &LayoutInput),
 ) -> Result<OofBoxLayout, (bool, Size<f32>)> {
     let anchor_container = anchor_container.filter(|_| tree.uses_anchor_queries(candidate.node));
@@ -772,7 +774,11 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         safety: justify_self.safety,
         is_inline: true,
         reversed: direction.is_rtl(),
-        is_scroll_axis: container_overflow.x.is_scroll_container() && !is_viewport_fixed,
+        is_scroll_axis: if is_viewport_fixed {
+            justify_self.safety != AlignmentSafety::Safe && viewport_scrollable.x
+        } else {
+            container_overflow.x.is_scroll_container()
+        },
     };
     let vertical = OofAxis {
         cb_size: area_height,
@@ -784,7 +790,11 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         safety: align_self.safety,
         is_inline: false,
         reversed: false,
-        is_scroll_axis: container_overflow.y.is_scroll_container() && !is_viewport_fixed,
+        is_scroll_axis: if is_viewport_fixed {
+            align_self.safety != AlignmentSafety::Safe && viewport_scrollable.y
+        } else {
+            container_overflow.y.is_scroll_container()
+        },
     };
     let stretch_fit_size = Size { width: horizontal.stretch_fit_size(), height: vertical.stretch_fit_size() };
     // The space available to the box's border box is its stretch-fit size (the IMCB minus its
@@ -1169,8 +1179,10 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>, shift: f32| {
         let low = offset + axis.inset.start.unwrap_or(0.) + margin.start;
         let high = offset + axis.cb_size - axis.inset.end.unwrap_or(0.) - margin.end - extent;
-        let value = (center - shift) - (extent + margin.end - margin.start) * 0.5;
-        let clamped = if axis.safety == AlignmentSafety::Unsafe {
+        let unshifted = center - (extent + margin.end - margin.start) * 0.5;
+        let value = unshifted - shift;
+        let scroll_moved = shift != 0.0 && low <= high && unshifted >= low - 0.5 && unshifted <= high + 0.5;
+        let clamped = if axis.safety == AlignmentSafety::Unsafe || scroll_moved {
             value
         } else if high < low && axis.safety == AlignmentSafety::Default {
             // CSS Align 3 § 4.4 / CSS Anchor 1: auto-safety falls back to clamping within the
@@ -1252,6 +1264,7 @@ pub(crate) fn perform_oof_layout(
     direction: Direction,
     claims: ContainingBlockClaims,
     container_overflow: Point<Overflow>,
+    viewport_scrollable: Point<bool>,
     #[cfg_attr(not(feature = "content_size"), allow(unused_variables))] reversed: Point<bool>,
     hoisted: &mut Vec<NodeId>,
     unclaimed: &mut OofCandidates,
@@ -1333,6 +1346,7 @@ pub(crate) fn perform_oof_layout(
                 box_area_offset,
                 direction,
                 container_overflow,
+                viewport_scrollable,
                 #[cfg(feature = "grid")]
                 candidate.containing_block.is_none().then_some(node_id),
                 |_, _| {},

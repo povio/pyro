@@ -4446,11 +4446,22 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let axes = (tracks.0 != PositionAreaTrack::SpanAll, tracks.1 != PositionAreaTrack::SpanAll);
         node.anchor_scroll_axes.set((axes.0.then_some(anchor), axes.1.then_some(anchor)));
         let live = || self.position_try_scroll_offset(taffy_node_id(node.id), taffy_node_id(container.id));
+        let cb_scroll = self.timeline_scroll.as_ref().map_or_else(
+            || {
+                let point = container.scroll_offset();
+                taffy::Point { x: point.x as f32, y: point.y as f32 }
+            },
+            |(map, _)| {
+                let (x, y) = map.get(&container.id).copied().unwrap_or_default();
+                taffy::Point { x: x as f32, y: y as f32 }
+            },
+        );
         let reverse = wm.swaps_axes() && !wm.is_vertical_lr();
         let size = wm.logical_size(size);
         let mut offset = wm.logical_point(offset);
         let mirror = if reverse { self.anchor_physical_size(container).width } else { 0.0 };
         if reverse { offset.x = mirror - offset.x - size.width; }
+        let (cb_low_x, cb_low_y) = (offset.x - cb_scroll.x, offset.y - cb_scroll.y);
         let shift = if trial { live() } else {
             let key = (anchor, container.id, area, self.anchor_flush_choices.get(&node.id).copied().flatten());
             let live_shift = live();
@@ -4458,13 +4469,13 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
                 let prev = node.final_layout();
                 let vx = prev.location.x - if axes.0 { live_shift.x } else { 0.0 };
                 let vy = prev.location.y - if axes.1 { live_shift.y } else { 0.0 };
-                let (lx, rx, _) = anchor::area_axis(tracks.0, point.x - live_shift.x, point.x - live_shift.x + extent.width, offset.x, offset.x + size.width);
-                let (ty, by, _) = anchor::area_axis(tracks.1, point.y - live_shift.y, point.y - live_shift.y + extent.height, offset.y, offset.y + size.height);
+                let (lx, rx, _) = anchor::area_axis(tracks.0, point.x - live_shift.x, point.x - live_shift.x + extent.width, cb_low_x, cb_low_x + size.width);
+                let (ty, by, _) = anchor::area_axis(tracks.1, point.y - live_shift.y, point.y - live_shift.y + extent.height, cb_low_y, cb_low_y + size.height);
                 let eps = 0.5;
-                vx >= lx.max(offset.x) - eps
-                    && vy >= ty.max(offset.y) - eps
-                    && vx + prev.size.width <= rx.min(offset.x + size.width) + eps
-                    && vy + prev.size.height <= by.min(offset.y + size.height) + eps
+                vx >= lx.max(cb_low_x) - eps
+                    && vy >= ty.max(cb_low_y) - eps
+                    && vx + prev.size.width <= rx.min(cb_low_x + size.width) + eps
+                    && vy + prev.size.height <= by.min(cb_low_y + size.height) + eps
             };
             let mut snapshots = self.anchor_area_snapshots.borrow_mut();
             let entry = snapshots.entry(node.id).or_insert_with(|| (key, live_shift));
@@ -4475,11 +4486,15 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         };
         point.x -= shift.x;
         point.y -= shift.y;
-        let (left,right,horizontal) = anchor::area_axis(area.first.track()?, point.x, point.x + extent.width, offset.x, offset.x + size.width);
-        let (top,bottom,vertical) = anchor::area_axis(area.second.track()?, point.y, point.y + extent.height, offset.y, offset.y + size.height);
+        let (left,right,horizontal) = anchor::area_axis(area.first.track()?, point.x, point.x + extent.width, cb_low_x, cb_low_x + size.width);
+        let (top,bottom,vertical) = anchor::area_axis(area.second.track()?, point.y, point.y + extent.height, cb_low_y, cb_low_y + size.height);
         let horizontal = if reverse { match horizontal { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other } } else { horizontal };
-        let dx = if !trial && axes.0 { shift.x } else { 0.0 };
-        let dy = if !trial && axes.1 { shift.y } else { 0.0 };
+        let (dx, dy) = if trial {
+            (0.0, 0.0)
+        } else {
+            (if axes.0 { shift.x } else { cb_scroll.x }, if axes.1 { shift.y } else { cb_scroll.y })
+        };
+        let (sx, sy) = (dx - cb_scroll.x, dy - cb_scroll.y);
         // The alignments above are physical (start = left/top). Taffy resolves them against the container's inline
         // axis, which runs the other way along `x` when the container's Taffy direction is `rtl` (`direction: rtl`,
         // or `sideways-lr` with `ltr`): flip that axis, or a box with the default alignment in a one-track area lands
@@ -4492,7 +4507,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             wm.logical_size(taffy::Size { width: right - left, height: bottom - top }),
             wm.logical_point(taffy::Point { x: if reverse { mirror - right - dx } else { left + dx }, y: top + dy }),
             alignment,
-            wm.logical_point(taffy::Point { x: if reverse { -dx } else { dx }, y: dy }),
+            wm.logical_point(taffy::Point { x: if reverse { -sx } else { sx }, y: sy }),
         ))
     }
 
