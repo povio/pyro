@@ -662,8 +662,10 @@ pub struct PageDom {
     /// before a checkpoint pass saw the frame not rendered: the pass owes it a resume once the
     /// frame is rendered again.
     pub(crate) media_audio_blocked: Cell<bool>,
-    /// The paint worklet global (`crate::paint_worklet`), made on the first `addModule()`.
+    /// The paint worklet globals (`crate::paint_worklet`: spec requires at least two), made on the first `addModule()`.
     pub(crate) paint_worklet: RefCell<Option<Rc<pyro_js::Realm>>>,
+    pub(crate) paint_worklet_second: RefCell<Option<Rc<pyro_js::Realm>>>,
+    pub(crate) paint_worklet_defs: RefCell<rustc_hash::FxHashMap<String, crate::paint_worklet::DocumentPaintDef>>,
     /// That worklet's module map (every module of its graphs: entries and imports).
     pub(crate) paint_worklet_modules: pyro_js::WorkletModuleMap,
     /// The animation worklet global (`crate::animation_worklet`), made on the first `addModule()`.
@@ -1595,6 +1597,8 @@ impl PageDom {
             media_frame_rendered: Cell::new(true),
             media_audio_blocked: Cell::new(false),
             paint_worklet: RefCell::new(None),
+            paint_worklet_second: RefCell::new(None),
+            paint_worklet_defs: RefCell::new(Default::default()),
             paint_worklet_modules: Default::default(),
             animation_worklet: RefCell::new(None),
             animation_worklet_modules: Default::default(),
@@ -2098,6 +2102,7 @@ impl PageDom {
         crate::web_locks::dispose(self);
         crate::usb::dispose(self);
         drop(self.paint_worklet.take());
+        drop(self.paint_worklet_second.take());
         drop(self.animation_worklet.take());
         drop(self.layout_worklet.take());
         drop(self.layout_worklet_engine.take());

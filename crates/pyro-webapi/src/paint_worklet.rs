@@ -14,6 +14,14 @@ use pyro_js::{JsResult, Object, Persistent, RealmOptions, Scope, Value};
 use crate::lazy_module::LazyModule;
 use crate::page::PageDom;
 
+#[derive(Clone, Debug)]
+pub(crate) struct DocumentPaintDef {
+    input_properties: Vec<String>,
+    input_arguments: Vec<String>,
+    alpha: bool,
+    invalid: bool,
+}
+
 pub(crate) static MODULE: LazyModule = LazyModule {
     key: "lpPaintWorklet",
     source: include_str!("paint_worklet.js"),
@@ -23,7 +31,7 @@ pub(crate) static MODULE: LazyModule = LazyModule {
 
 /// The worklet global's own members: `registerPaint` (validated, recorded), `devicePixelRatio`,
 /// `PaintSize`, and internal helpers for invoking registered painters during rendering.
-const PRELUDE: &str = r#"(function (global, getDpr) {
+const PRELUDE: &str = r#"(function (global, getDpr, registerDocDef) {
   'use strict';
   const definitions = new Map();
   const TypeErrorC = TypeError;
@@ -83,6 +91,9 @@ const PRELUDE: &str = r#"(function (global, getDpr) {
       }
       if (typeof prototype.paint !== 'function') {
         throw new TypeErrorC("Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': The 'paint' function on the prototype does not exist.");
+      }
+      if (!registerDocDef(name, inputProperties, inputArguments, alpha)) {
+        throw new global.DOMException(`A class with name:'${name}' was already registered with different options.`, 'InvalidModificationError');
       }
       definitions.set(name, { paintCtor, inputProperties, inputArguments, alpha, paintFn: prototype.paint, instance: undefined, invalid: false });
     },
@@ -170,13 +181,161 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     Ok(native)
 }
 
-/// Evaluates `source` (from `url`) as a module in the page's paint worklet global, made on first
-/// use, its imports fetched with the graph's `credentials` mode and recorded as graph `graph`'s.
-/// Returns a promise of the calling realm, as HTML's `addModule()` settles: rejected when the graph
-/// fails to load (an import's fetch failed, a parse error) or to link; fulfilled once the module
-/// ran, also when its evaluation threw (that error is reported, as "run a module script" does with
-/// rethrow errors false). paint_worklet.js runs one graph at a time, so the fetcher installed here
-/// serves only this graph's modules.
+fn read_str_seq(val: &Value<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = val.as_object() else { return out };
+    let len = arr.get_atom("length").ok().and_then(|v| v.to_number().ok()).unwrap_or(0.0) as u32;
+    for i in 0..len {
+        if let Ok(s) = arr.get_index(i).and_then(|v| v.to_string()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn ensure_worklet_realm(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    second: bool,
+) -> JsResult<Rc<pyro_js::Realm>> {
+    let cell = if second { &page.paint_worklet_second } else { &page.paint_worklet };
+    let mut slot = cell.borrow_mut();
+    if let Some(realm) = slot.as_ref() {
+        return Ok(realm.clone());
+    }
+    let realm = pyro_js::Engine::create_realm_in_current_thread(RealmOptions {
+        name: "paint-worklet".into(),
+        global_class: None,
+        origin: crate::storage::tuple_origin(s, page),
+    })?;
+    {
+        let ws = realm.scope()?;
+        let page_for_dpr = Rc::downgrade(page);
+        let get_dpr = ws.function("getDpr", move |ws, _, _| {
+            let dpr = page_for_dpr
+                .upgrade()
+                .and_then(|p| p.try_layout().map(|l| l.viewport().device_scale_factor))
+                .unwrap_or(1.0);
+            Ok(ws.number(dpr))
+        })?;
+        let page_for_defs = Rc::downgrade(page);
+        let register_doc_def = ws.function("registerDocDef", move |ws, _, a| {
+            let Some(page) = page_for_defs.upgrade() else { return Ok(ws.boolean(true)) };
+            let name = a.get(0).to_string()?;
+            let input_properties = read_str_seq(&a.get(1));
+            let input_arguments = read_str_seq(&a.get(2));
+            let alpha = a.get(3).to_bool();
+            let mut defs = page.paint_worklet_defs.borrow_mut();
+            let ok = match defs.get_mut(&name) {
+                None => {
+                    defs.insert(
+                        name,
+                        DocumentPaintDef {
+                            input_properties,
+                            input_arguments,
+                            alpha,
+                            invalid: false,
+                        },
+                    );
+                    true
+                }
+                Some(existing) if existing.invalid => true,
+                Some(existing) => {
+                    if existing.input_properties == input_properties
+                        && existing.input_arguments == input_arguments
+                        && existing.alpha == alpha
+                    {
+                        true
+                    } else {
+                        existing.invalid = true;
+                        false
+                    }
+                }
+            };
+            Ok(ws.boolean(ok))
+        })?;
+        let init = ws.eval(PRELUDE, Some("pyro://internal/paint-worklet-global.js"), 1)?;
+        if let Some(init_fn) = init.as_object() {
+            let helper = init_fn.call(None, &[ws.global().value(), get_dpr.value(), register_doc_def.value()])?;
+            ws.keep_value(PAINT_HELPER_KEY, helper);
+        }
+        // Expose Path2D / DOMMatrix / DOMPoint and CSS Typed OM value classes on the worklet global.
+        if let Ok(c2d) = crate::canvas::MODULE.module(&ws, page) {
+            for name in ["DOMMatrix", "DOMMatrixReadOnly", "DOMPoint", "DOMPointReadOnly", "Path2D", "CanvasGradient", "CanvasPattern"] {
+                if let Ok(v) = c2d.get(name) {
+                    let _ = ws.global().set_atom(name, v);
+                }
+            }
+        }
+        if let Ok(tom) = crate::typed_om::MODULE.module(&ws, page) {
+            for name in [
+                "CSSStyleValue", "CSSUnparsedValue", "CSSVariableReferenceValue", "CSSKeywordValue",
+                "CSSNumericValue", "CSSUnitValue", "CSSMathValue", "CSSMathSum", "CSSMathProduct",
+                "CSSMathNegate", "CSSMathInvert", "CSSMathMin", "CSSMathMax", "CSSMathClamp",
+                "CSSNumericArray", "StylePropertyMapReadOnly", "CSSTransformValue", "CSSTransformComponent",
+                "CSSTranslate", "CSSRotate", "CSSScale", "CSSSkew", "CSSSkewX", "CSSSkewY",
+                "CSSPerspective", "CSSMatrixComponent", "CSSImageValue",
+            ] {
+                if let Ok(v) = tom.get(name) {
+                    let _ = ws.global().set_atom(name, v);
+                }
+            }
+        }
+    }
+    let realm = Rc::new(realm);
+    *slot = Some(realm.clone());
+    Ok(realm)
+}
+
+fn eval_in_worklet_realm<'w>(ws: &Scope<'w>, source: &str, url: &str) -> JsResult<Value<'w>> {
+    match ws.load_module_graph(source, url)? {
+        Some(loading) => {
+            let loaded = loaded_or_threw(ws, loading)?;
+            let d = Rc::new(ws.deferred()?);
+            let promise = d.promise.get(ws);
+            let (ok_d, err_d) = (d.clone(), d.clone());
+            let url = url.to_owned();
+            let on_ok = ws.function("loaded", move |ws, _, _| {
+                match run_module(ws, &url) {
+                    Ok(after) => {
+                        let then = after.as_object().and_then(|p| p.get_atom("then").ok()).and_then(|t| t.as_object());
+                        if let (Some(then), Some(p)) = (then, after.as_object()) {
+                            let (ok2, err2) = (ok_d.clone(), ok_d.clone());
+                            let f = ws.function("ok", move |ws, _, a| { let _ = ok2.resolve(ws, a.get(0)); Ok(ws.undefined()) })?;
+                            let r = ws.function("err", move |ws, _, a| { let _ = err2.reject(ws, a.get(0)); Ok(ws.undefined()) })?;
+                            then.call(Some(p), &[f.value(), r.value()])?;
+                        } else {
+                            let _ = ok_d.resolve(ws, after);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ok_d.reject(ws, e.to_value(ws));
+                    }
+                }
+                Ok(ws.undefined())
+            })?;
+            let on_err = ws.function("failed", move |ws, _, a| {
+                let _ = err_d.reject(ws, a.get(0));
+                Ok(ws.undefined())
+            })?;
+            if let Some(p) = loaded.as_object() {
+                if let Ok(then) = p.get_atom("then") {
+                    if let Some(then_fn) = then.as_object() {
+                        then_fn.call(Some(p), &[on_ok.value(), on_err.value()])?;
+                        return Ok(promise);
+                    }
+                }
+            }
+            let _ = d.resolve(ws, loaded);
+            Ok(promise)
+        }
+        None => ws.eval_module(source, url),
+    }
+}
+
+/// Evaluates `source` (from `url`) as a module in the page's paint worklet globals (at least two per
+/// CSS Painting API 1 §4.2, made on first use), its imports fetched with the graph's `credentials`
+/// mode and recorded as graph `graph`'s.
 fn evaluate<'s>(
     s: &Scope<'s>,
     page: &Rc<PageDom>,
@@ -188,80 +347,50 @@ fn evaluate<'s>(
 ) -> JsResult<Value<'s>> {
     let deferred = s.deferred()?;
     let promise = deferred.promise.get(s);
-    let realm = {
-        let mut slot = page.paint_worklet.borrow_mut();
-        if slot.is_none() {
-            let realm = pyro_js::Engine::create_realm_in_current_thread(RealmOptions {
-                name: "paint-worklet".into(),
-                global_class: None,
-                origin: crate::storage::tuple_origin(s, page),
-            })?;
-            {
-                let ws = realm.scope()?;
-                let page_for_dpr = Rc::downgrade(page);
-                let get_dpr = ws.function("getDpr", move |ws, _, _| {
-                    let dpr = page_for_dpr
-                        .upgrade()
-                        .and_then(|p| p.try_layout().map(|l| l.viewport().device_scale_factor))
-                        .unwrap_or(1.0);
-                    Ok(ws.number(dpr))
-                })?;
-                let init = ws.eval(PRELUDE, Some("pyro://internal/paint-worklet-global.js"), 1)?;
-                if let Some(init_fn) = init.as_object() {
-                    let helper = init_fn.call(None, &[ws.global().value(), get_dpr.value()])?;
-                    ws.keep_value(PAINT_HELPER_KEY, helper);
-                }
-                // Expose Path2D / DOMMatrix / DOMPoint and CSS Typed OM value classes on the worklet global.
-                if let Ok(c2d) = crate::canvas::MODULE.module(&ws, page) {
-                    for name in ["DOMMatrix", "DOMMatrixReadOnly", "DOMPoint", "DOMPointReadOnly", "Path2D", "CanvasGradient", "CanvasPattern"] {
-                        if let Ok(v) = c2d.get(name) {
-                            let _ = ws.global().set_atom(name, v);
-                        }
-                    }
-                }
-                if let Ok(tom) = crate::typed_om::MODULE.module(&ws, page) {
-                    for name in [
-                        "CSSStyleValue", "CSSUnparsedValue", "CSSVariableReferenceValue", "CSSKeywordValue",
-                        "CSSNumericValue", "CSSUnitValue", "CSSMathValue", "CSSMathSum", "CSSMathProduct",
-                        "CSSMathNegate", "CSSMathInvert", "CSSMathMin", "CSSMathMax", "CSSMathClamp",
-                        "CSSNumericArray", "StylePropertyMapReadOnly", "CSSTransformValue", "CSSTransformComponent",
-                        "CSSTranslate", "CSSRotate", "CSSScale", "CSSSkew", "CSSSkewX", "CSSSkewY",
-                        "CSSPerspective", "CSSMatrixComponent", "CSSImageValue",
-                    ] {
-                        if let Ok(v) = tom.get(name) {
-                            let _ = ws.global().set_atom(name, v);
-                        }
-                    }
-                }
-            }
-            *slot = Some(Rc::new(realm));
-        }
-        slot.as_ref().expect("worklet realm").clone()
-    };
-    // "Fetch a worklet script graph" with the document's fetch client: every module of the graph is
-    // fetched with the graph's credentials mode, in the worklet's own module map (not the document's).
-    realm.set_module_fetcher(
-        s.realm()
-            .module_fetcher()
-            .and_then(|f| f.for_worklet_graph(credentials, referrer_policy, page.paint_worklet_modules.clone(), graph)),
-    );
+    let realm = ensure_worklet_realm(s, page, false)?;
+    let realm2 = ensure_worklet_realm(s, page, true)?;
+    let fetcher = s
+        .realm()
+        .module_fetcher()
+        .and_then(|f| f.for_worklet_graph(credentials, referrer_policy, page.paint_worklet_modules.clone(), graph));
+    realm.set_module_fetcher(fetcher.clone());
+    realm2.set_module_fetcher(fetcher);
     let ws = realm.scope()?;
     let settle = Settle::new(s, deferred);
-    match ws.load_module_graph(source, url) {
-        // Loaded (every import fetched, the graph parsed): link and run it.
-        Ok(Some(loading)) => {
-            let loaded = loaded_or_threw(&ws, loading)?;
-            let url = url.to_owned();
-            settle.when(s, &ws, loaded, move |ws, _| Some(run_module(ws, &url)))?
+    match eval_in_worklet_realm(&ws, source, url) {
+        Ok(p1) => {
+            let source2 = source.to_owned();
+            let url2 = url.to_owned();
+            let settle_ok = settle.clone();
+            let settle_err = settle.clone();
+            let run_second = move || {
+                let Ok(ws2) = realm2.scope() else { return };
+                match eval_in_worklet_realm(&ws2, &source2, &url2) {
+                    Ok(p2) => {
+                        if let Err(e) = settle_ok.when_worklet(&ws2, p2) {
+                            settle_ok.from_worklet(Persistent::new(&ws2, e.to_value(&ws2)), false);
+                        }
+                    }
+                    Err(e) => {
+                        settle_ok.from_worklet(Persistent::new(&ws2, e.to_value(&ws2)), false);
+                    }
+                }
+            };
+            let is_thenable = p1
+                .as_object()
+                .and_then(|o| o.get_atom("then").ok())
+                .and_then(|t| t.as_object())
+                .is_some();
+            if is_thenable {
+                ws.then(
+                    p1,
+                    move |_, _| run_second(),
+                    move |ws, err| settle_err.from_worklet(Persistent::new(ws, err), false),
+                )?;
+            } else {
+                run_second();
+            }
         }
-        // An engine without module graph phases (JavaScriptCore without patch 0037): one promise for
-        // the graph's load and its evaluation, which cannot tell an evaluation error from a failed
-        // load, so both reject.
-        Ok(None) => match ws.eval_module(source, url) {
-            Ok(evaluation) => settle.when(s, &ws, evaluation, |_, _| None)?,
-            // A module that does not parse (or a failed import): the error, in the caller's realm.
-            Err(e) => settle.now(s, Err(e.to_value(s)))?,
-        },
         Err(e) => settle.now(s, Err(e.to_value(s)))?,
     }
     Ok(promise)
@@ -546,10 +675,14 @@ impl PageDom {
 
         let mut input_properties: FxHashMap<String, Vec<String>> = FxHashMap::default();
         let mut alphas: FxHashMap<String, bool> = FxHashMap::default();
+        let doc_defs = self.paint_worklet_defs.borrow();
         for i in 0..def_len {
             let Ok(entry) = defs_arr.get_index(i) else { continue };
             let Some(entry) = entry.as_object() else { continue };
             let Ok(name) = entry.get_index(0).and_then(|v| v.to_string()) else { continue };
+            if doc_defs.get(&name).is_some_and(|d| d.invalid) {
+                continue;
+            }
             let alpha = entry.get_index(2).map(|v| v.to_bool()).unwrap_or(true);
             let mut props = Vec::new();
             if let Ok(p_arr) = entry.get_index(1) {
