@@ -1606,7 +1606,17 @@ fn build_inline_layout_with(
     ) -> Option<TextAnnotation> {
         use style::values::specified::text::RubyPosition;
         let node = &nodes[node_id];
-        let style = node.primary_styles()?;
+        let style = node.primary_styles().or_else(|| {
+            // Anonymous `<rt>` for intra-level white space: use a sibling `<rt>`'s style if present.
+            let parent = &nodes[node.parent?];
+            parent.children.iter().find_map(|&c| {
+                let child = &nodes[c];
+                (child.data.is_element_with_tag_name(&local_name!("rt"))
+                    || child.display_style().is_some_and(|d| d == Display::PyroRubyText))
+                    .then(|| child.primary_styles())
+                    .flatten()
+            })
+        }).or_else(|| node.parent.and_then(|p| nodes[p].primary_styles()))?;
         let is_collapsed = matches!(style.clone_visibility(), style::computed_values::visibility::T::Collapse);
         let itext = style.get_inherited_text();
         let mut parley_style = stylo_to_parley::style(node_id, &style);
@@ -1628,20 +1638,28 @@ fn build_inline_layout_with(
                     let mut text_transformer = TextTransformer::default();
                     let mut nested = FoundAnnotations::default();
                     let children = node.before().into_iter().chain(node.children.iter().copied()).chain(node.after());
-                    for child_id in children {
-                        build_inline_layout_recursive(
-                            &mut builder,
-                            &mut text_transformer,
-                            nodes, node_id,
-                            child_id,
-                            &text_transform,
-                            &mut Vec::new(),
-                            &mut false,
-                            None,
-                            &mut nested,
-                            true,
-                            &mut BidiScan::default(),
-                        );
+                    if matches!(node.data, NodeData::Text(_)) {
+                        if let NodeData::Text(data) = &node.data {
+                            let text = text_transformer.transform(&data.content, &text_transform, &mut builder);
+                            let text = text.replace(['\n', '\r'], " ");
+                            builder.push_text(&text);
+                        }
+                    } else {
+                        for child_id in children {
+                            build_inline_layout_recursive(
+                                &mut builder,
+                                &mut text_transformer,
+                                nodes, node_id,
+                                child_id,
+                                &text_transform,
+                                &mut Vec::new(),
+                                &mut false,
+                                None,
+                                &mut nested,
+                                true,
+                                &mut BidiScan::default(),
+                            );
+                        }
                     }
                     // CSS Ruby 1 § 4.4: autohide annotations whose text is identical to their base.
                     if let Some(bt) = base_text {
@@ -2427,6 +2445,34 @@ fn build_inline_layout_with(
                     }
                     // Inline box
                     (_, _) => {
+                        if annotations.is_ruby_annotation(&element_data.name.local, style.map(|v| &***v)) {
+                            annotations.flush_anon_base(builder);
+                            annotations.annotate_ruby_base(node_id, builder, false);
+                            return;
+                        }
+                        let is_direct_base_child = annotations.is_direct_ruby_base_child(node.parent, nodes);
+                        let is_ruby_base_box = is_direct_base_child
+                            && (*element_data.name.local == local_name!("rb")
+                                || display.is_pyro_ruby_base()
+                                || style.is_some_and(|s| {
+                                    s.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)
+                                }));
+                        let ruby_base_box = if is_ruby_base_box {
+                            annotations.flush_anon_base(builder);
+                            if annotations.ruby_state.in_annotations {
+                                annotations.ruby_state.reset_segment();
+                            }
+                            let base_idx = annotations.alloc_base_idx();
+                            Some((base_idx, builder.text().len()))
+                        } else {
+                            None
+                        };
+                        let (ruby_lead, ruby_trail, _) = if let Some((base_idx, _)) = ruby_base_box {
+                            ruby_extra_of(&annotations.ruby_extra, base_idx)
+                        } else {
+                            (0.0, 0.0, 0.0)
+                        };
+                        let scale = builder.scale();
                         // pyro: a table part in an inline box is in an anonymous inline table: the
                         // table is the box, at its first part (`table_fixup::wrap_inline_table_parts`).
                         let (node_id, node) = match (display.outside() == style::values::specified::box_::DisplayOutside::InternalTable)
@@ -2462,6 +2508,20 @@ fn build_inline_layout_with(
                                 builder.push_text("\u{2060}");
                             }
                         }
+                        if ruby_lead > 0.0 {
+                            builder.push_inline_box(InlineBox {
+                                id: node_id.as_u64(),
+                                kind: InlineBoxKind::SpanStart,
+                                index: 0,
+                                width: ruby_lead * scale,
+                                height: 0.0,
+                                baseline: None,
+                                vertical_align: Default::default(),
+                                rtl: false,
+                                central: false,
+                                glue: false,
+                            });
+                        }
                         builder.push_inline_box(InlineBox {
                             id: node_id.as_u64(),
                             kind: box_kind,
@@ -2482,6 +2542,23 @@ fn build_inline_layout_with(
                             glue: box_kind == InlineBoxKind::InFlow
                                 && node.primary_styles().is_some_and(|style| style.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)),
                         });
+                        if ruby_trail > 0.0 {
+                            builder.push_inline_box(InlineBox {
+                                id: node_id.as_u64(),
+                                kind: InlineBoxKind::SpanEnd,
+                                index: 0,
+                                width: ruby_trail * scale,
+                                height: 0.0,
+                                baseline: None,
+                                vertical_align: Default::default(),
+                                rtl: false,
+                                central: false,
+                                glue: false,
+                            });
+                        }
+                        if let Some((base_idx, start)) = ruby_base_box {
+                            annotations.ruby_state.bases.push((base_idx, start..start, Some(node_id)));
+                        }
                         if trim_block.contains(WhiteSpaceTrim::DISCARD_AFTER) {
                             builder.discard_next_whitespace();
                         }
@@ -2560,6 +2637,13 @@ fn build_inline_layout_with(
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                     }
                     Some((split, letter_style)) => {
+                        if annotations.is_direct_ruby_base_child(node.parent, nodes) {
+                            if annotations.ruby_state.in_annotations {
+                                annotations.flush_anon_base(builder);
+                                annotations.ruby_state.reset_segment();
+                            }
+                            annotations.open_anon_base_if_needed(builder);
+                        }
                         let content = &data.content;
                         let head = &content[..split.range.start];
                         let text = text_transformer.transform(head, parent_text_transform, builder);
@@ -3274,6 +3358,7 @@ fn ruby_inline_room(
     let in_any_ruby = |pos: usize| ruby_ranges.iter().any(|r| r.contains(&pos));
 
     let mut out: Vec<(usize, f32, f32, f32)> = Vec::new();
+    let mut empty_lead: Vec<(usize, f32)> = Vec::new();
     for (annotation, holder, base_idx, base_node) in built {
         let TextAnnotationKind::Ruby { base } = &annotation.kind else {
             continue;
@@ -3281,17 +3366,13 @@ fn ruby_inline_room(
         let Some(base_idx) = *base_idx else {
             continue;
         };
-        if base.is_empty() {
+        if base.is_empty() && base_node.is_none() {
             let (_, _, rt_inline_start, rt_inline_end) = nodes[annotation.node_id]
                 .primary_styles()
                 .map_or((0.0, 0.0, 0.0, 0.0), |s| ruby_box_edges(&s));
             let rt_width = annotation.layout.full_width() / scale + rt_inline_start + rt_inline_end;
             if rt_width > 0.01 {
-                if let Some(entry) = out.iter_mut().find(|(id, _, _, _)| *id == base_idx) {
-                    entry.1 = entry.1.max(rt_width);
-                } else {
-                    out.push((base_idx, rt_width, 0.0, 0.0));
-                }
+                empty_lead.push((base_idx, rt_width));
             }
             continue;
         }
@@ -3305,13 +3386,38 @@ fn ruby_inline_room(
         let mut base_width = 0.0f32;
         let mut first_atom_idx: Option<usize> = None;
         let mut last_atom_idx: Option<usize> = None;
-        for (i, (range, adv)) in atoms.iter().enumerate() {
-            if range.start >= base.start && range.start < base.end {
-                base_width += *adv;
-                if first_atom_idx.is_none() {
-                    first_atom_idx = Some(i);
+        if base.is_empty()
+            && let Some(rb_id) = *base_node
+        {
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let parley::PositionedLayoutItem::InlineBox(ibox) = item
+                        && ibox.id == rb_id.as_u64()
+                        && ibox.kind == InlineBoxKind::InFlow
+                    {
+                        let w = if ibox.width > 0.0 {
+                            ibox.width / scale
+                        } else {
+                            nodes[rb_id]
+                                .primary_styles()
+                                .filter(|s| {
+                                    s.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)
+                                })
+                                .map_or(0.0, |s| s.get_font().font_size.computed_size().px())
+                        };
+                        base_width += w;
+                    }
                 }
-                last_atom_idx = Some(i);
+            }
+        } else {
+            for (i, (range, adv)) in atoms.iter().enumerate() {
+                if range.start >= base.start && range.start < base.end {
+                    base_width += *adv;
+                    if first_atom_idx.is_none() {
+                        first_atom_idx = Some(i);
+                    }
+                    last_atom_idx = Some(i);
+                }
             }
         }
         let excess = rt_width - base_width;
@@ -3428,6 +3534,13 @@ fn ruby_inline_room(
             } else {
                 out.push((base_idx, lead, trail, extra_ws));
             }
+        }
+    }
+    for (base_idx, rt_width) in empty_lead {
+        if let Some(entry) = out.iter_mut().find(|(id, _, _, _)| *id == base_idx) {
+            entry.1 += rt_width;
+        } else {
+            out.push((base_idx, rt_width, 0.0, 0.0));
         }
     }
     out
