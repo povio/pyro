@@ -1436,7 +1436,7 @@ impl LayoutPassState<'_> {
                     let nom_start = content_top + col_index * height;
                     let ci = run.columns.partition_point(|&(_, end)| end <= y + EPSILON);
                     if let Some(&(s, e)) = run.columns.get(ci)
-                        && ((for_forced && ci == 0) || (ci > 0 && s >= run.columns[ci - 1].0 + height - EPSILON))
+                        && (ci > 0 || for_forced)
                     {
                         (s, e.max(s + height))
                     } else {
