@@ -1556,58 +1556,7 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
-            NonTSPseudoClass::Heading(ref levels) => {
-                let mut cur: Option<&crate::Node> = Some(self);
-                let mut level = None;
-                if let Some(el) = self.element_data()
-                    && el.name.ns == markup5ever::ns!(html)
-                {
-                    let base: Option<i32> = match el.name.local.as_ref() {
-                        "h1" => Some(1),
-                        "h2" => Some(2),
-                        "h3" => Some(3),
-                        "h4" => Some(4),
-                        "h5" => Some(5),
-                        "h6" => Some(6),
-                        _ => None,
-                    };
-                    if let Some(base) = base {
-                        let mut offset: i32 = 0;
-                        while let Some(node) = cur {
-                            if let Some(attrs) = node.attrs() {
-                                if let Some(val) = attrs
-                                    .iter()
-                                    .find(|a| &*a.name.local == "headingoffset")
-                                    .map(|a| a.value.as_str())
-                                {
-                                    if let Ok(n) = val
-                                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
-                                        .parse::<i32>()
-                                        && n >= 0
-                                    {
-                                        offset = (offset + n.min(8)).min(8);
-                                    }
-                                }
-                                if attrs
-                                    .iter()
-                                    .any(|a| &*a.name.local == "headingreset")
-                                {
-                                    break;
-                                }
-                            }
-                            cur = TNode::traversal_parent(&node).and_then(|p| p.as_element());
-                        }
-                        level = Some((base + offset).min(9));
-                    }
-                }
-                let Some(level) = level else {
-                    return false;
-                };
-                match levels {
-                    None => true,
-                    Some(list) => list.contains(&level),
-                }
-            }
+            NonTSPseudoClass::Heading(_) => false,
         }
     }
 

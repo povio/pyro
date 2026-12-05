@@ -2238,9 +2238,6 @@ impl Renderer {
                     }
                 }
                 if let Some((hovered, focused)) = live.interaction {
-                    if let Some(m) = self.mirrors.get_mut(&live.page) {
-                        m.doc.set_focus_ring(snap.focus_visible);
-                    }
                     // Restyled and laid out by the settle below.
                     self.mark_interaction(live.page, hovered, focused);
                 }

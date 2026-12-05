@@ -727,7 +727,6 @@ option:where(select option) {
         display: flex;
         align-items: center;
         gap: 0.5em;
-        font-weight: inherit;
         padding-block: 0;
         padding-inline: 0.5em;
         min-inline-size: 24px;
@@ -787,10 +786,6 @@ legend:where(select optgroup > legend) {
 /* pyro: base-appearance overrides for optgroup / legend / listbox optgroup option;
    placed after the generic rules above so they win on equal specificity. */
 @appearance-base {
-    optgroup {
-        font-weight: inherit;
-    }
-
     optgroup::-servo-text-control-inner-container {
         font-weight: bolder;
         padding-block: 0;
