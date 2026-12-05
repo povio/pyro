@@ -285,7 +285,9 @@
       for (const [attr, name, initial] of ATTRS) {
         if (attr === 'width') continue;
         const value = face.#values[slotOf(attr)];
-        if (value !== initial) list.push([name, value]);
+        if (value !== initial || name === 'font-style' || name === 'font-weight' || name === 'font-stretch') {
+          list.push([name, value]);
+        }
       }
       return [face.#familyName, list, face.#data, face.#sources || []];
     }
