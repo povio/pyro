@@ -154,8 +154,45 @@ pub(crate) fn has_natural_ratio(element: &ElementData) -> bool {
             }
             ImageData::None => false,
         },
+        SpecialElementData::SubDocument(sub_doc)
+            if matches!(&*element.name.local, "embed" | "object") =>
+        {
+            subdoc_svg_ratio(sub_doc.as_ref()).is_some()
+        }
         _ => element.name.local == local_name!("canvas"),
     }
+}
+
+#[cfg(feature = "svg")]
+fn subdoc_svg_ratio(sub_doc: &dyn crate::Document) -> Option<f32> {
+    let inner = sub_doc.inner();
+    let root = inner.root_element();
+    let svg_el = root.element_data().filter(|e| e.name.local == local_name!("svg"))?;
+    if let Some(crate::node::ImageData::Svg(svg)) = svg_el.image_data() {
+        match (svg.intrinsic_width(), svg.intrinsic_height()) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => return Some(w / h),
+            _ => {
+                if let Some(r) = svg.viewbox_aspect_ratio().filter(|r| r.is_finite() && *r > 0.0) {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    svg_el.attr(local_name!("viewBox")).and_then(|vb| {
+        let mut parts = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty());
+        let _x: f32 = parts.next()?.parse().ok()?;
+        let _y: f32 = parts.next()?.parse().ok()?;
+        let w: f32 = parts.next()?.parse().ok()?;
+        let h: f32 = parts.next()?.parse().ok()?;
+        (w > 0.0 && h > 0.0).then_some(w / h)
+    })
+}
+
+#[cfg(not(feature = "svg"))]
+fn subdoc_svg_ratio(_sub_doc: &dyn crate::Document) -> Option<f32> {
+    None
 }
 
 /// pyro: the natural aspect ratio of a replaced element that has one (see [`has_natural_ratio`];
@@ -180,6 +217,11 @@ pub(crate) fn natural_ratio(element: &ElementData) -> Option<f32> {
             },
             ImageData::None => None,
         },
+        SpecialElementData::SubDocument(sub_doc)
+            if matches!(&*element.name.local, "embed" | "object") =>
+        {
+            subdoc_svg_ratio(sub_doc.as_ref()).and_then(usable)
+        }
         _ if element.name.local == local_name!("canvas") => {
             let attr = |name| element.attr(name).and_then(|value| value.trim().parse::<f32>().ok());
             usable(attr(local_name!("width")).unwrap_or(300.0) / attr(local_name!("height")).unwrap_or(150.0))

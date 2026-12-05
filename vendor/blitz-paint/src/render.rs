@@ -511,7 +511,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // pyro: classic scrollbars: the document is cut to the viewport's scrollport, the
         // viewport less its scrollbar gutters; the canvas background goes under the gutters.
-        let viewport_bars = self.dom.as_ref().viewport_scrollbars;
+        // An SVG subdocument painted into `root_svg_viewport` never draws viewport scrollbars.
+        let viewport_bars = if self.root_svg_viewport.is_some() {
+            Default::default()
+        } else {
+            self.dom.as_ref().viewport_scrollbars
+        };
         let scrollport = viewport_bars.any().then(|| {
             let port = viewport_bars.scrollport(self.width as f32 / self.scale as f32, self.height as f32 / self.scale as f32);
             port.scale_from_origin(self.scale) + Vec2::new(self.initial_x, self.initial_y)
@@ -1584,10 +1589,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
             return;
         }
-        // pyro: HTML § 4.8.6: an `<embed>` element with neither `src` nor `type` represents
-        // nothing (WPT `embed-represent-nothing-01`, `embed-represent-nothing-02`).
+        // pyro: HTML § 4.8.6: an `<embed>` element with neither `src` nor `type` (and no loaded
+        // subdocument/image) represents nothing (WPT `embed-represent-nothing-01`, `-02`).
+        // The render snapshot strips `src` when the embed hosts a frame document, keeping
+        // `FRAME_ATTRIBUTE` / `SubDocument`.
         if node.local_name() == "embed"
-            && node.element_data().is_some_and(|el| el.name.ns == blitz_dom::ns!(html))
+            && node.element_data().is_some_and(|el| {
+                el.name.ns == blitz_dom::ns!(html)
+                    && el.reserved_attr(blitz_dom::FRAME_ATTRIBUTE).is_none()
+                    && matches!(el.special_data, blitz_dom::node::SpecialElementData::None)
+            })
             && node.attr(local_name!("src")).is_none()
             && node.attr(local_name!("type")).is_none()
         {
@@ -10154,7 +10165,14 @@ impl ElementCx<'_, '_> {
 
             let overflow_visible = is_svg_subdoc && replaced_overflow_is_visible(self.element, &self.style);
             let box_rect = Rect::new(0.0, 0.0, content.width(), content.height());
-            if let Some(pr) = paint_rect
+            if !overflow_visible
+                && let Some(vp) = root_svg_viewport
+            {
+                let full_rect = Rect::from_origin_size((svg_offset.x, svg_offset.y), vp);
+                if box_rect.intersect(full_rect).is_zero_area() {
+                    return;
+                }
+            } else if let Some(pr) = paint_rect
                 && !overflow_visible
                 && box_rect.intersect(pr).is_zero_area()
             {
@@ -10204,24 +10222,19 @@ impl ElementCx<'_, '_> {
                     scene.append_scene(recording, transform * Affine::translate(svg_offset));
                 }
             } else if is_svg_subdoc {
-                let mut clips_pushed = 0;
+                // pyro: clip to the host `<object>`/`<embed>`'s content edge; do not push a second
+                // `paint_rect` clip here: `draw_svg` inside `recording` already clips the SVG to its
+                // viewport (`svg_viewport`) when needed, and a duplicate clip at fractional
+                // `object-position` offsets causes double antialiasing (`object-position-svg-*`),
+                // while `object-view-box` draws the whole SVG around the view box wherever the
+                // content box has room (`object-view-box-fit-*-svg-object`).
                 if self.content_edge_is_rounded() {
                     scene.push_clip_layer(Fill::NonZero, self.transform, &self.frame.content_box_path());
-                    clips_pushed += 1;
                 } else {
                     scene.push_clip_layer(Fill::NonZero, transform, &box_rect);
-                    clips_pushed += 1;
-                }
-                if let Some(pr) = paint_rect
-                    && !(pr.x0 <= 0.0 && pr.y0 <= 0.0 && pr.x1 >= content.width() && pr.y1 >= content.height())
-                {
-                    scene.push_clip_layer(Fill::NonZero, transform, &pr);
-                    clips_pushed += 1;
                 }
                 scene.append_scene(recording, transform * Affine::translate(svg_offset));
-                for _ in 0..clips_pushed {
-                    scene.pop_layer();
-                }
+                scene.pop_layer();
             } else {
                 let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
                 scene.push_clip_layer(Fill::NonZero, transform, &clip);
