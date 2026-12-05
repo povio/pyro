@@ -299,6 +299,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
     pub(crate) is_vtt_overlay: bool,
+    /// pyro: concrete SVG viewport (device px) overriding the root `<svg>` content box when an
+    /// `<object>`/`<embed>` paints an SVG subdocument with `object-fit` / `object-position` /
+    /// `object-view-box`.
+    pub(crate) root_svg_viewport: Option<Size>,
 }
 
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
@@ -449,6 +453,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             device_pixels: None,
             custom_widget_scenes,
             is_vtt_overlay: false,
+            root_svg_viewport: None,
         }
     }
 
@@ -646,6 +651,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// pyro: the canvas, in scene space: the viewport, or the root element's box where that is
     /// larger.
     fn canvas_rect(&self) -> Rect {
+        if let Some(vp) = self.root_svg_viewport {
+            return Rect::from_origin_size((self.initial_x, self.initial_y), vp);
+        }
         let size = self
             .root_element_id
             .and_then(|id| self.dom.get_node(id))
@@ -3237,6 +3245,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // out with (half of its outer collapsed borders) and no padding: its background is positioned
         // in them.
         let mut layout = layout;
+        if self.root_element_id == Some(node.id)
+            && let Some(vp) = self.root_svg_viewport
+        {
+            layout.size.width = (vp.width / scale) as f32
+                + layout.border.left
+                + layout.border.right
+                + layout.padding.left
+                + layout.padding.right;
+            layout.size.height = (vp.height / scale) as f32
+                + layout.border.top
+                + layout.border.bottom
+                + layout.padding.top
+                + layout.padding.bottom;
+        }
         if let Some((origin, exact_x, painted_left, col_w)) =
             self.column_inline_offsets(node, layout.location.x, scale)
         {
@@ -9790,6 +9812,111 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    /// Concrete placement for an `<object>`/`<embed>` SVG subdocument under CSS `object-fit`,
+    /// `object-position`, and `object-view-box` (all coordinates relative to `content_box` origin,
+    /// in device pixels).
+    #[cfg(feature = "svg")]
+    fn svg_subdoc_placement(
+        &self,
+        svg: &blitz_dom::node::SvgImageData,
+        content: Rect,
+    ) -> Option<(Rect, Vec2, Size)> {
+        use style::properties::generated::longhands::object_fit::computed_value::T as ObjectFit;
+
+        let (cw, ch) = (content.width() as f32, content.height() as f32);
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+        let units = self.scale as f32 * self.style.effective_zoom.value();
+        let container_size = taffy::Size { width: cw, height: ch };
+        let nw = svg.intrinsic_width();
+        let nh = svg.intrinsic_height();
+        let view_ratio = svg.viewbox_aspect_ratio();
+
+        let object_fit = match self.style.clone_object_fit() {
+            ObjectFit::None | ObjectFit::ScaleDown
+                if nw.is_none() && nh.is_none() && view_ratio.is_some() =>
+            {
+                ObjectFit::Contain
+            }
+            fit => fit,
+        };
+        let view = match (nw, nh) {
+            (Some(w), Some(h)) => blitz_dom::util::object_view_box(&self.style, w, h),
+            _ => None,
+        };
+        let object_size: Option<taffy::Size<f32>> = match (nw, nh, view, view_ratio) {
+            (Some(_), Some(_), Some((_, _, vw, vh)), _) => Some(taffy::Size {
+                width: vw * units,
+                height: vh * units,
+            }),
+            (Some(w), Some(h), None, _) => Some(taffy::Size {
+                width: w * units,
+                height: h * units,
+            }),
+            (Some(w), None, _, Some(r)) => Some(taffy::Size {
+                width: w * units,
+                height: (w / r) * units,
+            }),
+            (None, Some(h), _, Some(r)) => Some(taffy::Size {
+                width: (h * r) * units,
+                height: h * units,
+            }),
+            (None, None, _, Some(r)) => Some(taffy::Size {
+                width: r * units,
+                height: units,
+            }),
+            _ => {
+                let sized = svg.sized(cw / units, ch / units);
+                let sz = sized.as_ref().unwrap_or(svg).tree.size();
+                if nw.is_some() || nh.is_some() {
+                    Some(taffy::Size {
+                        width: sz.width() * units,
+                        height: sz.height() * units,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+
+        let paint_size = compute_object_fit(container_size, object_size, object_fit);
+        if paint_size.width <= 0.0 || paint_size.height <= 0.0 {
+            return None;
+        }
+        let object_position = self.style.get_object_position();
+        let x_offset = object_position.horizontal.resolve(
+            CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+        ) * self.scale as f32;
+        let y_offset = object_position.vertical.resolve(
+            CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+        ) * self.scale as f32;
+        let paint_rect = Rect::new(
+            x_offset.px() as f64,
+            y_offset.px() as f64,
+            x_offset.px() as f64 + paint_size.width as f64,
+            y_offset.px() as f64 + paint_size.height as f64,
+        );
+        let (svg_offset, svg_viewport) = match (nw, nh, view) {
+            (Some(w), Some(h), Some((left, top, vw, vh))) => {
+                let x_scale = paint_size.width / (vw * units);
+                let y_scale = paint_size.height / (vh * units);
+                (
+                    Vec2::new(
+                        (x_offset.px() - left * units * x_scale) as f64,
+                        (y_offset.px() - top * units * y_scale) as f64,
+                    ),
+                    Size::new((w * units * x_scale) as f64, (h * units * y_scale) as f64),
+                )
+            }
+            _ => (
+                Vec2::new(x_offset.px() as f64, y_offset.px() as f64),
+                Size::new(paint_size.width as f64, paint_size.height as f64),
+            ),
+        };
+        Some((paint_rect, svg_offset, svg_viewport))
+    }
+
     fn draw_sub_document(&self, scene: &mut impl PaintScene) {
         if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
             // pyro: HTML-in-Canvas privacy: the document of another origin (or a sandboxed one)
@@ -9798,14 +9925,60 @@ impl ElementCx<'_, '_> {
                 return;
             }
             let scale = sub_doc.viewport().scale() as f64;
-            let width = self.frame.content_box.width() as u32;
-            let height = self.frame.content_box.height() as u32;
+            let content = self.frame.content_box;
+
+            #[cfg(feature = "svg")]
+            let svg_placement = matches!(&*self.element.name.local, "object" | "embed")
+                .then(|| {
+                    sub_doc
+                        .root_element()
+                        .element_data()
+                        .filter(|el| el.name.local == local_name!("svg"))
+                        .and_then(|el| match el.image_data() {
+                            Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
+                            _ => None,
+                        })
+                })
+                .flatten()
+                .map(|svg| self.svg_subdoc_placement(svg, content));
+
+            let (width, height, paint_rect, svg_offset, root_svg_viewport, is_svg_subdoc) =
+                match svg_placement {
+                    #[cfg(feature = "svg")]
+                    Some(None) => return,
+                    #[cfg(feature = "svg")]
+                    Some(Some((paint_rect, svg_offset, svg_viewport))) => (
+                        svg_viewport.width.ceil().max(1.0) as u32,
+                        svg_viewport.height.ceil().max(1.0) as u32,
+                        Some(paint_rect),
+                        svg_offset,
+                        Some(svg_viewport),
+                        true,
+                    ),
+                    None => (
+                        content.width() as u32,
+                        content.height() as u32,
+                        None,
+                        Vec2::ZERO,
+                        None,
+                        false,
+                    ),
+                };
+
+            let overflow_visible = is_svg_subdoc && replaced_overflow_is_visible(self.element, &self.style);
+            let box_rect = Rect::new(0.0, 0.0, content.width(), content.height());
+            if let Some(pr) = paint_rect
+                && !overflow_visible
+                && box_rect.intersect(pr).is_zero_area()
+            {
+                return;
+            }
 
             // pyro: the document is painted at its viewport's origin and placed with the frame's
             // whole transform (rotated and scaled frames: WPT css-transforms
             // `transform-iframe-002`, `transform-iframe-scroll-position`), clipped to its
             // content box.
-            let origin = self.frame.content_box.origin();
+            let origin = content.origin();
             let transform = self.transform * Affine::translate((origin.x, origin.y));
             if self.capture_budget.is_some_and(|budget| !budget.take(1)) { return; }
             let mut painter = BlitzDomPainter::new(
@@ -9817,6 +9990,7 @@ impl ElementCx<'_, '_> {
                 0.0,
                 self.custom_widget_scenes,
             );
+            painter.root_svg_viewport = root_svg_viewport;
             // pyro: HTML-in-Canvas privacy: its own frames and images are left out by the same
             // rules, and what it draws is noted in this paint's.
             if self.context.privacy.is_some() {
@@ -9834,10 +10008,39 @@ impl ElementCx<'_, '_> {
                     outer.unclassified.set(true);
                 }
             }
-            let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
-            scene.push_clip_layer(Fill::NonZero, transform, &clip);
-            scene.append_scene(recording, transform);
-            scene.pop_layer();
+            if overflow_visible {
+                if let Some(pr) = paint_rect {
+                    scene.push_clip_layer(Fill::NonZero, transform, &pr);
+                    scene.append_scene(recording, transform * Affine::translate(svg_offset));
+                    scene.pop_layer();
+                } else {
+                    scene.append_scene(recording, transform * Affine::translate(svg_offset));
+                }
+            } else if is_svg_subdoc {
+                let mut clips_pushed = 0;
+                if self.content_edge_is_rounded() {
+                    scene.push_clip_layer(Fill::NonZero, self.transform, &self.frame.content_box_path());
+                    clips_pushed += 1;
+                } else {
+                    scene.push_clip_layer(Fill::NonZero, transform, &box_rect);
+                    clips_pushed += 1;
+                }
+                if let Some(pr) = paint_rect
+                    && !(pr.x0 <= 0.0 && pr.y0 <= 0.0 && pr.x1 >= content.width() && pr.y1 >= content.height())
+                {
+                    scene.push_clip_layer(Fill::NonZero, transform, &pr);
+                    clips_pushed += 1;
+                }
+                scene.append_scene(recording, transform * Affine::translate(svg_offset));
+                for _ in 0..clips_pushed {
+                    scene.pop_layer();
+                }
+            } else {
+                let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
+                scene.push_clip_layer(Fill::NonZero, transform, &clip);
+                scene.append_scene(recording, transform);
+                scene.pop_layer();
+            }
         }
     }
 
@@ -10491,4 +10694,180 @@ fn element_ink_outset(style: &ComputedValues, scale: f64) -> (f64, f64) {
         return (f64::INFINITY, f64::INFINITY);
     }
     (ox, oy)
+}
+
+#[cfg(all(test, feature = "svg"))]
+mod svg_subdoc_tests {
+    use super::*;
+    use anyrender::recording::RenderCommand;
+    use blitz_dom::{Attribute, DocumentConfig, QualName, ns};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    fn attr(local: &str, value: &str) -> Attribute {
+        Attribute {
+            name: QualName::new(None, ns!(), local.into()),
+            value: value.to_owned(),
+        }
+    }
+
+    fn make_svg_subdoc(svg_attrs: &[(&str, &str)], rect_fill: &str) -> BaseDocument {
+        let mut sub = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(160, 160, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let doc_root = sub.root_node().id;
+        {
+            let mut m = sub.mutate();
+            let attrs: Vec<Attribute> = svg_attrs.iter().map(|&(k, v)| attr(k, v)).collect();
+            let svg = m.create_element(QualName::new(None, ns!(svg), local_name!("svg")), attrs);
+            let rect = m.create_element(
+                QualName::new(None, ns!(svg), local_name!("rect")),
+                vec![
+                    attr("x", "0"),
+                    attr("y", "0"),
+                    attr("width", "16"),
+                    attr("height", "8"),
+                    attr("fill", rect_fill),
+                ],
+            );
+            m.append_children(svg, &[rect]);
+            m.append_children(doc_root, &[svg]);
+        }
+        sub.resolve(0.0);
+        sub
+    }
+
+    fn paint_object_svg(
+        svg_attrs: &[(&str, &str)],
+        object_style: &str,
+    ) -> Option<(Rect, Vec2, Size, Vec<Rect>)> {
+        let sub = make_svg_subdoc(svg_attrs, "#008000");
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(200, 200, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let obj_id = {
+            let mut m = doc.mutate();
+            let html = m.create_element(QualName::new(None, ns!(html), local_name!("html")), vec![]);
+            m.set_style_property(html, "display", "block");
+            let body = m.create_element(QualName::new(None, ns!(html), local_name!("body")), vec![]);
+            m.set_style_property(body, "display", "block");
+            m.set_style_property(body, "margin", "0");
+            let obj = m.create_element(
+                QualName::new(None, ns!(html), local_name!("object")),
+                vec![attr("style", object_style)],
+            );
+            m.append_children(body, &[obj]);
+            m.append_children(html, &[body]);
+            m.append_children(root_id, &[html]);
+            obj
+        };
+        doc.get_node_mut(obj_id)
+            .unwrap()
+            .element_data_mut()
+            .unwrap()
+            .set_sub_document(Box::new(sub));
+        doc.resolve(0.0);
+
+        let widgets = CustomWidgetSceneMap::default();
+        let painter = BlitzDomPainter::new(&doc, 1.0, 200, 200, 0.0, 0.0, &widgets);
+        let obj_node = doc.get_node(obj_id).unwrap();
+        let obj_el = obj_node.element_data().unwrap();
+        let placement = obj_el.sub_doc_data().and_then(|sub_doc| {
+            let inner = sub_doc.inner();
+            let root = inner.root_element();
+            let el = root.element_data()?;
+            let blitz_dom::node::ImageData::Svg(svg) = el.image_data()? else {
+                return None;
+            };
+            let cx = painter.element_cx(obj_node, *obj_node.final_layout(), Affine::IDENTITY, None);
+            cx.svg_subdoc_placement(svg, cx.frame.content_box)
+        })?;
+
+        let mut scene = anyrender::recording::Scene::new();
+        painter.render_element(
+            &mut scene,
+            obj_id,
+            Affine::IDENTITY,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+        );
+        let green_rects: Vec<Rect> = scene
+            .commands
+            .iter()
+            .filter_map(|cmd| {
+                let RenderCommand::Fill(fill) = cmd else {
+                    return None;
+                };
+                let anyrender::Paint::Solid(c) = fill.brush else {
+                    return None;
+                };
+                if c != peniko::Color::from_rgb8(0, 128, 0) {
+                    return None;
+                }
+                Some(fill.transform.transform_rect_bbox(fill.shape.bounding_box()))
+            })
+            .collect();
+
+        Some((placement.0, placement.1, placement.2, green_rects))
+    }
+
+    fn approx_rect(a: Rect, b: Rect) {
+        let eps = 1e-3;
+        assert!(
+            (a.x0 - b.x0).abs() < eps
+                && (a.y0 - b.y0).abs() < eps
+                && (a.x1 - b.x1).abs() < eps
+                && (a.y1 - b.y1).abs() < eps,
+            "expected {b:?}, got {a:?}"
+        );
+    }
+
+    #[test]
+    fn viewbox_only_svg_object_fit_cover_contain_none() {
+        let (pr, _, _, rects) = paint_object_svg(
+            &[("viewBox", "0 0 16 8")],
+            "display:block;width:160px;height:160px;object-fit:cover",
+        )
+        .unwrap();
+        approx_rect(pr, Rect::new(-80.0, 0.0, 240.0, 160.0));
+        approx_rect(rects[0], Rect::new(-80.0, 0.0, 240.0, 160.0));
+
+        let (pr, _, _, rects) = paint_object_svg(
+            &[("viewBox", "0 0 16 8")],
+            "display:block;width:160px;height:160px;object-fit:contain",
+        )
+        .unwrap();
+        approx_rect(pr, Rect::new(0.0, 40.0, 160.0, 120.0));
+        approx_rect(rects[0], Rect::new(0.0, 40.0, 160.0, 120.0));
+
+        let (pr, _, _, rects) = paint_object_svg(
+            &[("viewBox", "0 0 16 8")],
+            "display:block;width:160px;height:160px;object-fit:none",
+        )
+        .unwrap();
+        approx_rect(pr, Rect::new(0.0, 40.0, 160.0, 120.0));
+        approx_rect(rects[0], Rect::new(0.0, 40.0, 160.0, 120.0));
+    }
+
+    #[test]
+    fn intrinsic_svg_object_fit_position_and_view_box() {
+        let (pr, _, _, rects) = paint_object_svg(
+            &[("width", "16"), ("height", "8"), ("viewBox", "0 0 16 8")],
+            "display:block;width:160px;height:160px;object-fit:none;object-position:100% 100%",
+        )
+        .unwrap();
+        approx_rect(pr, Rect::new(144.0, 152.0, 160.0, 160.0));
+        approx_rect(rects[0], Rect::new(144.0, 152.0, 160.0, 160.0));
+
+        let (pr, off, vp, rects) = paint_object_svg(
+            &[("width", "16"), ("height", "8"), ("viewBox", "0 0 16 8")],
+            "display:block;width:160px;height:160px;object-fit:cover;object-view-box:inset(0px 8px 0px 0px)",
+        )
+        .unwrap();
+        approx_rect(pr, Rect::new(0.0, 0.0, 160.0, 160.0));
+        assert!((off.x - 0.0).abs() < 1e-3 && (off.y - 0.0).abs() < 1e-3);
+        assert!((vp.width - 320.0).abs() < 1e-3 && (vp.height - 160.0).abs() < 1e-3);
+        approx_rect(rects[0], Rect::new(0.0, 0.0, 320.0, 160.0));
+    }
 }
