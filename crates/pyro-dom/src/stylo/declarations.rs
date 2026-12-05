@@ -237,6 +237,15 @@ pub fn may_need_signed_zero_backing(text: &str) -> bool {
                         if lossy_number(p) || candidate(p) { Err(cssparser::ParseError::<()>::custom(())) } else { Ok(()) }
                     }).is_err() { return true; }
                 }
+                Token::Function(name) if name.eq_ignore_ascii_case("path") => {
+                    if input.parse_nested_block(|p| {
+                        if matches!(p.next(), Ok(Token::QuotedString(s)) if more_than_six_digits(s.as_bytes())) {
+                            Err(cssparser::ParseError::<()>::custom(()))
+                        } else {
+                            Ok(())
+                        }
+                    }).is_err() { return true; }
+                }
                 Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
                     // An Err stops the walk as soon as a candidate is found (or the parser's depth limit is hit).
                     if input.parse_nested_block(|p| {
