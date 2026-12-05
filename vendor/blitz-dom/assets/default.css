@@ -580,6 +580,20 @@ input[type="file" i]::file-selector-button {
         border-radius: 0.5em;
     }
 
+    /* A select's non-invoker descendant buttons keep native button styling rather than
+       inheriting @appearance-base button styles from the parent select. */
+    select button:not(select > button:first-child) {
+        display: inline-block;
+        background-color: ButtonFace;
+        color: ButtonText;
+        font-size: 13.333px;
+        font-family: system-ui, sans-serif;
+        border: 1px solid ButtonBorder;
+        border-radius: 0;
+        padding-block: 1px;
+        padding-inline: 6px;
+    }
+
     input[type="checkbox" i],
     input[type="radio" i] {
         display: inline-flex;
@@ -602,6 +616,7 @@ input[type="file" i]::file-selector-button {
 
     input[type="checkbox" i]::checkmark {
         content: '\2713' / '';
+        display: block;
     }
 
     input[type="checkbox" i]:indeterminate::checkmark {
@@ -618,6 +633,7 @@ input[type="file" i]::file-selector-button {
 
     input[type="radio" i]::checkmark {
         content: '\2022' / '';
+        display: block;
     }
 
     input[type="radio" i]:not(:checked)::checkmark {
@@ -711,6 +727,7 @@ option:where(select option) {
         display: flex;
         align-items: center;
         gap: 0.5em;
+        font-weight: inherit;
         padding-block: 0;
         padding-inline: 0.5em;
         min-inline-size: 24px;
@@ -770,6 +787,10 @@ legend:where(select optgroup > legend) {
 /* pyro: base-appearance overrides for optgroup / legend / listbox optgroup option;
    placed after the generic rules above so they win on equal specificity. */
 @appearance-base {
+    optgroup {
+        font-weight: inherit;
+    }
+
     optgroup::-servo-text-control-inner-container {
         font-weight: bolder;
         padding-block: 0;
@@ -797,6 +818,13 @@ legend:where(select optgroup > legend) {
 select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])):focus option:checked {
     background-color: Highlight !important;
     color: HighlightText !important;
+}
+
+@appearance-base {
+    select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])):focus option:checked {
+        background-color: transparent !important;
+        color: inherit !important;
+    }
 }
 
 /* HTML § 4.10.10: `<option>` renders its label text without `<br>` line breaks. */

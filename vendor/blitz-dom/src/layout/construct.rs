@@ -918,24 +918,25 @@ pub fn select_is_listbox(el: &crate::node::ElementData) -> bool {
     size > 1
 }
 
-/// pyro: whether `node` is a `<select>` of base appearance (`appearance: base-select`),
+fn is_base_select_appearance(style: &style::properties::ComputedValues) -> bool {
+    use style::computed_values::appearance::T as Appearance;
+    matches!(*style.get_box().get_appearance(), Appearance::BaseSelect | Appearance::Base)
+}
+
+/// pyro: whether `node` is a `<select>` of base appearance (`appearance: base-select` or `base`),
 /// either a drop-down or a listbox.
 pub fn is_base_select(node: &crate::node::Node) -> bool {
     node.element_data().is_some_and(|el| el.name.local == local_name!("select"))
-        && node
-            .primary_styles()
-            .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect)
+        && node.primary_styles().is_some_and(|s| is_base_select_appearance(&s))
 }
 
-/// pyro: whether `node` is a drop-down `<select>` of base appearance (`appearance: base-select`):
-/// its button box is laid out as a normal CSS container (typically `inline-flex`) holding its
-/// custom invoker `<button>` or default selected-option label plus `::picker-icon`.
+/// pyro: whether `node` is a drop-down `<select>` of base appearance (`appearance: base-select` or
+/// `base`): its button box is laid out as a normal CSS container (typically `inline-flex`) holding
+/// its custom invoker `<button>` or default selected-option label plus `::picker-icon`.
 pub fn is_base_select_dropdown(node: &crate::node::Node) -> bool {
     node.element_data().is_some_and(|el| {
         el.name.local == local_name!("select") && !select_is_listbox(el)
-    }) && node
-        .primary_styles()
-        .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect)
+    }) && node.primary_styles().is_some_and(|s| is_base_select_appearance(&s))
 }
 
 /// pyro: the custom invoker `<button>` child of a `base-select` drop-down, if any:
@@ -2118,9 +2119,7 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             while let Some(pid) = p {
                 let n = &doc.nodes[pid];
                 if n.element_data().is_some_and(|el| el.name.local == local_name!("select")) {
-                    found = n
-                        .primary_styles()
-                        .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect);
+                    found = n.primary_styles().is_some_and(|s| is_base_select_appearance(&s));
                     break;
                 }
                 p = n.parent;
@@ -2274,7 +2273,7 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
                 false,
                 None,
             )?;
-            if *style.get_box().get_appearance() != style::computed_values::appearance::T::BaseSelect
+            if !is_base_select_appearance(&style)
                 || style.get_box().display.is_none()
             {
                 return None;
@@ -2542,7 +2541,7 @@ fn optgroup_label(
     let select_id = select_ancestor(doc, node_id)?;
     let is_base = doc.nodes[select_id]
         .primary_styles()
-        .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect);
+        .is_some_and(|s| is_base_select_appearance(&s));
     // pyro: in customizable select, a first-element-child `<legend>` renders as its own box and
     // takes precedence over the `label` attribute; in a native select, a first-element-child
     // `<legend>`'s text supplies the optgroup label row instead (HTML § 4.10.11). A `<legend>`
