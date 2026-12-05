@@ -2061,13 +2061,6 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         let is_separator = is_word_separator(whitespace);
                         let is_soft_wrap_opportunity =
                             first_character.flags.is_soft_wrap_opportunity();
-                        let after_zwsp = !self.layout.data.zwsp_spaces.is_empty()
-                            && self
-                                .layout
-                                .data
-                                .zwsp_spaces
-                                .binary_search(&first_character.text_byte_start)
-                                .is_ok();
                         let max_height_exceeded = self.state.line.max_height_exceeded;
                         let style_index = first_character.style_index;
                         let style = &self.layout.data.styles[style_index as usize];
@@ -2095,7 +2088,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 max_advance,
                                 line_indent,
                             );
-                        } else if (is_soft_wrap_opportunity || after_zwsp || self.state.line.after_box)
+                        } else if (is_soft_wrap_opportunity || self.state.line.after_box)
                             && wraps_after(&self.layout.data.styles, self.state.line.last_char, style_index, text_wrap_mode)
                         {
                             // We don't record boundaries when the advance is 0. As we do not want overflowing content to cause extra consecutive
@@ -2278,13 +2271,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                         && index < start
                                         && index.checked_sub(1).is_some_and(|i| clusters[i].whitespace() == Whitespace::None)
                                 };
-                            let wraps_before_space = all_hang
-                                && self.state.line.has_inline_content
-                                && (after_zwsp
-                                    || (atom.characters()[0].whitespace == Whitespace::Space
-                                        && atom.is_soft_wrap_opportunity_before()));
                             if !wraps_before_ideographic_spaces
-                                && !wraps_before_space
                                 && !past_first_line
                                 && (all_hang
                                     || (advance == 0.0 && atom.characters()[0].whitespace == Whitespace::None)

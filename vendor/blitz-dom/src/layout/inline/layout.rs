@@ -3518,7 +3518,7 @@ fn span_padding_box(
                         }
                         (ibox.style_index, x0, x1)
                     }
-                    InlineBoxKind::OutOfFlow | InlineBoxKind::CustomOutOfFlow => continue,
+                    _ => (ibox.style_index, ibox.x, ibox.x),
                 },
             };
             let Some(own) = span_style(style_index) else {

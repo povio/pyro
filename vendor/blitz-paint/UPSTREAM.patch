@@ -23374,36 +23374,16 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
          let needs_clip = opacity < 1.0 || !bg_is_opaque;
  
          let max_shadow_rect = box_shadow.iter().fold(Rect::ZERO, |prev, shadow| {
-@@ -76,12 +527,71 @@
+@@ -76,12 +527,51 @@
                              continue;
                          }
  
 -                        // TODO draw shadows with matching individual radii instead of averaging
 -                        let radius = self.frame.border_radii.average();
-+                        // pyro: the shadow shape is the border box grown by the spread. When
-+                        // `corner-shape` is non-round, Blink offsets the contoured border box
-+                        // along its normals (`inset_contour(-spread)`) rather than using the
-+                        // round-corner cubic spread formula.
++                        // pyro: the shadow shape is the border box grown by the spread, each
++                        // corner's radii grown by the spread formula (CSS Backgrounds 3 §7.1.1).
                          let rect = self.frame.border_box.inflate(spread, spread);
 +                        if rect.width() <= 0.0 || rect.height() <= 0.0 {
-+                            continue;
-+                        }
-+                        if let Some(contour) = self
-+                            .frame
-+                            .corner_curvature
-+                            .filter(|&c| c != crate::kurbo_css::CornerCurvature::ROUND)
-+                            .and_then(|_| self.frame.inset_contour(Insets::uniform(-spread)))
-+                        {
-+                            let path = contour.path();
-+                            if blur == 0.0 {
-+                                scene.fill(Fill::NonZero, transform, shadow_color, None, &path);
-+                            } else {
-+                                let offset = Vec2::new(
-+                                    shadow.base.horizontal.px() as f64 * self.scale,
-+                                    shadow.base.vertical.px() as f64 * self.scale,
-+                                );
-+                                self.fill_shadow_path(scene, &path, shadow_color, offset, blur * self.scale);
-+                            }
 +                            continue;
 +                        }
 +                        let radii = spread_radii(
@@ -23450,7 +23430,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
                      }
                  }
              },
-@@ -95,8 +605,13 @@
+@@ -95,8 +585,13 @@
          if !has_inset_shadow {
              return;
          }
@@ -23464,7 +23444,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
  
          for shadow in box_shadow.iter().filter(|s| s.inset) {
              let shadow_color = shadow
-@@ -104,17 +619,64 @@
+@@ -104,17 +599,64 @@
                  .color
                  .resolve_to_absolute(&current_color)
                  .as_srgb_color();
@@ -23536,7 +23516,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
              scene.push_layer(
                  Fill::NonZero,
                  Mix::Normal,
-@@ -141,19 +703,38 @@
+@@ -141,19 +683,38 @@
                  None,
                  None,
              );

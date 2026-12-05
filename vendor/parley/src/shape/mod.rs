@@ -380,30 +380,6 @@ pub(crate) fn shape_text<'a, B: Brush>(
             .rposition(|cluster| cluster.whitespace() == parley_engine::shape::Whitespace::None)
             .unwrap_or(0) as u32;
     }
-    layout.data.zwsp_spaces.clear();
-    if text.contains(['\u{200B}', '\u{200C}', '\u{200D}']) {
-        let mut saw_zwsp = false;
-        let mut saw_space = false;
-        for (idx, ch) in text.char_indices() {
-            if ch == '\u{200B}' {
-                saw_zwsp = true;
-                saw_space = false;
-            } else if ch == ' ' {
-                if saw_zwsp {
-                    layout.data.zwsp_spaces.push(idx as u32);
-                }
-                saw_zwsp = false;
-                saw_space = true;
-            } else if matches!(ch, '\u{200C}' | '\u{200D}') && saw_space {
-                layout.data.zwsp_spaces.push(idx as u32);
-                saw_zwsp = false;
-                saw_space = false;
-            } else if !crate::resolve::tree::is_bidi_control(ch) && ch != '\u{2060}' {
-                saw_zwsp = false;
-                saw_space = false;
-            }
-        }
-    }
 }
 
 /// pyro: how the shaper trims a style's fullwidth punctuation (CSS `text-spacing-trim`): the
