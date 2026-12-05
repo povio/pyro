@@ -184,7 +184,7 @@ pub(crate) fn to_brush(paint: &usvg::Paint, opacity: usvg::Opacity) -> Option<(P
             Some((Paint::Gradient(gradient), transform))
         }
         usvg::Paint::RadialGradient(gr) => {
-            let stops: Vec<peniko::ColorStop> = gr
+            let mut stops: Vec<peniko::ColorStop> = gr
                 .stops()
                 .iter()
                 .map(|stop| peniko::ColorStop {
@@ -212,12 +212,27 @@ pub(crate) fn to_brush(paint: &usvg::Paint, opacity: usvg::Opacity) -> Option<(P
             ]
             .map(f64::from);
             let transform = Affine::new(arr);
-            let gradient = peniko::Gradient::new_two_point_radial(
-                start_center,
-                start_radius,
-                end_center,
-                end_radius,
-            )
+            // Concentric radial gradients with `fr > 0` and `pad` spread are equivalent
+            // to a single-circle radial gradient with stop offsets remapped to `[fr/r, 1]`,
+            // avoiding two-point radial numerical drift.
+            let gradient = if start_center == end_center
+                && start_radius > 0.0
+                && end_radius > start_radius
+                && gr.spread_method() == usvg::SpreadMethod::Pad
+            {
+                let ratio = start_radius / end_radius;
+                for stop in &mut stops {
+                    stop.offset = ratio + (1.0 - ratio) * stop.offset;
+                }
+                peniko::Gradient::new_radial(end_center, end_radius)
+            } else {
+                peniko::Gradient::new_two_point_radial(
+                    start_center,
+                    start_radius,
+                    end_center,
+                    end_radius,
+                )
+            }
             .with_stops(stops.as_slice())
             .with_extend(to_extend(gr.spread_method()));
             Some((Paint::Gradient(gradient), transform))
