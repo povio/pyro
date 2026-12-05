@@ -1040,6 +1040,7 @@ impl BaseDocument {
         let snapshots = SnapshotMap::new();
         let mut nodes = Box::new(NodeTree::new(config.raster_budget.clone()));
         nodes.forced_colors = config.media_environment.forced_colors;
+        nodes.font_ctx = font_ctx.clone();
         nodes.xml_document = config.xml_document;
         nodes.quirks_mode = config.quirks_mode;
         nodes.line_height_quirk = config.line_height_quirk;

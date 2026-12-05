@@ -311,6 +311,67 @@ fn load_svg_style_fonts(source: &[u8], base_db: &fontdb::Database) -> Option<Arc
     db.map(Arc::new)
 }
 
+/// pyro: `simplecss` (used by `usvg`) leaves the closing `}` of an `@font-face { ... }` block
+/// unconsumed, causing all subsequent rules in the same `<style>` element to be skipped.
+/// Since `load_svg_style_fonts` already loaded those `@font-face` rules into `fontdb`,
+/// strip `@font-face { ... }` blocks from `<style>` elements before `usvg` parses them.
+#[cfg(feature = "svg")]
+fn strip_svg_font_face_rules(source: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(source).ok()?;
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("@font-face") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let bytes = text.as_bytes();
+    while let Some(rel) = lower[pos..].find("@font-face") {
+        let at_start = pos + rel;
+        // Only strip inside `<style>...</style>` or CSS blocks; advance to `{` and matching `}`.
+        let Some(open_rel) = text[at_start + 10..].find('{') else {
+            break;
+        };
+        let mut i = at_start + 10 + open_rel + 1;
+        let mut depth = 1usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        while i < bytes.len() && depth > 0 {
+            let b = bytes[i];
+            if !in_sq && !in_dq && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                if let Some(end) = text[i + 2..].find("*/") {
+                    i += 2 + end + 2;
+                    continue;
+                } else {
+                    i = bytes.len();
+                    break;
+                }
+            }
+            match b {
+                b'\\' if in_sq || in_dq => {
+                    i += 1;
+                }
+                b'\'' if !in_dq => in_sq = !in_sq,
+                b'"' if !in_sq => in_dq = !in_dq,
+                b'{' if !in_sq && !in_dq => depth += 1,
+                b'}' if !in_sq && !in_dq => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth == 0 {
+            out.push_str(&text[pos..at_start]);
+            pos = i;
+        } else {
+            break;
+        }
+    }
+    if pos == 0 {
+        return None;
+    }
+    out.push_str(&text[pos..]);
+    Some(out.into_bytes())
+}
+
 #[cfg(feature = "svg")]
 fn svg_font_db() -> (Arc<fontdb::Database>, u64) {
     match &*WEB_FONT_DB.read().unwrap_or_else(|e| e.into_inner()) {
@@ -1481,6 +1542,12 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
     // pyro: parsed with the fonts loaded so far (a web font loaded since changes the text).
     let (base_fontdb, generation) = svg_font_db();
     let local_fontdb = load_svg_style_fonts(source, &base_fontdb);
+    let stripped_fonts = if local_fontdb.is_some() {
+        strip_svg_font_face_rules(source)
+    } else {
+        None
+    };
+    let source = stripped_fonts.as_deref().unwrap_or(source);
     let fontdb = local_fontdb.clone().unwrap_or(base_fontdb);
     let resources = resources.filter(|map| !map.read().unwrap().is_empty());
     let cacheable = params.is_empty() && local_fontdb.is_none() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);

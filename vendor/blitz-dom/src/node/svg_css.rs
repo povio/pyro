@@ -2495,6 +2495,21 @@ impl<'a> Writer<'a> {
                         rewrites.push(Rewrite { name: "baseline-shift", value: Some(val), in_style: true });
                     }
                 }
+                // pyro: `usvg` ignores `direction: rtl` for `text-anchor` (`start` <-> `end`).
+                if matches!(tag, "text" | "tspan" | "textPath" | "a")
+                    && style.get_inherited_box().direction == style::computed_values::direction::T::Rtl
+                {
+                    use style::values::specified::svg::TextAnchor;
+                    let flipped = match style.get_inherited_svg().text_anchor {
+                        TextAnchor::Start => Some("end"),
+                        TextAnchor::End => Some("start"),
+                        TextAnchor::Middle => None,
+                    };
+                    if let Some(val) = flipped {
+                        rewrites.retain(|r| r.name != "text-anchor");
+                        rewrites.push(Rewrite { name: "text-anchor", value: Some(val.into()), in_style: true });
+                    }
+                }
                 // A shape of no geometry renders nothing, its filter included (SVG 2, as
                 // Chromium paints it); usvg keeps the group the filter makes, where a flood
                 // would show.
@@ -2598,6 +2613,81 @@ impl<'a> Writer<'a> {
             rewrites.push(Rewrite { name: "x", value: None, in_style: false });
             rewrites.push(Rewrite { name: "y", value: None, in_style: false });
         }
+        let text_length_list_markup = if is_svg
+            && tag == "text"
+            && combining_clusters.is_none()
+            && data.attr(markup5ever::LocalName::from("textLength")).is_some()
+        {
+            super::svg_text_layout::rewrite_text_length_list(
+                node,
+                data.attr(local_name!("x")),
+                data.attr(local_name!("y")),
+                data.attr(markup5ever::LocalName::from("textLength")),
+                data.attr(markup5ever::LocalName::from("lengthAdjust")),
+            )
+        } else {
+            None
+        };
+        if text_length_list_markup.is_some() {
+            rewrites.push(Rewrite { name: "textLength", value: None, in_style: false });
+            rewrites.push(Rewrite { name: "lengthAdjust", value: None, in_style: false });
+        }
+        let shape_inside_markup = if is_svg
+            && tag == "text"
+            && combining_clusters.is_none()
+            && text_length_list_markup.is_none()
+        {
+            super::svg_text_layout::rewrite_shape_inside_text(node)
+        } else {
+            None
+        };
+        let shape_inside_inner = match shape_inside_markup {
+            Some((markup, anchor)) => {
+                if let Some(a) = anchor {
+                    rewrites.retain(|r| r.name != "text-anchor");
+                    rewrites.push(Rewrite { name: "text-anchor", value: Some(a.into()), in_style: true });
+                }
+                Some(markup)
+            }
+            None => None,
+        };
+        let inline_size_markup = if is_svg
+            && tag == "text"
+            && combining_clusters.is_none()
+            && text_length_list_markup.is_none()
+            && shape_inside_inner.is_none()
+        {
+            super::svg_text_layout::rewrite_inline_size_text(node, self.view_box_size())
+        } else {
+            None
+        };
+        let mut inline_size_rotate = None;
+        let inline_size_inner = match inline_size_markup {
+            Some((markup, rot)) => {
+                inline_size_rotate = rot;
+                if rot.is_some() {
+                    rewrites.retain(|r| r.name != "writing-mode");
+                    rewrites.push(Rewrite { name: "writing-mode", value: Some("horizontal-tb".into()), in_style: true });
+                }
+                Some(markup)
+            }
+            None => None,
+        };
+        let bidi_text_markup = if is_svg
+            && tag == "text"
+            && combining_clusters.is_none()
+            && text_length_list_markup.is_none()
+            && shape_inside_inner.is_none()
+            && inline_size_inner.is_none()
+            && styles.as_ref().is_some_and(|s| {
+                s.get_inherited_text().white_space_collapse
+                    == style::computed_values::white_space_collapse::T::Collapse
+            })
+        {
+            super::svg_text_layout::rewrite_bidi_text(node)
+        } else {
+            None
+        };
 
         // `mix-blend-mode: plus-lighter`, which usvg does not know: a group anyrender_svg
         // composites with the operator its id names.
@@ -2637,6 +2727,14 @@ impl<'a> Writer<'a> {
         if non_scaling_stroke {
             let id = self.new_id("nss");
             let _ = write!(self.out, "<g id=\"{id}\">");
+        }
+        if let Some((rx, ry)) = inline_size_rotate {
+            let _ = write!(
+                self.out,
+                "<g transform=\"rotate(90,{},{})\">",
+                num(rx),
+                num(ry)
+            );
         }
         self.out.push('<');
         self.out.push_str(tag);
@@ -2905,13 +3003,18 @@ impl<'a> Writer<'a> {
         // pyro: a rewritten `text-decoration` or `overflow` replaces the element's own declarations of it.
         let strip_td = rewrites.iter().any(|r| r.in_style && r.name == "text-decoration");
         let strip_ov = rewrites.iter().any(|r| r.in_style && r.name == "overflow");
+        let strip_ta = rewrites.iter().any(|r| r.in_style && r.name == "text-anchor");
+        let strip_wm = rewrites.iter().any(|r| r.in_style && r.name == "writing-mode");
         let style_attr = match style_attr {
-            Some(style) if strip_td || strip_ov => Some(
+            Some(style) if strip_td || strip_ov || strip_ta || strip_wm => Some(
                 style
                     .split(';')
                     .filter(|d| {
                         let k = d.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-                        !(strip_td && k.starts_with("text-decoration")) && !(strip_ov && k.starts_with("overflow"))
+                        !(strip_td && k.starts_with("text-decoration"))
+                            && !(strip_ov && k.starts_with("overflow"))
+                            && !(strip_ta && k == "text-anchor")
+                            && !(strip_wm && k == "writing-mode")
                     })
                     .filter(|d| !d.trim().is_empty())
                     .map(|d| format!("{};", d.trim()))
@@ -3084,8 +3187,35 @@ impl<'a> Writer<'a> {
                         let _ = encode_text_to_string(&line, &mut self.out);
                         self.out.push_str("</tspan>");
                     }
+                } else if let Some(markup) = text_length_list_markup {
+                    self.out.push_str(&markup);
+                } else if let Some(markup) = shape_inside_inner {
+                    self.out.push_str(&markup);
+                } else if let Some(markup) = inline_size_inner {
+                    self.out.push_str(&markup);
+                } else if let Some(markup) = bidi_text_markup {
+                    self.out.push_str(&markup);
                 } else {
-                    for &child_id in &node.children {
+                    let collapse_ws = is_svg
+                        && tag == "text"
+                        && styles.as_ref().is_some_and(|s| {
+                            s.get_inherited_text().white_space_collapse
+                                == style::computed_values::white_space_collapse::T::Collapse
+                        });
+                    for (idx, &child_id) in node.children.iter().enumerate() {
+                        if collapse_ws
+                            && let NodeData::Text(t) = &node.tree()[child_id].data
+                            && t.content.chars().all(|c| c.is_ascii_whitespace())
+                            && let Some(&next_id) = node.children.get(idx + 1)
+                            && let NodeData::Element(next_el) = &node.tree()[next_id].data
+                            && next_el.name.ns == ns!(svg)
+                            && matches!(&*next_el.name.local, "tspan" | "a" | "textPath")
+                            && (next_el.attr(local_name!("x")).is_some()
+                                || next_el.attr(local_name!("y")).is_some()
+                                || &*next_el.name.local == "textPath")
+                        {
+                            continue;
+                        }
                         self.write_node(&node.tree()[child_id], nesting + 1);
                     }
                 }
@@ -3102,6 +3232,9 @@ impl<'a> Writer<'a> {
             self.out.push_str("</");
             self.out.push_str(tag);
             self.out.push('>');
+        }
+        if inline_size_rotate.is_some() {
+            self.out.push_str("</g>");
         }
         if non_scaling_stroke {
             self.out.push_str("</g>");
