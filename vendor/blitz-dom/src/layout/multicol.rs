@@ -394,6 +394,8 @@ struct Breaks {
     /// The space between consecutive in-flow blocks (their margins): a column after a break in it
     /// starts at its end. Sorted by start.
     gaps: Vec<(f32, f32)>,
+    /// pyro: alignment gaps (e.g. `space-between`) that suppress across a single break but must not skip whole columns.
+    alignment_gaps: Vec<(f32, f32)>,
     /// pyro: lines `text-box-trim` trims where they start or end a column (`layout::text_box`):
     /// `(top, bottom, start trim, end trim)`, sorted by top.
     trims: Vec<(f32, f32, f32, f32)>,
@@ -660,7 +662,21 @@ impl Breaks {
             .iter()
             .rev()
             .take(4)
-            .find(|&&(a, b)| a <= at + EPSILON && at <= b + EPSILON)
+            .find(|&&(a, b)| a <= at + EPSILON && at < b - EPSILON)
+            .map_or((at, at), |&(a, b)| (a.min(at), b.max(at)))
+    }
+
+    fn break_at_with_height(&self, at: f32, height: f32) -> (f32, f32) {
+        let (end, next) = self.break_at(at);
+        if next > at + EPSILON {
+            return (end, next);
+        }
+        let index = self.alignment_gaps.partition_point(|&(a, _)| a <= at + EPSILON);
+        self.alignment_gaps[..index]
+            .iter()
+            .rev()
+            .take(4)
+            .find(|&&(a, b)| a <= at + EPSILON && at < b - EPSILON && b - at <= height + EPSILON)
             .map_or((at, at), |&(a, b)| (a.min(at), b.max(at)))
     }
 
@@ -865,7 +881,7 @@ impl Breaks {
                     })
                 }
             };
-            let (end, next) = self.break_at(end);
+            let (end, next) = self.break_at_with_height(end, height);
             run.columns.push((start, end.max(start)));
             if next >= to - EPSILON {
                 // Nothing but margins left.
@@ -1286,7 +1302,8 @@ impl LayoutPassState<'_> {
                     let col_start = content_top + col_index * height;
                     let col_end = col_start + height;
                     if top > col_start + EPSILON {
-                        let floor = col_end - parent_top;
+                        let margin_shift = self.nodes[id].unrounded_layout().location.y + (col_end - top);
+                        let floor = (col_end - parent_top).max(margin_shift);
                         if floor > self.nodes[id].unrounded_layout().location.y + EPSILON {
                             self.spanner_floors.insert(id, floor);
                             use taffy::CacheTree as _;
@@ -1320,7 +1337,7 @@ impl LayoutPassState<'_> {
                             continue;
                         }
                     }
-                    if top < content_top - EPSILON || (!push_if_tall && bottom - top > height + EPSILON) {
+                    if height <= EPSILON || top < content_top - EPSILON || (!push_if_tall && bottom - top > height + EPSILON) {
                         continue;
                     }
                     let col_index = ((top - content_top) / height + 1e-4).floor().max(0.0);
@@ -2039,15 +2056,16 @@ impl LayoutPassState<'_> {
             };
             // pyro: a spanner's forced breaks are breaks of the outer columns, where it is
             // (Chromium; WPT css-multicol `spanner-fragmentation-010`, `-012`).
-            let forced: Vec<(bool, bool)> = self
+            let forced: Vec<(bool, bool, bool)> = self
                 .doc
                 .column_spanners_of(dom_id)
                 .into_iter()
                 .map(|(id, _)| {
-                    self.nodes[id].primary_styles().map_or((false, false), |style| {
+                    self.nodes[id].primary_styles().map_or((false, false, false), |style| {
                         use style::values::computed::BreakBetween as B;
                         let forces = |b: B| matches!(b, B::Column | B::Always);
-                        (forces(style.get_box().break_before), forces(style.get_box().break_after))
+                        let unbreakable = avoids_column_break_inside(&style) || !fragmentable(&self.nodes[id], &style);
+                        (forces(style.get_box().break_before), forces(style.get_box().break_after), unbreakable)
                     })
                 })
                 .collect();
@@ -2119,8 +2137,14 @@ impl LayoutPassState<'_> {
                 if let Some(&(start, end, indent)) = spanners.get(part) {
                     let strip_end = end;
                     let (start, end) = (snap(start), snap(end));
-                    let (before, after) = forced.get(part).copied().unwrap_or((false, false));
+                    let (before, after, unbreakable) = forced.get(part).copied().unwrap_or((false, false, false));
                     if before && top > content_top + EPSILON {
+                        top = next_column(top);
+                    } else if unbreakable
+                        && top > content_top + EPSILON
+                        && end - start <= outer_height + EPSILON
+                        && top + (end - start) > boundary(top) + EPSILON
+                    {
                         top = next_column(top);
                     }
                     if let Some(rows) = slots_at(top) {
@@ -3535,6 +3559,7 @@ impl BaseDocument {
             floats.get(index).is_none_or(|&(start, _)| start >= b - EPSILON)
         });
         found.gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.alignment_gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
         // What overflows a box of a fixed height is content of the strip too.
         let end = end.max(found.bottom);
         found.trims.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3552,6 +3577,7 @@ impl BaseDocument {
             whole: merge(found.whole),
             constrained_whole: found.constrained_whole,
             gaps: found.gaps,
+            alignment_gaps: found.alignment_gaps,
             trims: found.trims,
             forced: found.forced,
             forced_at_start,
@@ -4876,7 +4902,9 @@ impl BaseDocument {
                                 found.forced.push(top - flex_layout.margin.top.max(0.0));
                             }
                         } else {
-                            found.forced.push(it.top - it.margin_top.max(0.0));
+                            let boundary = it.top - it.margin_top.max(0.0);
+                            found.forced.push(boundary);
+                            found.forced_parallel_items.push((it.id, top, boundary));
                         }
                     }
                     if it.force_after {
@@ -4896,16 +4924,30 @@ impl BaseDocument {
                                 end.max(it.top + 2.0 * EPSILON),
                             ));
                         }
-                        // Only suppress the flex row-gap, never flex item margins (CSS Flexbox 1 § 12).
+                        // Only suppress the flex row-gap, never flex item margins or alignment space (CSS Flexbox 1 § 12).
                         let gap_start = prev_bottom + prev_margin_bottom.max(0.0);
                         let gap_end = it.top - it.margin_top.max(0.0);
+                        let is_aligned_col = !flex_style.get_position().height.is_auto()
+                            && matches!(
+                                flex_style.get_position().justify_content.primary(),
+                                style::values::specified::align::AlignFlags::SPACE_BETWEEN
+                                    | style::values::specified::align::AlignFlags::SPACE_AROUND
+                                    | style::values::specified::align::AlignFlags::SPACE_EVENLY
+                                    | style::values::specified::align::AlignFlags::CENTER
+                                    | style::values::specified::align::AlignFlags::END
+                                    | style::values::specified::align::AlignFlags::FLEX_END
+                            );
                         if gap_end > gap_start + EPSILON
                             && (single_col
                                 || !items
                                     .iter()
                                     .any(|other| other.top < gap_end - EPSILON && other.bottom > gap_start + EPSILON))
                         {
-                            found.gaps.push((gap_start, gap_end));
+                            if is_aligned_col {
+                                found.alignment_gaps.push((gap_start, gap_end));
+                            } else {
+                                found.gaps.push((gap_start, gap_end));
+                            }
                         }
                     }
                     let unit_top = if it.leaf { it.top } else { it.bottom };
@@ -4914,6 +4956,13 @@ impl BaseDocument {
                     self.collect_parallel_item_monolithics(it.id, it.top, found);
                     let child = &self.nodes[it.id];
                     if let Some(style) = child.primary_styles() {
+                        if flex_style.get_box().overflow_y == Overflow::Clip
+                            && !fragmentable(child, &style)
+                            && !fragmentable_flex_or_grid(child, &style)
+                            && !child.flags.is_table_root()
+                        {
+                            found.parallel_items.push((it.id, top, it.top, it.bottom, true));
+                        }
                         let layout = child.unrounded_layout();
                         self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
                     }
@@ -4985,8 +5034,22 @@ impl BaseDocument {
                     }
                     let gap_start = prev_bottom + prev_m_bot;
                     let gap_end = row_top - row_m_top;
+                    let is_aligned_row = !flex_style.get_position().height.is_auto()
+                        && matches!(
+                            flex_style.get_position().align_content.primary(),
+                            style::values::specified::align::AlignFlags::SPACE_BETWEEN
+                                | style::values::specified::align::AlignFlags::SPACE_AROUND
+                                | style::values::specified::align::AlignFlags::SPACE_EVENLY
+                                | style::values::specified::align::AlignFlags::CENTER
+                                | style::values::specified::align::AlignFlags::END
+                                | style::values::specified::align::AlignFlags::FLEX_END
+                        );
                     if gap_end > gap_start + EPSILON {
-                        found.gaps.push((gap_start, gap_end));
+                        if is_aligned_row {
+                            found.alignment_gaps.push((gap_start, gap_end));
+                        } else {
+                            found.gaps.push((gap_start, gap_end));
+                        }
                     }
                 }
                 let unit_top = if row_leaf {
@@ -4999,13 +5062,47 @@ impl BaseDocument {
                 };
                 prev_row = Some((row_bottom, row_m_bot, unit_top, row_avoid_after));
 
+                let row_all_unbreakable = row_items.iter().all(|&i| {
+                    let c = &self.nodes[items[i].id];
+                    c.primary_styles().is_some_and(|s| {
+                        let avoid = avoids_column_break_inside(&s);
+                        avoid || (!fragmentable(c, &s) && !fragmentable_flex_or_grid(c, &s) && !c.flags.is_table_root())
+                    })
+                });
                 for &idx in row_items {
                     let it = &items[idx];
                     if row_items.len() > 1 {
                         self.collect_parallel_item_monolithics(it.id, it.top, found);
+                    } else if let Some(grandkids) = self.nodes[it.id].layout_children.borrow().as_deref() {
+                        for &cid in grandkids {
+                            let c = &self.nodes[cid];
+                            if !c.is_out_of_flow()
+                                && let Some(cs) = c.primary_styles()
+                                && !cs.get_box().display.is_none()
+                                && cs.clone_float() == Float::None
+                                && avoids_column_break_inside(&cs)
+                            {
+                                let cl = c.unrounded_layout();
+                                let ct = it.top + cl.location.y;
+                                let cb = ct + cl.size.height;
+                                if cb > ct + EPSILON {
+                                    found.parallel_items.push((cid, it.top, ct, cb, true));
+                                }
+                            }
+                        }
                     }
                     let child = &self.nodes[it.id];
                     if let Some(style) = child.primary_styles() {
+                        let avoid_inside = avoids_column_break_inside(&style);
+                        let is_monolithic = !fragmentable(child, &style)
+                            && !fragmentable_flex_or_grid(child, &style)
+                            && !(child.flags.is_table_root() && !avoid_inside)
+                            && !(is_multicol_style(&style) && fragmentable_but_multicol(child, &style));
+                        if (is_monolithic || avoid_inside)
+                            && (row_items.len() == 1 || row_all_unbreakable || it.top > row_top + EPSILON)
+                        {
+                            found.parallel_items.push((it.id, top, it.top, it.bottom, avoid_inside));
+                        }
                         let layout = child.unrounded_layout();
                         self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
                     }
@@ -5831,6 +5928,7 @@ struct Found {
     container: Option<crate::NodeId>,
     loose: Vec<(f32, f32)>,
     gaps: Vec<(f32, f32)>,
+    alignment_gaps: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::trims`].
     trims: Vec<(f32, f32, f32, f32)>,
     /// pyro: see [`Breaks::forced`]; `forced_after` from `break-after` (dropped after the last child).
@@ -6329,6 +6427,7 @@ mod tests {
             whole: Vec::new(),
             constrained_whole: Vec::new(),
             gaps: Vec::new(),
+            alignment_gaps: Vec::new(),
             trims: Vec::new(),
             forced: Vec::new(),
             forced_row_ends: Vec::new(),

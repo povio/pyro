@@ -700,7 +700,14 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // Do a final layout pass and gather the resulting layouts
     debug_log!("final_layout_pass");
-    let inflow_overflow_rect = final_layout_pass(tree, &mut flex_lines, &constants);
+    let (inflow_overflow_rect, max_bottom) = final_layout_pass(tree, &mut flex_lines, &constants);
+    if known_dimensions.height.is_none() && (constants.dir.is_row() || constants.dir == FlexDirection::Column) {
+        let expanded = (max_bottom + constants.content_box_inset.bottom)
+            .maybe_clamp(constants.min_size.height, constants.max_size.height);
+        if expanded > constants.container_size.height {
+            constants.container_size.height = expanded;
+        }
+    }
 
     // pyro: the lines' cross extents as `calculate_layout_line` placed them (css-gaps-1: a gap decoration
     // runs along a line and between two lines). A wrap-reverse container places its lines last first; a
@@ -3580,6 +3587,9 @@ fn calculate_flex_item(
     total_offset_main: &mut f32,
     total_offset_cross: f32,
     line_offset_cross: f32,
+    max_cross_end: &mut f32,
+    max_bottom: &mut f32,
+    line_pushed: &mut bool,
     #[cfg(feature = "content_size")] total_overflow_rect: &mut Rect<f32>,
     #[cfg(feature = "content_size")] overflow_container: &ScrollableOverflowContainer,
     constants: &AlgoConstants,
@@ -3636,11 +3646,22 @@ fn calculate_flex_item(
         *total_offset_main + item.offset_main + item.margin.main_start(direction) + main_relative_inset
     };
 
-    let offset_cross = total_offset_cross
+    let base_cross = total_offset_cross
         + item.offset_cross
         + effective_line_offset_cross
-        + item.margin.cross_start(direction)
-        + cross_relative_inset;
+        + item.margin.cross_start(direction);
+    let pushed_cross = if direction.is_row() {
+        match tree.child_min_top(item.node).filter(|&floor| floor > base_cross) {
+            Some(floor) => {
+                *line_pushed = true;
+                floor
+            }
+            None => base_cross,
+        }
+    } else {
+        base_cross
+    };
+    let offset_cross = pushed_cross + cross_relative_inset;
 
     let inner_baseline =
         child_first_baseline(layout_output.baselines.first, size.height, item.overflow.y).unwrap_or(size.height);
@@ -3648,8 +3669,10 @@ fn calculate_flex_item(
     let inner_last_baseline =
         item_last_baseline(layout_output.baselines.last, size.height, item.overflow.y).unwrap_or(size.height);
     if direction.is_row() {
-        let baseline_offset_cross =
-            total_offset_cross + item.offset_cross + effective_line_offset_cross + item.margin.cross_start(direction);
+        let baseline_offset_cross = pushed_cross;
+        let item_cross_end = pushed_cross + size.height + item.margin.cross_end(direction);
+        *max_cross_end = (*max_cross_end).max(item_cross_end);
+        *max_bottom = (*max_bottom).max(item_cross_end);
         item.baseline = baseline_offset_cross + inner_baseline;
         item.dominant_baseline = (constants.block_baseline_synthesis == 0.5).then(|| {
             let baselines = &layout_output.baselines;
@@ -3670,6 +3693,9 @@ fn calculate_flex_item(
         });
     } else {
         let baseline_offset_main = *total_offset_main + item.offset_main + item.margin.main_start(direction);
+        if direction == FlexDirection::Column {
+            *max_bottom = (*max_bottom).max(baseline_offset_main + size.height + item.margin.main_end(direction));
+        }
         item.baseline = baseline_offset_main + inner_baseline;
         item.last_baseline = baseline_offset_main + inner_last_baseline;
         // pyro: a column container in a vertical writing mode exports the central baseline of its main-start
@@ -3752,6 +3778,7 @@ fn calculate_layout_line(
     tree: &mut impl LayoutFlexboxContainer,
     line: &mut FlexLine,
     total_offset_cross: &mut f32,
+    max_bottom: &mut f32,
     #[cfg(feature = "content_size")] overflow_rect: &mut Rect<f32>,
     #[cfg(feature = "content_size")] overflow_container: &ScrollableOverflowContainer,
     constants: &AlgoConstants,
@@ -3765,7 +3792,10 @@ fn calculate_layout_line(
     } else {
         padding_border.main_start(direction)
     };
+    let saved_offset_main = total_offset_main;
     let line_offset_cross = line.offset_cross;
+    let mut max_cross_end = *total_offset_cross + line_offset_cross + line.cross_size;
+    let mut line_pushed = false;
 
     let is_rtl_column = layout_direction.is_rtl() && direction.is_column();
     if is_rtl_column {
@@ -3780,6 +3810,9 @@ fn calculate_layout_line(
                 &mut total_offset_main,
                 *total_offset_cross,
                 line_offset_cross,
+                &mut max_cross_end,
+                max_bottom,
+                &mut line_pushed,
                 #[cfg(feature = "content_size")]
                 overflow_rect,
                 #[cfg(feature = "content_size")]
@@ -3795,6 +3828,9 @@ fn calculate_layout_line(
                 &mut total_offset_main,
                 *total_offset_cross,
                 line_offset_cross,
+                &mut max_cross_end,
+                max_bottom,
+                &mut line_pushed,
                 #[cfg(feature = "content_size")]
                 overflow_rect,
                 #[cfg(feature = "content_size")]
@@ -3805,7 +3841,72 @@ fn calculate_layout_line(
     }
 
     if !is_rtl_column {
-        *total_offset_cross += line_offset_cross + line.cross_size;
+        if direction.is_row() && !constants.is_wrap_reverse {
+            let expanded_end = max_cross_end;
+            let orig_end = *total_offset_cross + line_offset_cross + line.cross_size;
+            if line_pushed && expanded_end > orig_end + 1e-4 {
+                let new_line_cross = expanded_end - (*total_offset_cross + line_offset_cross);
+                let mut restretched = false;
+                for item in line.items.iter_mut() {
+                    if item.align_self.keyword == AlignItemsKeyword::Stretch
+                        && item.size_style.cross(direction).is_auto()
+                        && !item.margin_is_auto.cross_start(direction)
+                        && !item.margin_is_auto.cross_end(direction)
+                    {
+                        let target_h = (new_line_cross - item.margin.cross_axis_sum(direction)).max(0.0);
+                        if item.target_size.height < target_h - 1e-4 {
+                            item.target_size.height = target_h;
+                            restretched = true;
+                        }
+                    }
+                }
+                if restretched {
+                    let mut main_cursor = saved_offset_main;
+                    let mut dummy_ce = max_cross_end;
+                    let mut dummy_lp = false;
+                    if direction.is_reverse() {
+                        for item in line.items.iter_mut().rev() {
+                            calculate_flex_item(
+                                tree,
+                                item,
+                                &mut main_cursor,
+                                *total_offset_cross,
+                                line_offset_cross,
+                                &mut dummy_ce,
+                                max_bottom,
+                                &mut dummy_lp,
+                                #[cfg(feature = "content_size")]
+                                overflow_rect,
+                                #[cfg(feature = "content_size")]
+                                overflow_container,
+                                constants,
+                            );
+                        }
+                    } else {
+                        for item in line.items.iter_mut() {
+                            calculate_flex_item(
+                                tree,
+                                item,
+                                &mut main_cursor,
+                                *total_offset_cross,
+                                line_offset_cross,
+                                &mut dummy_ce,
+                                max_bottom,
+                                &mut dummy_lp,
+                                #[cfg(feature = "content_size")]
+                                overflow_rect,
+                                #[cfg(feature = "content_size")]
+                                overflow_container,
+                                constants,
+                            );
+                        }
+                    }
+                }
+            }
+            *total_offset_cross = max_cross_end;
+        } else {
+            *total_offset_cross += line_offset_cross + line.cross_size;
+        }
     }
 }
 
@@ -3815,7 +3916,7 @@ fn final_layout_pass(
     tree: &mut impl LayoutFlexboxContainer,
     flex_lines: &mut [FlexLine],
     constants: &AlgoConstants,
-) -> Rect<f32> {
+) -> (Rect<f32>, f32) {
     #[cfg(feature = "content_size")]
     let overflow_container = ScrollableOverflowContainer {
         parent_is_scroll_container: constants.is_scroll_container,
@@ -3833,6 +3934,7 @@ fn final_layout_pass(
 
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let mut overflow_rect = Rect::ZERO;
+    let mut max_bottom = 0.0f32;
 
     if constants.is_wrap_reverse {
         for line in flex_lines.iter_mut().rev() {
@@ -3840,6 +3942,7 @@ fn final_layout_pass(
                 tree,
                 line,
                 &mut total_offset_cross,
+                &mut max_bottom,
                 #[cfg(feature = "content_size")]
                 &mut overflow_rect,
                 #[cfg(feature = "content_size")]
@@ -3853,6 +3956,7 @@ fn final_layout_pass(
                 tree,
                 line,
                 &mut total_offset_cross,
+                &mut max_bottom,
                 #[cfg(feature = "content_size")]
                 &mut overflow_rect,
                 #[cfg(feature = "content_size")]
@@ -3882,7 +3986,7 @@ fn final_layout_pass(
             bottom: constants.padding.bottom,
         });
     }
-    overflow_rect
+    (overflow_rect, max_bottom)
 }
 
 /// Collect out-of-flow candidates in document order: direct out-of-flow children (computing their
