@@ -1549,21 +1549,17 @@ impl LayoutPassState<'_> {
                 let run = breaks.fill(height, MAX_COLUMNS);
                 let mut changed = false;
                 for &(id, parent_top, top, bottom) in &breaks.parallel_floats {
-                    let col_index = ((top - content_top) / height + 1e-4).floor().max(0.0);
-                    let start = content_top + col_index * height;
-                    let end = start + height;
-                    if top > start + EPSILON && bottom > end + EPSILON && bottom - top <= height + EPSILON {
-                        let floor = end - parent_top;
-                        if floor > self.nodes[id].unrounded_layout().location.y + EPSILON {
-                            self.spanner_floors.insert(id, floor);
-                            use taffy::CacheTree as _;
-                            let mut at = Some(id);
-                            while let Some(node) = at.filter(|&n| n != dom_id) {
-                                self.cache_clear(crate::taffy_node_id(node));
-                                at = self.nodes[node].layout_parent.get();
-                            }
-                            changed = true;
+                    let index = run.columns.partition_point(|&(_, end)| end <= top + EPSILON);
+                    if let Some(&(start, end)) = run.columns.get(index) && top > start + EPSILON && bottom > end + EPSILON && bottom - top <= height + EPSILON && let Some(&(next, _)) = run.columns.get(index + 1) {
+                        let floor = next - parent_top;
+                        self.spanner_floors.insert(id, floor);
+                        use taffy::CacheTree as _;
+                        let mut at = Some(id);
+                        while let Some(node) = at.filter(|&n| n != dom_id) {
+                            self.cache_clear(crate::taffy_node_id(node));
+                            at = self.nodes[node].layout_parent.get();
                         }
+                        changed = true;
                     }
                 }
                 let mut parents = std::collections::BTreeMap::new();

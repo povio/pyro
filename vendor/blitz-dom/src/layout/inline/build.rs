@@ -1162,9 +1162,6 @@ fn build_inline_layout_with(
             direction,
             root_bidi,
         ));
-        if root_bidi == style::computed_values::unicode_bidi::T::Plaintext {
-            builder.set_plaintext_fallback_rtl(direction == style::computed_values::direction::T::Rtl);
-        }
     }
 
     let text_transform = root_node_style

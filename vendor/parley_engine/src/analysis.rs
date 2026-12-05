@@ -982,7 +982,7 @@ pub(crate) fn analyze_text(
         analysis.object_levels.clear();
         analysis.paragraph_levels.clear();
         let mut start = 0;
-        let mut auto_fallback = BidiLevel::new(u8::from(options.plaintext_fallback_rtl));
+        let auto_fallback = BidiLevel::new(u8::from(options.plaintext_fallback_rtl));
         while start < stream.len() {
             let end = stream[start..]
                 .iter()
@@ -993,7 +993,6 @@ pub(crate) fn analyze_text(
                 options.base_direction,
                 auto_fallback,
             );
-            auto_fallback = analyzer.bidi.base_level();
             if start == 0 {
                 analysis.paragraph_level = analyzer.bidi.base_level();
             } else {

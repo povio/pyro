@@ -1422,7 +1422,7 @@ index 3370fa2..0daa95d 100644
      fn fill_rule_does_not_control_clipping() {
          assert_eq!(clip_rule("", r#"fill-rule="evenodd""#), Fill::NonZero);
 diff --git a/src/render.rs b/src/render.rs
-index 2e9e1c4..aaf73e6 100644
+index 2e9e1c4..eb362ce 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -2,112 +2,232 @@
@@ -1762,7 +1762,7 @@ index 2e9e1c4..aaf73e6 100644
 +                            }
 +                        }
 +                        let size = svg.size();
-+                        let bbox = svg.root().abs_bounding_box();
++                        let bbox = svg.root().abs_layer_bounding_box();
 +                        let needs_clip = !is_single_raster_wrap(svg.root())
 +                            && (bbox.left() < -1e-3
 +                                || bbox.top() < -1e-3
