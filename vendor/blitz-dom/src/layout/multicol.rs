@@ -1184,6 +1184,13 @@ impl LayoutPassState<'_> {
                 for (e, d) in entry.iter_mut().zip(deltas.iter()) {
                     *e += d;
                 }
+                if self.nodes[*id].primary_styles().is_some_and(|s| {
+                    s.get_position().height.is_auto()
+                        && taffy::CoreStyle::aspect_ratio(&stylo_taffy::TaffyStyloStyle::from(&**s)).is_some()
+                }) {
+                    let prev = self.column_expansion.get(id).copied().unwrap_or(0.0);
+                    self.column_expansion.insert(*id, prev + shift);
+                }
                 use taffy::CacheTree as _;
                 let mut at = Some(*id);
                 while let Some(node) = at.filter(|&n| n != dom_id) {
@@ -1542,17 +1549,21 @@ impl LayoutPassState<'_> {
                 let run = breaks.fill(height, MAX_COLUMNS);
                 let mut changed = false;
                 for &(id, parent_top, top, bottom) in &breaks.parallel_floats {
-                    let index = run.columns.partition_point(|&(_, end)| end <= top + EPSILON);
-                    if let Some(&(start, end)) = run.columns.get(index) && top > start + EPSILON && bottom > end + EPSILON && bottom - top <= height + EPSILON && let Some(&(next, _)) = run.columns.get(index + 1) {
-                        let floor = next - parent_top;
-                        self.spanner_floors.insert(id, floor);
-                        use taffy::CacheTree as _;
-                        let mut at = Some(id);
-                        while let Some(node) = at.filter(|&n| n != dom_id) {
-                            self.cache_clear(crate::taffy_node_id(node));
-                            at = self.nodes[node].layout_parent.get();
+                    let col_index = ((top - content_top) / height + 1e-4).floor().max(0.0);
+                    let start = content_top + col_index * height;
+                    let end = start + height;
+                    if top > start + EPSILON && bottom > end + EPSILON && bottom - top <= height + EPSILON {
+                        let floor = end - parent_top;
+                        if floor > self.nodes[id].unrounded_layout().location.y + EPSILON {
+                            self.spanner_floors.insert(id, floor);
+                            use taffy::CacheTree as _;
+                            let mut at = Some(id);
+                            while let Some(node) = at.filter(|&n| n != dom_id) {
+                                self.cache_clear(crate::taffy_node_id(node));
+                                at = self.nodes[node].layout_parent.get();
+                            }
+                            changed = true;
                         }
-                        changed = true;
                     }
                 }
                 let mut parents = std::collections::BTreeMap::new();
@@ -4442,12 +4453,20 @@ impl BaseDocument {
                     let margin_box = (child_top - m_top, child_bottom + m_bot);
                     found.strict.push(margin_box);
                     found.loose.push(margin_box);
-                } else if avoids_column_break_inside(&style) {
+                } else if avoids_column_break_inside(&style)
+                    || (child.flags.is_inline_root()
+                        && child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
+                        && child.element_data().is_some_and(|e| {
+                            e.inline_layout_data.as_deref().is_some_and(|t| {
+                                t.layout.lines().filter(|l| !l.text_range().is_empty() || l.items().next().is_some()).count() <= 1
+                            })
+                        }))
+                {
                     if found.container != Some(parent)
                         && top + node.unrounded_layout().size.height > child_top + EPSILON
                     {
                         found.parallel_floats.push((child_id, top, child_top, child_bottom));
-                    } else {
+                    } else if avoids_column_break_inside(&style) {
                         found.strict.push((child_top - m_top, child_bottom + m_bot));
                     }
                 } else if m_bot > EPSILON {

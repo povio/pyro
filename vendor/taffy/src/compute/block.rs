@@ -2906,10 +2906,15 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 // the preceding margins (the child's own collapsed-through margins are not yet known).
                 let estimated_y = committed_y_offset
                     + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
-                let mut child_block_ctx = block_ctx.sub_context(estimated_y.max(clear_pos), insets);
+                let child_y_offset = estimated_y.max(clear_pos);
+                #[cfg(feature = "float_layout")]
+                let float_mark = block_ctx.float_mark();
+                #[cfg(feature = "float_layout")]
+                let float_snapshot = block_ctx.float_snapshot();
+                let mut child_block_ctx = block_ctx.sub_context(child_y_offset, insets);
                 let output = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
                 item.trim_relayout = (margin_trim.end && inputs.run_mode == RunMode::PerformLayout)
-                    .then_some((inputs, estimated_y.max(clear_pos), insets));
+                    .then_some((inputs, child_y_offset, insets));
 
                 // Extract float contribution from child block context
                 #[cfg(feature = "float_layout")]
@@ -2921,10 +2926,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
                 }
 
-                output
+                (output, Some((inputs, insets, child_y_offset, float_mark, float_snapshot)))
             } else {
-                tree.compute_child_layout(item.node_id, inputs)
+                (tree.compute_child_layout(item.node_id, inputs), None)
             };
+            let (mut item_layout, same_bfc_state) = item_layout;
             item.oof_candidates = item_layout.oof_candidates.take();
             let final_size = item_layout.size;
 
@@ -3114,10 +3120,19 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             // Floats within the child are positioned relative to the child's border-top, so the
             // child's (margin-collapsed) position, rather than its relative offset, is added.
             #[cfg(feature = "float_layout")]
-            if item.is_in_same_bfc {
-                block_ctx.add_child_floated_content_height_contribution(
-                    location.y - inset_offset.y + child_float_contribution,
-                );
+            if let Some((inputs, insets, child_y_offset, float_mark, float_snapshot)) = same_bfc_state {
+                let actual_y = location.y - inset_offset.y;
+                if (actual_y - child_y_offset).abs() > 0.01 && block_ctx.float_mark() != float_mark {
+                    block_ctx.restore_floats(&float_snapshot);
+                    let mut child_block_ctx = block_ctx.sub_context(actual_y, insets);
+                    item_layout = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
+                    item.trim_relayout =
+                        (margin_trim.end && inputs.run_mode == RunMode::PerformLayout).then_some((inputs, actual_y, insets));
+                    child_float_contribution = child_block_ctx.floated_content_height_contribution();
+                    let child_top_adjoining_floats = child_block_ctx.top_adjoining_floats();
+                    block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
+                }
+                block_ctx.add_child_floated_content_height_contribution(actual_y + child_float_contribution);
             }
 
             // Apply alignment. `justify-self` aligns the item's margin box within its alignment
