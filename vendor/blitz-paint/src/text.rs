@@ -38,21 +38,31 @@ pub(crate) struct VerticalLine {
 }
 
 impl VerticalLine {
-    pub(crate) fn new(line: &Line<'_, TextBrush>, sideways: bool, _all_upright: bool) -> Self {
+    pub(crate) fn new(line: &Line<'_, TextBrush>, sideways: bool, _all_upright: bool, source: Option<&str>) -> Self {
         // A fragment's box is its whole-pixel ascent and descent, around the middle of which the
         // tallest fragment in the line (the one that sets its height) has the central baseline.
         let mut central_x_height = 0.0;
-        let central = line.items()
-            .filter_map(|item| match item {
+        let is_ascii_whitespace = |run: &parley::GlyphRun<'_, TextBrush>| {
+            source
+                .and_then(|text| text.get(run.run().text_range()))
+                .is_some_and(|slice| !slice.is_empty() && slice.chars().all(|c| c.is_ascii_whitespace()))
+        };
+        let non_edge = || {
+            line.items().filter_map(|item| match item {
                 // pyro: a run aligned by its box's edge keeps its own place
                 // (`VerticalLine::central_for`).
                 PositionedLayoutItem::GlyphRun(run) if !run.edge_aligned() => Some(run),
                 _ => None,
             })
-            .max_by_key(|run| {
-                let metrics = run.run().font_metrics();
-                (metrics.ascent.round() + metrics.descent.round()) as i64
-            })
+        };
+        let metric_height = |run: &parley::GlyphRun<'_, TextBrush>| {
+            let metrics = run.run().font_metrics();
+            (metrics.ascent.round() + metrics.descent.round()) as i64
+        };
+        let central = non_edge()
+            .filter(|run| !is_ascii_whitespace(run))
+            .max_by_key(metric_height)
+            .or_else(|| non_edge().max_by_key(metric_height))
             .map(|run| {
                 let metrics = run.run().font_metrics();
                 central_x_height = metrics.x_height.unwrap_or(run.run().font_size() / 2.0);
@@ -2713,9 +2723,16 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
         let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
             continue;
         };
-        let shift = vertical.map_or(0.0, |vertical| vertical.fragment_shift(&glyph_run).translation().y);
         let (top, bottom) = line.span_content_area(glyph_run.style_index());
-        let content = (f64::from(top) + shift, f64::from(bottom) + shift);
+        // pyro: centre the style's primary-font content area on the run's central baseline so
+        // fallback glyphs in the base (e.g. halfwidth/CJK punctuation) do not shift the edge
+        // (WPT css-ruby `ruby-overhang-spaces-vertical-004`, `-006`).
+        let content = if let Some(central) = vertical.and_then(|vertical| vertical.central_for(&glyph_run)) {
+            let half = (f64::from(bottom) - f64::from(top)) / 2.0;
+            (f64::from(central) - half, f64::from(central) + half)
+        } else {
+            (f64::from(top), f64::from(bottom))
+        };
         let node_id = glyph_run.style().brush.id;
         advances.clear();
         advances.extend(glyph_run.glyphs().map(|glyph| glyph.advance));

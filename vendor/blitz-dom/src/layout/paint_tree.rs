@@ -550,6 +550,43 @@ impl BaseDocument {
                 }
                 return Some((id, owner));
             }
+            // pyro: a non-clipping positioned layer root (e.g. `position: relative; z-index: auto`)
+            // outside any multi-column container already paints its positioned children in
+            // `paint_children`: let escaping `z-index: auto` descendants join them in tree order
+            // instead of painting after the whole ancestor (`acid2`).
+            if node.z_index() == 0 && clip_owner_of(self, box_parent).is_none() {
+                let mut has_multicol = false;
+                let mut scan = box_parent;
+                while let Some(n) = scan {
+                    if n == cb {
+                        break;
+                    }
+                    if self.nodes[n].column_fragments().is_some()
+                        || self.nodes[n].vertical_column_fragments().is_some()
+                    {
+                        has_multicol = true;
+                        break;
+                    }
+                    scan = crate::layout::scroll_markers::box_parent(&self.nodes, n);
+                }
+                if !has_multicol {
+                    let mut cur = box_parent;
+                    while let Some(owner) = cur {
+                        if self.nodes[owner].stacking_context.is_some() || contains(self, owner, Some(cb)) {
+                            break;
+                        }
+                        if self.nodes[owner].is_paint_layer_root()
+                            && self.nodes[owner]
+                                .primary_styles()
+                                .is_some_and(|s| s.clone_position() != Position::Static)
+                            && holds_positioned(self, owner)
+                        {
+                            return Some((id, owner));
+                        }
+                        cur = crate::layout::scroll_markers::box_parent(&self.nodes, owner);
+                    }
+                }
+            }
             let target = context_of(self, box_parent);
             (target != context_of(self, Some(cb))).then_some((id, target))
         }).collect();
