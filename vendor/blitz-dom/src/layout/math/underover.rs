@@ -564,7 +564,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
             block_offset: ascent - over_offset - over.ascent,
         });
     }
-    MathLayout { content_width: max - min, ascent, descent, children: placements, italic_correction: 0.0 }
+    MathLayout { content_width: max - min, ascent, descent, children: placements, italic_correction: 0.0, ..Default::default() }
 }
 
 #[cfg(test)]

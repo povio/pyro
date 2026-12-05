@@ -362,8 +362,17 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                     crate::values::computed::Appearance::Listbox | crate::values::computed::Appearance::Menulist
                 );
             if !parent_is_base_select {
+                use crate::values::specified::box_::{DisplayInside, DisplayOutside};
                 let parent_display = *parent_box.get_display();
-                blockify_if!(parent_display.is_item_container());
+                // pyro: MathML Core § 2.1: HTML children of a MathML layout box (`display: math`,
+                // represented in the UA sheet by inline-flow MathML elements) are blockified, as
+                // Chromium's `LayoutNG` MathML box does (`first-line-first-letter-pseudo-elements-004`).
+                let in_math_layout = element.is_some_and(|e| {
+                    !e.is_mathml_element()
+                        && e.traversal_parent().is_some_and(|p| p.is_mathml_element())
+                }) && parent_display.outside() == DisplayOutside::Inline
+                    && parent_display.inside() == DisplayInside::Flow;
+                blockify_if!(parent_display.is_item_container() || parent_display.is_pyro_math() || in_math_layout);
             }
         }
 
@@ -412,6 +421,11 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             .get_parent_box()
             .get_display()
             .is_item_container()
+            || self
+                .style
+                .get_parent_box()
+                .get_display()
+                .is_pyro_math()
             || self
                 .style
                 .get_parent_flags()

@@ -187,6 +187,8 @@ pub struct ElementData {
     pub(crate) math_kind: Option<crate::layout::math::MathKind>,
     /// pyro: a MathML box's italic correction as its last layout set it, CSS px (`layout::math`).
     pub(crate) math_italic_correction: f32,
+    /// pyro: a MathML box's propagated ink `(ascent, descent)` from its last layout (`layout::math`).
+    pub(crate) math_ink: Option<(f32, f32)>,
 
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
@@ -566,6 +568,7 @@ impl Clone for ElementData {
             math_stretch: None,
             math_kind: None,
             math_italic_correction: 0.0,
+            math_ink: None,
             reference_images: self.reference_images.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
             list_item_data: self.list_item_data.clone(),
@@ -725,6 +728,7 @@ impl ElementData {
             math_stretch: None,
             math_kind: None,
             math_italic_correction: 0.0,
+            math_ink: None,
             reference_images: ThinVec::new(),
 
             stylo_element_data: Default::default(),

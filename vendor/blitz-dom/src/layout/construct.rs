@@ -1507,14 +1507,15 @@ fn collect_layout_children_with_wrap(
                 classify_flow_children(doc, container_node_id, &mut classification);
             }
 
-            // pyro: HTML-in-Canvas: a drawable canvas is a replaced (atomic inline) box whose
-            // children are laid out inside it (`layout_drawable_canvas_children`): it is no inline
-            // box to split around a block child, nor one whose box is not its own. Split, it painted
-            // nothing (no background, and its children are not painted in place): WPT
-            // html/canvas/element/manual/draw-element-image.
-            let drawable_canvas = doc.nodes[container_node_id].element_data().is_some_and(|element| element.is_drawable_canvas());
+            // pyro: HTML-in-Canvas: a drawable canvas (or any atomic inline box, e.g. a MathML token)
+            // lays out its children inside itself: it is no inline box to split around a block child,
+            // nor one whose box is not its own (matches `Node::is_or_contains_block`, which returns
+            // `false` for `replaced::is_inline_box`).
+            let atomic_inline = doc.nodes[container_node_id].element_data().is_some_and(|element| {
+                element.is_drawable_canvas() || super::replaced::is_inline_box(element)
+            });
             // pyro: an inline box with block-level content is split around it (CSS 2.1 § 9.2.1.1).
-            let split_inline = !drawable_canvas
+            let split_inline = !atomic_inline
                 && doc.nodes[container_node_id]
                 .display_style()
                 .is_some_and(|display| display.is_inline_flow())
@@ -1528,7 +1529,7 @@ fn collect_layout_children_with_wrap(
 
             // Inline box whose in-flow content is block-level only: it is laid out as block
             // boxes, so paint must not draw its own box over them.
-            if !drawable_canvas
+            if !atomic_inline
                 && doc.nodes[container_node_id]
                 .display_style()
                 .is_some_and(|display| display.is_inline_flow())

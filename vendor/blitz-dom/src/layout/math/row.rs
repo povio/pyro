@@ -22,6 +22,8 @@ pub(crate) fn layout_row_with_spacing(
 ) -> MathLayout {
     let ascent = children.iter().fold(0.0f32, |ascent, child| ascent.max(child.ascent));
     let descent = children.iter().fold(0.0f32, |descent, child| descent.max(child.descent));
+    let ink_ascent = children.iter().fold(0.0f32, |ascent, child| ascent.max(child.ink_ascent));
+    let ink_descent = children.iter().fold(0.0f32, |descent, child| descent.max(child.ink_descent));
     let mut offset = 0.0f32;
     let mut placements = Vec::with_capacity(children.len());
     for child in children {
@@ -30,20 +32,22 @@ pub(crate) fn layout_row_with_spacing(
         placements.push(ChildPlacement { metrics: *child, inline_offset: offset, block_offset: ascent - child.ascent });
         offset += child.margin_box_width() + rspace;
     }
-    MathLayout { content_width: offset, ascent, descent, children: placements, italic_correction: 0.0 }
+    MathLayout { content_width: offset, ascent, descent, children: placements, italic_correction: 0.0, ink: Some((ink_ascent, ink_descent)) }
 }
 
 /// The row's layout of `children`.
 pub(crate) fn layout_row(_ctx: &MathContext, children: &[ChildMetrics]) -> MathLayout {
     let ascent = children.iter().fold(0.0f32, |ascent, child| ascent.max(child.ascent));
     let descent = children.iter().fold(0.0f32, |descent, child| descent.max(child.descent));
+    let ink_ascent = children.iter().fold(0.0f32, |ascent, child| ascent.max(child.ink_ascent));
+    let ink_descent = children.iter().fold(0.0f32, |descent, child| descent.max(child.ink_descent));
     let mut offset = 0.0f32;
     let mut placements = Vec::with_capacity(children.len());
     for child in children {
         placements.push(ChildPlacement { metrics: *child, inline_offset: offset, block_offset: ascent - child.ascent });
         offset += child.margin_box_width();
     }
-    MathLayout { content_width: offset, ascent, descent, children: placements, italic_correction: 0.0 }
+    MathLayout { content_width: offset, ascent, descent, children: placements, italic_correction: 0.0, ink: Some((ink_ascent, ink_descent)) }
 }
 
 #[cfg(test)]

@@ -197,15 +197,21 @@ fn layout_postscripts(
     let mut width = base_width;
     let mut ascent = base.ascent;
     let mut descent = base.descent;
+    let mut ink_ascent = base.ink_ascent;
+    let mut ink_descent = base.ink_descent;
     if let Some(sub) = &sub {
         width = width.max(base_width - large_op_italic + sub.margin_box_width() + params.space_after_script);
         ascent = ascent.max(sub.ascent - sub_shift);
         descent = descent.max(sub.descent + sub_shift);
+        ink_ascent = ink_ascent.max(sub.ink_ascent - sub_shift);
+        ink_descent = ink_descent.max(sub.ink_descent + sub_shift);
     }
     if let Some(sup) = &sup {
         width = width.max(base_width + italic + sup.margin_box_width() + params.space_after_script);
         ascent = ascent.max(sup.ascent + super_shift);
         descent = descent.max(sup.descent - super_shift);
+        ink_ascent = ink_ascent.max(sup.ink_ascent + super_shift);
+        ink_descent = ink_descent.max(sup.ink_descent - super_shift);
     }
     let mut placements = Vec::with_capacity(3);
     placements.push(ChildPlacement { metrics: base, inline_offset: 0.0, block_offset: ascent - base.ascent });
@@ -215,7 +221,7 @@ fn layout_postscripts(
     if let Some(sup) = sup {
         placements.push(ChildPlacement { metrics: sup, inline_offset: base_width + italic, block_offset: ascent - super_shift - sup.ascent });
     }
-    MathLayout { content_width: width, ascent, descent, children: placements, italic_correction: 0.0 }
+    MathLayout { content_width: width, ascent, descent, children: placements, italic_correction: 0.0, ink: Some((ink_ascent, ink_descent)) }
 }
 
 /// `mmultiscripts` (§ 3.4.3.1).
@@ -232,9 +238,13 @@ fn layout_multiscripts(params: &Parameters, children: &[ChildMetrics], structure
     }
     let mut ascent = base.ascent;
     let mut descent = base.descent;
+    let mut ink_ascent = base.ink_ascent;
+    let mut ink_descent = base.ink_descent;
     for (sub, sup) in pairs() {
         ascent = ascent.max(children[sub].ascent - sub_shift).max(children[sup].ascent + super_shift);
         descent = descent.max(children[sub].descent + sub_shift).max(children[sup].descent - super_shift);
+        ink_ascent = ink_ascent.max(children[sub].ink_ascent - sub_shift).max(children[sup].ink_ascent + super_shift);
+        ink_descent = ink_descent.max(children[sub].ink_descent + sub_shift).max(children[sup].ink_descent - super_shift);
     }
     let sub_block = |sub: &ChildMetrics| ascent + sub_shift - sub.ascent;
     let sup_block = |sup: &ChildMetrics| ascent - super_shift - sup.ascent;
@@ -275,7 +285,7 @@ fn layout_multiscripts(params: &Parameters, children: &[ChildMetrics], structure
         cursor += sub_metrics.margin_box_width().max(sup_metrics.margin_box_width()) + params.space_after_script;
     }
     placed.sort_by_key(|(index, _)| *index);
-    MathLayout { content_width: width, ascent, descent, children: placed.into_iter().map(|(_, placement)| placement).collect(), italic_correction: 0.0 }
+    MathLayout { content_width: width, ascent, descent, children: placed.into_iter().map(|(_, placement)| placement).collect(), italic_correction: 0.0, ink: Some((ink_ascent, ink_descent)) }
 }
 
 #[cfg(test)]

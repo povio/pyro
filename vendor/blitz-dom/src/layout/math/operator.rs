@@ -486,8 +486,8 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
     let mut descent = 0.0f32;
     for (index, child) in metrics.iter().enumerate() {
         if !stretchy.iter().any(|&(i, _)| i == index) {
-            ascent = ascent.max(child.ascent);
-            descent = descent.max(child.descent);
+            ascent = ascent.max(child.ink_ascent);
+            descent = descent.max(child.ink_descent);
         }
     }
     for &(index, core) in &stretchy {
