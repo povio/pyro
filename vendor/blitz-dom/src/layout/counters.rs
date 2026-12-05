@@ -243,8 +243,8 @@ impl Walk {
         let counters = style.get_counters();
         let list_item_name = Atom::from("list-item");
         for pair in counters.counter_reset.iter() {
-            let legacy = list && pair.name.0 == list_item_name;
-            self.reset(&pair.name.0, pair.value, scope, own, legacy);
+            let _ = list;
+            self.reset(&pair.name.0, pair.value, scope, own, false);
         }
         // pyro: an increment past the integer range leaves the counter as it was (Blink's
         // `CalculateCounterValue`).

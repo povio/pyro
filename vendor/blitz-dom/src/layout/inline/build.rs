@@ -975,9 +975,13 @@ fn push_inside_marker(
             builder.push_text(&format!("{char}{space}"));
             builder.pop_style_span();
         }
-        // pyro: with tabular digits (`ListItemLayout::tabular_nums`).
-        Marker::String(str) if *tabular_nums => {
-            let features = stylo_to_parley::with_tabular_nums(&parley_style.font_features);
+        // pyro: with or without UA tabular digits (`ListItemLayout::tabular_nums`).
+        Marker::String(str) if tabular_nums.is_some() => {
+            let features = if *tabular_nums == Some(true) {
+                stylo_to_parley::with_tabular_nums(&parley_style.font_features)
+            } else {
+                stylo_to_parley::without_tabular_nums(&parley_style.font_features)
+            };
             builder.push_style_modification_span(&[parley::StyleProperty::FontFeatures(
                 parley::FontFeatures::List(std::borrow::Cow::Owned(features)),
             )]);

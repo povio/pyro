@@ -1422,9 +1422,10 @@ pub struct ListItemLayout {
     /// rule styles the marker: its text is that node's (colour, font, shadows).
     pub style_node: Option<NodeId>,
     pub position: ListItemLayoutPosition,
-    /// pyro: the marker's digits are tabular (Blink's UA sheet: `::marker { font-variant-numeric:
-    /// tabular-nums }`), unless a `::marker` rule declares `font-variant-numeric`.
-    pub tabular_nums: bool,
+    /// pyro: `Some(true)` forces tabular digits (Blink's UA sheet on `::marker` for ASCII
+    /// digits), `Some(false)` strips UA `tnum` on non-Latin markers unless inherited or declared,
+    /// and `None` leaves any author `::marker` `font-variant-numeric` declaration intact.
+    pub tabular_nums: Option<bool>,
     /// pyro: a string marker inside the item is bidi-isolated in the item's paragraph (Blink's UA
     /// sheet: `::marker { unicode-bidi: isolate }`), unless a `::marker` rule declares
     /// `unicode-bidi: normal`.

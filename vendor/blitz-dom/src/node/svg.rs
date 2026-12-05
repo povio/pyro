@@ -793,11 +793,154 @@ fn parse_spatial_media_fragment(fragment: &str) -> Option<MediaFragmentRect> {
 }
 
 /// pyro: `source` with its style sheets' `:target` written as `#fragment`, when `fragment` is a
-/// plain identifier; `None` when nothing changes.
+/// plain identifier; `None` when nothing changes. `simplecss` (used by `usvg`) does not support
+/// `:not(...)`, so `:not(:target)` is rewritten to an attribute selector on all elements whose
+/// `id` is not `fragment`.
 fn with_target(source: &str, fragment: &str) -> Option<String> {
     let plain = fragment.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !fragment.starts_with(|c: char| c.is_ascii_digit());
-    (plain && source.contains(":target")).then(|| source.replace(":target", &format!("#{fragment}")))
+    if !plain || !source.contains(":target") {
+        return None;
+    }
+    let mut out = if source.contains(":not(:target)") {
+        let tagged = tag_non_target_svg_elements(source, fragment);
+        tagged.replace(":not(:target)", "[data-pyro-not-target=\"1\"]")
+    } else {
+        source.to_string()
+    };
+    if out.contains(":target") {
+        out = out.replace(":target", &format!("#{fragment}"));
+    }
+    Some(out)
+}
+
+/// Inserts ` data-pyro-not-target="1"` on every XML opening tag in `source` whose `id` attribute
+/// is not `fragment`, skipping comments, PIs, CDATA, closing tags, and `<style>`/`<script>` text.
+fn tag_non_target_svg_elements(source: &str, fragment: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 128);
+    let mut i = 0;
+    let mut last = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let end = source[i + 4..].find("-->").map_or(bytes.len(), |p| i + 4 + p + 3);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            let end = source[i + 9..].find("]]>").map_or(bytes.len(), |p| i + 9 + p + 3);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let end = source[i + 2..].find("?>").map_or(bytes.len(), |p| i + 2 + p + 2);
+            i = end;
+            continue;
+        }
+        if bytes.get(i + 1).is_some_and(|&b| b == b'/' || b == b'!') {
+            let end = source[i + 1..].find('>').map_or(bytes.len(), |p| i + 1 + p + 1);
+            i = end;
+            continue;
+        }
+        // Opening element tag `<name ...>`
+        let name_start = i + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len() && !bytes[name_end].is_ascii_whitespace() && !matches!(bytes[name_end], b'>' | b'/') {
+            name_end += 1;
+        }
+        if name_end == name_start {
+            i += 1;
+            continue;
+        }
+        // Scan to closing `>` respecting attribute quotes.
+        let mut j = name_end;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let attrs = &source[name_end..j];
+        if tag_id_attr(attrs) != Some(fragment) {
+            out.push_str(&source[last..name_end]);
+            out.push_str(" data-pyro-not-target=\"1\"");
+            last = name_end;
+        }
+        let tag_name = &source[name_start..name_end];
+        i = j + 1;
+        if (tag_name.eq_ignore_ascii_case("style") || tag_name.eq_ignore_ascii_case("script"))
+            && !attrs.trim_end().ends_with('/')
+        {
+            let close_pat = format!("</{tag_name}");
+            if let Some(rel) = source[i..].find(&close_pat) {
+                i += rel;
+            }
+        }
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+fn tag_id_attr(attrs: &str) -> Option<&str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'/' | b'>') {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &attrs[vs..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                &attrs[vs..i]
+            };
+            if name == "id" || name.ends_with(":id") {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 /// Whether a URL fragment is an SVG view specification (`svgView(...)`, spaces allowed inside).

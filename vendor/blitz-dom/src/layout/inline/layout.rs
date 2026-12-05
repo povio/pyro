@@ -2883,6 +2883,11 @@ impl LayoutPassState<'_> {
 
         let mut height = if has_inline_content {
             inline_layout.layout.height()
+        } else if crate::layout::empty_editing_host(&self.nodes, node_id) {
+            let line_height = self
+                .empty_editing_host_line_height(node_id)
+                .map_or(inline_layout.layout.height(), |line| line * scale);
+            inline_layout.layout.height().max(line_height)
         } else {
             0.0
         };

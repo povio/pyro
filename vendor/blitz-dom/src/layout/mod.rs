@@ -1291,12 +1291,12 @@ impl LayoutPassState<'_> {
                 }
                 output
             }
-            ChildLayout::Block => compute_block_layout(self, node_id, inputs, block_ctx),
+            ChildLayout::Block => self.block_or_empty_editing_layout(node_id, inputs, block_ctx, false),
             ChildLayout::FlowRoot => {
                 if self.is_permission_element(dom_node_id(node_id)) {
                     self.permission_element_layout(node_id, inputs, false)
                 } else {
-                    compute_block_layout(self, node_id, inputs, None)
+                    self.block_or_empty_editing_layout(node_id, inputs, None, true)
                 }
             }
             ChildLayout::Inline => {
@@ -1784,6 +1784,67 @@ impl LayoutPassState<'_> {
         Some(max.map_or(line + edges, |max| (line + edges).min(max)))
     }
 
+    /// Line height used when an editing host is empty (Blink's `HasLineIfEmpty`): normal uses
+    /// the font's normal line height (`ascent + descent + gap`), matching `<div><br></div>`.
+    fn empty_editing_host_line_height(&self, dom_id: crate::NodeId) -> Option<f32> {
+        use style::device::servo::FontMetricsProvider as _;
+        use style::values::computed::font::LineHeight;
+        let style = self.nodes[dom_id].primary_styles()?;
+        let computed = style.slow_clone_font_size().used_size();
+        let font_size = computed.px();
+        Some(match style.clone_line_height() {
+            LineHeight::Normal => {
+                let provider = crate::font_metrics::BlitzFontMetricsProvider {
+                    font_ctx: self.font_ctx.clone(),
+                };
+                provider
+                    .normal_line_height(style.get_font(), computed)
+                    .map_or(font_size * 1.2, |l| l.px())
+            }
+            LineHeight::Number(num) => font_size * num.0,
+            LineHeight::Length(value) => value.0.px(),
+        })
+    }
+
+    /// Runs block layout and, for an auto-height empty editing host (e.g. one with only
+    /// out-of-flow children), enforces at least one line of content height.
+    fn block_or_empty_editing_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+        flow_root: bool,
+    ) -> taffy::tree::LayoutOutput {
+        let mut output = compute_block_layout(self, node_id, inputs, if flow_root { None } else { block_ctx });
+        let dom_id = dom_node_id(node_id);
+        if inputs.known_dimensions.height.is_none() && empty_editing_host(&self.nodes, dom_id) {
+            let layout_style = self.nodes[dom_id].layout_style();
+            if taffy::CoreStyle::size(&layout_style).height.is_auto() {
+                let parent_width = inputs.parent_size.width;
+                let pb = layout_style.padding().resolve_or_zero(parent_width, resolve_calc_value)
+                    + layout_style.border().resolve_or_zero(parent_width, resolve_calc_value);
+                let edges = pb.vertical_axis_sum();
+                if output.size.height <= edges {
+                    if let Some(line) = self.empty_editing_host_line_height(dom_id) {
+                        use taffy::MaybeResolve as _;
+                        let target = match taffy::CoreStyle::max_size(&layout_style)
+                            .height
+                            .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+                        {
+                            Some(max) => match taffy::CoreStyle::box_sizing(&layout_style) {
+                                taffy::BoxSizing::ContentBox => (line + edges).min(max + edges),
+                                taffy::BoxSizing::BorderBox => (line + edges).min(max.max(edges)),
+                            },
+                            None => line + edges,
+                        };
+                        output.size.height = output.size.height.max(target);
+                    }
+                }
+            }
+        }
+        output
+    }
+
     /// The layout of a leaf box (text, form controls, replaced elements, hidden boxes), or the
     /// algorithm that lays out the container (see [`Self::dispatch_child_layout`]).
     #[inline(never)]
@@ -1994,6 +2055,15 @@ impl LayoutPassState<'_> {
         // pyro: an editing host with no content keeps one line (Chromium's `HasLineIfEmpty`):
         // the caret's.
         let empty_editing_host = empty_editing_host(&self.nodes, dom_node_id(node_id));
+        let empty_leaf_editing_host = empty_editing_host && {
+            let n = &self.nodes[dom_node_id(node_id)];
+            n.before().is_none()
+                && n.after().is_none()
+                && n.children.iter().all(|&c| self.nodes[c].element_data().is_none())
+        };
+        let empty_host_line_height = empty_leaf_editing_host
+            .then(|| self.empty_editing_host_line_height(dom_node_id(node_id)))
+            .flatten();
         // pyro: the nonce engine attributes are checked against (`crate::engine_marked`).
         let frames = self.frames.clone();
         let is_layout_child = self.nodes[dom_node_id(node_id)]
@@ -2592,7 +2662,11 @@ impl LayoutPassState<'_> {
                             // `line-height` smaller than `normal` behaves as `normal`, matching
                             // `resolved_line_height` for `LineHeight::Normal`; WPT `input-line-height.html`).
                             let line_height = if node.primary_styles().is_some_and(|s| {
-                                *s.get_box().get_appearance() == style::computed_values::appearance::T::Base
+                                matches!(
+                                    *s.get_box().get_appearance(),
+                                    style::computed_values::appearance::T::Base
+                                        | style::computed_values::appearance::T::None
+                                )
                                     && matches!(
                                         s.clone_line_height(),
                                         style::values::computed::font::LineHeight::Normal
@@ -3078,8 +3152,8 @@ impl LayoutPassState<'_> {
                     Display::Block | Display::FlowRoot if multicol::is_multicol_node(node) => {
                         ChildLayout::Multicol { inline_root: false }
                     }
-                    Display::Block | Display::FlowRoot if empty_editing_host => {
-                        let line_height = resolved_line_height.unwrap_or(16.0);
+                    Display::Block | Display::FlowRoot if empty_leaf_editing_host => {
+                        let line_height = empty_host_line_height.unwrap_or(16.0);
                         ChildLayout::Done(compute_leaf_layout(
                             inputs,
                             &node.layout_style(),
@@ -5585,7 +5659,7 @@ impl LayoutPassState<'_> {
 /// pyro: whether `node_id` is an editing host (an element whose `contenteditable` makes it
 /// editable, in an element that is not) with no content: no children but comments and white
 /// space.
-fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
+pub(crate) fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
     let editable = |id: blitz_traits::node_id::NodeId| -> Option<bool> {
         let value = nodes[id].data.downcast_element()?.attr(local_name!("contenteditable"))?;
         match value.to_ascii_lowercase().as_str() {
@@ -5610,7 +5684,10 @@ fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::N
     nodes[node_id].children.iter().all(|&child| match &nodes[child].data {
         crate::NodeData::Comment { .. } => true,
         crate::NodeData::Text(text) => text.content.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')),
-        _ => false,
+        _ => nodes[child].primary_styles().is_some_and(|s| {
+            s.clone_display() == style::values::specified::box_::Display::None
+                || crate::node::style_is_out_of_flow(&s)
+        }),
     })
 }
 

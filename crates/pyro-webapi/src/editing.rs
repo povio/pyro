@@ -739,6 +739,20 @@ fn delete_range_with_merging(
             }
         }
     } else {
+        // Compute nodes strictly between start and end while end is still connected.
+        let between: Vec<NodeId> = dom
+            .descendants(host)
+            .map(|d| d.collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&n| {
+                n != host
+                    && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
+                    && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
+                    && !dom.contains(n, start.0).unwrap_or(false)
+                    && !dom.contains(n, end.0).unwrap_or(false)
+            })
+            .collect();
         if is_text(dom, start.0) {
             let _ = dom.replace_data(start.0, start.1, u32::MAX, "");
         }
@@ -762,19 +776,6 @@ fn delete_range_with_merging(
             }
         }
         // Remove everything strictly between the two points.
-        let between: Vec<NodeId> = dom
-            .descendants(host)
-            .map(|d| d.collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|&n| {
-                n != host
-                    && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
-                    && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
-                    && !dom.contains(n, start.0).unwrap_or(false)
-                    && !dom.contains(n, end.0).unwrap_or(false)
-            })
-            .collect();
         for n in between {
             if let Ok(Some(p)) = dom.parent(n) {
                 if dom.is_connected(n).unwrap_or(false) {
@@ -1289,7 +1290,7 @@ fn delete_content(
         return from;
     }
     if start == end && from.0 == to.0 && is_text(dom, from.0) {
-        return remove_character(dom, host, start, from, to);
+        return remove_character(page, dom, host, start, from, to);
     }
     if start == end && from.0 != to.0 && is_text(dom, from.0) && is_text(dom, to.0) && block_of(dom, from.0, host) == block_of(dom, to.0, host) {
         let _ = dom.replace_data(to.0, 0, to.1, "");
@@ -1339,7 +1340,7 @@ fn adjacent_list_boundary(dom: &Dom, host: NodeId, from: Point, to: Point) -> Op
     [a, b].into_iter().all(|n| n != host && matches!(local(dom, n).as_str(), "dl" | "ul" | "ol")).then_some(b)
 }
 
-fn remove_character(dom: &mut Dom, host: NodeId, start: Point, from: Point, to: Point) -> Point {
+fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, start: Point, from: Point, to: Point) -> Point {
     let _ = dom.replace_data(from.0, from.1, to.1 - from.1, "");
     let block = block_of(dom, from.0, host);
     // When deleting across a boundary into an adjacent inline element emptied its sole text node
@@ -1371,7 +1372,41 @@ fn remove_character(dom: &mut Dom, host: NodeId, start: Point, from: Point, to: 
             }
         }
     }
-    placeholder_if_empty(dom, block).unwrap_or(from)
+    if let Some(caret) = placeholder_if_empty(dom, block) {
+        return caret;
+    }
+    // Deleting the last character on the final line of a preserved-newline block leaves a
+    // trailing `\n` that collapses in layout without a placeholder `<br>`.
+    if from.1 == len(dom, from.0)
+        && dom.char_data(from.0).is_ok_and(|t| t.ends_with('\n'))
+        && crate::edit_commands::newlines_significant_in(page, dom, from.0)
+    {
+        let mut at = from.0;
+        let mut at_block_end = true;
+        while at != block {
+            if let Ok(Some(next)) = dom.next_sibling(at) {
+                if is_block(dom, next) {
+                    break;
+                }
+                at_block_end = false;
+                break;
+            }
+            let Ok(Some(p)) = dom.parent(at) else {
+                at_block_end = false;
+                break;
+            };
+            at = p;
+        }
+        if at_block_end {
+            if let (Ok(Some(parent)), Ok(doc), Ok(idx)) = (dom.parent(from.0), dom.node_document(from.0), dom.index_in_parent(from.0)) {
+                if let Ok(br) = dom.create_element(doc, "br") {
+                    let before = dom.child_at(parent, idx + 1).ok().flatten();
+                    let _ = dom.insert_before(parent, br, before);
+                }
+            }
+        }
+    }
+    from
 }
 
 /// If emptying `text` leaves an anonymous line between/adjacent to non-editable block children
