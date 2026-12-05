@@ -5986,7 +5986,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 -        let guard = SharedRwLock::new();
 +        let mut nodes = Box::new(NodeTree::new(config.raster_budget.clone()));
 +        nodes.forced_colors = config.media_environment.forced_colors;
-+        nodes.font_ctx = font_ctx.clone();
++        nodes.font_ctx = Some(font_ctx.clone());
 +        nodes.xml_document = config.xml_document;
 +        nodes.quirks_mode = config.quirks_mode;
 +        nodes.line_height_quirk = config.line_height_quirk;
@@ -76407,7 +76407,7 @@ new file mode 100644
 +pub(crate) fn shape_cluster_advances(node: &Node, text: &str) -> Option<Vec<(std::ops::Range<usize>, f64)>> {
 +    let style = node.primary_styles()?;
 +    let parley_style = crate::stylo_to_parley::style(node.id, &style);
-+    let mut font_ctx = node.tree().font_ctx.lock().ok()?;
++    let mut font_ctx = node.tree().font_ctx.as_ref()?.lock().ok()?;
 +    let mut out = Vec::new();
 +    SVG_TEXT_LAYOUT_CTX.with(|ctx| {
 +        let mut layout_ctx = ctx.borrow_mut();
@@ -76973,7 +76973,7 @@ new file mode 100644
 +    }
 +
 +    let root_parley = parley_style_for_svg_text(node.id, &style);
-+    let mut font_ctx = node.tree().font_ctx.lock().ok()?;
++    let mut font_ctx = node.tree().font_ctx.as_ref()?.lock().ok()?;
 +    let mut line_ranges: Vec<(std::ops::Range<usize>, f64)> = Vec::new();
 +    SVG_TEXT_LAYOUT_CTX.with(|ctx| {
 +        let mut layout_ctx = ctx.borrow_mut();
@@ -77318,7 +77318,7 @@ new file mode 100644
 +    let is_vertical = wm != style::computed_values::writing_mode::T::HorizontalTb;
 +    let dir = style.get_inherited_box().direction;
 +    let root_parley = parley_style_for_svg_text(node.id, &style);
-+    let mut font_ctx = node.tree().font_ctx.lock().ok()?;
++    let mut font_ctx = node.tree().font_ctx.as_ref()?.lock().ok()?;
 +
 +    // Measure single-line metrics (line height and baseline offset from line top).
 +    let has_rtl_script = flat_owned
@@ -92500,7 +92500,7 @@ diff --git a/packages/blitz-dom/src/tree.rs b/packages/blitz-dom/src/tree.rs
 +    /// pyro: whether `forced-colors: active` is enabled on this document.
 +    pub(crate) forced_colors: bool,
 +    /// pyro: shared font context from `BaseDocument` for SVG text layout.
-+    pub(crate) font_ctx: std::sync::Arc<Mutex<parley::FontContext>>,
++    pub(crate) font_ctx: Option<std::sync::Arc<Mutex<parley::FontContext>>>,
  }
  
  impl NodeTree {
@@ -92531,7 +92531,7 @@ diff --git a/packages/blitz-dom/src/tree.rs b/packages/blitz-dom/src/tree.rs
 +            inline_url_data: None,
 +            classic_scrollbars: stylo_taffy::scrollbars::scrollbar_mode() == stylo_taffy::scrollbars::ScrollbarMode::Classic,
 +            forced_colors: false,
-+            font_ctx: std::sync::Arc::new(Mutex::new(parley::FontContext::new())),
++            font_ctx: None,
          }
      }
  

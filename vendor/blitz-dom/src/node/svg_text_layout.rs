@@ -79,7 +79,7 @@ fn fmt_num(v: f64) -> String {
 pub(crate) fn shape_cluster_advances(node: &Node, text: &str) -> Option<Vec<(std::ops::Range<usize>, f64)>> {
     let style = node.primary_styles()?;
     let parley_style = crate::stylo_to_parley::style(node.id, &style);
-    let mut font_ctx = node.tree().font_ctx.lock().ok()?;
+    let mut font_ctx = node.tree().font_ctx.as_ref()?.lock().ok()?;
     let mut out = Vec::new();
     SVG_TEXT_LAYOUT_CTX.with(|ctx| {
         let mut layout_ctx = ctx.borrow_mut();
@@ -645,7 +645,7 @@ pub(crate) fn rewrite_inline_size_text(
     }
 
     let root_parley = parley_style_for_svg_text(node.id, &style);
-    let mut font_ctx = node.tree().font_ctx.lock().ok()?;
+    let mut font_ctx = node.tree().font_ctx.as_ref()?.lock().ok()?;
     let mut line_ranges: Vec<(std::ops::Range<usize>, f64)> = Vec::new();
     SVG_TEXT_LAYOUT_CTX.with(|ctx| {
         let mut layout_ctx = ctx.borrow_mut();
@@ -990,7 +990,7 @@ pub(crate) fn rewrite_shape_inside_text(
     let is_vertical = wm != style::computed_values::writing_mode::T::HorizontalTb;
     let dir = style.get_inherited_box().direction;
     let root_parley = parley_style_for_svg_text(node.id, &style);
-    let mut font_ctx = node.tree().font_ctx.lock().ok()?;
+    let mut font_ctx = node.tree().font_ctx.as_ref()?.lock().ok()?;
 
     // Measure single-line metrics (line height and baseline offset from line top).
     let has_rtl_script = flat_owned

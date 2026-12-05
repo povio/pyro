@@ -115,7 +115,7 @@ pub struct NodeTree {
     /// pyro: whether `forced-colors: active` is enabled on this document.
     pub(crate) forced_colors: bool,
     /// pyro: shared font context from `BaseDocument` for SVG text layout.
-    pub(crate) font_ctx: std::sync::Arc<Mutex<parley::FontContext>>,
+    pub(crate) font_ctx: Option<std::sync::Arc<Mutex<parley::FontContext>>>,
 }
 
 impl NodeTree {
@@ -145,7 +145,7 @@ impl NodeTree {
             inline_url_data: None,
             classic_scrollbars: stylo_taffy::scrollbars::scrollbar_mode() == stylo_taffy::scrollbars::ScrollbarMode::Classic,
             forced_colors: false,
-            font_ctx: std::sync::Arc::new(Mutex::new(parley::FontContext::new())),
+            font_ctx: None,
         }
     }
 
