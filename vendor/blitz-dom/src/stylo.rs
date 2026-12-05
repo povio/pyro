@@ -1555,7 +1555,15 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
-            NonTSPseudoClass::Heading(_) => false,
+            NonTSPseudoClass::Heading(ref levels) => {
+                let Some(level) = self.heading_level() else {
+                    return false;
+                };
+                match levels {
+                    None => true,
+                    Some(list) => list.contains(&level),
+                }
+            }
         }
     }
 
@@ -2354,6 +2362,47 @@ impl Node {
         })
     }
 
+    fn html_heading_base_level(local: &LocalName) -> Option<i32> {
+        match &**local {
+            "h1" => Some(1),
+            "h2" => Some(2),
+            "h3" => Some(3),
+            "h4" => Some(4),
+            "h5" => Some(5),
+            "h6" => Some(6),
+            _ => None,
+        }
+    }
+
+    fn heading_level(&self) -> Option<i32> {
+        let elem = self.element_data()?;
+        if elem.name.ns != ns!(html) {
+            return None;
+        }
+        let base = Self::html_heading_base_level(&elem.name.local)?;
+        let mut offset: i32 = 0;
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if let Some(e) = node.element_data() {
+                if let Some(val) = e.attrs.iter().find(|a| &*a.name.local == "headingoffset").map(|a| &*a.value) {
+                    if let Ok(n) = val
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .parse::<i32>()
+                    {
+                        if n >= 0 {
+                            offset = (offset + n.min(8)).min(8);
+                        }
+                    }
+                }
+                if e.attrs.iter().any(|a| &*a.name.local == "headingreset") {
+                    break;
+                }
+            }
+            cur = TNode::traversal_parent(&node);
+        }
+        Some((base + offset).min(9))
+    }
+
     /// The declaration blocks the element's legacy attributes map to, one
     /// per declaration.
     fn build_presentational_hints(&self, elem: &ElementData) -> crate::node::PresentationalHints {
@@ -2737,6 +2786,33 @@ impl Node {
             push_style(PropertyDeclaration::MarginBlockEnd(GenericMargin::LengthPercentage(
                 LengthPercentage::Length(NoCalcLength::from_em(1.0)),
             )));
+        }
+
+        // pyro: HTML `headingoffset` / `headingreset` shifts the effective UA heading level of
+        // `h1`..`h6` (clamped to `h6` for UA font-size and block margins).
+        if elem.name.ns == ns!(html)
+            && let Some(base) = Self::html_heading_base_level(&elem.name.local)
+            && let Some(level) = self.heading_level()
+            && level != base
+        {
+            use style::values::generics::length::GenericMargin;
+            use style::values::specified::{FontSize, LengthPercentage, NoCalcLength};
+            let (font_em, margin_em) = match level.min(6) {
+                1 => (2.0, 0.67),
+                2 => (1.5, 0.83),
+                3 => (1.17, 1.0),
+                4 => (1.0, 1.33),
+                5 => (0.83, 1.67),
+                _ => (0.67, 2.33),
+            };
+            push_style(PropertyDeclaration::FontSize(FontSize::Length(
+                LengthPercentage::Length(NoCalcLength::from_em(font_em)),
+            )));
+            let margin = GenericMargin::LengthPercentage(LengthPercentage::Length(
+                NoCalcLength::from_em(margin_em),
+            ));
+            push_style(PropertyDeclaration::MarginBlockStart(margin.clone()));
+            push_style(PropertyDeclaration::MarginBlockEnd(margin));
         }
 
         // pyro: HTML § 15.3.2 "tables inherit font and text properties" quirk (quirks mode):
