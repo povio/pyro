@@ -278,9 +278,10 @@ impl LayoutPassState<'_> {
     }
 
     /// pyro: how many lines the line clamp of an ancestor of `node_id` (in its block formatting
-    /// context) leaves to it: the clamp's count less the lines laid out before it; `None` without
-    /// one (or one without a count, `line-clamp: auto`).
-    fn clamp_lines_left(&self, node_id: NodeId) -> Option<usize> {
+    /// context) leaves to it: the clamp's count less the lines laid out before it, the clamp root
+    /// node ID, and whether non-empty in-flow content follows `node_id` inside that clamp root;
+    /// `None` without one (or one without a count, `line-clamp: auto`).
+    fn clamp_lines_left(&self, node_id: NodeId) -> Option<(usize, NodeId, bool)> {
         fn lines_in(nodes: &crate::NodeTree, id: NodeId, depth: u32) -> usize {
             let node = &nodes[id];
             if let Some(text) = node.data.downcast_element().and_then(|el| el.inline_layout_data.as_deref()) {
@@ -291,25 +292,66 @@ impl LayoutPassState<'_> {
             }
             node.layout_children.borrow().iter().flatten().map(|&c| lines_in(nodes, c, depth + 1)).sum()
         }
+        fn has_content(nodes: &crate::NodeTree, id: NodeId, depth: u32) -> bool {
+            let node = &nodes[id];
+            if node.is_out_of_flow() {
+                return false;
+            }
+            if let crate::node::NodeData::Text(data) = &node.data {
+                return !data.content.trim().is_empty();
+            }
+            if let Some(el) = node.data.downcast_element() {
+                if el.inline_layout_data.as_deref().is_some_and(|text| text.counted_lines > 0) {
+                    return true;
+                }
+                if el.name.local == markup5ever::local_name!("br") || crate::layout::replaced::is_replaced(el) {
+                    return true;
+                }
+            }
+            if node.primary_styles().is_some_and(|s| s.get_box().display.is_none()) {
+                return false;
+            }
+            if node.flags.is_inline_root() && !node.children.is_empty() {
+                return true;
+            }
+            if depth > 32 {
+                return false;
+            }
+            node.layout_children.borrow().iter().flatten().any(|&c| has_content(nodes, c, depth + 1))
+                || node.children.iter().any(|&c| has_content(nodes, c, depth + 1))
+        }
         let mut used = 0usize;
+        let mut has_following = false;
         let mut child = node_id;
         for _ in 0..64 {
             let parent = self.nodes[child].layout_parent.get()?;
             let node = &self.nodes[parent];
-            if !node.is_anonymous() && node.taffy_display() != taffy::Display::Block {
+            let clamp_spec = self.line_clamp_of(parent);
+            if clamp_spec.is_none() && !node.is_anonymous() && node.taffy_display() != taffy::Display::Block {
                 return None;
             }
             if let Some(children) = node.layout_children.borrow().as_ref() {
-                for &sibling in children.iter().take_while(|&&c| c != child) {
-                    if !self.nodes[sibling].is_out_of_flow() {
+                let mut seen_child = false;
+                for &sibling in children.iter() {
+                    if sibling == child {
+                        seen_child = true;
+                        continue;
+                    }
+                    if self.nodes[sibling].is_out_of_flow() {
+                        continue;
+                    }
+                    if !seen_child {
                         used += lines_in(&self.nodes, sibling, 0);
+                    } else if !has_following && has_content(&self.nodes, sibling, 0) {
+                        has_following = true;
                     }
                 }
             }
-            if let Some(spec) = self.line_clamp_of(parent) {
+            if let Some(spec) = clamp_spec {
                 // (`line-clamp: auto` balances first and clamps after, as Chromium does: WPT
                 // css-overflow `line-clamp-balance-007`, `-010`.)
-                return (spec.lines != u32::MAX).then(|| (spec.lines as usize).saturating_sub(used));
+                return (spec.lines != u32::MAX)
+                    .then(|| ((spec.lines as usize).saturating_sub(used), parent, has_following));
             }
             child = parent;
         }
@@ -325,16 +367,27 @@ impl LayoutPassState<'_> {
 const MAX_BALANCE_TRIALS: usize = 40;
 
 fn balanced_wrap_limit(
+    break_at: impl FnMut(f32) -> (usize, usize, usize),
+    max_advance: f32,
+    scale: f32,
+    max_lines: usize,
+) -> Option<f32> {
+    balanced_wrap_limit_with_target(break_at, max_advance, scale, max_lines, None)
+}
+
+fn balanced_wrap_limit_with_target(
     mut break_at: impl FnMut(f32) -> (usize, usize, usize),
     max_advance: f32,
     scale: f32,
     max_lines: usize,
+    target_lines: Option<usize>,
 ) -> Option<f32> {
     const MAX_LINES: usize = 6;
     if !max_advance.is_finite() || max_advance <= 0.0 {
         return None;
     }
     let (lines, emergency, overflows) = break_at(max_advance);
+    let lines = target_lines.map_or(lines, |t| lines.max(t));
     if !(2..=MAX_LINES.min(max_lines)).contains(&lines) {
         return None;
     }
@@ -371,6 +424,129 @@ fn break_counts(layout: &mut parley::Layout<crate::node::TextBrush>, width: f32,
         overflows += usize::from(metrics.indent + metrics.advance - metrics.hanging_advance > width + 0.01 * scale);
     }
     (layout.len(), emergency, overflows)
+}
+
+/// pyro: byte offset of the last visible content kept within `clamp` lines when clamping with an
+/// ellipsis of `ellipsis_width` at `max_advance`.
+fn clamped_cut_end(
+    layout: &parley::Layout<crate::node::TextBrush>,
+    clamp: usize,
+    ellipsis_width: f32,
+    max_advance: f32,
+    scale: f32,
+) -> usize {
+    let last_non_ws_end = |line: &parley::Line<'_, crate::node::TextBrush>| -> Option<usize> {
+        let mut end = None;
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+                for cluster in run.run().visual_clusters() {
+                    if !cluster.is_space_or_nbsp() && !cluster.is_hard_line_break() && cluster.advance() > 0.0 {
+                        let r_end = cluster.text_range().end;
+                        end = Some(end.map_or(r_end, |e: usize| e.max(r_end)));
+                    }
+                }
+            }
+        }
+        end
+    };
+    let Some(line) = layout.get(clamp - 1) else {
+        return 0;
+    };
+    let metrics = line.metrics();
+    let epsilon = 0.01 * scale;
+    if metrics.indent + metrics.advance - metrics.hanging_advance + ellipsis_width <= max_advance + epsilon {
+        return last_non_ws_end(&line).unwrap_or_else(|| line.text_range().end);
+    }
+    let rtl = line.is_rtl();
+    let line_start = if rtl {
+        metrics.inline_min_coord + metrics.offset + metrics.advance
+    } else {
+        metrics.inline_min_coord + metrics.offset
+    };
+    let mut atoms: Vec<(usize, usize, f32, f32, bool, bool)> = Vec::new();
+    for item in line.items() {
+        if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            let mut x = run.offset();
+            for cluster in run.run().visual_clusters() {
+                let adv = cluster.advance();
+                let ws = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || adv <= 0.0;
+                atoms.push((
+                    cluster.text_range().start,
+                    cluster.text_range().end,
+                    x,
+                    x + adv,
+                    ws,
+                    cluster.is_soft_wrap_opportunity(),
+                ));
+                x += adv;
+            }
+        }
+    }
+    atoms.sort_by_key(|a| a.0);
+    let mut far = line_start;
+    let mut best_fit: Option<usize> = None;
+    let mut last_non_ws: Option<usize> = None;
+    let fits = |f: f32| {
+        let used = if rtl { line_start - f } else { f - line_start };
+        metrics.indent + used + ellipsis_width <= max_advance + epsilon
+    };
+    for (i, &(_, end, x0, x1, ws, opp)) in atoms.iter().enumerate() {
+        if i > 0 && opp && fits(far) {
+            best_fit = last_non_ws.or(best_fit);
+        }
+        if !ws {
+            far = if rtl { far.min(x0) } else { far.max(x1) };
+            last_non_ws = Some(end);
+        }
+    }
+    if fits(far) {
+        return last_non_ws.unwrap_or_else(|| line.text_range().end);
+    }
+    if let Some(best) = best_fit {
+        return best;
+    }
+    layout
+        .get(clamp - 2)
+        .and_then(|prev| last_non_ws_end(&prev).or(Some(prev.text_range().end)))
+        .unwrap_or(0)
+}
+
+/// pyro: like [`break_counts`], but only for the content up to `cut_end` within `clamp` lines,
+/// reserving `ellipsis_width` on the clamp line.
+fn break_clamped_counts(
+    layout: &mut parley::Layout<crate::node::TextBrush>,
+    width: f32,
+    scale: f32,
+    clamp: usize,
+    cut_end: usize,
+    ellipsis_width: f32,
+) -> (usize, usize, usize) {
+    layout.break_all_lines(Some(width));
+    let mut lines = 0usize;
+    let mut emergency = 0usize;
+    let mut overflows = 0usize;
+    let mut covered_cut = false;
+    for line in layout.lines() {
+        lines += 1;
+        let metrics = line.metrics();
+        emergency += usize::from(line.break_reason() == parley::layout::BreakReason::Emergency);
+        let is_last_needed = line.text_range().end >= cut_end;
+        let extra = if is_last_needed { ellipsis_width } else { 0.0 };
+        overflows += usize::from(
+            metrics.indent + metrics.advance - metrics.hanging_advance + extra > width + 0.01 * scale,
+        );
+        if is_last_needed {
+            covered_cut = true;
+            break;
+        }
+        if lines >= clamp {
+            break;
+        }
+    }
+    if !covered_cut {
+        lines = clamp + 1;
+    }
+    (lines, emergency, overflows)
 }
 
 /// pyro: `text-wrap: balance` beside floats, as in Blink: every line's room to wrap in is
@@ -1905,15 +2081,16 @@ impl LayoutPassState<'_> {
                 // Lines that `line-clamp` would cut off are left as they are.
                 // pyro: and so are those an ancestor's line clamp cuts: only the lines it leaves
                 // this block balance (WPT css-overflow `line-clamp/line-clamp-balance-002`).
-                let ancestor_left = self.clamp_lines_left(node_id);
-                let balance_clamp = {
-                    self.nodes[node_id]
-                        .primary_styles()
-                        .and_then(|s| s.slow_clone_line_clamp().max_lines.lines_value().map(|lines| lines.0))
-                        .filter(|&lines| lines > 0)
-                        .map_or(usize::MAX, |lines| lines as usize)
-                        .min(ancestor_left.unwrap_or(usize::MAX))
+                let ancestor_clamp = self.clamp_lines_left(node_id);
+                let own_clamp = self
+                    .line_clamp_of(node_id)
+                    .filter(|spec| spec.lines != u32::MAX)
+                    .map(|spec| (spec.lines as usize, node_id, false));
+                let active_clamp = match (own_clamp, ancestor_clamp) {
+                    (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                    (a, b) => a.or(b),
                 };
+                let balance_clamp = active_clamp.map_or(usize::MAX, |(lines, _, _)| lines.max(1));
                 let mut group_balance_limits: Vec<Option<f32>> = Vec::new();
                 let balance_limit = if balance_wanted && !floats_involved {
                     let clamp = balance_clamp;
@@ -1931,17 +2108,53 @@ impl LayoutPassState<'_> {
                         .take(inline_layout.layout.len().saturating_sub(1))
                         .any(|line| line.break_reason() == parley::layout::BreakReason::Explicit);
                     if !has_forced_break {
-                        let limit = balanced_wrap_limit(
-                            |width| {
-                                if first_line {
-                                    self.plan_first_line(node_id, &mut inline_layout, width, indent, indent_options);
-                                }
-                                break_counts(&mut inline_layout.layout, width, scale)
-                            },
-                            max_advance,
-                            scale,
-                            clamp,
-                        );
+                        let clamped_balance = active_clamp.and_then(|(lines_left, clamp_root, has_following)| {
+                            let total_lines = inline_layout.layout.len();
+                            if lines_left < 2 || lines_left > 6 {
+                                return None;
+                            }
+                            if total_lines < lines_left || (total_lines == lines_left && !has_following) {
+                                return None;
+                            }
+                            let ellipsis_text = self.clamp_ellipsis_text(clamp_root);
+                            let ellipsis = if ellipsis_text.is_empty() {
+                                Box::default()
+                            } else {
+                                self.shape_ellipsis(node_id, &ellipsis_text)
+                            };
+                            let ellipsis_width = ellipsis
+                                .lines()
+                                .next()
+                                .map_or(0.0, |l| (ellipsis.full_width().max(0.0) - l.metrics().hanging_advance).max(0.0));
+                            let cut_end = clamped_cut_end(&inline_layout.layout, lines_left, ellipsis_width, max_advance, scale);
+                            Some((lines_left, cut_end, ellipsis_width))
+                        });
+                        let limit = if let Some((target, cut_end, ellipsis_width)) = clamped_balance {
+                            balanced_wrap_limit_with_target(
+                                |width| {
+                                    if first_line {
+                                        self.plan_first_line(node_id, &mut inline_layout, width, indent, indent_options);
+                                    }
+                                    break_clamped_counts(&mut inline_layout.layout, width, scale, target, cut_end, ellipsis_width)
+                                },
+                                max_advance,
+                                scale,
+                                clamp,
+                                Some(target),
+                            )
+                        } else {
+                            balanced_wrap_limit(
+                                |width| {
+                                    if first_line {
+                                        self.plan_first_line(node_id, &mut inline_layout, width, indent, indent_options);
+                                    }
+                                    break_counts(&mut inline_layout.layout, width, scale)
+                                },
+                                max_advance,
+                                scale,
+                                clamp,
+                            )
+                        };
                         if first_line {
                             self.plan_first_line(node_id, &mut inline_layout, limit.unwrap_or(width), indent, indent_options);
                         }

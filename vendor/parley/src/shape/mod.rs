@@ -83,7 +83,11 @@ pub(crate) fn shape_text<'a, B: Brush>(
 
     let mut fq = fcx.collection.query(&mut fcx.source_cache);
 
-    let mut inline_box_iter = inline_boxes.iter().map(|b| &b.inline_box).peekable();
+    let mut inline_box_iter = inline_boxes
+        .iter()
+        .map(|b| &b.inline_box)
+        .filter(|b| b.kind != InlineBoxKind::OutOfFlow)
+        .peekable();
 
     // Merge font features with letter-spacing ligature suppression.
     //
@@ -312,6 +316,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
     for shaped_run_idx in 0..layout.data.shaped_text.runs().len() {
         let shaped_run = &layout.data.shaped_text.runs()[shaped_run_idx];
         let run_text_byte_start = shaped_run.range.byte_range.start;
+        let run_text_byte_end = shaped_run.range.byte_range.end;
         let run_style_index = char_style_indices[shaped_run.range.char_range.start];
         let run_style = &styles[usize::from(run_style_index)];
         let run_chars = shaped_run.range.char_range.clone();
@@ -321,6 +326,14 @@ pub(crate) fn shape_text<'a, B: Brush>(
         while let Some((box_idx, inline_box)) = inline_box_iter.peek() {
             if inline_box.index <= run_text_byte_start {
                 layout.data.push_inline_box(*box_idx, box_levels[*box_idx]);
+                inline_box_iter.next();
+            } else if inline_box.kind == InlineBoxKind::OutOfFlow
+                && inline_box.index < run_text_byte_end
+            {
+                layout
+                    .data
+                    .in_run_oof_boxes
+                    .push((shaped_run_idx as u32, *box_idx, box_levels[*box_idx]));
                 inline_box_iter.next();
             } else {
                 break;

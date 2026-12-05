@@ -318,6 +318,9 @@ pub(crate) struct LayoutData<B: Brush> {
     /// pyro: the shaped clusters that `text-autospace` added a space after, by index, with the
     /// space: the line breaker drops it where a line ends there.
     pub(crate) autospace: Vec<(u32, f32)>,
+    /// pyro: out-of-flow inline boxes strictly inside a shaped run (`(shaped_run_idx, box_idx, bidi_level)`),
+    /// kept out of shaping item splitting so kerning/ligatures across out-of-flow boxes are preserved.
+    pub(crate) in_run_oof_boxes: Vec<(u32, usize, BidiLevel)>,
 }
 
 impl<B: Brush> Default for LayoutData<B> {
@@ -363,6 +366,7 @@ impl<B: Brush> Default for LayoutData<B> {
             active_forms: Vec::new(),
             edge_clusters: Vec::new(),
             autospace: Vec::new(),
+            in_run_oof_boxes: Vec::new(),
         }
     }
 }
@@ -438,6 +442,7 @@ impl<B: Brush> LayoutData<B> {
         self.active_forms.clear();
         self.edge_clusters.clear();
         self.autospace.clear();
+        self.in_run_oof_boxes.clear();
         self.styles.clear();
         self.style_metrics.clear();
         self.line_style_metrics.clear();
@@ -538,6 +543,7 @@ impl<B: Brush> LayoutData<B> {
         } else {
             self.autospace.clone_from(&cached.autospace);
         }
+        self.in_run_oof_boxes.clear();
     }
 
     /// pyro: gives the clusters that lines' edges changed back what they were shaped with.

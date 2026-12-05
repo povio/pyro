@@ -54,6 +54,17 @@ impl BidiResolver {
         chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
         base_direction: BaseDirection,
     ) {
+        self.resolve_with_auto_fallback(chars, base_direction, BidiLevel::new(0));
+    }
+
+    /// Resolves a paragraph with `auto_fallback` used when `base_direction` is
+    /// [`BaseDirection::Auto`] and the paragraph has no strong characters.
+    pub(crate) fn resolve_with_auto_fallback(
+        &mut self,
+        chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
+        base_direction: BaseDirection,
+        auto_fallback: BidiLevel,
+    ) {
         self.clear();
         let mut needs_bidi = false;
         let mut len = 0;
@@ -68,7 +79,7 @@ impl BidiResolver {
             len += 1;
         }
         self.base_level = match base_direction {
-            BaseDirection::Auto => Self::default_level(&self.initial_types),
+            BaseDirection::Auto => Self::default_level_opt(&self.initial_types).unwrap_or(auto_fallback),
             BaseDirection::Ltr => BidiLevel::new(0),
             BaseDirection::Rtl => BidiLevel::new(1),
         };
@@ -149,7 +160,7 @@ impl BidiResolver {
         }
     }
 
-    fn default_level(types: &[BidiClass]) -> BidiLevel {
+    fn default_level_opt(types: &[BidiClass]) -> Option<BidiLevel> {
         let mut isolates = 0;
         for ty in types {
             let ty = *ty;
@@ -161,16 +172,16 @@ impl BidiResolver {
                 BidiClass::LeftToRight | BidiClass::RightToLeft | BidiClass::ArabicLetter
                     if isolates == 0 =>
                 {
-                    return if ty == BidiClass::LeftToRight {
+                    return Some(if ty == BidiClass::LeftToRight {
                         BidiLevel::new(0)
                     } else {
                         BidiLevel::new(1)
-                    };
+                    });
                 }
                 _ => {}
             }
         }
-        BidiLevel::new(0)
+        None
     }
 
     fn default_level_until_pdi(types: &[BidiClass]) -> u8 {
