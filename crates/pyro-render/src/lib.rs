@@ -832,6 +832,7 @@ pub struct TransitionBox {
     pub name: String,
     pub size: (f64, f64),
     pub transform: [f64; 6],
+    pub transform_3d: Option<[f64; 16]>,
     pub ink: [f64; 4],
     pub image: Option<RgbaImage>,
     pub group_styles: String,
@@ -3124,14 +3125,11 @@ impl Renderer {
         self.capture_transition_budgeted(page, root, old, remaining_pixels, &mut (1 << 18), &mut 0)
     }
 
-    pub fn set_transition_boxes(&mut self, page: u64, root: u64, old: &[TransitionBox], new: &[TransitionBox]) -> Option<usize> {
+    fn build_transition_participants(&self, mirror: &mirror::Mirror, old: &[TransitionBox], new: &[TransitionBox]) -> Option<Vec<blitz_dom::view_transition::Participant>> {
         use blitz_dom::view_transition::{Geometry, Participant};
-        if old.len() > 256 || new.len() > 256 { return None; }
-        let mirror = self.mirrors.get_mut(&page)?;
-        let origin = mirror.node(root)?;
         let mut indices = HashMap::new();
         let mut groups = Vec::<Participant>::new();
-        for (items, before) in [(old,true),(new,false)] {
+        for (items, before) in [(old, true), (new, false)] {
             for item in items {
                 if item.name.len() > 1024 { return None; }
                 let auto = item.name == "match-element";
@@ -3150,7 +3148,7 @@ impl Renderer {
                     index
                 });
                 let group = &mut groups[index];
-                let geometry = Some(Geometry { size: item.size, transform: item.transform });
+                let geometry = Some(Geometry { size: item.size, transform: item.transform, transform_3d: item.transform_3d });
                 if before {
                     group.old = geometry;
                     if group.containing_group.is_none() {
@@ -3173,6 +3171,15 @@ impl Renderer {
                 }
             }
         }
+        Some(groups)
+    }
+
+    pub fn set_transition_boxes(&mut self, page: u64, root: u64, old: &[TransitionBox], new: &[TransitionBox]) -> Option<usize> {
+        if old.len() > 256 || new.len() > 256 { return None; }
+        let mirror = self.mirrors.get(&page)?;
+        let origin = mirror.node(root)?;
+        let groups = self.build_transition_participants(mirror, old, new)?;
+        let mirror = self.mirrors.get_mut(&page)?;
         mirror.doc.create_transition_tree(origin, &groups)
     }
 
@@ -3211,6 +3218,103 @@ impl Renderer {
                 mirror.doc.clear_transition_tree(origin);
             }
         }
+    }
+
+    pub fn update_transition_new_boxes(&mut self, page: u64, root: u64, old: &[TransitionBox], new: &[TransitionBox]) -> bool {
+        if old.len() > 256 || new.len() > 256 { return false; }
+        let Some(mirror) = self.mirrors.get(&page) else { return false };
+        let Some(origin) = mirror.node(root) else { return false };
+        let Some(groups) = self.build_transition_participants(mirror, old, new) else { return false };
+        let Some(mirror) = self.mirrors.get_mut(&page) else { return false };
+        mirror.doc.update_transition_participants(origin, &groups)
+    }
+
+    pub fn capture_paused_scope(
+        &mut self,
+        page: u64,
+        root: u64,
+        remaining_pixels: u64,
+        work: &mut u64,
+        recordings: &mut usize,
+    ) -> Option<Option<TransitionBox>> {
+        if *work == 0 || remaining_pixels == 0 { return None; }
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let subpixel = self.subpixel_text_positioning;
+        let mirror = self.mirrors.get_mut(&page)?;
+        if mirror.doc.tree().len() > 16_384 { return None; }
+        let document_root = mirror.doc.try_root_element().map(|node| node.id);
+        let Some(scope_id) = mirror.node(root).filter(|id| Some(*id) != document_root) else {
+            return Some(None);
+        };
+        let mut saved = Vec::new();
+        if let Some(scroll) = self.timeline_scroll.get(&page) {
+            *work = work.checked_sub(2 * scroll.elements.len() as u64)?;
+            for &(key, (x, y)) in &scroll.elements {
+                if let Some(node) = mirror.node(key).and_then(|id| mirror.doc.get_node_mut(id)) {
+                    saved.push((node.id, *node.scroll_offset()));
+                    *node.scroll_offset_mut() = blitz_dom::Point { x, y };
+                }
+            }
+        }
+        let result = (|| {
+            self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
+            let doc = &self.mirrors.get(&page)?.doc;
+            let scale = doc.viewport().scale_f64();
+            let viewport_size = {
+                let (w, h) = doc.viewport().window_size;
+                (f64::from(w), f64::from(h))
+            };
+            let node = doc.get_node(scope_id)?;
+            let l = node.final_layout();
+            let size = (l.size.width as f64 * scale, l.size.height as f64 * scale);
+            let xform = Affine::translate((-(l.border.left as f64) * scale, -(l.border.top as f64) * scale)).as_coeffs();
+            let phase = transition_phase(xform);
+            let mut remaining = remaining_pixels.min(SVG_CANVAS_MAX_PIXELS as u64);
+            let doc = &mut self.mirrors.get_mut(&page)?.doc;
+            let mut captured = None;
+            anyrender_svg::with_text_threshold(threshold, || blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || {
+                blitz_paint::record_transition_boxes(doc, &[scope_id], &[false], &[phase], &[xform], &[None], recordings, work, |_, _, scene, ink| {
+                    let ink = clamp_transition_ink(ink, phase, xform, viewport_size);
+                    if !ink.is_finite() { return None; }
+                    let (ink_w, ink_h) = (ink.width(), ink.height());
+                    let (base_w, base_h) = (ink_w as u32, ink_h as u32);
+                    let image = if base_w > 0 && base_h > 0 {
+                        let px = u64::from(base_w).checked_mul(u64::from(base_h))?;
+                        remaining = remaining.checked_sub(px)?;
+                        if !pyro_raster::capture::surface(base_w.into(), base_h.into(), 2) { return None; }
+                        let mut renderer = VelloCpuImageRenderer::with_threads(base_w, base_h, 0);
+                        renderer.set_text_aliasing_threshold(threshold);
+                        let mut data = Vec::new();
+                        renderer.render_to_vec(|out| out.append_scene(scene, Affine::translate((-ink.x0, -ink.y0))), &mut data);
+                        Some(RgbaImage { width: base_w, height: base_h, data })
+                    } else {
+                        None
+                    };
+                    captured = Some(TransitionBox {
+                        key: root,
+                        name: String::from("-ua-vt-paused-scope"),
+                        size,
+                        transform: xform,
+                        transform_3d: None,
+                        ink: [ink.x0 - phase.0, ink.y0 - phase.1, ink.x1 - phase.0, ink.y1 - phase.1],
+                        image,
+                        group_styles: String::new(),
+                        group_classes: Vec::new(),
+                        containing_group: None,
+                        children_border: String::new(),
+                        children_border_insets: [0.0, 0.0],
+                    });
+                    Some(())
+                })
+            }))?;
+            Some(captured)
+        })();
+        if let Some(mirror) = self.mirrors.get_mut(&page) {
+            for (id, offset) in saved.into_iter().rev() {
+                if let Some(node) = mirror.doc.get_node_mut(id) { *node.scroll_offset_mut() = offset; }
+            }
+        }
+        result
     }
 
     pub fn capture_transition_budgeted(&mut self, page: u64, root: u64, old: bool, remaining_pixels: u64, work: &mut u64, recordings: &mut usize) -> Option<Vec<TransitionBox>> {
@@ -3302,6 +3406,7 @@ impl Renderer {
                     name: name.to_owned(),
                     size,
                     transform: transform.as_coeffs(),
+                    transform_3d: None,
                     ink: [0.0, 0.0, size.0, size.1],
                     image: None,
                     group_styles: String::new(),
@@ -3318,6 +3423,28 @@ impl Renderer {
             let size = node.final_layout().size;
             let inline_rect = geom.transition_inline_rect(doc, id, document_root);
             let mut transform = Affine::IDENTITY;
+            let m4_mul = |a: [f64; 16], b: [f64; 16]| -> [f64; 16] {
+                let mut out = [0.0; 16];
+                for r in 0..4 {
+                    for c in 0..4 {
+                        out[r * 4 + c] = (0..4).map(|k| a[r * 4 + k] * b[k * 4 + c]).sum();
+                    }
+                }
+                out
+            };
+            let m4_affine = |aff: Affine| -> [f64; 16] {
+                let [a, b, c, d, e, f] = aff.as_coeffs();
+                [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0]
+            };
+            let m4_flatten_z = |mut m: [f64; 16]| -> [f64; 16] {
+                m[2] = 0.0; m[6] = 0.0; m[8] = 0.0; m[9] = 0.0; m[10] = 1.0; m[11] = 0.0; m[14] = 0.0;
+                m
+            };
+            let mut m4 = match inline_rect {
+                Some((r, _)) => m4_affine(Affine::translate((r.x0 * scale, r.y0 * scale))),
+                None => m4_affine(Affine::IDENTITY),
+            };
+            let mut has_3d = false;
             let local_root = inline_rect.and_then(|(_, r)| r);
             let mut current = match inline_rect {
                 Some((r, Some(root_id))) => {
@@ -3341,7 +3468,26 @@ impl Renderer {
                 } else {
                     Affine::translate((-scroll.x * scale, -scroll.y * scale))
                 };
-                transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
+                if let Some(plane) = ancestor.plane_3d().filter(|p| p.root == ancestor.id || scope.is_none()) {
+                    if let Some(root_node) = doc.get_node(plane.root) {
+                        has_3d = true;
+                        let mut p = plane.matrix.to_array();
+                        for c in 0..3 { p[12 + c] *= scale; }
+                        for r in 0..3 { p[r * 4 + 3] /= scale; }
+                        m4 = m4_mul(m4, m4_affine(offset));
+                        m4 = m4_mul(m4, p);
+                        m4 = m4_flatten_z(m4);
+                        let rloc = root_node.final_layout().location;
+                        m4 = m4_mul(m4, m4_affine(Affine::translate((rloc.x as f64 * scale, rloc.y as f64 * scale))));
+                        transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
+                        current = root_node.containing_block();
+                        continue;
+                    }
+                }
+                let own_aff = ancestor.transform().as_deref().copied().unwrap_or_default();
+                let loc_aff = Affine::translate((location.x as f64 * scale, location.y as f64 * scale));
+                m4 = m4_mul(m4, m4_affine(loc_aff * own_aff * offset));
+                transform = loc_aff * own_aff * offset * transform;
                 current = ancestor.containing_block();
             }
             let scroll = doc.viewport_scroll();
@@ -3350,14 +3496,18 @@ impl Renderer {
                     if let Some(scope_node) = doc.get_node(scope_id) {
                         let border = scope_node.final_layout().border;
                         let s_scroll = scope_node.scroll_offset();
-                        transform = Affine::translate((
+                        let t = Affine::translate((
                             -(border.left as f64 + s_scroll.x) * scale,
                             -(border.top as f64 + s_scroll.y) * scale,
-                        )) * transform;
+                        ));
+                        m4 = m4_mul(m4, m4_affine(t));
+                        transform = t * transform;
                     }
                 } else {
                     let border = node.final_layout().border;
-                    transform = Affine::translate((-(border.left as f64) * scale, -(border.top as f64) * scale));
+                    let t = Affine::translate((-(border.left as f64) * scale, -(border.top as f64) * scale));
+                    m4 = m4_affine(t);
+                    transform = t;
                 }
             } else {
                 let mut viewport_fixed = false;
@@ -3385,11 +3535,13 @@ impl Renderer {
                     cur = n.parent;
                 }
                 if !viewport_fixed {
-                    let (x,y) = self.timeline_scroll.get(&page).map_or((scroll.x,scroll.y), |state|state.viewport);
-                    transform = Affine::translate((-x * scale, -y * scale)) * transform;
+                    let (x, y) = self.timeline_scroll.get(&page).map_or((scroll.x, scroll.y), |state| state.viewport);
+                    let t = Affine::translate((-x * scale, -y * scale));
+                    m4 = m4_mul(m4, m4_affine(t));
+                    transform = t * transform;
                 }
             }
-            if !transform.is_finite() { return false; }
+            if !transform.is_finite() || (has_3d && !m4.iter().all(|v| v.is_finite())) { return false; }
             let size = if Some(id) == document_root {
                 viewport_size
             } else if let Some((r, _)) = inline_rect {
@@ -3439,6 +3591,7 @@ impl Renderer {
                 name: name.to_owned(),
                 size,
                 transform: transform.as_coeffs(),
+                transform_3d: has_3d.then_some(m4),
                 ink: [0.0, 0.0, size.0, size.1],
                 image: None,
                 group_styles: box_styles,
@@ -7055,7 +7208,7 @@ mod settle_resolution_tests {
         let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
         let mut renderer = Renderer::new();
         renderer.sync_layout(&snap, &fetcher).unwrap();
-        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None, group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
+        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], transform_3d: None, ink: [0.0; 4], image: None, group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
         assert!(renderer.set_transition_boxes(1, key, &[tile.clone()], &[tile]).is_some());
         renderer.sync_layout(&snap, &fetcher).unwrap();
         let doc = &renderer.mirrors[&1].doc;

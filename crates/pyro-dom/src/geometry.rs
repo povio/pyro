@@ -705,6 +705,7 @@ pub struct TransitionBox {
     pub key: u64,
     pub size: (f64, f64),
     pub transform: [f64; 6],
+    pub transform_3d: Option<[f64; 16]>,
     pub ink: [f64; 4],
     pub rgba: Option<std::sync::Arc<Vec<u8>>>,
     pub raster_size: (u32, u32),
@@ -741,6 +742,7 @@ pub struct TransitionFrame {
     pub root: u64,
     pub old: std::sync::Arc<[TransitionBox]>,
     pub new: std::sync::Arc<[TransitionBox]>,
+    pub paused: Option<std::sync::Arc<TransitionBox>>,
     pub samples: std::sync::Arc<[(usize, usize, f64)]>,
     pub scripted: std::sync::Arc<[(String, String)]>,
     pub reservation: std::sync::Arc<dyn std::fmt::Debug + Send + Sync>,
@@ -837,6 +839,19 @@ pub trait GeometrySource {
         _child_transitions: &[TransitionFrame],
     ) -> Option<Vec<TransitionBox>> {
         self.capture_transition(root, old, pixels, work)
+    }
+    /// Captures a frozen whole-subtree snapshot of an element transition scope for rendering pause
+    /// during its update callback. `Some(None)` when `scope` is the document root or absent.
+    fn capture_paused_transition_scope(
+        &self,
+        _scope: u64,
+        _pixels: u64,
+        _work: &mut u64,
+    ) -> Option<Option<TransitionBox>> {
+        Some(None)
+    }
+    fn update_transition_new_boxes(&self, _root: u64, _old: &[TransitionBox], _new: &[TransitionBox]) -> bool {
+        true
     }
     /// Brings the engine's layout up to the document; the other queries
     /// answer from it.

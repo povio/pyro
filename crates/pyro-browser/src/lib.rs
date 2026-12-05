@@ -3053,19 +3053,10 @@ impl Browser {
             HistoryHandling::Reload => "reload",
         };
         // (A document that replaces its own about:blank or a reload keeps no old state to show.)
-        // Only a top-level document, or a frame whose ancestors all share its origin (a cross-origin
-        // parent must not make a child capture its pixels), and only along a chain that is proven
-        // same-origin and stays in the browsing context group (`vt_blocked`).
-        let family = frame.child.is_none() || self.page(frame.page).map(|p| p.frames.clone()).is_some_and(|host| {
-            let mut key = frame;
-            for _ in 0..64 {
-                if key.child.is_none() { return true; }
-                key = host.parent_key(key);
-                if self.doc(key).is_none_or(|d| d.main_frame.origin != old_origin) { return false; }
-            }
-            false
-        });
-        let transitions = same_origin && !local && history != HistoryHandling::Reload && !vt_blocked && family;
+        // Only along a chain that is proven same-origin and stays in the browsing context group
+        // (`vt_blocked`). A cross-origin iframe may still run its own same-origin cross-document
+        // view transition (`root-element-transition-iframe-cross-origin.sub.html`).
+        let transitions = same_origin && !local && history != HistoryHandling::Reload && !vt_blocked;
         let scope = realm.scope().ok();
         let outbound = pyro_webapi::lifecycle::page_swap(
             &dom,

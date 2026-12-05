@@ -1490,8 +1490,14 @@ impl GeometrySource for BlitzGeometry {
 
     fn set_transition_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
         if old.len() > 256 || new.len() > 256 { return false; }
-        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
+        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
         RENDERER.with(|renderer| renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_boxes(self.page, root, &convert(old), &convert(new))).is_some()
+    }
+
+    fn update_transition_new_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
+        if old.len() > 256 || new.len() > 256 { return false; }
+        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
+        RENDERER.with(|renderer| renderer.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.update_transition_new_boxes(self.page, root, &convert(old), &convert(new))))).unwrap_or(false)
     }
 
     fn set_transition_samples(&self, root:u64, values:&[(usize,usize,f64)]) -> bool {
@@ -1528,9 +1534,29 @@ impl GeometrySource for BlitzGeometry {
                 None => (None, (0, 0)),
             };
             pyro_dom::geometry::TransitionBox {
-                key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
+                key: item.key, name: item.name, size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
             }
         }).collect()))
+    }
+
+    fn capture_paused_transition_scope(
+        &self,
+        scope: u64,
+        pixels: u64,
+        work: &mut u64,
+    ) -> Option<Option<pyro_dom::geometry::TransitionBox>> {
+        RENDERER.with(|renderer| {
+            let item = renderer.try_borrow_mut().ok()?.as_mut()?.capture_paused_scope(self.page, scope, pixels, work, &mut 0)?;
+            Some(item.map(|item| {
+                let (rgba, raster_size) = match item.image {
+                    Some(image) => (Some(Arc::new(image.data)), (image.width, image.height)),
+                    None => (None, (0, 0)),
+                };
+                pyro_dom::geometry::TransitionBox {
+                    key: item.key, name: item.name, size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
+                }
+            }))
+        })
     }
 
     fn element_displayed(&self, key: u64) -> Option<bool> {
