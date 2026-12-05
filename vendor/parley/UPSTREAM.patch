@@ -2582,7 +2582,7 @@ index e6ab383..e48b11f 100644
              self.soft_break(true);
              // Nothing has been placed on the new line yet.
 diff --git a/src/layout/layout.rs b/src/layout/layout.rs
-index 4b0cf9a..d2b367d 100644
+index 4b0cf9a..0f0200e 100644
 --- a/src/layout/layout.rs
 +++ b/src/layout/layout.rs
 @@ -20,7 +20,7 @@ use core::fmt;
@@ -2635,7 +2635,7 @@ index 4b0cf9a..d2b367d 100644
      /// Returns the computed width of the layout excluding the width of hanging whitespace.
      pub fn width(&self) -> f32 {
          self.data.width
-@@ -173,6 +200,14 @@ impl<B: Brush> Layout<B> {
+@@ -173,6 +200,27 @@ impl<B: Brush> Layout<B> {
          self.data.inline_boxes.iter_mut().map(|b| &mut b.inline_box)
      }
  
@@ -2647,10 +2647,23 @@ index 4b0cf9a..d2b367d 100644
 +        }
 +    }
 +
++    /// pyro: reduces the justification free space on line `index` by `reserve` (for a line clamp's
++    /// ellipsis placed after justification).
++    pub fn adjust_line_justification(&mut self, index: usize, reserve: f32) {
++        if let Some(line) = self.data.lines.get_mut(index)
++            && line.num_justification_opportunities > 0
++            && line.justification.amount_per_opportunity > 0.0
++        {
++            let opportunities = line.num_justification_opportunities as f32;
++            let free = line.justification.amount_per_opportunity * opportunities;
++            line.justification.amount_per_opportunity = (free - reserve).max(0.0) / opportunities;
++        }
++    }
++
      /// Returns an iterator over the lines in the layout.
      pub fn lines(
          &self,
-@@ -201,6 +236,133 @@ impl<B: Brush> Layout<B> {
+@@ -201,6 +249,133 @@ impl<B: Brush> Layout<B> {
          self.data.indent_options = options;
      }
  
@@ -2784,7 +2797,7 @@ index 4b0cf9a..d2b367d 100644
      /// Returns line breaker to compute lines for the layout.
      pub fn break_lines(&mut self) -> BreakLines<'_, B> {
          BreakLines::new(self)
-@@ -227,6 +389,58 @@ impl<B: Brush> Layout<B> {
+@@ -227,6 +402,58 @@ impl<B: Brush> Layout<B> {
          align(&mut self.data, alignment, options);
      }
  
@@ -2844,10 +2857,10 @@ index 4b0cf9a..d2b367d 100644
      /// given byte `index` in the source text.
      pub(crate) fn line_for_byte_index(&self, index: usize) -> Option<(usize, Line<'_, B>)> {
 diff --git a/src/layout/line.rs b/src/layout/line.rs
-index 1569071..3c62da8 100644
+index 1569071..facb3b3 100644
 --- a/src/layout/line.rs
 +++ b/src/layout/line.rs
-@@ -22,11 +22,26 @@ pub struct Line<'a, B: Brush> {
+@@ -22,11 +22,31 @@ pub struct Line<'a, B: Brush> {
  }
  
  impl<'a, B: Brush> Line<'a, B> {
@@ -2865,6 +2878,11 @@ index 1569071..3c62da8 100644
          &self.data.metrics
      }
  
++    /// pyro: total additional spacing added to this line by justified alignment.
++    pub fn justification_advance(&self) -> f32 {
++        self.data.justification.amount_per_opportunity * self.data.num_justification_opportunities as f32
++    }
++
 +    /// pyro: whether the line's paragraph is right-to-left: the layout's base direction, or
 +    /// under `unicode-bidi: plaintext` that of the paragraph the line is in.
 +    pub fn is_rtl(&self) -> bool {
@@ -2874,7 +2892,7 @@ index 1569071..3c62da8 100644
      pub fn break_reason(&self) -> BreakReason {
          self.data.break_reason
      }
-@@ -57,6 +72,7 @@ impl<'a, B: Brush> Line<'a, B> {
+@@ -57,6 +77,7 @@ impl<'a, B: Brush> Line<'a, B> {
  
          Some(match item.kind {
              LayoutItemKind::TextRun => LineItem::Run(Run {
@@ -2882,7 +2900,7 @@ index 1569071..3c62da8 100644
                  layout: self.layout,
                  line_index: self.index,
                  index: original_index as u32,
-@@ -71,10 +87,29 @@ impl<'a, B: Brush> Line<'a, B> {
+@@ -71,10 +92,29 @@ impl<'a, B: Brush> Line<'a, B> {
          })
      }
  
@@ -2914,7 +2932,7 @@ index 1569071..3c62da8 100644
              Some(metrics) => self
                  .data
                  .style_baseline(&self.layout.data.aligned_subtree_offsets, metrics),
-@@ -82,21 +117,62 @@ impl<'a, B: Brush> Line<'a, B> {
+@@ -82,21 +122,62 @@ impl<'a, B: Brush> Line<'a, B> {
          }
      }
  
@@ -2982,7 +3000,7 @@ index 1569071..3c62da8 100644
                  self.data.metrics.baseline
                      - self.data.aligned_subtree_offset(
                          &self.layout.data.aligned_subtree_offsets,
-@@ -119,35 +195,26 @@ impl<'a, B: Brush> Line<'a, B> {
+@@ -119,35 +200,26 @@ impl<'a, B: Brush> Line<'a, B> {
      ) -> impl Iterator<Item = LineItem<'a, B>> + Clone + use<'a, B> {
          let copy = self.clone();
          let line_items = &copy.layout.data.line_items[self.data.item_range.clone()];
@@ -3035,7 +3053,7 @@ index 1569071..3c62da8 100644
      }
  }
  
-@@ -188,6 +255,15 @@ pub struct LineMetrics {
+@@ -188,6 +260,15 @@ pub struct LineMetrics {
      // into two fields.
      pub hanging_advance: f32,
  
@@ -3051,7 +3069,7 @@ index 1569071..3c62da8 100644
      /// The minimum inline-axis coordinate of the line.
      ///
      /// For horizontal text, this would be the left of the line.
-@@ -213,6 +289,12 @@ pub struct LineMetrics {
+@@ -213,6 +294,12 @@ pub struct LineMetrics {
      /// For horizontal text, this is the bottom of the line box.
      pub block_max_coord: f32,
  
@@ -3064,7 +3082,7 @@ index 1569071..3c62da8 100644
      /// The minimum block-axis coordinate of the line's content.
      ///
      /// This covers, roughly, the line's glyphs and inline boxes. This does not take into account
-@@ -231,6 +313,21 @@ pub struct LineMetrics {
+@@ -231,6 +318,21 @@ pub struct LineMetrics {
      ///
      /// For horizontal text, this would be the bottom of the line's content.
      pub content_block_max_coord: f32,
@@ -3086,7 +3104,7 @@ index 1569071..3c62da8 100644
  }
  
  impl LineMetrics {
-@@ -266,6 +363,7 @@ pub enum PositionedLayoutItem<'a, B: Brush> {
+@@ -266,6 +368,7 @@ pub enum PositionedLayoutItem<'a, B: Brush> {
  /// The computed position of an inline box within a layout
  #[derive(Debug, Clone)]
  pub struct PositionedInlineBox {
@@ -3094,7 +3112,7 @@ index 1569071..3c62da8 100644
      pub x: f32,
      pub y: f32,
      pub width: f32,
-@@ -277,12 +375,35 @@ pub struct PositionedInlineBox {
+@@ -277,12 +380,35 @@ pub struct PositionedInlineBox {
      pub baseline: Option<f32>,
      pub id: u64,
      pub kind: InlineBoxKind,
@@ -3130,7 +3148,7 @@ index 1569071..3c62da8 100644
      style_index: u16,
      /// The glyph run's shaped clusters, indexing into the shaped run this [`Run`] belongs to.
      ///
-@@ -291,6 +412,7 @@ pub struct GlyphRun<'a, B: Brush> {
+@@ -291,6 +417,7 @@ pub struct GlyphRun<'a, B: Brush> {
      offset: f32,
      baseline: f32,
      advance: f32,
@@ -3138,7 +3156,7 @@ index 1569071..3c62da8 100644
  }
  
  impl<'a, B: Brush> GlyphRun<'a, B> {
-@@ -299,11 +421,37 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -299,11 +426,37 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
          &self.run
      }
  
@@ -3177,7 +3195,7 @@ index 1569071..3c62da8 100644
      }
  
      /// Returns the associated style index.
-@@ -313,11 +461,89 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -313,11 +466,89 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
          self.style_index
      }
  
@@ -3267,7 +3285,7 @@ index 1569071..3c62da8 100644
      /// Returns the offset to the first glyph along the baseline.
      pub fn offset(&self) -> f32 {
          self.offset
-@@ -328,9 +554,28 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -328,9 +559,28 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
          self.advance
      }
  
@@ -3297,7 +3315,7 @@ index 1569071..3c62da8 100644
      }
  
      /// Returns an iterator over the fully positioned glyphs in the run.
-@@ -356,13 +601,17 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -356,13 +606,17 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
  struct AtomIter<'a> {
      atoms: Atoms<'a>,
      spacing: EffectiveSpacing,
@@ -3316,7 +3334,7 @@ index 1569071..3c62da8 100644
          let slice = run.line_slice();
          let is_rtl = run.is_rtl();
          Self {
-@@ -372,7 +621,9 @@ impl<'a> AtomIter<'a> {
+@@ -372,7 +626,9 @@ impl<'a> AtomIter<'a> {
                  slice.atoms_start()
              },
              spacing: run.line_spacing(),
@@ -3326,7 +3344,7 @@ index 1569071..3c62da8 100644
              peeked: None,
          }
      }
-@@ -404,10 +655,24 @@ impl<'a> AtomIter<'a> {
+@@ -404,10 +660,24 @@ impl<'a> AtomIter<'a> {
              .iter()
              .map(|cluster| usize::from(cluster.glyph_len()))
              .sum();
@@ -3352,7 +3370,7 @@ index 1569071..3c62da8 100644
          (glyph_count, advance)
      }
  }
-@@ -419,6 +684,7 @@ struct GlyphRunIter<'a, B: Brush> {
+@@ -419,6 +689,7 @@ struct GlyphRunIter<'a, B: Brush> {
      /// Iterator over the visual atoms of the run at `item_index`, positioned at the first atom
      /// not yet yielded as part of a glyph run. `None` before entering a run.
      atoms: Option<AtomIter<'a>>,
@@ -3360,7 +3378,7 @@ index 1569071..3c62da8 100644
      offset: f32,
  }
  
-@@ -426,6 +692,9 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -426,6 +697,9 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
      type Item = PositionedLayoutItem<'a, B>;
  
      fn next(&mut self) -> Option<Self::Item> {
@@ -3370,7 +3388,7 @@ index 1569071..3c62da8 100644
          loop {
              let item = self.line.item(self.item_index)?;
              match item {
-@@ -433,30 +702,47 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -433,30 +707,47 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                      let x = self.offset
                          + self.line.data.metrics.inline_min_coord
                          + self.line.data.metrics.offset;
@@ -3425,7 +3443,7 @@ index 1569071..3c62da8 100644
  
                      // Styles are uniform within an atom, so glyph runs always end on atom
                      // boundaries and the iterator only needs to resume at atom granularity.
-@@ -467,6 +753,73 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -467,6 +758,73 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                      let mut glyph_run: Option<(u16, Range<u32>)> = None;
                      while let Some(atom) = atoms.peek() {
                          let (atom_glyph_count, atom_advance) = atoms.measure(&atom);
@@ -3499,7 +3517,7 @@ index 1569071..3c62da8 100644
                          if atom_glyph_count != 0 {
                              let atom_style_index = atom.characters()[0].style_index;
                              let atom_clusters = atom.shaped_clusters_range();
-@@ -498,8 +851,11 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -498,8 +856,11 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                          );
                          let offset = self.offset;
                          self.offset += advance;
@@ -3511,7 +3529,7 @@ index 1569071..3c62da8 100644
                              style_index,
                              shaped_clusters,
                              offset: offset
-@@ -507,10 +863,12 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -507,10 +868,12 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                                  + self.line.data.metrics.offset,
                              baseline: self.line.style_baseline(style_index),
                              advance,
