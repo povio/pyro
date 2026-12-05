@@ -9572,7 +9572,9 @@ impl ElementCx<'_, '_> {
         if icon_style.get_box().display.is_none() {
             return;
         }
+        use style::values::computed::length::MaxSize;
         use style::values::computed::{Margin, Size};
+        use style::values::generics::basic_shape::FillRule;
         use style::values::generics::svg::{SVGLength, SVGPaintKind};
 
         let em = self.style.get_font().font_size.computed_size().px();
@@ -9581,17 +9583,23 @@ impl ElementCx<'_, '_> {
             Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()).unwrap_or(em),
             _ => em,
         };
+        if let MaxSize::LengthPercentage(lp) = &pos.max_height
+            && let Some(max_h) = lp.0.to_length().map(|l| l.px())
+        {
+            h = h.min(max_h);
+        }
         if let Size::LengthPercentage(lp) = &pos.min_height
             && let Some(mh) = lp.0.to_length().map(|l| l.px())
         {
             h = h.max(mh);
         }
-        let h = h.clamp(1.0, 200.0);
+        let h = h.clamp(1.0, (1.5 * em).max(1.0));
 
         let margin_end = match &icon_style.get_margin().margin_right {
             Margin::LengthPercentage(lp) => lp.to_length().map(|l| l.px()).unwrap_or(0.0),
             _ => 0.0,
-        };
+        }
+        .clamp(0.0, (3.0 * em).max(0.0));
 
         let current_color = self.style.clone_color();
         let svg = icon_style.get_inherited_svg();
@@ -9621,12 +9629,30 @@ impl ElementCx<'_, '_> {
                 .attr(blitz_dom::LocalName::from("accuracymode"))
                 .is_some_and(|v| v.eq_ignore_ascii_case("precise"));
 
+        let fill_rule = match svg.fill_rule {
+            FillRule::Evenodd => Fill::EvenOdd,
+            FillRule::Nonzero => Fill::NonZero,
+        };
+
         if precise {
             // Distinct crosshair ring + center dot for `accuracymode="precise"`.
             let ring_stroke = Stroke::new((r * 0.25).max(1.0));
             if let Some(fc) = fill_color {
                 scene.stroke(&ring_stroke, self.transform, fc, None, &circle);
-                scene.fill(Fill::NonZero, self.transform, fc, None, &kurbo::Circle::new((cx, cy), r * 0.4));
+                scene.fill(fill_rule, self.transform, fc, None, &kurbo::Circle::new((cx, cy), r * 0.4));
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
+            }
+        } else if tag == "microphone" {
+            // Concentric subpaths with matching winding so `fill-rule: evenodd` vs `nonzero` renders distinctly.
+            if let Some(fc) = fill_color {
+                use kurbo::Shape as _;
+                let mut mic_path = circle.into_path(0.1);
+                mic_path.extend(kurbo::Circle::new((cx, cy), r * 0.45).into_path(0.1));
+                scene.fill(fill_rule, self.transform, fc, None, &mic_path);
             }
             if let Some(sc) = stroke_color
                 && stroke_width > 0.0
@@ -9635,7 +9661,7 @@ impl ElementCx<'_, '_> {
             }
         } else {
             if let Some(fc) = fill_color {
-                scene.fill(Fill::NonZero, self.transform, fc, None, &circle);
+                scene.fill(fill_rule, self.transform, fc, None, &circle);
             }
             if let Some(sc) = stroke_color
                 && stroke_width > 0.0
