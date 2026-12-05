@@ -6080,7 +6080,9 @@ impl Layout {
             // does not stop there; WPT `position-change-heuristic-in-nested-scroll-box`). A scroll
             // container or a paint-contained one is the anchor itself.
             let scrolls = self.style.overflow_axes(dom, child);
-            let opaque = !propagated && (scrolls.x || scrolls.y || self.contains_paint(dom, child));
+            let has_overflow = (scrolls.x && b.scroll_width > b.client_width + 0.5)
+                || (scrolls.y && b.scroll_height > b.client_height + 0.5);
+            let opaque = !propagated && (has_overflow || self.contains_paint(dom, child));
             if !opaque {
                 let inside = positioned || self.forms_containing_block(dom, child, b);
                 if let Some(a) = self.anchor_in(dom, flow, child, port, inside, keep) {

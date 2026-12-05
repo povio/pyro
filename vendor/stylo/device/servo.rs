@@ -468,6 +468,16 @@ impl Device {
         self.extra.media_data.prefers_color_scheme
     }
 
+    /// pyro: effective `prefers-color-scheme` for media queries, taking `<meta name=color-scheme>`
+    /// into account when the page declares only `light` or only `dark`.
+    pub(crate) fn effective_prefers_color_scheme(&self) -> PrefersColorScheme {
+        if self.is_dark_color_scheme(ColorSchemeFlags::empty()) {
+            PrefersColorScheme::Dark
+        } else {
+            PrefersColorScheme::Light
+        }
+    }
+
     /// Set the [`PointerCapbabilities`] value for the primary pointer on this [`Device`]
     ///
     /// Note that this does not update any associated `Stylist`. For this you must call

@@ -69,7 +69,7 @@ fn eval_device_pixel_ratio(context: &Context) -> f32 {
 
 fn eval_prefers_color_scheme(context: &Context, query_value: Option<PrefersColorScheme>) -> bool {
     match query_value {
-        Some(v) => context.device().color_scheme() == v,
+        Some(v) => context.device().effective_prefers_color_scheme() == v,
         None => true,
     }
 }
