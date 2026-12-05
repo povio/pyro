@@ -2103,7 +2103,7 @@ fn sync_interest_button(doc: &mut BaseDocument, node_id: NodeId) {
 }
 
 /// pyro: syncs `::picker-icon`, `select_label`, and `option::checkmark` for `appearance: base-select`.
-fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
+pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
     use style::selector_parser::PseudoElement;
     use style::stylist::RuleInclusion;
     use style::values::generics::counters::Content;
@@ -2164,7 +2164,8 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         parent_style.and_then(|ps| {
             let read_guard = doc.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            let style = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
+            let sampled = node.element_data().and_then(|e| e.sampled_picker_icon.clone());
+            let style = doc.stylist.lazily_compute_pseudo_element_style_with_animations::<&Node>(
                 &guards,
                 node,
                 &PseudoElement::PickerIcon,
@@ -2172,6 +2173,7 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
                 &ps,
                 false,
                 None,
+                sampled,
             )?;
             if matches!(style.get_counters().content, Content::None) || style.get_box().display.is_none() {
                 return None;
@@ -2229,7 +2231,8 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         parent_style.and_then(|ps| {
             let read_guard = doc.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            let style = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
+            let sampled = node.element_data().and_then(|e| e.sampled_checkmark.clone());
+            let style = doc.stylist.lazily_compute_pseudo_element_style_with_animations::<&Node>(
                 &guards,
                 node,
                 &PseudoElement::Checkmark,
@@ -2237,16 +2240,13 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
                 &ps,
                 false,
                 None,
+                sampled,
             )?;
             if matches!(style.get_counters().content, Content::Normal | Content::None)
                 || style.get_box().display.is_none()
             {
                 return None;
             }
-            let style = match node.element_data().and_then(|e| e.sampled_checkmark.clone()) {
-                Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
-                None => style,
-            };
             let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
             Some((style, pieces))
         })

@@ -1378,10 +1378,10 @@ impl LayoutPassState<'_> {
         };
         let out = run(self, inputs);
         let dom_id = dom_node_id(node_id);
-        let (border_x, padding_x, unbounded) = {
+        let (border_x, padding_x, min_border_h, max_border_h, unbounded) = {
             let Some(style) = self.nodes[dom_id].primary_styles() else { return out };
             use style::color::ColorSpace;
-            use style::values::computed::{BorderStyle, Color};
+            use style::values::computed::{BorderStyle, BoxSizing, CSSPixelLength, Color, MaxSize, Size};
             let b = style.get_border();
             let p = style.get_padding();
             let current = style.clone_color();
@@ -1392,6 +1392,23 @@ impl LayoutPassState<'_> {
             let bb = bw(b.border_bottom_width.0.to_f32_px(), b.border_bottom_style);
             let pl = p.padding_left.0.to_length().map_or(0.0, |l| l.px());
             let pr = p.padding_right.0.to_length().map_or(0.0, |l| l.px());
+            let pt = p.padding_top.0.to_length().map_or(0.0, |l| l.px());
+            let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| l.px());
+            let border_y = bt + bb;
+            let padding_y = pt + pb;
+            let pos = style.get_position();
+            let em = style.get_font().font_size.computed_size().px();
+            let min_h_val = match &pos.min_height {
+                Size::LengthPercentage(lp) => lp.0.resolve(CSSPixelLength::new(0.0)).px(),
+                _ => em,
+            };
+            let max_h_val = match &pos.max_height {
+                MaxSize::LengthPercentage(lp) => lp.0.resolve(CSSPixelLength::new(0.0)).px(),
+                _ => 3.0 * em,
+            };
+            let extra_y = if pos.box_sizing == BoxSizing::BorderBox { 0.0 } else { border_y + padding_y };
+            let min_border_h = (min_h_val + extra_y).max(border_y + padding_y);
+            let max_border_h = (max_h_val + extra_y).max(min_border_h);
             let to_srgb = |c: &Color| c.resolve_to_absolute(&current).to_color_space(ColorSpace::Srgb);
             let bg = to_srgb(&style.get_background().background_color);
             let bg_rgb = [
@@ -1423,7 +1440,7 @@ impl LayoutPassState<'_> {
                 && contrast_ok(br, &b.border_right_color)
                 && contrast_ok(bb, &b.border_bottom_color)
                 && contrast_ok(bl, &b.border_left_color);
-            (bl + br, pl + pr, unbounded)
+            (bl + br, pl + pr, min_border_h, max_border_h, unbounded)
         };
         let measure_inputs = taffy::LayoutInput {
             run_mode: taffy::RunMode::ComputeSize,
@@ -1444,17 +1461,16 @@ impl LayoutPassState<'_> {
         let min_border_w = fit_content_w + padding_x + border_x;
         let max_border_w = if unbounded { f32::INFINITY } else { 3.0 * fit_content_w + padding_x + border_x };
         let clamped_w = out.size.width.clamp(min_border_w, max_border_w);
-        if (clamped_w - out.size.width).abs() <= 0.01 {
+        let clamped_h = out.size.height.clamp(min_border_h, max_border_h);
+        if (clamped_w - out.size.width).abs() <= 0.01 && (clamped_h - out.size.height).abs() <= 0.01 {
             return out;
         }
         let mut clamped_inputs = inputs;
         clamped_inputs.sizing_mode = taffy::SizingMode::ContentSize;
         clamped_inputs.known_dimensions.width = Some(clamped_w);
         clamped_inputs.known_dimensions_are_definite.width = true;
-        if clamped_inputs.known_dimensions.height.is_none() {
-            clamped_inputs.known_dimensions.height = Some(out.size.height);
-            clamped_inputs.known_dimensions_are_definite.height = true;
-        }
+        clamped_inputs.known_dimensions.height = Some(clamped_h);
+        clamped_inputs.known_dimensions_are_definite.height = true;
         run(self, clamped_inputs)
     }
 

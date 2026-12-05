@@ -9462,7 +9462,7 @@ impl ElementCx<'_, '_> {
         if icon_style.get_box().display.is_none() {
             return;
         }
-        use style::values::computed::{Margin, Size};
+        use style::values::computed::{FillRule, Margin, MaxSize, Size};
         use style::values::generics::svg::{SVGLength, SVGPaintKind};
 
         let em = self.style.get_font().font_size.computed_size().px();
@@ -9476,15 +9476,25 @@ impl ElementCx<'_, '_> {
         {
             h = h.max(mh);
         }
-        let h = h.clamp(1.0, 200.0);
+        if let MaxSize::LengthPercentage(lp) = &pos.max_height
+            && let Some(mh) = lp.0.to_length().map(|l| l.px())
+        {
+            h = h.min(mh);
+        }
+        let h = h.clamp(em, 1.5 * em);
 
         let margin_end = match &icon_style.get_margin().margin_right {
             Margin::LengthPercentage(lp) => lp.to_length().map(|l| l.px()).unwrap_or(0.0),
             _ => 0.0,
-        };
+        }
+        .clamp(0.0, 3.0 * em);
 
         let current_color = self.style.clone_color();
         let svg = icon_style.get_inherited_svg();
+        let fill_rule = match svg.fill_rule {
+            FillRule::Evenodd => Fill::EvenOdd,
+            FillRule::Nonzero => Fill::NonZero,
+        };
         let fill_color = match &svg.fill.kind {
             SVGPaintKind::None => None,
             SVGPaintKind::Color(c) => Some(c.resolve_to_absolute(&current_color).as_srgb_color()),
@@ -9523,9 +9533,23 @@ impl ElementCx<'_, '_> {
             {
                 scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
             }
+        } else if tag == "microphone" {
+            // Concentric rings with identical winding so `evenodd` (default) leaves a hollow
+            // center while `nonzero` fills it.
+            use kurbo::Shape as _;
+            let mut path = circle.to_path(0.1);
+            path.extend(kurbo::Circle::new((cx, cy), r * 0.45).to_path(0.1));
+            if let Some(fc) = fill_color {
+                scene.fill(fill_rule, self.transform, fc, None, &path);
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
+            }
         } else {
             if let Some(fc) = fill_color {
-                scene.fill(Fill::NonZero, self.transform, fc, None, &circle);
+                scene.fill(fill_rule, self.transform, fc, None, &circle);
             }
             if let Some(sc) = stroke_color
                 && stroke_width > 0.0
