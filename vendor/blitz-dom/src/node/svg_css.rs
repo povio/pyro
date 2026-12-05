@@ -2970,7 +2970,16 @@ impl<'a> Writer<'a> {
                     .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
             });
         let backdrop_filter = if is_svg && !is_root && in_group_container(node) {
-            styles.as_ref().and_then(|style| svg_backdrop_marker(&style.get_effects().backdrop_filter.0))
+            styles.as_ref().and_then(|style| {
+                let mut ops = svg_backdrop_marker(&style.get_effects().backdrop_filter.0)?;
+                let op = style.get_effects().opacity;
+                if op < 1.0 {
+                    rewrites.push(Rewrite { name: "opacity", value: None, in_style: false });
+                    rewrites.push(Rewrite { name: "opacity", value: None, in_style: true });
+                    let _ = write!(ops, "+ea:{}", num(f64::from(op)));
+                }
+                Some(ops)
+            })
         } else {
             None
         };
@@ -3346,30 +3355,36 @@ impl<'a> Writer<'a> {
         let strip_ov = rewrites.iter().any(|r| r.in_style && r.name == "overflow");
         let strip_ta = rewrites.iter().any(|r| r.in_style && r.name == "text-anchor");
         let strip_wm = rewrites.iter().any(|r| r.in_style && r.name == "writing-mode");
+        let strip_op = rewrites.iter().any(|r| r.in_style && r.name == "opacity");
         let strip_mk = expand_markers.is_some();
+        let strip_decls = |s: &str| {
+            s.split(';')
+                .filter(|d| {
+                    let k = d.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+                    !(strip_td && k.starts_with("text-decoration"))
+                        && !(strip_ov && k.starts_with("overflow"))
+                        && !(strip_ta && k == "text-anchor")
+                        && !(strip_wm && k == "writing-mode")
+                        && !(strip_op && k == "opacity")
+                        && !(strip_mk
+                            && matches!(
+                                k.as_str(),
+                                "marker" | "marker-start" | "marker-mid" | "marker-end"
+                            ))
+                })
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| format!("{};", d.trim()))
+                .collect::<String>()
+        };
         let style_attr = match style_attr {
-            Some(style) if strip_td || strip_ov || strip_ta || strip_wm || strip_mk => Some(
-                style
-                    .split(';')
-                    .filter(|d| {
-                        let k = d.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-                        !(strip_td && k.starts_with("text-decoration"))
-                            && !(strip_ov && k.starts_with("overflow"))
-                            && !(strip_ta && k == "text-anchor")
-                            && !(strip_wm && k == "writing-mode")
-                            && !(strip_mk
-                                && matches!(
-                                    k.as_str(),
-                                    "marker" | "marker-start" | "marker-mid" | "marker-end"
-                                ))
-                    })
-                    .filter(|d| !d.trim().is_empty())
-                    .map(|d| format!("{};", d.trim()))
-                    .collect::<String>(),
-            )
-            .filter(|v| !v.is_empty()),
+            Some(style) if strip_td || strip_ov || strip_ta || strip_wm || strip_op || strip_mk => {
+                Some(strip_decls(&style)).filter(|v| !v.is_empty())
+            }
             other => other,
         };
+        if strip_op && !declarations.is_empty() {
+            declarations = strip_decls(&declarations);
+        }
         match (style_attr, declarations.is_empty()) {
             (None, true) => {}
             (style_attr, _) => {
