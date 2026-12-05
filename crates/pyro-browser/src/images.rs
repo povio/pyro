@@ -1724,7 +1724,17 @@ impl Browser {
             ch_width: None,
             integrity: None,
         };
-        if let Some(cancel) = self.fetch_document_resource(page, &resource_loader, request, Box::new(|_, _| {})) {
+        let bindings_cb = bindings.clone();
+        if let Some(cancel) = self.fetch_document_resource(
+            page,
+            &resource_loader,
+            request,
+            Box::new(move |browser, result| {
+                let ok = result.is_ok_and(|r| (200..300).contains(&r.status));
+                pyro_webapi::lifecycle::resource_loaded(&bindings_cb, node, ok);
+                browser.maybe_fire_load(page);
+            }),
+        ) {
             cancel.disarm();
         }
     }

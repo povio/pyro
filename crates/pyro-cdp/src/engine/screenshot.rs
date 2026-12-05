@@ -419,21 +419,25 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
     // request, `layout_key`) is used as it is, with the final URL, tainting and policy stored
     // with it, as Chrome paints what the document loaded (settle stage B). One failure state: what
     // the document's layout failed to fetch is a failure here too.
-    if bodies.as_ref().is_some_and(|bodies| bodies.has_failed(&key)) {
-        done(Err("the document's own fetch of it failed".into()));
-        return;
-    }
-    if let Some(body) = bodies.as_ref().and_then(|bodies| bodies.get(&key)) {
-        // pyro: the stored tainting, as it is.
-        let opaque = body.opaque;
-        done(Ok(pyro_render::Fetched {
-            body: body.bytes.clone(),
-            url: body.final_url.clone(),
-            opaque,
-            referrer_policy: body.referrer_policy.clone(),
-            content_dpr: body.content_dpr(),
-        }));
-        return;
+    // External `<use>` resource documents (`Destination::Document`) may be HTML/XML, whereas
+    // `required_images` fetches them as `ResourceKind::Image` which rejects non-SVG MIME types.
+    if dest != pyro_render::Destination::Document {
+        if bodies.as_ref().is_some_and(|bodies| bodies.has_failed(&key)) {
+            done(Err("the document's own fetch of it failed".into()));
+            return;
+        }
+        if let Some(body) = bodies.as_ref().and_then(|bodies| bodies.get(&key)) {
+            // pyro: the stored tainting, as it is.
+            let opaque = body.opaque;
+            done(Ok(pyro_render::Fetched {
+                body: body.bytes.clone(),
+                url: body.final_url.clone(),
+                opaque,
+                referrer_policy: body.referrer_policy.clone(),
+                content_dpr: body.content_dpr(),
+            }));
+            return;
+        }
     }
     // pyro: the document's own fetch it waited for ended with no body kept: that is its answer
     // (never the same request again beside it).

@@ -173,6 +173,14 @@ enum Pass {
     Final,
 }
 
+#[derive(Clone)]
+struct ContextPaint {
+    fill: Option<String>,
+    stroke: Option<String>,
+    bbox: Rect,
+    to_context: Affine,
+}
+
 struct Writer<'a> {
     out: String,
     guard: Option<SharedRwLockReadGuard<'a>>,
@@ -213,6 +221,8 @@ struct Writer<'a> {
     use_size_override: Option<(Option<String>, Option<String>)>,
     /// CSS declarations from `<text>::first-letter` to wrap the first letter in `<tspan>`.
     pending_first_letter: Option<String>,
+    /// Active SVG 2 `context-fill`/`context-stroke` paint while expanding a `<marker>`.
+    context_paint: Option<ContextPaint>,
 }
 
 /// The side, in pixels, of the stand-in image a `<foreignObject>` is drawn as (see
@@ -583,6 +593,7 @@ fn svg_source_at(root: &Node, nesting: usize) -> String {
         in_use_shadow: 0,
         use_size_override: None,
         pending_first_letter: None,
+        context_paint: None,
     };
     writer.write_node(root, nesting);
     if !writer.needs_boxes {
@@ -1945,10 +1956,16 @@ impl<'a> Writer<'a> {
                 Vec::new()
             });
             shadows.extend(selection_shadows.into_iter().map(|shadow| TextShadow { root: node.id, selected_only: true, ..shadow }));
-            for shadow in shadows.into_iter().rev() {
+            for (shadow_idx, shadow) in shadows.into_iter().rev().enumerate() {
                 let _ = write!(self.out, "<g transform=\"translate({} {})\"", num(shadow.dx), num(shadow.dy));
                 if shadow.deviation > 0.0 {
-                    let _ = write!(self.out, " filter=\"blur({}px)\"", num(shadow.deviation));
+                    let filter_id = format!("__pyro_ts_{}_{}", node.id, shadow_idx);
+                    let _ = write!(
+                        self.defs,
+                        "<filter id=\"{filter_id}\" color-interpolation-filters=\"sRGB\" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\"><feGaussianBlur stdDeviation=\"{}\"/></filter>",
+                        num(shadow.deviation)
+                    );
+                    let _ = write!(self.out, " filter=\"url(#{filter_id})\"");
                 }
                 self.out.push('>');
                 self.shadow_copy = Some(shadow);
@@ -1999,7 +2016,10 @@ impl<'a> Writer<'a> {
             if let Some(fragment) = href.and_then(|h| h.trim().strip_prefix('#')) {
                 if let Some(target) = self.element_node(fragment) {
                     if !expand_use_shadow {
-                        use_target_color = target.primary_styles().map(|s| s.clone_color().to_css_string());
+                        use_target_color = target
+                            .primary_styles()
+                            .map(|s| s.clone_color().to_css_string())
+                            .or_else(|| target.element_data().and_then(|e| e.attr(local_name!("color"))).map(str::to_owned));
                     }
                     if let Some(sym) = target.element_data().filter(|e| e.name.ns == ns!(svg) && &*e.name.local == "symbol") {
                         if target.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
@@ -2267,7 +2287,26 @@ impl<'a> Writer<'a> {
                             _ => computed_value(style, id),
                         }
                     } else {
-                        computed_value(style, id)
+                        let v = computed_value(style, id);
+                        if orig_tag == "use"
+                            && !expand_use_shadow
+                            && matches!(id, LonghandId::Fill | LonghandId::Stroke)
+                            && let Some(ref tc) = use_target_color
+                        {
+                            use style::values::generics::svg::SVGPaintKind;
+                            let paint = if id == LonghandId::Fill {
+                                &style.get_inherited_svg().fill
+                            } else {
+                                &style.get_inherited_svg().stroke
+                            };
+                            if matches!(&paint.kind, SVGPaintKind::Color(c) if c.is_currentcolor()) {
+                                tc.clone()
+                            } else {
+                                replace_current_color(&v, tc).unwrap_or(v)
+                            }
+                        } else {
+                            v
+                        }
                     };
                     // pyro: usvg reads these keywords only in their SVG spelling, which
                     // Stylo serializes in lower case.
@@ -2279,6 +2318,18 @@ impl<'a> Writer<'a> {
                         (LonghandId::ShapeRendering, "geometricprecision") => "geometricPrecision".to_string(),
                         _ => value,
                     };
+                    if matches!(id, LonghandId::Fill | LonghandId::Stroke) && self.context_paint.is_some() {
+                        let trimmed = value.trim();
+                        if trimmed.eq_ignore_ascii_case("context-fill") {
+                            let resolved = self.resolve_active_context_paint(true);
+                            let _ = write!(declarations, "{name}:{resolved};");
+                            continue;
+                        } else if trimmed.eq_ignore_ascii_case("context-stroke") {
+                            let resolved = self.resolve_active_context_paint(false);
+                            let _ = write!(declarations, "{name}:{resolved};");
+                            continue;
+                        }
+                    }
                     let _ = write!(declarations, "{name}:{value};");
                 }
             }
@@ -2292,7 +2343,7 @@ impl<'a> Writer<'a> {
                 && tag == "marker"
                 && data
                     .attr(markup5ever::LocalName::from("overflow"))
-                    .is_some_and(|v| matches!(v.trim(), "auto" | "clip"))
+                    .is_some_and(|v| matches!(v.trim(), "auto" | "clip" | "scroll"))
             {
                 rewrites.push(Rewrite { name: "overflow", value: Some("hidden".into()), in_style: false });
             }
@@ -2476,7 +2527,19 @@ impl<'a> Writer<'a> {
                         computed_value(style, id)
                     };
                     if value != initial {
-                        let _ = write!(declarations, "{name}:{value};");
+                        if matches!(id, LonghandId::Fill | LonghandId::Stroke) && self.context_paint.is_some() {
+                        let trimmed = value.trim();
+                        if trimmed.eq_ignore_ascii_case("context-fill") {
+                            let resolved = self.resolve_active_context_paint(true);
+                            let _ = write!(declarations, "{name}:{resolved};");
+                            continue;
+                        } else if trimmed.eq_ignore_ascii_case("context-stroke") {
+                            let resolved = self.resolve_active_context_paint(false);
+                            let _ = write!(declarations, "{name}:{resolved};");
+                            continue;
+                        }
+                    }
+                    let _ = write!(declarations, "{name}:{value};");
                     }
                 }
             } else {
@@ -2487,7 +2550,8 @@ impl<'a> Writer<'a> {
                 {
                     rewrites.push(Rewrite { name: "transform-origin", value: None, in_style: false });
                 }
-                self.geometry_rewrites(tag, data, style, &author, &mut rewrites);
+                let quirks_mode = style::dom::TDocument::quirks_mode(&style::dom::TNode::owner_doc(&node)) == style::context::QuirksMode::Quirks;
+                self.geometry_rewrites(tag, data, style, &author, quirks_mode, &mut rewrites);
                 if matches!(tag, "tspan" | "text" | "textPath" | "a")
                     && (author.contains(&LonghandId::BaselineShift) || data.attr(local_name!("baseline-shift")).is_some())
                 {
@@ -2543,6 +2607,17 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        let expand_markers = if is_svg
+            && !is_root
+            && matches!(tag, "path" | "line" | "polyline" | "polygon")
+            && in_group_container(node)
+            && self.shadow_copy.is_none()
+            && let Some(ref style) = styles
+        {
+            self.prepare_marker_expansion(node, tag, data, style, &mut rewrites, &mut declarations)
+        } else {
+            None
+        };
         // A paint server whose transform cannot be inverted is invalid and paints its fallback;
         // written without its stops (patterns: content) it is no paint server to usvg, which
         // takes the fallback then.
@@ -2911,6 +2986,22 @@ impl<'a> Writer<'a> {
                 self.write_attr(&attr.name, &value, None);
                 continue;
             }
+            if is_svg
+                && attr.name.ns == ns!()
+                && matches!(local, "fill" | "stroke")
+                && self.context_paint.is_some()
+            {
+                let trimmed = attr.value.trim();
+                if trimmed.eq_ignore_ascii_case("context-fill") {
+                    let resolved = self.resolve_active_context_paint(true);
+                    self.write_attr(&attr.name, &resolved, None);
+                    continue;
+                } else if trimmed.eq_ignore_ascii_case("context-stroke") {
+                    let resolved = self.resolve_active_context_paint(false);
+                    self.write_attr(&attr.name, &resolved, None);
+                    continue;
+                }
+            }
             // pyro: on SVG container elements, preserve `currentColor` inheritance for `fill`/`stroke`
             // (canonicalizing case for usvg) instead of baking the container's own `color` so
             // descendants with their own `color` resolve the inherited fallback properly.
@@ -3000,13 +3091,14 @@ impl<'a> Writer<'a> {
             self.out.push('"');
         }
         let style_attr = style_attr.map(without_handled_declarations).filter(|v| !v.trim().is_empty());
-        // pyro: a rewritten `text-decoration` or `overflow` replaces the element's own declarations of it.
+        // pyro: a rewritten `text-decoration`, `overflow`, or stripped `marker*` replaces the element's own declarations of it.
         let strip_td = rewrites.iter().any(|r| r.in_style && r.name == "text-decoration");
         let strip_ov = rewrites.iter().any(|r| r.in_style && r.name == "overflow");
         let strip_ta = rewrites.iter().any(|r| r.in_style && r.name == "text-anchor");
         let strip_wm = rewrites.iter().any(|r| r.in_style && r.name == "writing-mode");
+        let strip_mk = expand_markers.is_some();
         let style_attr = match style_attr {
-            Some(style) if strip_td || strip_ov || strip_ta || strip_wm => Some(
+            Some(style) if strip_td || strip_ov || strip_ta || strip_wm || strip_mk => Some(
                 style
                     .split(';')
                     .filter(|d| {
@@ -3015,6 +3107,11 @@ impl<'a> Writer<'a> {
                             && !(strip_ov && k.starts_with("overflow"))
                             && !(strip_ta && k == "text-anchor")
                             && !(strip_wm && k == "writing-mode")
+                            && !(strip_mk
+                                && matches!(
+                                    k.as_str(),
+                                    "marker" | "marker-start" | "marker-mid" | "marker-end"
+                                ))
                     })
                     .filter(|d| !d.trim().is_empty())
                     .map(|d| format!("{};", d.trim()))
@@ -3244,6 +3341,9 @@ impl<'a> Writer<'a> {
         }
         if backdrop_filter.is_some() {
             self.out.push_str("</g>");
+        }
+        if let Some(expansion) = expand_markers {
+            self.emit_expanded_markers(expansion);
         }
         if marker_clip.is_some() {
             self.out.push_str("</g>");
@@ -3750,6 +3850,7 @@ impl<'a> Writer<'a> {
         data: &ElementData,
         style: &ComputedValues,
         author: &[LonghandId],
+        quirks_mode: bool,
         rewrites: &mut Vec<Rewrite>,
     ) {
         let applies: &[(LonghandId, &'static str)] = match tag {
@@ -3790,9 +3891,9 @@ impl<'a> Writer<'a> {
             }
             let mut value = computed_value(style, id);
             // pyro: SVG presentation attributes with `var(--prop)` whose custom property holds a
-            // unitless number (valid in SVG user units / quirks mode, rejected by CSS property
-            // substitution): fall back to the custom property's unitless number when computed is 0px.
-            if function && (value == "0px" || value == "auto")
+            // unitless number (valid in quirks mode, rejected by CSS property substitution in
+            // standards mode): fall back to the custom property's unitless number when computed is 0px.
+            if quirks_mode && function && (value == "0px" || value == "auto")
                 && let Some(raw) = data.attr(markup5ever::LocalName::from(name))
                 && let Some(inner) = raw.trim().strip_prefix("var(").and_then(|s| s.strip_suffix(')'))
                 && let Some(prop_name) = inner.split(',').next().map(str::trim).and_then(|s| s.strip_prefix("--"))
@@ -3818,8 +3919,8 @@ impl<'a> Writer<'a> {
                     }
                     None => String::new(),
                 },
-                // `auto` keeps the attribute (an `auto` width is the attribute's).
-                _ if value == "auto" => continue,
+                // `auto` and CSS intrinsic sizing keywords keep the presentation attribute.
+                _ if matches!(value.as_str(), "auto" | "min-content" | "max-content" | "fit-content" | "stretch") => continue,
                 _ => value,
             };
             rewrites.push(Rewrite { name, value: Some(value), in_style: false });
@@ -5378,6 +5479,922 @@ fn shape_element(shape: &BasicShape, reference: Rect) -> Option<String> {
         _ => return None,
     };
     Some(element)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerKind {
+    Start,
+    Mid,
+    End,
+}
+
+struct MarkerVertex {
+    x: f64,
+    y: f64,
+    angle_deg: f64,
+    kind: MarkerKind,
+}
+
+struct MarkerExpansion {
+    vertices: Vec<MarkerVertex>,
+    start_id: Option<String>,
+    mid_id: Option<String>,
+    end_id: Option<String>,
+    stroke_width: f64,
+    shape_transform: Option<String>,
+    shape_opacity: Option<f64>,
+    context_fill: Option<String>,
+    context_stroke: Option<String>,
+    context_bbox: Rect,
+}
+
+fn parse_local_marker_url(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    let inner = trimmed.strip_prefix("url(")?.strip_suffix(')')?.trim();
+    let unquoted = inner.trim_matches(|c| c == '"' || c == '\'').trim();
+    let frag = unquoted.strip_prefix('#')?;
+    (!frag.is_empty()).then(|| frag.to_string())
+}
+
+fn marker_unit_dir(dx: f64, dy: f64) -> Option<(f64, f64)> {
+    let len = dx.hypot(dy);
+    (len > 1e-12 && len.is_finite()).then(|| (dx / len, dy / len))
+}
+
+fn marker_arc_tangents(
+    from: (f64, f64),
+    rx: f64,
+    ry: f64,
+    x_axis_rotation: f64,
+    large_arc: bool,
+    sweep: bool,
+    to: (f64, f64),
+) -> Option<((f64, f64), (f64, f64))> {
+    if (from.0 - to.0).abs() <= 1e-12 && (from.1 - to.1).abs() <= 1e-12 {
+        return None;
+    }
+    if rx.abs() <= 1e-12 || ry.abs() <= 1e-12 {
+        let dir = marker_unit_dir(to.0 - from.0, to.1 - from.1)?;
+        return Some((dir, dir));
+    }
+    let svg_arc = kurbo::SvgArc {
+        from: kurbo::Point::new(from.0, from.1),
+        to: kurbo::Point::new(to.0, to.1),
+        radii: kurbo::Vec2::new(rx.abs(), ry.abs()),
+        x_rotation: x_axis_rotation.to_radians(),
+        large_arc,
+        sweep,
+    };
+    let Some(arc) = kurbo::Arc::from_svg_arc(&svg_arc) else {
+        let dir = marker_unit_dir(to.0 - from.0, to.1 - from.1)?;
+        return Some((dir, dir));
+    };
+    let sign = if arc.sweep_angle >= 0.0 { 1.0 } else { -1.0 };
+    let (sin_phi, cos_phi) = arc.x_rotation.sin_cos();
+    let deriv_at = |theta: f64| -> Option<(f64, f64)> {
+        let (st, ct) = theta.sin_cos();
+        let vx = -arc.radii.x * st * sign;
+        let vy = arc.radii.y * ct * sign;
+        let rx_v = cos_phi * vx - sin_phi * vy;
+        let ry_v = sin_phi * vx + cos_phi * vy;
+        marker_unit_dir(rx_v, ry_v)
+    };
+    let d0 = deriv_at(arc.start_angle)?;
+    let d1 = deriv_at(arc.start_angle + arc.sweep_angle)?;
+    Some((d0, d1))
+}
+
+fn collect_marker_vertices(
+    tag: &str,
+    data: &ElementData,
+    d_override: Option<&str>,
+    vp: (f64, f64),
+) -> (Vec<MarkerVertex>, Rect) {
+    struct Seg {
+        end: (f64, f64),
+        in_dir: Option<(f64, f64)>,
+        out_dir: Option<(f64, f64)>,
+    }
+    struct Subpath {
+        start: (f64, f64),
+        closed: bool,
+        segs: Vec<Seg>,
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut expand_bbox = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    };
+
+    let mut subpaths: Vec<Subpath> = Vec::new();
+
+    match tag {
+        "line" => {
+            let coord = |name: &str, basis: f64| -> f64 {
+                data.attr(markup5ever::LocalName::from(name))
+                    .and_then(|v| v.trim().parse::<svgtypes::Length>().ok())
+                    .map(|l| match l.unit {
+                        svgtypes::LengthUnit::Percent => basis * l.number / 100.0,
+                        _ => l.number,
+                    })
+                    .unwrap_or(0.0)
+            };
+            let (x1, y1, x2, y2) = (coord("x1", vp.0), coord("y1", vp.1), coord("x2", vp.0), coord("y2", vp.1));
+            expand_bbox(x1, y1);
+            expand_bbox(x2, y2);
+            let dir = marker_unit_dir(x2 - x1, y2 - y1);
+            subpaths.push(Subpath {
+                start: (x1, y1),
+                closed: false,
+                segs: vec![Seg { end: (x2, y2), in_dir: dir, out_dir: dir }],
+            });
+        }
+        "polyline" | "polygon" => {
+            let Some(pts_str) = data.attr(local_name!("points")) else {
+                return (Vec::new(), Rect::ZERO);
+            };
+            let pts: Vec<(f64, f64)> = svgtypes::PointsParser::from(pts_str).collect();
+            if pts.is_empty() {
+                return (Vec::new(), Rect::ZERO);
+            }
+            for &(x, y) in &pts {
+                expand_bbox(x, y);
+            }
+            let mut segs = Vec::with_capacity(pts.len());
+            for w in pts.windows(2) {
+                let dir = marker_unit_dir(w[1].0 - w[0].0, w[1].1 - w[0].1);
+                segs.push(Seg { end: w[1], in_dir: dir, out_dir: dir });
+            }
+            let closed = tag == "polygon";
+            if closed {
+                let last = *pts.last().unwrap();
+                let first = pts[0];
+                let dir = marker_unit_dir(first.0 - last.0, first.1 - last.1);
+                segs.push(Seg { end: first, in_dir: dir, out_dir: dir });
+            }
+            subpaths.push(Subpath { start: pts[0], closed, segs });
+        }
+        "path" => {
+            let Some(d) = d_override.or_else(|| data.attr(local_name!("d"))) else {
+                return (Vec::new(), Rect::ZERO);
+            };
+            let mut cur = (0.0_f64, 0.0_f64);
+            let mut last_cubic_ctrl: Option<(f64, f64)> = None;
+            let mut last_quad_ctrl: Option<(f64, f64)> = None;
+            for seg in svgtypes::PathParser::from(d).flatten() {
+                match seg {
+                    svgtypes::PathSegment::MoveTo { abs, x, y } => {
+                        let nx = if abs { x } else { cur.0 + x };
+                        let ny = if abs { y } else { cur.1 + y };
+                        cur = (nx, ny);
+                        expand_bbox(nx, ny);
+                        subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        last_cubic_ctrl = None;
+                        last_quad_ctrl = None;
+                    }
+                    svgtypes::PathSegment::LineTo { abs, x, y } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let nx = if abs { x } else { cur.0 + x };
+                        let ny = if abs { y } else { cur.1 + y };
+                        expand_bbox(nx, ny);
+                        let dir = marker_unit_dir(nx - cur.0, ny - cur.1);
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir: dir, out_dir: dir });
+                        cur = (nx, ny);
+                        last_cubic_ctrl = None;
+                        last_quad_ctrl = None;
+                    }
+                    svgtypes::PathSegment::HorizontalLineTo { abs, x } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let nx = if abs { x } else { cur.0 + x };
+                        let ny = cur.1;
+                        expand_bbox(nx, ny);
+                        let dir = marker_unit_dir(nx - cur.0, 0.0);
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir: dir, out_dir: dir });
+                        cur = (nx, ny);
+                        last_cubic_ctrl = None;
+                        last_quad_ctrl = None;
+                    }
+                    svgtypes::PathSegment::VerticalLineTo { abs, y } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let nx = cur.0;
+                        let ny = if abs { y } else { cur.1 + y };
+                        expand_bbox(nx, ny);
+                        let dir = marker_unit_dir(0.0, ny - cur.1);
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir: dir, out_dir: dir });
+                        cur = (nx, ny);
+                        last_cubic_ctrl = None;
+                        last_quad_ctrl = None;
+                    }
+                    svgtypes::PathSegment::CurveTo { abs, x1, y1, x2, y2, x, y } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let (c1x, c1y) = if abs { (x1, y1) } else { (cur.0 + x1, cur.1 + y1) };
+                        let (c2x, c2y) = if abs { (x2, y2) } else { (cur.0 + x2, cur.1 + y2) };
+                        let (nx, ny) = if abs { (x, y) } else { (cur.0 + x, cur.1 + y) };
+                        expand_bbox(nx, ny);
+                        let in_dir = marker_unit_dir(c1x - cur.0, c1y - cur.1)
+                            .or_else(|| marker_unit_dir(c2x - cur.0, c2y - cur.1))
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        let out_dir = marker_unit_dir(nx - c2x, ny - c2y)
+                            .or_else(|| marker_unit_dir(nx - c1x, ny - c1y))
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir, out_dir });
+                        cur = (nx, ny);
+                        last_cubic_ctrl = Some((c2x, c2y));
+                        last_quad_ctrl = None;
+                    }
+                    svgtypes::PathSegment::SmoothCurveTo { abs, x2, y2, x, y } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let (c1x, c1y) = match last_cubic_ctrl {
+                            Some((lx, ly)) => (2.0 * cur.0 - lx, 2.0 * cur.1 - ly),
+                            None => cur,
+                        };
+                        let (c2x, c2y) = if abs { (x2, y2) } else { (cur.0 + x2, cur.1 + y2) };
+                        let (nx, ny) = if abs { (x, y) } else { (cur.0 + x, cur.1 + y) };
+                        expand_bbox(nx, ny);
+                        let in_dir = marker_unit_dir(c1x - cur.0, c1y - cur.1)
+                            .or_else(|| marker_unit_dir(c2x - cur.0, c2y - cur.1))
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        let out_dir = marker_unit_dir(nx - c2x, ny - c2y)
+                            .or_else(|| marker_unit_dir(nx - c1x, ny - c1y))
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir, out_dir });
+                        cur = (nx, ny);
+                        last_cubic_ctrl = Some((c2x, c2y));
+                        last_quad_ctrl = None;
+                    }
+                    svgtypes::PathSegment::Quadratic { abs, x1, y1, x, y } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let (c1x, c1y) = if abs { (x1, y1) } else { (cur.0 + x1, cur.1 + y1) };
+                        let (nx, ny) = if abs { (x, y) } else { (cur.0 + x, cur.1 + y) };
+                        expand_bbox(nx, ny);
+                        let in_dir = marker_unit_dir(c1x - cur.0, c1y - cur.1)
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        let out_dir = marker_unit_dir(nx - c1x, ny - c1y)
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir, out_dir });
+                        cur = (nx, ny);
+                        last_quad_ctrl = Some((c1x, c1y));
+                        last_cubic_ctrl = None;
+                    }
+                    svgtypes::PathSegment::SmoothQuadratic { abs, x, y } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let (c1x, c1y) = match last_quad_ctrl {
+                            Some((lx, ly)) => (2.0 * cur.0 - lx, 2.0 * cur.1 - ly),
+                            None => cur,
+                        };
+                        let (nx, ny) = if abs { (x, y) } else { (cur.0 + x, cur.1 + y) };
+                        expand_bbox(nx, ny);
+                        let in_dir = marker_unit_dir(c1x - cur.0, c1y - cur.1)
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        let out_dir = marker_unit_dir(nx - c1x, ny - c1y)
+                            .or_else(|| marker_unit_dir(nx - cur.0, ny - cur.1));
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir, out_dir });
+                        cur = (nx, ny);
+                        last_quad_ctrl = Some((c1x, c1y));
+                        last_cubic_ctrl = None;
+                    }
+                    svgtypes::PathSegment::EllipticalArc { abs, rx, ry, x_axis_rotation, large_arc, sweep, x, y } => {
+                        if subpaths.is_empty() {
+                            subpaths.push(Subpath { start: cur, closed: false, segs: Vec::new() });
+                        }
+                        let (nx, ny) = if abs { (x, y) } else { (cur.0 + x, cur.1 + y) };
+                        expand_bbox(nx, ny);
+                        let (in_dir, out_dir) = match marker_arc_tangents(cur, rx, ry, x_axis_rotation, large_arc, sweep, (nx, ny)) {
+                            Some((d0, d1)) => (Some(d0), Some(d1)),
+                            None => (None, None),
+                        };
+                        subpaths.last_mut().unwrap().segs.push(Seg { end: (nx, ny), in_dir, out_dir });
+                        cur = (nx, ny);
+                        last_cubic_ctrl = None;
+                        last_quad_ctrl = None;
+                    }
+                    svgtypes::PathSegment::ClosePath { .. } => {
+                        if let Some(sp) = subpaths.last_mut() {
+                            if sp.segs.is_empty() || (sp.start.0 - cur.0).abs() > 1e-9 || (sp.start.1 - cur.1).abs() > 1e-9 {
+                                let dir = marker_unit_dir(sp.start.0 - cur.0, sp.start.1 - cur.1);
+                                sp.segs.push(Seg { end: sp.start, in_dir: dir, out_dir: dir });
+                            }
+                            sp.closed = true;
+                            cur = sp.start;
+                        }
+                        last_cubic_ctrl = None;
+                        last_quad_ctrl = None;
+                    }
+                }
+            }
+        }
+        _ => return (Vec::new(), Rect::ZERO),
+    }
+
+    // Drop trailing bare `MoveTo`s with no segments unless closed.
+    subpaths.retain(|sp| !sp.segs.is_empty());
+    if subpaths.is_empty() {
+        return (Vec::new(), Rect::ZERO);
+    }
+
+    // Propagate directions for zero-length segments within each subpath.
+    for sp in &mut subpaths {
+        let mut last_dir: Option<(f64, f64)> = None;
+        for seg in &mut sp.segs {
+            if let Some(d) = seg.out_dir {
+                last_dir = Some(d);
+            } else if let Some(d) = last_dir {
+                seg.in_dir = Some(d);
+                seg.out_dir = Some(d);
+            }
+        }
+        let mut next_dir: Option<(f64, f64)> = None;
+        for seg in sp.segs.iter_mut().rev() {
+            if let Some(d) = seg.in_dir {
+                next_dir = Some(d);
+            } else if let Some(d) = next_dir {
+                seg.in_dir = Some(d);
+                seg.out_dir = Some(d);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let num_sp = subpaths.len();
+    for (si, sp) in subpaths.iter().enumerate() {
+        let n = sp.segs.len();
+        for vi in 0..=n {
+            let (vx, vy) = if vi == 0 { sp.start } else { sp.segs[vi - 1].end };
+            let kind = if si == 0 && vi == 0 {
+                MarkerKind::Start
+            } else if si == num_sp - 1 && vi == n {
+                MarkerKind::End
+            } else {
+                MarkerKind::Mid
+            };
+            let in_vec = if vi > 0 {
+                sp.segs[vi - 1].out_dir
+            } else if sp.closed {
+                sp.segs.last().and_then(|s| s.out_dir)
+            } else {
+                None
+            };
+            let out_vec = if vi < n {
+                sp.segs[vi].in_dir
+            } else if sp.closed {
+                sp.segs.first().and_then(|s| s.in_dir)
+            } else {
+                None
+            };
+            let angle_deg = match (in_vec, out_vec) {
+                (Some(iv), Some(ov)) => {
+                    let sx = iv.0 + ov.0;
+                    let sy = iv.1 + ov.1;
+                    if sx * sx + sy * sy > 1e-24 {
+                        sy.atan2(sx).to_degrees()
+                    } else {
+                        ov.1.atan2(ov.0).to_degrees() + 90.0
+                    }
+                }
+                (None, Some(ov)) => ov.1.atan2(ov.0).to_degrees(),
+                (Some(iv), None) => iv.1.atan2(iv.0).to_degrees(),
+                (None, None) => 0.0,
+            };
+            out.push(MarkerVertex { x: vx, y: vy, angle_deg, kind });
+        }
+    }
+    let bbox = if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        Rect::new(min_x, min_y, max_x, max_y)
+    } else {
+        Rect::ZERO
+    };
+    (out, bbox)
+}
+
+fn marker_view_box_transform(
+    vb: svgtypes::ViewBox,
+    aspect: svgtypes::AspectRatio,
+    width: f64,
+    height: f64,
+) -> (f64, f64, f64, f64) {
+    use svgtypes::Align;
+    let sx = width / vb.w;
+    let sy = height / vb.h;
+    let (sx, sy) = if aspect.align == Align::None {
+        (sx, sy)
+    } else if aspect.slice {
+        let s = sx.max(sy);
+        (s, s)
+    } else {
+        let s = sx.min(sy);
+        (s, s)
+    };
+    let (align_x, align_y) = match aspect.align {
+        Align::None | Align::XMinYMin => (0.0, 0.0),
+        Align::XMidYMin => (0.5, 0.0),
+        Align::XMaxYMin => (1.0, 0.0),
+        Align::XMinYMid => (0.0, 0.5),
+        Align::XMidYMid => (0.5, 0.5),
+        Align::XMaxYMid => (1.0, 0.5),
+        Align::XMinYMax => (0.0, 1.0),
+        Align::XMidYMax => (0.5, 1.0),
+        Align::XMaxYMax => (1.0, 1.0),
+    };
+    let tx = (width - vb.w * sx) * align_x - vb.x * sx;
+    let ty = (height - vb.h * sy) * align_y - vb.y * sy;
+    (sx, sy, tx, ty)
+}
+
+impl<'a> Writer<'a> {
+    fn prepare_marker_expansion(
+        &mut self,
+        node: &Node,
+        tag: &str,
+        data: &ElementData,
+        style: &ComputedValues,
+        rewrites: &mut Vec<Rewrite>,
+        declarations: &mut String,
+    ) -> Option<MarkerExpansion> {
+        let start_val = computed_value(style, LonghandId::MarkerStart);
+        let mid_val = computed_value(style, LonghandId::MarkerMid);
+        let end_val = computed_value(style, LonghandId::MarkerEnd);
+
+        let local_if_marker = |val: &str, writer: &mut Writer<'a>| -> Option<String> {
+            let id = parse_local_marker_url(val)?;
+            let target = writer.element_node(&id)?;
+            let el = target.element_data()?;
+            (el.name.ns == ns!(svg) && &*el.name.local == "marker").then_some(id)
+        };
+
+        let start_id = local_if_marker(&start_val, self);
+        let mid_id = local_if_marker(&mid_val, self);
+        let end_id = local_if_marker(&end_val, self);
+        if start_id.is_none() && mid_id.is_none() && end_id.is_none() {
+            return None;
+        }
+        // If any active marker is an external/data URL, keep usvg handling.
+        let is_non_local = |val: &str, local: &Option<String>| {
+            let t = val.trim();
+            t != "none" && !t.is_empty() && local.is_none()
+        };
+        if is_non_local(&start_val, &start_id)
+            || is_non_local(&mid_val, &mid_id)
+            || is_non_local(&end_val, &end_id)
+        {
+            return None;
+        }
+
+        // Strip marker-* from the shape so usvg does not run its own marker expander.
+        for name in ["marker", "marker-start", "marker-mid", "marker-end"] {
+            rewrites.retain(|r| r.name != name);
+            rewrites.push(Rewrite { name, value: None, in_style: false });
+        }
+        for name in ["marker", "marker-start", "marker-mid", "marker-end"] {
+            let _ = write!(declarations, "{name}:none;");
+        }
+
+        if style.clone_visibility() != style::values::specified::box_::Visibility::Visible {
+            return None;
+        }
+
+        let d_override = rewrites.iter().find(|r| r.name == "d").and_then(|r| r.value.as_deref());
+        let vp = self.view_box_size();
+        let (vertices, context_bbox) = collect_marker_vertices(tag, data, d_override, vp);
+        if vertices.is_empty() {
+            return None;
+        }
+
+        let stroke_width = self.non_scaling_stroke_width(node, tag, style).unwrap_or_else(|| {
+            use style::values::generics::svg::SVGLength;
+            let zoom = f64::from(style.effective_zoom.value());
+            match &style.get_inherited_svg().stroke_width {
+                SVGLength::LengthPercentage(lp) => {
+                    let basis = ((vp.0 * vp.0 + vp.1 * vp.1) / 2.0).sqrt();
+                    f64::from(lp.0.resolve(CSSPixelLength::new(basis as f32)).px()) / zoom
+                }
+                _ => 1.0,
+            }
+        });
+
+        let shape_transform = rewrites
+            .iter()
+            .find(|r| r.name == "transform")
+            .and_then(|r| r.value.clone())
+            .or_else(|| data.attr(local_name!("transform")).map(str::to_owned));
+        let op = f64::from(style.get_effects().opacity);
+        let shape_opacity = (op < 1.0).then_some(op);
+
+        let resolve_shape_paint = |id: LonghandId| -> Option<String> {
+            let v = computed_value(style, id);
+            let t = v.trim();
+            if t == "none" || t.is_empty() {
+                return Some("none".to_string());
+            }
+            if let Some(frag) = parse_local_marker_url(t) {
+                return Some(format!("url(#{frag})"));
+            }
+            let cc = style.clone_color().to_css_string();
+            Some(replace_current_color(t, &cc).unwrap_or_else(|| t.to_string()))
+        };
+
+        let context_fill = resolve_shape_paint(LonghandId::Fill);
+        let context_stroke = resolve_shape_paint(LonghandId::Stroke);
+
+        Some(MarkerExpansion {
+            vertices,
+            start_id,
+            mid_id,
+            end_id,
+            stroke_width,
+            shape_transform,
+            shape_opacity,
+            context_fill,
+            context_stroke,
+            context_bbox,
+        })
+    }
+
+    fn emit_expanded_markers(&mut self, exp: MarkerExpansion) {
+        let has_outer = exp.shape_transform.is_some() || exp.shape_opacity.is_some();
+        if has_outer {
+            self.out.push_str("<g");
+            if let Some(ref tr) = exp.shape_transform {
+                self.out.push_str(" transform=\"");
+                encode_quoted_attribute_to_string(tr, &mut self.out);
+                self.out.push('"');
+            }
+            if let Some(op) = exp.shape_opacity {
+                let _ = write!(self.out, " opacity=\"{}\"", num(op));
+            }
+            self.out.push('>');
+        }
+
+        for v in &exp.vertices {
+            let marker_id = match v.kind {
+                MarkerKind::Start => exp.start_id.as_deref(),
+                MarkerKind::Mid => exp.mid_id.as_deref(),
+                MarkerKind::End => exp.end_id.as_deref(),
+            };
+            let Some(marker_id) = marker_id else { continue };
+            let Some(marker_node) = self.element_node(marker_id) else { continue };
+            let Some(mdata) = marker_node.element_data() else { continue };
+
+            let units = mdata
+                .attr(markup5ever::LocalName::from("markerUnits"))
+                .map(str::trim)
+                .unwrap_or("strokeWidth");
+            let unit_scale = if units == "userSpaceOnUse" {
+                1.0
+            } else {
+                exp.stroke_width
+            };
+            if unit_scale <= 0.0 || !unit_scale.is_finite() {
+                continue;
+            }
+
+            let parse_num_attr = |name: &str, default: f64| -> f64 {
+                mdata
+                    .attr(markup5ever::LocalName::from(name))
+                    .and_then(|s| s.trim().parse::<svgtypes::Length>().ok())
+                    .map(|l| l.number)
+                    .unwrap_or(default)
+            };
+            let mw = parse_num_attr("markerWidth", 3.0);
+            let mh = parse_num_attr("markerHeight", 3.0);
+            if mw <= 0.0 || mh <= 0.0 {
+                continue;
+            }
+
+            let vb_opt = mdata
+                .attr(markup5ever::LocalName::from("viewBox"))
+                .and_then(|s| s.parse::<svgtypes::ViewBox>().ok())
+                .filter(|vb| vb.w > 0.0 && vb.h > 0.0);
+            let par = mdata
+                .attr(markup5ever::LocalName::from("preserveAspectRatio"))
+                .and_then(|s| s.parse::<svgtypes::AspectRatio>().ok())
+                .unwrap_or(svgtypes::AspectRatio { defer: false, align: svgtypes::Align::XMidYMid, slice: false });
+
+            let (sx, sy, tx, ty) = match vb_opt {
+                Some(vb) => marker_view_box_transform(vb, par, mw, mh),
+                None => (1.0, 1.0, 0.0, 0.0),
+            };
+
+            let parse_ref = |name: &str, extent: f64, is_x: bool| -> f64 {
+                let Some(raw) = mdata.attr(markup5ever::LocalName::from(name)).map(str::trim) else {
+                    return 0.0;
+                };
+                match raw {
+                    "left" if is_x => 0.0,
+                    "top" if !is_x => 0.0,
+                    "center" => extent * 0.5,
+                    "right" if is_x => extent,
+                    "bottom" if !is_x => extent,
+                    _ => raw.parse::<svgtypes::Length>().ok().map(|l| l.number).unwrap_or(0.0),
+                }
+            };
+            let ref_extent_x = vb_opt.map_or(mw, |vb| vb.x + vb.w);
+            let ref_extent_y = vb_opt.map_or(mh, |vb| vb.y + vb.h);
+            let ref_x = parse_ref("refX", ref_extent_x, true);
+            let ref_y = parse_ref("refY", ref_extent_y, false);
+            let ref_mx = tx + sx * ref_x;
+            let ref_my = ty + sy * ref_y;
+
+            let orient_raw = mdata.attr(local_name!("orient")).map(str::trim).unwrap_or("0");
+            let rot_deg = match orient_raw {
+                "auto" => v.angle_deg,
+                "auto-start-reverse" => {
+                    if v.kind == MarkerKind::Start {
+                        v.angle_deg + 180.0
+                    } else {
+                        v.angle_deg
+                    }
+                }
+                other => other
+                    .parse::<svgtypes::Angle>()
+                    .map(|a| match a.unit {
+                        svgtypes::AngleUnit::Radians => a.number.to_degrees(),
+                        svgtypes::AngleUnit::Gradians => a.number * 0.9,
+                        svgtypes::AngleUnit::Turns => a.number * 360.0,
+                        _ => a.number,
+                    })
+                    .unwrap_or(0.0),
+            };
+
+            let author_overflow_visible = marker_node.primary_styles().is_some_and(|s| {
+                self.guard.as_ref().is_some_and(|g| {
+                    let a = author_longhands(&s, g);
+                    a.contains(&LonghandId::OverflowX) || a.contains(&LonghandId::OverflowY)
+                }) && s.get_box().overflow_x == style::values::computed::Overflow::Visible
+            });
+            let overflow_attr = mdata.attr(markup5ever::LocalName::from("overflow")).map(str::trim);
+            let clips = !author_overflow_visible && overflow_attr != Some("visible");
+            let clip_attr = if clips {
+                let clip_id = self.new_id("mc");
+                let _ = write!(
+                    self.defs,
+                    "<clipPath id=\"{clip_id}\" clipPathUnits=\"userSpaceOnUse\"><rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"/></clipPath>",
+                    num(mw),
+                    num(mh)
+                );
+                Some(clip_id)
+            } else {
+                None
+            };
+
+            let _ = write!(
+                self.out,
+                "<g style=\"marker-start:none;marker-mid:none;marker-end:none;\" transform=\"translate({} {}) rotate({}) scale({}) translate({} {})\">",
+                num(v.x),
+                num(v.y),
+                num(rot_deg),
+                num(unit_scale),
+                num(-ref_mx),
+                num(-ref_my)
+            );
+            if let Some(ref cid) = clip_attr {
+                let _ = write!(self.out, "<g clip-path=\"url(#{cid})\">");
+            }
+
+            // Inner group applies viewBox mapping and inheritable presentation attributes from `<marker>`.
+            let _ = write!(
+                self.out,
+                "<g transform=\"translate({} {}) scale({} {})\"",
+                num(tx),
+                num(ty),
+                num(sx),
+                num(sy)
+            );
+
+            let m_to_ctx = Affine::translate((v.x, v.y))
+                * Affine::rotate(rot_deg.to_radians())
+                * Affine::scale(unit_scale)
+                * Affine::translate((-ref_mx, -ref_my))
+                * Affine::translate((tx, ty))
+                * Affine::scale_non_uniform(sx, sy);
+
+            let prev_ctx = self.context_paint.take();
+            let (ctx_fill, ctx_stroke, ctx_bbox, total_to_ctx) = match &prev_ctx {
+                Some(parent) => (
+                    parent.fill.clone(),
+                    parent.stroke.clone(),
+                    parent.bbox,
+                    parent.to_context * m_to_ctx,
+                ),
+                None => (
+                    exp.context_fill.clone(),
+                    exp.context_stroke.clone(),
+                    exp.context_bbox,
+                    m_to_ctx,
+                ),
+            };
+            let new_ctx = ContextPaint {
+                fill: ctx_fill,
+                stroke: ctx_stroke,
+                bbox: ctx_bbox,
+                to_context: total_to_ctx,
+            };
+
+            // Forward inheritable presentation properties from `<marker>`'s computed style (so
+            // ancestor styles on `<marker>`'s container apply and marked-path ancestor styles do not leak).
+            if let Some(mstyle) = marker_node.primary_styles() {
+                let mut m_decls = String::new();
+                for &(id, name) in &[
+                    (LonghandId::Fill, "fill"),
+                    (LonghandId::FillOpacity, "fill-opacity"),
+                    (LonghandId::FillRule, "fill-rule"),
+                    (LonghandId::Stroke, "stroke"),
+                    (LonghandId::StrokeWidth, "stroke-width"),
+                    (LonghandId::StrokeOpacity, "stroke-opacity"),
+                    (LonghandId::StrokeLinecap, "stroke-linecap"),
+                    (LonghandId::StrokeLinejoin, "stroke-linejoin"),
+                    (LonghandId::StrokeMiterlimit, "stroke-miterlimit"),
+                    (LonghandId::Color, "color"),
+                    (LonghandId::Visibility, "visibility"),
+                ] {
+                    let mut val = computed_value(&mstyle, id);
+                    if matches!(id, LonghandId::Fill | LonghandId::Stroke) {
+                        let t = val.trim();
+                        if t.eq_ignore_ascii_case("context-fill") {
+                            val = self.resolve_context_paint(true, &new_ctx);
+                        } else if t.eq_ignore_ascii_case("context-stroke") {
+                            val = self.resolve_context_paint(false, &new_ctx);
+                        }
+                    }
+                    let _ = write!(m_decls, "{name}:{val};");
+                }
+                if !m_decls.is_empty() {
+                    self.out.push_str(" style=\"");
+                    encode_quoted_attribute_to_string(&m_decls, &mut self.out);
+                    self.out.push('"');
+                }
+            } else {
+                const INHERIT_ATTRS: &[&str] = &[
+                    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity",
+                    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
+                    "stroke-dashoffset", "color", "font-size", "font-family", "font-weight",
+                    "font-style", "opacity", "visibility", "paint-order", "color-interpolation",
+                ];
+                for attr in mdata.attrs() {
+                    let name = attr.name.local.as_ref();
+                    if attr.name.ns == ns!() && INHERIT_ATTRS.contains(&name) {
+                        let val = if matches!(name, "fill" | "stroke") {
+                            let t = attr.value.trim();
+                            if t.eq_ignore_ascii_case("context-fill") {
+                                self.resolve_context_paint(true, &new_ctx)
+                            } else if t.eq_ignore_ascii_case("context-stroke") {
+                                self.resolve_context_paint(false, &new_ctx)
+                            } else {
+                                attr.value.clone()
+                            }
+                        } else {
+                            attr.value.clone()
+                        };
+                        let _ = write!(self.out, " {name}=\"");
+                        encode_quoted_attribute_to_string(&val, &mut self.out);
+                        self.out.push('"');
+                    }
+                }
+            }
+            self.out.push('>');
+
+            self.context_paint = Some(new_ctx);
+            self.in_use_shadow += 1;
+            for &child_id in &marker_node.children {
+                self.write_node(&marker_node.tree()[child_id], 1);
+            }
+            self.in_use_shadow -= 1;
+            self.context_paint = prev_ctx;
+
+            if clip_attr.is_some() {
+                self.out.push_str("</g>");
+            }
+            self.out.push_str("</g></g>");
+        }
+
+        if has_outer {
+            self.out.push_str("</g>");
+        }
+    }
+
+    fn resolve_active_context_paint(&mut self, is_fill: bool) -> String {
+        let Some(ctx) = self.context_paint.clone() else {
+            return "none".to_string();
+        };
+        self.resolve_context_paint(is_fill, &ctx)
+    }
+
+    fn resolve_context_paint(&mut self, is_fill: bool, ctx: &ContextPaint) -> String {
+        let raw = if is_fill { ctx.fill.as_deref() } else { ctx.stroke.as_deref() };
+        let Some(raw) = raw else {
+            return "none".to_string();
+        };
+        if let Some(grad_id) = parse_local_marker_url(raw)
+            && let Some(cloned_id) = self.clone_context_gradient(&grad_id, ctx.bbox, ctx.to_context)
+        {
+            return format!("url(#{cloned_id})");
+        }
+        raw.to_string()
+    }
+
+    fn clone_context_gradient(&mut self, grad_id: &str, bbox: Rect, to_context: Affine) -> Option<String> {
+        let grad_node = self.element_node(grad_id)?;
+        let gdata = grad_node.element_data()?;
+        if gdata.name.ns != ns!(svg) {
+            return None;
+        }
+        let gtag = gdata.name.local.as_ref();
+        if !matches!(gtag, "linearGradient" | "radialGradient") {
+            return None;
+        }
+        if to_context.determinant().abs() <= 1e-12 {
+            return None;
+        }
+        let inv = to_context.inverse();
+        let orig_tr = gdata
+            .attr(local_name!("gradientTransform"))
+            .and_then(|v| v.parse::<svgtypes::Transform>().ok())
+            .map_or(Affine::IDENTITY, |t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]));
+        let combined = inv * orig_tr;
+        let [a, b, c, d, e, f] = combined.as_coeffs();
+
+        let obb = gdata
+            .attr(markup5ever::LocalName::from("gradientUnits"))
+            .is_none_or(|v| v.trim() != "userSpaceOnUse");
+
+        let new_id = format!("__pyro_ctx_g_{}", self.next_id);
+        self.next_id += 1;
+
+        let parse_coord = |name: &str, default: f64, origin: f64, span: f64| -> f64 {
+            let v = gdata
+                .attr(markup5ever::LocalName::from(name))
+                .and_then(|s| s.trim().parse::<svgtypes::Length>().ok())
+                .map(|l| match l.unit {
+                    svgtypes::LengthUnit::Percent => l.number / 100.0,
+                    _ => l.number,
+                })
+                .unwrap_or(default);
+            if obb { origin + v * span } else { v }
+        };
+
+        let _ = write!(
+            self.defs,
+            "<{gtag} id=\"{new_id}\" gradientUnits=\"userSpaceOnUse\" gradientTransform=\"matrix({} {} {} {} {} {})\"",
+            num(a), num(b), num(c), num(d), num(e), num(f)
+        );
+        if gtag == "linearGradient" {
+            let x1 = parse_coord("x1", 0.0, bbox.x0, bbox.width());
+            let y1 = parse_coord("y1", 0.0, bbox.y0, bbox.height());
+            let x2 = parse_coord("x2", 1.0, bbox.x0, bbox.width());
+            let y2 = parse_coord("y2", 0.0, bbox.y0, bbox.height());
+            let _ = write!(self.defs, " x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", num(x1), num(y1), num(x2), num(y2));
+        } else {
+            let cx = parse_coord("cx", 0.5, bbox.x0, bbox.width());
+            let cy = parse_coord("cy", 0.5, bbox.y0, bbox.height());
+            let diag = ((bbox.width() * bbox.width() + bbox.height() * bbox.height()) / 2.0).sqrt();
+            let r = parse_coord("r", 0.5, 0.0, diag);
+            let _ = write!(self.defs, " cx=\"{}\" cy=\"{}\" r=\"{}\"", num(cx), num(cy), num(r));
+        }
+        if let Some(sm) = gdata.attr(local_name!("spreadMethod")) {
+            let _ = write!(self.defs, " spreadMethod=\"{sm}\"");
+        }
+        self.defs.push('>');
+        for &cid in &grad_node.children {
+            let child = &grad_node.tree()[cid];
+            if let Some(cdata) = child.element_data()
+                && cdata.name.ns == ns!(svg)
+                && &*cdata.name.local == "stop"
+            {
+                self.defs.push_str("<stop");
+                for attr in cdata.attrs() {
+                    if attr.name.ns == ns!() {
+                        let _ = write!(self.defs, " {}=\"", attr.name.local);
+                        encode_quoted_attribute_to_string(&attr.value, &mut self.defs);
+                        self.defs.push('"');
+                    }
+                }
+                self.defs.push_str("/>");
+            }
+        }
+        let _ = write!(self.defs, "</{gtag}>");
+        Some(new_id)
+    }
 }
 
 #[cfg(test)]

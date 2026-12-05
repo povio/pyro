@@ -910,8 +910,51 @@ fn set_svg_preserve_aspect_ratio_none(svg: &str) -> Option<String> {
     )
     .ok()?;
     let root = doc.root_element();
-    if root.tag_name().name() != "svg" || root.attribute("viewBox").is_none() {
+    if root.tag_name().name() != "svg" {
         return None;
+    }
+    let vb_attr = root.attributes().find(|a| a.name() == "viewBox")?;
+    // usvg ignores `preserveAspectRatio="none"` on the root `<svg>` element and always applies
+    // `xMidYMid meet` to its `viewBox`. When both `width` and `height` are concrete non-% numbers,
+    // bake the `none` stretch into an inner `<g>` and drop `viewBox`.
+    if let (Some(w_str), Some(h_str)) = (root.attribute("width"), root.attribute("height"))
+        && !w_str.contains('%')
+        && !h_str.contains('%')
+        && let (Ok(w), Ok(h)) = (w_str.trim().trim_end_matches("px").parse::<f64>(), h_str.trim().trim_end_matches("px").parse::<f64>())
+        && w > 0.0
+        && h > 0.0
+        && let Ok(vb) = vb_attr.value().parse::<svgtypes::ViewBox>()
+        && vb.w > 0.0
+        && vb.h > 0.0
+    {
+        let start = root.range().start;
+        let end = root.range().end;
+        let open_end = svg[start..end].find('>')? + start;
+        if !svg[start..open_end].ends_with('/') {
+            let close_start = svg[open_end + 1..end].rfind("</")? + open_end + 1;
+            let sx = w / vb.w;
+            let sy = h / vb.h;
+            // Rebuild `<svg ...>` without `viewBox` and `preserveAspectRatio`.
+            let mut drop_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            drop_ranges.push(vb_attr.range());
+            if let Some(par) = root.attributes().find(|a| a.name() == "preserveAspectRatio") {
+                drop_ranges.push(par.range());
+            }
+            drop_ranges.sort_by_key(|r| r.start);
+            let mut out = String::with_capacity(svg.len() + 96);
+            let mut pos = 0;
+            for r in drop_ranges {
+                out.push_str(&svg[pos..r.start]);
+                pos = r.end;
+            }
+            out.push_str(&svg[pos..open_end + 1]);
+            use std::fmt::Write;
+            let _ = write!(out, "<g transform=\"scale({sx},{sy}) translate({},{})\">", -vb.x, -vb.y);
+            out.push_str(&svg[open_end + 1..close_start]);
+            out.push_str("</g>");
+            out.push_str(&svg[close_start..]);
+            return Some(out);
+        }
     }
     if let Some(attr) = root.attributes().find(|a| a.name() == "preserveAspectRatio") {
         if attr.value().trim() == "none" {
