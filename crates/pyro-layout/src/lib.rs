@@ -1936,12 +1936,19 @@ pub fn paint_viewport_capture(
                     && !blitz.layout_stale()
                     && !style.has_adopted()
                 {
-                    let fast_changes = if prev_version == dom_version {
-                        None
+                    let meta_dom_version = RENDERER.with(|r| {
+                        r.try_borrow().ok().and_then(|r| r.as_ref().and_then(|r| r.live_fb_dom_version(blitz.page)))
+                    });
+                    let (fast_changes, already_style_synced) = if prev_version == dom_version {
+                        if let Some(mv) = meta_dom_version.filter(|&mv| mv != dom_version) {
+                            (dom.fast_dom_changes(style.document(), mv), true)
+                        } else {
+                            (None, false)
+                        }
                     } else {
-                        dom.fast_dom_changes(style.document(), prev_version)
+                        (dom.fast_dom_changes(style.document(), prev_version), false)
                     };
-                    if prev_version == dom_version || fast_changes.is_some() {
+                    if (prev_version == dom_version && !already_style_synced) || fast_changes.is_some() {
                         let tile = RENDERER.with(|r| {
                             let mut r = r.try_borrow_mut().ok()?;
                             let r = r.as_mut()?;
@@ -1952,6 +1959,7 @@ pub fn paint_viewport_capture(
                                 dom_version,
                                 sheet_generation,
                                 fast_changes.as_deref(),
+                                already_style_synced,
                             )
                         });
                         if let Some(res) = tile {

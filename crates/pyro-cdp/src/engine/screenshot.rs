@@ -1082,7 +1082,6 @@ impl EngineHost {
         if !dom.can_paint_live()
             || !dom.video_cues().is_empty()
             || !dom.animation_frame().elements.is_empty()
-            || !dom.settled_animation_frame().elements.is_empty()
             || !dom.render_paint_worklets().is_empty()
         {
             return None;
@@ -1116,7 +1115,6 @@ impl EngineHost {
         if !dom.can_paint_live()
             || !dom.video_cues().is_empty()
             || !dom.animation_frame().elements.is_empty()
-            || !dom.settled_animation_frame().elements.is_empty()
             || !dom.render_paint_worklets().is_empty()
         {
             return None;
@@ -1146,7 +1144,6 @@ impl EngineHost {
         if !dom.can_paint_live()
             || !dom.video_cues().is_empty()
             || !dom.animation_frame().elements.is_empty()
-            || !dom.settled_animation_frame().elements.is_empty()
             || !dom.render_paint_worklets().is_empty()
         {
             return None;

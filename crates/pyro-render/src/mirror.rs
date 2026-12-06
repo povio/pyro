@@ -128,6 +128,9 @@ pub(crate) struct Mirror {
     /// Metadata of the last `Area::Viewport` live capture cached on `RenderWorker`,
     /// enabling zero-copy dirty-rect partial rasterization without a second `BaseDocument`.
     pub(crate) live_fb_meta: Option<crate::LiveFbMeta>,
+    /// Whether the most recent `sync_dom_fast(..., style_only=true)` restyled only within
+    /// the mutated elements/subtrees without adding background images.
+    pub(crate) last_fast_style_only_safe: bool,
     /// Cached `Painted` scene hash for `Area::Viewport` / `Area::FullPage` / `Area::Element`
     /// when `geometry_generation()` and paint options match.
     pub(crate) cached_scene_hash: Option<CachedSceneHash>,
@@ -351,6 +354,7 @@ impl Mirror {
             dom_slots,
             geometry: Default::default(),
             live_fb_meta: None,
+            last_fast_style_only_safe: false,
             cached_scene_hash: None,
             top,
             scrolled: Vec::new(),
@@ -486,6 +490,7 @@ impl Mirror {
             dom_slots,
             geometry: Default::default(),
             live_fb_meta: None,
+            last_fast_style_only_safe: false,
             cached_scene_hash: None,
             top,
             scrolled: Vec::new(),

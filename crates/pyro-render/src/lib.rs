@@ -3085,6 +3085,43 @@ impl Renderer {
         {
             return Err(RenderError::BadArea("the viewport changed".into()));
         }
+        let mut fast_style_tracked: Option<(u64, usize, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
+        if style_only && m.live_fb_meta.is_some() && !changes.is_empty() && changes.len() <= 16 {
+            let mut mutated_els = Vec::new();
+            let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
+            for change in changes {
+                if let pyro_dom::snapshot::FastDomChange::PlainElementAttrs { key, .. } = *change {
+                    if let Some(el_id) = m.node(key) {
+                        if !mutated_els.contains(&el_id) {
+                            mutated_els.push(el_id);
+                        }
+                    }
+                }
+            }
+            if !mutated_els.is_empty() {
+                let mut stack = Vec::new();
+                for &el_id in &mutated_els {
+                    if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
+                        stack.push(el_id);
+                    }
+                    while let Some(nid) = stack.pop() {
+                        if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
+                            continue;
+                        }
+                        let Some(node) = m.doc.get_node(nid) else { continue };
+                        let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
+                        let had_bg = node
+                            .primary_styles()
+                            .is_some_and(|s| !s.get_background().background_image.0.is_empty());
+                        tracked_styles.push((nid, ptr, had_bg));
+                        for &child in &node.children {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            fast_style_tracked = Some((blitz_restyles(), mutated_els.len(), tracked_styles));
+        }
         m.apply_fast_dom_changes(changes)
             .map_err(|_| RenderError::BadArea("fast dom changes do not fit the document".into()))?;
         m.set_popover_anchors(anchors);
@@ -3101,7 +3138,7 @@ impl Renderer {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let profiling = profiling::on();
         let mirrored = profiling.then(|| started.elapsed());
-        let mirror::Mirror { doc, bridge, interest_popover_anchors, .. } = m;
+        let mirror::Mirror { doc, bridge, interest_popover_anchors, last_fast_style_only_safe, .. } = m;
         let style_only = !need_layout;
         let (fetch, passes, resolved_latest) =
             bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
@@ -3118,6 +3155,40 @@ impl Renderer {
         {
             crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
         }
+        *last_fast_style_only_safe = if style_only {
+            if let Some((pre_restyles, mutated_count, tracked_styles)) = fast_style_tracked {
+                let restyle_delta = blitz_restyles().saturating_sub(pre_restyles);
+                if mutated_count == 0 {
+                    restyle_delta == 0
+                } else {
+                    let mut changed_inside = 0u64;
+                    let mut bg_image_added = false;
+                    let mut missing = false;
+                    for &(nid, old_ptr, had_bg) in &tracked_styles {
+                        let Some(node) = doc.get_node(nid) else {
+                            missing = true;
+                            break;
+                        };
+                        let new_ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
+                        if new_ptr != old_ptr {
+                            changed_inside += 1;
+                        }
+                        if !had_bg
+                            && node
+                                .primary_styles()
+                                .is_some_and(|s| !s.get_background().background_image.0.is_empty())
+                        {
+                            bg_image_added = true;
+                        }
+                    }
+                    !missing && !bg_image_added && restyle_delta <= changed_inside.max(mutated_count as u64)
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         timings.layout_passes = passes;
         timings.fetch = fetch;
         if let (Some(mirrored), Some(resolving)) = (mirrored, resolving) {
@@ -3156,6 +3227,7 @@ impl Renderer {
         {
             return Err(RenderError::BadArea("the viewport changed".into()));
         }
+        m.last_fast_style_only_safe = false;
         m.apply_delta(ops).map_err(|_| RenderError::BadArea("the delta does not fit the document".into()))?;
         m.set_popover_anchors(anchors);
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
@@ -5303,6 +5375,10 @@ impl Renderer {
     /// `FastDomChange` batch whose layout bounds did not shift). If `FastDomChange` already
     /// resolved `m.doc` but a full viewport paint is needed, paints `LiveCapturePaint::Full`
     /// from the already-resolved `m.doc` so callers do not resolve twice.
+    pub fn live_fb_dom_version(&self, page: u64) -> Option<u64> {
+        self.mirrors.get(&page)?.live_fb_meta.map(|m| m.dom_version)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_paint_live_viewport_dirty(
         &mut self,
@@ -5311,6 +5387,7 @@ impl Renderer {
         dom_version: u64,
         sheet_generation: u64,
         fast_changes: Option<&[pyro_dom::snapshot::FastDomChange<'_>]>,
+        already_style_synced: bool,
     ) -> Option<Result<LiveCapturePaint, RenderError>> {
         let dpr = opts.dpr.clamp(0.1, 16.0);
         let (vw, vh) = (opts.width.max(1), opts.height.max(1));
@@ -5351,6 +5428,9 @@ impl Renderer {
         // Fast path 2: small in-place FastDomChange batch (text or plain element attrs).
         let changes = fast_changes?;
         if changes.is_empty() || changes.len() > 16 {
+            return None;
+        }
+        if already_style_synced && !m.last_fast_style_only_safe {
             return None;
         }
         let started = Instant::now();
@@ -5394,7 +5474,7 @@ impl Renderer {
                 ink,
             ));
         }
-        if !mutated_els.is_empty() {
+        if !already_style_synced && !mutated_els.is_empty() {
             let mut stack: Vec<blitz_dom::NodeId> = Vec::new();
             for &el_id in &mutated_els {
                 if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
@@ -5417,7 +5497,9 @@ impl Renderer {
             }
         }
         let pre_restyles = blitz_restyles();
-        m.apply_fast_dom_changes(changes).ok()?;
+        if !already_style_synced {
+            m.apply_fast_dom_changes(changes).ok()?;
+        }
         let prev_scroll = m.doc.viewport_scroll();
         m.doc.clear_content_visibility_forcing();
         m.doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
@@ -5427,7 +5509,9 @@ impl Renderer {
 
         let post_restyles = blitz_restyles();
         let restyle_delta = post_restyles.saturating_sub(pre_restyles);
-        let style_safe = if mutated_els.is_empty() {
+        let style_safe = if already_style_synced {
+            m.last_fast_style_only_safe
+        } else if mutated_els.is_empty() {
             restyle_delta == 0
         } else {
             let mut changed_inside = 0u64;
