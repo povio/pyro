@@ -434,6 +434,8 @@ pub struct Dom {
     /// `naturalWidth`/`naturalHeight` where they differ from what layout uses: an SVG image's
     /// natural dimensions completed against the default object size (CSS Images 3).
     reported_natural_sizes: rustc_hash::FxHashMap<NodeId, (f64, f64)>,
+    /// Parsed SVG `<image>` target `(width, height, aspect_ratio)` for CSS `auto` sizing.
+    svg_intrinsic_sizes: rustc_hash::FxHashMap<NodeId, (Option<f64>, Option<f64>, Option<f64>)>,
     /// The source an `<img>` selected from its `srcset` or its `<picture>`'s `<source>`s (the URL
     /// as written), set by the image loader: what a render snapshot gives as the image's `src`.
     image_sources: rustc_hash::FxHashMap<NodeId, String>,
@@ -563,6 +565,7 @@ impl Dom {
             nonces: Default::default(),
             natural_sizes: Default::default(),
             reported_natural_sizes: Default::default(),
+            svg_intrinsic_sizes: Default::default(),
             image_sources: Default::default(),
             image_deferred: Default::default(),
             image_lazy: Default::default(),
@@ -683,6 +686,21 @@ impl Dom {
     pub fn reported_natural_size(&self, el: NodeId) -> Option<(f64, f64)> {
         self.check(el).ok()?;
         self.reported_natural_sizes.get(&el).or_else(|| self.natural_sizes.get(&el)).copied()
+    }
+    /// Parsed intrinsic `(width, height, aspect_ratio)` of an SVG image target, if recorded.
+    pub fn svg_intrinsic_size(&self, el: NodeId) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+        self.check(el).ok()?;
+        self.svg_intrinsic_sizes.get(&el).copied()
+    }
+    /// Records an SVG `<image>` target's intrinsic `(width, height, aspect_ratio)`.
+    pub fn set_svg_intrinsic_size(&mut self, el: NodeId, size: Option<(Option<f64>, Option<f64>, Option<f64>)>) {
+        if self.check(el).is_err() {
+            return;
+        }
+        match size {
+            Some(s) => self.svg_intrinsic_sizes.insert(el, s),
+            None => self.svg_intrinsic_sizes.remove(&el),
+        };
     }
     /// Records or clears what `naturalWidth`/`naturalHeight` report when it is not the layout's
     /// natural size (an SVG without natural dimensions reports the default object size).
