@@ -1954,12 +1954,17 @@ pub fn paint_viewport_capture(
                                 fast_changes.as_deref(),
                             )
                         });
-                        if let Some(tile) = tile {
-                            if prev_version != dom_version {
-                                blitz.synced.set(Some((dom_version, sheet_generation, viewport_key, invalidations)));
-                                layout.mark_external_synced(dom);
-                            }
-                            return Some(Ok(pyro_render::LiveCapturePaint::Tile(tile)));
+                        if let Some(res) = tile {
+                            return match res {
+                                Ok(paint) => {
+                                    if prev_version != dom_version {
+                                        blitz.synced.set(Some((dom_version, sheet_generation, viewport_key, invalidations)));
+                                        layout.mark_external_synced(dom);
+                                    }
+                                    Some(Ok(paint))
+                                }
+                                Err(e) => Some(Err(e.to_string())),
+                            };
                         }
                     }
                 }

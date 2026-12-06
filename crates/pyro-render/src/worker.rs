@@ -547,6 +547,8 @@ pub fn raster_capture(
         append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         timings.write = t.elapsed();
         bytes = Vec::new();
+    } else if let Some(page) = cache_fb_page.filter(|_| backend == Backend::Cpu) {
+        r.cache_live_fb_encoded(page, width, height, format, &bytes);
     }
     timings.cpu = process_cpu().saturating_sub(cpu);
     Ok(Captured { bytes, size, width, height, scene_hash, timings })
@@ -559,6 +561,30 @@ pub fn raster_dirty_tile(
     out: Option<&Path>,
 ) -> Result<Captured, String> {
     let cpu = process_cpu();
+    if tile.rect.2 == 0 || tile.rect.3 == 0 {
+        if let Some((mut bytes, scene_hash)) =
+            r.take_cached_live_fb_encoded(tile.page, tile.full_width, tile.full_height, format)
+        {
+            let mut timings = tile.timings;
+            let size = bytes.len();
+            if let Some(path) = out {
+                let t = Instant::now();
+                append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                timings.write = t.elapsed();
+                bytes = Vec::new();
+            }
+            timings.cpu = process_cpu().saturating_sub(cpu);
+            return Ok(Captured {
+                bytes,
+                size,
+                width: tile.full_width,
+                height: tile.full_height,
+                scene_hash,
+                timings,
+            });
+        }
+    }
+    let page = tile.page;
     let (image, scene_hash, mut timings) = r.raster_dirty_tile(tile).map_err(|e| e.to_string())?;
     let (width, height) = (image.width, image.height);
     let t = Instant::now();
@@ -573,6 +599,8 @@ pub fn raster_dirty_tile(
         append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         timings.write = t.elapsed();
         bytes = Vec::new();
+    } else {
+        r.cache_live_fb_encoded(page, width, height, format, &bytes);
     }
     timings.cpu = process_cpu().saturating_sub(cpu);
     Ok(Captured { bytes, size, width, height, scene_hash, timings })

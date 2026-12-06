@@ -1307,6 +1307,7 @@ struct LiveFbCache {
     height: u32,
     scene_hash: u64,
     pixels: Vec<u8>,
+    encoded: Option<(worker::ImageFormat, Vec<u8>)>,
 }
 
 struct CachedFramebuffer {
@@ -5204,9 +5205,42 @@ impl Renderer {
                 height: image.height,
                 scene_hash,
                 pixels,
+                encoded: None,
             });
         }
         (image, scene_hash, timings)
+    }
+
+    pub fn cache_live_fb_encoded(
+        &mut self,
+        page: u64,
+        width: u32,
+        height: u32,
+        format: worker::ImageFormat,
+        bytes: &[u8],
+    ) {
+        if let Some(fb) = self
+            .live_fb
+            .as_mut()
+            .filter(|fb| fb.page == page && fb.width == width && fb.height == height)
+        {
+            fb.encoded = Some((format, bytes.to_vec()));
+        }
+    }
+
+    pub fn take_cached_live_fb_encoded(
+        &self,
+        page: u64,
+        width: u32,
+        height: u32,
+        format: worker::ImageFormat,
+    ) -> Option<(Vec<u8>, u64)> {
+        let fb = self
+            .live_fb
+            .as_ref()
+            .filter(|fb| fb.page == page && fb.width == width && fb.height == height)?;
+        let (cached_fmt, cached_bytes) = fb.encoded.as_ref()?;
+        (*cached_fmt == format).then(|| (cached_bytes.clone(), fb.scene_hash))
     }
 
     /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
@@ -5248,6 +5282,7 @@ impl Renderer {
                     .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
             }
             fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash;
+            fb.encoded = None;
             timings.raster = t_raster.elapsed();
         }
         let out_hash = fb.scene_hash;
@@ -5259,8 +5294,9 @@ impl Renderer {
 
     /// Tries to produce a `DirtyTile` for an `Area::Viewport` capture directly from the
     /// browser thread's `Mirror` (either unchanged `rect=(0,0,0,0)` or a small in-place
-    /// `FastDomChange` batch whose layout bounds did not shift). Returns `None` if a full
-    /// capture is needed.
+    /// `FastDomChange` batch whose layout bounds did not shift). If `FastDomChange` already
+    /// resolved `m.doc` but a full viewport paint is needed, paints `LiveCapturePaint::Full`
+    /// from the already-resolved `m.doc` so callers do not resolve twice.
     #[allow(clippy::too_many_arguments)]
     pub fn try_paint_live_viewport_dirty(
         &mut self,
@@ -5269,7 +5305,7 @@ impl Renderer {
         dom_version: u64,
         sheet_generation: u64,
         fast_changes: Option<&[pyro_dom::snapshot::FastDomChange<'_>]>,
-    ) -> Option<DirtyTile> {
+    ) -> Option<Result<LiveCapturePaint, RenderError>> {
         let dpr = opts.dpr.clamp(0.1, 16.0);
         let (vw, vh) = (opts.width.max(1), opts.height.max(1));
         let w = (vw as f64 * dpr).round() as u32;
@@ -5295,7 +5331,7 @@ impl Renderer {
         }
         // Fast path 1: nothing changed since the cached viewport capture!
         if meta.dom_version == dom_version {
-            return Some(DirtyTile {
+            return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
                 page,
                 full_width: w,
                 full_height: h,
@@ -5304,7 +5340,7 @@ impl Renderer {
                 opaque: meta.opaque,
                 tile_hash: 0,
                 timings: Timings::default(),
-            });
+            })));
         }
         // Fast path 2: small in-place FastDomChange batch (text or plain element attrs).
         let changes = fast_changes?;
@@ -5390,11 +5426,11 @@ impl Renderer {
         } else {
             let mut changed_inside = 0u64;
             let mut bg_image_added = false;
+            let mut dirty_fb = false;
             for &(nid, old_ptr, had_bg) in &tracked_styles {
                 let Some(node) = m.doc.get_node(nid) else {
-                    m.doc.set_viewport_scroll(prev_scroll);
-                    m.live_fb_meta = None;
-                    return None;
+                    dirty_fb = true;
+                    break;
                 };
                 let new_ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
                 if new_ptr != old_ptr {
@@ -5408,7 +5444,7 @@ impl Renderer {
                     bg_image_added = true;
                 }
             }
-            !bg_image_added && restyle_delta <= changed_inside
+            !dirty_fb && !bg_image_added && restyle_delta <= changed_inside.max(mutated_els.len() as u64)
         };
 
         let page_dark = m.doc.page_color_scheme_is_dark();
@@ -5463,7 +5499,7 @@ impl Renderer {
                         geometry_generation: m.doc.root_node().tree().geometry_generation(),
                         ..meta
                     });
-                    return Some(DirtyTile {
+                    return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
                         page,
                         full_width: w,
                         full_height: h,
@@ -5472,7 +5508,7 @@ impl Renderer {
                         opaque,
                         tile_hash: 0,
                         timings: Timings { layout: layout_elapsed, ..Timings::default() },
-                    });
+                    })));
                 }
                 if (dw as u64 * dh as u64) * 100 < (w as u64 * h as u64) * 35 {
                     let t_scene = Instant::now();
@@ -5514,7 +5550,7 @@ impl Renderer {
                         geometry_generation: new_geo_gen,
                         ..meta
                     });
-                    return Some(DirtyTile {
+                    return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
                         page,
                         full_width: w,
                         full_height: h,
@@ -5523,13 +5559,20 @@ impl Renderer {
                         opaque,
                         tile_hash,
                         timings: Timings { layout: layout_elapsed, scene: t_scene.elapsed(), ..Timings::default() },
-                    });
+                    })));
                 }
             }
         }
         m.doc.set_viewport_scroll(prev_scroll);
         m.live_fb_meta = None;
-        None
+        Some(match self.paint_live_page(page, Area::Viewport, opts) {
+            Ok(mut painted) => {
+                painted.timings.layout += layout_elapsed;
+                self.record_live_fb_meta(page, opts, dom_version, sheet_generation, &painted);
+                Ok(LiveCapturePaint::Full { page, painted })
+            }
+            Err(e) => Err(e),
+        })
     }
 
     /// Records `LiveFbMeta` on `page`'s `Mirror` after a full `Area::Viewport` live paint
