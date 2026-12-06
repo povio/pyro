@@ -258,6 +258,8 @@ pub(crate) fn stretch(state: &mut LayoutPassState<'_>, natural: ChildMetrics) ->
     metrics.size.width = (natural.size.width + stretched.width_delta).max(0.0);
     metrics.ascent = natural.margin.top + extra_top + stretched.ascent;
     metrics.descent = stretched.descent + extra_bottom + natural.margin.bottom;
+    metrics.ink_ascent = metrics.ascent;
+    metrics.ink_descent = metrics.descent;
     metrics
 }
 
