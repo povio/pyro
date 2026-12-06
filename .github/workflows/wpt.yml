@@ -41,6 +41,7 @@ on:
       - scripts/macos/**
       - scripts/pgo/**
       - scripts/ci/**
+      - scripts/setup-forge.sh
       - .github/workflows/wpt.yml
       - .github/workflows/pgo.yml
       - .github/workflows/jsc.yml
@@ -154,7 +155,7 @@ jobs:
           # shared Rust setup action and the macOS linker wrapper (not wpt.yml itself, so unrelated CI edits do
           # not invalidate browser caches).
           inputs="$(git rev-parse HEAD:crates HEAD:vendor HEAD:Cargo.toml HEAD:Cargo.lock HEAD:.cargo HEAD:rust-toolchain.toml \
-            HEAD:scripts/macos HEAD:.github/actions/rust-setup)"
+            HEAD:scripts/macos HEAD:scripts/setup-forge.sh HEAD:.github/actions/rust-setup)"
           browser_key="wpt-browser-macos-arm64-v2-$(printf '%s\n' "$inputs" "$jsc_dir" | sha256sum | cut -c1-16)"
           # System-JSC browser does not link patched WebKit, so its cache key excludes $jsc_dir.
           system_jsc_browser_key="wpt-browser-macos-arm64-system-jsc-v2-$(printf '%s\n' "$inputs" | sha256sum | cut -c1-16)"

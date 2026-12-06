@@ -26,18 +26,22 @@ fork mode.
 See [the package README](packages/pyro/README.md) and
 [publishing instructions](docs/NPM_PUBLISHING.md).
 
-## Build (macOS)
+## Build (macOS / Linux)
+
+Local development uses [Forge](https://github.com/0xtlt/forge) (a Rust codegen backend + content-addressed build store,
+pinned to match `rust-toolchain.toml`) by default on Apple Silicon macOS and Linux glibc (`x86_64` / `arm64`):
 
 ```sh
-rustup toolchain install stable
-cargo build --release
-cargo test
+./scripts/setup-forge.sh   # installs pinned Rust toolchain + Forge, verifies with `forge doctor`
+forge build --release
+forge test --fast
 ./scripts/check-no-v8.sh
 ```
 
-For iteration, `cargo t -p <crate>` and `cargo tall` (every crate, `render` on) test under the `test-fast`
-profile: release optimization without LTO, so a rebuild after editing pyro-dom takes under a minute instead of
-tens of minutes. Ship and benchmark `release` builds.
+For fast iteration, `forge test --fast --profile test-fast -p <crate>` (or `forge t -p <crate>` / `forge tall` for the
+full workspace with `render` on) tests under the `test-fast` profile: release optimization without LTO, ~4× faster to
+compile than LLVM. Use `forge build --llvm` (or plain `cargo build --release`) for LLVM / PGO / shipping release builds
+and on platforms without a prebuilt Forge backend (e.g. native Windows).
 
 Screenshots (`Page.captureScreenshot`, `Pyro.run` `matchScreenshot`) need the `render` feature, off by default:
 `cargo build --release --features render`. It adds pyro-render (Blitz, Stylo, Vello's CPU rasterizer: about 200
@@ -74,9 +78,14 @@ An explicit strip override requires re-signing the final binary afterward. Check
 
 ### Sharing dependency builds across worktrees
 
-Each checkout or worktree has its own `target/`, so a new one compiles every dependency again.
-[sccache](https://github.com/mozilla/sccache) caches those compiles across checkouts; the build passes no
-checkout path to dependencies' rustc commands, so the cache hits from any path. One-time setup:
+With Forge (`./scripts/setup-forge.sh`), every checkout and worktree automatically shares `~/.forge/store` (and
+`~/.forge/native-cache` for C/C++ objects) via copy-on-write clones (zero extra disk space on APFS, ~1 min clean
+release builds across fresh worktrees). Check usage with `forge store status` and prune with
+`forge store gc --max-size 20G`.
+
+If you build with LLVM (`cargo`), [sccache](https://github.com/mozilla/sccache) caches dependency compiles across
+checkouts; the build passes no checkout path to dependencies' rustc commands, so the cache hits from any path.
+One-time setup:
 
 ```sh
 brew install sccache
