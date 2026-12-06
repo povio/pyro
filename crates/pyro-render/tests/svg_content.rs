@@ -279,3 +279,41 @@ fn svg_presentation_variables_reach_painted_content() {
     );
     assert_eq!(img.data, literal.data, "variable font weight paints like its resolved value");
 }
+
+#[test]
+fn marker_does_not_inherit_referencing_paint_order() {
+    let r800 = |s: &str| {
+        let html = format!("<!doctype html><style>html,body{{margin:0;background:white}}</style>{s}");
+        let snap = Snapshot {
+            html,
+            base_url: "http://test/".into(),
+            width: 800,
+            height: 600,
+            device_scale_factor: 1.0,
+            ..Default::default()
+        };
+        let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
+        Renderer::new().render(&snap, Area::Viewport, Backend::Cpu, &fetcher).unwrap().0
+    };
+    let with_g_po = r#"<svg viewBox="-10 -10 280 220" width="800" height="600" xmlns="http://www.w3.org/2000/svg"><defs><marker id="m" refX="5" refY="5" viewBox="0 0 10 10" overflow="visible"><circle cx="5" cy="5" r="3" fill="black" stroke="black" fill-opacity="0.5"/></marker></defs><g transform="translate(0,150)"><g transform="translate(50 0)" style="paint-order:markers stroke"><svg viewBox="-10 -10 420 420" width="50" height="50"><polygon points="50 50 50 350 350 350 250 200" fill="blue" stroke="lime" stroke-width="50" style="marker:url(#m)" stroke-opacity="0.5"/></svg></g></g></svg>"#;
+    let reference = r#"<svg viewBox="-10 -10 280 220" width="800" height="600" xmlns="http://www.w3.org/2000/svg"><defs><marker id="m" refX="5" refY="5" viewBox="0 0 10 10" overflow="visible"><circle cx="5" cy="5" r="3" fill="black" stroke="black" fill-opacity="0.5"/></marker></defs><g transform="translate(0,150)"><g transform="translate(50 0)"><svg viewBox="-10 -10 420 420" width="50" height="50"><polygon points="50 50 50 350 350 350 250 200" fill="none" stroke-width="50" style="marker:url(#m)" stroke-opacity="0.5"/><polygon points="50 50 50 350 350 350 250 200" fill="none" stroke="lime" stroke-width="50" stroke-opacity="0.5"/><polygon points="50 50 50 350 350 350 250 200" fill="blue" stroke-width="50" stroke-opacity="0.5"/></svg></g></g></svg>"#;
+    assert_eq!(r800(with_g_po).data, r800(reference).data);
+}
+
+#[test]
+fn svg_pattern_pixel_aligned_no_tile_edge_bleed() {
+    let img = render(
+        r##"<svg viewBox="0 0 1000 300" width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <pattern id="p" width="100" height="100" patternUnits="userSpaceOnUse">
+              <rect x="0" y="0" width="80" height="100" fill="lime"/>
+              <rect x="80" y="0" width="20" height="100" fill="red"/>
+            </pattern>
+          </defs>
+          <rect x="0" y="0" width="1000" height="300" fill="url(#p)"/>
+        </svg>"##,
+    );
+    // Tile is 10x10 device pixels (8px lime, 2px red); x=7 and x=8 must not bleed 1/255 red.
+    assert_eq!(px(&img, 7, 50), [0, 255, 0]);
+    assert_eq!(px(&img, 8, 50), [255, 0, 0]);
+}

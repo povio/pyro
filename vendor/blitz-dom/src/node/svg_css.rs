@@ -6652,7 +6652,7 @@ impl<'a> Writer<'a> {
 
             let _ = write!(
                 self.out,
-                "<g style=\"marker-start:none;marker-mid:none;marker-end:none;\" transform=\"translate({} {}) rotate({}) scale({}) translate({} {})\">",
+                "<g style=\"marker-start:none;marker-mid:none;marker-end:none;paint-order:normal;\" transform=\"translate({} {}) rotate({}) scale({}) translate({} {})\">",
                 num(v.x),
                 num(v.y),
                 num(rot_deg),
@@ -6718,6 +6718,7 @@ impl<'a> Writer<'a> {
                     (LonghandId::StrokeLinejoin, "stroke-linejoin"),
                     (LonghandId::StrokeMiterlimit, "stroke-miterlimit"),
                     (LonghandId::Color, "color"),
+                    (LonghandId::PaintOrder, "paint-order"),
                     (LonghandId::Visibility, "visibility"),
                 ] {
                     let mut val = computed_value(&mstyle, id);
