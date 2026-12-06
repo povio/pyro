@@ -965,15 +965,16 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
     use pyro_dom::layout::ScrollAlign;
     let arg = a.get(0);
     let (mut block, mut inline) = (ScrollAlign::Start, ScrollAlign::Nearest);
+    let (mut block_explicit, mut inline_explicit) = (false, false);
     let mut behavior = ScrollBehavior::Auto;
     let mut nearest = false;
     if let Some(o) = arg.as_object() {
         // Dictionary members in lexicographic order: behavior, block, container, inline.
         behavior = scroll_behavior(&o, "scrollIntoView", "Element")?;
-        let position = |k: &str, out: &mut ScrollAlign| -> JsResult<()> {
+        let position = |k: &str, out: &mut ScrollAlign| -> JsResult<bool> {
             let v = o.get(k)?;
             if v.is_undefined() {
-                return Ok(());
+                return Ok(false);
             }
             let text = dom_string(v)?;
             *out = ScrollAlign::parse(&text).ok_or_else(|| {
@@ -981,9 +982,9 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
                     "Failed to execute 'scrollIntoView' on 'Element': The provided value '{text}' is not a valid enum value of type ScrollLogicalPosition."
                 ))
             })?;
-            Ok(())
+            Ok(true)
         };
-        position("block", &mut block)?;
+        block_explicit = position("block", &mut block)?;
         // ScrollIntoViewContainer: "all" (the default) or "nearest".
         let container = o.get("container")?;
         if !container.is_undefined() {
@@ -998,18 +999,27 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
                 }
             };
         }
-        position("inline", &mut inline)?;
-    } else if !arg.is_undefined() && !arg.is_null() && !arg.to_bool() {
-        block = ScrollAlign::End;
+        inline_explicit = position("inline", &mut inline)?;
+    } else if !arg.is_undefined() && !arg.is_null() {
+        block_explicit = true;
+        if !arg.to_bool() {
+            block = ScrollAlign::End;
+        }
     }
     let page = &owner_page(n);
     let waiter = perform_scroll(page, behavior, &[], |dom, layout| {
-        let moved = if nearest {
-            layout.scroll_into_view_nearest_script_targets(dom, n.id, block, inline)
-        } else {
-            layout.scroll_into_view_aligned_script_targets(dom, n.id, block, inline)
-        };
-        moved.iter().map(scroll_target_node).collect()
+        layout
+            .scroll_into_view_script_targets(
+                dom,
+                n.id,
+                block,
+                inline,
+                [!block_explicit, !inline_explicit],
+                nearest,
+            )
+            .iter()
+            .map(scroll_target_node)
+            .collect()
     });
     scroll_promise(s, page, waiter)
 }

@@ -393,7 +393,7 @@ pub struct Layout {
     /// changes.
     /// pyro: with the anchor selected in it and the suppression-trigger values of the anchor and
     /// its ancestors then (`anchor_fingerprint`).
-    scroll_anchors: FxHashMap<Option<NodeId>, (Rc<LayoutResult>, Option<(NodeId, String)>)>,
+    scroll_anchors: FxHashMap<Option<NodeId>, (Rc<LayoutResult>, Option<(NodeId, String)>, (f64, f64))>,
     /// pyro: the part of an anchoring adjustment each scroller (`None`: the viewport) has not
     /// applied yet, as scroll offsets are whole CSS px here (Chromium keeps them fractional: WPT
     /// `device-pixel-adjustment` adds 0.5px twice and reads 1px more). Dropped by a script's write.
@@ -5926,7 +5926,8 @@ impl Layout {
         let anchor = self
             .scroll_anchor(dom, &result, scroller, &|_| true)
             .map(|anchor| (anchor, self.anchor_fingerprint(dom, scroller, anchor)));
-        self.scroll_anchors.insert(scroller, (result, anchor));
+        let viewport = self.without_scrollbars(dom, self.window_size());
+        self.scroll_anchors.insert(scroller, (result, anchor, viewport));
     }
 
     /// pyro: the computed values of the properties whose change is a suppression trigger (CSS
@@ -6185,7 +6186,7 @@ impl Layout {
             return false;
         }
         let flow = self.layout_result(dom);
-        self.scroll_anchors.values().any(|(old, _)| !Rc::ptr_eq(old, &flow))
+        self.scroll_anchors.values().any(|(old, _, _)| !Rc::ptr_eq(old, &flow))
     }
 
     /// `contain: paint` (also `strict`, `content`): the box clips its descendants' overflow.
@@ -6208,10 +6209,11 @@ impl Layout {
             return;
         }
         let flow = self.layout_result(dom);
-        let mut anchors: Vec<(Option<NodeId>, Rc<LayoutResult>, Option<(NodeId, String)>)> =
-            self.scroll_anchors.iter().map(|(&k, (v, a))| (k, v.clone(), a.clone())).collect();
-        anchors.sort_by_key(|(k, _, _)| k.map(|k| (k.idx, k.gen)));
-        for (scroller, old, captured) in anchors {
+        let new_vp = self.without_scrollbars(dom, self.window_size());
+        let mut anchors: Vec<(Option<NodeId>, Rc<LayoutResult>, Option<(NodeId, String)>, (f64, f64))> =
+            self.scroll_anchors.iter().map(|(&k, (v, a, vp))| (k, v.clone(), a.clone(), *vp)).collect();
+        anchors.sort_by_key(|(k, _, _, _)| k.map(|k| (k.idx, k.gen)));
+        for (scroller, old, captured, old_vp) in anchors {
             if Rc::ptr_eq(&old, &flow) {
                 continue;
             }
@@ -6252,14 +6254,17 @@ impl Layout {
                 let size = if horizontal { b.rect.width } else { b.rect.height };
                 if reversed { pos + size } else { pos }
             };
-            let scroller_origin = |b: &LayoutBox| if horizontal { b.rect.x } else { b.rect.y };
             let delta = match el {
                 Some(el) => {
                     let (Some(sb), Some(osb)) = (flow.get(el), old.get(el)) else { continue };
-                    (edge(ab) - scroller_origin(sb)) - (edge(oab) - scroller_origin(osb))
+                    (edge(ab) - edge(sb)) - (edge(oab) - edge(osb))
                 }
-                // The viewport has no box: document coordinates.
-                None => edge(ab) - edge(oab),
+                // The viewport's block-start origin sits at `0`, or at the viewport extent along
+                // a reversed block axis (`vertical-rl` / `bottom`).
+                None => {
+                    let origin = |vp: (f64, f64)| if !reversed { 0.0 } else if horizontal { vp.0 } else { vp.1 };
+                    (edge(ab) - origin(new_vp)) - (edge(oab) - origin(old_vp))
+                }
             };
             let cur_axis = if horizontal { x } else { y };
             let total = cur_axis as f64 + self.scroll_anchor_carry.get(&el).copied().unwrap_or(0.0) + delta;
@@ -6465,7 +6470,7 @@ impl Layout {
             if !again && self.initially_targeted.contains(&container) {
                 continue;
             }
-            let alignment = RevealAlignment::Logical { block: ScrollAlign::Start, inline: ScrollAlign::Start };
+            let alignment = RevealAlignment::logical(ScrollAlign::Start, ScrollAlign::Start);
             let target = self.scroll_margin_rect(dom, el);
             match container {
                 Some(node) => {
@@ -6477,7 +6482,7 @@ impl Layout {
                     let (offset_x, offset_y) =
                         alignment.offsets(|| self.style.stylo_style(dom, node).map(|style| style.writing_mode));
                     // (The target's own `scroll-snap-align` aligns it, though the container does not snap.)
-                    let (offset_x, offset_y) = self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, true);
+                    let (offset_x, offset_y) = self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, [true, true]);
                     let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
                     let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                     let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
@@ -6507,7 +6512,7 @@ impl Layout {
                     });
                     let root = dom.document_element(self.document()).ok().flatten();
                     let (offset_x, offset_y) = if let Some(container) = root.or_else(|| self.viewport_style_element(dom)) {
-                        self.snap_aligned_offsets(dom, container, el, offset_x, offset_y, true)
+                        self.snap_aligned_offsets(dom, container, el, offset_x, offset_y, [true, true])
                     } else {
                         (offset_x, offset_y)
                     };
@@ -6968,7 +6973,7 @@ impl Layout {
                 }
                 let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
-                let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
+                let alignment = RevealAlignment::logical(ScrollAlign::Nearest, ScrollAlign::Nearest);
                 let [pad_left, pad_top, pad_right, pad_bottom] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
                 let left = axes
                     .x
@@ -6999,7 +7004,7 @@ impl Layout {
         if scroll_vp_x || scroll_vp_y {
             let target = self.scroll_margin_rect(dom, el);
             let root = dom.document_element(self.document()).ok().flatten();
-            let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
+            let alignment = RevealAlignment::logical(ScrollAlign::Nearest, ScrollAlign::Nearest);
             let [pad_left, pad_top, pad_right, pad_bottom] =
                 self.reveal_scroll_padding(dom, alignment, root, self.inner_width() as f64, self.inner_height() as f64);
             let left = scroll_vp_x
@@ -7054,7 +7059,7 @@ impl Layout {
         let target = self.scroll_margin_rect(dom, el);
         let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
         let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
-        let alignment = RevealAlignment::Logical { block: ScrollAlign::Start, inline: ScrollAlign::Start };
+        let alignment = RevealAlignment::logical(ScrollAlign::Start, ScrollAlign::Start);
         let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
         let left = pick(align_x)(x - pl, width, (port_width - pl - pr).max(0.0), self.scroll_left(node) as i64);
         let top = pick(align_y)(y - pt, height, (port_height - pt - pb).max(0.0), self.scroll_top(node) as i64);
@@ -7272,9 +7277,7 @@ impl Layout {
         block: ScrollAlign,
         inline: ScrollAlign,
     ) -> Vec<ScrollTarget> {
-        let moved = self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Logical { block, inline }, true, false);
-        self.set_scroll_target(dom, el);
-        moved
+        self.scroll_into_view_script_targets(dom, el, block, inline, [true, true], false)
     }
 
     /// [`Self::scroll_into_view_aligned_script_targets`] with `container: "nearest"` (CSSOM View
@@ -7287,7 +7290,26 @@ impl Layout {
         block: ScrollAlign,
         inline: ScrollAlign,
     ) -> Vec<ScrollTarget> {
-        self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Logical { block, inline }, true, true)
+        self.scroll_into_view_script_targets(dom, el, block, inline, [true, true], true)
+    }
+
+    /// Script-facing `Element.scrollIntoView(options)` where `any_axes` (`[block, inline]`) marks
+    /// axes whose alignment was omitted (so a non-snapping container still honors `scroll-snap-align`).
+    pub fn scroll_into_view_script_targets(
+        &mut self,
+        dom: &Dom,
+        el: NodeId,
+        block: ScrollAlign,
+        inline: ScrollAlign,
+        any_axes: [bool; 2],
+        nearest: bool,
+    ) -> Vec<ScrollTarget> {
+        let alignment = RevealAlignment::Logical { block, inline, any_axes };
+        let moved = self.scroll_into_view_offset_targets(dom, el, alignment, true, nearest);
+        if !nearest {
+            self.set_scroll_target(dom, el);
+        }
+        moved
     }
 
     /// CSS Overflow 5 § 2.1: `el` is the current scroll target of each scroll container it was
@@ -7410,16 +7432,20 @@ impl Layout {
         el: NodeId,
         offset_x: fn(f64, f64, f64, i64) -> Option<i32>,
         offset_y: fn(f64, f64, f64, i64) -> Option<i32>,
-        any_container: bool,
+        any_axes: [bool; 2],
     ) -> (fn(f64, f64, f64, i64) -> Option<i32>, fn(f64, f64, f64, i64) -> Option<i32>) {
-        let snap_type = self.style.computed_value(dom, container, "scroll-snap-type").unwrap_or_default();
-        let axis = match snap_type.split_whitespace().next().filter(|axis| *axis != "none") {
-            Some(axis) => axis,
-            None if any_container => "both",
-            None => return (offset_x, offset_y),
-        };
         let mode = self.style.stylo_style(dom, container).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |style| style.writing_mode);
-        let (snap_x, snap_y) = snap_axes(axis, mode);
+        let snap_type = self.style.computed_value(dom, container, "scroll-snap-type").unwrap_or_default();
+        let (snap_x, snap_y) = match snap_type.split_whitespace().next().filter(|axis| *axis != "none") {
+            Some(axis) => snap_axes(axis, mode),
+            None => {
+                let (any_x, any_y) = if mode.is_vertical() { (any_axes[0], any_axes[1]) } else { (any_axes[1], any_axes[0]) };
+                if !any_x && !any_y {
+                    return (offset_x, offset_y);
+                }
+                (any_x, any_y)
+            }
+        };
         let align = self.style.computed_value(dom, el, "scroll-snap-align").unwrap_or_default();
         let [align_x, align_y] = snap_alignment(&align, mode);
         let pick = |keyword: &str, asked: fn(f64, f64, f64, i64) -> Option<i32>| -> fn(f64, f64, f64, i64) -> Option<i32> {
@@ -7560,7 +7586,8 @@ impl Layout {
                 // pyro: a snap area of a snapping container is scrolled to its snap position (its
                 // `scroll-snap-align` in place of the alignment asked for), as Chromium does (CSS
                 // Scroll Snap 1 § 4; WPT css-overflow `targeted-column-scroll-marker-selection-001`).
-                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, script) } else { (offset_x, offset_y) };
+                let any_axes = if script { alignment.any_axes() } else { [false, false] };
+                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, any_axes) } else { (offset_x, offset_y) };
                 target_owns_snap_area = false;
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                 let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
@@ -7613,9 +7640,10 @@ impl Layout {
         let (offset_x, offset_y) = alignment.offsets(|| self.viewport_style_element(dom)
             .and_then(|node| self.style.stylo_style(dom, node)).map(|style| style.writing_mode));
         let root = dom.document_element(self.document()).ok().flatten();
+        let any_axes = if script { alignment.any_axes() } else { [false, false] };
         let (offset_x, offset_y) = if target_owns_snap_area {
             if let Some(container) = root.or_else(|| self.viewport_style_element(dom)) {
-                self.snap_aligned_offsets(dom, container, el, offset_x, offset_y, script)
+                self.snap_aligned_offsets(dom, container, el, offset_x, offset_y, any_axes)
             } else {
                 (offset_x, offset_y)
             }
@@ -8518,15 +8546,26 @@ type ScrollOffsetFn = fn(f64, f64, f64, i64) -> Option<i32>;
 #[derive(Clone, Copy)]
 enum RevealAlignment {
     Physical(ScrollOffsetFn),
-    Logical { block: ScrollAlign, inline: ScrollAlign },
+    Logical { block: ScrollAlign, inline: ScrollAlign, any_axes: [bool; 2] },
 }
 
 impl RevealAlignment {
+    fn logical(block: ScrollAlign, inline: ScrollAlign) -> Self {
+        Self::Logical { block, inline, any_axes: [true, true] }
+    }
+
+    fn any_axes(self) -> [bool; 2] {
+        match self {
+            Self::Physical(_) => [true, true],
+            Self::Logical { any_axes, .. } => any_axes,
+        }
+    }
+
     fn offsets(self, writing_mode: impl FnOnce() -> Option<style::logical_geometry::WritingMode>) -> (ScrollOffsetFn, ScrollOffsetFn) {
         use style::logical_geometry::PhysicalSide::{Bottom, Right};
         let (block, inline) = match self {
             Self::Physical(offset) => return (offset, offset),
-            Self::Logical { block, inline } => (block, inline),
+            Self::Logical { block, inline, .. } => (block, inline),
         };
         let Some(mode) = writing_mode() else { return (inline.offset_fn(), block.offset_fn()) };
         let physical = |align, side| match (align, side) {
