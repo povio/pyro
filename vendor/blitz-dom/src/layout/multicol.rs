@@ -451,6 +451,9 @@ struct Breaks {
     /// pyro: row-gaps in parallel column-flex lines `(remaining_item_ids, gap_start, gap_end)`
     /// overlapped by another line's item; truncated at unforced breaks by shifting those items up.
     parallel_lane_gaps: Vec<(Vec<crate::NodeId>, f32, f32)>,
+    /// pyro: grid and row-subgrid containers `(id, parent_grid, top, is_row_subgrid)` for per-fragment
+    /// gap suppression and track-start expansion at unforced breaks.
+    grid_nodes: Vec<(crate::NodeId, Option<crate::NodeId>, f32, bool)>,
     /// pyro: the multi-column containers in the strip's flow (no other break context between
     /// them and the container) and their tops.
     nested: Vec<(crate::NodeId, f32)>,
@@ -1299,6 +1302,135 @@ impl LayoutPassState<'_> {
         }
     }
 
+    fn apply_grid_fragment_gaps(
+        &mut self,
+        breaks: &Breaks,
+        columns: &[(f32, f32)],
+    ) -> bool {
+        let mut changed = false;
+        let is_row_subgrid_node = |doc: &BaseDocument, id: crate::NodeId| {
+            doc.nodes[id].element_data().is_some_and(|el| {
+                matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
+            })
+        };
+        for w in columns.windows(2) {
+            let break_at = w[0].1;
+            let next_start = w[1].0;
+            if next_start > break_at + EPSILON
+                || breaks.forced.iter().any(|&f| (f - break_at).abs() <= EPSILON)
+            {
+                continue;
+            }
+            for &(gid, _parent_gid, g_top, is_subgrid) in &breaks.grid_nodes {
+                let g_height = self.doc.nodes[gid].unrounded_layout().size.height;
+                let g_bottom = g_top + g_height;
+                if !(g_top < break_at - EPSILON && g_bottom > break_at + EPSILON) {
+                    continue;
+                }
+                let gap_info = self.doc.nodes[gid].element_data().and_then(|el| {
+                    let taffy::DetailedLayoutInfo::Grid(info) = &el.detailed_layout_info else {
+                        return None;
+                    };
+                    let mut prev: Option<(usize, f32)> = None;
+                    for (i, pos) in info.rows.positions.iter().enumerate() {
+                        if info.rows.collapsed_tracks.iter().any(|r| r.contains(&i)) {
+                            continue;
+                        }
+                        if let Some((_pi, pe)) = prev {
+                            let gs = g_top + pe;
+                            let ge = g_top + pos.start;
+                            if ge > gs + EPSILON && gs - EPSILON <= break_at && break_at < ge - EPSILON {
+                                return Some((i, gs, ge, g_top + pos.end));
+                            }
+                        }
+                        prev = Some((i, pos.end));
+                    }
+                    None
+                });
+                let Some((r_after, _gap_start, gap_end, r_after_end)) = gap_info else {
+                    continue;
+                };
+                let delta = gap_end - break_at;
+                if delta <= EPSILON {
+                    continue;
+                }
+                let children: Vec<crate::NodeId> = self.doc.nodes[gid]
+                    .layout_children
+                    .borrow()
+                    .as_deref()
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default();
+                let has_straddling_child = children.iter().any(|&cid| {
+                    let c = &self.doc.nodes[cid];
+                    if c.is_out_of_flow() || c.primary_styles().is_none_or(|s| s.get_box().display.is_none()) {
+                        return false;
+                    }
+                    let ct = g_top + c.unrounded_layout().location.y;
+                    let cb = ct + c.unrounded_layout().size.height;
+                    ct < break_at - EPSILON && cb > gap_end - EPSILON
+                });
+                if is_subgrid && !has_straddling_child {
+                    for &cid in &children {
+                        let c = &self.doc.nodes[cid];
+                        if c.is_out_of_flow() || c.primary_styles().is_none_or(|s| s.get_box().display.is_none()) {
+                            continue;
+                        }
+                        let ct = g_top + c.unrounded_layout().location.y;
+                        if ct >= gap_end - EPSILON {
+                            self.doc.nodes[cid].update_unrounded_layout(|l| l.location.y -= delta);
+                            self.doc.nodes[cid].final_layout_mut().location.y -= delta;
+                        }
+                    }
+                    self.doc.nodes[gid].update_unrounded_layout(|l| l.size.height = (l.size.height - delta).max(0.0));
+                    let fl = self.doc.nodes[gid].final_layout_mut();
+                    fl.size.height = (fl.size.height - delta).max(0.0);
+                    if let Some(el) = self.doc.nodes[gid].element_data_mut()
+                        && let taffy::DetailedLayoutInfo::Grid(info) = &mut el.detailed_layout_info
+                    {
+                        for pos in &mut info.rows.positions[r_after..] {
+                            pos.start -= delta;
+                            pos.end -= delta;
+                        }
+                    }
+                    changed = true;
+                } else {
+                    for &cid in &children {
+                        let c = &self.doc.nodes[cid];
+                        if c.is_out_of_flow()
+                            || c.primary_styles().is_none_or(|s| s.get_box().display.is_none())
+                            || is_row_subgrid_node(&self.doc, cid)
+                        {
+                            continue;
+                        }
+                        let ct = g_top + c.unrounded_layout().location.y;
+                        if ct >= break_at + EPSILON && ct < r_after_end - EPSILON && ct <= gap_end + EPSILON {
+                            let shift = ct - break_at;
+                            self.doc.nodes[cid].update_unrounded_layout(|l| {
+                                l.location.y -= shift;
+                                l.size.height += shift;
+                            });
+                            let fl = self.doc.nodes[cid].final_layout_mut();
+                            fl.location.y -= shift;
+                            fl.size.height += shift;
+                            changed = true;
+                        }
+                    }
+                    if let Some(el) = self.doc.nodes[gid].element_data_mut()
+                        && let taffy::DetailedLayoutInfo::Grid(info) = &mut el.detailed_layout_info
+                        && let Some(pos) = info.rows.positions.get_mut(r_after)
+                    {
+                        let new_start = break_at - g_top;
+                        if pos.start > new_start + EPSILON {
+                            pos.start = new_start;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// Lays out the multi-column container `node_id`: its content in a strip one column wide
     /// (`inline_root`: an inline formatting context), broken into columns. The fragments are
     /// stored in its `LayoutData::columns` by a `PerformLayout` run.
@@ -1708,7 +1840,7 @@ impl LayoutPassState<'_> {
             }
             let strip_end = (inline_root || !clamps_block_size).then(|| (strip.size.height - pb.bottom).max(content_top));
             let nested_in_multicol = self.nested_fragmentation.contains_key(&dom_id);
-            let mut breaks = self.doc.multicol_breaks(dom_id, content_top, strip_end, fragments_nested, fragmentainer.is_some(), nested_in_multicol);
+            let mut breaks = self.doc.multicol_breaks(dom_id, content_top, strip_end, fragments_nested, fragmentainer.is_some(), nested_in_multicol, fragmentainer);
             for &(id, origin, box_bottom) in &breaks.definite_boxes {
                 if let Some(&used) = self.column_space_used.get(&id)
                     && used < -EPSILON
@@ -2268,12 +2400,17 @@ impl LayoutPassState<'_> {
         // css-break `margin-at-break-001`..`-005`).
         if !vertical
             && spanners.is_empty()
-            && (!breaks.parallel_margins.is_empty() || !breaks.parallel_lane_gaps.is_empty())
+            && (!breaks.parallel_margins.is_empty()
+                || !breaks.parallel_lane_gaps.is_empty()
+                || (inputs.run_mode == RunMode::PerformLayout && !breaks.grid_nodes.is_empty()))
             && let Some(height) = fragmentainer
             && height > EPSILON
         {
             for _ in 0..4 {
-                if breaks.parallel_margins.is_empty() && breaks.parallel_lane_gaps.is_empty() {
+                if breaks.parallel_margins.is_empty()
+                    && breaks.parallel_lane_gaps.is_empty()
+                    && (inputs.run_mode != RunMode::PerformLayout || breaks.grid_nodes.is_empty())
+                {
                     break;
                 }
                 let run = breaks.fill(height, MAX_COLUMNS);
@@ -2375,11 +2512,17 @@ impl LayoutPassState<'_> {
                     }
                     shifted = true;
                 }
+                if inputs.run_mode == RunMode::PerformLayout
+                    && !breaks.grid_nodes.is_empty()
+                    && self.apply_grid_fragment_gaps(&breaks, &run.columns)
+                {
+                    shifted = true;
+                }
                 if !shifted {
                     break;
                 }
                 let nested_in_multicol = self.nested_fragmentation.contains_key(&dom_id);
-                breaks = self.doc.multicol_breaks(dom_id, content_top, None, fragments_nested, fragmentainer.is_some(), nested_in_multicol);
+                breaks = self.doc.multicol_breaks(dom_id, content_top, None, fragments_nested, fragmentainer.is_some(), nested_in_multicol, fragmentainer);
                 breaks.promote_tall_parallel_whole(fragmentainer);
             }
         }
@@ -4349,8 +4492,8 @@ impl BaseDocument {
     /// margin edge, its floats' margin edges).
     /// pyro: `nested_breakable`: the multi-column containers nested in the strip's flow are
     /// fragmented by its columns (`Breaks::nested`), not monolithic.
-    fn multicol_breaks(&self, container: crate::NodeId, start: f32, end: Option<f32>, nested_breakable: bool, fixed_columns: bool, nested_in_multicol: bool) -> Breaks {
-        let mut found = Found { nested_breakable, fixed_columns, nested_in_multicol, container: Some(container), parallel_end: f32::NEG_INFINITY, ..Found::default() };
+    fn multicol_breaks(&self, container: crate::NodeId, start: f32, end: Option<f32>, nested_breakable: bool, fixed_columns: bool, nested_in_multicol: bool, fragmentainer_height: Option<f32>) -> Breaks {
+        let mut found = Found { nested_breakable, fixed_columns, nested_in_multicol, fragmentainer_height, container: Some(container), parallel_end: f32::NEG_INFINITY, ..Found::default() };
         let trims = self.nodes[container]
             .primary_styles()
             .map_or((false, false), |style| super::text_box::fragment_trims(&style));
@@ -4420,6 +4563,7 @@ impl BaseDocument {
             forced_lane_min_height: found.forced_lane_min_height,
             parallel_margins: found.parallel_margins,
             parallel_lane_gaps: found.parallel_lane_gaps,
+            grid_nodes: found.grid_nodes,
             nested: found.nested,
             baselines: found.baselines,
             orphan_groups: found.orphan_groups,
@@ -6761,6 +6905,7 @@ impl BaseDocument {
                         }
                     }
                     subgrid_ranges.push((item_top, item_bottom));
+                    found.grid_nodes.push((child_id, Some(cur_id), item_top, true));
                     self.record_fragmentable_decorations(child_id, &style, layout, item_top, item_bottom, found);
                     stack.push((child_id, item_top, layout.size));
                     continue;
@@ -6804,6 +6949,7 @@ impl BaseDocument {
         if let Some(el) = self.nodes[grid_id].element_data()
             && let taffy::DetailedLayoutInfo::Grid(info) = &el.detailed_layout_info
         {
+            found.grid_nodes.push((grid_id, None, top, false));
             let mut prev_end: Option<f32> = None;
             for (i, pos) in info.rows.positions.iter().enumerate() {
                 if info.rows.collapsed_tracks.iter().any(|r| r.contains(&i)) {
@@ -6815,7 +6961,8 @@ impl BaseDocument {
                     if gap_end > gap_start + EPSILON
                         && !items.iter().any(|it| it.top < gap_end - EPSILON && it.bottom > gap_start + EPSILON)
                     {
-                        if subgrid_ranges.iter().any(|&(st, sb)| st < gap_end - EPSILON && sb > gap_start + EPSILON) {
+                        let fills_col = found.fragmentainer_height.is_some_and(|fh| top + pos.end - gap_end >= fh - EPSILON);
+                        if !fills_col && subgrid_ranges.iter().any(|&(st, sb)| st < gap_end - EPSILON && sb > gap_start + EPSILON) {
                             found.interior_gaps.push((gap_start, gap_end));
                         } else {
                             found.gaps.push((gap_start, gap_end));
@@ -7672,6 +7819,8 @@ struct Found {
     overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
     parallel_margins: Vec<(crate::NodeId, usize, f32, f32)>,
     parallel_lane_gaps: Vec<(Vec<crate::NodeId>, f32, f32)>,
+    grid_nodes: Vec<(crate::NodeId, Option<crate::NodeId>, f32, bool)>,
+    fragmentainer_height: Option<f32>,
     /// The floats' block ranges.
     floats: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::baselines`].
@@ -8184,6 +8333,8 @@ mod tests {
             forced_lane_min_height: 0.0,
             parallel_margins: Vec::new(),
             parallel_lane_gaps: Vec::new(),
+            grid_nodes: Vec::new(),
+            fragmentainer_height: None,
             nested: Vec::new(),
             baselines: Vec::new(),
             orphan_groups: Vec::new(),
