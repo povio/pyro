@@ -507,6 +507,12 @@ impl Bridge {
         }
     }
 
+    pub(crate) fn set_sheets(&self, sheets: HashMap<String, String>) {
+        if let Ok(mut s) = self.provider.sheets.lock() {
+            *s = sheets;
+        }
+    }
+
     pub(crate) fn provider(&self) -> Arc<dyn NetProvider> {
         self.provider.clone()
     }

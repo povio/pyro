@@ -448,6 +448,84 @@ impl BlitzGeometry {
         self.loader.borrow().as_ref().map(|loader| format!("{}:{}", loader.document(), loader.bodies().policy_revision())).unwrap_or_default()
     }
 
+    /// Snapshot metadata without building a `RenderTree` (`Vec<RenderNode>`), for zero-copy
+    /// direct mirror construction via `Dom::visit_render_tree`.
+    fn snapshot_header(&self, dom: &Dom, style: &StyleEngine) -> Option<(Snapshot, BaseUrl)> {
+        let base = self.document_base(dom, style.document());
+        let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
+        *self.snapshot_base.borrow_mut() = (base.text.clone(), location.to_owned());
+        self.snapshot_quirks.set((dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document())));
+        let v = style.viewport();
+        let snap = Snapshot {
+            raster_budget: dom.document_data(style.document()).ok()?.raster_budget.clone(),
+            frames: frame_table(dom.frame_table(style.document())),
+            html: String::new(),
+            document_url: (!location.is_empty() && location != base.text).then(|| location.to_owned()),
+            base_url: base.text.clone(),
+            sheets: HashMap::new(),
+            width: v.width,
+            height: v.height,
+            device_scale_factor: v.device_scale_factor,
+            dark: v.color_scheme == pyro_dom::media::ColorScheme::Dark,
+            print: v.print,
+            input: pyro_render::InputCapabilities {
+                pointer: match v.pointer {
+                    pyro_dom::media::Pointer::None => pyro_render::Pointer::None,
+                    pyro_dom::media::Pointer::Fine => pyro_render::Pointer::Fine,
+                    pyro_dom::media::Pointer::Coarse => pyro_render::Pointer::Coarse,
+                },
+                hover: v.hover,
+            },
+            scroll_x: 0.0,
+            media_environment: pyro_render::media_environment(v),
+            scroll_y: 0.0,
+            resource_scope: format!("geometry-{}-{}", self.page, self.resource_document()),
+            live: Some(Live { page: self.page, tree: Arc::new(Tree::default()), clip: None, interaction: None }),
+            background: None,
+            canvases: Vec::new(),
+            element_scroll: None,
+            sticky_offsets: None,
+            scroll_targets: None,
+            popover_anchors: dom.popover_anchor_keys(),
+            canvas_drawn_transforms: Vec::new(),
+            animations: None,
+            frame_animations: Vec::new(),
+            transition_frames: Vec::new(),
+            paint_worklets: Vec::new(),
+            layout_worklets: Vec::new(),
+            frame_layout_worklets: Vec::new(),
+            content_visibility: None,
+            xml_document: dom.is_xml_document(style.document()),
+            quirks_mode: dom.is_quirks_mode(style.document()),
+            limited_quirks_mode: dom.is_limited_quirks_mode(style.document()),
+            frame_margin_width: dom.frame_margins(style.document()).0,
+            frame_margin_height: dom.frame_margins(style.document()).1,
+            vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
+            visited_urls: Vec::new(),
+            focus_visible: dom.focus_visible(style.document()),
+            content_language: dom.content_language(style.document()).map(str::to_owned),
+            registered_properties: style
+                .registered_properties()
+                .iter()
+                .map(|p| (p.name.clone(), p.syntax.clone(), p.inherits, p.initial_value.clone()))
+                .collect(),
+            selection: None,
+            highlights: Vec::new(),
+            control_selection: None,
+            selected_replaced: Vec::new(),
+            highlighted_replaced: Vec::new(),
+            caret: None,
+            url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
+            image_time_ms: 0.0,
+            image_anim_times: Vec::new(),
+            video_cues: Vec::new(),
+            frame_video_cues: Vec::new(),
+            delta: None,
+        };
+        Some((snap, base))
+    }
+
     /// The document as a keyed node list for this page's Blitz document.
     fn snapshot(&self, dom: &Dom, style: &StyleEngine) -> Option<Snapshot> {
         let t = pyro_render::profiling::on().then(Instant::now);
@@ -746,18 +824,54 @@ impl BlitzGeometry {
             }
         }
         *self.sheets.borrow_mut() = Self::sheet_hashes(dom, style);
-        let Some(snap) = self.snapshot(dom, style) else { return };
         let fetcher = self.fetcher.borrow().clone();
-        let timings = RENDERER.with(|r| {
-            let mut r = r.try_borrow_mut().ok()?;
-            guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
-                if style_only {
-                    r.sync_style(&snap, &fetcher).ok()
-                } else {
-                    r.sync_layout(&snap, &fetcher).ok()
-                }
-            })
+        let has_mirror = RENDERER.with(|r| {
+            r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_mirror(self.page)))
         });
+        let timings = if !has_mirror {
+            let Some((snap, base)) = self.snapshot_header(dom, style) else { return };
+            RENDERER.with(|r| {
+                let mut r = r.try_borrow_mut().ok()?;
+                guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
+                        let t = pyro_render::profiling::on().then(Instant::now);
+                        let sheets = RefCell::new(HashMap::new());
+                        {
+                            let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), Some(&sheets));
+                            let adopted = |scope: NodeId| style.adopted_sheets(scope);
+                            let opts = RenderHtml {
+                                style_text: &style_text,
+                                stylesheet_href: &stylesheet_href,
+                                mark: None,
+                                adopted: style.has_adopted().then_some(&adopted as _),
+                            };
+                            let _ = dom.visit_render_tree(style.document(), &opts, cb);
+                        }
+                        if let Some(t) = t {
+                            SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        sheets.into_inner()
+                    };
+                    if style_only {
+                        r.sync_style_direct(&snap, &fetcher, &mut visit_fn).ok()
+                    } else {
+                        r.sync_layout_direct(&snap, &fetcher, &mut visit_fn).ok()
+                    }
+                })
+            })
+        } else {
+            let Some(snap) = self.snapshot(dom, style) else { return };
+            RENDERER.with(|r| {
+                let mut r = r.try_borrow_mut().ok()?;
+                guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    if style_only {
+                        r.sync_style(&snap, &fetcher).ok()
+                    } else {
+                        r.sync_layout(&snap, &fetcher).ok()
+                    }
+                })
+            })
+        };
         if let Some(t) = timings {
             self.retain_referenced_images();
             CALLS.fetch_add(1, Ordering::Relaxed);

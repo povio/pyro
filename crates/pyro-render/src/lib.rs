@@ -2294,8 +2294,28 @@ impl Renderer {
         config
     }
 
-    /// The page's persistent document, brought up to `live.tree`.
-    fn mirror(&mut self, snap: &Snapshot, live: &Live, fetcher: &Arc<dyn Fetcher>, style_only: bool) -> MirrorStats {
+    /// Whether `page` currently has a persistent Blitz mirror.
+    #[inline]
+    pub fn has_mirror(&self, page: u64) -> bool {
+        self.mirrors.get(&page).is_some()
+    }
+
+    /// Updates `sheets` on `page`'s mirror and network bridge (used after direct build).
+    pub fn set_mirror_sheets(&mut self, page: u64, sheets: HashMap<String, String>) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.bridge.set_sheets(sheets.clone());
+            m.sheets = sheets;
+        }
+    }
+
+    fn mirror_with_visit(
+        &mut self,
+        snap: &Snapshot,
+        live: &Live,
+        fetcher: &Arc<dyn Fetcher>,
+        style_only: bool,
+        visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
+    ) -> MirrorStats {
         let key = viewport_key(snap);
         let reason = match self.mirrors.get_mut(&live.page) {
             None => Some(Rebuild::First),
@@ -2340,18 +2360,30 @@ impl Renderer {
         let bridge = net::Bridge::new_with_defer(snap, fetcher.clone(), net::new_cache(), self.defer_failed_subresources);
         let config = self.config(snap, bridge.provider(), style_only);
         let mutations = live.tree.nodes.len() as u32;
-        match mirror::Mirror::build(
-            live.tree.clone(),
-            config,
-            bridge,
-            snap.resource_scope.clone(),
-            snap.sheets.clone(),
-            key,
-        ) {
+        let built = match visit_fn {
+            Some(vf) => mirror::Mirror::build_from_visit(
+                vf,
+                config,
+                bridge,
+                snap.resource_scope.clone(),
+                snap.sheets.clone(),
+                key,
+            ),
+            None => mirror::Mirror::build(
+                live.tree.clone(),
+                config,
+                bridge,
+                snap.resource_scope.clone(),
+                snap.sheets.clone(),
+                key,
+            ),
+        };
+        match built {
             Ok(mut m) => {
                 m.has_system_fonts = !style_only;
+                let count = m.doc.tree().len() as u32;
                 self.mirrors.insert(live.page, m);
-                MirrorStats { rebuilt: reason, mutations, pages: self.mirrors.len() as u32 }
+                MirrorStats { rebuilt: reason, mutations: if mutations > 0 { mutations } else { count }, pages: self.mirrors.len() as u32 }
             }
             Err(e) => MirrorStats { rebuilt: Some(e), mutations: 0, pages: self.mirrors.len() as u32 },
         }
@@ -2381,6 +2413,20 @@ impl Renderer {
         selection: bool,
         style_only: bool,
     ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
+        self.prepare_with_visit(snap, fetcher, fresh, timings, selection, style_only, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_with_visit<'a>(
+        &'a mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        fresh: &'a mut Option<(blitz_dom::BaseDocument, net::Bridge)>,
+        timings: &mut Timings,
+        selection: bool,
+        style_only: bool,
+        visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
+    ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
         let started = Instant::now();
         // The focused text control's selection, set once laid out (its editor is made then).
         let mut control = None;
@@ -2393,7 +2439,7 @@ impl Renderer {
         }
         let (doc, bridge, clip, interest_anchors) = match &snap.live {
             Some(live) => {
-                let stats = self.mirror(snap, live, fetcher, style_only);
+                let stats = self.mirror_with_visit(snap, live, fetcher, style_only, visit_fn);
                 if !style_only {
                     self.ensure_mirror_fonts(live.page);
                 }
@@ -2941,6 +2987,46 @@ impl Renderer {
             m.doc.clear_content_visibility_forcing();
         }
         self.prepare(snap, fetcher, &mut fresh, &mut timings, false)?;
+        Ok(timings)
+    }
+
+    /// Zero-copy [`Self::sync_layout`] using `Dom::visit_render_tree` on initial build/rebuild
+    /// without allocating an intermediate `Tree`.
+    pub fn sync_layout_direct(
+        &mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        visit_fn: &mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>,
+    ) -> Result<Timings, RenderError> {
+        let live =
+            snap.live.as_ref().ok_or_else(|| RenderError::BadArea("layout queries need a live snapshot".into()))?;
+        self.invalidate_fb(live.page);
+        let mut timings = Timings::default();
+        let mut fresh = None;
+        if let Some(m) = self.mirrors.get_mut(&live.page) {
+            m.doc.clear_content_visibility_forcing();
+        }
+        self.prepare_with_visit(snap, fetcher, &mut fresh, &mut timings, false, false, Some(visit_fn))?;
+        Ok(timings)
+    }
+
+    /// Zero-copy [`Self::sync_style`] using `Dom::visit_render_tree` on initial build/rebuild
+    /// without allocating an intermediate `Tree`.
+    pub fn sync_style_direct(
+        &mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        visit_fn: &mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>,
+    ) -> Result<Timings, RenderError> {
+        let live =
+            snap.live.as_ref().ok_or_else(|| RenderError::BadArea("style queries need a live snapshot".into()))?;
+        self.invalidate_fb(live.page);
+        let mut timings = Timings::default();
+        let mut fresh = None;
+        if let Some(m) = self.mirrors.get_mut(&live.page) {
+            m.doc.clear_content_visibility_forcing();
+        }
+        self.prepare_with_visit(snap, fetcher, &mut fresh, &mut timings, false, true, Some(visit_fn))?;
         Ok(timings)
     }
 

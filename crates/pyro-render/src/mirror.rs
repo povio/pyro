@@ -89,7 +89,7 @@ pub(crate) struct Mirror {
     /// [`crate::Snapshot::content_language`]).
     pub(crate) facts: (bool, Option<String>, bool, bool),
     pub(crate) viewport: crate::ViewportKey,
-    sheets: HashMap<String, String>,
+    pub(crate) sheets: HashMap<String, String>,
     tree: Arc<Tree>,
     nodes: FxHashMap<u64, Entry>,
     /// The key of each mirrored Blitz node, by the node id's slot (with the
@@ -151,10 +151,14 @@ thread_local! {
 /// `<feImage>` showing a resource that is no `data:` URL ([`take_svg_image_hrefs`]).
 fn note_sprite(kind: &TreeKind) {
     let TreeKind::Element { name, attrs } = kind else { return };
+    note_sprite_parts(name, attrs.iter().map(|(a, v)| (a, v.as_str())));
+}
+
+fn note_sprite_parts<'a>(name: &QualName, attrs: impl Iterator<Item = (&'a QualName, &'a str)>) {
     if name.ns == blitz_dom::ns!(svg) && matches!(&*name.local, "image" | "feImage") {
         for (attr, value) in attrs {
             if attr.local == blitz_dom::local_name!("href") && crate::svg_use::is_external_image(value) {
-                SVG_IMAGE_HREFS.with(|h| h.borrow_mut().push(value.clone()));
+                SVG_IMAGE_HREFS.with(|h| h.borrow_mut().push(value.to_owned()));
             }
         }
         return;
@@ -164,7 +168,7 @@ fn note_sprite(kind: &TreeKind) {
     }
     for (attr, value) in attrs {
         if attr.local == blitz_dom::local_name!("href") && !value.starts_with('#') && !value.is_empty() {
-            SPRITE_HREFS.with(|h| h.borrow_mut().push(value.clone()));
+            SPRITE_HREFS.with(|h| h.borrow_mut().push(value.to_owned()));
         }
     }
 }
@@ -270,14 +274,21 @@ impl Mirror {
         {
             let mut m = doc.mutate();
             let mut ids = Vec::with_capacity(tree.nodes.len());
+            let mut top_ids: Vec<NodeId> = Vec::new();
+            let mut child_ids: Vec<Vec<NodeId>> = vec![Vec::new(); tree.nodes.len()];
             for n in &tree.nodes {
                 let id = create(&mut m, &n.kind);
                 ids.push(id);
-                let (parent_id, parent_key) = match n.parent {
-                    TOP => (root, None),
-                    p => (ids[p as usize], Some(tree.nodes[p as usize].key)),
+                let parent_key = match n.parent {
+                    TOP => {
+                        top_ids.push(id);
+                        None
+                    }
+                    p => {
+                        child_ids[p as usize].push(id);
+                        Some(tree.nodes[p as usize].key)
+                    }
                 };
-                m.append_children(parent_id, &[id]);
                 let entry = Entry {
                     id,
                     name: name_of(&n.kind),
@@ -290,6 +301,14 @@ impl Mirror {
                 }
                 set_key(&mut keys, &mut dom_slots, id, Some(n.key));
             }
+            if !top_ids.is_empty() {
+                m.append_children(root, &top_ids);
+            }
+            for (i, cids) in child_ids.iter().enumerate() {
+                if !cids.is_empty() {
+                    m.append_children(ids[i], cids);
+                }
+            }
         }
         let mirror = Mirror {
             doc,
@@ -301,6 +320,140 @@ impl Mirror {
             viewport,
             sheets,
             tree,
+            nodes,
+            keys,
+            dom_slots,
+            geometry: Default::default(),
+            live_fb_meta: None,
+            top,
+            scrolled: Vec::new(),
+            stuck: Vec::new(),
+            canvases: Vec::new(),
+            pending_svg_images: Vec::new(),
+            pending_sprites: Vec::new(),
+            undisplayed: Default::default(),
+            transition_old_styles: Default::default(),
+            transition_old_classes: Default::default(),
+            scratch: DiffScratch::default(),
+            has_system_fonts: true,
+            interest_popover_anchors: Vec::new(),
+        };
+        mirror.debug_check_keys();
+        Ok(mirror)
+    }
+
+    /// Builds the document directly from a zero-copy `Dom::visit_render_tree` stream
+    /// without allocating an intermediate `RenderTree` (`Vec<RenderNode>`) or `Vec<(QualName, String)>`.
+    pub(crate) fn build_from_visit(
+        visit_fn: &mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>,
+        config: DocumentConfig,
+        bridge: crate::net::Bridge,
+        scope: String,
+        mut sheets: HashMap<String, String>,
+        viewport: crate::ViewportKey,
+    ) -> Result<Mirror, Rebuild> {
+        use pyro_dom::snapshot::VisitNode;
+        let base_url = config.base_url.clone().unwrap_or_default();
+        let document_url = config.document_url.clone();
+        let facts = (config.xml_document, config.content_language.clone(), config.quirks_mode, config.line_height_quirk);
+        let mut doc = BaseDocument::new(config);
+        if std::env::var_os("PYRO_MIRROR_FULL_LAYOUT").is_some() {
+            doc.set_incremental_layout(false);
+        }
+        let root = doc.root_node().id;
+        let mut nodes: FxHashMap<u64, Entry> = FxHashMap::default();
+        let mut keys = Vec::new();
+        let mut dom_slots = Vec::new();
+        let mut top = Vec::new();
+        let nonce = doc.snapshot_nonce().to_owned();
+        let mut malformed = false;
+        {
+            let mut m = doc.mutate();
+            let mut ids: Vec<NodeId> = Vec::new();
+            let mut node_keys: Vec<u64> = Vec::new();
+            let mut top_ids: Vec<NodeId> = Vec::new();
+            let mut child_ids: Vec<Vec<NodeId>> = Vec::new();
+            let mut child_keys: Vec<Vec<u64>> = Vec::new();
+            let visited_sheets = visit_fn(&mut |vn| {
+                if malformed {
+                    return;
+                }
+                let (key, parent, id, name, has_reserved) = match vn {
+                    VisitNode::Text { key, parent, text } => {
+                        let id = m.create_text_node(text);
+                        (key, parent, id, None, false)
+                    }
+                    VisitNode::Element { key, parent, name, attrs } => {
+                        note_sprite_parts(name, attrs.iter().map(|a| (&*a.name, &*a.value)));
+                        let has_reserved = attrs.iter().any(|a| is_reserved_attr(&nonce, &a.name));
+                        let blitz_attrs = attrs
+                            .iter()
+                            .map(|a| Attribute {
+                                name: a.name.clone().into_owned(),
+                                value: if a.valueless { String::new() } else { a.value.to_string() },
+                            })
+                            .collect();
+                        let id = m.create_element(name.clone(), blitz_attrs);
+                        (key, parent, id, Some(name.clone()), has_reserved)
+                    }
+                };
+                ids.push(id);
+                node_keys.push(key);
+                child_ids.push(Vec::new());
+                child_keys.push(Vec::new());
+                let parent_key = match parent {
+                    TOP => {
+                        top.push(key);
+                        top_ids.push(id);
+                        None
+                    }
+                    p => {
+                        let pi = p as usize;
+                        child_ids[pi].push(id);
+                        child_keys[pi].push(key);
+                        Some(node_keys[pi])
+                    }
+                };
+                let entry = Entry { id, name, parent: parent_key, children: Vec::new(), has_reserved };
+                if nodes.insert(key, entry).is_some() {
+                    malformed = true;
+                    return;
+                }
+                set_key(&mut keys, &mut dom_slots, id, Some(key));
+            });
+            if malformed {
+                return Err(Rebuild::Malformed);
+            }
+            if !visited_sheets.is_empty() {
+                bridge.set_sheets(visited_sheets.clone());
+                sheets = visited_sheets;
+            }
+            for (i, ckeys) in child_keys.into_iter().enumerate() {
+                if !ckeys.is_empty() {
+                    if let Some(e) = nodes.get_mut(&node_keys[i]) {
+                        e.children = ckeys;
+                    }
+                }
+            }
+            if !top_ids.is_empty() {
+                m.append_children(root, &top_ids);
+            }
+            for (i, cids) in child_ids.iter().enumerate() {
+                if !cids.is_empty() {
+                    m.append_children(ids[i], cids);
+                }
+            }
+        }
+        let mirror = Mirror {
+            doc,
+            bridge,
+            scope,
+            base_url,
+            document_url,
+            facts,
+            viewport,
+            sheets,
+            tree: Arc::new(Tree::default()),
             nodes,
             keys,
             dom_slots,
@@ -1034,16 +1187,24 @@ impl Mirror {
                         }
                     }
                     // The parent's own list.
-                    let (pid, old) = match parent {
-                        Some(p) => (nodes[p].id, nodes[p].children.clone()),
-                        None => (m.doc.root_node().id, top.clone()),
+                    let pid = match parent {
+                        Some(p) => {
+                            let pe = &nodes[p];
+                            for k in missing_from(&pe.children, kids) {
+                                dropped.push((k, *parent));
+                            }
+                            pe.id
+                        }
+                        None => {
+                            for k in missing_from(top, kids) {
+                                dropped.push((k, None));
+                            }
+                            m.doc.root_node().id
+                        }
                     };
-                    for k in missing_from(&old, kids) {
-                        dropped.push((k, *parent));
-                    }
                     mutations += reorder(&mut m, pid, kids, nodes);
                     match parent {
-                        Some(p) => nodes.get_mut(p).expect("entry").children = kids.clone(),
+                        Some(p) => nodes.get_mut(p).expect("entry").children.clone_from(kids),
                         None => top.clone_from(kids),
                     }
                     for k in kids {
@@ -1306,12 +1467,31 @@ fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, 
 /// them never leaves the document on the way.
 fn reorder(m: &mut DocumentMutator<'_>, parent: NodeId, want: &[u64], nodes: &FxHashMap<u64, Entry>) -> u32 {
     let want: Vec<NodeId> = want.iter().map(|k| nodes[k].id).collect();
+    let have = m.child_ids(parent);
+    if have == want {
+        return 0;
+    }
+    if have.is_empty() {
+        m.append_children(parent, &want);
+        return 1;
+    }
+    if want.is_empty() {
+        let ops = have.len() as u32;
+        for id in have {
+            m.remove_node(id);
+        }
+        return ops;
+    }
+    if have.len() < want.len() && want[..have.len()] == have[..] {
+        m.append_children(parent, &want[have.len()..]);
+        return 1;
+    }
     let wanted: FxHashSet<NodeId> = want.iter().copied().collect();
     let mut ops = 0;
     // Position of each staying child among the staying children.
     let mut current: FxHashMap<NodeId, usize> = FxHashMap::default();
     let mut leaving: Vec<NodeId> = Vec::new();
-    for id in m.child_ids(parent) {
+    for id in have {
         if wanted.contains(&id) {
             let next = current.len();
             current.insert(id, next);

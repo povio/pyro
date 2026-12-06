@@ -306,10 +306,16 @@ enum TextKind {
 }
 
 /// An attribute as written: `valueless` ones are serialized as a bare name.
-struct RAttr<'a> {
-    name: Cow<'a, QualName>,
-    value: Cow<'a, str>,
-    valueless: bool,
+pub struct RAttr<'a> {
+    pub name: Cow<'a, QualName>,
+    pub value: Cow<'a, str>,
+    pub valueless: bool,
+}
+
+/// Zero-copy node yielded by [`Dom::visit_render_tree`].
+pub enum VisitNode<'a> {
+    Element { key: u64, parent: u32, name: &'a QualName, attrs: &'a [RAttr<'a>] },
+    Text { key: u64, parent: u32, text: &'a str },
 }
 
 /// What the walk produces.
@@ -470,6 +476,36 @@ impl Sink for HtmlSink<'_> {
     }
 }
 
+struct VisitSink<'f> {
+    visit: &'f mut dyn FnMut(VisitNode<'_>),
+    open: Vec<u32>,
+    count: u32,
+}
+
+impl Sink for VisitSink<'_> {
+    fn preserves_void_children(&self) -> bool {
+        true
+    }
+    fn doctype(&mut self, _name: &str) {}
+    fn open(&mut self, key: u64, _tag: &str, name: &QualName, attrs: &[RAttr<'_>], _marked: bool, void: bool) {
+        let parent = self.open.last().copied().unwrap_or(TOP);
+        let idx = self.count;
+        self.count += 1;
+        (self.visit)(VisitNode::Element { key, parent, name, attrs });
+        if !void {
+            self.open.push(idx);
+        }
+    }
+    fn close(&mut self, _tag: &str) {
+        self.open.pop();
+    }
+    fn text(&mut self, key: u64, text: &str, _kind: TextKind) {
+        let parent = self.open.last().copied().unwrap_or(TOP);
+        self.count += 1;
+        (self.visit)(VisitNode::Text { key, parent, text });
+    }
+}
+
 #[derive(Default)]
 struct TreeSink {
     tree: RenderTree,
@@ -609,6 +645,18 @@ impl Dom {
         let mut sink = TreeSink::default();
         self.render_walk(doc, opts, &mut sink)?;
         Ok(sink.tree)
+    }
+
+    /// Zero-copy visitor over the same render tree as [`Dom::render_tree`],
+    /// yielding borrowed element names, attributes, and text slices directly.
+    pub fn visit_render_tree(
+        &self,
+        doc: NodeId,
+        opts: &RenderHtml<'_>,
+        visit: &mut dyn FnMut(VisitNode<'_>),
+    ) -> DomResult<()> {
+        let mut sink = VisitSink { visit, open: Vec::new(), count: 0 };
+        self.render_walk(doc, opts, &mut sink)
     }
 
     fn render_walk(&self, doc: NodeId, opts: &RenderHtml<'_>, sink: &mut dyn Sink) -> DomResult<()> {
