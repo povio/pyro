@@ -3028,9 +3028,8 @@ impl JsClass for SvgTransform {
             }
             Ok(w.value())
         });
-        def.method("setMatrix", 1, |s, t, a| {
-            a.require(1, "SVGTransform.setMatrix")?;
-            let matrix = matrix_argument(s, a.get(0))?;
+        def.method("setMatrix", 0, |s, t, a| {
+            let matrix = matrix_init_argument(s, a.get(0))?;
             t.set_value(TransformValue::from_matrix(matrix)).js()?;
             Ok(s.undefined())
         });

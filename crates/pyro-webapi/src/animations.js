@@ -3376,8 +3376,31 @@
     }
   }
 
+  const shadowAnimations = new WeakMap();
+  class ShadowAnimation extends Animation {
+    constructor(source, newTarget) {
+      if (arguments.length < 2) {
+        throw new TypeError(`Failed to construct 'ShadowAnimation': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (!animations.has(source)) {
+        throw new TypeError("Failed to construct 'ShadowAnimation': parameter 1 is not of type 'Animation'.");
+      }
+      const isEl = isObject(newTarget) && (typeof Element === 'function' && newTarget instanceof Element);
+      const isPseudo = isObject(newTarget) && (typeof CSSPseudoElement === 'function' && newTarget instanceof CSSPseudoElement);
+      if (!isEl && !isPseudo) {
+        throw new TypeError("Failed to construct 'ShadowAnimation': parameter 2 is not of type '(Element or CSSPseudoElement)'.");
+      }
+      super();
+      shadowAnimations.set(this, { source });
+    }
+    get sourceAnimation() {
+      return brand(shadowAnimations, this, 'a ShadowAnimation').source;
+    }
+  }
+  Object.defineProperty(ShadowAnimation.prototype, Symbol.toStringTag, { value: 'ShadowAnimation', configurable: true });
+
   // WebIDL: the attributes and operations of an interface are enumerable properties of its prototype.
-  for (const C of [Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
+  for (const C of [Animation, ShadowAnimation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
     ScrollTimeline, ViewTimeline, TimelineTrigger, CSSAnimation, CSSTransition, WorkletAnimation]) {
     for (const key of Reflect.ownKeys(C.prototype)) {
       if (key === 'constructor' || typeof key === 'symbol') continue;
@@ -3389,7 +3412,7 @@
   return {
     Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
     ScrollTimeline, ViewTimeline, TimelineTrigger,
-    CSSAnimation, CSSTransition, WorkletAnimation,
+    CSSAnimation, CSSTransition, ShadowAnimation, WorkletAnimation,
     validateEventAnimation(value, transition) {
       if (animations.get(value)?.css !== (transition ? CSS_TRANSITION : CSS_ANIMATION))
         throw new TypeError(transition ? 'Expected a CSSTransition' : 'Expected a CSSAnimation');

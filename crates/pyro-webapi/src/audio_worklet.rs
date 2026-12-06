@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use pyro_js::{JsResult, Object, Persistent, RealmOptions, Scope, Value};
+use pyro_js::{JsResult, Object, Persistent, RealmOptions, Scope, Value, WeakRealm};
 
 use crate::page::PageDom;
 use crate::paint_worklet::{is_link_error, loaded_or_threw, run_module, Settle};
@@ -31,6 +31,9 @@ pub(crate) struct AudioWorkletGlobal {
     quantum: f64,
     /// The host object audio_worklet_global.js returned (a value of the worklet realm), once made.
     host: RefCell<Option<Persistent>>,
+    /// Owning window realm and worklet backend object (for AudioWorklet.port <-> global.port).
+    window_realm: WeakRealm,
+    backend: RefCell<Option<Persistent>>,
 }
 
 /// The global's own members (`registerProcessor`, `AudioWorkletProcessor`, `MessagePort`, the timing
@@ -51,9 +54,12 @@ pub(crate) fn make<'s>(s: &Scope<'s>, page: &Rc<PageDom>, rate: f64, quantum: f6
         rate,
         quantum,
         host: RefCell::new(None),
+        window_realm: s.realm().downgrade(),
+        backend: RefCell::new(None),
     });
     page.audio_worklets.borrow_mut().push(global.clone());
     let backend = natives(s, Rc::downgrade(&global))?;
+    *global.backend.borrow_mut() = Some(Persistent::new(s, backend.value()));
     let factory = crate::paint_worklet::MODULE.module(s, page)?.get("audioWorklet")?;
     let factory = factory.as_object().expect("paint_worklet.js audioWorklet");
     let worklet = factory.call(None, &[backend.value()])?;
@@ -74,6 +80,7 @@ pub(crate) fn dispose(page: &PageDom) {
     let globals = page.audio_worklets.take();
     for global in &globals {
         drop(global.host.take());
+        drop(global.backend.take());
         drop(global.realm.take());
     }
 }
@@ -150,11 +157,11 @@ fn evaluate<'s>(
     let realm = {
         let mut slot = global.realm.borrow_mut();
         if slot.is_none() {
-            let realm = pyro_js::Engine::create_realm_in_current_thread(RealmOptions {
+            let realm = Rc::new(pyro_js::Engine::create_realm_in_current_thread(RealmOptions {
                 name: "audio-worklet".into(),
                 global_class: None,
                 origin: crate::storage::tuple_origin(s, &page),
-            })?;
+            })?);
             {
                 let ws = realm.scope()?;
                 if let Ok(sab) = s.global().get_atom("SharedArrayBuffer") {
@@ -170,11 +177,74 @@ fn evaluate<'s>(
                     s.report_exception(&pyro_js::JsError::thrown(Persistent::new(s, a.get(0))));
                     Ok(s.undefined())
                 })?;
+                let win_realm = global.window_realm.clone();
+                let backend_for_send = global.backend.borrow().as_ref().map(|p| Persistent::new(s, p.get(s)));
+                let send_global = ws.function("sendGlobal", move |ws, _, a| {
+                    let Some(win_rc) = win_realm.upgrade() else { return Ok(ws.undefined()) };
+                    if win_rc.is_disposed() {
+                        return Ok(ws.undefined());
+                    }
+                    let win = win_rc.scope()?;
+                    let Some(backend_p) = &backend_for_send else { return Ok(ws.undefined()) };
+                    let Some(backend_obj) = backend_p.get(&win).as_object() else { return Ok(ws.undefined()) };
+                    let Some(post) = backend_obj.get_atom("postFromGlobal")?.as_object() else {
+                        return Ok(ws.undefined());
+                    };
+                    let msg = win.rehome(a.get(0));
+                    let transfer = if a.get(1).is_undefined() { win.undefined() } else { win.rehome(a.get(1)) };
+                    post.call(None, &[msg, transfer])?;
+                    Ok(ws.undefined())
+                })?;
+                let win_realm_close = global.window_realm.clone();
+                let backend_for_close = global.backend.borrow().as_ref().map(|p| Persistent::new(s, p.get(s)));
+                let close_global = ws.function("closeGlobal", move |ws, _, _| {
+                    let Some(win_rc) = win_realm_close.upgrade() else { return Ok(ws.undefined()) };
+                    if win_rc.is_disposed() {
+                        return Ok(ws.undefined());
+                    }
+                    let win = win_rc.scope()?;
+                    if let Some(backend_obj) = backend_for_close.as_ref().and_then(|p| p.get(&win).as_object()) {
+                        if let Some(close_fn) = backend_obj.get_atom("closeFromGlobal")?.as_object() {
+                            close_fn.call(None, &[])?;
+                        }
+                    }
+                    Ok(ws.undefined())
+                })?;
                 let host = install.call(
                     None,
-                    &[ws.global().value(), ws.number(global.rate), ws.number(global.quantum), report.value()],
+                    &[
+                        ws.global().value(),
+                        ws.number(global.rate),
+                        ws.number(global.quantum),
+                        report.value(),
+                        send_global.value(),
+                        close_global.value(),
+                    ],
                 )?;
                 *global.host.borrow_mut() = Some(Persistent::new(&ws, host));
+                if let Some(host_obj) = host.as_object() {
+                    if let Some(deliver_fn) = host_obj.get_atom("deliverGlobal")?.as_object() {
+                        let deliver_p = Persistent::new(&ws, deliver_fn.value());
+                        let worklet_weak = Rc::downgrade(&realm);
+                        let deliver_in_win = s.function("deliverGlobal", move |s, _, a| {
+                            let Some(worklet_realm) = worklet_weak.upgrade() else { return Ok(s.undefined()) };
+                            if worklet_realm.is_disposed() {
+                                return Ok(s.undefined());
+                            }
+                            let ws = worklet_realm.scope()?;
+                            let data = ws.rehome(a.get(0));
+                            if let Some(f) = deliver_p.get(&ws).as_object() {
+                                f.call(None, &[data])?;
+                            }
+                            Ok(s.undefined())
+                        })?;
+                        if let Some(backend_obj) = global.backend.borrow().as_ref().and_then(|p| p.get(s).as_object()) {
+                            if let Some(bind) = backend_obj.get_atom("bindGlobalPort")?.as_object() {
+                                bind.call(None, &[deliver_in_win.value()])?;
+                            }
+                        }
+                    }
+                }
                 // WorkletGlobalScope inherits its owning document's CSP for string compilation (eval / Function).
                 // Worklets have no TrustedTypePolicyFactory, so enforced `require-trusted-types-for 'script'`
                 // unconditionally blocks string compilation.
@@ -195,7 +265,7 @@ fn evaluate<'s>(
                     ws.set_trusted_types_enforcement(level as i32);
                 }
             }
-            *slot = Some(Rc::new(realm));
+            *slot = Some(realm);
         }
         slot.as_ref().expect("worklet realm").clone()
     };

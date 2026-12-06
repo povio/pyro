@@ -759,7 +759,7 @@ fn lazy_interface_names() -> Vec<String> {
 const SHAPE_DIFFERS: &[&str] = &[
     "Animation", "AnimationEffect", "AnimationPlaybackEvent", "AnimationTimeline", "CSSAnimation", "CSSTransition", "DOMMatrix",
     "DocumentTimeline", "KeyframeEffect", "ML", "MLContext", "MLGraph", "MLGraphBuilder", "MLOperand", "MLTensor", "MediaError",
-    "ScrollTimeline", "TimelineTrigger", "ViewTimeline", "WebKitCSSMatrix", "WorkletAnimation",
+    "ScrollTimeline", "ShadowAnimation", "TimelineTrigger", "ViewTimeline", "WebKitCSSMatrix", "WorkletAnimation",
 ];
 
 /// Every interface a lazy module adds to the window is made here by its first read, after hostile page script (the

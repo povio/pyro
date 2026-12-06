@@ -772,6 +772,8 @@ pub enum ElClass {
     SvgSwitch,
     SvgDesc,
     SvgMetadata,
+    SvgTitle,
+    SvgMPath,
     SvgImage,
     SvgForeignObject,
     SvgUse,
@@ -856,6 +858,8 @@ pub fn class_for(dom: &Dom, id: NodeId) -> ElClass {
             "switch" => ElClass::SvgSwitch,
             "desc" => ElClass::SvgDesc,
             "metadata" => ElClass::SvgMetadata,
+            "title" => ElClass::SvgTitle,
+            "mpath" => ElClass::SvgMPath,
             "image" => ElClass::SvgImage,
             "foreignObject" => ElClass::SvgForeignObject,
             "use" => ElClass::SvgUse,
@@ -1090,6 +1094,8 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         SvgSwitch => s.wrap::<SvgSwitchElement>(d, k),
         SvgDesc => s.wrap::<SvgDescElement>(d, k),
         SvgMetadata => s.wrap::<SvgMetadataElement>(d, k),
+        SvgTitle => s.wrap::<SvgTitleElement>(d, k),
+        SvgMPath => s.wrap::<SvgMPathElement>(d, k),
         SvgImage => s.wrap::<SvgImageElement>(d, k),
         SvgForeignObject => s.wrap::<SvgForeignObjectElement>(d, k),
         SvgUse => s.wrap::<SvgUseElement>(d, k),
@@ -1313,6 +1319,8 @@ pub fn interface_name(class: ElClass) -> &'static str {
         SvgSwitch => SvgSwitchElement::NAME,
         SvgDesc => SvgDescElement::NAME,
         SvgMetadata => SvgMetadataElement::NAME,
+        SvgTitle => SvgTitleElement::NAME,
+        SvgMPath => SvgMPathElement::NAME,
         SvgImage => SvgImageElement::NAME,
         SvgForeignObject => SvgForeignObjectElement::NAME,
         SvgUse => SvgUseElement::NAME,
@@ -1477,6 +1485,8 @@ pub(crate) fn wrap_new_html_element<'s>(
         SvgSwitch => crate::node::wrap_new_node::<SvgSwitchElement>(s, page, el, new_target),
         SvgDesc => crate::node::wrap_new_node::<SvgDescElement>(s, page, el, new_target),
         SvgMetadata => crate::node::wrap_new_node::<SvgMetadataElement>(s, page, el, new_target),
+        SvgTitle => crate::node::wrap_new_node::<SvgTitleElement>(s, page, el, new_target),
+        SvgMPath => crate::node::wrap_new_node::<SvgMPathElement>(s, page, el, new_target),
         SvgImage => crate::node::wrap_new_node::<SvgImageElement>(s, page, el, new_target),
         SvgForeignObject => crate::node::wrap_new_node::<SvgForeignObjectElement>(s, page, el, new_target),
         SvgUse => crate::node::wrap_new_node::<SvgUseElement>(s, page, el, new_target),
@@ -2228,6 +2238,7 @@ simple_class!(HtmlLinkElement, "HTMLLinkElement", HtmlElement, |def| {
     reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "integrity", "integrity");
     reflect_str!(def, "imageSrcset", "imagesrcset");
     reflect_str!(def, "imageSizes", "imagesizes");
@@ -2287,6 +2298,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     reflect_str!(def, "type", "type");
     reflect_str!(def, "charset", "charset");
     reflect_cors!(def, "crossOrigin", "crossorigin");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "integrity", "integrity");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "event", "event");
@@ -2470,6 +2482,7 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
     reflect_str!(def, "srcset", "srcset");
     reflect_str!(def, "sizes", "sizes");
     reflect_cors!(def, "crossOrigin", "crossorigin");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "useMap", "usemap");
     reflect_enum!(def, "loading", "loading", LOADING);
     reflect_enum!(def, "decoding", "decoding", DECODING);
@@ -4041,6 +4054,7 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
     reflect_bool!(def, "defaultMuted", "muted");
     reflect_bool!(def, "disableRemotePlayback", "disableremoteplayback");
     reflect_cors!(def, "crossOrigin", "crossorigin");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_enum!(def, "loading", "loading", LOADING);
     reflect_tokens!(def, "controlsList", "controlslist");
     def.accessor(
@@ -4667,21 +4681,34 @@ simple_class!(SvgGraphicsElement, "SVGGraphicsElement", SvgElement, |def| {
 simple_class!(SvgGElement, "SVGGElement", SvgGraphicsElement);
 simple_class!(SvgDefsElement, "SVGDefsElement", SvgGraphicsElement);
 simple_class!(SvgSwitchElement, "SVGSwitchElement", SvgGraphicsElement);
-// SVG 2: `<desc>` and `<metadata>` have their own interfaces, plain SVGElements (not graphics).
+// SVG 2 `<desc>`, `<metadata>`, `<title>`, `<mpath>` interfaces.
 simple_class!(SvgDescElement, "SVGDescElement", SvgElement);
+simple_class!(SvgTitleElement, "SVGTitleElement", SvgElement);
+simple_class!(SvgMPathElement, "SVGMPathElement", SvgElement, |def| {
+    svg_href(def);
+});
 // `SVGScriptElement`: `href` (an SVGAnimatedString whose `baseVal` setter is a Trusted Types sink, see `SvgAnimatedString`),
-// `type` (a reflected string) and `async` (Chrome's SVGScriptElement has these three; no `defer`, no `crossOrigin`).
+// `type` (a reflected string), `async`, `crossOrigin`, and `referrerPolicy`.
 simple_class!(SvgScriptElement, "SVGScriptElement", SvgElement, |def| {
     svg_href(def);
     reflect_str!(def, "type", "type");
     script_async(def);
+    reflect_cors!(def, "crossOrigin", "crossorigin");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
 });
-// SVG 2 `<style>`: `type`, `media` and `title` as reflected strings (a missing one is ""), and its sheet
-// (LinkStyle), as HTMLStyleElement's.
+// SVG 2 `<style>`: `type`, `media`, `title`, `disabled`, and its sheet (LinkStyle).
 simple_class!(SvgStyleElement, "SVGStyleElement", SvgElement, |def| {
     reflect_str!(def, "type", "type");
     reflect_str!(def, "media", "media");
     reflect_str!(def, "title", "title");
+    def.accessor(
+        "disabled",
+        |s, n| Ok(s.boolean(crate::css::current_sheet_disabled(n.page(), n.id))),
+        |_s, n, v| {
+            crate::css::set_current_sheet_disabled(n.page(), n.id, v.to_bool());
+            Ok(())
+        },
+    );
     def.getter("sheet", crate::css::element_sheet);
 });
 simple_class!(SvgMetadataElement, "SVGMetadataElement", SvgElement);
@@ -4728,6 +4755,10 @@ fn svg_rect_check<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, enclosure: bool)
 }
 simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
     svg_fit_to_view_box(def);
+    def.pure_method("getElementById", 1, |s, n, a| {
+        let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
+        node_value(s, n.page(), r)
+    });
     def.method("createSVGRect", 0, |s, _n, _a| collections::detached_rect(s));
     // Hit-testing of graphics against a rectangle in the user space of this element (SVG 1.1).
     def.method("getIntersectionList", 2, |s, n, a| svg_rect_list(s, n, a, false));
@@ -5058,6 +5089,7 @@ simple_class!(SvgImageElement, "SVGImageElement", SvgGraphicsElement, |def| {
     svg_aspect_ratio(def);
     svg_href(def);
     reflect_cors!(def, "crossOrigin", "crossorigin");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     // As HTMLImageElement's, for the request of its href (SVG 2 / HTML image decode).
     def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));
@@ -5143,12 +5175,8 @@ simple_class!(SvgTextContentElement, "SVGTextContentElement", SvgGraphicsElement
         Ok(s.number(layout.chars[i].rotate))
     });
     // `SVGPoint` (or any object with `x` and `y`): the character whose glyph cell holds it, -1 for none.
-    def.method("getCharNumAtPosition", 1, |s, n, a| {
-        a.require(1, "SVGTextContentElement.getCharNumAtPosition")?;
-        let Some(point) = a.get(0).as_object() else {
-            return Err(JsError::Type("Failed to execute 'getCharNumAtPosition' on 'SVGTextContentElement': parameter 1 is not of type 'SVGPoint'.".into()));
-        };
-        let (x, y) = (point.get_atom("x")?.to_number()?, point.get_atom("y")?.to_number()?);
+    def.method("getCharNumAtPosition", 0, |s, n, a| {
+        let Some((x, y)) = dom_point_init(a.get(0))? else { return Ok(s.number(-1.0)) };
         let (layout, range) = svg_text_range(n);
         Ok(s.number(f64::from(layout.char_at(range.0, range.1, x, y))))
     });
@@ -5297,6 +5325,10 @@ simple_class!(SvgMaskElement, "SVGMaskElement", SvgElement, |def| {
 });
 simple_class!(SvgPatternElement, "SVGPatternElement", SvgElement, |def| {
     svg_fit_to_view_box(def);
+    def.pure_method("getElementById", 1, |s, n, a| {
+        let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
+        node_value(s, n.page(), r)
+    });
     svg_href(def);
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_327)?.value()));
@@ -5343,6 +5375,10 @@ simple_class!(SvgFilterElement, "SVGFilterElement", SvgElement, |def| {
 });
 simple_class!(SvgMarkerElement, "SVGMarkerElement", SvgElement, |def| {
     svg_fit_to_view_box(def);
+    def.pure_method("getElementById", 1, |s, n, a| {
+        let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
+        node_value(s, n.page(), r)
+    });
     def.getter("refX", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_366)?.value()));
     def.getter("refY", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_369)?.value()));
     def.getter("markerWidth", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_372)?.value()));
@@ -5859,6 +5895,7 @@ pub(crate) fn create_event<'s>(s: &Scope<'s>, page: &Rc<PageDom>, iface: &str) -
         "textevent" => EventInterface::TextEvent,
         "errorevent" => EventInterface::ErrorEvent,
         "popstateevent" => EventInterface::PopStateEvent,
+        "timeevent" | "timeevents" => EventInterface::TimeEvent,
         _ => return Err(JsError::dom("NotSupportedError", format!("The provided event type ('{iface}') is invalid."))),
     };
     let core = EventCore::new(page, i, "", false, false, false);
@@ -6639,6 +6676,8 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<SvgSwitchElement>();
     engine.register::<SvgDescElement>();
     engine.register::<SvgMetadataElement>();
+    engine.register::<SvgTitleElement>();
+    engine.register::<SvgMPathElement>();
     engine.register::<SvgSvgElement>();
     engine.register::<SvgSymbolElement>();
     engine.register::<SvgViewElement>();

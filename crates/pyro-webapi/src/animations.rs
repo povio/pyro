@@ -48,6 +48,7 @@ where
         "AnimationPlaybackEvent",
         "CSSAnimation",
         "CSSTransition",
+        "ShadowAnimation",
         "ScrollTimeline",
         "ViewTimeline",
         "TimelineTrigger",
