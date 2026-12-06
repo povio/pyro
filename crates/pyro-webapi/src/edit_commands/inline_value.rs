@@ -829,11 +829,7 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
     super::note_host_edited(page, host);
     if changed {
         let data = if kind == Kind::Family { value } else { &fmt.css };
-        if rewrite_runs && kind == Kind::Background {
-            editing::input_event(page, host, "input", "", None, false);
-        } else {
-            editing::input_event(page, host, "input", fmt.input_type(), (!fmt.hashless).then_some(data), false);
-        }
+        editing::input_event(page, host, "input", fmt.input_type(), (!fmt.hashless).then_some(data), false);
     }
     true
 }
@@ -911,19 +907,9 @@ pub(super) fn change_selected_script(
             if !remove && selected_script(page, &dom, text, host) != Some(tag) {
                 let Ok(doc) = dom.node_document(text) else { return };
                 let Ok(Some(parent)) = dom.parent_element(text) else { return };
-                let css = dom.document_data(doc).is_ok_and(|d| d.style_with_css);
-                let reuse = css && parent != host && editing::local(&dom, parent) == "span" && dom.child_count(parent).ok() == Some(1);
-                let el = if reuse { parent } else {
-                    let Ok(el) = dom.create_element(doc, if css { "span" } else { tag }) else { return };
-                    let _ = dom.insert_before(parent, el, Some(text));
-                    let _ = dom.append_child(el, text);
-                    el
-                };
-                if css {
-                    let mut style = DeclarationBlock::parse(dom.get_attribute(el, "style").ok().flatten().unwrap_or(""));
-                    style.set("vertical-align", if tag == "sup" { "super" } else { "sub" }, false);
-                    let _ = dom.set_attribute(el, "style", &style.css_text());
-                }
+                let Ok(el) = dom.create_element(doc, tag) else { return };
+                let _ = dom.insert_before(parent, el, Some(text));
+                let _ = dom.append_child(el, text);
             }
         }
         drop(dom);
@@ -1025,6 +1011,7 @@ pub(crate) fn format_typed(
     }
     let typed = if end.1 > units { dom.split_text(end.0, end.1 - units).ok()? } else { end.0 };
     let mut value_wrapper = None;
+    let has_size = pending.values.iter().any(|fmt| fmt.kind == Kind::Size);
     for fmt in &pending.values {
         if fmt.kind == Kind::Background && pyro_dom::color_well::is_fully_transparent(&fmt.css) {
             clear_highlight(page, dom, typed);
@@ -1054,7 +1041,7 @@ pub(crate) fn format_typed(
             continue;
         }
         let doc = dom.node_document(typed).ok()?;
-        let css = !enabled || dom.document_data(doc).ok()?.style_with_css;
+        let css = !enabled || (!matches!(tag, "sub" | "sup") && dom.document_data(doc).ok()?.style_with_css);
         if css && enabled {
             if let Some(span) = value_wrapper.filter(|&el| editing::local(dom, el) == "span"
                 && dom.parent_element(typed).ok().flatten() == Some(el)) {
@@ -1069,9 +1056,14 @@ pub(crate) fn format_typed(
             let value = if enabled { value } else if property == "vertical-align" { "baseline" } else { "normal" };
             dom.set_attribute(wrapper, "style", &format!("{property}: {value};")).ok()?;
         }
-        let parent = dom.parent_element(typed).ok()??;
-        dom.insert_before(parent, wrapper, Some(typed)).ok()?;
-        dom.append_child(wrapper, typed).ok()?;
+        let target = if !css && has_size && matches!(tag, "sub" | "sup") {
+            value_wrapper.filter(|&w| dom.parent_element(typed).ok().flatten() == Some(w)).unwrap_or(typed)
+        } else {
+            typed
+        };
+        let parent = dom.parent_element(target).ok()??;
+        dom.insert_before(parent, wrapper, Some(target)).ok()?;
+        dom.append_child(wrapper, target).ok()?;
     }
     *slot = None;
     Some((typed, units))

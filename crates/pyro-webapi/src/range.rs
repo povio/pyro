@@ -1090,9 +1090,12 @@ fn focus_nested_selection_host(page: &Rc<PageDom>, anchor: Point, focus: Point) 
     let dom = page.dom.borrow();
     let Some(inner) = editing::editing_host(&dom, anchor.0) else { return };
     if editing::editing_host(&dom, focus.0) != Some(inner) || editing::plaintext_at(&dom, inner) { return; }
-    if let Some(active) = dom.focused(page.document()).ok().flatten() {
-        let Some(outer) = editing::editing_host(&dom, active) else { return };
-        if inner == outer || !dom.contains(outer, inner).unwrap_or(false) { return; }
+    if dom.focused(page.document()).ok().flatten().is_some_and(|active| {
+        active == inner
+            || editing::editing_host(&dom, active) == Some(inner)
+            || editing::is_text_entry_control(&dom, active)
+    }) {
+        return;
     }
     drop(dom);
     crate::input::focus_element(page, inner);
