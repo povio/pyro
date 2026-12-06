@@ -2238,7 +2238,6 @@ simple_class!(HtmlLinkElement, "HTMLLinkElement", HtmlElement, |def| {
     reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
-    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "integrity", "integrity");
     reflect_str!(def, "imageSrcset", "imagesrcset");
     reflect_str!(def, "imageSizes", "imagesizes");
@@ -2298,7 +2297,6 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     reflect_str!(def, "type", "type");
     reflect_str!(def, "charset", "charset");
     reflect_cors!(def, "crossOrigin", "crossorigin");
-    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "integrity", "integrity");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "event", "event");
@@ -2482,7 +2480,6 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
     reflect_str!(def, "srcset", "srcset");
     reflect_str!(def, "sizes", "sizes");
     reflect_cors!(def, "crossOrigin", "crossorigin");
-    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "useMap", "usemap");
     reflect_enum!(def, "loading", "loading", LOADING);
     reflect_enum!(def, "decoding", "decoding", DECODING);
@@ -4054,7 +4051,6 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
     reflect_bool!(def, "defaultMuted", "muted");
     reflect_bool!(def, "disableRemotePlayback", "disableremoteplayback");
     reflect_cors!(def, "crossOrigin", "crossorigin");
-    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_enum!(def, "loading", "loading", LOADING);
     reflect_tokens!(def, "controlsList", "controlslist");
     def.accessor(
@@ -5325,10 +5321,6 @@ simple_class!(SvgMaskElement, "SVGMaskElement", SvgElement, |def| {
 });
 simple_class!(SvgPatternElement, "SVGPatternElement", SvgElement, |def| {
     svg_fit_to_view_box(def);
-    def.pure_method("getElementById", 1, |s, n, a| {
-        let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
-        node_value(s, n.page(), r)
-    });
     svg_href(def);
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_327)?.value()));
@@ -5375,10 +5367,6 @@ simple_class!(SvgFilterElement, "SVGFilterElement", SvgElement, |def| {
 });
 simple_class!(SvgMarkerElement, "SVGMarkerElement", SvgElement, |def| {
     svg_fit_to_view_box(def);
-    def.pure_method("getElementById", 1, |s, n, a| {
-        let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
-        node_value(s, n.page(), r)
-    });
     def.getter("refX", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_366)?.value()));
     def.getter("refY", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_369)?.value()));
     def.getter("markerWidth", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_372)?.value()));
