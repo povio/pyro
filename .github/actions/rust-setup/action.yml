@@ -1,8 +1,8 @@
 name: Rust setup
 description: >-
   Installs the pinned Rust toolchain from rust-toolchain.toml (plus optional targets/components),
-  restores the Cargo registry cache via Swatinem/rust-cache, and optionally starts an isolated
-  sccache server backed by the GitHub Actions cache.
+  restores the Cargo registry cache via Swatinem/rust-cache, and optionally configures either
+  Forge (Rust codegen backend + content-addressed store) or an isolated sccache server.
 
 inputs:
   cache-key:
@@ -13,9 +13,25 @@ inputs:
     required: false
     default: 'false'
   sccache:
-    description: Whether to configure sccache ('true' or 'false')
+    description: Whether to configure sccache ('true' or 'false'; ignored when forge is 'true')
     required: false
     default: 'true'
+  forge:
+    description: Whether to install and configure Forge ('true' or 'false')
+    required: false
+    default: 'false'
+  forge-version:
+    description: Pinned Forge release tag (e.g. v0.1.3) when forge is 'true'
+    required: false
+    default: 'v0.1.3'
+  forge-install-ref:
+    description: Immutable commit SHA of 0xtlt/forge for install.sh when forge is 'true'
+    required: false
+    default: '3b644fe08c9dd26981d297d13a7eb77c783053ec'
+  forge-install-sha256:
+    description: Expected SHA-256 of install.sh at forge-install-ref
+    required: false
+    default: '85ff2be2865b48b39a25f59cb4f11563ea8026d675e0d4d09270025aef4a3fc3'
   target:
     description: Optional Rust target triple to install via rustup target add
     required: false
@@ -33,6 +49,7 @@ runs:
       env:
         RUST_TARGET: ${{ inputs.target }}
         COMPONENTS: ${{ inputs.components }}
+        USE_FORGE: ${{ inputs.forge }}
       run: |
         set -euo pipefail
         channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
@@ -41,6 +58,9 @@ runs:
           exit 1
         fi
         rustup toolchain install "$channel" --profile minimal --no-self-update
+        if [ "$USE_FORGE" = "true" ]; then
+          rustup component add --toolchain "$channel" llvm-tools
+        fi
         if [ -n "$COMPONENTS" ]; then
           read -r -a comps <<< "$COMPONENTS"
           rustup component add --toolchain "$channel" "${comps[@]}"
@@ -49,7 +69,7 @@ runs:
           rustup target add --toolchain "$channel" "$RUST_TARGET"
         fi
     # Registry/git downloads only: target archives are large and do not retain workspace/path crates.
-    # sccache covers compiler objects, including vendored path dependencies.
+    # sccache or Forge's store covers compiler objects, including vendored path dependencies.
     # cache-bin: false avoids deleting rustup from ~/.cargo/bin on self-hosted runners.
     - uses: Swatinem/rust-cache@v2
       if: runner.environment != 'self-hosted'
@@ -58,8 +78,84 @@ runs:
         cache-targets: false
         cache-bin: false
         save-if: ${{ inputs.save-cache }}
+    - name: Install and configure Forge
+      if: inputs.forge == 'true'
+      shell: bash
+      env:
+        FORGE_VERSION: ${{ inputs.forge-version }}
+        FORGE_INSTALL_REF: ${{ inputs.forge-install-ref }}
+        FORGE_INSTALL_SHA256: ${{ inputs.forge-install-sha256 }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ENV_KIND: ${{ runner.environment }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_ENV_KIND" = "self-hosted" ] && [ "$RUNNER_OS_NAME" = "macOS" ]; then
+          forge_home="$HOME/Library/Caches/pyro-forge"
+          mkdir -p "$forge_home"
+        elif [ "$RUNNER_ENV_KIND" != "self-hosted" ] && [ "$RUNNER_OS_NAME" = "Linux" ] && mountpoint -q /mnt; then
+          # Hosted Linux runners symlink target -> /mnt/pyro-target; keep Forge on /mnt too
+          # so store + native-cache stay off / and share the filesystem for reflinks/hardlinks.
+          forge_home="/mnt/pyro-forge"
+          sudo mkdir -p "$forge_home"
+          sudo chown "$(id -u):$(id -g)" "$forge_home"
+        else
+          forge_home="$HOME/.forge"
+          mkdir -p "$forge_home"
+        fi
+
+        # Serialize first-time installation / upgrades across concurrent runner registrations sharing $HOME.
+        # Uses kernel-released flock so cancellation (SIGTERM) or crash (SIGKILL) never leaves a stale lock.
+        python3 - "$forge_home" "$FORGE_VERSION" "$FORGE_INSTALL_REF" "$FORGE_INSTALL_SHA256" <<'PY'
+        import fcntl, hashlib, os, subprocess, sys, tempfile
+
+        forge_home, version, ref, expected_sha = sys.argv[1:5]
+        lock_path = os.path.join(forge_home, ".install.lock")
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            forge_bin = os.path.join(forge_home, "bin", "forge")
+            installed = ""
+            if os.path.isfile(forge_bin) and os.access(forge_bin, os.X_OK):
+                res = subprocess.run([forge_bin, "--forge-version"], capture_output=True, text=True)
+                if res.returncode == 0 and res.stdout:
+                    installed = res.stdout.splitlines()[0]
+            if not installed.startswith(f"forge {version} "):
+                url = f"https://raw.githubusercontent.com/0xtlt/forge/{ref}/install.sh"
+                with tempfile.NamedTemporaryFile(prefix="forge-install-", suffix=".sh", delete=False) as tf:
+                    script_path = tf.name
+                try:
+                    subprocess.run(
+                        [
+                            "curl", "--proto", "=https", "--tlsv1.2", "-fsSL",
+                            "--retry", "3", "--connect-timeout", "15", "--max-time", "60",
+                            "-o", script_path, url,
+                        ],
+                        check=True,
+                    )
+                    with open(script_path, "rb") as sf:
+                        actual_sha = hashlib.sha256(sf.read()).hexdigest()
+                    if actual_sha != expected_sha:
+                        raise SystemExit(
+                            f"Forge install.sh SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+                        )
+                    env = os.environ.copy()
+                    env["FORGE_HOME"] = forge_home
+                    subprocess.run(["sh", script_path, "--version", version], env=env, check=True)
+                finally:
+                    try:
+                        os.unlink(script_path)
+                    except OSError:
+                        pass
+        PY
+
+        if [ "$RUNNER_ENV_KIND" = "self-hosted" ]; then
+          FORGE_HOME="$forge_home" "$forge_home/bin/forge" store gc --max-size 20G || true
+        fi
+
+        echo "FORGE_HOME=$forge_home" >> "$GITHUB_ENV"
+        echo "$forge_home/bin" >> "$GITHUB_PATH"
+        PATH="$forge_home/bin:$PATH" FORGE_HOME="$forge_home" "$forge_home/bin/forge" doctor
     - name: Isolate and configure the macOS sccache server
-      if: inputs.sccache == 'true' && runner.os == 'macOS'
+      if: inputs.sccache == 'true' && inputs.forge != 'true' && runner.os == 'macOS'
       shell: bash
       run: |
         socket_dir=$(mktemp -d "$RUNNER_TEMP/sccache.XXXXXX")
@@ -70,6 +166,6 @@ runs:
           echo "SCCACHE_IDLE_TIMEOUT=300"
         } >> "$GITHUB_ENV"
     - uses: mozilla-actions/sccache-action@v0.0.9
-      if: inputs.sccache == 'true'
+      if: inputs.sccache == 'true' && inputs.forge != 'true'
       with:
         disable_annotations: ${{ runner.os == 'macOS' && 'true' || 'false' }}
