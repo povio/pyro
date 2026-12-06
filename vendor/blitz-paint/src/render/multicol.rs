@@ -328,11 +328,18 @@ impl ElementCx<'_, '_> {
                         }
                         has_in_flow && !any_straddles
                     };
+                let skip_table_box = !style.writing_mode.is_vertical()
+                    && node.element_data().is_some_and(|el| {
+                        matches!(&el.special_data, blitz_dom::node::SpecialElementData::TableRoot(table)
+                            if table.grid_box.borrow().is_some_and(|(gtop, gheight)| {
+                                !(top + gtop < at - 0.01 && top + gtop + gheight - layout.border.bottom > at + 0.01)
+                            }))
+                    });
                 let mut taller = layout;
                 taller.size.height += free;
                 let box_transform = transform.pre_translate(at_box * self.scale);
                 let cx = self.context.element_cx(node, taller, box_transform, None);
-                if !skip_grid_box {
+                if !skip_grid_box && !skip_table_box {
                     cx.draw_background(scene);
                     cx.draw_border(scene);
                 }

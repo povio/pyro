@@ -2302,7 +2302,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
 
         let wrapper_clip = self.column_range.get().filter(|(container, _, _, _, _)| {
-            self.dom.get_node(*container).and_then(|node| node.columns_with_axes()).is_some_and(|(columns, _)| columns.run_wrappers.contains(&node.id))
+            let tree = self.dom.as_ref().tree();
+            let vertical_rtl = tree[*container].vertical_column_fragments().map(|(_, rtl)| rtl);
+            tree[*container]
+                .columns_with_axes()
+                .is_some_and(|(columns, _)| is_column_range_wrapper(tree, columns, node.id, vertical_rtl))
         });
         if let Some((_, _, _, transform, rect)) = wrapper_clip {
             scene.push_clip_layer(Fill::NonZero, transform, &rect);
@@ -8350,8 +8354,12 @@ impl ElementCx<'_, '_> {
         // in another column is left to it.
         if let Some((container, start, end, transform, outer_range)) = self.context.column_range.get()
             && let Some((columns, axes)) = self.context.dom.get_node(container).and_then(|host| host.columns_with_axes())
-            && (container == self.node.id || columns.run_wrappers.contains(&self.node.id))
-            && !columns.run_wrappers.contains(&child_id)
+            && {
+                let tree = self.context.dom.as_ref().tree();
+                let vertical_rtl = tree[container].vertical_column_fragments().map(|(_, rtl)| rtl);
+                (container == self.node.id || is_column_range_wrapper(tree, columns, self.node.id, vertical_rtl))
+                    && !is_column_range_wrapper(tree, columns, child_id, vertical_rtl)
+            }
         {
             // (A positioned inline box listed in the paint tree paints its lines from the entries
             // its root recorded, each clipped to its column (`inline_pass_entries`): once, not
@@ -8400,10 +8408,18 @@ impl ElementCx<'_, '_> {
                         .vertical_column_fragments()
                         .map(|(_, rtl)| rtl);
                     let vertical = vertical_rtl.is_some();
+                    let frag_start = if !vertical && start.is_finite() && matches!(share, ColumnShare::Cut) {
+                        let tree = self.context.dom.as_ref().tree();
+                        static_top_in_container(tree, container, child_id, false)
+                            .and_then(|child_top| bfc_float_resume_start(tree, container, child_id, child_top, start, end))
+                            .unwrap_or(start)
+                    } else {
+                        start
+                    };
                     if subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true, vertical_rtl) {
                         self.context.post_frag_clip.borrow_mut().push((
                             container,
-                            start,
+                            frag_start,
                             end,
                             matches!(share, ColumnShare::Inside),
                             self.context.column_block_offset.get(),
@@ -8422,6 +8438,11 @@ impl ElementCx<'_, '_> {
                             let mut logical = device_axes.inverse().transform_rect_bbox(range);
                             logical.y0 = -1e9;
                             device_axes.transform_rect_bbox(logical)
+                        }
+                        ColumnShare::Cut if frag_start > start + 0.5 => {
+                            let mut r = range;
+                            r.y0 = r.y0.max(frag_start as f64 * self.scale);
+                            r
                         }
                         _ => range,
                     };
@@ -8454,15 +8475,23 @@ impl ElementCx<'_, '_> {
                                     .map(|f| f.height)
                                     .fold(frag.height, f32::max)
                             };
+                            let is_monolithic = tree[child_id].primary_styles().is_some_and(|s| {
+                                s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
+                            });
                             if !vertical
                                 && start.is_finite()
                                 && (child_border_end - start).abs() <= 0.5
-                                && let Some(prev) = columns.fragments.iter().find(|f| !f.spanner && (f.end - start).abs() < 0.01)
                             {
-                                let prev_col_bottom = prev.top + row_height_of(prev) - prev.offset.y;
-                                if prev_col_bottom > start + 0.5 && child_overflow_end <= prev_col_bottom + 0.01 {
+                                if is_monolithic {
                                     self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                                     return;
+                                }
+                                if let Some(prev) = columns.fragments.iter().find(|f| !f.spanner && (f.end - start).abs() < 0.01) {
+                                    let prev_col_bottom = prev.top + row_height_of(prev) - prev.offset.y;
+                                    if prev_col_bottom > start + 0.5 && child_overflow_end <= prev_col_bottom + 0.01 {
+                                        self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
+                                        return;
+                                    }
                                 }
                             }
                             if !vertical
@@ -8480,9 +8509,6 @@ impl ElementCx<'_, '_> {
                                 && (child_border_end - end).abs() <= 0.5
                                 && child_overflow_end > end + 0.01
                             {
-                                let is_monolithic = tree[child_id].primary_styles().is_some_and(|s| {
-                                    s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
-                                });
                                 if is_monolithic {
                                     extend_block_end(&mut range, 1e9);
                                 } else if !vertical
@@ -11336,6 +11362,106 @@ pub(super) fn subtree_has_post_frag_offset(
         }
     }
     false
+}
+
+/// pyro: whether `id` is a column-range wrapper (`run_wrappers` or a non-clipping
+/// `is_split_inline` wrapper without post-fragmentation offsets) whose children are filtered
+/// individually by `column_share`.
+fn is_column_range_wrapper(
+    tree: &blitz_dom::NodeTree,
+    columns: &blitz_dom::ColumnFragments,
+    id: NodeId,
+    vertical_rtl: Option<bool>,
+) -> bool {
+    if columns.run_wrappers.contains(&id) {
+        return true;
+    }
+    let node = &tree[id];
+    if !node.is_split_inline() {
+        return false;
+    }
+    let visible_box = node.primary_styles().is_some_and(|s| {
+        let b = s.get_box();
+        matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+            && matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+            && !b.used_containment().contains(style::values::specified::box_::Contain::PAINT)
+    });
+    visible_box && !subtree_has_post_frag_offset(tree, id, true, vertical_rtl)
+}
+
+/// pyro: when a fragmented in-flow BFC (`flow-root` or clipping box) has no in-flow child
+/// covering `start` and resumes after a sibling float occupying `[start..resume_y]` in the
+/// column `[start, end]`, its fragment in this column starts at `resume_y` (CSS Break 3).
+fn bfc_float_resume_start(
+    tree: &blitz_dom::NodeTree,
+    container: NodeId,
+    child_id: NodeId,
+    child_top: f32,
+    start: f32,
+    end: f32,
+) -> Option<f32> {
+    let child = &tree[child_id];
+    if child.is_out_of_flow() || child_top >= start - 0.5 {
+        return None;
+    }
+    let is_bfc = child.primary_styles().is_some_and(|s| {
+        let d = s.clone_display();
+        let b = s.get_box();
+        matches!(d.inside(), style::values::specified::box_::DisplayInside::FlowRoot)
+            || !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+            || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+            || b.used_containment().intersects(
+                style::values::specified::box_::Contain::LAYOUT | style::values::specified::box_::Contain::PAINT,
+            )
+    });
+    if !is_bfc {
+        return None;
+    }
+    let kids = child.layout_children.borrow();
+    let kids = kids.as_deref()?;
+    let mut resume_y: Option<f32> = None;
+    for &kid_id in kids {
+        let kid = &tree[kid_id];
+        if kid.is_out_of_flow() {
+            continue;
+        }
+        let kl = kid.final_layout();
+        let k_top = child_top + kl.location.y;
+        let k_bot = k_top + kl.size.height;
+        if k_top < start - 0.5 && k_bot > start + 0.5 {
+            return None;
+        }
+        if k_top >= start - 0.5 && k_bot > start + 0.5 {
+            resume_y = Some(resume_y.map_or(k_top, |r| r.min(k_top)));
+        }
+    }
+    let resume_y = resume_y.filter(|&r| r > start + 0.5 && r < end)?;
+    let c_left = child.final_layout().location.x;
+    let c_right = c_left + child.final_layout().size.width;
+    let has_blocking_float = tree[container].paint_children.borrow().as_deref().is_some_and(|siblings| {
+        siblings.iter().any(|&sid| {
+            let s = &tree[sid];
+            if sid == child_id
+                || s.is_out_of_flow()
+                || s.primary_styles().is_none_or(|st| st.clone_float() == style::computed_values::float::T::None)
+            {
+                return false;
+            }
+            let Some(f_top) = static_top_in_container(tree, container, sid, false) else {
+                return false;
+            };
+            let sl = s.final_layout();
+            let f_bot = f_top + sl.size.height;
+            let f_left = sl.location.x;
+            let f_right = f_left + sl.size.width;
+            f_left < c_right - 0.5
+                && f_right > c_left + 0.5
+                && f_top >= start - 0.5
+                && f_top < resume_y - 0.5
+                && f_bot >= resume_y - 0.5
+        })
+    });
+    has_blocking_float.then_some(resume_y)
 }
 
 /// pyro: static strip block-axis `(min_top, max_bottom)` of out-of-flow descendants in
