@@ -12,7 +12,7 @@ image = { version = "0.25", default-features = false, features = ["gif"] }
 png = "0.18"
 libjpeg-turbo-rs = "0.9.0"
 moxcms = "0.8"
-jxl-oxide = { version = "0.12.6", default-features = false, features = ["moxcms"] }
+jxl = { version = "0.8.0", features = ["brotli"] }
 imagesize = "0.14"
 linebender_resource_handle = "0.1.1"
 miniz_oxide = "0.8"
