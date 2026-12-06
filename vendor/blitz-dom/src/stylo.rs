@@ -687,7 +687,6 @@ impl crate::document::BaseDocument {
         }
         let base = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)?;
         let node = self.nodes.get(node_id)?;
-        let primary = node.primary_styles()?;
         if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
             let (anim, trans) = node
                 .element_data()
@@ -695,6 +694,9 @@ impl crate::document::BaseDocument {
             if anim.is_none() && trans.is_none() {
                 return Some(base);
             }
+            let Some(primary) = node.primary_styles() else {
+                return Some(base);
+            };
             return self
                 .cascade_pseudo_effects(node, pseudo, &primary, Some(&base), anim.as_ref(), trans.as_ref())
                 .or(Some(base));
@@ -709,6 +711,9 @@ impl crate::document::BaseDocument {
             _ => None,
         };
         let Some(block) = sampled else {
+            return Some(base);
+        };
+        let Some(primary) = node.primary_styles() else {
             return Some(base);
         };
         self.animated_pseudo_style(node, pseudo, &primary, Some(&base), block)
@@ -1626,7 +1631,8 @@ impl selectors::Element for BlitzNode<'_> {
                                     break;
                                 }
                             }
-                            cur = TNode::traversal_parent(&node).and_then(|p| p.as_element());
+                            cur = selectors::Element::parent_element(&node)
+                                .or_else(|| selectors::Element::containing_shadow_host(&node));
                         }
                         level = Some((base + offset).min(9));
                     }

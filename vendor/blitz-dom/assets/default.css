@@ -821,15 +821,10 @@ legend:where(select optgroup > legend) {
     display: none;
 }
 
-/* pyro: base-appearance overrides for optgroup / legend / listbox optgroup option;
+/* pyro: base-appearance overrides for optgroup / legend / optgroup option / listbox;
    placed after the generic rules above so they win on equal specificity. */
 @appearance-base {
-    optgroup {
-        font-weight: inherit;
-    }
-
     optgroup::-servo-text-control-inner-container {
-        font-weight: bolder;
         padding-block: 0;
         padding-inline: 0.5em;
         min-block-size: 1lh;
@@ -837,9 +832,12 @@ legend:where(select optgroup > legend) {
 
     optgroup legend {
         display: block;
-        font-weight: bolder;
         padding-inline: 0.5em;
         min-block-size: 1lh;
+    }
+
+    optgroup option {
+        font-weight: normal;
     }
 
     select[multiple] optgroup option,

@@ -321,7 +321,8 @@ impl<'a, C: CxSource<'a>> SNode<'a, C> {
             if e.attrs.iter().any(|a| &*a.name.local == "headingreset") {
                 break;
             }
-            cur = TNode::traversal_parent(&node).and_then(|p| TNode::as_element(&p));
+            cur = selectors::Element::parent_element(&node)
+                .or_else(|| selectors::Element::containing_shadow_host(&node));
         }
         Some((base + offset).min(9))
     }

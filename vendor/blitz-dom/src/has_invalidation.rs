@@ -193,6 +193,7 @@ enum AttrKind {
     Id,
     Class,
     CustomStates,
+    Heading,
     Other,
 }
 
@@ -216,7 +217,7 @@ fn names_of(node: &Node, kind: AttrKind) -> SmallVec<[Atom; 4]> {
         AttrKind::Id => out.extend(el.id.clone()),
         AttrKind::Class => out.extend(el.classes.iter().cloned()),
         AttrKind::CustomStates => out.extend(pyro_custom_states(custom_states_attr(node)).map(Atom::from)),
-        AttrKind::Other => {}
+        AttrKind::Heading | AttrKind::Other => {}
     }
     out
 }
@@ -244,6 +245,8 @@ impl AttributeChange {
             AttrKind::Class
         } else if &*name.ns == PYRO_STATE_NS && &*name.local == "custom-states" {
             AttrKind::CustomStates
+        } else if name.ns == ns!() && matches!(&*name.local, "headingoffset" | "headingreset") {
+            AttrKind::Heading
         } else {
             AttrKind::Other
         };
@@ -262,7 +265,7 @@ impl AttributeChange {
             return None;
         }
         self.state ^= *node.element_state();
-        if self.kind != AttrKind::Other {
+        if !matches!(self.kind, AttrKind::Other | AttrKind::Heading) {
             let old = std::mem::take(&mut self.names);
             let new = names_of(node, self.kind);
             if old.len() + new.len() <= 64 {
@@ -339,6 +342,22 @@ impl BaseDocument {
         let Some(node) = self.nodes.get(node_id) else { return };
         let state = if self.relative_state_dependency(change.state) { change.state } else { ElementState::empty() };
         self.run_relative_invalidation(node, state, Some(&change));
+        if change.kind == AttrKind::Heading {
+            // pyro: `headingoffset` and `headingreset` change the effective `:heading()` level of
+            // descendant headings (`h1`..`h6`), so any `:has(:heading(...))` anchor above or before
+            // those descendants must also be invalidated.
+            let mut stack: SmallVec<[NodeId; 16]> = node.children.iter().copied().collect();
+            while let Some(child_id) = stack.pop() {
+                let Some(child) = self.nodes.get(child_id) else { continue };
+                if let Some(el) = child.element_data()
+                    && el.name.ns == ns!(html)
+                    && matches!(&*el.name.local, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                {
+                    self.run_relative_invalidation(child, ElementState::empty(), Some(&change));
+                }
+                stack.extend(child.children.iter().copied());
+            }
+        }
     }
 
     fn run_relative_invalidation(&self, node: &Node, state: ElementState, attr: Option<&AttributeChange>) {
@@ -352,10 +371,10 @@ impl BaseDocument {
         // matches the element as it did per its snapshot. That holds only
         // when the snapshot has what changed: an element never styled (in a
         // `display: none` subtree) has none (`snapshot_node_impl`), and
-        // Servo's snapshot keeps no custom states. Both would read as
-        // unchanged.
-        let comparable =
-            node.has_snapshot() && !attr.is_some_and(|attr| matches!(attr.kind, AttrKind::CustomStates));
+        // Servo's snapshot keeps neither custom states nor ancestor-dependent
+        // `:heading()` levels.
+        let comparable = node.has_snapshot()
+            && !attr.is_some_and(|attr| matches!(attr.kind, AttrKind::CustomStates | AttrKind::Heading));
         let invalidator = RelativeSelectorInvalidator {
             element: node,
             quirks_mode: self.stylist.quirks_mode(),
@@ -395,7 +414,7 @@ impl BaseDocument {
                         AttrKind::CustomStates => {
                             map.custom_state_affecting_selectors.get(AtomIdent::cast(name))
                         }
-                        AttrKind::Other => None,
+                        AttrKind::Other | AttrKind::Heading => None,
                     };
                     for dependency in deps.into_iter().flatten() {
                         collector.add_dependency(dependency, *element, scope);
