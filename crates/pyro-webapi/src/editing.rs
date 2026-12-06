@@ -793,7 +793,14 @@ fn delete_range_with_merging(
                 prune_empty_ancestors(dom, host, start_block, p);
             }
         }
-        if merge_blocks && start_block != end_block && dom.is_connected(end_block).unwrap_or(false) {
+        let merge_ok = merge_blocks
+            && start_block != end_block
+            && dom.is_connected(end_block).unwrap_or(false)
+            && !(matches!(local(dom, start_block).as_str(), "td" | "th")
+                && !dom.contains(start_block, end_block).unwrap_or(false))
+            && !(matches!(local(dom, end_block).as_str(), "td" | "th")
+                && !dom.contains(end_block, start_block).unwrap_or(false));
+        if merge_ok {
             if dom.contains(end_block, start_block).unwrap_or(false) {
                 // The end lies in an anonymous line of an ancestor block
                 // (possibly the editing host). Join that line to the start
@@ -814,9 +821,17 @@ fn delete_range_with_merging(
                     if dom.append_child(start_block, child).is_err() { break; }
                 }
             } else {
+                let before = dom.contains(start_block, end_block).unwrap_or(false).then(|| {
+                    let mut branch = end_block;
+                    while let Ok(Some(parent)) = dom.parent(branch) {
+                        if parent == start_block { break; }
+                        branch = parent;
+                    }
+                    branch
+                });
                 let kids: Vec<NodeId> = dom.children(end_block).map(|c| c.collect()).unwrap_or_default();
                 for k in kids {
-                    let _ = dom.append_child(start_block, k);
+                    let _ = dom.insert_before(start_block, k, before);
                 }
                 if let Ok(Some(p)) = dom.parent(end_block) {
                     let _ = dom.remove_child(p, end_block);
@@ -824,7 +839,7 @@ fn delete_range_with_merging(
                 }
             }
         }
-        if !merge_blocks && start_block != end_block && dom.is_connected(end_block).unwrap_or(false) {
+        if !merge_ok && start_block != end_block && dom.is_connected(end_block).unwrap_or(false) {
             prune_empty_ancestors(dom, host, start_block, end_block);
         }
     }

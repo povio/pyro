@@ -781,7 +781,11 @@ pub(crate) fn host_move(page: &Rc<PageDom>, host: NodeId, forward: bool, gran: G
         editing::set_selection(page, p, p);
         return;
     }
+    let was_collapsed = editing::selection(page).is_some_and(|(a, f)| a == f);
     if let Some((a, f)) = moved_selection(page, host, forward, gran, extend) {
+        if extend && was_collapsed && a != f && !crate::input::fire_simple(page, a.0, "selectstart", true, true) {
+            return;
+        }
         editing::set_selection(page, a, f);
     }
 }
@@ -1046,9 +1050,12 @@ fn run_op(page: &Rc<PageDom>, el: NodeId, op: Op) {
         // caret browsing only).
         (Op::Move(_, _, false), Target::Document) => {}
         (Op::Move(f, g, x), Target::Document) => {
-            if let Some((_, focus)) = editing::selection(page) {
-                if let Some(scope) = scope_of(page, focus.0) {
+            if let Some((sa, sf)) = editing::selection(page) {
+                if let Some(scope) = scope_of(page, sf.0) {
                     if let Some((a, p)) = moved_selection(page, scope, f, g, x) {
+                        if x && sa == sf && a != p && !crate::input::fire_simple(page, a.0, "selectstart", true, true) {
+                            return;
+                        }
                         editing::set_selection(page, a, p);
                     }
                 }
@@ -1554,7 +1561,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
         "insertunorderedlist" => toggle_list(page, host, "ul", "insertUnorderedList"),
         "formatblock" => {
             let tag = value.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
-            if !FORMAT_BLOCKS.contains(&tag.as_str()) {
+            if tag == "dl" || !FORMAT_BLOCKS.contains(&tag.as_str()) {
                 return false;
             }
             format_block(page, host, &tag);
@@ -2869,6 +2876,17 @@ fn format_query_endpoint(page: &PageDom, dom: &Dom, point: Point, host: NodeId) 
     previous.unwrap_or(point.0)
 }
 
+fn format_block_tag_at(dom: &Dom, mut node: NodeId, host: NodeId) -> Option<String> {
+    while node != host {
+        let tag = editing::local(dom, node);
+        if FORMAT_BLOCKS.contains(&tag.as_str()) && dom.element(node).is_ok_and(|el| el.is_html()) {
+            return Some(tag);
+        }
+        node = dom.parent(node).ok()??;
+    }
+    None
+}
+
 fn format_block_value(page: &PageDom) -> Option<String> {
     let (start, end) = editing::selection_range(page)?;
     let dom = page.dom.borrow();
@@ -2882,15 +2900,13 @@ fn format_block_value(page: &PageDom) -> Option<String> {
     } else {
         (format_query_endpoint(page, &dom, start, host), format_query_endpoint(page, &dom, end, host))
     };
-    let mut node = crate::range::common_ancestor(&dom, a, b).ok()?;
-    while node != host {
-        let tag = editing::local(&dom, node);
-        if FORMAT_BLOCKS.contains(&tag.as_str()) && dom.element(node).is_ok_and(|el| el.is_html()) {
-            return Some(tag);
+    if let Some(tag_a) = format_block_tag_at(&dom, a, host) {
+        if a == b || format_block_tag_at(&dom, b, host).as_deref() == Some(tag_a.as_str()) {
+            return Some(tag_a);
         }
-        node = dom.parent(node).ok()??;
     }
-    None
+    let node = crate::range::common_ancestor(&dom, a, b).ok()?;
+    format_block_tag_at(&dom, node, host)
 }
 
 /// A paragraph may be an explicit block or a contiguous run of inline
@@ -4103,6 +4119,32 @@ pub(crate) fn query_indeterm(page: &PageDom, command: &str) -> bool {
     if let Some(target) = alignment::value_for(&cmd) {
         let values = alignment::selected_values(page);
         return values.iter().any(|&v| v == target) && values.iter().any(|&v| v != target);
+    }
+    if matches!(cmd.as_str(), "insertorderedlist" | "insertunorderedlist") {
+        let tag = if cmd == "insertorderedlist" { "ol" } else { "ul" };
+        let Some((start, end)) = editing::selection_range(page) else { return false };
+        let dom = page.dom.borrow();
+        let Some(host) = editing::editing_host(&dom, start.0) else { return false };
+        if editing::editing_host(&dom, end.0) != Some(host) || start == end {
+            return false;
+        }
+        let mut leaves = inline_texts(page, &dom, host, start, end);
+        if leaves.is_empty() {
+            leaves.push(format_block_endpoint(&dom, start, host));
+            leaves.push(format_block_endpoint(&dom, end, host));
+        }
+        let (mut has_ol, mut has_ul, mut has_none) = (false, false, false);
+        for leaf in leaves {
+            match ancestor_named(&dom, leaf, host, &["ol", "ul"])
+                .map(|l| editing::local(&dom, l))
+                .as_deref()
+            {
+                Some("ol") => has_ol = true,
+                Some("ul") => has_ul = true,
+                _ => has_none = true,
+            }
+        }
+        return (has_ol && has_ul) || (tag == "ol" && has_ol && has_none) || (tag == "ul" && has_ul && has_none);
     }
     if format_of(&cmd).is_none() {
         return false;
