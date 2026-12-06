@@ -81,7 +81,7 @@ impl BaseDocument {
         }
         let NodeData::Text(data) = &node.data else {
             if let Some(layout) = node.element_data().and_then(|el| el.inline_layout_data.as_deref()) {
-                if !layout.text.is_empty() && !node.children.is_empty() {
+                if !layout.text.is_empty() {
                     let mut byte = 0usize;
                     let limit = offset.min(node.children.len());
                     for (i, &child_id) in node.children[..limit].iter().enumerate() {

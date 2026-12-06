@@ -1410,10 +1410,10 @@ impl LayoutPassState<'_> {
         };
         let out = run(self, inputs);
         let dom_id = dom_node_id(node_id);
-        let (border_x, padding_x, unbounded) = {
+        let (border_x, padding_x, min_border_h, max_border_h, unbounded) = {
             let Some(style) = self.nodes[dom_id].primary_styles() else { return out };
             use style::color::ColorSpace;
-            use style::values::computed::{BorderStyle, Color};
+            use style::values::computed::{BorderStyle, BoxSizing, CSSPixelLength, Color, MaxSize, Size};
             let b = style.get_border();
             let p = style.get_padding();
             let current = style.clone_color();
@@ -1424,6 +1424,23 @@ impl LayoutPassState<'_> {
             let bb = bw(b.border_bottom_width.0.to_f32_px(), b.border_bottom_style);
             let pl = p.padding_left.0.to_length().map_or(0.0, |l| l.px());
             let pr = p.padding_right.0.to_length().map_or(0.0, |l| l.px());
+            let pt = p.padding_top.0.to_length().map_or(0.0, |l| l.px());
+            let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| l.px());
+            let border_y = bt + bb;
+            let padding_y = pt + pb;
+            let pos = style.get_position();
+            let em = style.get_font().font_size.computed_size().px();
+            let min_h_val = match &pos.min_height {
+                Size::LengthPercentage(lp) => lp.0.resolve(CSSPixelLength::new(0.0)).px(),
+                _ => em,
+            };
+            let max_h_val = match &pos.max_height {
+                MaxSize::LengthPercentage(lp) => lp.0.resolve(CSSPixelLength::new(0.0)).px(),
+                _ => 3.0 * em,
+            };
+            let extra_y = if pos.box_sizing == BoxSizing::BorderBox { 0.0 } else { border_y + padding_y };
+            let min_border_h = (min_h_val + extra_y).max(border_y + padding_y);
+            let max_border_h = (max_h_val + extra_y).max(min_border_h);
             let to_srgb = |c: &Color| c.resolve_to_absolute(&current).to_color_space(ColorSpace::Srgb);
             let bg = to_srgb(&style.get_background().background_color);
             let bg_rgb = [
@@ -1455,7 +1472,7 @@ impl LayoutPassState<'_> {
                 && contrast_ok(br, &b.border_right_color)
                 && contrast_ok(bb, &b.border_bottom_color)
                 && contrast_ok(bl, &b.border_left_color);
-            (bl + br, pl + pr, unbounded)
+            (bl + br, pl + pr, min_border_h, max_border_h, unbounded)
         };
         let measure_inputs = taffy::LayoutInput {
             run_mode: taffy::RunMode::ComputeSize,
@@ -1476,17 +1493,16 @@ impl LayoutPassState<'_> {
         let min_border_w = fit_content_w + padding_x + border_x;
         let max_border_w = if unbounded { f32::INFINITY } else { 3.0 * fit_content_w + padding_x + border_x };
         let clamped_w = out.size.width.clamp(min_border_w, max_border_w);
-        if (clamped_w - out.size.width).abs() <= 0.01 {
+        let clamped_h = out.size.height.clamp(min_border_h, max_border_h);
+        if (clamped_w - out.size.width).abs() <= 0.01 && (clamped_h - out.size.height).abs() <= 0.01 {
             return out;
         }
         let mut clamped_inputs = inputs;
         clamped_inputs.sizing_mode = taffy::SizingMode::ContentSize;
         clamped_inputs.known_dimensions.width = Some(clamped_w);
         clamped_inputs.known_dimensions_are_definite.width = true;
-        if clamped_inputs.known_dimensions.height.is_none() {
-            clamped_inputs.known_dimensions.height = Some(out.size.height);
-            clamped_inputs.known_dimensions_are_definite.height = true;
-        }
+        clamped_inputs.known_dimensions.height = Some(clamped_h);
+        clamped_inputs.known_dimensions_are_definite.height = true;
         run(self, clamped_inputs)
     }
 
@@ -2085,7 +2101,7 @@ impl LayoutPassState<'_> {
             }
         };
         // pyro: an editing host with no content keeps one line (Chromium's `HasLineIfEmpty`):
-        // the caret's.
+        // the caret's, using Parley's strut height so it matches `<div><br></div>`.
         let empty_editing_host = empty_editing_host(&self.nodes, dom_node_id(node_id));
         let empty_leaf_editing_host = empty_editing_host && {
             let n = &self.nodes[dom_node_id(node_id)];
@@ -4149,6 +4165,23 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         })
     }
 
+    fn anchor_center_scroll_offset(&self, candidate: NodeId, container: NodeId, trial: bool) -> taffy::Point<f32> {
+        if !trial {
+            if let Some(&(_, snap)) = self.anchor_area_snapshots.borrow().get(&dom_node_id(candidate)) {
+                use stylo_taffy::WritingModeExt;
+                return self.node_from_id(container).primary_styles().map_or(snap, |style| {
+                    let wm = style.writing_mode;
+                    let mut logical = wm.logical_point(snap);
+                    if wm.swaps_axes() && !wm.is_vertical_lr() {
+                        logical.y = -logical.y;
+                    }
+                    logical
+                });
+            }
+        }
+        self.position_try_scroll_offset_in_layout_axes(candidate, container)
+    }
+
     fn uses_calc_size(&self, id: NodeId) -> bool {
         self.node_from_id(id).primary_styles().is_some_and(|styles| has_calc_size(&styles))
     }
@@ -4541,6 +4574,58 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         id == root || self.nodes[id].parent == Some(root)
     }
 
+    fn oof_viewport_scrollable(&self, container: NodeId) -> taffy::Point<bool> {
+        if !self.oof_is_viewport(container) {
+            return taffy::Point { x: false, y: false };
+        }
+        let root_el = self.doc.root_element();
+        let overflow = root_el.layout_style().overflow();
+        let viewport = self.stylist.device().au_viewport_size();
+        let vw = viewport.width.to_f32_px();
+        let vh = viewport.height.to_f32_px();
+        let size = root_el.unrounded_layout().size;
+        let body_size = root_el
+            .children
+            .iter()
+            .filter_map(|&id| self.nodes.get(id))
+            .map(|n| n.unrounded_layout().size)
+            .fold(taffy::Size::ZERO, |a, b| taffy::Size {
+                width: a.width.max(b.width),
+                height: a.height.max(b.height),
+            });
+        let w = size.width.max(body_size.width);
+        let h = size.height.max(body_size.height);
+        taffy::Point {
+            x: overflow.x != taffy::Overflow::Hidden && overflow.x != taffy::Overflow::Clip && w > vw + 0.5,
+            y: overflow.y != taffy::Overflow::Hidden && overflow.y != taffy::Overflow::Clip && h > vh + 0.5,
+        }
+    }
+
+    fn oof_container_scroll(&self, container: NodeId) -> taffy::Point<f32> {
+        let node = self.node_from_id(container);
+        let overflow = node.layout_style().overflow();
+        let offset = self.timeline_scroll.as_ref().map_or_else(
+            || {
+                let point = node.scroll_offset();
+                (point.x as f32, point.y as f32)
+            },
+            |(map, _)| map.get(&node.id).map_or((0.0, 0.0), |&(x, y)| (x as f32, y as f32)),
+        );
+        let phys = taffy::Point {
+            x: if overflow.x.is_scroll_container() { offset.0 } else { 0.0 },
+            y: if overflow.y.is_scroll_container() { offset.1 } else { 0.0 },
+        };
+        node.primary_styles().map_or(phys, |style| {
+            use stylo_taffy::WritingModeExt;
+            let wm = style.writing_mode;
+            let mut logical = wm.logical_point(phys);
+            if wm.swaps_axes() && !wm.is_vertical_lr() {
+                logical.y = -logical.y;
+            }
+            logical
+        })
+    }
+
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
         self.doc.clear_anchor_transform_sources(dom_node_id(node_id));
     }
@@ -4573,6 +4658,9 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         // pyro: a top-layer element's containing block is always the initial containing block
         // (viewport), never a positioned ancestor (WPT `popover-open-overflow-display.tentative.html`).
         let container = dom_node_id(container);
+        if self.doc.try_root_element().is_some_and(|root| root.id == container) {
+            return false;
+        }
         let candidate_id = dom_node_id(candidate);
         if self.doc.is_in_top_layer(candidate_id) {
             return true;
@@ -5820,10 +5908,26 @@ impl crate::BaseDocument {
     }
 }
 
+/// pyro: one line of an editing host's font (`HasLineIfEmpty`), using Parley's strut metrics
+/// so it matches `<div><br></div>`.
+pub(crate) fn editing_host_strut_height(
+    doc: &mut BaseDocument,
+    dom_id: blitz_traits::node_id::NodeId,
+    scale: f32,
+) -> Option<f32> {
+    let styles = doc.nodes[dom_id].primary_styles()?;
+    let parley_style = crate::stylo_to_parley::style(dom_id, &styles);
+    let mut font_ctx = doc.font_ctx.lock().unwrap();
+    let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
+    builder.push_text("x");
+    let mut layout = builder.build().0;
+    layout.break_all_lines(None);
+    layout.lines().next().map(|line| line.metrics().line_height / scale)
+}
+
 /// pyro: whether `node_id` is an editing host (an element whose `contenteditable` makes it
-/// editable, in an element that is not) with no content: no children but comments and white
-/// space.
-pub(crate) fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
+/// editable, in an element that is not).
+pub(crate) fn is_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
     let editable = |id: blitz_traits::node_id::NodeId| -> Option<bool> {
         let value = nodes[id].data.downcast_element()?.attr(local_name!("contenteditable"))?;
         match value.to_ascii_lowercase().as_str() {
@@ -5838,12 +5942,18 @@ pub(crate) fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits:
     let mut parent = nodes[node_id].parent;
     while let Some(id) = parent {
         if let Some(value) = editable(id) {
-            if value {
-                return false;
-            }
-            break;
+            return !value;
         }
         parent = nodes[id].parent;
+    }
+    true
+}
+
+/// pyro: whether `node_id` is an editing host with no content: no children but comments and white
+/// space.
+fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
+    if !is_editing_host(nodes, node_id) {
+        return false;
     }
     nodes[node_id].children.iter().all(|&child| match &nodes[child].data {
         crate::NodeData::Comment { .. } => true,

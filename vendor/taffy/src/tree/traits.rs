@@ -303,6 +303,10 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     /// [`Self::position_try_scroll_offset`] in the axes the out-of-flow pass lays out in (a vertical writing
     /// mode of the container swaps them).
     fn position_try_scroll_offset_in_layout_axes(&self, node: NodeId, container: NodeId) -> crate::Point<f32> { self.position_try_scroll_offset(node, container) }
+    /// Scroll offset in layout axes for `anchor-center`, using the snapshotted position-area scroll offset when not in a trial pass.
+    fn anchor_center_scroll_offset(&self, node: NodeId, container: NodeId, _trial: bool) -> crate::Point<f32> {
+        self.position_try_scroll_offset_in_layout_axes(node, container)
+    }
 
     /// Anchor center coordinates for `node` relative to `container`.
     fn oof_anchor_center(&self, _node: NodeId, _container: NodeId) -> crate::Point<Option<f32>> { crate::Point { x:None,y:None } }
@@ -339,6 +343,14 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     /// scroll `position: fixed` descendants).
     fn oof_is_viewport(&self, _container: NodeId) -> bool {
         false
+    }
+    /// Whether the viewport (when `container` is the viewport) is scrollable on each axis.
+    fn oof_viewport_scrollable(&self, _container: NodeId) -> crate::Point<bool> {
+        crate::Point { x: false, y: false }
+    }
+    /// The scroll offset of `container` in its own layout axes.
+    fn oof_container_scroll(&self, _container: NodeId) -> crate::Point<f32> {
+        crate::Point::ZERO
     }
 
     /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.

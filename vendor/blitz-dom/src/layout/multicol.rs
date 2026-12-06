@@ -1610,12 +1610,58 @@ impl LayoutPassState<'_> {
         let (strip, mut breaks) = loop {
             self.multicol_strip_depth += 1;
             let outer_active_frag = std::mem::replace(&mut self.active_multicol_fragmentainer, fragmentainer.map(|h| (dom_id, content_top, h)));
-            let strip = if inline_root {
+            let mut strip = if inline_root {
                 self.compute_inline_layout(dom_id, strip_inputs, None)
             } else {
                 compute_block_layout(self, node_id, strip_inputs, None)
             };
             self.active_multicol_fragmentainer = outer_active_frag;
+            if !strip.oof_candidates.is_empty()
+                && self.has_positioned_split_inline_child(dom_id)
+                && let Some(area) = strip.oof_positioning_area
+            {
+                let mut original = taffy::OofCandidates::new();
+                for &c in strip.oof_candidates.as_slice() {
+                    original.push(c);
+                }
+                taffy::LayoutContainingBlock::clear_hoisted_children(self, node_id);
+                let direction = taffy::LayoutPartialTree::get_core_container_style(self, node_id).direction();
+                let mut pending = strip.oof_candidates.take();
+                let mut passes = 0;
+                while passes < 8 {
+                    passes += 1;
+                    let mut held = Vec::new();
+                    let mut rest = taffy::OofCandidates::new();
+                    for &mut candidate in pending.take().as_mut_slice() {
+                        let mut candidate = candidate;
+                        if candidate.containing_block.is_none()
+                            && let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position)
+                            && let Some(cb) = self.split_inline_containing_block(dom_id, span)
+                        {
+                            candidate.containing_block = Some(cb);
+                            held.push(candidate);
+                        } else {
+                            rest.push(candidate);
+                        }
+                    }
+                    if held.is_empty() {
+                        break;
+                    }
+                    let result = taffy::compute_oof_layout_for_area(
+                        self,
+                        node_id,
+                        &held,
+                        area,
+                        direction,
+                        taffy::ContainingBlockClaims::NONE,
+                    );
+                    taffy::LayoutContainingBlock::add_hoisted_children(self, node_id, &result.hoisted);
+                    let mut unclaimed = result.unclaimed;
+                    rest.append(&mut unclaimed);
+                    pending = rest;
+                }
+                strip.oof_candidates = original;
+            }
             self.multicol_strip_depth -= 1;
             // Taffy's block algorithm clamps the strip by the container's `min-height` and
             // `max-height` whatever the sizing mode: under either, the content's end is taken from
@@ -1802,6 +1848,14 @@ impl LayoutPassState<'_> {
                         }
                     }
                     if top < content_top - EPSILON || (!push_if_tall && height > EPSILON && bottom - top > eff_height + EPSILON) {
+                        continue;
+                    }
+                    let ci = run.columns.partition_point(|&(_, end)| end <= top + EPSILON);
+                    if let Some(&(s, e)) = run.columns.get(ci)
+                        && ci > 0
+                        && top > s + EPSILON
+                        && bottom <= e.max(s + height) + EPSILON
+                    {
                         continue;
                     }
                     let (col_start, col_end) = col_of(top, false);
@@ -3401,7 +3455,26 @@ impl LayoutPassState<'_> {
                 })
                 .collect()
         };
-        if child_ids.is_empty() || !child_ids.iter().any(|cid| self.spanner_floors.contains_key(cid)) {
+        let has_descendant_floor = |doc: &Self, id: crate::NodeId| -> bool {
+            let mut stack = vec![id];
+            while let Some(cur) = stack.pop() {
+                if doc.spanner_floors.contains_key(&cur) {
+                    return true;
+                }
+                if let Some(ch) = doc.nodes[cur].layout_children.borrow().as_deref() {
+                    stack.extend_from_slice(ch);
+                }
+            }
+            false
+        };
+        if child_ids.is_empty()
+            || !child_ids.iter().any(|&cid| {
+                self.spanner_floors.contains_key(&cid)
+                    || (inputs.known_dimensions.height.is_none()
+                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
+                        && has_descendant_floor(self, cid))
+            })
+        {
             return;
         }
 
@@ -3444,12 +3517,26 @@ impl LayoutPassState<'_> {
                     if new_y > shifted_y + EPSILON {
                         shift += new_y - shifted_y;
                     }
-                    if (new_y - old_y).abs() > EPSILON {
+                    let mut item_h = old_bottom - old_y;
+                    let mut grew = false;
+                    if inputs.known_dimensions.height.is_none()
+                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
+                        && has_descendant_floor(self, cid)
+                    {
+                        let overflow_h = self.nodes[cid].unrounded_layout().scrollable_overflow_rect.bottom();
+                        if overflow_h > item_h + EPSILON {
+                            shift += overflow_h - item_h;
+                            item_h = overflow_h;
+                            grew = true;
+                        }
+                    }
+                    if (new_y - old_y).abs() > EPSILON || grew {
                         let mut l = *self.nodes[cid].unrounded_layout();
                         l.location.y = new_y;
+                        l.size.height = item_h;
                         self.set_unrounded_layout(crate::taffy_node_id(cid), &l);
                     }
-                    new_max_bottom = new_max_bottom.max(new_y + (old_bottom - old_y));
+                    new_max_bottom = new_max_bottom.max(new_y + item_h);
                 }
             }
         } else {
@@ -5809,7 +5896,10 @@ impl BaseDocument {
                 found.forced_after.len(),
             ));
             let previous_constrained = found.constrained_end;
-            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
+            if !item_style.get_position().height.is_auto()
+                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
+                && item_layout.size.height > EPSILON
+            {
                 found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
             }
             crate::util::ensure_stack(|| self.collect_breaks(item_id, item_top, found, None, trims));
@@ -5837,7 +5927,10 @@ impl BaseDocument {
                 found.forced_after.len(),
             ));
             let previous_constrained = found.constrained_end;
-            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
+            if !item_style.get_position().height.is_auto()
+                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
+                && item_layout.size.height > EPSILON
+            {
                 found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
             }
             if item_style.clone_display().inside() == DisplayInside::Flex {
@@ -6431,6 +6524,20 @@ impl BaseDocument {
                         avoid || (!fragmentable(c, &s) && !fragmentable_flex_or_grid(c, &s) && !c.flags.is_table_root())
                     })
                 });
+                if row_items.len() > 1
+                    && !row_all_unbreakable
+                    && row_top > top + flex_layout.border.top + flex_layout.padding.top + EPSILON
+                {
+                    let row_first_bottom = row_items
+                        .iter()
+                        .map(|&i| self.first_unit_bottom(items[i].id, items[i].top))
+                        .fold(row_top, f32::max);
+                    if row_first_bottom > row_top + EPSILON {
+                        for &idx in row_items {
+                            found.parallel_items.push((items[idx].id, top, row_top, row_first_bottom, false));
+                        }
+                    }
+                }
                 for &idx in row_items {
                     let it = &items[idx];
                     if row_items.len() > 1 {

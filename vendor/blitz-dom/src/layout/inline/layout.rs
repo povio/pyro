@@ -3076,11 +3076,13 @@ impl LayoutPassState<'_> {
 
         let mut height = if has_inline_content {
             inline_layout.layout.height()
-        } else if crate::layout::empty_editing_host(&self.nodes, node_id) {
-            let line_height = self
-                .empty_editing_host_line_height(node_id)
-                .map_or(inline_layout.layout.height(), |line| line * scale);
-            inline_layout.layout.height().max(line_height)
+        } else if crate::layout::is_editing_host(&self.nodes, node_id) {
+            let h = inline_layout.layout.height();
+            if h > 0.0 {
+                h
+            } else {
+                crate::layout::editing_host_strut_height(self.doc, node_id, scale).unwrap_or(0.0) * scale
+            }
         } else {
             0.0
         };
@@ -4116,7 +4118,6 @@ pub(crate) fn split_inline_holding_in(
 }
 
 impl LayoutPassState<'_> {
-
     /// pyro: the containing block of the absolutely positioned boxes in the split inline `span`
     /// (a positioned inline box split around block-level content), a layout child of `parent`: the
     /// bounding box of the padding boxes of its first and last fragments (CSS 2.1 § 10.1 4.1), its

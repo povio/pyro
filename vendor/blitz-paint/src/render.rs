@@ -2577,11 +2577,24 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                     let y_offset = object_position.vertical.resolve(
                                         CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
                                     ) * self.scale as f32;
-                                    let x_scale = paint_size.width as f64 / object_size.width as f64;
-                                    let y_scale = paint_size.height as f64 / object_size.height as f64;
+                                    let mut x_scale = paint_size.width as f64 / object_size.width as f64;
+                                    let mut y_scale = paint_size.height as f64 / object_size.height as f64;
                                     let (view_x, view_y) = view.map_or((0.0, 0.0), |(vx, vy, _, _)| (vx as f64 * self.scale, vy as f64 * self.scale));
-                                    let tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
-                                    let ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
+                                    let mut tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
+                                    let mut ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
+                                    if view.is_some() {
+                                        let [a, b, c, d, ox, oy] = cx.transform.as_coeffs();
+                                        if (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6 {
+                                            let sx0 = (ox + tx).round() - ox;
+                                            let sy0 = (oy + ty).round() - oy;
+                                            let sx1 = (ox + tx + image.size.0 * x_scale).round() - ox;
+                                            let sy1 = (oy + ty + image.size.1 * y_scale).round() - oy;
+                                            tx = sx0;
+                                            ty = sy0;
+                                            x_scale = (sx1 - sx0) / image.size.0;
+                                            y_scale = (sy1 - sy0) / image.size.1;
+                                        }
+                                    }
                                     let mut brush = peniko::ImageBrush::new(ImageData {
                                         data: peniko::Blob::new(image.pixels.clone()),
                                         format: peniko::ImageFormat::Rgba8,
@@ -10080,6 +10093,11 @@ impl ElementCx<'_, '_> {
         {
             h = h.max(mh);
         }
+        if let MaxSize::LengthPercentage(lp) = &pos.max_height
+            && let Some(mh) = lp.0.to_length().map(|l| l.px())
+        {
+            h = h.min(mh);
+        }
         let h = h.clamp(1.0, (1.5 * em).max(1.0));
 
         let margin_end = match &icon_style.get_margin().margin_right {
@@ -10090,6 +10108,10 @@ impl ElementCx<'_, '_> {
 
         let current_color = self.style.clone_color();
         let svg = icon_style.get_inherited_svg();
+        let fill_rule = match svg.fill_rule {
+            FillRule::Evenodd => Fill::EvenOdd,
+            FillRule::Nonzero => Fill::NonZero,
+        };
         let fill_color = match &svg.fill.kind {
             SVGPaintKind::None => None,
             SVGPaintKind::Color(c) => Some(c.resolve_to_absolute(&current_color).as_srgb_color()),
@@ -10116,11 +10138,6 @@ impl ElementCx<'_, '_> {
                 .attr(blitz_dom::LocalName::from("accuracymode"))
                 .is_some_and(|v| v.eq_ignore_ascii_case("precise"));
 
-        let fill_rule = match svg.fill_rule {
-            FillRule::Evenodd => Fill::EvenOdd,
-            FillRule::Nonzero => Fill::NonZero,
-        };
-
         if precise {
             // Distinct crosshair ring + center dot for `accuracymode="precise"`.
             let ring_stroke = Stroke::new((r * 0.25).max(1.0));
@@ -10140,6 +10157,20 @@ impl ElementCx<'_, '_> {
                 let mut mic_path = circle.into_path(0.1);
                 mic_path.extend(kurbo::Circle::new((cx, cy), r * 0.45).into_path(0.1));
                 scene.fill(fill_rule, self.transform, fc, None, &mic_path);
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
+            }
+        } else if tag == "microphone" {
+            // Concentric rings with identical winding so `evenodd` (default) leaves a hollow
+            // center while `nonzero` fills it.
+            use kurbo::Shape as _;
+            let mut path = circle.to_path(0.1);
+            path.extend(kurbo::Circle::new((cx, cy), r * 0.45).to_path(0.1));
+            if let Some(fc) = fill_color {
+                scene.fill(fill_rule, self.transform, fc, None, &path);
             }
             if let Some(sc) = stroke_color
                 && stroke_width > 0.0

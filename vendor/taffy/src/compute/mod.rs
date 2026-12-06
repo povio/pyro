@@ -38,7 +38,7 @@ pub(crate) mod flexbox;
 pub(crate) mod grid;
 
 pub use leaf::compute_leaf_layout;
-pub use oof::{compute_oof_layout, compute_oof_layout_for_area, resolve_static_offset, OofLayoutResult};
+pub use oof::{compute_oof_layout, compute_oof_layout_for_area, compute_oof_layout_for_icb, resolve_static_offset, OofLayoutResult};
 
 #[cfg(feature = "block_layout")]
 pub use self::block::{compute_block_align_content_offset, compute_block_layout, BlockContext, BlockFormattingContext};

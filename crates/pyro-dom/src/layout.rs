@@ -5924,7 +5924,7 @@ impl Layout {
         }
         let result = self.layout_result(dom);
         let anchor = self
-            .scroll_anchor(dom, &result, scroller, &|_| true)
+            .scroll_anchor(dom, &result, scroller, &|_| true, None)
             .map(|anchor| (anchor, self.anchor_fingerprint(dom, scroller, anchor)));
         let viewport = self.without_scrollbars(dom, self.window_size());
         self.scroll_anchors.insert(scroller, (result, anchor, viewport));
@@ -5971,6 +5971,7 @@ impl Layout {
         flow: &LayoutResult,
         scroller: Option<NodeId>,
         keep: &dyn Fn(NodeId) -> bool,
+        vw_override: Option<f64>,
     ) -> Option<NodeId> {
         let Some(scroller) = scroller else {
             // pyro: the viewport (CSS Scroll Anchoring 1 § 2.2: the document scroller): the
@@ -5982,10 +5983,25 @@ impl Layout {
                 return None;
             }
             let (left, top) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
-            let (width, height) = self.without_scrollbars(dom, self.window_size());
+            let (cur_w, height) = self.without_scrollbars(dom, self.window_size());
+            let width = vw_override.unwrap_or(cur_w);
             // (An absolute box's containing block is inside the document: `positioned`.)
-            let (pad_top, pad_bottom) = self.scroll_padding_vertical(dom, root, height);
-            let port = [left, top + pad_top, left + width, (top + height - pad_bottom).max(top + pad_top)];
+            let (pad_top, pad_bottom, pad_left, pad_right) = if matches!(
+                self.anchor_block_side(dom, None),
+                style::logical_geometry::PhysicalSide::Left | style::logical_geometry::PhysicalSide::Right
+            ) {
+                let (pl, pr) = self.scroll_padding_horizontal(dom, root, width);
+                (0.0, 0.0, pl, pr)
+            } else {
+                let (pt, pb) = self.scroll_padding_vertical(dom, root, height);
+                (pt, pb, 0.0, 0.0)
+            };
+            let port = [
+                left + pad_left,
+                top + pad_top,
+                (left + width - pad_right).max(left + pad_left),
+                (top + height - pad_bottom).max(top + pad_top),
+            ];
             return self
                 .focused_anchor(dom, flow, None, port, keep)
                 .or_else(|| self.anchor_in(dom, flow, self.document(), port, true, keep));
@@ -5997,8 +6013,22 @@ impl Layout {
         let top = sb.rect.y + sb.border[TOP] + self.scroll_top(scroller) as f64;
         let left = sb.rect.x + sb.border[LEFT] + self.scroll_left(scroller) as f64;
         let positioned = self.forms_containing_block(dom, scroller, sb);
-        let (pad_top, pad_bottom) = self.scroll_padding_vertical(dom, scroller, sb.client_height);
-        let port = [left, top + pad_top, left + sb.client_width, (top + sb.client_height - pad_bottom).max(top + pad_top)];
+        let (pad_top, pad_bottom, pad_left, pad_right) = if matches!(
+            self.anchor_block_side(dom, Some(scroller)),
+            style::logical_geometry::PhysicalSide::Left | style::logical_geometry::PhysicalSide::Right
+        ) {
+            let (pl, pr) = self.scroll_padding_horizontal(dom, scroller, sb.client_width);
+            (0.0, 0.0, pl, pr)
+        } else {
+            let (pt, pb) = self.scroll_padding_vertical(dom, scroller, sb.client_height);
+            (pt, pb, 0.0, 0.0)
+        };
+        let port = [
+            left + pad_left,
+            top + pad_top,
+            (left + sb.client_width - pad_right).max(left + pad_left),
+            (top + sb.client_height - pad_bottom).max(top + pad_top),
+        ];
         self.focused_anchor(dom, flow, Some(scroller), port, keep)
             .or_else(|| self.anchor_in(dom, flow, scroller, port, positioned, keep))
     }
@@ -6042,6 +6072,16 @@ impl Layout {
         let [top, bottom] = [&padding.scroll_padding_top, &padding.scroll_padding_bottom]
             .map(|value| value.to_used_value(basis).map_or(0.0, Au::to_f64_px));
         (top, bottom)
+    }
+
+    fn scroll_padding_horizontal(&self, dom: &Dom, el: NodeId, width: f64) -> (f64, f64) {
+        use app_units::Au;
+        let Some(style) = self.style.stylo_style(dom, el) else { return (0.0, 0.0) };
+        let padding = style.get_padding();
+        let basis = Au::from_f64_px(width);
+        let [left, right] = [&padding.scroll_padding_left, &padding.scroll_padding_right]
+            .map(|value| value.to_used_value(basis).map_or(0.0, Au::to_f64_px));
+        (left, right)
     }
 
     /// Whether `el` (laid out as `b`) is a containing block for absolutely positioned
@@ -6232,7 +6272,7 @@ impl Layout {
             }
             let el = scroller;
             let keep = |n: NodeId| flow.get(n).is_some();
-            let Some(anchor) = self.scroll_anchor(dom, &old, el, &keep) else { continue };
+            let Some(anchor) = self.scroll_anchor(dom, &old, el, &keep, Some(old_vp.0)) else { continue };
             // A suppression trigger on the anchor or an ancestor since: no adjustment.
             let suppressed = captured.as_ref().is_some_and(|(captured, fingerprint)| {
                 *captured == anchor && self.anchor_fingerprint(dom, el, anchor) != *fingerprint

@@ -1064,10 +1064,12 @@ impl BaseDocument {
         let Some(data) = node.element_data_mut() else {
             return;
         };
+        let mut sync_select_pseudos = false;
         if data.sampled_checkmark.is_some() || checkmark.is_some() {
             data.sampled_checkmark = checkmark;
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
+            sync_select_pseudos = true;
         }
         let Some(data) = node.element_data_mut() else {
             return;
@@ -1076,6 +1078,7 @@ impl BaseDocument {
             data.sampled_picker_icon = picker_icon;
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
+            sync_select_pseudos = true;
         }
         let Some(data) = node.element_data_mut() else {
             return;
@@ -1090,6 +1093,9 @@ impl BaseDocument {
                     node.mark_damaged();
                 }
             }
+        }
+        if sync_select_pseudos {
+            crate::layout::construct::sync_base_select_pseudos(self, id);
         }
         let Some(node) = self.nodes.get_mut(id) else {
             return;
