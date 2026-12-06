@@ -255,18 +255,118 @@ impl LayoutBox {
 
 /// Layout queries of one persistent document. Every query reads the document; the only state
 /// is [`InlineCache`], which is keyed by the document's geometry generation.
-#[derive(Default)]
+#[derive(Clone, Copy)]
+struct TransformSlot {
+    epoch: u32,
+    id: NodeId,
+    value: (Affine, bool, bool),
+}
+
+impl Default for TransformSlot {
+    fn default() -> Self {
+        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false) }
+    }
+}
+
 struct TransformCache {
     generation: u64,
     scale_bits: u64,
-    transforms: FxHashMap<NodeId, (Affine, bool, bool)>,
+    epoch: u32,
+    slots: Vec<TransformSlot>,
 }
 
-#[derive(Default)]
+impl Default for TransformCache {
+    fn default() -> Self {
+        Self { generation: u64::MAX, scale_bits: 0, epoch: 1, slots: Vec::new() }
+    }
+}
+
+impl TransformCache {
+    #[inline]
+    fn reset_if_stale(&mut self, generation: u64, scale_bits: u64) -> bool {
+        if self.generation != generation || self.scale_bits != scale_bits {
+            self.generation = generation;
+            self.scale_bits = scale_bits;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.slots.clear();
+                self.epoch = 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool)> {
+        let slot = id.as_u64() as u32 as usize;
+        let entry = self.slots.get(slot)?;
+        (entry.epoch == self.epoch && entry.id == id).then_some(entry.value)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool)) {
+        let slot = id.as_u64() as u32 as usize;
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, TransformSlot::default());
+        }
+        self.slots[slot] = TransformSlot { epoch: self.epoch, id, value };
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BoxSlot {
+    epoch: u32,
+    id: NodeId,
+    value: Option<LayoutBox>,
+}
+
 struct BoxCache {
     generation: u64,
     scale_bits: u64,
-    boxes: FxHashMap<NodeId, Option<LayoutBox>>,
+    epoch: u32,
+    slots: Vec<BoxSlot>,
+}
+
+impl Default for BoxCache {
+    fn default() -> Self {
+        Self { generation: u64::MAX, scale_bits: 0, epoch: 1, slots: Vec::new() }
+    }
+}
+
+impl BoxCache {
+    #[inline]
+    fn reset_if_stale(&mut self, generation: u64, scale_bits: u64) -> bool {
+        if self.generation != generation || self.scale_bits != scale_bits {
+            self.generation = generation;
+            self.scale_bits = scale_bits;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.slots.clear();
+                self.epoch = 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> Option<Option<LayoutBox>> {
+        let slot = id.as_u64() as u32 as usize;
+        let entry = self.slots.get(slot)?;
+        (entry.epoch == self.epoch && entry.id == id).then_some(entry.value)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: NodeId, value: Option<LayoutBox>) {
+        let slot = id.as_u64() as u32 as usize;
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, BoxSlot::default());
+        }
+        self.slots[slot] = BoxSlot { epoch: self.epoch, id, value };
+    }
 }
 
 #[derive(Default)]
@@ -396,12 +496,10 @@ impl Geometry {
         let scale_bits = scale.to_bits();
         {
             let mut cache = self.transform_cache.borrow_mut();
-            if cache.generation != generation || cache.scale_bits != scale_bits {
-                cache.transforms.clear();
-                cache.generation = generation;
-                cache.scale_bits = scale_bits;
-            } else if let Some(&hit) = cache.transforms.get(&id) {
-                return Some(hit);
+            if !cache.reset_if_stale(generation, scale_bits) {
+                if let Some(hit) = cache.get(id) {
+                    return Some(hit);
+                }
             }
         }
         let multicol = doc.has_multicol();
@@ -414,7 +512,7 @@ impl Geometry {
             {
                 let cache = self.transform_cache.borrow();
                 while let Some(i) = cur {
-                    if let Some(&(t, fixed, proj)) = cache.transforms.get(&i) {
+                    if let Some((t, fixed, proj)) = cache.get(i) {
                         base_state = Some((i, t, fixed, proj));
                         break;
                     }
@@ -442,7 +540,7 @@ impl Geometry {
                         .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
                 projective |= node.plane_3d().is_some_and(is_projective_plane);
                 t = base * placement(doc, node, scale);
-                cache.transforms.insert(node.id, (t, fixed, projective));
+                cache.insert(node.id, (t, fixed, projective));
                 parent = Some(node);
             }
             return Some((t, fixed, projective));
@@ -478,7 +576,7 @@ impl Geometry {
             t = base * placement(doc, node, scale);
             parent = Some(node);
         }
-        self.transform_cache.borrow_mut().transforms.insert(id, (t, fixed, projective));
+        self.transform_cache.borrow_mut().insert(id, (t, fixed, projective));
         Some((t, fixed, projective))
     }
 
@@ -1032,16 +1130,14 @@ impl Geometry {
         let scale_bits = doc.viewport().scale_f64().to_bits();
         {
             let mut cache = self.box_cache.borrow_mut();
-            if cache.generation != generation || cache.scale_bits != scale_bits {
-                cache.boxes.clear();
-                cache.generation = generation;
-                cache.scale_bits = scale_bits;
-            } else if let Some(&hit) = cache.boxes.get(&id) {
-                return hit;
+            if !cache.reset_if_stale(generation, scale_bits) {
+                if let Some(hit) = cache.get(id) {
+                    return hit;
+                }
             }
         }
         let result = self.element_box_uncached(doc, id);
-        self.box_cache.borrow_mut().boxes.insert(id, result);
+        self.box_cache.borrow_mut().insert(id, result);
         result
     }
 

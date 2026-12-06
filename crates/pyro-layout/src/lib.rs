@@ -22,7 +22,7 @@ use pyro_dom::layout::{ExternalBox, ExternalGeometry, GeometrySource, Layout, Su
 use pyro_dom::snapshot::RenderHtml;
 use pyro_dom::style::StyleEngine;
 use pyro_dom::{Dom, NodeId};
-use pyro_render::{DeltaOp, Fetcher, Live, Renderer, Snapshot, Tree, TreeKind, TreeNode};
+use pyro_render::{Fetcher, Live, Renderer, Snapshot, Tree};
 
 thread_local! {
     static RENDERER: RefCell<Option<Renderer>> = const { RefCell::new(None) };
@@ -296,17 +296,6 @@ impl Drop for BlitzGeometry {
 }
 
 /// pyro-dom's render tree as pyro-render takes it.
-fn convert(t: pyro_dom::snapshot::RenderTree) -> Tree {
-    Tree { nodes: t.nodes.into_iter().map(|n| TreeNode { key: n.key, parent: n.parent, kind: kind(n.kind) }).collect() }
-}
-
-fn kind(k: pyro_dom::snapshot::RenderNodeKind) -> TreeKind {
-    match k {
-        pyro_dom::snapshot::RenderNodeKind::Element { name, attrs } => TreeKind::Element { name, attrs },
-        pyro_dom::snapshot::RenderNodeKind::Text(t) => TreeKind::Text(t),
-    }
-}
-
 /// pyro-dom's animated values as pyro-render takes them.
 pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_render::AnimationFrame {
     use pyro_dom::animation as a;
@@ -374,25 +363,6 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                     },
                 },
             )
-        })
-        .collect()
-}
-
-/// pyro-dom's delta as pyro-render takes it.
-fn convert_delta(d: pyro_dom::snapshot::RenderDelta) -> Vec<DeltaOp> {
-    use pyro_dom::snapshot::DeltaOp as D;
-    d.ops
-        .into_iter()
-        .map(|op| match op {
-            D::Node { key, kind: k } => DeltaOp::Node { key, kind: kind(k) },
-            D::Children { parent, kids, nodes } => DeltaOp::Children {
-                parent,
-                kids,
-                nodes: nodes
-                    .into_iter()
-                    .map(|n| TreeNode { key: n.key, parent: n.parent, kind: kind(n.kind) })
-                    .collect(),
-            },
         })
         .collect()
 }
@@ -495,7 +465,7 @@ impl BlitzGeometry {
                 mark: None,
                 adopted: style.has_adopted().then_some(&adopted as _),
             };
-            Arc::new(convert(dom.render_tree(style.document(), &opts).ok()?))
+            Arc::new(Tree::from(dom.render_tree(style.document(), &opts).ok()?))
         };
         let v = style.viewport();
         let snap = Snapshot {
@@ -681,6 +651,43 @@ impl BlitzGeometry {
             if let (Some(restyled), true) = (restyled, vp == viewport && same_base) {
                 let profiling = pyro_render::profiling::on();
                 let no_dom_changes = version == now.0 && restyled.is_empty();
+                // Zero-copy fast path for in-place text edits and plain-element attribute
+                // mutations: reads `&str` / `&[Attr]` straight from `Dom` without building
+                // `RenderDelta` / `DeltaOp` or cloning strings.
+                if !no_dom_changes && restyled.is_empty() && !style.has_adopted() {
+                    let t = profiling.then(Instant::now);
+                    let fast = dom.fast_dom_changes(style.document(), version);
+                    if let Some(t) = t {
+                        SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    if let Some(changes) = fast {
+                        let dpr = v.device_scale_factor;
+                        let timings = RENDERER.with(|r| {
+                            let mut r = r.try_borrow_mut().ok()?;
+                            let r = r.as_mut()?;
+                            guarded(r, self.page, |r| {
+                                r.sync_dom_fast(
+                                    self.page,
+                                    &changes,
+                                    (viewport.0, viewport.1, dpr, viewport.3, viewport.4),
+                                    style_only,
+                                    &dom.popover_anchor_keys(),
+                                )
+                                .ok()
+                            })
+                        });
+                        if let Some(t) = timings {
+                            self.retain_referenced_images();
+                            CALLS.fetch_add(1, Ordering::Relaxed);
+                            TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
+                            DELTAS.fetch_add(1, Ordering::Relaxed);
+                            if profiling {
+                                LAYOUT_NS.fetch_add((t.fetch + t.layout).as_nanos() as u64, Ordering::Relaxed);
+                            }
+                            return;
+                        }
+                    }
+                }
                 let ops = if no_dom_changes {
                     Some(Vec::new())
                 } else {
@@ -702,7 +709,7 @@ impl BlitzGeometry {
                     if let Some(t) = t {
                         SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
-                    delta.map(convert_delta)
+                    delta.map(|d| d.ops)
                 };
                 if let Some(ops) = ops {
                     let frames = (!no_dom_changes).then(|| frame_table(dom.frame_table(style.document())));

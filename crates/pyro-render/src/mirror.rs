@@ -17,41 +17,19 @@ use std::sync::Arc;
 use blitz_dom::node::Attribute;
 use blitz_dom::{BaseDocument, DocumentConfig, DocumentMutator, NodeId, QualName};
 
+pub use pyro_dom::snapshot::{DeltaOp, RenderNode as TreeNode, RenderNodeKind as TreeKind, TOP};
+
 /// A document as pyro-dom serializes it for rendering: nodes in document order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tree {
     pub nodes: Vec<TreeNode>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct TreeNode {
-    /// Identity across trees of the same document.
-    pub key: u64,
-    /// Index of the parent in `Tree::nodes`, [`TOP`] at the top level.
-    pub parent: u32,
-    pub kind: TreeKind,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum TreeKind {
-    Element { name: QualName, attrs: Vec<(QualName, String)> },
-    Text(String),
-}
-
-/// `TreeNode::parent` of a top-level node.
-pub const TOP: u32 = u32::MAX;
-
-/// A change to a page's [`Tree`] (pyro-dom's `Dom::render_delta`), applied to
-/// its document without the whole tree ([`crate::Renderer::sync_delta`]).
-#[derive(Clone, Debug, PartialEq)]
-pub enum DeltaOp {
-    /// The node's own content is now `kind` (same element name, or text);
-    /// its children are unchanged.
-    Node { key: u64, kind: TreeKind },
-    /// The children of `parent` (`None`: the top level) are now `kids`;
-    /// `nodes` are the subtrees of the inserted ones (parents index into
-    /// `nodes`, [`TOP`] for a child of `parent`).
-    Children { parent: Option<u64>, kids: Vec<u64>, nodes: Vec<TreeNode> },
+impl From<pyro_dom::snapshot::RenderTree> for Tree {
+    #[inline]
+    fn from(t: pyro_dom::snapshot::RenderTree) -> Self {
+        Self { nodes: t.nodes }
+    }
 }
 
 /// Why a render built its document from scratch.
@@ -118,6 +96,12 @@ pub(crate) struct Mirror {
     /// whole id, which a reused slot does not match): `nodes` reversed,
     /// maintained wherever an entry is added or removed.
     keys: Vec<(NodeId, u64)>,
+    /// Dense O(1) forward map for regular DOM keys (`(key >> 59) == 0`),
+    /// indexed by `key as u32 as usize`, storing `(key_gen, blitz_node_id)`.
+    dom_slots: Vec<(u32, NodeId)>,
+    /// Per-page geometry caches (boxes, transforms, inline fragments), stored
+    /// directly on the mirror so queries do one page lookup instead of two.
+    pub(crate) geometry: crate::geometry::Geometry,
     top: Vec<u64>,
     /// Nodes given a scroll offset by [`Mirror::set_element_scroll`].
     scrolled: Vec<NodeId>,
@@ -274,10 +258,11 @@ impl Mirror {
             doc.set_incremental_layout(false);
         }
         let root = doc.root_node().id;
-        let (kids, top) = children_of(&tree);
+        let (mut kids, top) = children_of(&tree);
         let mut nodes: FxHashMap<u64, Entry> =
             FxHashMap::with_capacity_and_hasher(tree.nodes.len(), Default::default());
         let mut keys = Vec::new();
+        let mut dom_slots = Vec::new();
         let nonce = doc.snapshot_nonce().to_owned();
         {
             let mut m = doc.mutate();
@@ -294,13 +279,13 @@ impl Mirror {
                     id,
                     name: name_of(&n.kind),
                     parent: parent_key,
-                    children: kids.get(&n.key).cloned().unwrap_or_default(),
+                    children: kids.remove(&n.key).unwrap_or_default(),
                     has_reserved: kind_has_reserved(&nonce, &n.kind),
                 };
                 if nodes.insert(n.key, entry).is_some() {
                     return Err(Rebuild::Malformed);
                 }
-                set_key(&mut keys, id, Some(n.key));
+                set_key(&mut keys, &mut dom_slots, id, Some(n.key));
             }
         }
         let mirror = Mirror {
@@ -315,6 +300,8 @@ impl Mirror {
             tree,
             nodes,
             keys,
+            dom_slots,
+            geometry: Default::default(),
             top,
             scrolled: Vec::new(),
             stuck: Vec::new(),
@@ -523,13 +510,27 @@ impl Mirror {
         }
     }
 
+    #[inline]
     pub(crate) fn node(&self, key: u64) -> Option<NodeId> {
+        if (key >> 59) == 0 {
+            let idx = key as u32 as usize;
+            if let Some(&(gen, id)) = self.dom_slots.get(idx) {
+                if id != NodeId::default() && gen == (key >> 32) as u32 {
+                    return Some(id);
+                }
+            }
+            if let Some(e) = self.nodes.get(&key) {
+                return Some(e.id);
+            }
+            return None;
+        }
         if let Some(e) = self.nodes.get(&key) {
             return Some(e.id);
         }
         // pyro: a `::before` / `::after` box, by its element's key with the pseudo-element in the
         // top two bits (pyro-dom `snapshot::pseudo_render_key`).
-        let element = self.nodes.get(&(key & !(3 << 62)))?.id;
+        let base_key = key & !(3 << 62);
+        let element = self.node(base_key)?;
         let node = self.doc.get_node(element)?;
         node.element_data()?;
         match key >> 62 {
@@ -645,7 +646,7 @@ impl Mirror {
             return Ok(0);
         }
         let new = &tree.nodes;
-        let Mirror { doc, nodes, keys, top: old_top, scratch, .. } = self;
+        let Mirror { doc, nodes, keys, dom_slots, top: old_top, scratch, .. } = self;
         let nonce = doc.snapshot_nonce().to_owned();
 
         scratch.index.clear();
@@ -747,7 +748,7 @@ impl Mirror {
         }
         for key in &scratch.removed {
             if let Some(e) = nodes.remove(key) {
-                set_key(keys, e.id, None);
+                set_key(keys, dom_slots, e.id, None);
             }
         }
 
@@ -763,7 +764,7 @@ impl Mirror {
                         n.key,
                         Entry { id, name: name_of(&n.kind), parent: None, children: Vec::new(), has_reserved },
                     );
-                    set_key(keys, id, Some(n.key));
+                    set_key(keys, dom_slots, id, Some(n.key));
                     mutations += 1;
                 }
                 Some(e) => {
@@ -832,6 +833,102 @@ impl Mirror {
 }
 
 impl Mirror {
+    /// Zero-copy fast path for in-place text and plain-element attribute changes
+    /// read directly from `pyro_dom::Dom::fast_dom_changes`.
+    /// Returns `Ok(mutations)` when all changes were applied directly, or `Err(Rebuild::Changes)`
+    /// to fall back to `render_delta` / `render_tree`.
+    pub(crate) fn apply_fast_dom_changes(
+        &mut self,
+        changes: &[pyro_dom::snapshot::FastDomChange<'_>],
+    ) -> Result<u32, Rebuild> {
+        use pyro_dom::snapshot::FastDomChange;
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        // Validate every change up front so a fallback leaves the document untouched.
+        for change in changes {
+            match *change {
+                FastDomChange::Text { key, .. } => {
+                    let id = self.node(key).ok_or(Rebuild::Changes)?;
+                    if !self.doc.get_node(id).is_some_and(|n| n.text_data().is_some()) {
+                        return Err(Rebuild::Changes);
+                    }
+                }
+                FastDomChange::PlainElementAttrs { key, attrs, .. } => {
+                    let id = self.node(key).ok_or(Rebuild::Changes)?;
+                    let e = self.nodes.get(&key).ok_or(Rebuild::Changes)?;
+                    if e.has_reserved {
+                        return Err(Rebuild::Changes);
+                    }
+                    let nonce = self.doc.snapshot_nonce();
+                    if attrs.iter().any(|a| is_reserved_attr(nonce, &a.name)) {
+                        return Err(Rebuild::Changes);
+                    }
+                    if !self.doc.get_node(id).is_some_and(|n| n.element_data().is_some()) {
+                        return Err(Rebuild::Changes);
+                    }
+                }
+            }
+        }
+        let mut mutations = 0u32;
+        let Mirror { doc, dom_slots, nodes, .. } = self;
+        let lookup = |key: u64| -> NodeId {
+            let idx = key as u32 as usize;
+            if (key >> 59) == 0 {
+                if let Some(&(gen, id)) = dom_slots.get(idx) {
+                    if id != NodeId::default() && gen == (key >> 32) as u32 {
+                        return id;
+                    }
+                }
+            }
+            nodes[&key].id
+        };
+        let mut m = doc.mutate();
+        for change in changes {
+            match *change {
+                FastDomChange::Text { key, text } => {
+                    let id = lookup(key);
+                    let unchanged = m.doc.get_node(id).and_then(|n| n.text_data()).is_some_and(|t| t.content == text);
+                    if !unchanged {
+                        m.set_node_text(id, text);
+                        mutations += 1;
+                    }
+                }
+                FastDomChange::PlainElementAttrs { key, attrs, .. } => {
+                    let id = lookup(key);
+                    let Some(el) = m.doc.get_node(id).and_then(|n| n.element_data()) else { continue };
+                    let have = el.attrs.as_slice();
+                    let same = have.len() == attrs.len()
+                        && have.iter().all(|a| attrs.iter().any(|b| b.name == a.name && &*b.value == a.value.as_str()));
+                    if same {
+                        continue;
+                    }
+                    let to_clear: Vec<QualName> = have
+                        .iter()
+                        .filter(|a| !attrs.iter().any(|b| b.name == a.name))
+                        .map(|a| a.name.clone())
+                        .collect();
+                    let to_set: Vec<usize> = attrs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| !have.iter().any(|a| a.name == b.name && a.value.as_str() == &*b.value))
+                        .map(|(i, _)| i)
+                        .collect();
+                    for name in to_clear {
+                        m.clear_attribute(id, name);
+                    }
+                    for i in to_set {
+                        let a = &attrs[i];
+                        m.set_attribute(id, a.name.clone(), &a.value);
+                    }
+                    mutations += 1;
+                }
+            }
+        }
+        drop(m);
+        Ok(mutations)
+    }
+
     /// Applies changes since the last tree or delta: nodes changed in place,
     /// and new children lists with the inserted subtrees. Children dropped
     /// from a list and not placed elsewhere are removed. `Err`: the delta
@@ -880,7 +977,7 @@ impl Mirror {
         }
         let mut mutations = 0u32;
         let nonce = self.doc.snapshot_nonce().to_owned();
-        let Mirror { doc, nodes, keys, top, .. } = self;
+        let Mirror { doc, nodes, keys, dom_slots, top, .. } = self;
         let mut m = doc.mutate();
         let mut dropped: Vec<(u64, Option<u64>)> = Vec::new();
         for op in ops {
@@ -906,7 +1003,7 @@ impl Mirror {
                                         has_reserved,
                                     },
                                 );
-                                set_key(keys, id, Some(n.key));
+                                set_key(keys, dom_slots, id, Some(n.key));
                                 mutations += 1;
                             }
                             Some(e) => mutations += update(&mut m, e.id, &n.kind, &mut e.has_reserved) as u32,
@@ -970,7 +1067,7 @@ impl Mirror {
             let mut stack = vec![key];
             while let Some(k) = stack.pop() {
                 if let Some(e) = nodes.remove(&k) {
-                    set_key(keys, e.id, None);
+                    set_key(keys, dom_slots, e.id, None);
                     // A detached parent's last child list can still name
                     // subtrees moved earlier in this delta. Their new parent
                     // now owns their forward and reverse key mappings.
@@ -1037,8 +1134,11 @@ fn missing_from(old: &[u64], new: &[u64]) -> Vec<u64> {
     old.iter().copied().filter(|k| !new.contains(k)).collect()
 }
 
-/// Records `key` (or none) as the key of Blitz node `id`.
-fn set_key(keys: &mut Vec<(NodeId, u64)>, id: NodeId, key: Option<u64>) {
+/// Max `dom_slots` index for O(1) dense lookup (guards against arbitrary synthetic/test keys).
+const MAX_DENSE_DOM_SLOT: usize = 4_000_000;
+
+/// Records `key` (or none) as the key of Blitz node `id`, keeping `dom_slots` in sync.
+fn set_key(keys: &mut Vec<(NodeId, u64)>, dom_slots: &mut Vec<(u32, NodeId)>, id: NodeId, key: Option<u64>) {
     let slot = id.as_u64() as u32 as usize;
     match key {
         Some(key) => {
@@ -1046,10 +1146,29 @@ fn set_key(keys: &mut Vec<(NodeId, u64)>, id: NodeId, key: Option<u64>) {
                 keys.resize(slot + 1, (NodeId::default(), 0));
             }
             keys[slot] = (id, key);
+            if (key >> 59) == 0 {
+                let idx = key as u32 as usize;
+                if idx < MAX_DENSE_DOM_SLOT {
+                    if idx >= dom_slots.len() {
+                        dom_slots.resize(idx + 1, (0, NodeId::default()));
+                    }
+                    dom_slots[idx] = ((key >> 32) as u32, id);
+                }
+            }
         }
         None => {
-            if keys.get(slot).is_some_and(|(at, _)| *at == id) {
-                keys[slot] = (NodeId::default(), 0);
+            if let Some(&(at, old_key)) = keys.get(slot) {
+                if at == id {
+                    keys[slot] = (NodeId::default(), 0);
+                    if (old_key >> 59) == 0 {
+                        let idx = old_key as u32 as usize;
+                        if let Some(entry) = dom_slots.get_mut(idx) {
+                            if entry.1 == id {
+                                *entry = (0, NodeId::default());
+                            }
+                        }
+                    }
+                }
             }
         }
     }

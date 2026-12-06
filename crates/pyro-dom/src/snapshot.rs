@@ -202,6 +202,15 @@ pub struct RenderHtml<'a> {
     pub adopted: Option<&'a dyn Fn(NodeId) -> Vec<(u64, std::rc::Rc<str>)>>,
 }
 
+/// Zero-copy borrowed DOM change for the direct fast path ([`Dom::fast_dom_changes`]):
+/// avoids cloning `QualName`s, attribute `String`s, or text `String`s when every
+/// mutation since the last sync is an in-place text edit or plain-element attribute edit.
+#[derive(Clone, Copy, Debug)]
+pub enum FastDomChange<'a> {
+    Text { key: u64, text: &'a str },
+    PlainElementAttrs { key: u64, name: &'a QualName, attrs: &'a [crate::node::Attr] },
+}
+
 /// Changes to a [`RenderTree`] ([`Dom::render_delta`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RenderDelta {
@@ -1145,6 +1154,201 @@ impl Dom {
                 }
             }
         }
+    }
+
+    /// Zero-copy fast path for in-place text and plain-element attribute changes since `since`.
+    /// Returns `Some(changes)` when every change since `since` can be applied directly from `&Dom`
+    /// without allocating `RenderDelta` / `DeltaOp` / cloned `String`s, or `None` to fall back
+    /// to [`Dom::render_delta`] / [`Dom::render_tree`].
+    pub fn fast_dom_changes(&self, doc: NodeId, since: u64) -> Option<Vec<FastDomChange<'_>>> {
+        let d = self.check(doc).ok()?;
+        if self.shadow_root_count() != 0 {
+            return None;
+        }
+        if self.child_idx_iter(d).any(|c| self.is_xml_stylesheet_pi(c)) {
+            return None;
+        }
+        let mut out: Vec<FastDomChange<'_>> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        for c in self.changes_since(since)? {
+            match c {
+                Change::Pseudo => {}
+                Change::Text(idx) => {
+                    if seen.contains(&idx) {
+                        continue;
+                    }
+                    if !self.slot_live(idx) {
+                        continue;
+                    }
+                    let NodeKind::Text(ref text) = self.n(idx).kind else {
+                        return None;
+                    };
+                    // Verify connected to `d` with no special/non-rendered or auto-dir ancestor.
+                    let mut cur = self.n(idx).parent;
+                    let mut connected = false;
+                    while cur != NIL {
+                        if cur == d {
+                            connected = true;
+                            break;
+                        }
+                        if self.has_auto_directionality(cur) {
+                            return None;
+                        }
+                        if let NodeKind::Element(e) = &self.n(cur).kind {
+                            let local: &str = &e.name.local;
+                            if e.is_html()
+                                && matches!(
+                                    local,
+                                    "script"
+                                        | "noscript"
+                                        | "template"
+                                        | "iframe"
+                                        | "frame"
+                                        | "style"
+                                        | "textarea"
+                                        | "link"
+                                        | "slot"
+                                        | "details"
+                                        | "select"
+                                        | "option"
+                                        | "geolocation"
+                                        | "install"
+                                        | "usermedia"
+                                        | "camera"
+                                        | "microphone"
+                                )
+                            {
+                                return None;
+                            }
+                            if e.name.ns == ns!(svg) && matches!(local, "script" | "style") {
+                                return None;
+                            }
+                        }
+                        cur = self.n(cur).parent;
+                    }
+                    if !connected {
+                        continue;
+                    }
+                    seen.push(idx);
+                    out.push(FastDomChange::Text { key: render_key(self.id_of(idx)), text: text.as_str() });
+                }
+                Change::Attr(idx, _, _) => {
+                    if seen.contains(&idx) {
+                        continue;
+                    }
+                    if !self.slot_live(idx) {
+                        continue;
+                    }
+                    let NodeKind::Element(ref e) = self.n(idx).kind else {
+                        return None;
+                    };
+                    if !e.is_html() {
+                        return None;
+                    }
+                    let local: &str = &e.name.local;
+                    if matches!(
+                        local,
+                        "input"
+                            | "textarea"
+                            | "select"
+                            | "option"
+                            | "optgroup"
+                            | "button"
+                            | "fieldset"
+                            | "form"
+                            | "label"
+                            | "output"
+                            | "meter"
+                            | "progress"
+                            | "link"
+                            | "style"
+                            | "iframe"
+                            | "frame"
+                            | "object"
+                            | "embed"
+                            | "img"
+                            | "video"
+                            | "template"
+                            | "slot"
+                            | "details"
+                            | "summary"
+                            | "dialog"
+                            | "script"
+                            | "noscript"
+                            | "geolocation"
+                            | "install"
+                            | "usermedia"
+                            | "camera"
+                            | "microphone"
+                    ) {
+                        return None;
+                    }
+                    if e.semantic_inline_style().is_some()
+                        || self.style_attribute_blocked_idx(idx)
+                        || self.render_states(idx).is_some()
+                        || self.render_custom_states(idx).is_some()
+                        || e.attrs
+                            .iter()
+                            .any(|a| a.name.ns != ns!() || &*a.name.local == "dir" || &*a.name.local == "popover")
+                    {
+                        return None;
+                    }
+                    let mut cur = idx;
+                    let mut connected = false;
+                    while cur != NIL {
+                        if cur == d {
+                            connected = true;
+                            break;
+                        }
+                        if self.has_auto_directionality(cur) {
+                            return None;
+                        }
+                        if cur != idx {
+                            if let NodeKind::Element(pe) = &self.n(cur).kind {
+                                let pl: &str = &pe.name.local;
+                                if pe.is_html()
+                                    && matches!(
+                                        pl,
+                                        "script"
+                                            | "noscript"
+                                            | "template"
+                                            | "iframe"
+                                            | "frame"
+                                            | "style"
+                                            | "textarea"
+                                            | "link"
+                                            | "slot"
+                                            | "details"
+                                            | "geolocation"
+                                            | "install"
+                                            | "usermedia"
+                                            | "camera"
+                                            | "microphone"
+                                    )
+                                {
+                                    return None;
+                                }
+                                if pe.name.ns == ns!(svg) && matches!(pl, "script" | "style") {
+                                    return None;
+                                }
+                            }
+                        }
+                        cur = self.n(cur).parent;
+                    }
+                    if !connected {
+                        continue;
+                    }
+                    seen.push(idx);
+                    out.push(FastDomChange::PlainElementAttrs {
+                        key: render_key(self.id_of(idx)),
+                        name: &e.name,
+                        attrs: &e.attrs,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
     }
 
     /// What changed in [`Dom::render_tree`] of `doc` since DOM version

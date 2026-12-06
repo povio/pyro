@@ -748,6 +748,7 @@ pub struct PdfPaint {
     /// Paper cuts: links and structure ([`pdf::Extras`]).
     extras: Option<Box<pdf::Extras>>,
     /// The document was laid out again at the paper's width (and back).
+    #[allow(dead_code)]
     relaid: bool,
     timings: Timings,
 }
@@ -1100,7 +1101,7 @@ pub struct Renderer {
     pdf_cache: pdf::PdfCache,
     /// Layout queries of persistent documents, by page (present once the
     /// page's document has been laid out for them).
-    geometry: rustc_hash::FxHashMap<u64, geometry::Geometry>,
+    /// Cached geometry for each page now lives directly on `mirror::Mirror`.
     /// External SVG sprite files of persistent documents, by resource
     /// scope and URL.
     sprites: HashMap<(String, String), Arc<blitz_dom::util::SvgResource>>,
@@ -1528,7 +1529,6 @@ impl Renderer {
             scroll_targets: HashMap::new(),
             stuck: HashMap::new(),
             pdf_cache: pdf::PdfCache::default(),
-            geometry: rustc_hash::FxHashMap::default(),
             sprites: HashMap::new(),
             svg_images: HashMap::new(),
             fetch_timeout: Duration::from_secs(10),
@@ -1645,7 +1645,6 @@ impl Renderer {
     pub fn forget_document(&mut self, page: u64) {
         self.invalidate_fb(page);
         self.mirrors.remove(&page);
-        self.geometry.remove(&page);
         self.animations.remove(&page);
         if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
             scroll.applied = false;
@@ -1721,7 +1720,7 @@ impl Renderer {
     pub fn interest_button_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
         use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let mut hit = None;
         let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
         while let Some(id) = stack.pop() {
@@ -1771,7 +1770,7 @@ impl Renderer {
         use blitz_dom::node::{ListItemLayoutPosition, Marker};
         use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let mut hit = None;
         let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
         while let Some(id) = stack.pop() {
@@ -2775,7 +2774,6 @@ impl Renderer {
             m.doc.clear_content_visibility_forcing();
         }
         self.prepare(snap, fetcher, &mut fresh, &mut timings, false)?;
-        self.geometry.entry(live.page).or_default();
         Ok(timings)
     }
 
@@ -2792,16 +2790,7 @@ impl Renderer {
         if let Some(m) = self.mirrors.get_mut(&live.page) {
             m.doc.clear_content_visibility_forcing();
         }
-        let geometry_generation =
-            self.mirrors.get(&live.page).map_or(0, |m| m.doc.root_node().tree().geometry_generation());
         self.prepare_inner(snap, fetcher, &mut fresh, &mut timings, false, true)?;
-        if self
-            .mirrors
-            .get(&live.page)
-            .is_some_and(|m| m.doc.root_node().tree().geometry_generation() != geometry_generation)
-        {
-            self.geometry.entry(live.page).or_default();
-        }
         Ok(timings)
     }
 
@@ -2817,6 +2806,67 @@ impl Renderer {
             m.bridge.set_frames(&frames);
             m.doc.set_frame_table(frames);
         }
+    }
+
+    pub fn sync_dom_fast(
+        &mut self,
+        page: u64,
+        changes: &[pyro_dom::snapshot::FastDomChange<'_>],
+        viewport: (u32, u32, f64, bool, bool),
+        style_only: bool,
+        anchors: &[(u64, u64)],
+    ) -> Result<Timings, RenderError> {
+        self.invalidate_fb(page);
+        let started = Instant::now();
+        let mut timings = Timings::default();
+        let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let (w, h, dpr, dark, print) = viewport;
+        if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) != (w, h, dpr.to_bits(), dark, print)
+        {
+            return Err(RenderError::BadArea("the viewport changed".into()));
+        }
+        m.apply_fast_dom_changes(changes)
+            .map_err(|_| RenderError::BadArea("fast dom changes do not fit the document".into()))?;
+        m.set_popover_anchors(anchors);
+        m.doc.clear_content_visibility_forcing();
+        self.apply_animations(page);
+        let need_layout = !style_only
+            || self
+                .mirrors
+                .get(&page)
+                .is_some_and(|m| m.doc.has_scroll_driven_animations() || m.doc.uses_scroll_markers());
+        if need_layout {
+            self.ensure_mirror_fonts(page);
+        }
+        let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let profiling = profiling::on();
+        let mirrored = profiling.then(|| started.elapsed());
+        let mirror::Mirror { doc, bridge, interest_popover_anchors, .. } = m;
+        let style_only = !need_layout;
+        let (fetch, passes, resolved_latest) =
+            bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
+        let resolving = profiling.then(Instant::now);
+        if !resolved_latest {
+            crate::color_profile::with_document_color_profiles(doc, |doc| match style_only {
+                true => doc.resolve_style(0.0),
+                false => doc.resolve(0.0),
+            });
+        }
+        if !style_only
+            && !interest_popover_anchors.is_empty()
+            && doc.refresh_interest_popover_anchors(interest_popover_anchors)
+        {
+            crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
+        }
+        timings.layout_passes = passes;
+        timings.fetch = fetch;
+        if let (Some(mirrored), Some(resolving)) = (mirrored, resolving) {
+            let resolved = resolving.elapsed();
+            let total = started.elapsed();
+            sync_profile::record(mirrored, total.saturating_sub(mirrored + resolved), resolved);
+            timings.layout = total.saturating_sub(fetch);
+        }
+        Ok(timings)
     }
 
     pub fn sync_delta(
@@ -2867,7 +2917,6 @@ impl Renderer {
         let mirrored = profiling.then(|| started.elapsed());
         let mirror::Mirror { doc, bridge, interest_popover_anchors, .. } = m;
         let style_only = !need_layout;
-        let geometry_generation = doc.root_node().tree().geometry_generation();
         let (fetch, passes, resolved_latest) =
             bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
         let resolving = profiling.then(Instant::now);
@@ -2891,9 +2940,6 @@ impl Renderer {
             let total = started.elapsed();
             sync_profile::record(mirrored, total.saturating_sub(mirrored + resolved), resolved);
             timings.layout = total.saturating_sub(fetch);
-        }
-        if !style_only || doc.root_node().tree().geometry_generation() != geometry_generation {
-            self.geometry.entry(page).or_default();
         }
         Ok(timings)
     }
@@ -2972,14 +3018,9 @@ impl Renderer {
             m.undisplayed.get_mut().clear();
         }
         if changed && style_only {
-            let generation = m.doc.root_node().tree().geometry_generation();
             m.doc.resolve_style(0.0);
-            if m.doc.root_node().tree().geometry_generation() != generation {
-                self.geometry.insert(page, Default::default());
-            }
         } else if changed {
             m.doc.resolve(0.0);
-            self.geometry.insert(page, Default::default());
         }
     }
 
@@ -4403,8 +4444,6 @@ impl Renderer {
         }
         m.doc.clear_content_visibility_forcing();
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
         true
     }
 
@@ -4442,8 +4481,6 @@ impl Renderer {
             return false;
         }
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
         true
     }
 
@@ -4466,8 +4503,6 @@ impl Renderer {
         }
         m.doc.force_content_visibility(node);
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
         true
     }
 
@@ -4480,8 +4515,6 @@ impl Renderer {
             return;
         }
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
     }
 
     pub fn element_pseudo_style(
@@ -4549,7 +4582,7 @@ impl Renderer {
     /// as of the last [`Renderer::sync_layout`] (see [`LayoutBox`]).
     pub fn element_box(&self, page: u64, key: u64) -> Option<LayoutBox> {
         let m = self.mirrors.get(&page)?;
-        self.geometry.get(&page)?.element_box(&m.doc, m.node(key)?)
+        m.geometry.element_box(&m.doc, m.node(key)?)
     }
 
     /// The CSS boxes of the element keyed `key` in `page`'s persistent
@@ -4557,7 +4590,7 @@ impl Renderer {
     /// [`BoxQuads`]).
     pub fn element_quads(&self, page: u64, key: u64) -> Option<BoxQuads> {
         let m = self.mirrors.get(&page)?;
-        self.geometry.get(&page)?.element_quads(&m.doc, m.node(key)?)
+        m.geometry.element_quads(&m.doc, m.node(key)?)
     }
 
     /// pyro: how the box `key` under a transform answers a hit test at `(x, y)` (document CSS px):
@@ -4565,22 +4598,22 @@ impl Renderer {
     /// a translation applies to it, or it is unknown.
     pub fn hit_plane(&self, page: u64, key: u64, x: f64, y: f64) -> Option<(bool, Option<(u64, f64)>)> {
         let m = self.mirrors.get(&page)?;
-        let (inside, depth) = self.geometry.get(&page)?.hit_plane(&m.doc, m.node(key)?, x, y)?;
+        let (inside, depth) = m.geometry.hit_plane(&m.doc, m.node(key)?, x, y)?;
         Some((inside, depth.and_then(|(root, z)| Some((m.key_of(root)?, z)))))
     }
 
     /// pyro: whether `(x, y)` (document CSS px, as the box is placed) is inside the shape `shape`
     /// of the element `key` (see `Geometry::hit_shape`); `true` when it has none or is unknown.
     pub fn hit_shape(&self, page: u64, key: u64, shape: HitShape, x: f64, y: f64) -> bool {
-        let (Some(m), Some(g)) = (self.mirrors.get(&page), self.geometry.get(&page)) else { return true };
-        m.node(key).is_none_or(|id| g.hit_shape(&m.doc, id, shape, x, y))
+        let Some(m) = self.mirrors.get(&page) else { return true };
+        m.node(key).is_none_or(|id| m.geometry.hit_shape(&m.doc, id, shape, x, y))
     }
 
     pub fn overflowing_text_hits(&self, page: u64, key: u64, border: [f64; 4]) -> Vec<[f64; 4]> {
         let Some(mirror) = self.mirrors.get(&page) else { return Vec::new() };
-        let (Some(geometry), Some(id)) = (self.geometry.get(&page), mirror.node(key)) else { return Vec::new() };
+        let Some(id) = mirror.node(key) else { return Vec::new() };
         let [left, top, width, height] = border;
-        geometry.overflowing_text_hits(&mirror.doc, id, kurbo::Rect::new(left, top, left + width, top + height))
+        mirror.geometry.overflowing_text_hits(&mirror.doc, id, kurbo::Rect::new(left, top, left + width, top + height))
             .into_iter().map(|rect| [rect.x0, rect.y0, rect.width(), rect.height()]).collect()
     }
 
@@ -4588,7 +4621,7 @@ impl Renderer {
     /// these only include the part reachable through the owning fragment's hit traversal.
     pub fn element_fragments(&self, page: u64, key: u64) -> Option<Vec<[f64; 4]>> {
         let m = self.mirrors.get(&page)?;
-        let (g, id) = (self.geometry.get(&page)?, m.node(key)?);
+        let (g, id) = (&m.geometry, m.node(key)?);
         let node = m.doc.get_node(id)?;
         if !g.in_layout_tree(&m.doc, id) {
             let quads = g.element_quads(&m.doc, id)?;
@@ -4646,18 +4679,24 @@ impl Renderer {
     pub fn page_layout(&self, page: u64) -> Option<LayoutBoxes> {
         let t = Instant::now();
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let doc = &m.doc;
         let mut boxes = Vec::new();
         let mut sticky = Vec::new();
         // Tree order (paint order among equals for hit testing).
         let mut stack: Vec<_> = doc.try_root_element().map(|root| root.id).into_iter().collect();
+        let mut children: Vec<blitz_dom::NodeId> = Vec::new();
         while let Some(id) = stack.pop() {
             let Some(node) = doc.get_node(id) else { continue };
             // (The items of a flex or grid container in order-modified document order: the paint order.)
-            let mut children = node.children.to_vec();
-            hit::order_items(doc, id, &mut children);
-            stack.extend(children.iter().rev().copied());
+            if node.children.len() > 1 {
+                children.clear();
+                children.extend_from_slice(&node.children);
+                hit::order_items(doc, id, &mut children);
+                stack.extend(children.iter().rev().copied());
+            } else if let Some(&only) = node.children.first() {
+                stack.push(only);
+            }
             if !node.is_element() {
                 continue;
             }
@@ -4688,7 +4727,7 @@ impl Renderer {
     /// last synced (by the node's key), in layout order.
     pub fn page_words(&self, page: u64) -> Option<Vec<(u64, TextWord)>> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         Some(g.text_words(&m.doc).into_iter().filter_map(|w| Some((m.key_of(w.node)?, w))).collect())
     }
 
@@ -4697,7 +4736,7 @@ impl Renderer {
     /// formatting contexts in and around it. `None`: not a node of the page.
     pub fn subtree_words(&self, page: u64, key: u64) -> Option<Vec<(u64, TextWord)>> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let within = m.node(key)?;
         Some(g.subtree_words(&m.doc, within).into_iter().filter_map(|w| Some((m.key_of(w.node)?, w))).collect())
     }
@@ -4710,7 +4749,7 @@ impl Renderer {
     /// query needs only its ancestors', not every sticky box of the page.
     pub fn sticky_element(&self, page: u64, key: u64) -> Option<StickyBox> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let doc = &m.doc;
         let id = m.node(key)?;
         let node = doc.get_node(id)?;
@@ -4727,7 +4766,7 @@ impl Renderer {
 
     pub fn sticky_elements(&self, page: u64) -> Option<Vec<(u64, StickyBox)>> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let doc = &m.doc;
         let mut out: Vec<(u64, StickyBox)> = doc
             .sticky_node_ids()
@@ -4767,8 +4806,7 @@ impl Renderer {
         if m.doc.hit_overflow_is_stale() {
             return None;
         }
-        let g = self.geometry.get(&page)?;
-        Some(hit::candidates(g, m, probe, offset, shifted))
+        Some(hit::candidates(&m.geometry, m, probe, offset, shifted))
     }
 
     /// Brings the hit bounds of `page`'s persistent document up to date with
@@ -4825,10 +4863,7 @@ impl Renderer {
 
     /// Whether any element of `page`'s document is `position: sticky`.
     pub fn has_sticky(&self, page: u64) -> bool {
-        match (self.mirrors.get(&page), self.geometry.get(&page)) {
-            (Some(m), Some(g)) => g.has_sticky(&m.doc),
-            _ => false,
-        }
+        self.mirrors.get(&page).is_some_and(|m| m.geometry.has_sticky(&m.doc))
     }
 
     /// The keys of the elements at viewport point (`x`, `y`) of `page`'s
@@ -4895,9 +4930,6 @@ impl Renderer {
     ) -> Result<PdfPaint, RenderError> {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let paint = paint_document(&mut m.doc, viewport, dpr.clamp(0.1, 16.0), opts, Timings::default())?;
-        if paint.relaid {
-            self.geometry.entry(page).or_default();
-        }
         Ok(paint)
     }
 

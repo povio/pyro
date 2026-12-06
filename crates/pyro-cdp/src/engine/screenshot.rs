@@ -30,7 +30,7 @@ use std::time::Instant;
 use pyro_browser::{Browser, PageId, ResourceKind};
 use pyro_dom::NodeId;
 use pyro_render::worker::{Baseline, Captured, ImageFormat, Job, MatchOptions, MatchOutcome, RawFormat, RenderWorker};
-use pyro_render::{Area, Backend, DeltaOp, Fetcher, Live, Snapshot, Timings, Tree, TreeKind, TreeNode};
+use pyro_render::{Area, Backend, DeltaOp, Fetcher, Live, Snapshot, Timings, Tree, TreeKind};
 use pyro_runtime::LoopHandle;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -511,25 +511,6 @@ fn kind_of(options: &pyro_render::FetchOptions) -> ResourceKind {
     }
 }
 
-/// pyro-dom's render tree as pyro-render takes it (the same `QualName`s).
-pub(super) fn convert(t: pyro_dom::snapshot::RenderTree) -> Tree {
-    use pyro_dom::snapshot::RenderNodeKind;
-    Tree {
-        nodes: t
-            .nodes
-            .into_iter()
-            .map(|n| TreeNode {
-                key: n.key,
-                parent: n.parent,
-                kind: match n.kind {
-                    RenderNodeKind::Element { name, attrs } => TreeKind::Element { name, attrs },
-                    RenderNodeKind::Text(t) => TreeKind::Text(t),
-                },
-            })
-            .collect(),
-    }
-}
-
 fn ops_may_replace_input(ops: &[DeltaOp]) -> bool {
     let is_input = |kind: &TreeKind| {
         matches!(kind, TreeKind::Element { name, .. } if &*name.local == "input")
@@ -538,28 +519,6 @@ fn ops_may_replace_input(ops: &[DeltaOp]) -> bool {
         DeltaOp::Node { kind, .. } => is_input(kind),
         DeltaOp::Children { nodes, .. } => nodes.iter().any(|n| is_input(&n.kind)),
     })
-}
-
-fn convert_delta(d: pyro_dom::snapshot::RenderDelta) -> Vec<DeltaOp> {
-    use pyro_dom::snapshot::{DeltaOp as D, RenderNodeKind};
-    let kind = |k| match k {
-        RenderNodeKind::Element { name, attrs } => TreeKind::Element { name, attrs },
-        RenderNodeKind::Text(t) => TreeKind::Text(t),
-    };
-    d.ops
-        .into_iter()
-        .map(|op| match op {
-            D::Node { key, kind: k } => DeltaOp::Node { key, kind: kind(k) },
-            D::Children { parent, kids, nodes } => DeltaOp::Children {
-                parent,
-                kids,
-                nodes: nodes
-                    .into_iter()
-                    .map(|n| TreeNode { key: n.key, parent: n.parent, kind: kind(n.kind) })
-                    .collect(),
-            },
-        })
-        .collect()
 }
 
 fn sheet_hashes(dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Vec<(NodeId, bool, u64)> {
@@ -709,7 +668,7 @@ impl EngineHost {
         };
         let (s, live, delta) = if let Some(mut s) = pre_paint {
             self.renders.live.remove(&pid);
-            let tree = Arc::new(convert(s.tree.take().unwrap_or_default()));
+            let tree = Arc::new(Tree::from(s.tree.take().unwrap_or_default()));
             (s, tree, None)
         } else {
             let same_doc = self.renders.live.get(&pid).is_some_and(|l| {
@@ -743,21 +702,48 @@ impl EngineHost {
                             let d = dom.dom.borrow();
                             let layout = dom.layout();
                             let style = layout.style();
-                            let style_text = |owner: NodeId| style.sheet_text(&d, owner).map(str::to_owned);
-                            let stylesheet_href = |link: NodeId| {
-                                let _ = style.sheet_text(&d, link)?;
-                                style.sheet_base_url(&d, link, &base_url)
+                            let fast_ops = if restyled.is_empty() && !style.has_adopted() {
+                                d.fast_dom_changes(dom.document(), l.stamp.1).map(|changes| {
+                                    use pyro_dom::snapshot::FastDomChange;
+                                    changes
+                                        .into_iter()
+                                        .map(|c| match c {
+                                            FastDomChange::Text { key, text } => {
+                                                DeltaOp::Node { key, kind: TreeKind::Text(text.to_owned()) }
+                                            }
+                                            FastDomChange::PlainElementAttrs { key, name, attrs } => DeltaOp::Node {
+                                                key,
+                                                kind: TreeKind::Element {
+                                                    name: name.clone(),
+                                                    attrs: attrs
+                                                        .iter()
+                                                        .map(|a| (a.name.clone(), a.value.to_string()))
+                                                        .collect(),
+                                                },
+                                            },
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                            } else {
+                                None
                             };
-                            let adopted = |scope: NodeId| style.adopted_sheets(scope);
-                            let opts = pyro_dom::snapshot::RenderHtml {
-                                style_text: &style_text,
-                                stylesheet_href: &stylesheet_href,
-                                mark: None,
-                                adopted: style.has_adopted().then_some(&adopted as _),
-                            };
-                            d.render_delta(dom.document(), l.stamp.1, &opts).map(|mut delta| {
-                                delta.ops.extend(restyled.iter().filter_map(|&owner| d.render_style_text(owner, &opts)));
-                                convert_delta(delta)
+                            fast_ops.or_else(|| {
+                                let style_text = |owner: NodeId| style.sheet_text(&d, owner).map(str::to_owned);
+                                let stylesheet_href = |link: NodeId| {
+                                    let _ = style.sheet_text(&d, link)?;
+                                    style.sheet_base_url(&d, link, &base_url)
+                                };
+                                let adopted = |scope: NodeId| style.adopted_sheets(scope);
+                                let opts = pyro_dom::snapshot::RenderHtml {
+                                    style_text: &style_text,
+                                    stylesheet_href: &stylesheet_href,
+                                    mark: None,
+                                    adopted: style.has_adopted().then_some(&adopted as _),
+                                };
+                                d.render_delta(dom.document(), l.stamp.1, &opts).map(|mut delta| {
+                                    delta.ops.extend(restyled.iter().filter_map(|&owner| d.render_style_text(owner, &opts)));
+                                    delta.ops
+                                })
                             })
                         };
                         if let Some(ops) = ops.filter(|ops| !ops_may_replace_input(ops)) {
@@ -774,7 +760,7 @@ impl EngineHost {
                     Some(res) => res,
                     None => {
                         let mut s = dom.render_snapshot_tree(&base_url, None);
-                        let tree = Arc::new(convert(s.tree.take().unwrap_or_default()));
+                        let tree = Arc::new(Tree::from(s.tree.take().unwrap_or_default()));
                         let sheets = s.sheets.clone();
                         let hashes = {
                             let d = dom.dom.borrow();
