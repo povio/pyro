@@ -490,3 +490,16 @@ fn external_use_symbol_with_transform_scale_covers_full_height() {
     assert_eq!(px(&img, 25, 75), GREEN, "bottom left");
     assert_eq!(px(&img, 75, 75), GREEN, "bottom right");
 }
+
+#[test]
+fn shape_inside_vertical_renders_lines_when_trailing_space_hangs() {
+    let img = render(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" style="font-family:sans-serif">
+          <defs><rect id="r" x="20" y="10" width="60" height="195"/></defs>
+          <g style="font-size:16px;writing-mode:tb-rl">
+            <text style="shape-inside:url(#r);fill:black">Lorem ipsum dolor sit amet, consectetur adipisicing elit,</text>
+          </g></svg>"##,
+    );
+    let dark = img.data.chunks_exact(4).filter(|p| p[0] < 50 && p[1] < 50 && p[2] < 50).count();
+    assert!(dark > 200, "vertical shape-inside should render wrapped lines even when trailing space hangs past height (dark={dark})");
+}
