@@ -186,6 +186,7 @@ fn css_rule_interface(rule: &CssRule) -> &'static str {
         CssRule::NestedDeclarations(_) => "CSSNestedDeclarations",
         CssRule::ViewTransition(_) => "CSSViewTransitionRule",
         CssRule::Location(_) => "CSSLocationRule",
+        CssRule::ColorProfile(_) => "CSSColorProfileRule",
     }
 }
 
@@ -518,7 +519,7 @@ impl BaseDocument {
         };
 
         let guard = lock.read();
-        if let CssRule::FontFace(_) = &new_rule {
+        if matches!(&new_rule, CssRule::FontFace(_) | CssRule::ColorProfile(_)) {
             let font_origin = self.font_origin();
             crate::net::fetch_font_face_rules(
                 std::iter::once(&new_rule),

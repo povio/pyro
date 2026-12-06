@@ -589,10 +589,10 @@ impl Bridge {
                 continue;
             }
             first_layout = None;
-            match style_only {
+            crate::color_profile::with_document_color_profiles(doc, |doc| match style_only {
                 true => doc.resolve_style(0.0),
                 false => doc.resolve(0.0),
-            }
+            });
             passes += 1;
             if self.outstanding.load(Ordering::Acquire) == 0 {
                 // A resolve may refresh hover after clearing damage, leaving

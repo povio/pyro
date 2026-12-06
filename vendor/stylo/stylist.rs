@@ -66,7 +66,7 @@ use crate::stylesheets::scope_rule::{
 };
 use crate::stylesheets::{
     CounterStyleRule, CssRule, CssRuleRef, EffectiveRulesIterator, FontFaceRule,
-    FontFeatureValuesRule, FontPaletteValuesRule, Origin, OriginSet, PagePseudoClassFlags,
+    ColorProfileRule, FontFeatureValuesRule, FontPaletteValuesRule, Origin, OriginSet, PagePseudoClassFlags,
     PageRule, PerOrigin, PerOriginIter, PositionTryRule, StylesheetContents, StylesheetInDocument,
     ViewTransitionRule, LocationRule,
 };
@@ -2740,6 +2740,9 @@ pub struct ExtraStyleData {
     /// A list of effective font-palette-values rules.
     pub font_palette_values: LayerOrderedVec<Arc<FontPaletteValuesRule>>,
 
+    /// A list of effective color-profile rules.
+    pub color_profiles: LayerOrderedVec<Arc<ColorProfileRule>>,
+
     /// Effective custom functions by dashed name.
     pub functions: LayerOrderedMap<Arc<crate::stylesheets::FunctionRule>>,
 
@@ -2772,6 +2775,11 @@ impl ExtraStyleData {
     /// Add the given @font-palette-values rule.
     fn add_font_palette_values(&mut self, rule: &Arc<FontPaletteValuesRule>, layer: LayerId) {
         self.font_palette_values.push(rule.clone(), layer);
+    }
+
+    /// Add the given @color-profile rule.
+    fn add_color_profile(&mut self, rule: &Arc<ColorProfileRule>, layer: LayerId) {
+        self.color_profiles.push(rule.clone(), layer);
     }
 
     /// Add the given @counter-style rule.
@@ -2833,6 +2841,7 @@ impl ExtraStyleData {
         self.font_feature_values.sort(layers);
         self.functions.sort(layers);
         self.font_palette_values.sort(layers);
+        self.color_profiles.sort(layers);
         self.counter_styles.sort(layers);
         self.position_try_rules.sort(layers);
         self.view_transitions.sort(layers);
@@ -2844,6 +2853,7 @@ impl ExtraStyleData {
         self.font_feature_values.clear();
         self.functions.clear();
         self.font_palette_values.clear();
+        self.color_profiles.clear();
         self.counter_styles.clear();
         self.position_try_rules.clear();
         self.pages.clear();
@@ -2883,6 +2893,7 @@ impl MallocSizeOf for ExtraStyleData {
         n += self.font_feature_values.shallow_size_of(ops);
         n += self.functions.shallow_size_of(ops);
         n += self.font_palette_values.shallow_size_of(ops);
+        n += self.color_profiles.shallow_size_of(ops);
         n += self.counter_styles.shallow_size_of(ops);
         n += self.position_try_rules.shallow_size_of(ops);
         n += self.pages.shallow_size_of(ops);
@@ -4814,6 +4825,10 @@ impl CascadeData {
                     self.extra_data
                         .add_font_palette_values(rule, containing_rule_state.layer_id);
                 },
+                CssRule::ColorProfile(ref rule) => {
+                    self.extra_data
+                        .add_color_profile(rule, containing_rule_state.layer_id);
+                },
                 CssRule::CounterStyle(ref rule) => {
                     self.extra_data.add_counter_style(
                         guard,
@@ -5276,6 +5291,7 @@ impl CascadeData {
                 | CssRule::LayerBlock(..)
                 | CssRule::LayerStatement(..)
                 | CssRule::FontPaletteValues(..)
+                | CssRule::ColorProfile(..)
                 | CssRule::FontFeatureValues(..)
                 | CssRule::Scope(..)
                 | CssRule::StartingStyle(..)

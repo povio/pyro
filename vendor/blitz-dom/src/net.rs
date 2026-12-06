@@ -252,6 +252,8 @@ pub enum Resource {
     LocalFont(Vec<FontSourceCandidate>, FontFaceOverrides),
     /// HTML fetched for an `<iframe>` element's `src`
     DocumentSrc(String),
+    /// ICC color profile fetched for an `@color-profile` rule's `src`
+    ColorProfile(String, Bytes),
     None,
 }
 
@@ -577,6 +579,16 @@ impl ResourceHandler<NestedStylesheetHandler> {
     }
 }
 
+struct ColorProfileHandler {
+    url: String,
+}
+impl NetHandler for ResourceHandler<ColorProfileHandler> {
+    fn bytes(self: Box<Self>, _resolved_url: String, bytes: Bytes) {
+        let url = self.data.url.clone();
+        self.respond(url.clone(), Ok(Resource::ColorProfile(url, bytes)));
+    }
+}
+
 struct FontFaceHandler {
     format: FontFaceSourceFormatKeyword,
     overrides: FontFaceOverrides,
@@ -842,6 +854,27 @@ pub(crate) fn fetch_font_face_rules<'a>(
     }
     let mut flat = Vec::new();
     flatten(rules, read_guard, device, &mut flat);
+    for rule in &flat {
+        if let CssRule::ColorProfile(profile) = rule
+            && let Some(url) = profile.src.as_ref().and_then(|s| s.url())
+        {
+            let resolved = (**url).clone();
+            let mut request = stamped_request(resolved.clone(), abort_signal);
+            request.options = blitz_traits::net::FetchOptions::default()
+                .for_destination(blitz_traits::net::Destination::Image);
+            network_provider.fetch(
+                doc_id,
+                request,
+                ResourceHandler::boxed(
+                    tx.clone(),
+                    doc_id,
+                    node_id,
+                    shell_provider.clone(),
+                    ColorProfileHandler { url: resolved.to_string() },
+                ),
+            );
+        }
+    }
     flat.into_iter()
         .filter_map(|rule| match rule {
             CssRule::FontFace(font_face) => {

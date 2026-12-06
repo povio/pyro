@@ -4,9 +4,61 @@
 
 use std::sync::Arc;
 
-use moxcms::{ColorProfile, DataColorSpace, Layout, TransformExecutor, TransformOptions};
+use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformExecutor, TransformOptions};
 
 type Transform = Arc<dyn TransformExecutor<u8> + Send + Sync>;
+
+/// Compiled ICC-to-sRGB `f32` transform for CSS Color 5 `@color-profile` / `color(--name ...)`.
+#[derive(Clone)]
+pub struct SrgbProfileTransform {
+    channels: usize,
+    transform: Arc<dyn TransformExecutor<f32> + Send + Sync>,
+}
+
+/// CSS Color 5 `@color-profile` `rendering-intent`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum IccRenderingIntent {
+    RelativeColorimetric = 0,
+    AbsoluteColorimetric = 1,
+    Perceptual = 2,
+    Saturation = 3,
+}
+
+impl SrgbProfileTransform {
+    /// Parses `icc` and builds a `f32` transform to linear/encoded sRGB under `intent`.
+    pub fn new(icc: &[u8], intent: IccRenderingIntent) -> Option<Self> {
+        let profile = ColorProfile::new_from_slice(icc).ok()?;
+        let (src_layout, channels) = match profile.color_space {
+            DataColorSpace::Rgb | DataColorSpace::Lab | DataColorSpace::Xyz => (Layout::Rgb, 3),
+            DataColorSpace::Cmyk => (Layout::Rgba, 4),
+            DataColorSpace::Gray => (Layout::Gray, 1),
+            _ => return None,
+        };
+        let srgb = ColorProfile::new_srgb();
+        let opts = TransformOptions {
+            rendering_intent: match intent {
+                IccRenderingIntent::RelativeColorimetric => RenderingIntent::RelativeColorimetric,
+                IccRenderingIntent::AbsoluteColorimetric => RenderingIntent::AbsoluteColorimetric,
+                IccRenderingIntent::Perceptual => RenderingIntent::Perceptual,
+                IccRenderingIntent::Saturation => RenderingIntent::Saturation,
+            },
+            ..Default::default()
+        };
+        let transform = profile.create_transform_f32(src_layout, &srgb, Layout::Rgb, opts).ok()?;
+        Some(Self { channels, transform })
+    }
+
+    /// Converts profile channels to sRGB `[r, g, b]` in `0.0..=1.0`.
+    pub fn to_srgb(&self, input: &[f32]) -> Option<[f32; 3]> {
+        if input.len() < self.channels {
+            return None;
+        }
+        let mut dst = [0.0f32; 3];
+        self.transform.transform(&input[..self.channels], &mut dst).ok()?;
+        Some(dst)
+    }
+}
 
 /// Converts `rgba16` (RGBA16, unpremultiplied) from the colour space of the ICC profile `icc`
 /// directly to RGBA8 sRGB, preserving 16-bit shadow precision (e.g. for linear-light 16-bit PNGs).
@@ -111,6 +163,10 @@ mod tests {
         to_srgb(&swapped, &mut pixels);
         assert!(pixels[0] <= 1 && pixels[1].abs_diff(0x99) <= 1 && pixels[2] <= 1, "{pixels:?}");
         assert_eq!(pixels[3], 255, "alpha stays");
+
+        let xform = SrgbProfileTransform::new(&swapped, IccRenderingIntent::RelativeColorimetric).unwrap();
+        let [r, g, b] = xform.to_srgb(&[0.6, 0.0, 0.0]).unwrap();
+        assert!(r.abs() <= 0.01 && (g - 0.6).abs() <= 0.01 && b.abs() <= 0.01, "{r} {g} {b}");
 
         // A PNG with a cICP chunk (Display P3, full range) converts like the P3 profile; another colour space,
         // a missing chunk or a chunk after the image data does not.

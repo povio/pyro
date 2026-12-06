@@ -30,7 +30,7 @@ use crate::stylesheets::supports_rule::SupportsCondition;
 use crate::stylesheets::{
     AllowImportRules, AppearanceBaseRule, CorsMode, CssRule, CssRuleType, CssRuleTypes, CssRules,
     CustomMediaCondition, CustomMediaRule, DocumentRule, FontFeatureValuesRule,
-    FontPaletteValuesRule, KeyframesRule, MarginRule, MarginRuleType, MediaRule, NamespaceRule,
+    ColorProfileName, ColorProfileRule, FontPaletteValuesRule, KeyframesRule, MarginRule, MarginRuleType, MediaRule, NamespaceRule,
     NestedDeclarationsRule, PageRule, PageSelectors, PositionTryRule, RulesMutateError,
     StartingStyleRule, StyleRule, StylesheetLoader, SupportsRule, ViewTransitionRule, LocationRule,
 };
@@ -254,6 +254,7 @@ pub enum AtRuleType {
     FontFeatureValuesBlock,
     Function,
     FontPaletteValues,
+    ColorProfile,
     CounterStyle,
     Media,
     CustomMedia,
@@ -282,6 +283,7 @@ impl AtRuleType {
             "function" => Self::Function,
             "font-feature-values" => Self::FontFeatureValues,
             "font-palette-values" if crate::pref!("layout.css.font-palette.enabled", gecko = true) => Self::FontPaletteValues,
+            "color-profile" => Self::ColorProfile,
             // pyro: for servo too (blitz-dom reads `system: extends` for list markers).
             "counter-style" => Self::CounterStyle,
             "media" => Self::Media,
@@ -345,6 +347,8 @@ pub enum AtRulePrelude {
     Function(crate::stylesheets::FunctionRule),
     /// A @font-palette-values rule prelude, with its identifier.
     FontPaletteValues(DashedIdent),
+    /// A @color-profile rule prelude, with its name.
+    ColorProfile(ColorProfileName),
     /// A @counter-style rule prelude, with its counter style name.
     CounterStyle(CustomIdent),
     /// A @media rule prelude, with its media queries.
@@ -655,6 +659,10 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
                 let name = DashedIdent::parse(&self.context, input)?;
                 AtRulePrelude::FontPaletteValues(name)
             },
+            AtRuleType::ColorProfile => {
+                let name = ColorProfileName::parse(&self.context, input)?;
+                AtRulePrelude::ColorProfile(name)
+            },
             AtRuleType::CounterStyle => {
                 let name = parse_counter_style_name_definition(input)?;
                 AtRulePrelude::CounterStyle(name)
@@ -750,6 +758,7 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
             | AtRulePrelude::Function(..)
             | AtRulePrelude::FontFeatureValues(..)
             | AtRulePrelude::FontPaletteValues(..)
+            | AtRulePrelude::ColorProfile(..)
             | AtRulePrelude::CounterStyle(..)
             | AtRulePrelude::Keyframes(..)
             | AtRulePrelude::Page(..)
@@ -962,6 +971,16 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
             AtRulePrelude::FontPaletteValues(name) => {
                 self.nest_for_rule(CssRuleType::FontPaletteValues, |p| {
                     CssRule::FontPaletteValues(Arc::new(FontPaletteValuesRule::parse(
+                        &p.context,
+                        input,
+                        name,
+                        source_location,
+                    )))
+                })
+            },
+            AtRulePrelude::ColorProfile(name) => {
+                self.nest_for_rule(CssRuleType::ColorProfile, |p| {
+                    CssRule::ColorProfile(Arc::new(ColorProfileRule::parse(
                         &p.context,
                         input,
                         name,

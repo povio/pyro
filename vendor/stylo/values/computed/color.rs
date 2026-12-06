@@ -19,6 +19,43 @@ use thin_vec::ThinVec;
 
 pub use crate::values::specified::color::{ColorScheme, ForcedColorAdjust, PrintColorAdjust};
 
+thread_local! {
+    static COLOR_PROFILE_RESOLVER: std::cell::Cell<Option<(*const (), *const ())>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// pyro: run `f` with a thread-local `@color-profile` resolver converting `(name, channels, alpha)`
+/// to an `AbsoluteColor`.
+pub fn with_color_profile_resolver<R>(
+    resolver: &dyn Fn(&crate::stylesheets::ColorProfileName, &[f32], f32) -> Option<AbsoluteColor>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<(*const (), *const ())>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COLOR_PROFILE_RESOLVER.with(|cell| cell.set(self.0));
+        }
+    }
+    let ptr: *const dyn Fn(&crate::stylesheets::ColorProfileName, &[f32], f32) -> Option<AbsoluteColor> = resolver;
+    // SAFETY: `ptr` lives for the entire dynamic extent of `f()`, and `Reset` restores the previous slot on exit or panic.
+    let raw: (*const (), *const ()) = unsafe { std::mem::transmute(ptr) };
+    let prev = COLOR_PROFILE_RESOLVER.with(|cell| cell.replace(Some(raw)));
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) fn resolve_color_profile(
+    name: &crate::stylesheets::ColorProfileName,
+    channels: &[f32],
+    alpha: f32,
+) -> Option<AbsoluteColor> {
+    let raw = COLOR_PROFILE_RESOLVER.with(|cell| cell.get())?;
+    // SAFETY: `with_color_profile_resolver` guarantees the target remains valid while installed.
+    let resolver: &dyn Fn(&crate::stylesheets::ColorProfileName, &[f32], f32) -> Option<AbsoluteColor> =
+        unsafe { &*std::mem::transmute::<(*const (), *const ()), *const dyn Fn(&crate::stylesheets::ColorProfileName, &[f32], f32) -> Option<AbsoluteColor>>(raw) };
+    resolver(name, channels, alpha)
+}
+
 /// The computed value of the `color` property.
 pub type ColorPropertyValue = AbsoluteColor;
 

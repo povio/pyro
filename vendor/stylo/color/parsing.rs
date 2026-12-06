@@ -14,6 +14,7 @@ use super::{
     component::{ColorComponent, ColorComponentType},
 };
 use crate::derives::*;
+use crate::stylesheets::ColorProfileName;
 use crate::typed_om::{NumericBaseType, NumericType};
 use crate::{
     parser::{Parse, ParserContext},
@@ -32,6 +33,7 @@ use cssparser::{
     color::{OPAQUE, PredefinedColorSpace, parse_hash_color},
     match_ignore_ascii_case,
 };
+use style_traits::owned_slice::OwnedSlice;
 use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
 
 /// Represents a channel keyword inside a color.
@@ -206,11 +208,12 @@ pub fn parse_color_with(
                     // `lab(calc(50 * 3) 0 0)` serialized as `lab(100 0 0)`.
                     // (The legacy functions `rgb()`, `hsl()` and `hwb()` still resolve when their
                     // `calc()`s are numbers: they serialize as `rgb()` either way.)
-                    let keeps_calc = color_function.has_calc_component()
+                    let keeps_calc = (color_function.has_calc_component()
                         && !matches!(
                             color_function,
                             ColorFunction::Rgb(..) | ColorFunction::Hsl(..) | ColorFunction::Hwb(..)
-                        );
+                        ))
+                        || matches!(color_function, ColorFunction::Profiled(..));
                     if !keeps_calc
                         && let Ok(ComputedColor::Absolute(resolved)) = color_function.to_computed_color(None)
                     {
@@ -468,35 +471,59 @@ fn parse_color_with_color_space(
     arguments: &mut Parser,
     origin_color: Option<SpecifiedColor>,
 ) -> Result<ColorFunction<SpecifiedColor>, ParseError> {
-    let color_space = PredefinedColorSpace::parse(arguments)?;
-    let allowed_channel_keywords = if origin_color.is_some() {
-        match color_space {
-            PredefinedColorSpace::Srgb
-            | PredefinedColorSpace::SrgbLinear
-            | PredefinedColorSpace::DisplayP3
-            | PredefinedColorSpace::DisplayP3Linear
-            | PredefinedColorSpace::A98Rgb
-            | PredefinedColorSpace::ProphotoRgb
-            | PredefinedColorSpace::Rec2020 => ChannelKeyword::rgb(),
-            PredefinedColorSpace::XyzD50 | PredefinedColorSpace::XyzD65 => ChannelKeyword::xyz(),
-        }
-    } else {
-        ChannelKeyword::empty()
-    };
+    let state = arguments.state();
+    if let Ok(color_space) = PredefinedColorSpace::parse(arguments) {
+        let allowed_channel_keywords = if origin_color.is_some() {
+            match color_space {
+                PredefinedColorSpace::Srgb
+                | PredefinedColorSpace::SrgbLinear
+                | PredefinedColorSpace::DisplayP3
+                | PredefinedColorSpace::DisplayP3Linear
+                | PredefinedColorSpace::A98Rgb
+                | PredefinedColorSpace::ProphotoRgb
+                | PredefinedColorSpace::Rec2020 => ChannelKeyword::rgb(),
+                PredefinedColorSpace::XyzD50 | PredefinedColorSpace::XyzD65 => ChannelKeyword::xyz(),
+            }
+        } else {
+            ChannelKeyword::empty()
+        };
 
-    let c1 = parse_number_or_percentage(context, arguments, true, allowed_channel_keywords)?;
-    let c2 = parse_number_or_percentage(context, arguments, true, allowed_channel_keywords)?;
-    let c3 = parse_number_or_percentage(context, arguments, true, allowed_channel_keywords)?;
+        let c1 = parse_number_or_percentage(context, arguments, true, allowed_channel_keywords)?;
+        let c2 = parse_number_or_percentage(context, arguments, true, allowed_channel_keywords)?;
+        let c3 = parse_number_or_percentage(context, arguments, true, allowed_channel_keywords)?;
 
-    let alpha = parse_modern_alpha(context, arguments, allowed_channel_keywords)?;
+        let alpha = parse_modern_alpha(context, arguments, allowed_channel_keywords)?;
 
-    Ok(ColorFunction::Color(
-        origin_color.into(),
-        c1,
-        c2,
-        c3,
+        return Ok(ColorFunction::Color(
+            origin_color.into(),
+            c1,
+            c2,
+            c3,
+            alpha,
+            color_space.into(),
+        ));
+    }
+    arguments.reset(&state);
+    if origin_color.is_some() {
+        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+    }
+    let profile = ColorProfileName::parse(context, arguments)?;
+    let mut channels = Vec::new();
+    while channels.len() < 4 {
+        let Ok(c) = arguments.try_parse(|i| parse_number_or_percentage(context, i, true, ChannelKeyword::empty())) else {
+            break;
+        };
+        channels.push(c);
+    }
+    if channels.is_empty() {
+        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+    }
+    let alpha = parse_modern_alpha(context, arguments, ChannelKeyword::empty())?;
+    Ok(ColorFunction::Profiled(
+        Optional::None,
+        profile,
+        Box::new(OwnedSlice::from_slice(&channels)),
         alpha,
-        color_space.into(),
     ))
 }
 

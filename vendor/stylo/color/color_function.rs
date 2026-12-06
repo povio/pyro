@@ -13,11 +13,13 @@ use super::{
     parsing::{NumberOrAngleComponent, NumberOrPercentageComponent},
 };
 use crate::derives::*;
+use crate::stylesheets::ColorProfileName;
 use crate::values::{
     computed, computed::color::Color as ComputedColor, generics::Optional, normalize,
     specified::color::Color as SpecifiedColor,
 };
 use cssparser::color::{OPAQUE, clamp_floor_256_f32};
+use style_traits::owned_slice::OwnedSlice;
 
 /// Represents a specified color function.
 #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
@@ -88,6 +90,13 @@ pub enum ColorFunction<OriginColor> {
         ColorComponent<NumberOrPercentageComponent>, // alpha
         ColorSpace,
     ),
+    /// <https://drafts.csswg.org/css-color-5/#custom-color>
+    Profiled(
+        Optional<OriginColor>,
+        ColorProfileName,
+        Box<OwnedSlice<ColorComponent<NumberOrPercentageComponent>>>,
+        ColorComponent<NumberOrPercentageComponent>,
+    ),
     /// <https://drafts.csswg.org/css-color-5/#relative-alpha>
     Alpha(
         OriginColor,                                 // origin
@@ -115,6 +124,9 @@ impl ColorFunction<SpecifiedColor> {
             Self::Oklab(_, c0, c1, c2, alpha) => calc(c0) || calc(c1) || calc(c2) || calc(alpha),
             Self::Oklch(_, c0, c1, c2, alpha) => calc(c0) || calc(c1) || calc(c2) || calc(alpha),
             Self::Color(_, c0, c1, c2, alpha, _) => calc(c0) || calc(c1) || calc(c2) || calc(alpha),
+            Self::Profiled(_, _, channels, alpha) => {
+                channels.iter().any(calc) || calc(alpha)
+            },
             Self::Alpha(_, alpha) => calc(alpha),
         }
     }
@@ -195,6 +207,12 @@ impl ColorFunction<SpecifiedColor> {
                 }
                 number(alpha, 1.0, Some((0.0, 1.0)));
             },
+            Self::Profiled(_, _, channels, alpha) => {
+                for c in channels.iter_mut() {
+                    number(c, 1.0, None);
+                }
+                number(alpha, 1.0, Some((0.0, 1.0)));
+            },
             Self::Alpha(..) => {},
         }
     }
@@ -267,6 +285,16 @@ impl<Color> ColorFunction<Color> {
                 alpha.clone(),
                 *color_space,
             ),
+            ColorFunction::Profiled(o, profile, channels, alpha) => ColorFunction::Profiled(
+                match o.as_ref() {
+                    Some(c) => Some(f(c)?),
+                    None => None,
+                }
+                .into(),
+                profile.clone(),
+                channels.clone(),
+                alpha.clone(),
+            ),
             ColorFunction::Alpha(o, alpha) => ColorFunction::Alpha(f(o)?, alpha.clone()),
         })
     }
@@ -281,7 +309,8 @@ impl<Color> ColorFunction<Color> {
             | Self::Lch(o, ..)
             | Self::Oklab(o, ..)
             | Self::Oklch(o, ..)
-            | Self::Color(o, ..) => o.as_ref(),
+            | Self::Color(o, ..)
+            | Self::Profiled(o, ..) => o.as_ref(),
             Self::Alpha(o, ..) => Some(o),
         }
     }
@@ -388,6 +417,18 @@ impl<Color> ColorFunction<Color> {
                     c2.to_computed_value(context, converted.as_ref())?,
                     alpha.to_computed_value(context, converted.as_ref())?,
                     *color_space,
+                )
+            },
+            ColorFunction::Profiled(_, profile, channels, alpha) => {
+                let mut computed = Vec::with_capacity(channels.len());
+                for c in channels.iter() {
+                    computed.push(c.to_computed_value(context, None)?);
+                }
+                ColorFunction::Profiled(
+                    Optional::from(origin),
+                    profile.clone(),
+                    Box::new(OwnedSlice::from_slice(&computed)),
+                    alpha.to_computed_value(context, None)?,
                 )
             },
             ColorFunction::Alpha(_, alpha) => {
@@ -565,6 +606,15 @@ impl ColorFunction<ComputedColor> {
                 b.resolve()?.map(|c| c.to_number(1.0)),
                 alpha!(alpha),
             ),
+            ColorFunction::Profiled(_, profile, channels, alpha) => {
+                let mut resolved = [0.0f32; 4];
+                let len = channels.len().min(4);
+                for (i, c) in channels.iter().take(len).enumerate() {
+                    resolved[i] = c.resolve()?.map_or(0.0, |v| v.to_number(1.0));
+                }
+                let a = alpha!(alpha).unwrap_or(OPAQUE);
+                computed::color::resolve_color_profile(profile, &resolved[..len], a).ok_or(())?
+            },
             ColorFunction::Alpha(origin_color, alpha) => {
                 let origin_color = origin_color.as_absolute().ok_or(())?;
                 origin_color.with_alpha(alpha!(alpha))
@@ -583,7 +633,7 @@ impl ColorFunction<ComputedColor> {
             .and_then(|r| r.to_absolute_color())
             .unwrap_or_else(|_| {
                 debug_assert!(
-                    false,
+                    matches!(self, Self::Profiled(..)),
                     "the color could not be resolved even with a currentcolor specified?"
                 );
                 AbsoluteColor::TRANSPARENT_BLACK
@@ -626,6 +676,10 @@ impl<C: style_traits::ToCss> style_traits::ToCss for ColorFunction<C> {
                 (origin_color.as_ref(), alpha, true)
             },
             Self::Color(origin_color, _, _, _, alpha, _) => {
+                dest.write_str("color(")?;
+                (origin_color.as_ref(), alpha, true)
+            },
+            Self::Profiled(origin_color, _, _, alpha) => {
                 dest.write_str("color(")?;
                 (origin_color.as_ref(), alpha, true)
             },
@@ -683,6 +737,13 @@ impl<C: style_traits::ToCss> style_traits::ToCss for ColorFunction<C> {
                 color_space.to_css(dest)?;
                 dest.write_str(" ")?;
                 serialize_components!(c0, c1, c2);
+            },
+            Self::Profiled(_, profile, channels, _) => {
+                profile.to_css(dest)?;
+                for c in channels.iter() {
+                    dest.write_str(" ")?;
+                    c.to_css(dest)?;
+                }
             },
             Self::Alpha(_, _) => {},
         }

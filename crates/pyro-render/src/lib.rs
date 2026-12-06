@@ -20,6 +20,7 @@
 //! HTML: the renderer keeps the page's Blitz document and applies only what
 //! changed since its previous render (`mirror` module).
 
+mod color_profile;
 mod compare;
 mod geometry;
 mod hash;
@@ -2487,16 +2488,16 @@ impl Renderer {
         timings.layout_passes = passes;
         let resolving = profiling.then(Instant::now);
         if !resolved_latest {
-            match style_only {
+            crate::color_profile::with_document_color_profiles(doc, |doc| match style_only {
                 true => doc.resolve_style(0.0),
                 false => doc.resolve(0.0),
-            }
+            });
         }
         if !style_only
             && !interest_anchors.is_empty()
             && doc.refresh_interest_popover_anchors(&interest_anchors)
         {
-            doc.resolve(0.0);
+            crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
         }
         if let Some((id, start, end)) = control {
             doc.set_text_input_selection(id, start, end);
@@ -2692,8 +2693,10 @@ impl Renderer {
             let bg_cmds = scene.commands.len();
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
-                    transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
-                    blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                    crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
+                        blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                    });
                 });
             });
             for transition in &transitions { transition.clear(doc); }
@@ -2726,14 +2729,16 @@ impl Renderer {
             );
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
-                    transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
-                    if transitions.is_empty() {
-                        blitz_paint::paint_scene_for_device_clipped(
-                            &mut page, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
-                        );
-                    } else {
-                        blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
-                    }
+                    crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
+                        if transitions.is_empty() {
+                            blitz_paint::paint_scene_for_device_clipped(
+                                &mut page, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                            );
+                        } else {
+                            blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                        }
+                    });
                 });
             });
             for transition in &transitions { transition.clear(doc); }
@@ -2867,16 +2872,16 @@ impl Renderer {
             bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
         let resolving = profiling.then(Instant::now);
         if !resolved_latest {
-            match style_only {
+            crate::color_profile::with_document_color_profiles(doc, |doc| match style_only {
                 true => doc.resolve_style(0.0),
                 false => doc.resolve(0.0),
-            }
+            });
         }
         if !style_only
             && !interest_popover_anchors.is_empty()
             && doc.refresh_interest_popover_anchors(interest_popover_anchors)
         {
-            doc.resolve(0.0);
+            crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
         }
         timings.layout_passes = passes;
         timings.fetch = fetch;
@@ -5006,7 +5011,11 @@ impl Renderer {
         }
         let id = m.node(key)?;
         let (scene, size, ink, taints) = anyrender_svg::with_text_threshold(threshold, || {
-            blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || blitz_paint::paint_element_subtree(&mut m.doc, id, scale))
+            blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || {
+                crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                    blitz_paint::paint_element_subtree(doc, id, scale)
+                })
+            })
         })?;
         let (ox, oy, width, height) = element_raster_bounds(size, ink)?;
         let retained_scene: Option<std::sync::Arc<dyn pyro_dom::geometry::ElementScene>> =
@@ -5387,9 +5396,11 @@ impl Renderer {
                     let mut page = Scene::new();
                     anyrender_svg::with_text_threshold(threshold, || {
                         blitz_paint::with_glyph_grid(transform, subpixel, || {
-                            blitz_paint::paint_scene_for_device_clipped(
-                                &mut page, doc, dpr, w, h, 0, 0, transform, paint_clip,
-                            );
+                            crate::color_profile::with_document_color_profiles(doc, |doc| {
+                                blitz_paint::paint_scene_for_device_clipped(
+                                    &mut page, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                                );
+                            });
                         });
                     });
                     doc.set_dom_selection(None);
@@ -5447,7 +5458,9 @@ impl Renderer {
         let bg_cmds = scene.commands.len();
         anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || {
-                blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, w, h, 0, 0, Affine::IDENTITY);
+                crate::color_profile::with_document_color_profiles(doc, |doc| {
+                    blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, w, h, 0, 0, Affine::IDENTITY);
+                });
             });
         });
         doc.set_dom_selection(None);
@@ -5733,7 +5746,9 @@ fn paint_document(
     let extent_w = pages.iter().map(|p| p.rect.x1).fold(doc_w, f64::max);
     let mut scene = Scene::new();
     let (w, h) = (extent_w.ceil() as u32, extent_h.ceil() as u32);
-    let runs = blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background);
+    let runs = crate::color_profile::with_document_color_profiles(doc, |doc| {
+        blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background)
+    });
     timings.scene = t.elapsed();
     let scale = pdf::PX_TO_PT / dpr;
     Ok(PdfPaint { scene, pages, by_selector: true, scale, runs, extras: None, relaid: false, timings })
@@ -5880,7 +5895,9 @@ fn paint_paper(
     let extent_w = pages.iter().map(|p| p.rect.x1).fold(doc_w, f64::max);
     let mut scene = Scene::new();
     let (w, h) = (extent_w.ceil() as u32, extent_h.ceil() as u32);
-    let runs = blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background);
+    let runs = crate::color_profile::with_document_color_profiles(doc, |doc| {
+        blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background)
+    });
     let mut extras = pdf_extras(doc, &runs, dpr, opts.tagged);
     extras.slice_height = ph;
     extras.shown_height = match opts.page_area {

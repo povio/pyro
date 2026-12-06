@@ -536,6 +536,8 @@ pub struct BaseDocument {
     /// id: `@font-palette-values` rules name the fonts they apply to by family
     /// (`BaseDocument::font_face_families`).
     pub(crate) font_face_families: HashMap<u64, Vec<String>>,
+    /// pyro: ICC profile bytes fetched for `@color-profile` rules, keyed by resolved `src` URL.
+    pub(crate) color_profile_bytes: HashMap<String, Arc<Vec<u8>>>,
     /// pyro: whether a font (its family list, size and weight) has every glyph one em wide, as this
     /// document's fonts shaped it (the default width of a text field, `square_input_font`): a
     /// handful of entries, emptied when a font is registered (a family name then means another
@@ -1147,6 +1149,7 @@ impl BaseDocument {
             highlight_style_cache: RefCell::new(HashMap::new()),
             font_ctx,
             font_face_families: HashMap::new(),
+            color_profile_bytes: HashMap::new(),
             square_fonts: HashMap::new(),
             thread_font_contexts: ThreadLocal::new(),
             thread_layout_contexts: ThreadLocal::new(),
@@ -1453,6 +1456,27 @@ impl BaseDocument {
         self.stylist
             .iter_extra_data_origins_rev()
             .flat_map(|(data, _)| data.font_palette_values.iter().map(|(rule, _)| rule))
+    }
+
+    /// pyro: whether the document has any active `@color-profile` rules.
+    pub fn has_color_profiles(&self) -> bool {
+        self.stylist
+            .iter_extra_data_origins_rev()
+            .any(|(data, _)| !data.color_profiles.is_empty())
+    }
+
+    /// pyro: the `@color-profile` rules in effect, in cascade order (later wins).
+    pub fn color_profile_rules(
+        &self,
+    ) -> impl Iterator<Item = &style::servo_arc::Arc<style::stylesheets::ColorProfileRule>> + '_ {
+        self.stylist
+            .iter_extra_data_origins_rev()
+            .flat_map(|(data, _)| data.color_profiles.iter().map(|(rule, _)| rule))
+    }
+
+    /// pyro: fetched ICC profile bytes for an `@color-profile` `src` URL, if loaded.
+    pub fn color_profile_bytes(&self, url: &str) -> Option<&Arc<Vec<u8>>> {
+        self.color_profile_bytes.get(url)
     }
 
     pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
@@ -2563,6 +2587,11 @@ impl BaseDocument {
                 out.push((slot.url.as_str().to_owned(), slot.options.clone()));
             }
         }
+        for rule in self.color_profile_rules() {
+            if let Some(url) = rule.src.as_ref().and_then(|s| s.url()) {
+                out.push((url.as_str().to_owned(), Default::default()));
+            }
+        }
         out
     }
 
@@ -3485,6 +3514,16 @@ impl BaseDocument {
                         }
                     }
                 }
+            }
+            Resource::ColorProfile(url, bytes) => {
+                self.color_profile_bytes.insert(url, Arc::new(bytes.to_vec()));
+                if let Some(root) = self.try_root_element() {
+                    let id = root.id;
+                    self.nodes[id].set_restyle_hint(RestyleHint::recascade_subtree());
+                }
+                self.mark_all_damaged();
+                #[cfg(feature = "svg")]
+                self.damage_inline_svgs();
             }
             Resource::None => {
                 // Do nothing

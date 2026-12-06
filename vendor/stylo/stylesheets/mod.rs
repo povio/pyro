@@ -5,6 +5,7 @@
 //! Style sheets and their CSS rules.
 
 mod appearance_base_rule;
+pub mod color_profile_rule;
 pub mod container_rule;
 mod counter_style_rule;
 mod document_rule;
@@ -55,6 +56,7 @@ use style_traits::{CssStringWriter, ParsingMode};
 use to_shmem::{SharedMemoryBuilder, ToShmem};
 
 pub use self::appearance_base_rule::AppearanceBaseRule;
+pub use self::color_profile_rule::{ColorProfileName, ColorProfileRenderingIntent, ColorProfileRule};
 pub use self::container_rule::ContainerRule;
 pub use self::counter_style_rule::CounterStyleRule;
 pub use self::document_rule::DocumentRule;
@@ -367,6 +369,8 @@ pub enum CssRule {
     ViewTransition(Arc<ViewTransitionRule>),
     /// A `@location` rule.
     Location(Arc<LocationRule>),
+    /// A `@color-profile` rule.
+    ColorProfile(Arc<ColorProfileRule>),
 }
 
 impl CssRule {
@@ -399,6 +403,7 @@ impl CssRule {
             CssRule::FontFeatureValues(_) => 0,
             CssRule::Function(_) => 0,
             CssRule::FontPaletteValues(_) => 0,
+            CssRule::ColorProfile(_) => 0,
             CssRule::CounterStyle(_) => 0,
             CssRule::Keyframes(_) => 0,
             CssRule::Margin(ref arc) => {
@@ -472,7 +477,8 @@ impl CssRule {
             | CssRule::NestedDeclarations(_)
             | CssRule::PositionTry(_)
             | CssRule::ViewTransition(_)
-            | CssRule::Location(_) => &[],
+            | CssRule::Location(_)
+            | CssRule::ColorProfile(_) => &[],
             CssRule::Page(ref page_rule) => {
                 let page_rule = page_rule.read_with(guard);
                 let rules = page_rule.rules.read_with(guard);
@@ -554,6 +560,8 @@ pub enum CssRuleRef<'a> {
     ViewTransition(&'a ViewTransitionRule),
     /// A `@location` rule.
     Location(&'a LocationRule),
+    /// A `@color-profile` rule.
+    ColorProfile(&'a ColorProfileRule),
 }
 
 impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
@@ -585,6 +593,7 @@ impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
             CssRule::NestedDeclarations(r) => CssRuleRef::NestedDeclarations(r.as_ref()),
             CssRule::ViewTransition(r) => CssRuleRef::ViewTransition(r.as_ref()),
             CssRule::Location(r) => CssRuleRef::Location(r.as_ref()),
+            CssRule::ColorProfile(r) => CssRuleRef::ColorProfile(r.as_ref()),
         }
     }
 }
@@ -638,6 +647,8 @@ pub enum CssRuleType {
     Function = 28,
     /// `@location` rule.
     Location = 29,
+    /// `@color-profile` rule.
+    ColorProfile = 30,
 }
 
 impl CssRuleType {
@@ -678,6 +689,7 @@ impl CssRuleTypes {
             | CssRuleType::FontFace.bit()
             | CssRuleType::FontFeatureValues.bit()
             | CssRuleType::FontPaletteValues.bit()
+            | CssRuleType::ColorProfile.bit()
             | CssRuleType::Page.bit(),
     );
 
@@ -773,6 +785,7 @@ impl CssRule {
             CssRule::NestedDeclarations(_) => CssRuleType::NestedDeclarations,
             CssRule::ViewTransition(_) => CssRuleType::ViewTransition,
             CssRule::Location(_) => CssRuleType::Location,
+            CssRule::ColorProfile(_) => CssRuleType::ColorProfile,
         }
     }
 
@@ -887,6 +900,7 @@ impl DeepCloneWithLock for CssRule {
             CssRule::FontFeatureValues(ref arc) => CssRule::FontFeatureValues(arc.clone()),
             CssRule::Function(ref arc) => CssRule::Function(arc.clone()),
             CssRule::Location(ref arc) => CssRule::Location(arc.clone()),
+            CssRule::ColorProfile(ref arc) => CssRule::ColorProfile(arc.clone()),
             CssRule::FontPaletteValues(ref arc) => CssRule::FontPaletteValues(arc.clone()),
             CssRule::CounterStyle(ref arc) => {
                 let rule = arc.read_with(guard);
@@ -953,6 +967,7 @@ impl ToCssWithGuard for CssRule {
             CssRule::FontFeatureValues(ref rule) => rule.to_css(guard, dest),
             CssRule::Function(ref rule) => rule.to_css(guard, dest),
             CssRule::FontPaletteValues(ref rule) => rule.to_css(guard, dest),
+            CssRule::ColorProfile(ref rule) => rule.to_css(guard, dest),
             CssRule::CounterStyle(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::Keyframes(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::Margin(ref rule) => rule.to_css(guard, dest),

@@ -2,7 +2,7 @@ mod apng;
 pub use apng::{AnimatedFrame, AnimatedRaster};
 pub mod capture;
 mod gif;
-mod icc;
+pub mod icc;
 mod jpeg_source;
 mod jxl;
 pub use jpeg_source::jpeg_source;
