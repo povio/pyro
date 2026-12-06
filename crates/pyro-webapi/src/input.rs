@@ -3665,6 +3665,7 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
         // takes the keydown's interaction id.
         Some("a") | Some("button") => click_with_trust(page, target, true),
         Some("summary" | "details") => keyboard_click(page, target),
+        _ if svg_link_href(&page.dom.borrow(), target).is_some() => click_with_trust(page, target, true),
         _ => {}
     }
 }

@@ -829,6 +829,7 @@ pub enum ElClass {
     SvgAnimateMotion,
     SvgAnimateTransform,
     MathMl,
+    MathMlAnchor,
     Other,
 }
 
@@ -902,7 +903,10 @@ pub fn class_for(dom: &Dom, id: NodeId) -> ElClass {
         };
     }
     if e.namespace() == &markup5ever::ns!(mathml) {
-        return ElClass::MathMl;
+        return match &*e.name.local {
+            "a" => ElClass::MathMlAnchor,
+            _ => ElClass::MathMl,
+        };
     }
     if !e.is_html() {
         return ElClass::Other;
@@ -1147,6 +1151,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         SvgAnimateMotion => s.wrap::<crate::svg_animation_element::SvgAnimateMotionElement>(d, k),
         SvgAnimateTransform => s.wrap::<crate::svg_animation_element::SvgAnimateTransformElement>(d, k),
         MathMl => s.wrap::<MathMlElement>(d, k),
+        MathMlAnchor => s.wrap::<MathMlAnchorElement>(d, k),
         Other => s.wrap::<Element>(d, k),
     }
 }
@@ -1370,6 +1375,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         SvgAnimateMotion => crate::svg_animation_element::SvgAnimateMotionElement::NAME,
         SvgAnimateTransform => crate::svg_animation_element::SvgAnimateTransformElement::NAME,
         MathMl => MathMlElement::NAME,
+        MathMlAnchor => MathMlAnchorElement::NAME,
         Other => Element::NAME,
     }
 }
@@ -1534,6 +1540,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         SvgAnimateMotion => crate::node::wrap_new_node::<crate::svg_animation_element::SvgAnimateMotionElement>(s, page, el, new_target),
         SvgAnimateTransform => crate::node::wrap_new_node::<crate::svg_animation_element::SvgAnimateTransformElement>(s, page, el, new_target),
         MathMl => crate::node::wrap_new_node::<MathMlElement>(s, page, el, new_target),
+        MathMlAnchor => crate::node::wrap_new_node::<MathMlAnchorElement>(s, page, el, new_target),
         Other => crate::node::wrap_new_node::<Element>(s, page, el, new_target),
     }
 }
@@ -2354,20 +2361,7 @@ pub(crate) fn hyperlink_url(dom: &Dom, n: &NodeData, svg: bool) -> JsResult<Opti
     Ok(href.and_then(|h| pyro_net::Url::parse(&resolve_url(dom, n.id, h)).ok()))
 }
 
-fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
-    reflect_url!(def, "href", "href");
-    reflect_str!(def, "target", "target");
-    reflect_str!(def, "download", "download");
-    reflect_str!(def, "rel", "rel");
-    reflect_str!(def, "hreflang", "hreflang");
-    reflect_str!(def, "type", "type");
-    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
-    reflect_str!(def, "ping", "ping");
-    reflect_tokens!(def, "relList", "rel");
-    def.pure_method("toString", 0, |s, n, _a| {
-        let dom = n.page().dom.borrow();
-        Ok(s.string(&dom.get_attribute(n.id, "href").js()?.map(|h| resolve_url(&dom, n.id, h)).unwrap_or_default()))
-    });
+fn define_hyperlink_url_parts<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.getter("origin", |s, n| {
         let url = hyperlink_url(&n.page().dom.borrow(), n, false)?;
         Ok(s.string(&url.map(|u| quirks::origin(&u)).unwrap_or_default()))
@@ -2400,6 +2394,23 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     part!("hash", hash, set_hash, "");
     part!("username", username, set_username, "");
     part!("password", password, set_password, "");
+}
+
+fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
+    reflect_url!(def, "href", "href");
+    reflect_str!(def, "target", "target");
+    reflect_str!(def, "download", "download");
+    reflect_str!(def, "rel", "rel");
+    reflect_str!(def, "hreflang", "hreflang");
+    reflect_str!(def, "type", "type");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
+    reflect_str!(def, "ping", "ping");
+    reflect_tokens!(def, "relList", "rel");
+    def.pure_method("toString", 0, |s, n, _a| {
+        let dom = n.page().dom.borrow();
+        Ok(s.string(&dom.get_attribute(n.id, "href").js()?.map(|h| resolve_url(&dom, n.id, h)).unwrap_or_default()))
+    });
+    define_hyperlink_url_parts(def);
 }
 
 fn define_interest_invoker<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
@@ -2977,6 +2988,7 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_bool!(def, "readOnly", "readonly");
     reflect_bool!(def, "required", "required");
     reflect_bool!(def, "multiple", "multiple");
+    reflect_bool!(def, "switch", "switch");
     reflect_bool!(def, "formNoValidate", "formnovalidate");
     reflect_bool!(def, "alpha", "alpha");
     reflect_enum!(def, "colorSpace", "colorspace", COLOR_SPACE);
@@ -4597,6 +4609,16 @@ impl JsClass for MathMlElement {
         });
     }
 }
+simple_class!(MathMlAnchorElement, "MathMLAnchorElement", MathMlElement, |def| {
+    reflect_url!(def, "href", "href");
+    reflect_str!(def, "target", "target");
+    reflect_str!(def, "hreflang", "hreflang");
+    reflect_str!(def, "type", "type");
+    reflect_str!(def, "rel", "rel");
+    reflect_tokens!(def, "relList", "rel");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
+    define_hyperlink_url_parts(def);
+});
 /// The nearest `<svg>` ancestor of an SVG element (SVG 2 `ownerSVGElement`): none for the outermost
 /// one, and not through a `foreignObject` or a non-SVG ancestor (an `<svg>` in HTML content is outermost).
 fn svg_owner(dom: &Dom, el: NodeId) -> Option<NodeId> {
@@ -6633,6 +6655,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlMicrophoneElement>();
     engine.register::<SvgElement>();
     engine.register::<MathMlElement>();
+    engine.register::<MathMlAnchorElement>();
     engine.register::<SvgGraphicsElement>();
     engine.register::<SvgGElement>();
     engine.register::<SvgDefsElement>();

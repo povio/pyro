@@ -209,6 +209,7 @@ mod svg_text;
 mod worker_scope;
 pub mod xhr;
 pub mod xpath;
+mod xslt;
 
 use std::rc::Rc;
 
