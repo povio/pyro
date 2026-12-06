@@ -17,11 +17,45 @@ pub(super) fn for_input(page: &Rc<PageDom>, host: NodeId, input_type: &str) -> O
                 plan.range
             } else if start == end {
                 let (caret, span) = deletion_plan(page, &dom, host, start, backward);
-                span.unwrap_or((caret, caret))
+                let (from, to) = span.unwrap_or((caret, caret));
+                expand_sole_inline(&dom, host, start, backward, (from, to))
             } else { (start, end) }
         } else { (start, end) }
     };
     crate::range::StaticRangeData::from_points(page, start, end).ok()
+}
+
+/// Expand a single-text-node deletion spanning the entire text node across any
+/// sole-child inline wrappers (`<p>a<span>b[]</span>c</p>` -> `<p>a[<span>b</span>]c</p>`).
+fn expand_sole_inline(dom: &Dom, host: NodeId, caret: Point, backward: bool, (mut from, mut to): (Point, Point)) -> (Point, Point) {
+    if from.0 != to.0 || !is_text(dom, from.0) || from.1 != 0 || to.1 != len(dom, from.0) {
+        return (from, to);
+    }
+    let block = block_of(dom, from.0, host);
+    let mut cur = from.0;
+    while let Ok(Some(parent)) = dom.parent(cur) {
+        if parent == host || parent == block || is_block(dom, parent) || dom.child_count(parent).ok() != Some(1) {
+            break;
+        }
+        let Ok(Some(gp)) = dom.parent(parent) else { break };
+        let Ok(idx) = dom.index_in_parent(parent) else { break };
+        let inside = dom.contains(parent, caret.0).unwrap_or(false);
+        if backward || inside {
+            from = (gp, idx);
+        }
+        if !backward || inside {
+            to = (gp, idx + 1);
+        }
+        if !inside {
+            if backward {
+                to = caret;
+            } else {
+                from = caret;
+            }
+        }
+        cur = parent;
+    }
+    (from, to)
 }
 
 fn character(dom: &Dom, p: Point, backward: bool) -> Option<(Point, Point)> {
@@ -282,6 +316,19 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         break (candidate, edge);
     };
     if block_of(dom, edge.0, host) != block_of(dom, p.0, host) {
+        let edge = if backward
+            && super::is_user_input()
+            && !is_text(dom, edge.0)
+            && edge.1 > 0
+            && !super::placeholder_block(dom, block_of(dom, edge.0, host))
+            && dom.child_at(edge.0, edge.1 - 1).ok().flatten().is_some_and(|br| {
+                local(dom, br) == "br" && editing_host(dom, br) == Some(host)
+            })
+        {
+            (edge.0, edge.1 - 1)
+        } else {
+            edge
+        };
         return Some(if backward { (edge, p) } else { (p, edge) });
     }
     if is_text(dom, edge.0) {

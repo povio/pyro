@@ -1447,8 +1447,43 @@ pub(crate) fn exec_command(page: &Rc<PageDom>, doc: NodeId, command: &str, value
     editing::without_beforeinput(|| exec_host_command(page, host, cmd, value))
 }
 
+fn preserves_overrides(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "delete"
+            | "forwarddelete"
+            | "formatblock"
+            | "indent"
+            | "outdent"
+            | "inserthorizontalrule"
+            | "inserthtml"
+            | "insertimage"
+            | "insertlinebreak"
+            | "insertparagraph"
+            | "insertorderedlist"
+            | "insertunorderedlist"
+            | "justifycenter"
+            | "justifyfull"
+            | "justifyleft"
+            | "justifyright"
+    )
+}
+
 /// [`exec_command`] in the editing host `host`.
 fn exec_host_command(page: &Rc<PageDom>, host: NodeId, cmd: String, value: &str) -> bool {
+    let preserved = preserves_overrides(&cmd)
+        .then(|| inline_value::peek_matching(page))
+        .flatten();
+    let ok = exec_host_command_inner(page, host, cmd, value);
+    if ok {
+        if let Some(pending) = preserved {
+            inline_value::restore_collapsed(page, pending);
+        }
+    }
+    ok
+}
+
+fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value: &str) -> bool {
     if requires_rich_selection(&cmd) && !rich_selection(page, host, &cmd) {
         return false;
     }
@@ -4093,9 +4128,6 @@ pub(crate) fn query_value(page: &PageDom, doc: NodeId, command: &str) -> String 
         "formatblock" => format_block_value(page).unwrap_or_default(),
         "defaultparagraphseparator" => {
             page.dom.borrow().document_data(doc).map(|d| d.default_paragraph_separator.to_owned()).unwrap_or_default()
-        }
-        _ if format_of(&cmd).is_some() || cmd.starts_with("insert") && cmd.ends_with("list") => {
-            query_state(page, doc, &cmd).to_string()
         }
         _ => String::new(),
     }
