@@ -4094,9 +4094,6 @@ pub(crate) fn query_value(page: &PageDom, doc: NodeId, command: &str) -> String 
         "defaultparagraphseparator" => {
             page.dom.borrow().document_data(doc).map(|d| d.default_paragraph_separator.to_owned()).unwrap_or_default()
         }
-        _ if format_of(&cmd).is_some() || cmd.starts_with("insert") && cmd.ends_with("list") => {
-            query_state(page, doc, &cmd).to_string()
-        }
         _ => String::new(),
     }
 }
