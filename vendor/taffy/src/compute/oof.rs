@@ -324,7 +324,7 @@ impl OofAxis {
                                 start: imcb.start.min(self.overflow_limit.start),
                                 end: f32_max(imcb.end, self.overflow_limit.end),
                             };
-                            if self.is_scroll_axis {
+                            if self.is_scroll_axis && self.safety == AlignmentSafety::Default {
                                 if self.reversed {
                                     limit.start = f32::NEG_INFINITY;
                                 } else {
@@ -1175,11 +1175,11 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         x: horizontal.position(final_size.width, horizontal_margin) + area_offset.x,
         y: vertical.position(final_size.height, vertical_margin) + area_offset.y,
     };
-    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>| {
+    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>, shift: f32| {
         let low = offset + axis.inset.start.unwrap_or(0.) + margin.start;
         let high = offset + axis.cb_size - axis.inset.end.unwrap_or(0.) - margin.end - extent;
-        let value = center - (extent + margin.end - margin.start) * 0.5;
-        if axis.safety == AlignmentSafety::Unsafe {
+        let value = (center - shift) - (extent + margin.end - margin.start) * 0.5;
+        let clamped = if axis.safety == AlignmentSafety::Unsafe {
             value
         } else if high < low && axis.safety == AlignmentSafety::Default {
             // CSS Align 3 § 4.4 / CSS Anchor 1: auto-safety falls back to clamping within the
@@ -1193,11 +1193,14 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
             }
         } else {
             value.min(high).max(low)
-        }
+        };
+        clamped + shift
     };
     if let Some(center) = anchor_center {
-        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin); }
-        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin); }
+        let shift = anchor_container.map_or(Point::ZERO, |container| tree.position_try_scroll_offset_in_layout_axes(candidate.node, container));
+        let delta = Point { x: shift.x - area_shift.x, y: shift.y - area_shift.y };
+        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin,delta.x); }
+        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin,delta.y); }
     }
 
     // Note: axis intentionally switched here as scrollbars take up space in the opposite axis

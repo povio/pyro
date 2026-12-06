@@ -658,7 +658,7 @@ impl BaseDocument {
             strip.x += layout.location.x;
             strip.y += layout.location.y;
             if let Some(columns) = self.nodes[parent].column_fragments() {
-                let union = if let Some(frags) = fragment_rects.take() {
+                let collected: Vec<taffy::Rect<f32>> = if let Some(frags) = fragment_rects.take() {
                     frags
                         .into_iter()
                         .flat_map(|frag| {
@@ -681,12 +681,7 @@ impl BaseDocument {
                                 })
                             })
                         })
-                        .reduce(|a, b| taffy::Rect {
-                            left: a.left.min(b.left),
-                            right: a.right.max(b.right),
-                            top: a.top.min(b.top),
-                            bottom: a.bottom.max(b.bottom),
-                        })
+                        .collect()
                 } else {
                     let bottom = strip.y + extent.height;
                     columns.hoisted_columns(strip.y, bottom).filter_map(|fragment| {
@@ -709,14 +704,17 @@ impl BaseDocument {
                         };
                         let rect = projected_bounds(&frag_matrix, taffy::Point { x: point.x, y: point.y + (start - strip.y) }, taffy::Size { width: extent.width, height: frag_h })?;
                         Some(taffy::Rect { left: rect.left + fragment.offset.x, right: rect.right + fragment.offset.x, top: rect.top + fragment.offset.y, bottom: rect.bottom + fragment.offset.y })
-                    }).reduce(|a, b| taffy::Rect {
-                        left: a.left.min(b.left),
-                        right: a.right.max(b.right),
-                        top: a.top.min(b.top),
-                        bottom: a.bottom.max(b.bottom),
-                    })
+                    }).collect()
                 };
-                if let Some(rect) = union {
+                if let Some(rect) = collected.iter().copied().reduce(|a, b| taffy::Rect {
+                    left: a.left.min(b.left),
+                    right: a.right.max(b.right),
+                    top: a.top.min(b.top),
+                    bottom: a.bottom.max(b.bottom),
+                }) {
+                    if collected.len() > 1 {
+                        fragment_rects = Some(collected);
+                    }
                     point = taffy::Point { x: rect.left, y: rect.top };
                     extent = taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top };
                     strip = point;
