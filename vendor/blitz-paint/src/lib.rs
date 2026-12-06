@@ -154,6 +154,7 @@ pub fn record_transition_boxes(
         .map(|(&id, _)| id)
         .collect();
     let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
+    painter.fractional_text_x = true;
     painter.transition_children = Some(&named);
     let non_backdrop: Vec<NodeId> = named.iter().copied().collect();
     painter.draw_text_context.borrow_mut().transition_exclude = Some(non_backdrop);
