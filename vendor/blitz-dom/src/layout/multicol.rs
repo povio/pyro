@@ -5516,7 +5516,7 @@ impl BaseDocument {
                 found.strict.push((item_top, item_bottom));
             }
         } else if fragmentable(item, item_style) {
-            if item_style.get_box().overflow_y == Overflow::Clip
+            if (!found.in_grid_item && !found.parallel_lanes || item_style.get_box().overflow_y == Overflow::Clip)
                 && !item_style.get_position().height.is_auto()
                 && !matches!(item_style.get_position().flex_basis, style::values::generics::flex::FlexBasis::Content)
             {
@@ -5550,7 +5550,7 @@ impl BaseDocument {
                 Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, wo0, l0, w0, g0, f0, fa0);
             }
         } else if fragmentable_flex_or_grid(item, item_style) {
-            if item_style.get_box().overflow_y == Overflow::Clip
+            if (!found.in_grid_item && !found.parallel_lanes || item_style.get_box().overflow_y == Overflow::Clip)
                 && !item_style.get_position().height.is_auto()
                 && !matches!(item_style.get_position().flex_basis, style::values::generics::flex::FlexBasis::Content)
             {
@@ -6135,6 +6135,13 @@ impl BaseDocument {
                 };
                 prev_row = Some((row_bottom, row_m_bot, unit_top, row_avoid_after, row_force_after, row_mbox_top));
 
+                let row_non_empty = row_items.iter().filter(|&&i| {
+                    let c = &self.nodes[items[i].id];
+                    c.flags.is_inline_root()
+                        || c.layout_children.borrow().as_deref().is_some_and(|ch| !ch.is_empty())
+                        || c.element_data().is_some_and(super::replaced::is_replaced)
+                        || c.primary_styles().is_some_and(|s| !s.get_position().height.is_auto())
+                }).count();
                 let row_all_unbreakable = row_items.iter().all(|&i| {
                     let c = &self.nodes[items[i].id];
                     c.primary_styles().is_some_and(|s| {
@@ -6211,7 +6218,7 @@ impl BaseDocument {
                         }
                         let layout = child.unrounded_layout();
                         let prev_flex_row = found.in_parallel_flex_row;
-                        if row_items.len() > 1 && !row_all_unbreakable {
+                        if row_non_empty > 1 && !row_all_unbreakable {
                             found.in_parallel_flex_row = true;
                         }
                         self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
