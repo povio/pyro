@@ -345,6 +345,16 @@ pub(crate) fn sync_for_pdf(page_dom: &pyro_webapi::PageDom) -> Option<()> {
     page_dom.layout().synced_geometry_source(&dom).map(|_| ())
 }
 
+/// Paints an `Area::Viewport` capture directly on the browser thread's live Blitz document
+/// (returning either a `DirtyTile` or a full `Painted` scene for `RenderWorker`).
+pub(crate) fn paint_viewport_capture(
+    page_dom: &pyro_webapi::PageDom,
+    background: Option<[u8; 4]>,
+    visited_urls: &[String],
+) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
+    pyro_layout::paint_viewport_capture(&page_dom.dom.borrow(), &page_dom.layout(), background, visited_urls)
+}
+
 /// Paints the page document's live Blitz document on this thread into a `Send`
 /// display list so `RenderWorker` only rasterizes and encodes it.
 pub(crate) fn paint_page(
@@ -352,8 +362,9 @@ pub(crate) fn paint_page(
     area: pyro_render::Area,
     background: Option<[u8; 4]>,
     clip: Option<u64>,
+    visited_urls: &[String],
 ) -> Option<Result<pyro_render::Painted, String>> {
-    pyro_layout::paint_page(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip)
+    pyro_layout::paint_page(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip, visited_urls)
 }
 
 /// The PDF pages of the page document's Blitz document, painted on this

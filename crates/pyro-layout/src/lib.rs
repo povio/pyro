@@ -1770,6 +1770,106 @@ pub fn print_pdf(
     })
 }
 
+/// Paints `dom`'s `Area::Viewport` capture directly on the browser thread's single Blitz
+/// document: tries the zero-copy dirty-rect `DirtyTile` path first (handling both unchanged
+/// frames and small in-place text/class edits without a full paint or full raster), falling
+/// back to a full `paint_live_page` that refreshes `RenderWorker`'s `live_fb` cache.
+pub fn paint_viewport_capture(
+    dom: &Dom,
+    layout: &Layout,
+    background: Option<[u8; 4]>,
+    visited_urls: &[String],
+) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
+    let v = layout.viewport();
+    let (scroll_x, scroll_y) = (layout.scroll_x() as f64, layout.scroll_y() as f64);
+    let opts = pyro_render::LivePaintOptions {
+        width: v.width,
+        height: v.height,
+        dpr: v.device_scale_factor,
+        scroll_x,
+        scroll_y,
+        background,
+        clip: None,
+    };
+    let style = layout.style();
+    let (dom_version, sheet_generation, _, _) = style.observation_stamp(dom);
+    let invalidations = style.invalidations();
+    let viewport_key = (
+        v.width,
+        v.height,
+        v.device_scale_factor.to_bits(),
+        v.color_scheme == pyro_dom::media::ColorScheme::Dark,
+        v.print,
+        pyro_render::InputCapabilities {
+            pointer: match v.pointer {
+                pyro_dom::media::Pointer::None => pyro_render::Pointer::None,
+                pyro_dom::media::Pointer::Fine => pyro_render::Pointer::Fine,
+                pyro_dom::media::Pointer::Coarse => pyro_render::Pointer::Coarse,
+            },
+            hover: v.hover,
+        },
+        pyro_render::media_environment(v),
+    );
+
+    // Fast path: check if the browser thread's Mirror is already at the exact state cached
+    // on RenderWorker, and either unchanged or updated by a small FastDomChange batch.
+    if let Some(source) = layout.geometry_source() {
+        if let Some(blitz) = source.as_any().downcast_ref::<BlitzGeometry>() {
+            if let Some((prev_version, prev_gen, prev_vp, prev_inv)) = blitz.synced.get() {
+                if prev_gen == sheet_generation
+                    && prev_vp == viewport_key
+                    && prev_inv == invalidations
+                    && !blitz.layout_stale()
+                    && !style.has_adopted()
+                {
+                    let fast_changes = if prev_version == dom_version {
+                        None
+                    } else {
+                        dom.fast_dom_changes(style.document(), prev_version)
+                    };
+                    if prev_version == dom_version || fast_changes.is_some() {
+                        let tile = RENDERER.with(|r| {
+                            let mut r = r.try_borrow_mut().ok()?;
+                            let r = r.as_mut()?;
+                            r.set_page_visited_urls(blitz.page, visited_urls);
+                            r.try_paint_live_viewport_dirty(
+                                blitz.page,
+                                &opts,
+                                dom_version,
+                                sheet_generation,
+                                fast_changes.as_deref(),
+                            )
+                        });
+                        if let Some(tile) = tile {
+                            if prev_version != dom_version {
+                                blitz.synced.set(Some((dom_version, sheet_generation, viewport_key, invalidations)));
+                                layout.mark_external_synced(dom);
+                            }
+                            return Some(Ok(pyro_render::LiveCapturePaint::Tile(tile)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Full viewport paint: sync normally, paint from the single document, and record metadata.
+    let source = layout.synced_geometry_source(dom)?;
+    let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
+    RENDERER.with(|r| {
+        let mut r = r.try_borrow_mut().ok()?;
+        let r = r.as_mut()?;
+        r.set_page_visited_urls(page, visited_urls);
+        match r.paint_live_page(page, pyro_render::Area::Viewport, &opts) {
+            Ok(painted) => {
+                r.record_live_fb_meta(page, &opts, dom_version, sheet_generation, &painted);
+                Some(Ok(pyro_render::LiveCapturePaint::Full { page, painted }))
+            }
+            Err(e) => Some(Err(e.to_string())),
+        }
+    })
+}
+
 /// Paints `dom`'s already-synced live Blitz document directly into a `Send`
 /// [`pyro_render::Painted`] display list on the browser thread so `RenderWorker`
 /// only rasterizes and encodes it without maintaining a duplicate `BaseDocument`.
@@ -1779,6 +1879,7 @@ pub fn paint_page(
     area: pyro_render::Area,
     background: Option<[u8; 4]>,
     clip: Option<u64>,
+    visited_urls: &[String],
 ) -> Option<Result<pyro_render::Painted, String>> {
     let source = layout.synced_geometry_source(dom)?;
     let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
@@ -1795,7 +1896,9 @@ pub fn paint_page(
     };
     RENDERER.with(|r| {
         let mut r = r.try_borrow_mut().ok()?;
-        Some(r.as_mut()?.paint_live_page(page, area, &opts).map_err(|e| e.to_string()))
+        let r = r.as_mut()?;
+        r.set_page_visited_urls(page, visited_urls);
+        Some(r.paint_live_page(page, area, &opts).map_err(|e| e.to_string()))
     })
 }
 

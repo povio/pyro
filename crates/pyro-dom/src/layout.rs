@@ -809,6 +809,23 @@ impl Layout {
         }
     }
 
+    /// Returns the active geometry source without triggering a sync.
+    pub fn geometry_source(&self) -> Option<&Rc<dyn GeometrySource>> {
+        self.external.as_ref().filter(|s| s.active())
+    }
+
+    /// Records that the external geometry source was already synced directly to `dom`'s
+    /// current state (e.g., by an incremental dirty-rect capture).
+    pub fn mark_external_synced(&self, dom: &Dom) {
+        let key = self.sync_key(dom);
+        self.external_synced.set(Some(key));
+        self.style.engine_synced(dom);
+        self.result.borrow_mut().take();
+        self.text.borrow_mut().take();
+        self.sticky.borrow_mut().take();
+        *self.hit_index.borrow_mut() = HitIndexState::default();
+    }
+
     pub fn synced_geometry_source(&self, dom: &Dom) -> Option<&Rc<dyn GeometrySource>> {
         let source = self.external.as_ref().filter(|s| s.active())?;
         let key = self.sync_key(dom);

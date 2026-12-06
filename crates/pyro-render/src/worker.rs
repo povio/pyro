@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::{
-    compare, decode_png, diff_image, encode_jpeg, encode_png, encode_rgb24, encode_yuv420p, Area, Backend, Fetcher,
-    Painted, Renderer, RgbaImage, Snapshot, Timings,
+    compare, decode_png, diff_image, encode_jpeg, encode_png, encode_rgb24, encode_yuv420p, Area, Backend, DirtyTile,
+    Fetcher, Painted, Renderer, RgbaImage, Snapshot, Timings,
 };
 
 /// A baseline, cached per name on the connection. The PNG is decoded on the
@@ -199,8 +199,19 @@ pub enum Job {
     /// Rasterizes and encodes a scene already painted on the browser thread's single document.
     RasterCapture {
         painted: Painted,
+        /// When `Some(page)` on CPU backend, caches the rasterized framebuffer in
+        /// `RenderWorker`'s `live_fb` for subsequent [`Job::RasterDirtyTile`] updates.
+        cache_fb_page: Option<u64>,
         format: ImageFormat,
         backend: Backend,
+        out: Option<PathBuf>,
+        done: Box<dyn FnOnce(Result<Captured, String>) + Send>,
+    },
+    /// Rasterizes a partial dirty-rect tile into `RenderWorker`'s cached viewport framebuffer
+    /// and encodes the full image (zero `BaseDocument` on `RenderWorker`).
+    RasterDirtyTile {
+        tile: DirtyTile,
+        format: ImageFormat,
         out: Option<PathBuf>,
         done: Box<dyn FnOnce(Result<Captured, String>) + Send>,
     },
@@ -316,11 +327,16 @@ fn run(r: &mut Renderer, job: Job) {
                 .unwrap_or_else(|_| Err("the PDF writer panicked".into()));
             done(out);
         }
-        Job::RasterCapture { painted, format, backend, out, done } => {
+        Job::RasterCapture { painted, cache_fb_page, format, backend, out, done } => {
             let res = catch_unwind(AssertUnwindSafe(|| {
-                raster_capture(r, painted, format, backend, out.as_deref())
+                raster_capture(r, painted, cache_fb_page, format, backend, out.as_deref())
             }))
             .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
+        }
+        Job::RasterDirtyTile { tile, format, out, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| raster_dirty_tile(r, tile, format, out.as_deref())))
+                .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
             done(res);
         }
         Job::RasterFrame { painted, format, unless, done } => {
@@ -511,13 +527,39 @@ pub fn frame(
 pub fn raster_capture(
     r: &mut Renderer,
     painted: Painted,
+    cache_fb_page: Option<u64>,
     format: ImageFormat,
     backend: Backend,
     out: Option<&Path>,
 ) -> Result<Captured, String> {
     let cpu = process_cpu();
-    let scene_hash = painted.hash;
-    let (image, mut timings) = r.raster(painted, backend);
+    let (image, scene_hash, mut timings) = r.raster_live_capture(painted, backend, cache_fb_page);
+    let (width, height) = (image.width, image.height);
+    let t = Instant::now();
+    let (mut bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
+    timings.encode = t.elapsed();
+    let size = bytes.len();
+    if let Some(path) = out {
+        let t = Instant::now();
+        append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        timings.write = t.elapsed();
+        bytes = Vec::new();
+    }
+    timings.cpu = process_cpu().saturating_sub(cpu);
+    Ok(Captured { bytes, size, width, height, scene_hash, timings })
+}
+
+pub fn raster_dirty_tile(
+    r: &mut Renderer,
+    tile: DirtyTile,
+    format: ImageFormat,
+    out: Option<&Path>,
+) -> Result<Captured, String> {
+    let cpu = process_cpu();
+    let (image, scene_hash, mut timings) = r.raster_dirty_tile(tile).map_err(|e| e.to_string())?;
     let (width, height) = (image.width, image.height);
     let t = Instant::now();
     let (mut bytes, recycled) = format.encode_recycle(image)?;

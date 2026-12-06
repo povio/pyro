@@ -871,6 +871,47 @@ pub struct LivePaintOptions {
     pub clip: Option<u64>,
 }
 
+/// Metadata stored on the browser thread's `Mirror` for the last `Area::Viewport`
+/// live capture cached on `RenderWorker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveFbMeta {
+    pub width: u32,
+    pub height: u32,
+    pub dpr_bits: u64,
+    pub scroll_x_bits: u64,
+    pub scroll_y_bits: u64,
+    pub background: Option<[u8; 4]>,
+    pub page_dark: bool,
+    pub opaque: bool,
+    pub dom_version: u64,
+    pub sheet_generation: u64,
+    pub geometry_generation: u64,
+}
+
+/// A partial dirty-rect tile painted on the browser thread for blitting into
+/// `RenderWorker`'s cached viewport framebuffer (`Job::RasterDirtyTile`).
+/// When `rect.2 == 0 || rect.3 == 0`, the pixels are unchanged and `RenderWorker`
+/// re-encodes the cached framebuffer directly.
+pub struct DirtyTile {
+    pub page: u64,
+    pub full_width: u32,
+    pub full_height: u32,
+    /// `(dx0, dy0, dw, dh)` in device pixels.
+    pub rect: (u32, u32, u32, u32),
+    pub scene: Scene,
+    pub opaque: bool,
+    pub tile_hash: u64,
+    pub timings: Timings,
+}
+
+/// Result of painting a live `Area::Viewport` capture on the browser thread.
+pub enum LiveCapturePaint {
+    /// Full viewport scene to rasterize and cache in `RenderWorker`'s `live_fb`.
+    Full { page: u64, painted: Painted },
+    /// Partial dirty-rect tile (or unchanged fast path) to blit into `RenderWorker`'s `live_fb`.
+    Tile(DirtyTile),
+}
+
 /// A rendered display list ready for [`Renderer::raster`] (and `Send` across threads).
 pub struct Painted {
     scene: Scene,
@@ -1066,6 +1107,103 @@ struct TimelineScroll {
 }
 
 /// Fonts and raster backends, reused across renders on one thread.
+/// Dense O(1) map for sequential `page: u64` IDs (`< 4096`), falling back to
+/// `FxHashMap` only for arbitrary large IDs (e.g. unit tests). Eliminates hashing
+/// on every `element_box`, `element_style`, and `hit_*` query.
+struct PageMap<T> {
+    dense: Vec<Option<T>>,
+    overflow: rustc_hash::FxHashMap<u64, T>,
+    count: usize,
+}
+
+impl<T> Default for PageMap<T> {
+    fn default() -> Self {
+        Self { dense: Vec::new(), overflow: rustc_hash::FxHashMap::default(), count: 0 }
+    }
+}
+
+impl<T> PageMap<T> {
+    const MAX_DENSE: u64 = 4096;
+
+    #[inline]
+    fn get(&self, key: &u64) -> Option<&T> {
+        let k = *key;
+        if k < Self::MAX_DENSE {
+            self.dense.get(k as usize).and_then(Option::as_ref)
+        } else {
+            self.overflow.get(&k)
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &u64) -> Option<&mut T> {
+        let k = *key;
+        if k < Self::MAX_DENSE {
+            self.dense.get_mut(k as usize).and_then(Option::as_mut)
+        } else {
+            self.overflow.get_mut(&k)
+        }
+    }
+
+    fn insert(&mut self, key: u64, value: T) -> Option<T> {
+        if key < Self::MAX_DENSE {
+            let idx = key as usize;
+            if idx >= self.dense.len() {
+                self.dense.resize_with(idx + 1, || None);
+            }
+            let prev = self.dense[idx].replace(value);
+            if prev.is_none() {
+                self.count += 1;
+            }
+            prev
+        } else {
+            let prev = self.overflow.insert(key, value);
+            if prev.is_none() {
+                self.count += 1;
+            }
+            prev
+        }
+    }
+
+    fn remove(&mut self, key: &u64) -> Option<T> {
+        let k = *key;
+        let prev = if k < Self::MAX_DENSE {
+            self.dense.get_mut(k as usize).and_then(Option::take)
+        } else {
+            self.overflow.remove(&k)
+        };
+        if prev.is_some() {
+            self.count -= 1;
+        }
+        prev
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+impl<T> std::ops::Index<&u64> for PageMap<T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, key: &u64) -> &T {
+        self.get(key).expect("no entry found for page")
+    }
+}
+
+impl<T> std::ops::IndexMut<&u64> for PageMap<T> {
+    #[inline]
+    fn index_mut(&mut self, key: &u64) -> &mut T {
+        self.get_mut(key).expect("no entry found for page")
+    }
+}
+
 pub struct Renderer {
     /// Lazily initialized system `FontContext` (`process_fonts()`): deferred
     /// until the first geometry/layout/paint/PDF query so style-only Tier 1
@@ -1085,7 +1223,7 @@ pub struct Renderer {
     gpu: Option<(anyrender_vello::VelloImageRenderer, (u32, u32))>,
     resources: net::ResourceCache,
     /// Persistent documents of [`Live`] snapshots, by page.
-    mirrors: rustc_hash::FxHashMap<u64, mirror::Mirror>,
+    mirrors: PageMap<mirror::Mirror>,
     /// Animated values to sample into a page's persistent document at its
     /// next sync ([`Renderer::set_animations`]).
     animations: HashMap<u64, Arc<AnimationFrame>>,
@@ -1148,6 +1286,9 @@ pub struct Renderer {
     /// Persistent CPU framebuffer for the last `Area::Viewport` render of a live page,
     /// enabling dirty-rect partial paint + rasterization on small text-node deltas.
     cached_fb: Option<CachedFramebuffer>,
+    /// Lightweight framebuffer cache on `RenderWorker` for `Job::RasterCapture` +
+    /// `Job::RasterDirtyTile` (zero `BaseDocument` on `RenderWorker`).
+    live_fb: Option<LiveFbCache>,
     /// Small reusable CPU rasterizer for dirty-rect tiles so the full-viewport
     /// `self.cpu` renderer is never resized.
     cpu_dirty: Option<(VelloCpuImageRenderer, (u32, u32))>,
@@ -1158,6 +1299,14 @@ pub struct Renderer {
     /// [`Renderer::retry_pending_resources`] without tearing down the document.
     defer_failed_subresources: bool,
     pub subpixel_text_positioning: bool,
+}
+
+struct LiveFbCache {
+    page: u64,
+    width: u32,
+    height: u32,
+    scene_hash: u64,
+    pixels: Vec<u8>,
 }
 
 struct CachedFramebuffer {
@@ -1532,7 +1681,7 @@ impl Renderer {
             #[cfg(feature = "gpu")]
             gpu: None,
             resources: net::ResourceCache::default(),
-            mirrors: rustc_hash::FxHashMap::default(),
+            mirrors: PageMap::default(),
             animations: HashMap::new(),
             timeline_scroll: HashMap::new(),
             pointer: HashMap::new(),
@@ -1551,6 +1700,7 @@ impl Renderer {
             text_antialiasing: text_antialiasing(),
             scratch_rgba: Vec::new(),
             cached_fb: None,
+            live_fb: None,
             cpu_dirty: None,
             dirty_rgba: Vec::new(),
             defer_failed_subresources: false,
@@ -1651,6 +1801,9 @@ impl Renderer {
     fn invalidate_fb(&mut self, page: u64) {
         if self.cached_fb.as_ref().is_some_and(|fb| fb.page == page) {
             self.cached_fb = None;
+        }
+        if self.live_fb.as_ref().is_some_and(|fb| fb.page == page) {
+            self.live_fb = None;
         }
     }
 
@@ -4931,6 +5084,394 @@ impl Renderer {
     ) -> Result<PdfOutput, RenderError> {
         let paint = self.paint_pdf_page(page, viewport, dpr, opts)?;
         write_pdf(paint, &mut self.pdf_cache)
+    }
+
+    /// Updates the visited-URL set on `page`'s live document (no-op if unchanged).
+    /// If visited state changed, invalidates `live_fb_meta` and re-resolves so
+    /// `:visited` styles are current before painting.
+    pub fn set_page_visited_urls(&mut self, page: u64, urls: &[String]) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            if m.doc.set_visited_urls(urls) {
+                m.live_fb_meta = None;
+                crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| doc.resolve(0.0));
+            }
+        }
+    }
+
+    /// Rasterizes a full `Painted` scene on `RenderWorker`, optionally caching the
+    /// resulting framebuffer in `self.live_fb` for subsequent `DirtyTile` updates.
+    pub fn raster_live_capture(
+        &mut self,
+        painted: Painted,
+        backend: Backend,
+        cache_fb_page: Option<u64>,
+    ) -> (RgbaImage, u64, Timings) {
+        let scene_hash = painted.hash;
+        let (image, timings) = self.raster(painted, backend);
+        if let Some(page) = cache_fb_page.filter(|_| backend == Backend::Cpu) {
+            let mut pixels = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+            pixels.resize(image.data.len(), 0);
+            pixels.copy_from_slice(&image.data);
+            self.live_fb = Some(LiveFbCache {
+                page,
+                width: image.width,
+                height: image.height,
+                scene_hash,
+                pixels,
+            });
+        }
+        (image, scene_hash, timings)
+    }
+
+    /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
+    /// and returns the updated full-viewport `RgbaImage`.
+    pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
+        let fb = self
+            .live_fb
+            .as_mut()
+            .filter(|fb| fb.page == tile.page && fb.width == tile.full_width && fb.height == tile.full_height)
+            .ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
+        let (dx0, dy0, dw, dh) = tile.rect;
+        let mut timings = tile.timings;
+        if dw > 0 && dh > 0 {
+            let t_raster = Instant::now();
+            let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+            let tile_len = dw as usize * dh as usize * 4;
+            if self.dirty_rgba.len() != tile_len {
+                self.dirty_rgba.resize(tile_len, 0);
+            }
+            let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
+            r_tile.set_text_aliasing_threshold(threshold);
+            r_tile.render(
+                |p| {
+                    p.reset();
+                    p.append_scene(tile.scene, Affine::IDENTITY);
+                },
+                &mut self.dirty_rgba,
+            );
+            if !tile.opaque {
+                unpremultiply(&mut self.dirty_rgba);
+            }
+            let row_bytes = dw as usize * 4;
+            let full_stride = tile.full_width as usize * 4;
+            let x_off = dx0 as usize * 4;
+            for row in 0..dh as usize {
+                let src_start = row * row_bytes;
+                let dst_start = (dy0 as usize + row) * full_stride + x_off;
+                fb.pixels[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+            }
+            fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash;
+            timings.raster = t_raster.elapsed();
+        }
+        let out_hash = fb.scene_hash;
+        let mut data = std::mem::take(&mut self.scratch_rgba);
+        data.resize(fb.pixels.len(), 0);
+        data.copy_from_slice(&fb.pixels);
+        Ok((RgbaImage { width: tile.full_width, height: tile.full_height, data }, out_hash, timings))
+    }
+
+    /// Tries to produce a `DirtyTile` for an `Area::Viewport` capture directly from the
+    /// browser thread's `Mirror` (either unchanged `rect=(0,0,0,0)` or a small in-place
+    /// `FastDomChange` batch whose layout bounds did not shift). Returns `None` if a full
+    /// capture is needed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_paint_live_viewport_dirty(
+        &mut self,
+        page: u64,
+        opts: &LivePaintOptions,
+        dom_version: u64,
+        sheet_generation: u64,
+        fast_changes: Option<&[pyro_dom::snapshot::FastDomChange<'_>]>,
+    ) -> Option<DirtyTile> {
+        let dpr = opts.dpr.clamp(0.1, 16.0);
+        let (vw, vh) = (opts.width.max(1), opts.height.max(1));
+        let w = (vw as f64 * dpr).round() as u32;
+        let h = (vh as f64 * dpr).round() as u32;
+        if w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT {
+            return None;
+        }
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let subpixel = self.subpixel_text_positioning;
+        let m = self.mirrors.get_mut(&page)?;
+        let meta = m.live_fb_meta?;
+        let current_geo_gen = m.doc.root_node().tree().geometry_generation();
+        if meta.width != w
+            || meta.height != h
+            || meta.dpr_bits != dpr.to_bits()
+            || meta.scroll_x_bits != opts.scroll_x.to_bits()
+            || meta.scroll_y_bits != opts.scroll_y.to_bits()
+            || meta.background != opts.background
+            || meta.geometry_generation != current_geo_gen
+            || meta.sheet_generation != sheet_generation
+        {
+            return None;
+        }
+        // Fast path 1: nothing changed since the cached viewport capture!
+        if meta.dom_version == dom_version {
+            return Some(DirtyTile {
+                page,
+                full_width: w,
+                full_height: h,
+                rect: (0, 0, 0, 0),
+                scene: Scene::new(),
+                opaque: meta.opaque,
+                tile_hash: 0,
+                timings: Timings::default(),
+            });
+        }
+        // Fast path 2: small in-place FastDomChange batch (text or plain element attrs).
+        let changes = fast_changes?;
+        if changes.is_empty() || changes.len() > 16 {
+            return None;
+        }
+        let started = Instant::now();
+        let mut tracked: Vec<(blitz_dom::NodeId, bool, (f32, f32), (f32, f32), Rect, Rect)> = Vec::new();
+        let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
+        let mut mutated_els: Vec<blitz_dom::NodeId> = Vec::new();
+        for change in changes {
+            let target_id = match *change {
+                pyro_dom::snapshot::FastDomChange::Text { key, .. } => {
+                    let text_id = m.node(key)?;
+                    let text_node = m.doc.get_node(text_id)?;
+                    if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                        return None;
+                    }
+                    find_safe_inline_root(&m.doc, text_id)?
+                }
+                pyro_dom::snapshot::FastDomChange::PlainElementAttrs { key, attrs, .. } => {
+                    if attrs.iter().any(|a| matches!(&*a.name.local, "lang" | "start" | "reversed" | "value")) {
+                        return None;
+                    }
+                    let el_id = m.node(key)?;
+                    if !mutated_els.contains(&el_id) {
+                        mutated_els.push(el_id);
+                    }
+                    find_safe_dirty_target(&m.doc, el_id)?
+                }
+            };
+            if tracked.iter().any(|t| t.0 == target_id) {
+                continue;
+            }
+            let node = m.doc.get_node(target_id)?;
+            let layout = *node.final_layout();
+            let bounds = element_bounds(&m.doc, target_id, dpr)?;
+            let ink = node_ink_screen_bbox(&m.doc, target_id, dpr, opts.scroll_x, opts.scroll_y)?;
+            tracked.push((
+                target_id,
+                node.flags.is_inline_root(),
+                (layout.size.width, layout.size.height),
+                (layout.location.x, layout.location.y),
+                bounds,
+                ink,
+            ));
+        }
+        if !mutated_els.is_empty() {
+            let mut stack: Vec<blitz_dom::NodeId> = Vec::new();
+            for &el_id in &mutated_els {
+                if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
+                    stack.push(el_id);
+                }
+                while let Some(nid) = stack.pop() {
+                    if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
+                        continue;
+                    }
+                    let Some(node) = m.doc.get_node(nid) else { continue };
+                    let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
+                    let had_bg = node
+                        .primary_styles()
+                        .is_some_and(|s| !s.get_background().background_image.0.is_empty());
+                    tracked_styles.push((nid, ptr, had_bg));
+                    for &child in &node.children {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        let pre_restyles = blitz_restyles();
+        m.apply_fast_dom_changes(changes).ok()?;
+        let prev_scroll = m.doc.viewport_scroll();
+        m.doc.clear_content_visibility_forcing();
+        m.doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+        crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| doc.resolve(0.0));
+        m.doc.commit_anchor_frame();
+        let layout_elapsed = started.elapsed();
+
+        let post_restyles = blitz_restyles();
+        let restyle_delta = post_restyles.saturating_sub(pre_restyles);
+        let style_safe = if mutated_els.is_empty() {
+            restyle_delta == 0
+        } else {
+            let mut changed_inside = 0u64;
+            let mut bg_image_added = false;
+            for &(nid, old_ptr, had_bg) in &tracked_styles {
+                let Some(node) = m.doc.get_node(nid) else {
+                    m.doc.set_viewport_scroll(prev_scroll);
+                    m.live_fb_meta = None;
+                    return None;
+                };
+                let new_ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
+                if new_ptr != old_ptr {
+                    changed_inside += 1;
+                }
+                if !had_bg
+                    && node
+                        .primary_styles()
+                        .is_some_and(|s| !s.get_background().background_image.0.is_empty())
+                {
+                    bg_image_added = true;
+                }
+            }
+            !bg_image_added && restyle_delta <= changed_inside
+        };
+
+        let page_dark = m.doc.page_color_scheme_is_dark();
+        let default_bg = if page_dark { [18, 18, 18, 255] } else { [255; 4] };
+        let [r, g, b, a] = opts.background.unwrap_or(default_bg);
+        let opaque = a == 255;
+        let mut dirty: Option<Rect> = None;
+        let safe = style_safe
+            && !m.doc.has_top_layer()
+            && !m.doc.viewport_scrollbars.any()
+            && meta.page_dark == page_dark
+            && meta.opaque == opaque
+            && tracked.iter().all(|&(target_id, was_inline_root, old_size, old_loc, old_bounds, old_ink)| {
+                let Some(node) = m.doc.get_node(target_id) else { return false };
+                if node.flags.is_inline_root() != was_inline_root {
+                    return false;
+                }
+                let layout = *node.final_layout();
+                if (layout.size.width, layout.size.height) != old_size
+                    || (layout.location.x, layout.location.y) != old_loc
+                {
+                    return false;
+                }
+                let Some(new_bounds) = element_bounds(&m.doc, target_id, dpr) else { return false };
+                if new_bounds != old_bounds {
+                    return false;
+                }
+                let Some(new_ink) = node_ink_screen_bbox(&m.doc, target_id, dpr, opts.scroll_x, opts.scroll_y) else {
+                    return false;
+                };
+                let u = old_ink.union(new_ink);
+                dirty = Some(match dirty {
+                    Some(d) => d.union(u),
+                    None => u,
+                });
+                true
+            });
+
+        if safe {
+            if let Some(dirty_rect) = dirty {
+                let dx0 = dirty_rect.x0.floor().max(0.0).min(w as f64) as u32;
+                let dy0 = dirty_rect.y0.floor().max(0.0).min(h as f64) as u32;
+                let dx1 = dirty_rect.x1.ceil().max(0.0).min(w as f64) as u32;
+                let dy1 = dirty_rect.y1.ceil().max(0.0).min(h as f64) as u32;
+                let dw = dx1.saturating_sub(dx0);
+                let dh = dy1.saturating_sub(dy0);
+                if dw == 0 || dh == 0 {
+                    m.doc.set_viewport_scroll(prev_scroll);
+                    m.live_fb_meta = Some(LiveFbMeta {
+                        dom_version,
+                        sheet_generation,
+                        geometry_generation: m.doc.root_node().tree().geometry_generation(),
+                        ..meta
+                    });
+                    return Some(DirtyTile {
+                        page,
+                        full_width: w,
+                        full_height: h,
+                        rect: (0, 0, 0, 0),
+                        scene: Scene::new(),
+                        opaque,
+                        tile_hash: 0,
+                        timings: Timings { layout: layout_elapsed, ..Timings::default() },
+                    });
+                }
+                if (dw as u64 * dh as u64) * 100 < (w as u64 * h as u64) * 35 {
+                    let t_scene = Instant::now();
+                    let mut scene = Scene::new();
+                    if a > 0 {
+                        let color = Color::from_rgba8(r, g, b, a);
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            color,
+                            None,
+                            &Rect::new(0.0, 0.0, dw as f64, dh as f64),
+                        );
+                    }
+                    let transform = Affine::translate((-(dx0 as f64), -(dy0 as f64)));
+                    let paint_clip = Rect::new(
+                        (dx0 as f64 - 2.0).max(0.0),
+                        (dy0 as f64 - 2.0).max(0.0),
+                        (dx1 as f64 + 2.0).min(w as f64),
+                        (dy1 as f64 + 2.0).min(h as f64),
+                    );
+                    let mut page_scene = Scene::new();
+                    anyrender_svg::with_text_threshold(threshold, || {
+                        blitz_paint::with_glyph_grid(transform, subpixel, || {
+                            crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                                blitz_paint::paint_scene_for_device_clipped(
+                                    &mut page_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                                );
+                            });
+                        });
+                    });
+                    m.doc.set_viewport_scroll(prev_scroll);
+                    scene.append_scene(page_scene, transform);
+                    let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
+                    let new_geo_gen = m.doc.root_node().tree().geometry_generation();
+                    m.live_fb_meta = Some(LiveFbMeta {
+                        dom_version,
+                        sheet_generation,
+                        geometry_generation: new_geo_gen,
+                        ..meta
+                    });
+                    return Some(DirtyTile {
+                        page,
+                        full_width: w,
+                        full_height: h,
+                        rect: (dx0, dy0, dw, dh),
+                        scene,
+                        opaque,
+                        tile_hash,
+                        timings: Timings { layout: layout_elapsed, scene: t_scene.elapsed(), ..Timings::default() },
+                    });
+                }
+            }
+        }
+        m.doc.set_viewport_scroll(prev_scroll);
+        m.live_fb_meta = None;
+        None
+    }
+
+    /// Records `LiveFbMeta` on `page`'s `Mirror` after a full `Area::Viewport` live paint
+    /// so subsequent captures can use `try_paint_live_viewport_dirty`.
+    pub fn record_live_fb_meta(
+        &mut self,
+        page: u64,
+        opts: &LivePaintOptions,
+        dom_version: u64,
+        sheet_generation: u64,
+        painted: &Painted,
+    ) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            let dpr = opts.dpr.clamp(0.1, 16.0);
+            m.live_fb_meta = Some(LiveFbMeta {
+                width: painted.width,
+                height: painted.height,
+                dpr_bits: dpr.to_bits(),
+                scroll_x_bits: opts.scroll_x.to_bits(),
+                scroll_y_bits: opts.scroll_y.to_bits(),
+                background: opts.background,
+                page_dark: m.doc.page_color_scheme_is_dark(),
+                opaque: painted.opaque,
+                dom_version,
+                sheet_generation,
+                geometry_generation: m.doc.root_node().tree().geometry_generation(),
+            });
+        }
     }
 
     /// Paints `page`'s already-synced persistent document directly into a `Send` [`Painted`]

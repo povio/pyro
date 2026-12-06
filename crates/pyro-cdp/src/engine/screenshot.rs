@@ -1072,7 +1072,7 @@ impl EngineHost {
         area: Area,
         clip: Option<NodeId>,
     ) -> Option<Result<pyro_render::Painted, String>> {
-        if self.pdf_fetching(pid) || !self.thread.browser.visited_urls(pid).is_empty() {
+        if self.pdf_fetching(pid) {
             return None;
         }
         let page = self.thread.browser.page(pid)?;
@@ -1092,12 +1092,41 @@ impl EngineHost {
         }
         let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
         let clip_key = clip.map(pyro_dom::snapshot::render_key);
-        let painted = super::blitz_geometry::paint_page(&dom, area, background, clip_key)?;
+        let visited = self.thread.browser.visited_urls(pid);
+        let painted = super::blitz_geometry::paint_page(&dom, area, background, clip_key, &visited)?;
         // If syncing triggered a new background network fetch, fall back so PageFetcher waits for it.
         if self.pdf_fetching(pid) {
             return None;
         }
         Some(painted)
+    }
+
+    fn try_paint_live_viewport(&self, pid: PageId) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        let page = self.thread.browser.page(pid)?;
+        let dom = page.main_frame.page_dom.clone()?;
+        if !dom.can_paint_live()
+            || !dom.video_cues().is_empty()
+            || !dom.animation_frame().elements.is_empty()
+            || !dom.settled_animation_frame().elements.is_empty()
+            || !dom.render_paint_worklets().is_empty()
+        {
+            return None;
+        }
+        let mut tf = Vec::new();
+        dom.transition_frames("", &mut tf);
+        if !tf.is_empty() {
+            return None;
+        }
+        let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
+        let visited = self.thread.browser.visited_urls(pid);
+        let paint = super::blitz_geometry::paint_viewport_capture(&dom, background, &visited)?;
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        Some(paint)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1111,26 +1140,48 @@ impl EngineHost {
         out: Option<std::path::PathBuf>,
         started: Instant,
     ) -> CdpResult<()> {
-        // Non-viewport captures (FullPage, Clip, Element) never use RenderWorker's dirty-rect
-        // framebuffer cache, so painting directly from the browser thread's single document
-        // eliminates Snapshot serialization and a duplicate BaseDocument on RenderWorker.
-        if !matches!(area, Area::Viewport) {
-            if let Some(painted) = self.try_paint_live(pid, area, None) {
-                let painted = painted.map_err(CdpError::server)?;
+        if matches!(area, Area::Viewport) {
+            if let Some(live_paint) = self.try_paint_live_viewport(pid) {
+                let live_paint = live_paint.map_err(CdpError::server)?;
                 let token = self.renders.token();
                 let deliver = self.renders.deliver(self.thread.handle());
-                let job = Job::RasterCapture {
-                    painted,
-                    format,
-                    backend: Backend::Cpu,
-                    out,
-                    done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+                let job = match live_paint {
+                    pyro_render::LiveCapturePaint::Full { page, painted } => Job::RasterCapture {
+                        painted,
+                        cache_fb_page: Some(page),
+                        format,
+                        backend: Backend::Cpu,
+                        out,
+                        done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+                    },
+                    pyro_render::LiveCapturePaint::Tile(tile) => Job::RasterDirtyTile {
+                        tile,
+                        format,
+                        out,
+                        done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+                    },
                 };
                 self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
                 let wait = CaptureWait { id, session, started, snapshot_ms: 0.0, stream: false };
                 self.renders.captures.insert(token, wait);
                 return Ok(());
             }
+        } else if let Some(painted) = self.try_paint_live(pid, area, None) {
+            let painted = painted.map_err(CdpError::server)?;
+            let token = self.renders.token();
+            let deliver = self.renders.deliver(self.thread.handle());
+            let job = Job::RasterCapture {
+                painted,
+                cache_fb_page: None,
+                format,
+                backend: Backend::Cpu,
+                out,
+                done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+            };
+            self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+            let wait = CaptureWait { id, session, started, snapshot_ms: 0.0, stream: false };
+            self.renders.captures.insert(token, wait);
+            return Ok(());
         }
         let snapshot = self.snapshot(pid, None)?;
         let snapshot_ms = ms(started.elapsed());

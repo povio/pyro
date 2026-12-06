@@ -102,6 +102,9 @@ pub(crate) struct Mirror {
     /// Per-page geometry caches (boxes, transforms, inline fragments), stored
     /// directly on the mirror so queries do one page lookup instead of two.
     pub(crate) geometry: crate::geometry::Geometry,
+    /// Metadata of the last `Area::Viewport` live capture cached on `RenderWorker`,
+    /// enabling zero-copy dirty-rect partial rasterization without a second `BaseDocument`.
+    pub(crate) live_fb_meta: Option<crate::LiveFbMeta>,
     top: Vec<u64>,
     /// Nodes given a scroll offset by [`Mirror::set_element_scroll`].
     scrolled: Vec<NodeId>,
@@ -302,6 +305,7 @@ impl Mirror {
             keys,
             dom_slots,
             geometry: Default::default(),
+            live_fb_meta: None,
             top,
             scrolled: Vec::new(),
             stuck: Vec::new(),
