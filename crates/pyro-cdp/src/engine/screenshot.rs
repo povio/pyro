@@ -912,6 +912,7 @@ impl EngineHost {
             // pyro: the frames' documents' animations, sampled into them by the renderer.
             frame_animations,
             xml_document: s.xml_document,
+            iso_8859_8: s.iso_8859_8,
             quirks_mode: s.quirks_mode,
             limited_quirks_mode: s.limited_quirks_mode,
             frame_margin_width: None,

@@ -1789,6 +1789,7 @@
     open,
     deleteDatabase,
     cmp,
+    stringList: (names) => new DOMStringList(token, names),
     globals: {
       IDBRequest,
       IDBOpenDBRequest,

@@ -108,8 +108,8 @@ pub(crate) struct Mirror {
     pub(crate) base_url: String,
     pub(crate) document_url: Option<String>,
     /// The document facts it was built with ([`crate::Snapshot::xml_document`],
-    /// [`crate::Snapshot::content_language`]).
-    pub(crate) facts: (bool, Option<String>, bool, bool),
+    /// [`crate::Snapshot::content_language`], quirks, line-height quirk, ISO-8859-8).
+    pub(crate) facts: (bool, Option<String>, bool, bool, bool),
     pub(crate) viewport: crate::ViewportKey,
     sheets: HashMap<String, String>,
     tree: Arc<Tree>,
@@ -266,7 +266,13 @@ impl Mirror {
     ) -> Result<Mirror, Rebuild> {
         let base_url = config.base_url.clone().unwrap_or_default();
         let document_url = config.document_url.clone();
-        let facts = (config.xml_document, config.content_language.clone(), config.quirks_mode, config.line_height_quirk);
+        let facts = (
+            config.xml_document,
+            config.content_language.clone(),
+            config.quirks_mode,
+            config.line_height_quirk,
+            config.ua_stylesheets.contains(&*crate::ISO_8859_8_BIDI),
+        );
         let mut doc = BaseDocument::new(config);
         // Diagnostics: incremental restyle, full relayout every render (tells
         // a blitz-dom relayout difference from a mirroring one).

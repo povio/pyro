@@ -210,6 +210,101 @@ pub fn decode_raw_png_bitmap(bytes: &[u8], page: &pyro_raster::PageRasters) -> O
     Some(bitmap)
 }
 
+/// Color space of a wide-gamut / linear decoded bitmap before drawing onto a canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedColorSpace {
+    Srgb,
+    SrgbLinear,
+    DisplayP3,
+    DisplayP3Linear,
+}
+
+/// Decoded bitmap with wide-gamut support: for images tagged with an ICC profile differing from
+/// both sRGB and Display P3 (e.g., Adobe RGB or BT.2020), `pixmap` holds the direct ICC-to-sRGB
+/// conversion and `display_p3` holds the direct ICC-to-Display-P3 conversion so neither gamut
+/// suffers double conversion/clamping.
+pub struct WideGamutBitmap {
+    pub pixmap: crate::Bitmap,
+    pub space: DecodedColorSpace,
+    pub display_p3: Option<crate::Bitmap>,
+}
+
+/// Decodes a wide-gamut or linear-light image (via PNG `cICP` or a non-sRGB RGB `iCCP` ICC
+/// profile) without clamping out-of-sRGB-gamut channels to sRGB. Returns `None` for ordinary sRGB,
+/// untagged, grayscale/CMYK, or undecodable images so callers can fall back to standard decoding.
+pub fn decode_wide_gamut_bitmap(
+    bytes: &[u8],
+    oriented: bool,
+    page: &pyro_raster::PageRasters,
+) -> Option<WideGamutBitmap> {
+    match png_cicp(bytes) {
+        Some([1, 8, 0, 1]) => {
+            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+                pixmap,
+                space: DecodedColorSpace::SrgbLinear,
+                display_p3: None,
+            });
+        }
+        Some([12, 13, 0, 1]) => {
+            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+                pixmap,
+                space: DecodedColorSpace::DisplayP3,
+                display_p3: None,
+            });
+        }
+        Some([12, 8, 0, 1]) => {
+            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+                pixmap,
+                space: DecodedColorSpace::DisplayP3Linear,
+                display_p3: None,
+            });
+        }
+        _ => {}
+    }
+    use image::ImageDecoder as _;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if !valid_size(w, h) {
+        return None;
+    }
+    let icc = decoder.icc_profile().ok().flatten()?;
+    if !pyro_raster::icc::is_non_srgb_rgb(&icc) {
+        return None;
+    }
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if oriented {
+        img.apply_orientation(orientation);
+    }
+    let (out_w, out_h) = (img.width(), img.height());
+    if !valid_size(out_w, out_h) {
+        return None;
+    }
+    let mut rgba = img.into_rgba8().into_raw();
+    let converted_to_p3 = pyro_raster::icc::to_display_p3(&icc, &mut rgba)?;
+    let charge = page.reserve(rgba.len()).ok()?;
+    let pixmap = crate::pixmap_from_straight(rgba, out_w, out_h)?;
+    let mut p3_bitmap = crate::Bitmap::new(pixmap)?;
+    p3_bitmap.page_charge = Some(std::sync::Arc::new(charge));
+    if !converted_to_p3 {
+        return Some(WideGamutBitmap {
+            pixmap: p3_bitmap,
+            space: DecodedColorSpace::DisplayP3,
+            display_p3: None,
+        });
+    }
+    let srgb_bitmap = decode_bitmap(bytes, oriented, page)?;
+    Some(WideGamutBitmap {
+        pixmap: srgb_bitmap,
+        space: DecodedColorSpace::Srgb,
+        display_p3: Some(p3_bitmap),
+    })
+}
+
 /// Straight RGBA rows (`width` by `height`) in `encoding`.
 pub fn encode(rgba: &[u8], width: u32, height: u32, encoding: Encoding) -> Option<Vec<u8>> {
     encode_with_cicp(rgba, width, height, encoding, None)

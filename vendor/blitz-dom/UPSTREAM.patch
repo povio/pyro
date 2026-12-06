@@ -725,7 +725,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/#the-fieldset-and-legend-elements */
  fieldset {
      display: block;
-@@ -169,14 +733,151 @@
+@@ -169,14 +733,160 @@
      padding-inline-end: 2px;
  }
  
@@ -868,17 +868,26 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +   content to render. */
 +
 +/* https://html.spec.whatwg.org/multipage/rendering.html#hidden-elements: a hidden embed (any
-+   `hidden` value) is an inline box of no size. */
++   `hidden` value) is an inline box of no size; table columns/rows/groups collapse. */
 +embed[hidden] {
 +    display: inline;
 +    height: 0;
 +    width: 0;
 +}
 +
++colgroup[hidden],
++col[hidden],
++thead[hidden],
++tbody[hidden],
++tfoot[hidden],
++tr[hidden] {
++    visibility: collapse;
++}
++
  /* To ensure http://www.w3.org/TR/REC-html40/struct/dirlang.html#style-bidi:
   *
   * "When a block element that does not have a dir attribute is transformed to
-@@ -186,13 +887,15 @@
+@@ -186,13 +896,15 @@
   * inherited value) to the transformed element."
   *
   * and the rules in http://dev.w3.org/html5/spec/rendering.html#rendering
@@ -895,7 +904,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  caption,
  center,
  col,
-@@ -202,7 +905,6 @@
+@@ -202,7 +914,6 @@
  div,
  dl,
  dt,
@@ -903,7 +912,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  figcaption,
  figure,
  footer,
-@@ -216,7 +918,6 @@
+@@ -216,7 +927,6 @@
  header,
  hgroup,
  hr,
@@ -911,7 +920,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  legend,
  li,
  listing,
-@@ -249,15 +950,17 @@
+@@ -249,15 +959,17 @@
      unicode-bidi: isolate;
  }
  
@@ -934,7 +943,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      unicode-bidi: plaintext;
  }
  
-@@ -287,9 +990,10 @@
+@@ -287,9 +999,10 @@
      margin: 8px;
  }
  
@@ -947,7 +956,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      display: block;
      margin-block-start: 1em;
      margin-block-end: 1em;
-@@ -367,6 +1071,42 @@
+@@ -367,6 +1080,42 @@
      margin-block-end: 2.33em;
  }
  
@@ -990,7 +999,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  listing {
      display: block;
      font-family: -moz-fixed;
-@@ -397,15 +1137,20 @@
+@@ -397,15 +1146,20 @@
      text-indent: 0;
  }
  
@@ -1013,7 +1022,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  td[nowrap],
  th[nowrap] {
      white-space: nowrap;
-@@ -419,7 +1164,7 @@
+@@ -419,7 +1173,7 @@
       in what authors should expect */
  
  /* Put this first so 'border' and 'frame' rules can override it. */
@@ -1022,7 +1031,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-width: thin;
      border-style: hidden;
  }
-@@ -428,49 +1173,49 @@
+@@ -428,49 +1182,49 @@
        A border with a given value should, of course, pass that value
        as the border-width in pixels -> attr mapping */
  
@@ -1087,7 +1096,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-style: outset;
  }
  
-@@ -479,56 +1224,56 @@
+@@ -479,56 +1233,56 @@
  
  /* 'border' cell borders first */
  
@@ -1171,7 +1180,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -536,26 +1281,26 @@
+@@ -536,26 +1290,26 @@
  }
  
  
@@ -1206,7 +1215,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -569,6 +1314,19 @@
+@@ -569,6 +1323,19 @@
      text-align: center;
  }
  
@@ -1226,7 +1235,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  table[align="center"]>caption {
      margin-inline-start: auto;
      margin-inline-end: auto;
-@@ -762,6 +1520,17 @@
+@@ -762,6 +1529,17 @@
      text-align: match-parent;
  }
  
@@ -1244,7 +1253,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* nested lists have no top/bottom margins */
  :is(ul, ol, dir, menu, dl) ul,
  :is(ul, ol, dir, menu, dl) ol,
-@@ -807,9 +1576,8 @@
+@@ -807,9 +1585,8 @@
      display: block;
  }
  
@@ -1256,7 +1265,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  
  /* Note that we only intend for the alt content to show up if the image is
   * broken. But non-broken images/inputs will have a replaced box, and thus we
-@@ -826,22 +1594,87 @@
+@@ -826,22 +1603,87 @@
      color: blue;
  }
  
@@ -1345,7 +1354,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  spacer {
      position: static ! important;
      float: none ! important;
-@@ -851,6 +1684,33 @@
+@@ -851,6 +1693,33 @@
      user-select: none;
  }
  
@@ -1379,7 +1388,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  iframe:focus-visible,
  body:focus-visible,
  html:focus-visible {
-@@ -886,9 +1746,16 @@
+@@ -886,9 +1755,16 @@
      display: none;
  }
  
@@ -1398,7 +1407,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  iframe:fullscreen {
-@@ -897,6 +1764,34 @@
+@@ -897,6 +1773,34 @@
      padding: unset !important;
  }
  
@@ -1433,7 +1442,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* Details and summary
   * https://html.spec.whatwg.org/#the-details-and-summary-elements
   *
-@@ -916,10 +1811,15 @@
+@@ -916,10 +1820,15 @@
      list-style-type: disclosure-open;
  }
  
@@ -1453,7 +1462,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* media elements */
-@@ -992,12 +1892,23 @@
+@@ -992,12 +1901,23 @@
      height: -moz-fit-content;
  }
  
@@ -1478,7 +1487,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      position: fixed;
      overflow: auto;
      visibility: visible;
-@@ -1017,6 +1928,10 @@
+@@ -1017,6 +1937,10 @@
      display: inline-block;
      vertical-align: text-bottom;
      text-align: start;
@@ -1489,7 +1498,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  marquee:is([direction="up"], [direction="down"]) {
-@@ -1082,9 +1997,9 @@
+@@ -1082,9 +2006,9 @@
      font-size: unset;
  }
  
@@ -1501,7 +1510,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +2043,291 @@
+@@ -1128,37 +2052,291 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
@@ -9675,7 +9684,7 @@ diff --git a/packages/blitz-dom/src/dom_selection.rs b/packages/blitz-dom/src/do
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/dom_selection.rs
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,685 @@
 +//! pyro: the page's selection, a DOM range the embedder keeps (pyro-webapi's document
 +//! selection), painted as highlighted text. The embedder sets it before a paint
 +//! ([`BaseDocument::set_dom_selection`]); blitz-paint reads it as the inline roots' selected byte
@@ -9985,6 +9994,24 @@ new file mode 100644
 +        style: &style::properties::ComputedValues,
 +        longhands: &[style::properties::LonghandId],
 +    ) -> bool {
++        self.style_declares_with_pres_hints(style, longhands, true)
++    }
++
++    /// Like [`Self::style_declares`], ignoring presentational hints (`CascadeOrigin::PresHints`).
++    pub(crate) fn author_style_declares(
++        &self,
++        style: &style::properties::ComputedValues,
++        longhands: &[style::properties::LonghandId],
++    ) -> bool {
++        self.style_declares_with_pres_hints(style, longhands, false)
++    }
++
++    fn style_declares_with_pres_hints(
++        &self,
++        style: &style::properties::ComputedValues,
++        longhands: &[style::properties::LonghandId],
++        include_pres_hints: bool,
++    ) -> bool {
 +        use style::computed_value_flags::ComputedValueFlags;
 +        use style::properties::LonghandId as L;
 +        let guard = self.guard.read();
@@ -10000,7 +10027,9 @@ new file mode 100644
 +                    | L::CaretColor | L::Fill | L::Stroke
 +            );
 +            let rule_sets = std::iter::once(style).chain(visited.filter(|_| dependent));
-+            rule_sets.into_iter().any(|style| self.rules_declare(&guard, style, longhand))
++            rule_sets
++                .into_iter()
++                .any(|style| self.rules_declare(&guard, style, longhand, include_pres_hints))
 +        })
 +    }
 +
@@ -10009,12 +10038,17 @@ new file mode 100644
 +        guard: &style::shared_lock::SharedRwLockReadGuard,
 +        style: &style::properties::ComputedValues,
 +        longhand: style::properties::LonghandId,
++        include_pres_hints: bool,
 +    ) -> bool {
 +        use style::properties::{CSSWideKeyword, PropertyDeclaration, PropertyDeclarationId};
++        use style::rule_tree::CascadeOrigin;
 +        use style::stylesheets::Origin;
 +        {
 +            for node in style.rules().self_and_ancestors() {
 +                if node.cascade_level().origin().origin() == Origin::UserAgent {
++                    continue;
++                }
++                if !include_pres_hints && node.cascade_level().origin() == CascadeOrigin::PresHints {
 +                    continue;
 +                }
 +                let Some(source) = node.style_source() else { continue };
@@ -16222,7 +16256,7 @@ diff --git a/packages/blitz-dom/src/layout/counters.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/counters.rs
-@@ -0,0 +1,2383 @@
+@@ -0,0 +1,2395 @@
 +//! pyro: CSS counters and quotes in generated content (CSS Lists 3 4, CSS 2.1 12.3-12.4).
 +//!
 +//! Before construction, a walk over the document in tree order applies each box's
@@ -16994,9 +17028,21 @@ new file mode 100644
 +/// item's number, `reversed` is `counter-reset: reversed(list-item)`), unless an author
 +/// `counter-reset` wins; and the reversed counters (`reversed(name)`) its style resets.
 +fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, list: bool, walk: &mut Walk) {
++    let ol_reversed_attr = doc.nodes[node]
++        .element_data()
++        .is_some_and(|e| {
++            e.name.local == markup5ever::local_name!("ol")
++                && e.attr(markup5ever::local_name!("reversed")).is_some()
++        })
++        && !doc.author_style_declares(style, &[style::properties::LonghandId::CounterReset]);
 +    for pair in style.get_counters().counter_reset.iter().filter(|pair| pair.is_reversed) {
 +        let siblings = reversed_scope_has_siblings(walk, &pair.name.0);
-+        let value = if pair.value == i32::MIN { reversed_initial(doc, node, &pair.name.0, siblings, false) } else { pair.value };
++        let stops_if_nonempty = ol_reversed_attr && &*pair.name.0 == "list-item";
++        let value = if pair.value == i32::MIN {
++            reversed_initial(doc, node, &pair.name.0, siblings, stops_if_nonempty)
++        } else {
++            pair.value
++        };
 +        // pyro: the element's own increment of the counter follows its reset (this runs after
 +        // the walk applied it to the instance it reset).
 +        let own: i32 = style
@@ -17205,7 +17251,7 @@ new file mode 100644
 +
 +/// pyro: HTML's rules for parsing integers (leading white space, a sign, digits; trailing
 +/// garbage ignored).
-+fn parse_integer(text: &str) -> Option<i32> {
++pub(crate) fn parse_integer(text: &str) -> Option<i32> {
 +    let text = text.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
 +    let (negative, rest) = match text.as_bytes().first() {
 +        Some(b'-') => (true, &text[1..]),
@@ -94651,7 +94697,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              if *name == local_name!("lang") {
                  if attr.name.ns == ns!(xml) {
                      lang = Some(value);
-@@ -1125,12 +3178,42 @@
+@@ -1125,12 +3178,56 @@
                  }
              }
  
@@ -94674,28 +94720,45 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                }
 +            }
 +
-+            if *name == local_name!("align") && !(*tag == local_name!("table") && elem.name.ns == ns!(html)) {
++            if *name == local_name!("align")
++                && !matches!(*tag, local_name!("table") | local_name!("legend"))
++            {
                  use style::values::specified::TextAlign;
 +                // The HTML rendering rules for divs, table row groups, rows and
 +                // cells also accept "middle" and "justify", case-insensitively.
-+                let html_alignment = elem.name.ns == ns!(html)
-+                    && matches!(*tag, local_name!("div") | local_name!("thead")
-+                        | local_name!("tbody") | local_name!("tfoot") | local_name!("tr")
-+                        | local_name!("td") | local_name!("th"));
++                // Table row groups, rows, and cells map to standard CSS `left`/`right`/`center`
++                // (HTML § 15.3.10), not `-webkit-left`/`-webkit-right`/`-webkit-center`.
++                let table_part = elem.name.ns == ns!(html)
++                    && matches!(
++                        *tag,
++                        local_name!("thead")
++                            | local_name!("tbody")
++                            | local_name!("tfoot")
++                            | local_name!("tr")
++                            | local_name!("td")
++                            | local_name!("th")
++                    );
++                let html_alignment = table_part || (elem.name.ns == ns!(html) && *tag == local_name!("div"));
++                let left = if table_part { StyloTextAlign::Left } else { StyloTextAlign::MozLeft };
++                let right = if table_part { StyloTextAlign::Right } else { StyloTextAlign::MozRight };
++                let center = if table_part { StyloTextAlign::Center } else { StyloTextAlign::MozCenter };
                  let keyword = match value {
-                     "left" => Some(StyloTextAlign::MozLeft),
-                     "right" => Some(StyloTextAlign::MozRight),
-                     "center" => Some(StyloTextAlign::MozCenter),
-+                    s if html_alignment && s.eq_ignore_ascii_case("left") => Some(StyloTextAlign::MozLeft),
-+                    s if html_alignment && s.eq_ignore_ascii_case("right") => Some(StyloTextAlign::MozRight),
+-                    "left" => Some(StyloTextAlign::MozLeft),
+-                    "right" => Some(StyloTextAlign::MozRight),
+-                    "center" => Some(StyloTextAlign::MozCenter),
++                    "left" => Some(left),
++                    "right" => Some(right),
++                    "center" => Some(center),
++                    s if html_alignment && s.eq_ignore_ascii_case("left") => Some(left),
++                    s if html_alignment && s.eq_ignore_ascii_case("right") => Some(right),
 +                    s if html_alignment && (s.eq_ignore_ascii_case("center") || s.eq_ignore_ascii_case("middle")) => {
-+                        Some(StyloTextAlign::MozCenter)
++                        Some(center)
 +                    }
 +                    s if html_alignment && s.eq_ignore_ascii_case("justify") => Some(StyloTextAlign::Justify),
                      _ => None,
                  };
  
-@@ -1139,6 +3222,79 @@
+@@ -1139,6 +3236,90 @@
                  }
              }
  
@@ -94772,10 +94835,21 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                }
 +            }
 +
++            // pyro: `<li value>` maps to `counter-set: list-item <value>` (HTML § 15.3.8).
++            if *name == local_name!("value")
++                && *tag == local_name!("li")
++                && elem.name.ns == ns!(html)
++                && let Some(n) = crate::layout::counters::parse_integer(value)
++            {
++                for decl in parse_css_declaration("counter-set", &format!("list-item {n}")) {
++                    push_style(decl);
++                }
++            }
++
              // `valign` on HTML table row groups, rows and cells maps to
              // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
              // is a shorthand in Stylo, so push the three longhands each keyword
-@@ -1164,7 +3320,7 @@
+@@ -1164,7 +3345,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -94784,7 +94858,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1220,7 +3376,7 @@
+@@ -1220,7 +3401,7 @@
              } else {
                  false
              };
@@ -94793,7 +94867,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  // Three of these use the "(ignoring zero)" variant of the
                  // mapping, where a zero is dropped instead of honoured:
                  // `table width`, and `td`/`th` in both axes.
-@@ -1270,7 +3426,13 @@
+@@ -1270,7 +3451,13 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -94808,7 +94882,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +3469,54 @@
+@@ -1307,45 +3494,54 @@
                  }
              }
  
@@ -94899,7 +94973,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,163 +3529,200 @@
+@@ -1358,163 +3554,227 @@
                  }
              }
  
@@ -95032,32 +95106,31 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +
 +            // pyro: HTML `[hidden]` (HTML § 15.3.1): applies only to HTML elements (not SVG);
 +            // `hidden="until-found"` maps to `content-visibility: hidden`, otherwise `display: none`
-+            // (not `<embed>`, which HTML keeps inline at 0x0 via the UA sheet's `embed[hidden]`).
++            // (not `<embed>` or table columns/rows/groups, which use UA stylesheet rules).
 +            if *name == local_name!("hidden") && elem.name.ns == ns!(html) {
 +                if value.eq_ignore_ascii_case("until-found") {
 +                    use style::values::specified::box_::ContentVisibility;
 +                    push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
-+                } else if *tag != local_name!("embed") {
++                } else if !matches!(
++                    *tag,
++                    local_name!("embed")
++                        | local_name!("colgroup")
++                        | local_name!("col")
++                        | local_name!("thead")
++                        | local_name!("tbody")
++                        | local_name!("tfoot")
++                        | local_name!("tr")
++                ) {
 +                    use style::values::specified::Display;
 +                    push_style(PropertyDeclaration::Display(Display::None));
 +                }
              }
          }
  
-+        if let Some(lang) = lang {
-+            push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
-+        }
-+
-+        // pyro: operator spacing (`lspace`/`rspace`) is applied during row layout
-+        // (`layout::math::row::layout_row_with_spacing`) rather than as CSS margins so author
-+        // margins add to it and out-of-flow / display:none siblings are excluded.
-+
-         // A table's `cellpadding` attribute maps to the padding of its cells (not
+-        // A table's `cellpadding` attribute maps to the padding of its cells (not
 -        // those of nested tables), as a pixel length. The table is the first
 -        // ancestor that isn't a row or row group.
-+        // those of nested tables), as a pixel length. The table owns the
-+        // declarations and its cells borrow them.
-         // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
+-        // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
 -        if *tag == local_name!("td") || *tag == local_name!("th") {
 -            let mut ancestor = self.parent_node();
 -            let mut cellpadding = None;
@@ -95077,9 +95150,37 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -                        });
 -                    }
 -                    break;
--                }
++        if *tag == local_name!("ol") && elem.name.ns == ns!(html) {
++            let start = elem
++                .attr(local_name!("start"))
++                .and_then(crate::layout::counters::parse_integer);
++            let reversed = elem.attr(local_name!("reversed")).is_some();
++            let css = match (reversed, start) {
++                (true, Some(n)) => Some(format!("reversed(list-item) {}", n.saturating_add(1))),
++                (true, None) => Some("reversed(list-item)".to_owned()),
++                (false, Some(n)) => Some(format!("list-item {}", n.saturating_sub(1))),
++                (false, None) => None,
++            };
++            if let Some(css) = css {
++                for decl in parse_css_declaration("counter-reset", &css) {
++                    push_style(decl);
+                 }
 -                ancestor = node.parent_node();
--            }
+             }
++        }
++
++        if let Some(lang) = lang {
++            push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
++        }
++
++        // pyro: operator spacing (`lspace`/`rspace`) is applied during row layout
++        // (`layout::math::row::layout_row_with_spacing`) rather than as CSS margins so author
++        // margins add to it and out-of-flow / display:none siblings are excluded.
++
++        // A table's `cellpadding` attribute maps to the padding of its cells (not
++        // those of nested tables), as a pixel length. The table owns the
++        // declarations and its cells borrow them.
++        // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
 +        let mut cells = Vec::new();
 +        if *tag == local_name!("table") {
 +            let cellpadding = elem
@@ -95232,7 +95333,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          None
      }
  }
-@@ -1527,6 +3735,65 @@
+@@ -1527,6 +3787,65 @@
      /// dedicated storage on the node (see `flush_image_layers_from_style`)
      /// because their style changed during this traversal.
      nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
@@ -95298,7 +95399,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  }
  
  impl<'a> RecalcStyle<'a> {
-@@ -1534,11 +3801,213 @@
+@@ -1534,11 +3853,213 @@
          RecalcStyle {
              context,
              nodes_needing_style_image_flush: Mutex::new(Vec::new()),
@@ -95512,7 +95613,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +4015,326 @@
+@@ -1546,14 +4067,326 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -95841,7 +95942,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4378,28 @@
+@@ -1597,6 +4430,28 @@
      }
  }
  
@@ -95870,7 +95971,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4426,9 @@
+@@ -1623,6 +4478,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -95880,7 +95981,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4475,50 @@
+@@ -1669,12 +4527,50 @@
                      .push(pe_node_id);
              }
          }
@@ -95931,7 +96032,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +4533,51 @@
+@@ -1689,24 +4585,51 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -95991,7 +96092,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +4608,842 @@
+@@ -1737,3 +4660,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }

@@ -3059,7 +3059,7 @@ fn set_url_part(s: &Scope<'_>, nav: &PageNav, change: impl FnOnce(&mut Url) -> J
 /// parent first, while the Location's document is the frame's fully active
 /// one; empty once it is not (the frame removed, or navigated away). The
 /// same list on every read until then, a new empty one after. Chrome's list
-/// is a DOMStringList (an array here: the length, the indices, iteration).
+/// is a `DOMStringList`.
 fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
     let window = s.global_data::<crate::Window>();
     let active = window.is_some_and(|w| {
@@ -3072,8 +3072,12 @@ fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<
     }
     // The list the document got when it committed (`FrameHost::store_ancestor_origins`).
     let stored = if active { nav.ancestor_origins.borrow().clone() } else { Vec::new() };
-    let origins: Vec<Value<'s>> = stored.iter().map(|o| s.string(o)).collect();
-    let list = s.array(&origins)?.value();
+    let list = if let Some(w) = window {
+        pyro_webapi::indexeddb::dom_string_list(s, pyro_webapi::WindowHost::page(w), &stored)?
+    } else {
+        let origins: Vec<Value<'s>> = stored.iter().map(|o| s.string(o)).collect();
+        s.array(&origins)?.value()
+    };
     s.set_hidden(this, key, list)?;
     Ok(list)
 }

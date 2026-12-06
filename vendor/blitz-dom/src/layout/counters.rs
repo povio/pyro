@@ -769,9 +769,21 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
 /// item's number, `reversed` is `counter-reset: reversed(list-item)`), unless an author
 /// `counter-reset` wins; and the reversed counters (`reversed(name)`) its style resets.
 fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, list: bool, walk: &mut Walk) {
+    let ol_reversed_attr = doc.nodes[node]
+        .element_data()
+        .is_some_and(|e| {
+            e.name.local == markup5ever::local_name!("ol")
+                && e.attr(markup5ever::local_name!("reversed")).is_some()
+        })
+        && !doc.author_style_declares(style, &[style::properties::LonghandId::CounterReset]);
     for pair in style.get_counters().counter_reset.iter().filter(|pair| pair.is_reversed) {
         let siblings = reversed_scope_has_siblings(walk, &pair.name.0);
-        let value = if pair.value == i32::MIN { reversed_initial(doc, node, &pair.name.0, siblings, false) } else { pair.value };
+        let stops_if_nonempty = ol_reversed_attr && &*pair.name.0 == "list-item";
+        let value = if pair.value == i32::MIN {
+            reversed_initial(doc, node, &pair.name.0, siblings, stops_if_nonempty)
+        } else {
+            pair.value
+        };
         // pyro: the element's own increment of the counter follows its reset (this runs after
         // the walk applied it to the instance it reset).
         let own: i32 = style
@@ -980,7 +992,7 @@ fn item_value(doc: &BaseDocument, node: NodeId, style: &ComputedValues, parent: 
 
 /// pyro: HTML's rules for parsing integers (leading white space, a sign, digits; trailing
 /// garbage ignored).
-fn parse_integer(text: &str) -> Option<i32> {
+pub(crate) fn parse_integer(text: &str) -> Option<i32> {
     let text = text.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
     let (negative, rest) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),

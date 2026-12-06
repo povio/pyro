@@ -2028,6 +2028,12 @@ impl Dom {
         self.check(doc).is_ok_and(|i| matches!(&self.n(i).kind, NodeKind::Document(d) if d.kind == DocumentKind::Xml))
     }
 
+    /// Whether `doc` uses visual Hebrew encoding `ISO-8859-8` (HTML § 15.3.5 bidi UA rules).
+    pub fn is_iso_8859_8(&self, doc: NodeId) -> bool {
+        self.check(doc)
+            .is_ok_and(|i| matches!(&self.n(i).kind, NodeKind::Document(d) if d.charset.eq_ignore_ascii_case("ISO-8859-8")))
+    }
+
     /// Whether `doc` is in quirks mode (not limited quirks): an HTML document whose doctype
     /// the parser found missing or legacy.
     pub fn is_quirks_mode(&self, doc: NodeId) -> bool {

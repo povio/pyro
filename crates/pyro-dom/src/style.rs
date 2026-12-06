@@ -2234,7 +2234,12 @@ impl StyleEngine {
                         return true;
                     }
                     if let Some(h) = e.attr("hidden") {
-                        if !h.eq_ignore_ascii_case("until-found") {
+                        if !h.eq_ignore_ascii_case("until-found")
+                            && !matches!(
+                                local,
+                                "embed" | "colgroup" | "col" | "thead" | "tbody" | "tfoot" | "tr"
+                            )
+                        {
                             return true;
                         }
                     }
@@ -2504,7 +2509,12 @@ impl StyleEngine {
             let mut cur = dom.check(el).ok();
             let mut plain = cur.is_some();
             while let Some(idx) = cur {
-                if dom.n(idx).element().is_some_and(|e| e.attr("style").is_some()) {
+                if dom.n(idx).element().is_some_and(|e| {
+                    e.attr("style").is_some()
+                        || (e.is_html()
+                            && e.attr("hidden").is_some()
+                            && matches!(&*e.name.local, "colgroup" | "col" | "thead" | "tbody" | "tfoot" | "tr"))
+                }) {
                     plain = false;
                     break;
                 }

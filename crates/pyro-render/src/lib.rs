@@ -426,6 +426,9 @@ pub struct Snapshot {
     /// attribute names case-sensitively. A [`Live`] document whose value
     /// changes is built anew.
     pub xml_document: bool,
+    /// Document encoding is visual `ISO-8859-8`: applies the HTML § 15.3.5 ISO-8859-8
+    /// `unicode-bidi` UA rules. A [`Live`] document whose value changes is built anew.
+    pub iso_8859_8: bool,
     /// A document in quirks mode: percentage heights look through `auto`-height blocks for
     /// their basis (Quirks Mode §3.5). A [`Live`] document whose value changes is built anew.
     pub quirks_mode: bool,
@@ -984,6 +987,27 @@ static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sy
         r#"input[type="file" i] { box-sizing: border-box; width: 253px; height: 21px; }"#,
     )
 });
+/// HTML § 15.3.5 bidi UA rules for documents whose encoding is visual `ISO-8859-8`:
+/// block/tabular/list elements get `bidi-override` (even with `dir`), while `textarea` and
+/// non-button `<input>`s get `normal` (even with `dir`).
+pub(crate) static ISO_8859_8_BIDI: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> =
+    std::sync::LazyLock::new(|| {
+        blitz_dom::UserAgentStylesheet::parse(concat!(
+            "@namespace url(http://www.w3.org/1999/xhtml);\n",
+            ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
+            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
+            "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li), ",
+            ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
+            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
+            "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li)[dir] { unicode-bidi: bidi-override; }\n",
+            "textarea, textarea[dir], ",
+            "input:not([type=\"submit\" i]):not([type=\"reset\" i]):not([type=\"button\" i]), ",
+            "input:not([type=\"submit\" i]):not([type=\"reset\" i]):not([type=\"button\" i])[dir] ",
+            "{ unicode-bidi: normal; }",
+        ))
+    });
 
 static HYPHEN_DIGIT_BREAKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2124,6 +2148,9 @@ impl Renderer {
         config.ua_stylesheets.push(FILE_INPUT.clone());
         if !config.xml_document {
             config.ua_stylesheets.push(HTML_ONLY.clone());
+            if snap.iso_8859_8 {
+                config.ua_stylesheets.push(ISO_8859_8_BIDI.clone());
+            }
         }
         config
     }
@@ -2141,6 +2168,7 @@ impl Renderer {
                     || m.facts.1 != snap.content_language
                     || m.facts.2 != snap.quirks_mode
                     || m.facts.3 != (snap.quirks_mode || snap.limited_quirks_mode)
+                    || m.facts.4 != (!snap.xml_document && snap.iso_8859_8)
                     || m.doc.tree().frame_margin_width != snap.frame_margin_width
                     || m.doc.tree().frame_margin_height != snap.frame_margin_height
                     || m.doc.line_break_override().is_some() != self.hyphen_digit_breaks =>
@@ -8104,6 +8132,7 @@ impl blitz_dom::HtmlParserProvider for SvgImageParser {
         config.ua_stylesheets.push(NO_TRANSITIONS.clone());
         config.ua_stylesheets.push(FILE_INPUT.clone());
         let is_xml_svg = is_xml_svg_snapshot(html);
+        config.ua_stylesheets.retain(|sheet| sheet != &*ISO_8859_8_BIDI);
         if is_xml_svg {
             config.xml_document = true;
             config.ua_stylesheets.retain(|sheet| sheet != &*HTML_ONLY);

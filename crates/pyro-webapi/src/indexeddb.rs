@@ -971,17 +971,29 @@ where
     );
 }
 
-fn interface_objects<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
+fn interface_module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     let factory = window_factory(s, page)?.as_object().ok_or_else(unavailable)?;
     let data = s.unwrap::<IdbFactory>(factory.value()).ok_or_else(unavailable)?;
     // Opaque origins still get the interfaces (feature detection), through a
     // module whose operations reject before touching storage.
-    let module = match data.origin() {
-        Ok(_) => factory_module(s, factory, &data)?,
-        Err(JsError::ContextDestroyed) => return Err(JsError::ContextDestroyed),
-        Err(_) => opaque_module(s, factory)?,
-    };
-    module.get_atom("globals")?.as_object().ok_or_else(unavailable)
+    match data.origin() {
+        Ok(_) => factory_module(s, factory, &data),
+        Err(JsError::ContextDestroyed) => Err(JsError::ContextDestroyed),
+        Err(_) => opaque_module(s, factory),
+    }
+}
+
+fn interface_objects<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
+    interface_module(s, page)?.get_atom("globals")?.as_object().ok_or_else(unavailable)
+}
+
+/// Constructs a `DOMStringList` instance backed by `names` in `s`'s realm (used for
+/// `Location.prototype.ancestorOrigins`).
+pub fn dom_string_list<'s>(s: &Scope<'s>, page: &Rc<PageDom>, names: &[String]) -> JsResult<Value<'s>> {
+    let items: Vec<Value<'s>> = names.iter().map(|n| s.string(n)).collect();
+    let arr = s.array(&items)?.value();
+    let module = interface_module(s, page)?;
+    call_module(s, module, "stringList", &[arr])
 }
 
 pub(crate) fn install_worker_globals(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
