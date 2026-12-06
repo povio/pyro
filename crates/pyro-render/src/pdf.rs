@@ -319,10 +319,14 @@ fn prepare_image(image: &peniko::ImageData, target: Option<(u32, u32)>) -> Optio
                 }
             }
         }
-        return Some(krilla::image::Image::from_rgba8(resized.into_raw(), dw, dh));
+        let out = krilla::image::Image::from_rgba8(resized.into_raw(), dw, dh);
+        out.resolve();
+        return Some(out);
     }
     let rgba = to_straight_rgba(slice, image.format, image.alpha_type);
-    Some(krilla::image::Image::from_rgba8(rgba, w, h))
+    let out = krilla::image::Image::from_rgba8(rgba, w, h);
+    out.resolve();
+    Some(out)
 }
 
 fn to_straight_rgba(slice: &[u8], format: ImageFormat, alpha_type: ImageAlphaType) -> Vec<u8> {

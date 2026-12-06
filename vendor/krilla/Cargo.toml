@@ -53,26 +53,6 @@ simple-text = ["dep:rustybuzz"]
 name = "krilla"
 path = "src/lib.rs"
 
-[[example]]
-name = "basic"
-path = "examples/basic.rs"
-
-[[example]]
-name = "empty_document"
-path = "examples/empty_document.rs"
-
-[[example]]
-name = "parley"
-path = "examples/parley.rs"
-
-[[example]]
-name = "simple_text"
-path = "examples/simple_text.rs"
-
-[[example]]
-name = "stream_builder"
-path = "examples/stream_builder.rs"
-
 [dependencies.base64]
 version = "0.22.1"
 

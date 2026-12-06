@@ -1,8 +1,8 @@
 // Benchmark: PDF image embedding — Pyro (default / 300 dpi / 150 dpi) vs pdf-lib vs pdfkit.
 //
-// Measures wall-clock time (both Pyro Engine PDF `paint + pdf` and full CDP
-// `Page.printToPDF`), output PDF size, and /DCTDecode XObject count across six
-// image-heavy workloads:
+// Measures Cold Engine PDF (`paint + pdf` with uncached PdfCache, apples-to-apples
+// with pdf-lib and pdfkit), Warm Engine PDF (repeat print), full CDP `Page.printToPDF`,
+// output PDF size, and /DCTDecode XObject count across six image-heavy workloads:
 //   1. photo-grid-20:     20 distinct 1600x1200 JPEGs in object-fit: cover cards
 //   2. oversized-hero-5:  5 distinct 3000x2000 JPEGs in 180x120px thumbnails
 //   3. png-opaque-10:     10 distinct 1200x900 opaque RGB PNGs
@@ -161,7 +161,8 @@ function buildWorkloads() {
     repItems.push({ name: 'rep.jpg', x: (i % 5) * 150 + 20, y: Math.floor(i / 5) * 100 + 20, w: 130, h: 85, cover: true });
   }
 
-  const toHtml = (pages) => {
+  const toHtml = (pages, tag = '') => {
+    const suffix = tag ? `?v=${tag}` : '';
     const pageDivs = pages
       .map(
         (items) =>
@@ -169,7 +170,7 @@ function buildWorkloads() {
           items
             .map(
               (it) =>
-                `<img src="/${it.name}" style="position:absolute;left:${it.x}px;top:${it.y}px;width:${it.w}px;height:${it.h}px;object-fit:${it.cover ? 'cover' : 'contain'};display:block">`,
+                `<img src="/${it.name}${suffix}" style="position:absolute;left:${it.x}px;top:${it.y}px;width:${it.w}px;height:${it.h}px;object-fit:${it.cover ? 'cover' : 'contain'};display:block">`,
             )
             .join('') +
           `</div>`,
@@ -179,12 +180,12 @@ function buildWorkloads() {
   };
 
   return [
-    { name: 'photo-grid-20', assets: gridAssets, pages: [gridItems], html: toHtml([gridItems]) },
-    { name: 'oversized-hero-5', assets: heroAssets, pages: [heroItems], html: toHtml([heroItems]) },
-    { name: 'png-opaque-10', assets: pngOpaqueAssets, pages: [pngOpaqueItems], html: toHtml([pngOpaqueItems]) },
-    { name: 'png-alpha-10', assets: pngAlphaAssets, pages: [pngAlphaItems], html: toHtml([pngAlphaItems]) },
-    { name: 'mixed-jpeg-png', assets: mixedAssets, pages: mixedPages, html: toHtml(mixedPages) },
-    { name: 'repeated-jpeg-50', assets: repAssets, pages: [repItems], html: toHtml([repItems]) },
+    { name: 'photo-grid-20', assets: gridAssets, pages: [gridItems], toHtml },
+    { name: 'oversized-hero-5', assets: heroAssets, pages: [heroItems], toHtml },
+    { name: 'png-opaque-10', assets: pngOpaqueAssets, pages: [pngOpaqueItems], toHtml },
+    { name: 'png-alpha-10', assets: pngAlphaAssets, pages: [pngAlphaItems], toHtml },
+    { name: 'mixed-jpeg-png', assets: mixedAssets, pages: mixedPages, toHtml },
+    { name: 'repeated-jpeg-50', assets: repAssets, pages: [repItems], toHtml },
   ];
 }
 
@@ -324,7 +325,11 @@ class CdpClient {
   }
 }
 
-async function navigateAndPrime(cdp, sessionId, url) {
+async function navigateFresh(cdp, sessionId, url) {
+  const blankLoaded = cdp.waitFor('Page.loadEventFired');
+  await cdp.send('Page.navigate', { url: 'about:blank' }, sessionId);
+  await blankLoaded;
+
   const loaded = cdp.waitFor('Page.loadEventFired');
   await cdp.send('Page.navigate', { url }, sessionId);
   await loaded;
@@ -333,20 +338,6 @@ async function navigateAndPrime(cdp, sessionId, url) {
     {
       expression: `Promise.all(Array.from(document.images).map(img => img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })))`,
       awaitPromise: true,
-    },
-    sessionId,
-  );
-  await cdp.send(
-    'Page.printToPDF',
-    {
-      paperWidth: 8.5,
-      paperHeight: 11,
-      marginTop: 0,
-      marginBottom: 0,
-      marginLeft: 0,
-      marginRight: 0,
-      printBackground: true,
-      preferCSSPageSize: true,
     },
     sessionId,
   );
@@ -378,10 +369,11 @@ async function main() {
   let activeWorkload = workloads[0];
 
   const server = http.createServer((req, res) => {
-    const reqPath = (req.url ?? '/').split('?')[0];
+    const [reqPath, query = ''] = (req.url ?? '/').split('?');
     if (reqPath === '/index.html') {
+      const tag = new URLSearchParams(query).get('tag') ?? '';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(activeWorkload.html);
+      res.end(activeWorkload.toHtml(activeWorkload.pages, tag));
       return;
     }
     const asset = activeWorkload.assets.get(reqPath.slice(1));
@@ -422,16 +414,13 @@ async function main() {
     for (const w of workloads) {
       activeWorkload = w;
 
-      const blankLoaded = cdp.waitFor('Page.loadEventFired');
-      await cdp.send('Page.navigate', { url: 'about:blank' }, sessionId);
-      await blankLoaded;
-      await navigateAndPrime(cdp, sessionId, `http://127.0.0.1:${httpPort}/index.html?w=${w.name}`);
-
       const pdflibTimes = [];
       const pdfkitTimes = [];
       let pdflibPdf = null;
       let pdfkitPdf = null;
-      const pyroData = Object.fromEntries(pyroVariants.map((v) => [v.label, { engineTimes: [], cdpTimes: [], size: 0, dct: 0 }]));
+      const pyroData = Object.fromEntries(
+        pyroVariants.map((v) => [v.label, { coldTimes: [], warmTimes: [], cdpTimes: [], size: 0, dct: 0 }]),
+      );
 
       for (let r = 0; r < WARMUP + REPS; r++) {
         const t0 = performance.now();
@@ -450,12 +439,16 @@ async function main() {
         }
 
         for (const v of pyroVariants) {
-          const out = await printOnce(cdp, sessionId, v.dpi);
+          const tag = `${w.name}-${v.dpi ?? 'full'}-r${r}`;
+          await navigateFresh(cdp, sessionId, `http://127.0.0.1:${httpPort}/index.html?tag=${encodeURIComponent(tag)}`);
+          const cold = await printOnce(cdp, sessionId, v.dpi);
+          const warm = await printOnce(cdp, sessionId, v.dpi);
           if (r >= WARMUP) {
-            pyroData[v.label].engineTimes.push(out.engineMs);
-            pyroData[v.label].cdpTimes.push(out.cdpMs);
-            pyroData[v.label].size = out.pdf.length;
-            pyroData[v.label].dct = countOccurrences(out.pdf, '/DCTDecode');
+            pyroData[v.label].coldTimes.push(cold.engineMs);
+            pyroData[v.label].warmTimes.push(warm.engineMs);
+            pyroData[v.label].cdpTimes.push(warm.cdpMs);
+            pyroData[v.label].size = cold.pdf.length;
+            pyroData[v.label].dct = countOccurrences(cold.pdf, '/DCTDecode');
           }
         }
       }
@@ -465,34 +458,35 @@ async function main() {
       const pdflibSize = pdflibPdf.length;
       const pdfkitSize = pdfkitPdf.length;
 
-      const pushRow = (engine, engineMedianMs, cdpMedianMs, sizeBytes, dctCount) => {
+      const pushRow = (engine, coldMs, warmMs, cdpMs, sizeBytes, dctCount) => {
         results.push({
           workload: w.name,
           engine,
-          engineMedianMs: Number(engineMedianMs.toFixed(2)),
-          cdpMedianMs: Number(cdpMedianMs.toFixed(2)),
+          coldMs: Number(coldMs.toFixed(2)),
+          warmMs: Number(warmMs.toFixed(2)),
+          cdpMs: Number(cdpMs.toFixed(2)),
           sizeKb: Number((sizeBytes / 1024).toFixed(1)),
           dctCount,
-          vsPdfLib: Number((pdflibStats.median / engineMedianMs).toFixed(2)),
-          vsPdfKit: Number((pdfkitStats.median / engineMedianMs).toFixed(2)),
+          coldVsPdfLib: Number((pdflibStats.median / coldMs).toFixed(2)),
+          coldVsPdfKit: Number((pdfkitStats.median / coldMs).toFixed(2)),
           sizeVsPdfLib: Number((sizeBytes / pdflibSize).toFixed(2)),
         });
       };
 
-      pushRow('pdf-lib', pdflibStats.median, pdflibStats.median, pdflibSize, countOccurrences(pdflibPdf, '/DCTDecode'));
-      pushRow('pdfkit', pdfkitStats.median, pdfkitStats.median, pdfkitSize, countOccurrences(pdfkitPdf, '/DCTDecode'));
+      pushRow('pdf-lib', pdflibStats.median, pdflibStats.median, pdflibStats.median, pdflibSize, countOccurrences(pdflibPdf, '/DCTDecode'));
+      pushRow('pdfkit', pdfkitStats.median, pdfkitStats.median, pdfkitStats.median, pdfkitSize, countOccurrences(pdfkitPdf, '/DCTDecode'));
       for (const v of pyroVariants) {
         const d = pyroData[v.label];
-        pushRow(v.label, stats(d.engineTimes).median, stats(d.cdpTimes).median, d.size, d.dct);
+        pushRow(v.label, stats(d.coldTimes).median, stats(d.warmTimes).median, stats(d.cdpTimes).median, d.size, d.dct);
       }
     }
 
     console.log(`\nPDF Image Benchmark (reps=${REPS}, warmup=${WARMUP}, pyro=${PYRO_BIN})\n`);
-    console.log('| Workload | Engine | Engine PDF (ms) | CDP Print (ms) | Size (KB) | /DCTDecode | vs pdf-lib | vs pdfkit | Size vs pdf-lib |');
-    console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|');
+    console.log('| Workload | Engine | Cold PDF (ms) | Warm PDF (ms) | CDP Print (ms) | Size (KB) | /DCTDecode | Cold vs pdf-lib | Cold vs pdfkit | Size vs pdf-lib |');
+    console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|');
     for (const row of results) {
       console.log(
-        `| ${row.workload} | ${row.engine} | ${row.engineMedianMs.toFixed(2)} | ${row.cdpMedianMs.toFixed(2)} | ${row.sizeKb.toFixed(1)} | ${row.dctCount} | ${row.vsPdfLib.toFixed(2)}x | ${row.vsPdfKit.toFixed(2)}x | ${row.sizeVsPdfLib.toFixed(2)}x |`,
+        `| ${row.workload} | ${row.engine} | ${row.coldMs.toFixed(2)} | ${row.warmMs.toFixed(2)} | ${row.cdpMs.toFixed(2)} | ${row.sizeKb.toFixed(1)} | ${row.dctCount} | ${row.coldVsPdfLib.toFixed(2)}x | ${row.coldVsPdfKit.toFixed(2)}x | ${row.sizeVsPdfLib.toFixed(2)}x |`,
       );
     }
 
