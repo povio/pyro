@@ -95,7 +95,7 @@ macro_rules! event_list {
 macro_rules! handler_accessors {
     ($def:expr, $get:expr, [$($ty:literal),* $(,)?]) => {
         $(
-            if matches!($ty, "mouseenter" | "mouseleave") {
+            if matches!($ty, "mouseenter" | "mouseleave" | "readystatechange") {
                 $def.lenient_accessor(
                     concat!("on", $ty),
                     |s, d| event_handler(s, $get(d), $ty),

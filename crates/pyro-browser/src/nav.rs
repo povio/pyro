@@ -3072,8 +3072,7 @@ fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<
     }
     // The list the document got when it committed (`FrameHost::store_ancestor_origins`).
     let stored = if active { nav.ancestor_origins.borrow().clone() } else { Vec::new() };
-    let origins: Vec<Value<'s>> = stored.iter().map(|o| s.string(o)).collect();
-    let list = s.array(&origins)?.value();
+    let list = pyro_webapi::collections::dom_string_list(s, stored)?;
     s.set_hidden(this, key, list)?;
     Ok(list)
 }

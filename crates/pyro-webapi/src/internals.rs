@@ -444,7 +444,7 @@ fn complete_prototype(s: &Scope<'_>, proto: Object<'_>) -> JsResult<()> {
         });
         const brand = (o) => { apply(nativeHas, o, ['']); return mirror(o); };
         const values = method('values', 0, function () { return apply(setValues, brand(this), []); });
-        define(proto, 'keys', { __proto__: null, value: values, writable: true, enumerable: true, configurable: true });
+        method('keys', 0, function () { return apply(setValues, brand(this), []); });
         define(proto, Symbol.iterator, { __proto__: null, value: values, writable: true, configurable: true });
         method('entries', 0, function () { return apply(setEntries, brand(this), []); });
         method('forEach', 1, function (callback, thisArg) {
@@ -467,6 +467,21 @@ fn complete_prototype(s: &Scope<'_>, proto: Object<'_>) -> JsResult<()> {
     })?;
     complete.call(None, &[proto.value(), states.value()])?;
     Ok(())
+}
+
+/// `window.CustomStateSet`: finishes installing the setlike members on `CustomStateSet.prototype`
+/// the first time the global is accessed in a realm, then replaces the lazy accessor with it.
+pub(crate) fn custom_state_set_global<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let proto = s
+        .class_prototype::<CustomStateSet>()?
+        .as_object()
+        .ok_or_else(|| JsError::Type("CustomStateSet".into()))?;
+    if crate::custom::first_state_set(page, s.realm_id()) {
+        complete_prototype(s, proto)?;
+    }
+    let ctor = proto.get_atom("constructor")?;
+    crate::lazy_module::replace(s, page, "CustomStateSet", ctor)?;
+    Ok(ctor)
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {

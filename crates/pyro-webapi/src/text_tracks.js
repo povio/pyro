@@ -34,26 +34,28 @@
         return eventTracks.get(this);
       }
     }
-    function handler(proto, type) {
+    function handler(proto, type, check) {
       const handlers = new WeakMap();
-      Object.defineProperty(proto, 'on' + type, {
-        enumerable: true, configurable: true,
-        get() { return handlers.get(this)?.value ?? null; },
-        set(value) {
-          const old = handlers.get(this);
-          if (!value || !['object','function'].includes(typeof value)) {
-            if (old) unlisten(this, type, old.listener);
-            handlers.delete(this);
-          } else if (old) old.value = value;
-          else {
-            const h = {value, listener(event) {
-              if (typeof h.value === 'function') h.value.call(this, event);
-            }};
-            handlers.set(this, h);
-            listen(this, type, h.listener);
-          }
+      const prop = 'on' + type;
+      const get = function () { check(this); return handlers.get(this)?.value ?? null; };
+      const set = function (value) {
+        check(this);
+        const old = handlers.get(this);
+        if (!value || !['object','function'].includes(typeof value)) {
+          if (old) unlisten(this, type, old.listener);
+          handlers.delete(this);
+        } else if (old) old.value = value;
+        else {
+          const h = {value, listener(event) {
+            if (typeof h.value === 'function') h.value.call(this, event);
+          }};
+          handlers.set(this, h);
+          listen(this, type, h.listener);
         }
-      });
+      };
+      Object.defineProperty(get, 'name', { value: 'get ' + prop, configurable: true });
+      Object.defineProperty(set, 'name', { value: 'set ' + prop, configurable: true });
+      Object.defineProperty(proto, prop, { enumerable: true, configurable: true, get, set });
     }
     function cueState(c) {
       return cueAPI.localState('cue', c) ?? native.foreignState('cue', c);
@@ -100,7 +102,8 @@
     }
     const index = key => typeof key === 'string' && String(key >>> 0) === key && key !== '4294967295';
     class TextTrackCueList {
-      constructor(secret, s, onlyActive) {
+      constructor(...args) {
+        const [secret, s, onlyActive] = args;
         requireToken(secret);
         const list = new Proxy(this, {
           get(t,k,r) { return index(k) ? cueValues(list)[k] : Reflect.get(t,k,r); },
@@ -126,7 +129,8 @@
       [Symbol.iterator]() { return Array.prototype.values.call(this); }
     }
     class TextTrack extends EventTarget {
-      constructor(secret, s) {
+      constructor(...args) {
+        const [secret, s] = args;
         requireToken(secret); super(); tracks.set(this,s);
         s.track = this; s.cues = []; s.active = []; s.previousCues = new Set();
         s.all = new TextTrackCueList(token,s,false);
@@ -266,7 +270,8 @@
       return pause;
     }
     class TextTrackList extends EventTarget {
-      constructor(secret,l) { requireToken(secret); super(); lists.set(this,l); }
+      constructor(...args) {
+        const [secret, l] = args; requireToken(secret); super(); lists.set(this,l); }
       get length() { const l=slot(lists,this); syncMedia(l.media); return l.items.length; }
       getTrackById(id) {
         const l=slot(lists,this); required(arguments.length); id=string(id); syncMedia(l.media);
@@ -340,8 +345,8 @@
       l.script.push(track); syncMedia(media);
       return track;
     }
-    for (const type of ['addtrack','removetrack','change']) handler(TextTrackList.prototype,type);
-    handler(TextTrack.prototype,'cuechange');
+    for (const type of ['addtrack','removetrack','change']) handler(TextTrackList.prototype,type,o=>slot(lists,o));
+    handler(TextTrack.prototype,'cuechange',o=>slot(tracks,o));
     for (const C of [TextTrack,TextTrackList,TextTrackCueList,TrackEvent]) {
       for (const key of Object.getOwnPropertyNames(C.prototype)) if (key!=='constructor')
         Object.defineProperty(C.prototype,key,{enumerable:true});

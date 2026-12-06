@@ -1217,6 +1217,7 @@ impl Dom {
             preferred_sheet_name: None,
             raster_budget: Default::default(),
             kind,
+            plain_interface: false,
             quirks: QuirksMode::NoQuirks,
             content_type: content_type.into(),
             charset: "UTF-8",
@@ -1991,6 +1992,14 @@ impl Dom {
         }
         self.bump();
         self.bump_style_text();
+        Ok(())
+    }
+
+    pub fn set_plain_interface(&mut self, doc: NodeId, plain: bool) -> DomResult<()> {
+        let i = self.check(doc)?;
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            d.plain_interface = plain;
+        }
         Ok(())
     }
 

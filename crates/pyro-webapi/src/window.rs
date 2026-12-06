@@ -188,7 +188,7 @@ where
     crate::handlers::define_window(def);
     macro_rules! bar_prop {
         ($property:literal, $slot:literal) => {
-            def.accessor($property, |s, w| bar_prop(s, w.page(), $slot),
+            def.global_accessor($property, |s, w| bar_prop(s, w.page(), $slot),
                 |s, w, value| replace_window_attribute(s, w.page(), $property, value));
         };
     }
@@ -220,17 +220,27 @@ where
     def.global_getter("caches", |s, w| crate::cache_storage::caches(s, w.page()));
     def.getter("localStorage", |s, w| crate::storage::window_storage(s, w.page(), false));
     def.getter("sessionStorage", |s, w| crate::storage::window_storage(s, w.page(), true));
-    def.getter("customElements", |s, w| crate::custom::registry(s, w.page()));
-    def.getter("navigator", |s, w| navigator(s, w.page()));
+    def.global_getter("customElements", |s, w| crate::custom::registry(s, w.page()));
+    def.global_getter("navigator", |s, w| navigator(s, w.page()));
     def.global_getter("crypto", |s, _w| crate::crypto::crypto_value(s));
     // [Replaceable]: assignment shadows it with an own data property.
-    def.accessor(
+    def.global_accessor(
         "clientInformation",
         |s, w| navigator(s, w.page()),
         |s, w, value| replace_window_attribute(s, w.page(), "clientInformation", value),
     );
     def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
     def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
+    // `[LegacyWindowAlias=HTMLDocument]` on Document.
+    def.global_value_accessor(
+        "HTMLDocument",
+        |s, w| {
+            let value = s.global().get_atom("Document")?;
+            crate::lazy_module::replace(s, w.page(), "HTMLDocument", value)?;
+            Ok(value)
+        },
+        |s, w, v| crate::lazy_module::replace(s, w.page(), "HTMLDocument", v),
+    );
     // `[LegacyWindowAlias=webkitURL]` on URL (URL spec "URL class"): a second name for the same interface
     // object, Window only. Like the interface objects below it is a data property of the global (writable,
     // configurable, not enumerable) made on first read, so nothing is paid until a page asks for it.
@@ -405,6 +415,11 @@ where
     crate::typed_om::define_globals(def);
     crate::trusted_types::define_globals(def);
     crate::trusted_types::define_parser_options_global(def);
+    def.global_value_accessor(
+        "CustomStateSet",
+        |s, w| crate::internals::custom_state_set_global(s, w.page()),
+        |s, w, value| crate::lazy_module::replace(s, w.page(), "CustomStateSet", value),
+    );
     // `Highlight` and `HighlightRegistry` (CSS Custom Highlight API), made on first use.
     def.global_value_accessor(
         "Highlight",
@@ -509,12 +524,12 @@ where
     def.promise_method("scrollBy", 0, |s, w, a| window_scroll(s, w.page(), &a, "scrollBy", true));
     def.method("atob", 1, |s, _w, a| Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "Window.atob")?)?)));
     def.method("btoa", 1, |s, _w, a| Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "Window.btoa")?)?)));
-    def.getter("frameElement", |s, _w| Ok(s.null()));
-    def.getter("opener", |s, _w| Ok(s.null()));
-    def.getter("closed", |s, w| Ok(s.boolean(w.page().is_window_closed())));
+    def.global_getter("frameElement", |s, _w| Ok(s.null()));
+    def.global_getter("opener", |s, _w| Ok(s.null()));
+    def.global_getter("closed", |s, w| Ok(s.boolean(w.page().is_window_closed())));
     // `status`: the empty string until a script sets it (no status bar shows it); a set value
     // reads back, as an own data property of the window.
-    def.accessor(
+    def.global_accessor(
         "status",
         |s, _w| Ok(s.string("")),
         |s, w, v| {
@@ -527,7 +542,7 @@ where
             replace_window_attribute(s, w.page(), "status", v)
         },
     );
-    def.getter("length", |s, _w| Ok(s.number(0.0)));
+    def.global_getter("length", |s, _w| Ok(s.number(0.0)));
     // [Replaceable] (WindowOrWorkerGlobalScope): assignment shadows it with
     // an own data property; the document's origin is left as it is.
     def.accessor(
@@ -955,7 +970,13 @@ impl JsClass for Navigator {
             for lang in langs {
                 vals.push(s, s.string(&lang));
             }
-            Ok(s.array(&vals.iter(s).collect::<Vec<_>>())?.value())
+            let arr = s.array(&vals.iter(s).collect::<Vec<_>>())?;
+            if let Some(obj) = s.global().get_atom("Object")?.as_object() {
+                if let Some(freeze) = obj.get_atom("freeze")?.as_object() {
+                    freeze.call(Some(obj), &[arr.value()])?;
+                }
+            }
+            Ok(arr.value())
         });
         def.getter("onLine", |s, p| Ok(s.boolean(!p.net.borrow().as_ref().is_some_and(|n| n.settings().offline))));
         def.getter("cookieEnabled", |s, _p| Ok(s.boolean(true)));
@@ -1609,6 +1630,40 @@ impl JsClass for MimeTypeArray {
     }
 }
 
+pub struct Plugin;
+impl JsClass for Plugin {
+    const NAME: &'static str = "Plugin";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("name", |s, _d| Ok(s.string("")));
+        def.getter("description", |s, _d| Ok(s.string("")));
+        def.getter("filename", |s, _d| Ok(s.string("")));
+        def.getter("length", |s, _d| Ok(s.number(0.0)));
+        def.method("item", 1, |s, _d, a| {
+            a.require(1, "Plugin.item")?;
+            Ok(s.null())
+        });
+        def.method("namedItem", 1, |s, _d, a| {
+            a.require(1, "Plugin.namedItem")?;
+            Ok(s.null())
+        });
+    }
+}
+
+pub struct MimeType;
+impl JsClass for MimeType {
+    const NAME: &'static str = "MimeType";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("type", |s, _d| Ok(s.string("")));
+        def.getter("description", |s, _d| Ok(s.string("")));
+        def.getter("suffixes", |s, _d| Ok(s.string("")));
+        def.getter("enabledPlugin", |s, _d| Ok(s.null()));
+    }
+}
+
 struct BarProp;
 impl JsClass for BarProp {
     const NAME: &'static str = "BarProp";
@@ -1642,8 +1697,10 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<BarProp>();
     engine.register::<Navigator>();
     engine.register::<PluginArray>();
+    engine.register::<Plugin>();
     engine.register::<External>();
     engine.register::<MimeTypeArray>();
+    engine.register::<MimeType>();
     engine.register::<crate::user_activation::UserActivation>();
     engine.register::<Scheduling>();
     engine.register::<Screen>();

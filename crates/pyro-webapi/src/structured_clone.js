@@ -158,12 +158,23 @@
                     if (port === undefined) {
                         if (!ordinary) {
                             const frame = host(entry, 12, clusterBound);
-                            if (frame === undefined) fail('Value is not transferable');
-                            call(mapSet, memory, [entry, frame]);
-                            if (!audio) audio = [];
-                            put(audio, audio.length, entry);
-                            put(audio, audio.length, frame);
-                            continue;
+                            if (frame !== undefined) {
+                                call(mapSet, memory, [entry, frame]);
+                                if (!audio) audio = [];
+                                put(audio, audio.length, entry);
+                                put(audio, audio.length, frame);
+                                continue;
+                            }
+                            const canvas = later(() => host(entry, 8));
+                            if (canvas === null) continue;
+                            if (canvas !== undefined) {
+                                call(mapSet, memory, [entry, canvas]);
+                                if (!detached) detached = [];
+                                put(detached, detached.length, entry);
+                                put(detached, detached.length, canvas);
+                                continue;
+                            }
+                            fail('Value is not transferable');
                         }
                         // A VideoFrame (video_frame.js): a frame sharing its resource, the
                         // original closed once the whole value cloned.
