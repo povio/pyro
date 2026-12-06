@@ -1034,6 +1034,7 @@ pub(crate) fn style(
         annotation_space: Default::default(),
         // pyro: set by the inline build for inline boxes (`layout::text_box`).
         text_box_trim: Default::default(),
+        separate_snap: false,
     }
 }
 

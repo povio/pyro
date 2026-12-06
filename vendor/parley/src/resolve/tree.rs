@@ -79,12 +79,15 @@ pub(crate) struct TreeStyleBuilder<B: Brush> {
     /// whitespace is not at the start of the inline formatting context.
     last_item_is_inline_box: bool,
     /// pyro: span start and end edges (indices into the context's inline boxes) pushed while white space
-    /// was pending. That white space is inside their spans: when it is kept, they move behind it.
-    deferred_edges: Vec<usize>,
-    /// pyro: out-of-flow boxes pushed while white space was pending. Moved behind the white space
-    /// when non-whitespace content follows (WPT `line-breaking-019`), or kept before it when
+    /// was pending, paired with the count of deferred bidi controls already pushed before them.
+    /// That white space is inside their spans: when it is kept, they move behind it (and after any
+    /// deferred controls that preceded them).
+    deferred_edges: Vec<(usize, usize)>,
+    /// pyro: out-of-flow boxes pushed while white space was pending, paired with the count of
+    /// deferred bidi controls already pushed before them. Moved behind the white space when
+    /// non-whitespace content follows (WPT `line-breaking-019`), or kept before it when
     /// collapsible whitespace follows (`out-of-flow-in-multicolumn-057`).
-    deferred_oof: Vec<usize>,
+    deferred_oof: Vec<(usize, usize)>,
     /// pyro: the moves of [`Self::deferred_edges`]: inline box index and its new text index.
     edge_moves: Vec<(usize, usize)>,
     /// pyro: bidi formatting characters pushed while white space was pending, with their style
@@ -177,13 +180,13 @@ impl<B: Brush> TreeStyleBuilder<B> {
     /// `line-edge-white-space-collapse-001`).
     pub(crate) fn pushed_span_edge(&mut self, box_index: usize) {
         if self.pending_whitespace.is_some() {
-            self.deferred_edges.push(box_index);
+            self.deferred_edges.push((box_index, self.deferred_controls.len()));
         }
     }
 
     pub(crate) fn pushed_oof_box(&mut self, box_index: usize) {
         if self.pending_whitespace.is_some() {
-            self.deferred_oof.push(box_index);
+            self.deferred_oof.push((box_index, self.deferred_controls.len()));
         }
     }
 
@@ -320,9 +323,8 @@ impl<B: Brush> TreeStyleBuilder<B> {
             || after_zero_width_space
             || (ends_with_segment_break(&self.text) && !self.last_item_is_inline_box)
         {
-            self.deferred_edges.clear();
             self.deferred_oof.clear();
-            self.commit_deferred_controls();
+            self.commit_deferred(None);
             return;
         }
 
@@ -336,13 +338,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
         self.commit_styled_text(style_index, space);
         // pyro: the kept space is inside the spans whose end edges followed it.
         let end = self.text.len();
-        self.edge_moves.extend(
-            self.deferred_edges
-                .drain(..)
-                .chain(self.deferred_oof.drain(..))
-                .map(|index| (index, end)),
-        );
-        self.commit_deferred_controls();
+        self.commit_deferred(Some(end));
     }
 
     /// pyro: CSS Text 4 `white-space-trim`: discards the collapsible white space pending now
@@ -364,9 +360,8 @@ impl<B: Brush> TreeStyleBuilder<B> {
     /// characters pushed after it are committed.
     fn drop_pending_whitespace(&mut self) {
         self.pending_whitespace = None;
-        self.deferred_edges.clear();
         self.deferred_oof.clear();
-        self.commit_deferred_controls();
+        self.commit_deferred(None);
     }
 
     /// pyro: pushes a bidi formatting character (an embedding, override or isolate the start or
@@ -397,16 +392,36 @@ impl<B: Brush> TreeStyleBuilder<B> {
         }
     }
 
-    fn commit_deferred_controls(&mut self) {
+    fn commit_deferred(&mut self, space_end: Option<usize>) {
         if self.deferred_controls.is_empty() {
+            if let Some(end) = space_end {
+                self.edge_moves.extend(
+                    self.deferred_edges
+                        .drain(..)
+                        .chain(self.deferred_oof.drain(..))
+                        .map(|(index, _)| (index, end)),
+                );
+            } else {
+                self.deferred_edges.clear();
+                self.deferred_oof.clear();
+            }
             return;
         }
         let mut controls = core::mem::take(&mut self.deferred_controls);
+        let mut control_ends = Vec::with_capacity(controls.len());
         for &(style_index, c) in &controls {
             self.commit_control(style_index, c);
+            control_ends.push(self.text.len());
         }
         controls.clear();
         self.deferred_controls = controls;
+        for (index, ctrl_idx) in self.deferred_edges.drain(..).chain(self.deferred_oof.drain(..)) {
+            if ctrl_idx > 0 {
+                self.edge_moves.push((index, control_ends[ctrl_idx - 1]));
+            } else if let Some(end) = space_end {
+                self.edge_moves.push((index, end));
+            }
+        }
     }
 
     /// Appends a bidi formatting character with the given style, leaving the white space state

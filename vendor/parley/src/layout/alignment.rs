@@ -131,14 +131,36 @@ pub(crate) fn align<B: Brush>(
             if line.item_range.len() <= 1 || line.metrics.hanging_advance != 0.0 || line.text_fit.is_some() {
                 return free_space - excess(advance);
             }
-            let mut owner = None;
+            let same_shaping_style = |(a_style, a_run): (u16, usize), (b_style, b_run): (u16, usize)| -> bool {
+                if a_style == b_style {
+                    return true;
+                }
+                let (Some(sa), Some(sb)) = (layout.styles.get(a_style as usize), layout.styles.get(b_style as usize)) else {
+                    return false;
+                };
+                let (ra, rb) = (&layout.runs[a_run], &layout.runs[b_run]);
+                let runs = layout.shaped_text.runs();
+                !sa.separate_snap
+                    && !sb.separate_snap
+                    && sa.line_height == sb.line_height
+                    && sa.vertical_align == sb.vertical_align
+                    && sa.text_spacing_trim == sb.text_spacing_trim
+                    && sa.upright == sb.upright
+                    && sa.letter_spacing == sb.letter_spacing
+                    && sa.locale == sb.locale
+                    && ra.font_attrs == rb.font_attrs
+                    && ra.spacing == rb.spacing
+                    && runs[a_run].font_size == runs[b_run].font_size
+            };
+            let mut owner: Option<(u16, usize)> = None;
             let mut item_width = 0.0;
             let mut rounding = 0.0;
-            let mut push = |style: Option<u16>, width: f32| {
+            let mut push = |style: Option<(u16, usize)>, width: f32| {
                 if style.is_some() && width == 0.0 {
                     return;
                 }
-                if style.is_none() || owner != style {
+                let same = matches!((owner, style), (Some(a), Some(b)) if same_shaping_style(a, b));
+                if !same {
                     rounding += excess(item_width);
                     item_width = 0.0;
                     owner = style;
@@ -152,7 +174,7 @@ pub(crate) fn align<B: Brush>(
                     let chars = slice.characters();
                     let Some(first) = chars.first() else { continue };
                     if chars.iter().all(|c| c.style_index == first.style_index) {
-                        push(Some(first.style_index), spacing.slice_advance(slice));
+                        push(Some((first.style_index, item.index)), spacing.slice_advance(slice));
                     } else {
                         let (mut fwd, mut rev);
                         let atoms: &mut dyn Iterator<Item = _> = if item.bidi_level.is_rtl() {
@@ -163,7 +185,7 @@ pub(crate) fn align<B: Brush>(
                             &mut fwd
                         };
                         for atom in atoms {
-                            push(Some(atom.characters()[0].style_index), spacing.atom_advance(&atom));
+                            push(Some((atom.characters()[0].style_index, item.index)), spacing.atom_advance(&atom));
                         }
                     }
                 } else {

@@ -90,6 +90,8 @@ pub struct Style<B: Brush> {
     /// This is useful for consumers exposing the text to assistive technologies,
     /// which use it to select an appropriate pronunciation.
     pub locale: Option<fontique::Language>,
+    /// pyro: whether aligned line snapping keeps this span separate (`TextStyle::separate_snap`).
+    pub(crate) separate_snap: bool,
 }
 
 /// Underline or strikethrough decoration.

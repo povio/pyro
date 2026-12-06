@@ -910,21 +910,26 @@ fn push_inside_marker(
     else {
         return false;
     };
-    // pyro: in the item's `::marker` style, when a rule styles the marker.
-    let styled = style_node
+    // pyro: in the item's `::marker` style, when a rule styles the marker, and kept separate
+    // from item text for aligned line snapping.
+    let marker_span = style_node
         .and_then(|id| nodes.get(id).and_then(|node| node.primary_styles().map(|style| (id, style))))
         .map(|(id, style)| {
             annotations.enter(id, &style);
             let mut parley_style = stylo_to_parley::style(id, &style);
             // (With the room its emphasis marks take, `FoundAnnotations`.)
             parley_style.annotation_space = space_of(&annotations.space, id);
+            parley_style.separate_snap = true;
             parley_style
+        })
+        .unwrap_or_else(|| {
+            let mut s = parley_style.clone();
+            s.separate_snap = true;
+            s
         });
-    if let Some(style) = &styled {
-        builder.push_style_span(style.clone());
-    }
+    builder.push_style_span(marker_span.clone());
     let root_line_height = parley_style.line_height;
-    let parley_style = styled.as_ref().unwrap_or(parley_style);
+    let parley_style = &marker_span;
     // pyro: a string marker is bidi-isolated in the item's direction (the UA's `::marker {
     // unicode-bidi: isolate }`; WPT css-lists `list-style-type-string-006`).
     // (`unicode-bidi: normal` in a `::marker` rule leaves it in the item's paragraph; WPT
@@ -1033,9 +1038,7 @@ fn push_inside_marker(
     if isolate && bidi {
         builder.push_bidi_control('\u{2069}');
     }
-    if styled.is_some() {
-        builder.pop_style_span();
-    }
+    builder.pop_style_span();
     // pyro: marker boundary — keeps inside ::marker a separate box from item text for
     // letter-spacing (WPT css-pseudo `marker-letter-spacing`).
     builder.push_inline_box(InlineBox {
@@ -1900,6 +1903,7 @@ fn build_inline_layout_with(
             });
         if is_rtc_container {
             annotations.ruby_state.in_annotations = true;
+            annotations.ruby_state.rt_idx = 0;
             let prev_rtc = annotations.ruby_state.rtc_rt_idx.replace(0);
             let span_style = style
                 .as_deref()
@@ -1931,6 +1935,9 @@ fn build_inline_layout_with(
             // pyro: a ruby annotation of the text since its base started, drawn
             // over that text rather than in the line (`TextAnnotation`).
             let is_rtc = *tag_name == local_name!("rtc");
+            if is_rtc {
+                annotations.ruby_state.rt_idx = 0;
+            }
             let improperly_in_rbc = node.parent.is_some_and(|pid| {
                 let p = &nodes[pid];
                 p.element_data().is_some_and(|el| &*el.name.local == "rbc")
@@ -1955,18 +1962,31 @@ fn build_inline_layout_with(
                         glue: false,
                         clone: false,
                     });
+                    builder.push_inline_box(InlineBox {
+                        id: node_id.as_u64(),
+                        kind: InlineBoxKind::SpanEnd,
+                        index: 0,
+                        width: 0.0,
+                        height: 0.0,
+                        baseline: None,
+                        vertical_align: Default::default(),
+                        rtl: false,
+                        central: false,
+                        glue: false,
+                        clone: false,
+                    });
                     builder.push_empty_box_strut();
                     bidi_scan.empty_box_struts = true;
                 }
-                annotations.found.push((node_id, TextAnnotationKind::Ruby { base: end..end }, node_id, Some(base_idx), None));
+                let holder = annotations.ruby_state.ruby.unwrap_or(node_id);
+                annotations.found.push((node_id, TextAnnotationKind::Ruby { base: end..end }, holder, Some(base_idx), None));
             } else {
                 annotations.annotate_ruby_base(node_id, builder, is_rtc);
             }
-            // pyro: its absolutely positioned descendants (its `::before` and
-            // `::after` too) are no annotation text: they are positioned as out of
-            // flow boxes of this line, at the annotation's place (WPT css-contain
-            // `contain-layout-004`, `-005`: containment does not apply to ruby
-            // annotations, so they are positioned against the box around).
+            // pyro: its absolutely positioned and floating descendants (its `::before` and
+            // `::after` too) are no annotation text: they are positioned as out of flow boxes of
+            // this line, at the annotation's place (CSS Ruby 1 § 2.4; WPT css-contain
+            // `contain-layout-004`, `-005`).
             let mut stack: Vec<NodeId> =
                 node.before().into_iter().chain(node.children.iter().copied()).chain(node.after()).collect();
             stack.reverse();
@@ -1976,10 +1996,17 @@ fn build_inline_layout_with(
                 if cs.clone_display().is_none() {
                     continue;
                 }
-                if cs.clone_position().is_absolutely_positioned() {
+                let box_kind = if cs.clone_position().is_absolutely_positioned() {
+                    Some(InlineBoxKind::OutOfFlow)
+                } else if cs.clone_float().is_floating() {
+                    Some(InlineBoxKind::CustomOutOfFlow)
+                } else {
+                    None
+                };
+                if let Some(kind) = box_kind {
                     builder.push_inline_box(InlineBox {
                         id: id.as_u64(),
-                        kind: InlineBoxKind::OutOfFlow,
+                        kind,
                         index: 0,
                         width: 0.0,
                         height: 0.0,
@@ -2091,6 +2118,9 @@ fn build_inline_layout_with(
                     .map(|s| s.clone_position())
                     .unwrap_or(PositionProperty::Static);
                 let float = style.map(|s| s.clone_float()).unwrap_or(Float::None);
+                if annotations.in_annotation && (position.is_absolutely_positioned() || float.is_floating()) {
+                    return;
+                }
                 let box_kind = if position.is_absolutely_positioned() {
                     InlineBoxKind::OutOfFlow
                 } else if float.is_floating() {
@@ -2175,6 +2205,13 @@ fn build_inline_layout_with(
                                 bidi,
                                 bidi_scan,
                             );
+                            if annotations.ruby_state.anon_ruby
+                                && node.parent == annotations.ruby_state.ruby
+                                && !has_following_internal_ruby_sibling(nodes, node.parent, node_id)
+                            {
+                                annotations.flush_anon_base(builder);
+                                annotations.ruby_state = RubySegmentState::default();
+                            }
                         } else {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             let mut style = node
@@ -2268,19 +2305,17 @@ fn build_inline_layout_with(
                             let is_direct_base_child = annotations.is_direct_ruby_base_child(node.parent, nodes);
                             let explicit_rb_start = if is_direct_base_child && is_explicit_rb {
                                 annotations.flush_anon_base(builder);
-                                if annotations.ruby_state.in_annotations {
+                                if annotations.ruby_state.in_annotations || annotations.ruby_state.after_rbc {
                                     annotations.ruby_state.reset_segment();
                                 }
                                 let base_idx = annotations.alloc_base_idx();
                                 Some((base_idx, builder.text().len(), builder.has_pending_whitespace()))
                             } else if is_direct_base_child && is_rbc {
                                 annotations.flush_anon_base(builder);
-                                if annotations.ruby_state.in_annotations {
-                                    annotations.ruby_state.reset_segment();
-                                }
+                                annotations.ruby_state.reset_segment();
                                 None
                             } else if is_direct_base_child {
-                                if annotations.ruby_state.in_annotations {
+                                if annotations.ruby_state.in_annotations || annotations.ruby_state.after_rbc {
                                     annotations.flush_anon_base(builder);
                                     annotations.ruby_state.reset_segment();
                                 }
@@ -2466,9 +2501,20 @@ fn build_inline_layout_with(
                                 annotations.exit_ruby(outer_ruby);
                             } else if is_rbc {
                                 annotations.flush_anon_base(builder);
+                                annotations.ruby_state.after_rbc = true;
                             } else if annotations.ruby_state.anon_ruby && annotations.ruby_state.ruby == Some(node_id) {
                                 annotations.flush_anon_base(builder);
                                 annotations.ruby_state = RubySegmentState::default();
+                            }
+                            if let Some((base_idx, start, pending)) = explicit_rb_start {
+                                annotations.push_explicit_base(
+                                    base_idx,
+                                    node_id,
+                                    start,
+                                    builder.text(),
+                                    pending,
+                                    builder.has_pending_whitespace(),
+                                );
                             }
                             if !is_ruby
                                 && annotations.ruby_state.anon_ruby
@@ -2477,9 +2523,6 @@ fn build_inline_layout_with(
                             {
                                 annotations.flush_anon_base(builder);
                                 annotations.ruby_state = RubySegmentState::default();
-                            }
-                            if let Some((base_idx, start, pending)) = explicit_rb_start {
-                                annotations.push_explicit_base(base_idx, node_id, start, builder.text(), pending);
                             }
                             if ruby_ws > 0.0 {
                                 builder.pop_style_span();
@@ -2527,6 +2570,7 @@ fn build_inline_layout_with(
                         // inline so their text paints as part of the annotation.
                         if annotations.in_annotation
                             && display.outside() == DisplayOutside::Inline
+                            && (!node.children.is_empty() || node.before().is_some() || node.after().is_some())
                             && !node.element_data().is_some_and(|el| {
                                 crate::layout::replaced::is_replaced(el)
                                     || crate::layout::replaced::is_inline_box(el)
@@ -2623,15 +2667,25 @@ fn build_inline_layout_with(
                         } else {
                             None
                         };
+                        let is_ruby_base_box_tag_or_display = *element_data.name.local == local_name!("rb")
+                            || display.is_pyro_ruby_base()
+                            || is_combined;
+                        if !is_combined_rb
+                            && !is_ruby_base_box_tag_or_display
+                            && box_kind == InlineBoxKind::InFlow
+                            && annotations.ruby_state.anon_ruby
+                            && node.parent == annotations.ruby_state.ruby
+                        {
+                            annotations.flush_anon_base(builder);
+                            annotations.ruby_state = RubySegmentState::default();
+                        }
                         let is_direct_base_child = annotations.is_direct_ruby_base_child(node.parent, nodes);
                         let is_ruby_base_box = !is_combined_rb
                             && is_direct_base_child
-                            && (*element_data.name.local == local_name!("rb")
-                                || display.is_pyro_ruby_base()
-                                || is_combined);
+                            && is_ruby_base_box_tag_or_display;
                         let ruby_base_box = if is_ruby_base_box {
                             annotations.flush_anon_base(builder);
-                            if annotations.ruby_state.in_annotations {
+                            if annotations.ruby_state.in_annotations || annotations.ruby_state.after_rbc {
                                 annotations.ruby_state.reset_segment();
                             }
                             let base_idx = annotations.alloc_base_idx();
@@ -2678,6 +2732,17 @@ fn build_inline_layout_with(
                             text_transformer.word_break(builder);
                             if std::mem::take(strut) {
                                 builder.push_text("\u{2060}");
+                            }
+                            if !is_combined_rb
+                                && !is_ruby_base_box
+                                && is_direct_base_child
+                            {
+                                if annotations.ruby_state.in_annotations || annotations.ruby_state.after_rbc {
+                                    annotations.flush_anon_base(builder);
+                                    annotations.ruby_state.reset_segment();
+                                }
+                                annotations.open_anon_base_if_needed(builder);
+                                annotations.ruby_state.anon_base_node.get_or_insert(node_id);
                             }
                         }
                         if ruby_lead > 0.0 {
@@ -2727,8 +2792,10 @@ fn build_inline_layout_with(
                             rtl: false,
                             central: false,
                             // pyro: `text-combine-upright` text (Stylo makes it a horizontal inline-block in
-                            // the vertical line) breaks lines as one letter (`InlineBox::glue`).
-                            glue: is_combined,
+                            // the vertical line) and blocks inlined inside ruby break lines as glued content.
+                            glue: is_combined || style.is_some_and(|s| {
+                                s.flags.contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
+                            }),
                             clone: false,
                         });
                         if ruby_trail > 0.0 {
@@ -2747,13 +2814,20 @@ fn build_inline_layout_with(
                             });
                         }
                         if let Some((base_idx, start)) = ruby_base_box {
-                            annotations.ruby_state.bases.push((base_idx, start..start, Some(node_id)));
+                            annotations.ruby_state.bases.push((base_idx, start..start, Some(node_id), false));
                         }
                         if in_explicit_rb {
                             builder.push_text("\u{2060}");
                         }
                         if let Some((base_idx, start, pending, trail)) = combined_rb_start {
-                            annotations.push_explicit_base(base_idx, node_id, start, builder.text(), pending);
+                            annotations.push_explicit_base(
+                                base_idx,
+                                node_id,
+                                start,
+                                builder.text(),
+                                pending,
+                                builder.has_pending_whitespace(),
+                            );
                             if trail > 0.0 {
                                 builder.push_inline_box(InlineBox {
                                     id: node_id.as_u64(),
@@ -2837,54 +2911,142 @@ fn build_inline_layout_with(
                 let is_direct_text_base = annotations.is_direct_ruby_base_child(node.parent, nodes);
                 if is_direct_text_base {
                     if is_ws_only && letter.is_none() {
+                        let prev_kind = prev_ruby_sibling_kind(nodes, node.parent, node_id);
                         let next_kind = next_ruby_sibling_kind(nodes, node.parent, node_id);
-                        if annotations.ruby_state.in_annotations {
+                        if annotations.ruby_state.anon_base.is_some() {
                             match next_kind {
-                                Some(RubySiblingKind::Annotation) => {
+                                None => {
+                                    annotations.flush_anon_base(builder);
+                                    return;
+                                }
+                                Some(RubySiblingKind::DirectAnnotation | RubySiblingKind::TextContainer) => {
+                                    let text = text_transformer.transform(&data.content, parent_text_transform, builder);
+                                    let text = text.replace(['\n', '\r'], " ");
+                                    push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
+                                    annotations.flush_anon_base(builder);
+                                    return;
+                                }
+                                Some(RubySiblingKind::InlineBase) => {
+                                    let text = text_transformer.transform(&data.content, parent_text_transform, builder);
+                                    let text = text.replace(['\n', '\r'], " ");
+                                    push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
+                                    return;
+                                }
+                                Some(RubySiblingKind::ExplicitBase | RubySiblingKind::BaseContainer) => {
+                                    annotations.flush_anon_base(builder);
+                                    if annotations.ruby_state.in_annotations
+                                        || annotations.ruby_state.after_rbc
+                                        || prev_kind == Some(RubySiblingKind::BaseContainer)
+                                        || next_kind == Some(RubySiblingKind::BaseContainer)
+                                    {
+                                        annotations.ruby_state.reset_segment();
+                                    }
+                                    annotations.open_anon_base_if_needed(builder);
+                                    let text = text_transformer.transform(&data.content, parent_text_transform, builder);
+                                    let text = text.replace(['\n', '\r'], " ");
+                                    push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
+                                    annotations.flush_anon_base(builder);
+                                    return;
+                                }
+                            }
+                        } else if prev_kind.is_none() || next_kind.is_none() {
+                            return;
+                        } else {
+                            match (prev_kind, next_kind) {
+                                (
+                                    Some(RubySiblingKind::DirectAnnotation),
+                                    Some(RubySiblingKind::DirectAnnotation),
+                                ) => {
                                     let next_is_ws = annotations
                                         .ruby_state
                                         .bases
                                         .get(annotations.ruby_state.rt_idx)
-                                        .and_then(|(_, r, _)| builder.text().get(r.clone()))
+                                        .and_then(|(_, r, base_node, _)| {
+                                            base_node.is_none().then(|| builder.text().get(r.clone())).flatten()
+                                        })
                                         .is_some_and(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
                                     if next_is_ws {
                                         annotations.ruby_state.rt_idx += 1;
+                                    } else {
+                                        let pos = builder.text().len();
+                                        let ws_base_idx = annotations.alloc_base_idx();
+                                        let (w, _, _) = ruby_extra_of(&annotations.ruby_extra, ws_base_idx);
+                                        if w > 0.0 {
+                                            let scale = builder.scale();
+                                            builder.push_inline_box(InlineBox {
+                                                id: node_id.as_u64(),
+                                                kind: InlineBoxKind::SpanStart,
+                                                index: 0,
+                                                width: w * scale,
+                                                height: 0.0,
+                                                baseline: None,
+                                                vertical_align: Default::default(),
+                                                rtl: false,
+                                                central: false,
+                                                glue: false,
+                                                clone: false,
+                                            });
+                                            builder.push_inline_box(InlineBox {
+                                                id: node_id.as_u64(),
+                                                kind: InlineBoxKind::SpanEnd,
+                                                index: 0,
+                                                width: 0.0,
+                                                height: 0.0,
+                                                baseline: None,
+                                                vertical_align: Default::default(),
+                                                rtl: false,
+                                                central: false,
+                                                glue: false,
+                                                clone: false,
+                                            });
+                                            builder.push_empty_box_strut();
+                                            bidi_scan.empty_box_struts = true;
+                                        }
+                                        let holder = annotations.ruby_state.ruby.unwrap_or(node_id);
+                                        annotations.found.push((
+                                            node_id,
+                                            TextAnnotationKind::Ruby { base: pos..pos },
+                                            holder,
+                                            Some(ws_base_idx),
+                                            None,
+                                        ));
                                     }
                                     return;
                                 }
-                                Some(RubySiblingKind::InlineBase) => {
-                                    annotations.flush_anon_base(builder);
-                                    annotations.ruby_state.reset_segment();
+                                (_, Some(RubySiblingKind::DirectAnnotation | RubySiblingKind::TextContainer)) => {
+                                    return;
+                                }
+                                (_, Some(RubySiblingKind::InlineBase)) => {
+                                    if annotations.ruby_state.in_annotations || annotations.ruby_state.after_rbc {
+                                        annotations.flush_anon_base(builder);
+                                        annotations.ruby_state.reset_segment();
+                                    }
                                     annotations.open_anon_base_if_needed(builder);
                                 }
-                                Some(RubySiblingKind::ExplicitBase) => {
-                                    annotations.flush_anon_base(builder);
-                                    annotations.ruby_state.reset_segment();
+                                (
+                                    _,
+                                    Some(RubySiblingKind::ExplicitBase | RubySiblingKind::BaseContainer),
+                                ) => {
+                                    let new_seg = annotations.ruby_state.in_annotations
+                                        || annotations.ruby_state.after_rbc
+                                        || prev_kind == Some(RubySiblingKind::BaseContainer)
+                                        || next_kind == Some(RubySiblingKind::BaseContainer);
+                                    if new_seg {
+                                        annotations.flush_anon_base(builder);
+                                        annotations.ruby_state.reset_segment();
+                                    }
+                                    annotations.open_anon_base_if_needed(builder);
                                     let text = text_transformer.transform(&data.content, parent_text_transform, builder);
                                     let text = text.replace(['\n', '\r'], " ");
                                     push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
-                                    return;
-                                }
-                                None => return,
-                            }
-                        } else if annotations.ruby_state.anon_base.is_none() {
-                            match next_kind {
-                                Some(RubySiblingKind::InlineBase) => {
-                                    annotations.open_anon_base_if_needed(builder);
-                                }
-                                Some(RubySiblingKind::ExplicitBase) if !annotations.ruby_state.bases.is_empty() => {
-                                    annotations.open_anon_base_if_needed(builder);
-                                    let text = text_transformer.transform(&data.content, parent_text_transform, builder);
-                                    let text = text.replace(['\n', '\r'], " ");
-                                    push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
                                     annotations.flush_anon_base(builder);
                                     return;
                                 }
-                                _ => return,
+                                (_, None) => return,
                             }
                         }
                     } else {
-                        if annotations.ruby_state.in_annotations {
+                        if annotations.ruby_state.in_annotations || annotations.ruby_state.after_rbc {
                             annotations.flush_anon_base(builder);
                             annotations.ruby_state.reset_segment();
                         }
@@ -2900,7 +3062,10 @@ fn build_inline_layout_with(
                     })
                 {
                     if let Some(ref mut rtc_idx) = annotations.ruby_state.rtc_rt_idx {
-                        if *rtc_idx > 0 && next_ruby_sibling_kind(nodes, node.parent, node_id) == Some(RubySiblingKind::Annotation) {
+                        if *rtc_idx > 0
+                            && prev_ruby_sibling_kind(nodes, node.parent, node_id) == Some(RubySiblingKind::DirectAnnotation)
+                            && next_ruby_sibling_kind(nodes, node.parent, node_id) == Some(RubySiblingKind::DirectAnnotation)
+                        {
                             *rtc_idx += 1;
                         }
                     }
@@ -3177,14 +3342,18 @@ struct RubySegmentState {
     ruby: Option<NodeId>,
     /// Whether `ruby` is an anonymous ruby container (for misparented `<rb>`/`<rt>`/`<rbc>`/`<rtc>`).
     anon_ruby: bool,
-    /// Bases in the current ruby segment: `(base_idx, byte_range, base_node_id)` into `builder.text()`.
-    bases: Vec<(usize, std::ops::Range<usize>, Option<NodeId>)>,
+    /// Bases in the current ruby segment: `(base_idx, byte_range, base_node_id, trailing_pending)` into `builder.text()`.
+    bases: Vec<(usize, std::ops::Range<usize>, Option<NodeId>, bool)>,
     /// Open anonymous ruby base `(base_idx, start_byte_offset, had_pending_ws)` in `builder.text()`, if any.
     anon_base: Option<(usize, usize, bool)>,
+    /// Atomic in-flow inline box inside an open anonymous ruby base (if any).
+    anon_base_node: Option<NodeId>,
     /// Next base index to pair with a direct `<rt>` in this segment.
     rt_idx: usize,
     /// Whether an annotation (`<rt>` or `<rtc>`) has already been seen in this segment.
     in_annotations: bool,
+    /// Whether an explicit `<rbc>` container finished in the current segment.
+    after_rbc: bool,
     /// When inside an `<rtc>` containing `<rt>` children, the next base index within that `<rtc>`.
     rtc_rt_idx: Option<usize>,
 }
@@ -3193,8 +3362,10 @@ impl RubySegmentState {
     fn reset_segment(&mut self) {
         self.bases.clear();
         self.anon_base = None;
+        self.anon_base_node = None;
         self.rt_idx = 0;
         self.in_annotations = false;
+        self.after_rbc = false;
         self.rtc_rt_idx = None;
     }
 }
@@ -3273,15 +3444,36 @@ impl FoundAnnotations {
     }
 
     fn flush_anon_base(&mut self, builder: &mut TreeBuilder<TextBrush>) {
+        let anon_node = self.ruby_state.anon_base_node.take();
         let Some((base_idx, mut start, had_pending)) = self.ruby_state.anon_base.take() else {
             return;
         };
-        let end = builder.text().len();
+        let mut end = builder.text().len();
         let text = builder.text();
+        let trim_leading_ctrl = |s: &mut usize, e: usize| {
+            while *s < e {
+                let Some(c) = text[*s..e].chars().next() else { break };
+                if is_bidi_control(c) {
+                    *s += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        };
+        trim_leading_ctrl(&mut start, end);
         if had_pending && start < end && text.as_bytes()[start] == b' ' {
             start += 1;
+            trim_leading_ctrl(&mut start, end);
         }
-        self.ruby_state.bases.push((base_idx, start..end, None));
+        while end > start {
+            let Some(c) = text[start..end].chars().next_back() else { break };
+            if is_bidi_control(c) {
+                end -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.ruby_state.bases.push((base_idx, start..end, anon_node, false));
         let (_, trail, extra_ws) = ruby_extra_of(&self.ruby_extra, base_idx);
         if extra_ws > 0.0 {
             builder.pop_style_span();
@@ -3320,12 +3512,41 @@ impl FoundAnnotations {
         is_rbc && parent.parent == Some(ruby_id)
     }
 
-    fn push_explicit_base(&mut self, base_idx: usize, node_id: NodeId, mut start: usize, text: &str, had_pending: bool) {
-        let end = text.len();
+    fn push_explicit_base(
+        &mut self,
+        base_idx: usize,
+        node_id: NodeId,
+        mut start: usize,
+        text: &str,
+        had_pending: bool,
+        trailing_pending: bool,
+    ) {
+        let mut end = text.len();
+        let trim_leading_ctrl = |s: &mut usize, e: usize| {
+            while *s < e {
+                let Some(c) = text[*s..e].chars().next() else { break };
+                if is_bidi_control(c) {
+                    *s += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        };
+        trim_leading_ctrl(&mut start, end);
         if had_pending && start < end && text.as_bytes()[start] == b' ' {
             start += 1;
+            trim_leading_ctrl(&mut start, end);
         }
-        self.ruby_state.bases.push((base_idx, start..end, Some(node_id)));
+        while end > start {
+            let Some(c) = text[start..end].chars().next_back() else { break };
+            if is_bidi_control(c) {
+                end -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let own_trailing = trailing_pending && (end > start || !had_pending);
+        self.ruby_state.bases.push((base_idx, start..end, Some(node_id), own_trailing));
     }
 
     /// pyro: the style of element `node_id` on the first line, when its content starting at text
@@ -3351,9 +3572,9 @@ impl FoundAnnotations {
     /// starting an anonymous ruby before a following internal ruby sibling.
     fn is_ruby_annotation_element(
         &self,
-        nodes: &crate::NodeTree,
-        parent_id: Option<NodeId>,
-        node_id: NodeId,
+        _nodes: &crate::NodeTree,
+        _parent_id: Option<NodeId>,
+        _node_id: NodeId,
         tag_name: &markup5ever::LocalName,
         style: Option<&style::properties::ComputedValues>,
     ) -> bool {
@@ -3364,8 +3585,7 @@ impl FoundAnnotations {
                     || style.is_some_and(|s| {
                         let d = s.clone_display();
                         d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                    }))
-                && has_following_internal_ruby_sibling(nodes, parent_id, node_id))
+                    })))
     }
 
     /// Whether an element of this name or display is a ruby annotation here: an `<rt>` (or an
@@ -3387,8 +3607,18 @@ impl FoundAnnotations {
     /// The annotation `node_id` paired with its corresponding base in the current segment.
     fn annotate_ruby_base(&mut self, node_id: NodeId, builder: &mut TreeBuilder<TextBrush>, is_rtc: bool) {
         self.ruby_state.in_annotations = true;
+        let resolve_range = |text: &str, r: &std::ops::Range<usize>, trailing: bool| {
+            if trailing && text.as_bytes().get(r.end) == Some(&b' ') {
+                r.start..(r.end + 1)
+            } else {
+                r.clone()
+            }
+        };
         let (base, base_idx, base_node) = if is_rtc {
-            if let (Some((first_idx, first, first_node)), Some((_, last, _))) = (self.ruby_state.bases.first(), self.ruby_state.bases.last()) {
+            if let (Some((first_idx, first, first_node, _)), Some((_, last, _, last_trail))) =
+                (self.ruby_state.bases.first(), self.ruby_state.bases.last())
+            {
+                let last = resolve_range(builder.text(), last, *last_trail);
                 (first.start..last.end, Some(*first_idx), *first_node)
             } else {
                 let end = builder.text().len();
@@ -3403,7 +3633,7 @@ impl FoundAnnotations {
                         .is_some_and(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()))
             };
             let idx = if let Some(ref mut rtc_idx) = self.ruby_state.rtc_rt_idx {
-                while let Some((_, range, base_node)) = self.ruby_state.bases.get(*rtc_idx) {
+                while let Some((_, range, base_node, _)) = self.ruby_state.bases.get(*rtc_idx) {
                     if is_anon_ws(range, *base_node) {
                         *rtc_idx += 1;
                     } else {
@@ -3414,7 +3644,7 @@ impl FoundAnnotations {
                 *rtc_idx += 1;
                 i
             } else {
-                while let Some((_, range, base_node)) = self.ruby_state.bases.get(self.ruby_state.rt_idx) {
+                while let Some((_, range, base_node, _)) = self.ruby_state.bases.get(self.ruby_state.rt_idx) {
                     if is_anon_ws(range, *base_node) {
                         self.ruby_state.rt_idx += 1;
                     } else {
@@ -3425,8 +3655,8 @@ impl FoundAnnotations {
                 self.ruby_state.rt_idx += 1;
                 i
             };
-            if let Some((base_idx, range, base_node)) = self.ruby_state.bases.get(idx) {
-                (range.clone(), Some(*base_idx), *base_node)
+            if let Some((base_idx, range, base_node, trailing)) = self.ruby_state.bases.get(idx) {
+                (resolve_range(text, range, *trailing), Some(*base_idx), *base_node)
             } else {
                 let end = builder.text().len();
                 let base_idx = self.alloc_base_idx();
@@ -3438,6 +3668,19 @@ impl FoundAnnotations {
                         kind: InlineBoxKind::SpanStart,
                         index: 0,
                         width: w * scale,
+                        height: 0.0,
+                        baseline: None,
+                        vertical_align: Default::default(),
+                        rtl: false,
+                        central: false,
+                        glue: false,
+                        clone: false,
+                    });
+                    builder.push_inline_box(InlineBox {
+                        id: node_id.as_u64(),
+                        kind: InlineBoxKind::SpanEnd,
+                        index: 0,
+                        width: 0.0,
                         height: 0.0,
                         baseline: None,
                         vertical_align: Default::default(),
@@ -3490,8 +3733,61 @@ fn ruby_extra_of(extra: &[(usize, f32, f32, f32)], base_idx: usize) -> (f32, f32
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RubySiblingKind {
     ExplicitBase,
+    BaseContainer,
     InlineBase,
-    Annotation,
+    DirectAnnotation,
+    TextContainer,
+}
+
+fn ruby_sibling_kind(sib: &crate::Node) -> Option<RubySiblingKind> {
+    if let Some(el) = sib.element_data() {
+        if sib.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
+            return None;
+        }
+        if *el.name.local == local_name!("rt")
+            || sib.display_style().is_some_and(|d| d == Display::PyroRubyText)
+        {
+            return Some(RubySiblingKind::DirectAnnotation);
+        }
+        if *el.name.local == local_name!("rtc")
+            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_text_container())
+        {
+            return Some(RubySiblingKind::TextContainer);
+        }
+        if *el.name.local == local_name!("rb")
+            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base())
+        {
+            return Some(RubySiblingKind::ExplicitBase);
+        }
+        if &*el.name.local == "rbc"
+            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base_container())
+        {
+            return Some(RubySiblingKind::BaseContainer);
+        }
+        return Some(RubySiblingKind::InlineBase);
+    }
+    if let Some(text) = sib.text_data() {
+        if !text.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()) {
+            return Some(RubySiblingKind::InlineBase);
+        }
+    }
+    None
+}
+
+fn prev_ruby_sibling_kind(
+    nodes: &crate::NodeTree,
+    parent_id: Option<NodeId>,
+    before_id: NodeId,
+) -> Option<RubySiblingKind> {
+    let pid = parent_id?;
+    let children = &nodes[pid].children;
+    let pos = children.iter().position(|&id| id == before_id)?;
+    for &sib_id in children[..pos].iter().rev() {
+        if let Some(kind) = ruby_sibling_kind(&nodes[sib_id]) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 fn next_ruby_sibling_kind(
@@ -3503,33 +3799,8 @@ fn next_ruby_sibling_kind(
     let children = &nodes[pid].children;
     let pos = children.iter().position(|&id| id == after_id)?;
     for &sib_id in &children[pos + 1..] {
-        let sib = &nodes[sib_id];
-        if let Some(el) = sib.element_data() {
-            if sib.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
-                continue;
-            }
-            if *el.name.local == local_name!("rt")
-                || *el.name.local == local_name!("rtc")
-                || sib.display_style().is_some_and(|d| {
-                    d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                })
-            {
-                return Some(RubySiblingKind::Annotation);
-            }
-            if *el.name.local == local_name!("rb")
-                || &*el.name.local == "rbc"
-                || sib.display_style().is_some_and(|d| {
-                    d.is_pyro_ruby_base() || d.is_pyro_ruby_base_container()
-                })
-            {
-                return Some(RubySiblingKind::ExplicitBase);
-            }
-            return Some(RubySiblingKind::InlineBase);
-        }
-        if let Some(text) = sib.text_data() {
-            if !text.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()) {
-                return Some(RubySiblingKind::InlineBase);
-            }
+        if let Some(kind) = ruby_sibling_kind(&nodes[sib_id]) {
+            return Some(kind);
         }
     }
     None
@@ -3542,7 +3813,12 @@ fn has_following_internal_ruby_sibling(
 ) -> bool {
     matches!(
         next_ruby_sibling_kind(nodes, parent_id, after_id),
-        Some(RubySiblingKind::ExplicitBase | RubySiblingKind::Annotation)
+        Some(
+            RubySiblingKind::ExplicitBase
+                | RubySiblingKind::BaseContainer
+                | RubySiblingKind::DirectAnnotation
+                | RubySiblingKind::TextContainer
+        )
     )
 }
 
@@ -3659,7 +3935,7 @@ fn ruby_inline_room(
             let (_, _, rt_inline_start, rt_inline_end) = nodes[annotation.node_id]
                 .primary_styles()
                 .map_or((0.0, 0.0, 0.0, 0.0), |s| ruby_box_edges(&s));
-            let rt_width = annotation.layout.full_width() / scale + rt_inline_start + rt_inline_end;
+            let rt_width = annotation.layout.width() / scale + rt_inline_start + rt_inline_end;
             if rt_width > 0.01 {
                 empty_lead.push((base_idx, rt_width));
             }
@@ -3668,7 +3944,7 @@ fn ruby_inline_room(
         let (_, _, rt_inline_start, rt_inline_end) = nodes[annotation.node_id]
             .primary_styles()
             .map_or((0.0, 0.0, 0.0, 0.0), |s| ruby_box_edges(&s));
-        let rt_width = annotation.layout.full_width() / scale + rt_inline_start + rt_inline_end;
+        let rt_width = annotation.layout.width() / scale + rt_inline_start + rt_inline_end;
         if rt_width <= 0.0 {
             continue;
         }
@@ -3716,6 +3992,10 @@ fn ruby_inline_room(
         {
             if bs.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED) {
                 base_width = bs.get_font().font_size.computed_size().px();
+            } else if let style::values::computed::Size::LengthPercentage(ref lp) = bs.get_position().width
+                && let Some(w) = lp.0.to_length().map(|l| l.px())
+            {
+                base_width = w;
             } else {
                 for &child_id in &nodes[rb_id].children {
                     if let Some(cs) = nodes[child_id].primary_styles()
@@ -3723,6 +4003,16 @@ fn ruby_inline_room(
                     {
                         base_width += cs.get_font().font_size.computed_size().px();
                     }
+                }
+                // An in-flow atomic inline base with own content has not been laid out by Taffy
+                // yet at build time; do not synthesize empty-base spacing over it.
+                if base_width == 0.0
+                    && (!nodes[rb_id].children.is_empty()
+                        || nodes[rb_id]
+                            .element_data()
+                            .is_some_and(crate::layout::replaced::is_replaced))
+                {
+                    continue;
                 }
             }
         }
@@ -3767,6 +4057,9 @@ fn ruby_inline_room(
                 let Some(ch) = text.get(range.clone()).and_then(|s| s.chars().next()) else {
                     break;
                 };
+                if matches!(ch, '\u{2060}' | '\u{2061}') {
+                    continue;
+                }
                 if is_ruby_overhang_space(ch) {
                     overhang += *adv;
                     continue;
@@ -3805,6 +4098,10 @@ fn ruby_inline_room(
                 let Some(ch) = text.get(range.clone()).and_then(|s| s.chars().next()) else {
                     break;
                 };
+                if matches!(ch, '\u{2060}' | '\u{2061}') {
+                    i += 1;
+                    continue;
+                }
                 if is_ruby_overhang_space(ch) {
                     let eff_adv = if ch == '\t' && lead > 0.0 && let Some(interval) = tab_interval {
                         let dist = interval - x_pos.rem_euclid(interval);
@@ -3932,7 +4229,13 @@ fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId, Op
         if height <= 0.0 {
             continue;
         }
-        let target = base_node.unwrap_or(*holder);
+        let target = base_node
+            .filter(|&id| {
+                nodes[id].display_style().is_some_and(|d| {
+                    matches!((d.outside(), d.inside()), (DisplayOutside::Inline, DisplayInside::Flow))
+                })
+            })
+            .unwrap_or(*holder);
         let index = match space.iter().position(|(id, _)| *id == target) {
             Some(index) => index,
             None => {
