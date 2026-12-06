@@ -770,6 +770,7 @@ impl JsClass for HtmlOptionsCollection {
             Ok(s.undefined())
         });
         def.method("remove", 1, |s, c, a| {
+            a.require(1, "HTMLOptionsCollection.remove")?;
             let i = to_i32(a.get(0))?;
             let mut dom = c.root.page.dom.borrow_mut();
             let opts = dom.select_options(c.root.id).js()?;
@@ -3608,6 +3609,37 @@ impl Space for AngleSpace {
     }
 }
 
+pub struct DomStringList;
+
+impl JsClass for DomStringList {
+    const NAME: &'static str = "DOMStringList";
+    type Data = Vec<String>;
+    type Parent = NoParent;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("length", |s, list| Ok(s.number(list.len() as f64)));
+        def.pure_method("item", 1, |s, list, a| {
+            a.require(1, "DOMStringList.item")?;
+            let index = to_u32(a.get(0))? as usize;
+            Ok(match list.get(index) {
+                Some(item) => s.string(item),
+                None => s.null(),
+            })
+        });
+        def.pure_method("contains", 1, |s, list, a| {
+            a.require(1, "DOMStringList.contains")?;
+            let target = dom_string(a.get(0))?;
+            Ok(s.boolean(list.iter().any(|item| item == &target)))
+        });
+        def.indexed(|s, list, index| Ok(list.get(index as usize).map(|item| s.string(item))));
+        def.indexed_iterator();
+    }
+}
+
+pub fn dom_string_list<'s>(s: &Scope<'s>, items: Vec<String>) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<DomStringList>(items, None)?.value())
+}
+
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<SvgStringList>();
     engine.register::<SvgAnimatedTransformList>();
@@ -3641,6 +3673,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<NamedNodeMap>();
     engine.register::<Attr>();
     engine.register::<DomStringMap>();
+    engine.register::<DomStringList>();
 }
 
 #[cfg(test)]

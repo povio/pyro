@@ -290,7 +290,12 @@ impl JsClass for VisibilityStateEntry {
     type Data = PerformanceEntryData;
     type Parent = PerformanceEntry;
 
-    fn define(_def: &mut ClassDef<Self>) {}
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("name", |s, e| Ok(s.string(&e.name)));
+        def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
+        def.getter("startTime", |s, e| Ok(s.number(e.start)));
+        def.getter("duration", |s, e| Ok(s.number(e.duration.trunc())));
+    }
 }
 
 impl JsClass for PerformancePaintTiming {

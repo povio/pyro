@@ -255,9 +255,10 @@ fn wrap_node_kind<'s>(
             // A document without a browsing context is first wrapped by the
             // script that created it: its nodes belong to that window's realm.
             let _ = page.dom.borrow_mut().set_document_creator(id, page.document());
+            let plain = page.dom.borrow().document_data(id).map(|d| d.plain_interface).unwrap_or(false);
             let html = page.dom.borrow().document_data(id).map(|d| d.kind == DocumentKind::Html).unwrap_or(true);
-            if html {
-                s.wrap::<HtmlDocument>(data, k)
+            if plain || html {
+                s.wrap::<Document>(data, k)
             } else {
                 s.wrap::<XmlDocument>(data, k)
             }
@@ -1279,13 +1280,20 @@ fn define_document_unforgeables<'s>(s: &Scope<'s>, page: &PageDom, wrapper: Obje
                     None => s.null(),
                 })
             })?;
-            let set = s.function("set location", move |s, this, args| {
+            let raw_set = s.function("set location", move |s, this, args| {
                 match document_location(s, this)? {
                     Some(location) => location.set("href", args.get(0))?,
                     None => return Err(JsError::Type("Cannot set properties of null (setting 'href')".into())),
                 }
                 Ok(s.undefined())
             })?;
+            if let Some(define) = page.define_properties.borrow().get(&realm).and_then(|p| p.get(s).as_object()) {
+                let len_desc = s.object();
+                len_desc.set_prototype(s.null());
+                len_desc.set_atom("value", s.number(1.0))?;
+                let _ = define.call(None, &[raw_set.value(), s.string("length"), len_desc.value()]);
+            }
+            let set = raw_set;
             let desc = s.object();
             desc.set_prototype(s.null());
             desc.set_atom("get", get.value())?;
@@ -2764,8 +2772,8 @@ impl JsClass for Document {
             s.global().get_atom("getSelection")?.as_object().map_or(Ok(s.null()), |f| f.call(None, &[]))
         });
         def.method("execCommand", 1, |s, n, a| {
-            editing_document_only(n, "execCommand")?;
             let command = arg_string(&a, 0, "Document.execCommand")?;
+            editing_document_only(n, "execCommand")?;
             // Trusted Types: the value of "insertHTML" is a TrustedHTML sink ("Document execCommand"); other commands take a plain string.
             let value = if command.eq_ignore_ascii_case("insertHTML") {
                 let html = if a.get(2).is_undefined() { s.string("") } else { a.get(2) };
@@ -2778,28 +2786,28 @@ impl JsClass for Document {
             Ok(s.boolean(crate::edit_commands::exec_command(n.page(), n.id, &command, &value)))
         });
         def.method("queryCommandSupported", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandSupported")?;
             let command = arg_string(&a, 0, "Document.queryCommandSupported")?;
+            editing_document_only(n, "queryCommandSupported")?;
             Ok(s.boolean(n.id == n.page().document() && crate::edit_commands::query_supported(&command)))
         });
         def.method("queryCommandEnabled", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandEnabled")?;
             let command = arg_string(&a, 0, "Document.queryCommandEnabled")?;
+            editing_document_only(n, "queryCommandEnabled")?;
             Ok(s.boolean(crate::edit_commands::query_enabled(n.page(), n.id, &command)))
         });
         def.method("queryCommandState", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandState")?;
             let command = arg_string(&a, 0, "Document.queryCommandState")?;
+            editing_document_only(n, "queryCommandState")?;
             Ok(s.boolean(crate::edit_commands::query_state(n.page(), n.id, &command)))
         });
         def.method("queryCommandIndeterm", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandIndeterm")?;
             let command = arg_string(&a, 0, "Document.queryCommandIndeterm")?;
+            editing_document_only(n, "queryCommandIndeterm")?;
             Ok(s.boolean(crate::edit_commands::query_indeterm(n.page(), &command)))
         });
         def.method("queryCommandValue", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandValue")?;
             let command = arg_string(&a, 0, "Document.queryCommandValue")?;
+            editing_document_only(n, "queryCommandValue")?;
             Ok(s.string(&crate::edit_commands::query_value(n.page(), n.id, &command)))
         });
         def.method("caretRangeFromPoint", 0, crate::editing_globals::caret_range_from_point);
@@ -2813,14 +2821,6 @@ impl JsClass for Document {
         // WebMCP: `[SecureContext, SameObject] readonly attribute ModelContext modelContext`.
         def.getter_this("modelContext", |s, n, this| crate::webmcp::model_context(s, this, n));
     }
-}
-
-pub struct HtmlDocument;
-impl JsClass for HtmlDocument {
-    const NAME: &'static str = "HTMLDocument";
-    type Data = NodeData;
-    type Parent = Document;
-    fn define(_def: &mut ClassDef<Self>) {}
 }
 
 pub struct XmlDocument;
@@ -2843,7 +2843,6 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<ShadowRoot>();
     engine.register::<Element>();
     engine.register::<Document>();
-    engine.register::<HtmlDocument>();
     engine.register::<XmlDocument>();
 }
 

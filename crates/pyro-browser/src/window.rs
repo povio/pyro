@@ -409,7 +409,11 @@ impl JsClass for Window {
         def.global_value_accessor("IdleDeadline", idle::interface, idle::replace_interface);
         // HTML obsolete APIs: they do nothing.
         def.method("captureEvents", 0, |s, _w, _a| Ok(s.undefined()));
-        def.getter("external", |s, w| pyro_webapi::window::external(s, &w.target.page));
+        def.global_accessor(
+            "external",
+            |s, w| pyro_webapi::window::external(s, &w.target.page),
+            |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "external", v),
+        );
         def.method("releaseEvents", 0, |s, _w, _a| Ok(s.undefined()));
         def.method_this("reportError", 1, |s, _w, this, a| {
             pyro_webapi::report_error::report_error(s, this, &a, "Window", true)
@@ -441,7 +445,7 @@ impl JsClass for Window {
             )?;
             Ok(s.undefined())
         });
-        def.accessor(
+        def.global_accessor(
             "location",
             |s, w| {
                 pyro_webapi::note_window_access(&w.target.page, "location");
@@ -453,15 +457,23 @@ impl JsClass for Window {
                 location_object(s, w)?.set("href", v)
             },
         );
-        def.getter("history", |s, w| Ok(s.wrap::<History>(w.nav.clone(), Some(IdentityKey(KEY_HISTORY, 0)))?.value()));
+        def.global_getter("history", |s, w| Ok(s.wrap::<History>(w.nav.clone(), Some(IdentityKey(KEY_HISTORY, 0)))?.value()));
         // Navigation API, made on the realm's first use.
-        def.getter("navigation", |s, w| crate::nav::navigation_module(s, &w.nav)?.get("navigation"));
+        def.global_accessor(
+            "navigation",
+            |s, w| crate::nav::navigation_module(s, &w.nav)?.get("navigation"),
+            |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "navigation", v),
+        );
         macro_rules! navigation_interfaces {
             ($($name:literal),*) => {$(
-                def.accessor(
+                def.global_value_accessor(
                     $name,
-                    |s, w| crate::nav::navigation_module(s, &w.nav)?.get($name),
-                    |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, $name, v),
+                    |s, w| {
+                        let value = crate::nav::navigation_module(s, &w.nav)?.get($name)?;
+                        pyro_webapi::window::replace_window_interface(s, &w.target.page, $name, value)?;
+                        Ok(value)
+                    },
+                    |s, w, v| pyro_webapi::window::replace_window_interface(s, &w.target.page, $name, v),
                 );
             )*};
         }
@@ -502,14 +514,14 @@ impl JsClass for Window {
             )*};
         }
         observer_interfaces!("PerformanceObserver", "PerformanceObserverEntryList");
-        def.getter("top", |s, w| match (w.frames.upgrade(), w.frame) {
+        def.global_getter("top", |s, w| match (w.frames.upgrade(), w.frame) {
             (Some(host), Some(key)) => {
                 pyro_webapi::note_window_access(&w.target.page, "top");
                 host.relation(s, key, true)
             }
             _ => Ok(s.global().value()),
         });
-        def.accessor(
+        def.global_accessor(
             "parent",
             |s, w| match (w.frames.upgrade(), w.frame) {
                 (Some(host), Some(key)) => {
@@ -522,7 +534,7 @@ impl JsClass for Window {
         );
         // HTML `closed`: true once the window's browsing context is gone (its container, or an
         // ancestor's, was removed and the frame detached; or its document was detached).
-        def.getter("closed", |s, w| {
+        def.global_getter("closed", |s, w| {
             pyro_webapi::note_window_access(&w.target.page, "closed");
             let gone = match (w.frames.upgrade(), w.frame) {
                 (Some(host), Some(key)) => host.with_frame(key, |_| ()).is_none() || host.container_removed(key),
@@ -530,14 +542,14 @@ impl JsClass for Window {
             };
             Ok(s.boolean(gone || w.target.page.is_detached() || w.target.page.is_disposed()))
         });
-        def.getter("frameElement", |s, w| match (w.frames.upgrade(), w.frame) {
+        def.global_getter("frameElement", |s, w| match (w.frames.upgrade(), w.frame) {
             (Some(host), Some(key)) => host.frame_element(s, key),
             _ => Ok(s.null()),
         });
         // `window.name`: the name of the window's navigable. A child frame
         // takes it from its iframe's `name` attribute when it is created (not
         // when the attribute changes later), a popup from `window.open`.
-        def.accessor(
+        def.global_accessor(
             "name",
             |s, w| {
                 // HTML: the name of the window's navigable; none once the document is not the frame's.
@@ -575,7 +587,7 @@ impl JsClass for Window {
             },
         );
         // `opener` is writable: assigning (e.g. null to disown) shadows it.
-        def.accessor(
+        def.global_accessor(
             "opener",
             |s, w| match (w.frames.upgrade(), w.frame) {
                 (Some(host), Some(key)) => {
@@ -594,7 +606,7 @@ impl JsClass for Window {
                 pyro_webapi::window::replace_window_attribute(s, &w.target.page, "opener", v)
             },
         );
-        def.accessor(
+        def.global_accessor(
             "length",
             |s, w| {
                 pyro_webapi::note_window_access(&w.target.page, "length");
@@ -627,7 +639,7 @@ impl JsClass for Window {
         if !pyro_webapi::window::has_window_constants() {
             def.getter("window", |s, _w| Ok(s.global().value()));
         }
-        def.accessor(
+        def.global_accessor(
             "self",
             |s, w| {
                 pyro_webapi::note_window_access(&w.target.page, "self");
@@ -635,7 +647,7 @@ impl JsClass for Window {
             },
             |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "self", v),
         );
-        def.accessor(
+        def.global_accessor(
             "frames",
             |s, w| {
                 pyro_webapi::note_window_access(&w.target.page, "frames");
@@ -648,7 +660,7 @@ impl JsClass for Window {
         // site, so always; otherwise what the first document of the origin in the browsing context
         // group decided (`FrameHost::record_origin_keying`). No COOP/COEP isolation here, which would
         // also make it true.
-        def.getter("originAgentCluster", |s, w| {
+        def.global_getter("originAgentCluster", |s, w| {
             // This window's document's origin (`opaque:...` for an opaque one), whichever realm asks.
             let origin = w.target.page.origin_key();
             let keyed = origin.starts_with("opaque")

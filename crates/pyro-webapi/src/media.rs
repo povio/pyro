@@ -66,7 +66,7 @@ where
     W::Data: WindowHost,
 {
     crate::text_tracks::define_globals(def);
-    lazy_globals!(def, MODULE, "TimeRanges", "MediaError", "VideoPlaybackQuality");
+    lazy_globals!(def, MODULE, "TimeRanges", "MediaError", "VideoPlaybackQuality", "AudioTrack", "AudioTrackList", "VideoTrack", "VideoTrackList");
 }
 
 const NETWORK_EMPTY: u8 = 0;
@@ -2219,7 +2219,10 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
     });
     // Remote Playback: `[SameObject] readonly attribute RemotePlayback remote` (remote_playback.js).
     def.getter("remote", |s, n| crate::remote_playback::remote(s, n));
+    def.getter_this("audioTracks", |s, n, this| MODULE.helper(s, n.page(), "audioTracks", &[this.value()]));
+    def.getter_this("videoTracks", |s, n, this| MODULE.helper(s, n.page(), "videoTracks", &[this.value()]));
     def.getter("textTracks", |s, n| crate::text_tracks::element_helper(s, n, "syncMedia", &[]));
+    def.method("getStartDate", 0, |s, _n, _a| Ok(s.date(f64::NAN)?.value()));
     def.method("addTextTrack", 1, |s, n, a| {
         a.require(1, "addTextTrack")?;
         crate::text_tracks::element_helper(s, n, "addTextTrack", &[a.get(0), a.get(1), a.get(2)])
@@ -2412,7 +2415,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         load(&page, n.id);
         Ok(s.undefined())
     });
-    def.method("play", 0, |s, n, _a| {
+    def.promise_method("play", 0, |s, n, _a| {
         let page = page_rc(n);
         flush(&page, &Rc::downgrade(&page));
         let rejected = |name: &'static str, message: &'static str| -> JsResult<Value<'_>> {

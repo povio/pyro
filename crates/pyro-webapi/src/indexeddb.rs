@@ -967,7 +967,6 @@ where
         "IDBKeyRange",
         "IDBVersionChangeEvent",
         "IDBRecord",
-        "DOMStringList",
     );
 }
 
@@ -1031,6 +1030,18 @@ fn binding_natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("cancelEvent", cancel.value())?;
+    let dsl = s.function("domStringList", |s, _, args| {
+        let mut items = Vec::new();
+        if let Some(arr) = args.get(0).as_object() {
+            let len = arr.get_atom("length")?.to_number()? as u32;
+            items.reserve(len as usize);
+            for i in 0..len {
+                items.push(crate::util::dom_string(arr.get_index(i)?)?);
+            }
+        }
+        crate::collections::dom_string_list(s, items)
+    })?;
+    natives.set_atom("domStringList", dsl.value())?;
     Ok(natives)
 }
 

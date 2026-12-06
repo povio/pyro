@@ -82,6 +82,9 @@ pub struct DocumentData {
     pub(crate) preferred_sheet_name: Option<Box<str>>,
     pub raster_budget: pyro_raster::PageRasters,
     pub kind: DocumentKind,
+    /// When true, JS wraps this document as `Document` rather than `XMLDocument`
+    /// (HTML `DOMParser.parseFromString` for XML types).
+    pub plain_interface: bool,
     pub quirks: QuirksMode,
     pub content_type: Box<str>,
     /// Encoding name (`document.characterSet`).

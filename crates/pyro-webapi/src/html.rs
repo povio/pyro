@@ -759,6 +759,7 @@ pub enum ElClass {
     Directory,
     Param,
     Track,
+    SelectedContent,
     Geolocation,
     Install,
     UserMedia,
@@ -993,6 +994,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "dir" => Directory,
         "param" => Param,
         "track" => Track,
+        "selectedcontent" => SelectedContent,
         // Permission elements (WICG PEPC, tentative).
         "geolocation" => Geolocation,
         "install" => Install,
@@ -1081,6 +1083,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         Directory => s.wrap::<HtmlDirectoryElement>(d, k),
         Param => s.wrap::<HtmlParamElement>(d, k),
         Track => s.wrap::<HtmlTrackElement>(d, k),
+        SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
         Geolocation => s.wrap::<HtmlGeolocationElement>(d, k),
         Install => s.wrap::<HtmlInstallElement>(d, k),
         UserMedia => s.wrap::<HtmlUserMediaElement>(d, k),
@@ -1306,6 +1309,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         Directory => HtmlDirectoryElement::NAME,
         Param => HtmlParamElement::NAME,
         Track => HtmlTrackElement::NAME,
+        SelectedContent => HtmlSelectedContentElement::NAME,
         Geolocation => HtmlGeolocationElement::NAME,
         Install => HtmlInstallElement::NAME,
         UserMedia => HtmlUserMediaElement::NAME,
@@ -1472,6 +1476,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         Directory => crate::node::wrap_new_node::<HtmlDirectoryElement>(s, page, el, new_target),
         Param => crate::node::wrap_new_node::<HtmlParamElement>(s, page, el, new_target),
         Track => crate::node::wrap_new_node::<HtmlTrackElement>(s, page, el, new_target),
+        SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
         Geolocation => crate::node::wrap_new_node::<HtmlGeolocationElement>(s, page, el, new_target),
         Install => crate::node::wrap_new_node::<HtmlInstallElement>(s, page, el, new_target),
         UserMedia => crate::node::wrap_new_node::<HtmlUserMediaElement>(s, page, el, new_target),
@@ -1923,6 +1928,27 @@ impl JsClass for HtmlElement {
         reflect_str!(def, "lang", "lang");
         reflect_enum!(def, "dir", "dir", DIR);
         reflect_str!(def, "accessKey", "accesskey");
+        def.getter("accessKeyLabel", |s, n| {
+            let dom = n.page().dom.borrow();
+            let Some(ak) = dom.get_attribute(n.id, "accesskey").js()? else {
+                return Ok(s.string(""));
+            };
+            let mut chars = ak.chars();
+            let label = match (chars.next(), chars.next()) {
+                (Some(c), None) if !c.is_ascii_whitespace() => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        format!("⌃⌥{c}")
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        format!("Alt+Shift+{c}")
+                    }
+                }
+                _ => String::new(),
+            };
+            Ok(s.string(&label))
+        });
         reflect_enum!(def, "inputMode", "inputmode", INPUT_MODE);
         reflect_enum!(def, "enterKeyHint", "enterkeyhint", ENTER_KEY_HINT);
         reflect_enum!(def, "virtualKeyboardPolicy", "virtualkeyboardpolicy", VIRTUAL_KEYBOARD_POLICY);
@@ -2333,6 +2359,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
         },
     );
     def.static_method("supports", 1, |s, a| {
+        a.require(1, "HTMLScriptElement.supports")?;
         let t = dom_string(a.get(0))?;
         Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap" | "webbundle") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
     });
@@ -2486,6 +2513,7 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
     reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_bool!(def, "isMap", "ismap");
+    reflect_bool!(def, "controls", "controls");
     def.getter("x", |s, n| Ok(s.number(f64::from(img_position(n).0))));
     def.getter("y", |s, n| Ok(s.number(f64::from(img_position(n).1))));
     // HTML: the rendered width and height when the image is being rendered, else (as browsers
@@ -2538,7 +2566,7 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
         drop(state);
         Ok(s.string(&live))
     });
-    def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
+    def.promise_method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
 });
 
 /// `currentSrc` of `<img>` elements with a relevant mutation whose microtask has not run yet.
@@ -2716,6 +2744,7 @@ fn define_validation<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.method("checkValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, false))));
     def.method("reportValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, true))));
     def.method("setCustomValidity", 1, |s, n, a| {
+        a.require(1, "setCustomValidity")?;
         crate::validity::set_custom(n.page(), n.id, dom_string(a.get(0))?);
         Ok(s.undefined())
     });
@@ -2834,6 +2863,7 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         },
     );
     def.method("setSelectionRange", 2, |s, n, a| {
+        a.require(2, "setSelectionRange")?;
         if !has_selection(n) {
             return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
         }
@@ -2978,6 +3008,8 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_str!(def, "dirName", "dirname");
     reflect_str!(def, "formTarget", "formtarget");
     reflect_str!(def, "align", "align");
+    reflect_ulong!(def, "hspace", "hspace", 0);
+    reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_str!(def, "useMap", "usemap");
     reflect_url!(def, "src", "src");
     reflect_action!(def, "formAction", "formaction");
@@ -3199,6 +3231,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
         },
     );
     def.pure_method("item", 1, |s, n, a| {
+        a.require(1, "HTMLSelectElement.item")?;
         let i = to_u32(a.get(0))? as usize;
         let o = n.page().dom.borrow().select_options(n.id).js()?.get(i).copied();
         node_value(s, n.page(), o)
@@ -3213,6 +3246,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
         }
     });
     def.pure_method("namedItem", 1, |s, n, a| {
+        a.require(1, "HTMLSelectElement.namedItem")?;
         let name = dom_string(a.get(0))?;
         // HTMLCollection's namedItem: the empty string names nothing.
         if name.is_empty() {
@@ -4278,6 +4312,9 @@ simple_class!(HtmlEmbedElement, "HTMLEmbedElement", HtmlElement, |def| {
 });
 simple_class!(HtmlMapElement, "HTMLMapElement", HtmlElement, |def| {
     reflect_str!(def, "name", "name");
+    def.getter("areas", |s, n| {
+        Ok(collections::collection(s, n.page(), n.id, CollectionKind::TagNameNs(markup5ever::ns!(html).to_string(), "area".into()))?.value())
+    });
 });
 simple_class!(HtmlModElement, "HTMLModElement", HtmlElement, |def| {
     reflect_url!(def, "cite", "cite");
@@ -4313,6 +4350,8 @@ simple_class!(HtmlMarqueeElement, "HTMLMarqueeElement", HtmlElement, |def| {
     reflect_bool!(def, "trueSpeed", "truespeed");
     reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_str!(def, "width", "width");
+    def.method("start", 0, |s, _n, _a| Ok(s.undefined()));
+    def.method("stop", 0, |s, _n, _a| Ok(s.undefined()));
 });
 simple_class!(HtmlFrameSetElement, "HTMLFrameSetElement", HtmlElement, |def| {
     crate::handlers::define_window_reflecting(def);
@@ -4367,6 +4406,7 @@ simple_class!(HtmlTrackElement, "HTMLTrackElement", HtmlElement, |def| {
     reflect_str!(def, "label", "label");
     reflect_bool!(def, "default", "default");
 });
+simple_class!(HtmlSelectedContentElement, "HTMLSelectedContentElement", HtmlElement, |_def| {});
 
 // Permission elements (WICG "Page Embedded Permission Control", tentative): `<geolocation>`,
 // `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt: a
@@ -5087,7 +5127,7 @@ simple_class!(SvgImageElement, "SVGImageElement", SvgGraphicsElement, |def| {
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     // As HTMLImageElement's, for the request of its href (SVG 2 / HTML image decode).
-    def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
+    def.promise_method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_327)?.value()));
     def.getter("width", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_330)?.value()));
@@ -6651,6 +6691,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlDirectoryElement>();
     engine.register::<HtmlParamElement>();
     engine.register::<HtmlTrackElement>();
+    engine.register::<HtmlSelectedContentElement>();
     engine.register::<HtmlGeolocationElement>();
     engine.register::<HtmlInstallElement>();
     engine.register::<HtmlUserMediaElement>();
