@@ -2279,15 +2279,21 @@ fn determine_container_main_size(
                                     // min-content size) when it cannot shrink, at most that basis when it
                                     // cannot grow, and at least its minimum (WPT css-flexbox
                                     // `intrinsic-size/row-001`, `row-004`)
-                                    let min_content = tree.measure_child_size(
-                                        child.node,
-                                        Size::NONE,
-                                        Size::NONE,
-                                        Size::MIN_CONTENT,
-                                        SizingMode::ContentSize,
-                                        dir.main_axis(),
-                                        Line::FALSE,
-                                    );
+                                    let min_content = if child.is_scroll_container() {
+                                        child.flex_basis
+                                    } else if let Some(pref) = child.size.main(dir) {
+                                        pref.max(padding_border_sum)
+                                    } else {
+                                        tree.measure_child_size(
+                                            child.node,
+                                            Size::NONE,
+                                            Size::NONE,
+                                            Size::MIN_CONTENT,
+                                            SizingMode::ContentSize,
+                                            dir.main_axis(),
+                                            Line::FALSE,
+                                        )
+                                    };
                                     let basis = if child.flex_basis_is_definite { child.flex_basis } else { min_content.max(padding_border_sum) };
                                     let mut size = min_content;
                                     if child.flex_grow == 0.0 {
@@ -2297,10 +2303,10 @@ fn determine_container_main_size(
                                         size = size.max(basis);
                                     }
                                     let min = size.maybe_min(child.max_size.main(dir)).max(child.resolved_minimum_main_size);
-                                    (min + child.margin.main_axis_sum(constants.dir)).max(padding_border_sum)
+                                    min + child.margin.main_axis_sum(constants.dir)
                                 })
                                 .sum::<f32>();
-                            min_sizes + line_main_axis_gap
+                            (min_sizes + line_main_axis_gap).max(0.0)
                         })
                         .max_by(|a, b| a.total_cmp(b))
                         .unwrap_or(0.0)
