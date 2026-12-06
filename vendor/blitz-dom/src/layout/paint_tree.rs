@@ -591,9 +591,6 @@ impl BaseDocument {
                 let mut has_multicol = false;
                 let mut scan = box_parent;
                 while let Some(n) = scan {
-                    if n == cb {
-                        break;
-                    }
                     if self.nodes[n].column_fragments().is_some()
                         || self.nodes[n].vertical_column_fragments().is_some()
                     {
@@ -832,10 +829,10 @@ impl BaseDocument {
                 }) {
                     has_clip = true;
                 }
-                let is_spanner_sc = is_sc(id) && node.z_index() == 0 && self.is_column_spanner_of(mc, id);
+                let is_zero_sc = is_sc(id) && node.z_index() == 0;
                 if node.z_index() == 0
                     && (node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static)
-                        || is_spanner_sc)
+                        || is_zero_sc)
                 {
                     has_positioned = true;
                 }
@@ -861,7 +858,7 @@ impl BaseDocument {
                     }
                 }
                 if is_sc(id) {
-                    if !is_spanner_sc {
+                    if !is_zero_sc {
                         has_sc = true;
                     }
                     continue;
@@ -904,7 +901,9 @@ impl BaseDocument {
             }
             if id != sc {
                 let node = &self.nodes[id];
-                if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static) {
+                if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static)
+                    || is_sc(id)
+                {
                     return true;
                 }
                 if node.is_paint_layer_root() {

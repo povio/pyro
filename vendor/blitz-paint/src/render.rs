@@ -3334,8 +3334,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// out-of-flow boxes it keeps not (they are placed in the columns themselves: WPT css-break
     /// `out-of-flow-in-multicolumn-089`).
     fn draw_inline_pass_entry_in<S: PaintScene>(&self, scene: &mut S, span_id: NodeId, root_id: NodeId, transform: Affine, pos: Point, column: Option<Rect>) {
+        let shifted_column = column.map(|range| {
+            let (rel_dx, rel_dy) = self.dom.inline_span_relative_offset(span_id, root_id);
+            Rect::new(
+                range.x0 + rel_dx as f64 * self.scale,
+                range.y0 + rel_dy as f64 * self.scale,
+                range.x1 + rel_dx as f64 * self.scale,
+                range.y1 + rel_dy as f64 * self.scale,
+            )
+        });
         let push_column = |scene: &mut _| {
-            column.map(|range| self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &range, None, None))
+            shifted_column.map(|range| self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &range, None, None))
         };
         let pop_column = |scene: &mut _, pushed: Option<_>| {
             if let Some(pushed) = pushed {
@@ -3397,16 +3406,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             pop_column(scene, pushed);
             if line_filter != Some(false) && !owned.is_empty() {
                 let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-                let (rel_dx, rel_dy) = self.dom.inline_span_relative_offset(span_id, root_id);
-                let pushed = column.map(|range| {
-                    let shifted = Rect::new(
-                        range.x0 + rel_dx as f64 * self.scale,
-                        range.y0 + rel_dy as f64 * self.scale,
-                        range.x1 + rel_dx as f64 * self.scale,
-                        range.y1 + rel_dy as f64 * self.scale,
-                    );
-                    self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &shifted, None, None)
-                });
+                let pushed = push_column(scene);
                 cx.with_inline_clip_path(scene, span_id, |scene| {
                     cx.draw_hoisted_children(scene, owned.iter(), transform, everything);
                 });
@@ -7989,7 +7989,12 @@ impl ElementCx<'_, '_> {
     /// from this element's (CSS px), and the child's border box range in its strip (its overflow
     /// below included).
     fn multicol_between(&self, child_id: NodeId) -> Option<(NodeId, Vec2, f32, f32)> {
-        let (container, origin, top, bottom) = self.node.multicol_between(child_id)?;
+        let (container, origin, mut top, mut bottom) = self.node.multicol_between(child_id)?;
+        let tree = self.node.tree();
+        if let Some((oof_min, oof_max)) = oof_subtree_strip_bounds(tree, container, child_id, false) {
+            top = top.min(oof_min);
+            bottom = bottom.max(oof_max);
+        }
         Some((container, Vec2::new(origin.x as f64, origin.y as f64), top, bottom))
     }
 
@@ -8129,45 +8134,9 @@ impl ElementCx<'_, '_> {
         // (`abspos-in-opacity-003`, `transform-009`) must be painted (and clipped to `[start, end]`)
         // in every column it reaches.
         let mut oof_min_top = top;
-        let mut stack: Vec<NodeId> = child.paint_children.borrow().as_deref().unwrap_or(&[]).to_vec();
-        let mut visited = 0usize;
-        while let Some(gc_id) = stack.pop() {
-            visited += 1;
-            if visited > 512 {
-                break;
-            }
-            let gc = &tree[gc_id];
-            if gc.is_out_of_flow()
-                && let Some(cb) = gc.containing_block()
-                && {
-                    let mut cur = Some(cb);
-                    let mut in_subtree = false;
-                    while let Some(n) = cur {
-                        if n == child_id {
-                            in_subtree = true;
-                            break;
-                        }
-                        if n == container {
-                            break;
-                        }
-                        cur = tree[n].parent;
-                    }
-                    in_subtree
-                }
-                && let Some(gc_top) = static_top_in_container(tree, container, gc_id, vertical)
-            {
-                let gc_l = layout(gc_id);
-                let gc_bottom = gc_top + gc_l.size.height.max(gc_l.scrollable_overflow_rect.bottom().abs());
-                if gc_top < oof_min_top {
-                    oof_min_top = gc_top;
-                }
-                if gc_bottom > bottom {
-                    bottom = gc_bottom;
-                }
-            }
-            if let Some(kids) = gc.paint_children.borrow().as_deref() {
-                stack.extend_from_slice(kids);
-            }
+        if let Some((oof_min, oof_max)) = oof_subtree_strip_bounds(tree, container, child_id, vertical) {
+            oof_min_top = oof_min_top.min(oof_min);
+            bottom = bottom.max(oof_max);
         }
         const EPS: f32 = 0.01;
         let is_zero_height_monolithic = size.height <= EPS
@@ -8312,6 +8281,7 @@ impl ElementCx<'_, '_> {
             && columns.fragments.len() > 1
         {
             let scale = self.scale;
+            let use_post_frag = subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true, None);
             self.context.hoisted_in_column.set(Some(container));
             // (The columns its range reaches, not spanners' rows: `ColumnFragments::hoisted_columns`.)
             for fragment in columns.hoisted_columns(child_top, child_bottom) {
@@ -8323,18 +8293,33 @@ impl ElementCx<'_, '_> {
                 );
                 let offset = Vec2::new(fragment.offset.x as f64 * scale, fragment.offset.y as f64 * scale);
                 let moved = parent_style_transform.pre_translate(offset);
-                let pushed = self.context.layer_manager.maybe_push_layer(
-                    scene,
-                    true,
-                    peniko::BlendMode::default(),
-                    1.0,
-                    moved,
-                    &range,
-                    None,
-                    None,
-                );
+                let pushed = if use_post_frag {
+                    self.context.post_frag_clip.borrow_mut().push((
+                        container,
+                        fragment.start,
+                        fragment.end,
+                        fragment.start.is_infinite(),
+                        self.context.column_block_offset.get(),
+                    ));
+                    false
+                } else {
+                    self.context.layer_manager.maybe_push_layer(
+                        scene,
+                        true,
+                        peniko::BlendMode::default(),
+                        1.0,
+                        moved,
+                        &range,
+                        None,
+                        None,
+                    )
+                };
                 self.draw_paint_child(scene, child_id, moved, clip_rect);
-                self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                if use_post_frag {
+                    self.context.post_frag_clip.borrow_mut().pop();
+                } else {
+                    self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                }
             }
             self.context.hoisted_in_column.set(None);
             return;
@@ -8536,6 +8521,8 @@ impl ElementCx<'_, '_> {
         // backdrop root (its own fragments paint with its inline root's content).
         if let Some(child) = self.context.dom.get_node(child_id)
             && !child.flags.contains(blitz_dom::node::NodeFlags::INLINE_PASS_ENTRY)
+            && !child.is_split_inline()
+            && !child.is_inline_with_only_block_children()
             && child.primary_styles().is_some_and(|style| style.clone_display().is_inline_flow())
             && clip_path::owns_hoisted(self.context.dom.as_ref(), child_id)
         {
@@ -8587,7 +8574,8 @@ impl ElementCx<'_, '_> {
                 }
             }
             if !applied.is_empty() {
-                let child_transform = self.context.node_transform(&tree[child_id], parent_style_transform);
+                let lifted_parent = self.paint_child_parent_transform(child_id, parent_style_transform);
+                let child_transform = self.context.node_transform(&tree[child_id], lifted_parent);
                 let mut pushed = 0usize;
                 for &(_, local_clip) in &applied {
                     if self.context.layer_manager.maybe_push_layer(
@@ -8660,6 +8648,16 @@ impl ElementCx<'_, '_> {
         }) {
             return;
         }
+        let child_transform = self.paint_child_parent_transform(child_id, parent_style_transform);
+        let prev_hoisted = self.context.hoisted_in_column.replace(None);
+        self.render_node(scene, child_id, child_transform, clip_rect);
+        self.context.hoisted_in_column.set(prev_hoisted);
+    }
+
+    /// pyro: parent transform for `child_id` including inline sticky CB and lifted/hoisted paint offsets.
+    fn paint_child_parent_transform(&self, child_id: NodeId, parent_style_transform: Affine) -> Affine {
+        let tree = self.context.dom.as_ref().tree();
+        let child = &tree[child_id];
         // pyro: moved with a sticky inline containing block (`inline_sticky_containing_block_offset`).
         let sticky = child.inline_sticky_containing_block_offset();
         let parent_style_transform = if sticky.x == 0.0 && sticky.y == 0.0 {
@@ -8667,7 +8665,6 @@ impl ElementCx<'_, '_> {
         } else {
             parent_style_transform.pre_translate(kurbo::Vec2 { x: sticky.x as f64 * self.scale, y: sticky.y as f64 * self.scale })
         };
-        let tree = self.context.dom.as_ref().tree();
         // pyro: when `self.node.id` is a clipping/layer owner *below* `child`'s containing block
         // (`restore_out_of_flow_stacking_owners`), compute the offset directly up to `cb` so a
         // multi-column container *above* `cb` is never re-entered (`columns.shift_at` is already
@@ -8729,7 +8726,7 @@ impl ElementCx<'_, '_> {
             _ => child.lifted_paint_offset(self.node.id),
         });
         // (pyro: not when the root is the fixed box's containing block itself: `root_contains_fixed`.)
-        let child_transform = if child.taffy_position() == taffy::Position::Fixed
+        if child.taffy_position() == taffy::Position::Fixed
             && Some(self.node.id) == self.context.root_element_id
             && lifted.is_none()
             && !self.node.root_contains_fixed()
@@ -8746,10 +8743,7 @@ impl ElementCx<'_, '_> {
             })
         } else {
             parent_style_transform
-        };
-        let prev_hoisted = self.context.hoisted_in_column.replace(None);
-        self.render_node(scene, child_id, child_transform, clip_rect);
-        self.context.hoisted_in_column.set(prev_hoisted);
+        }
     }
 
     /// pyro: the paint level of `child`, one of this node's `paint_children` (as
@@ -9154,7 +9148,8 @@ impl ElementCx<'_, '_> {
             // pyro: a stacking context hoisted here out of a multi-column container below this
             // element is painted in each column it is in, moved and clipped as the column's own
             // content (Chromium; WPT css-multicol `ancestor-toggle-spanner-002`).
-            if clips.is_empty()
+            if self.context.hoisted_in_column.get().is_none()
+                && clips.is_empty()
                 && let Some((container, origin, child_top, child_bottom)) = self.multicol_between(hoisted_child.node_id)
                 && !self.context.dom.as_ref().is_column_spanner_of(container, hoisted_child.node_id)
                 && let Some(columns) = self.context.dom.as_ref().column_fragments(container)
@@ -9169,6 +9164,9 @@ impl ElementCx<'_, '_> {
                 let strip = blitz_dom::hoisted_child_strip_position(self.node.tree(), self.node.id, hoisted_child.node_id, container);
                 let child_node = &self.node.tree()[hoisted_child.node_id];
                 let pos = kurbo::Vec2 { x: (strip.x + sticky.x) as f64 * self.scale, y: (strip.y + sticky.y) as f64 * self.scale };
+                let use_post_frag = subtree_has_post_frag_offset(self.node.tree(), hoisted_child.node_id, true, None);
+                let direct_post_frag = use_post_frag
+                    && !subtree_has_post_frag_offset(self.node.tree(), hoisted_child.node_id, false, None);
                 // (The columns its range reaches, not spanners' rows: as hit testing finds it.)
                 for fragment in columns.hoisted_columns(child_top, child_bottom) {
                     let range = Rect::new(
@@ -9188,8 +9186,11 @@ impl ElementCx<'_, '_> {
                     let x = (((fragment.offset.x + exact) as f64 + along + unrounded) * scale).round() - (along + rounded) * scale;
                     let offset = Vec2::new(x, fragment.offset.y as f64 * scale);
                     let moved = parent_style_transform.pre_translate(offset);
-                    let pushed =
-                        self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, moved, &range, None, None);
+                    let pushed = if use_post_frag {
+                        false
+                    } else {
+                        self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, moved, &range, None, None)
+                    };
                     // pyro: inside the clips of the boxes between it and the container, moved with
                     // the column as they are (an `overflow: clip` box broken across the columns:
                     // painted unclipped, it showed where hit testing, as Chromium, finds nothing).
@@ -9201,7 +9202,48 @@ impl ElementCx<'_, '_> {
                             self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, *clip_transform, clip, None, None)
                         })
                         .collect();
-                    self.render_node(scene, hoisted_child.node_id, moved.pre_translate(pos), clip_rect);
+                    let child_parent = moved.pre_translate(pos);
+                    let direct_clip_pushed = if direct_post_frag {
+                        self.context
+                            .post_frag_local_clip(
+                                container,
+                                hoisted_child.node_id,
+                                fragment.start,
+                                fragment.end,
+                                fragment.start.is_infinite(),
+                                self.context.column_block_offset.get(),
+                            )
+                            .is_some_and(|local_clip| {
+                                let child_t = self.context.node_transform(child_node, child_parent);
+                                self.context.layer_manager.maybe_push_layer(
+                                    scene,
+                                    true,
+                                    BlendMode::default(),
+                                    1.0,
+                                    child_t,
+                                    &local_clip,
+                                    None,
+                                    None,
+                                )
+                            })
+                    } else {
+                        if use_post_frag {
+                            self.context.post_frag_clip.borrow_mut().push((
+                                container,
+                                fragment.start,
+                                fragment.end,
+                                fragment.start.is_infinite(),
+                                self.context.column_block_offset.get(),
+                            ));
+                        }
+                        false
+                    };
+                    self.render_node(scene, hoisted_child.node_id, child_parent, clip_rect);
+                    if direct_clip_pushed {
+                        self.context.layer_manager.maybe_pop_layer(scene, true);
+                    } else if use_post_frag {
+                        self.context.post_frag_clip.borrow_mut().pop();
+                    }
                     for pushed in clip_layers.into_iter().rev() {
                         self.context.layer_manager.maybe_pop_layer(scene, pushed);
                     }
@@ -11103,9 +11145,11 @@ fn has_visible_outline(style: &ComputedValues) -> bool {
 }
 
 /// pyro: vertical relative positioning offset of `id` in CSS px (CSS 2.1 § 9.4.3).
-fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
-    let node = &tree[id];
-    let Some(style) = node.primary_styles() else { return 0.0 };
+fn relative_offset_block_against(
+    style: &ComputedValues,
+    cb_size: taffy::Size<f32>,
+    vertical_rtl: Option<bool>,
+) -> f32 {
     if style.get_box().position != style::computed_values::position::T::Relative {
         return 0.0;
     }
@@ -11115,14 +11159,12 @@ fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: O
         _ => None,
     };
     match vertical_rtl {
-        None => {
-            let cb_h = node.layout_parent.get().map_or(0.0, |p| tree[p].final_layout().size.height);
-            resolve(&pos.top, cb_h).or_else(|| resolve(&pos.bottom, cb_h).map(|b| -b)).unwrap_or(0.0)
-        }
+        None => resolve(&pos.top, cb_size.height)
+            .or_else(|| resolve(&pos.bottom, cb_size.height).map(|b| -b))
+            .unwrap_or(0.0),
         Some(rtl) => {
-            let cb_w = node.layout_parent.get().map_or(0.0, |p| tree[p].final_layout().size.width);
-            let left = resolve(&pos.left, cb_w);
-            let right = resolve(&pos.right, cb_w);
+            let left = resolve(&pos.left, cb_size.width);
+            let right = resolve(&pos.right, cb_size.width);
             if rtl {
                 right.or_else(|| left.map(|l| -l)).unwrap_or(0.0)
             } else {
@@ -11130,6 +11172,48 @@ fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: O
             }
         }
     }
+}
+
+/// pyro: vertical relative positioning offset of `id` in CSS px (CSS 2.1 § 9.4.3).
+fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
+    let node = &tree[id];
+    let Some(style) = node.primary_styles() else { return 0.0 };
+    let cb_size = node.layout_parent.get().map_or(taffy::Size::ZERO, |p| tree[p].final_layout().size);
+    relative_offset_block_against(&style, cb_size, vertical_rtl)
+}
+
+/// pyro: relative block offset inherited by an in-flow float/atomic child from enclosing relative
+/// inline flow spans up to its inline root `layout_parent`.
+fn inline_ancestor_relative_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
+    let node = &tree[id];
+    if node.is_out_of_flow() {
+        return 0.0;
+    }
+    let Some(root) = node.layout_parent.get() else {
+        return 0.0;
+    };
+    if !tree[root].flags.is_inline_root() {
+        return 0.0;
+    }
+    let cb_size = tree[root].final_layout().size;
+    let mut total = 0.0f32;
+    let mut cur = node.parent;
+    let mut steps = 0;
+    while let Some(anc) = cur.filter(|&a| a != root) {
+        steps += 1;
+        if steps > 64 {
+            break;
+        }
+        let anc_node = &tree[anc];
+        if let Some(style) = anc_node.primary_styles() {
+            if !style.clone_display().is_inline_flow() {
+                break;
+            }
+            total += relative_offset_block_against(&style, cb_size, vertical_rtl);
+        }
+        cur = anc_node.parent;
+    }
+    total
 }
 
 /// pyro: relative block offset baked into an OOF box by a `split_inline` containing block.
@@ -11178,6 +11262,7 @@ fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rt
     }
     relative_offset_block(tree, id, vertical_rtl).abs() > 0.01
         || split_inline_cb_relative_block(tree, id, vertical_rtl).abs() > 0.01
+        || inline_ancestor_relative_block(tree, id, vertical_rtl).abs() > 0.01
 }
 
 /// pyro: whether `root` (if `include_root`) or any paint descendant has a post-fragmentation offset.
@@ -11210,6 +11295,80 @@ pub(super) fn subtree_has_post_frag_offset(
     false
 }
 
+/// pyro: static strip block-axis `(min_top, max_bottom)` of out-of-flow descendants in
+/// `root`'s paint subtree or hoisted stacking contexts whose containing block lies inside `root`
+/// (before `container`).
+fn oof_subtree_strip_bounds(
+    tree: &blitz_dom::NodeTree,
+    container: NodeId,
+    root: NodeId,
+    vertical: bool,
+) -> Option<(f32, f32)> {
+    let layout = |id: NodeId| if vertical { tree[id].unrounded_layout() } else { tree[id].final_layout() };
+    let mut stack: Vec<NodeId> = Vec::new();
+    let push_kids = |id: NodeId, stack: &mut Vec<NodeId>| {
+        let n = &tree[id];
+        if let Some(kids) = n.paint_children.borrow().as_deref() {
+            stack.extend_from_slice(kids);
+        }
+        if let Some(sc) = n.stacking_context.as_deref() {
+            stack.extend(sc.children.iter().map(|h| h.node_id));
+            stack.extend(sc.positioned_level().map(|h| h.node_id));
+        }
+    };
+    push_kids(root, &mut stack);
+    let mut bounds: Option<(f32, f32)> = None;
+    let mut visited = 0usize;
+    while let Some(gc_id) = stack.pop() {
+        visited += 1;
+        if visited > 512 {
+            break;
+        }
+        let gc = &tree[gc_id];
+        if gc.is_out_of_flow()
+            && let Some(cb) = gc.containing_block()
+            && {
+                let mut cur = Some(cb);
+                let mut in_subtree = false;
+                while let Some(n) = cur {
+                    if n == root {
+                        in_subtree = true;
+                        break;
+                    }
+                    if n == container {
+                        break;
+                    }
+                    cur = tree[n].parent;
+                }
+                if !in_subtree && cb == container {
+                    let mut p = gc.parent;
+                    while let Some(n) = p {
+                        if n == root {
+                            in_subtree = true;
+                            break;
+                        }
+                        if n == container {
+                            break;
+                        }
+                        p = tree[n].parent;
+                    }
+                }
+                in_subtree
+            }
+            && let Some(gc_top) = static_top_in_container(tree, container, gc_id, vertical)
+        {
+            let gc_l = layout(gc_id);
+            let gc_bottom = gc_top + gc_l.size.height.max(gc_l.scrollable_overflow_rect.bottom().abs());
+            bounds = Some(match bounds {
+                Some((min_t, max_b)) => (min_t.min(gc_top), max_b.max(gc_bottom)),
+                None => (gc_top, gc_bottom),
+            });
+        }
+        push_kids(gc_id, &mut stack);
+    }
+    bounds
+}
+
 /// pyro: static (pre-relative-offset) block position of `id` relative to `container`.
 pub(super) fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
     let vertical_rtl = vertical.then(|| tree[container].vertical_column_fragments().is_some_and(|(_, rtl)| rtl));
@@ -11223,7 +11382,8 @@ pub(super) fn static_top_in_container(tree: &blitz_dom::NodeTree, container: Nod
     };
     let mut top = layout(id).location.y
         - relative_offset_block(tree, id, vertical_rtl)
-        - split_inline_cb_relative_block(tree, id, vertical_rtl);
+        - split_inline_cb_relative_block(tree, id, vertical_rtl)
+        - inline_ancestor_relative_block(tree, id, vertical_rtl);
     let mut at = step_parent(id);
     let mut steps = 0;
     while let Some(parent) = at.filter(|&p| p != container) {
