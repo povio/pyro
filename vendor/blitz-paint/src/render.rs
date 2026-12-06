@@ -1466,6 +1466,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(Color::BLACK),
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -6193,9 +6194,14 @@ impl ElementCx<'_, '_> {
                 draw_text_context.positioned_pass = None;
             }
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            let recording = draw_text_context.runs.is_some();
+            draw_text_context.text_shift = 0.0;
+            draw_text_context.line_tops = None;
+            draw_text_context.first_line = None;
+            drop(draw_text_context);
             // pyro: ruby annotations and emphasis marks, over the text of each line.
             if !text_layout.annotations.is_empty() {
-                let recording = draw_text_context.runs.is_some();
+                let everything = Rect::new(-1e7, -1e7, 1e7, 1e7);
                 for (index, line) in text_layout.layout.lines().enumerate() {
                     if text_layout.clamp.as_ref().is_some_and(|clamp| index >= clamp.lines as usize) {
                         break;
@@ -6219,13 +6225,10 @@ impl ElementCx<'_, '_> {
                         None,
                         cut,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
             }
-            draw_text_context.text_shift = 0.0;
-            draw_text_context.line_tops = None;
-            draw_text_context.first_line = None;
-            drop(draw_text_context);
             // pyro: the caret in this text (`caret`).
             if let Some(caret) = self.context.caret.as_ref().filter(|caret| caret.node == self.node.id && !caret.empty) {
                 let layout = self.node.final_layout();
@@ -6665,8 +6668,12 @@ impl ElementCx<'_, '_> {
             // pyro: ruby annotations and emphasis marks, turned with their line.
             if !text_layout.annotations.is_empty() {
                 let recording = draw_text_context.runs.is_some();
+                let saved_pass = draw_text_context.positioned_pass;
+                draw_text_context.positioned_pass = None;
+                drop(draw_text_context);
                 let line = text_layout.layout.get(index);
                 if let Some(line) = line {
+                    let everything = Rect::new(-1e7, -1e7, 1e7, 1e7);
                     crate::text::draw_text_annotations(
                         scene,
                         &line,
@@ -6680,8 +6687,11 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
+                draw_text_context = self.context.draw_text_context.borrow_mut();
+                draw_text_context.positioned_pass = saved_pass;
             }
         }
         draw_text_context.positioned_pass = None;
@@ -7165,6 +7175,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -7374,6 +7385,7 @@ impl ElementCx<'_, '_> {
                         transform,
                         self.scale,
                         recording,
+                        None,
                         None,
                         None,
                         None,
@@ -8295,6 +8307,7 @@ impl ElementCx<'_, '_> {
         // `ancestor-toggle-spanner-002`).
         if self.context.hoisted_in_column.get().is_none()
             && let Some((container, origin, child_top, child_bottom)) = self.multicol_between(child_id)
+            && !self.context.dom.as_ref().is_column_spanner_of(container, child_id)
             && let Some(columns) = self.context.dom.as_ref().column_fragments(container)
             && columns.fragments.len() > 1
         {
@@ -9143,6 +9156,7 @@ impl ElementCx<'_, '_> {
             // content (Chromium; WPT css-multicol `ancestor-toggle-spanner-002`).
             if clips.is_empty()
                 && let Some((container, origin, child_top, child_bottom)) = self.multicol_between(hoisted_child.node_id)
+                && !self.context.dom.as_ref().is_column_spanner_of(container, hoisted_child.node_id)
                 && let Some(columns) = self.context.dom.as_ref().column_fragments(container)
                 && columns.fragments.len() > 1
             {

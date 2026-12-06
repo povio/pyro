@@ -3603,6 +3603,58 @@ impl LayoutPassState<'_> {
         // println!("known_dimensions: w: {:?} h: {:?}", inputs.known_dimensions.width, inputs.known_dimensions.height);
         // println!("\n");
 
+        // Lay out InFlow inline boxes inside ruby annotations (`<rt><div style="..."></div></rt>`)
+        // so they have unrounded layouts and Taffy child geometry for painting.
+        if inputs.run_mode == RunMode::PerformLayout && !inline_layout.annotations.is_empty() {
+            for ann in &mut inline_layout.annotations {
+                let mut changed = false;
+                for ibox in ann.layout.inline_boxes_mut() {
+                    if ibox.kind != parley::InlineBoxKind::InFlow {
+                        continue;
+                    }
+                    let child_dom_id = NodeId::from_u64(ibox.id);
+                    let style = self.child_layout_style(&self.nodes[child_dom_id]);
+                    if style.position().is_out_of_flow() {
+                        continue;
+                    }
+                    let padding = style
+                        .padding()
+                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                    let border = style
+                        .border()
+                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                    let margin = style
+                        .margin()
+                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                    let scrollbar_size = taffy::CoreStyle::scrollbar_gutter_size(&style);
+                    drop(style);
+                    let box_inputs = self.bounded_inline_inputs(child_dom_id, child_inputs, margin, stretch_height, quirks_percent_height);
+                    let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
+                    let size = output.size;
+                    let overflow = output.scrollable_overflow_rect;
+                    self.nodes[child_dom_id].update_unrounded_layout(|layout| {
+                        layout.size = size;
+                        layout.scrollbar_size = scrollbar_size;
+                        layout.scrollable_overflow_rect = overflow;
+                        layout.location = taffy::Point::ZERO;
+                        layout.padding = padding;
+                        layout.border = border;
+                        layout.margin = margin;
+                    });
+                    let w = (margin.left + margin.right + size.width).max(0.0) * scale;
+                    let h = (margin.top + margin.bottom + size.height).max(0.0) * scale;
+                    if ibox.width != w || ibox.height != h {
+                        ibox.width = w;
+                        ibox.height = h;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    ann.layout.break_all_lines(None);
+                }
+            }
+        }
+
         // pyro: an out-of-flow box whose containing block is an inline box (a positioned span)
         // is laid out against the padding box the span's fragments bound (CSS 2.1 § 10.1 4.1),
         // moved by the span's relative offset.

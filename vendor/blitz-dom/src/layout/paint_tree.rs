@@ -308,6 +308,9 @@ impl BaseDocument {
             for fo in self.foreign_object_roots() {
                 self.build_paint_tree_impl(fo, None);
             }
+            for ann_box in self.annotation_in_flow_roots() {
+                self.build_paint_tree_impl(ann_box, None);
+            }
             debug_assert!(
                 self.paint_tree_matches_fresh_build(),
                 "the incrementally built paint tree differs from a fresh build"
@@ -323,6 +326,36 @@ impl BaseDocument {
                 sub_doc.ensure_paint_tree();
             }
         }
+    }
+
+    /// `InFlow` atomic inline boxes inside ruby annotations (`<rt>`), which are laid out
+    /// inside `inline_layout_data.annotations` rather than their inline root's `layout_children`.
+    fn annotation_in_flow_roots(&self) -> Vec<NodeId> {
+        let mut roots = Vec::new();
+        for (_, node) in self.nodes.iter() {
+            if !node.flags.is_in_document() || !node.flags.is_inline_root() {
+                continue;
+            }
+            let Some(il) = node.element_data().and_then(|el| el.inline_layout_data.as_ref()) else {
+                continue;
+            };
+            if il.annotations.is_empty() {
+                continue;
+            }
+            for ann in &il.annotations {
+                for ibox in ann.layout.inline_boxes() {
+                    if ibox.kind == parley::InlineBoxKind::InFlow {
+                        let id = NodeId::from_u64(ibox.id);
+                        if self.nodes.get(id).is_some_and(|n| n.flags.is_in_document()) {
+                            roots.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        roots.sort_unstable_by_key(|id| id.as_u64());
+        roots.dedup();
+        roots
     }
 
     /// Whether the paint tree equals one built from scratch: snapshots every
@@ -799,8 +832,10 @@ impl BaseDocument {
                 }) {
                     has_clip = true;
                 }
+                let is_spanner_sc = is_sc(id) && node.z_index() == 0 && self.is_column_spanner_of(mc, id);
                 if node.z_index() == 0
-                    && node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static)
+                    && (node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static)
+                        || is_spanner_sc)
                 {
                     has_positioned = true;
                 }
@@ -826,7 +861,9 @@ impl BaseDocument {
                     }
                 }
                 if is_sc(id) {
-                    has_sc = true;
+                    if !is_spanner_sc {
+                        has_sc = true;
+                    }
                     continue;
                 }
             }

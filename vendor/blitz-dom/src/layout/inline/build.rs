@@ -1726,20 +1726,55 @@ fn build_inline_layout_with(
                     .unwrap_or(itext.ruby_position);
                 let under = matches!(position, RubyPosition::Under | RubyPosition::AlternateUnder);
                 let (mut layout, _) = builder.build();
-                // Resolve definite inline-size on InFlow inline boxes inside `<rt>` (e.g. `<rt><div style="width: 160px"></div></rt>`).
+                // Resolve definite sizes on InFlow inline boxes inside `<rt>` (e.g. `<rt><div style="width: 160px; height: 20px"></div></rt>`).
                 if !node.data.is_element_with_tag_name(&local_name!("rtc")) {
+                    let vertical = style.writing_mode.is_vertical();
                     for ibox in layout.inline_boxes_mut() {
-                        if ibox.kind == InlineBoxKind::InFlow && ibox.width == 0.0 {
-                            if let Some(child_style) = nodes[NodeId::from_u64(ibox.id)].primary_styles() {
-                                use style::values::computed::Size;
-                                let w = match child_style.get_position().width {
-                                    Size::LengthPercentage(ref lp) => lp.0.to_length().map(|l| l.px()),
-                                    _ => None,
-                                };
-                                if let Some(w) = w {
-                                    ibox.width = w * scale;
-                                }
-                            }
+                        if ibox.kind != InlineBoxKind::InFlow {
+                            continue;
+                        }
+                        let Some(child_style) = nodes[NodeId::from_u64(ibox.id)].primary_styles() else {
+                            continue;
+                        };
+                        use style::values::computed::{Margin, Size};
+                        use style::values::generics::length::GenericMargin;
+                        let pos = child_style.get_position();
+                        let b = child_style.get_border();
+                        let p = child_style.get_padding();
+                        let m = child_style.get_margin();
+                        let border_w = |w: &style::values::computed::BorderSideWidth, s: style::values::computed::BorderStyle| {
+                            if s.none_or_hidden() { 0.0 } else { w.0.to_f32_px() }
+                        };
+                        let pad_w = |lp: &style::values::computed::LengthPercentage| lp.to_length().map_or(0.0, |l| l.px());
+                        let margin_w = |mg: &Margin| match mg {
+                            GenericMargin::LengthPercentage(lp) => lp.to_length().map_or(0.0, |l| l.px()),
+                            _ => 0.0,
+                        };
+                        let bp_h = border_w(&b.border_left_width, b.border_left_style)
+                            + border_w(&b.border_right_width, b.border_right_style)
+                            + pad_w(&p.padding_left.0)
+                            + pad_w(&p.padding_right.0);
+                        let bp_v = border_w(&b.border_top_width, b.border_top_style)
+                            + border_w(&b.border_bottom_width, b.border_bottom_style)
+                            + pad_w(&p.padding_top.0)
+                            + pad_w(&p.padding_bottom.0);
+                        let m_h = margin_w(&m.margin_left) + margin_w(&m.margin_right);
+                        let m_v = margin_w(&m.margin_top) + margin_w(&m.margin_bottom);
+                        let content_box = pos.box_sizing == style::computed_values::box_sizing::T::ContentBox;
+                        let phys_w = match pos.width {
+                            Size::LengthPercentage(ref lp) => lp.0.to_length().map(|l| l.px() + if content_box { bp_h } else { 0.0 } + m_h),
+                            _ => None,
+                        };
+                        let phys_h = match pos.height {
+                            Size::LengthPercentage(ref lp) => lp.0.to_length().map(|l| l.px() + if content_box { bp_v } else { 0.0 } + m_v),
+                            _ => None,
+                        };
+                        let (inline_len, block_len) = if vertical { (phys_h, phys_w) } else { (phys_w, phys_h) };
+                        if ibox.width == 0.0 && let Some(w) = inline_len {
+                            ibox.width = (w.max(0.0)) * scale;
+                        }
+                        if ibox.height == 0.0 && let Some(h) = block_len {
+                            ibox.height = (h.max(0.0)) * scale;
                         }
                     }
                 }
@@ -4232,6 +4267,25 @@ fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId, Op
     let mut stacked: Vec<f32> = Vec::with_capacity(built.len());
     for (index, (annotation, holder, _, base_node)) in built.iter().enumerate() {
         let mut height = annotation.layout.lines().next().map_or(0.0, |line| {
+            use parley::layout::PositionedLayoutItem;
+            let has_glyphs = line.items().any(|item| matches!(item, PositionedLayoutItem::GlyphRun(_)));
+            if !has_glyphs {
+                let mut bounds: Option<(f32, f32)> = None;
+                for item in line.items() {
+                    if let PositionedLayoutItem::InlineBox(ib) = item
+                        && ib.kind == InlineBoxKind::InFlow
+                    {
+                        let (y0, y1) = (ib.y, ib.y + ib.height);
+                        bounds = Some(match bounds {
+                            Some((a, b)) => (a.min(y0), b.max(y1)),
+                            None => (y0, y1),
+                        });
+                    }
+                }
+                if let Some((min_y, max_y)) = bounds {
+                    return (max_y - min_y).max(0.0) / scale;
+                }
+            }
             let metrics = line.metrics();
             (metrics.content_block_max_coord - metrics.content_block_min_coord) / scale
         });

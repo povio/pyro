@@ -695,6 +695,33 @@ impl LayoutPassState<'_> {
             let child = self.get_hoisted_child_id(node_id, index);
             crate::util::ensure_stack(|| self.physicalise_and_round_inner(child, wm, size, frac));
         }
+        for child in self.annotation_in_flow_children(node_id) {
+            crate::util::ensure_stack(|| self.physicalise_and_round_inner(child, wm, size, Point::ZERO));
+        }
+    }
+
+    fn annotation_in_flow_children(&self, node_id: NodeId) -> Vec<NodeId> {
+        let Some(inline_layout) = self.doc.nodes[dom_node_id(node_id)]
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+        else {
+            return Vec::new();
+        };
+        if inline_layout.annotations.is_empty() {
+            return Vec::new();
+        }
+        let mut children = Vec::new();
+        for ann in &inline_layout.annotations {
+            for ibox in ann.layout.inline_boxes() {
+                if ibox.kind == parley::InlineBoxKind::InFlow {
+                    let cid = crate::taffy_node_id(crate::NodeId::from_u64(ibox.id));
+                    if !children.contains(&cid) {
+                        children.push(cid);
+                    }
+                }
+            }
+        }
+        children
     }
 
     /// Rounds the whole tree without the skip and without writing: what the skip left in place must
@@ -740,6 +767,9 @@ impl LayoutPassState<'_> {
         for index in 0..self.hoisted_child_count(node_id) {
             let child = self.get_hoisted_child_id(node_id, index);
             crate::util::ensure_stack(|| self.assert_rounding_is_current(child, wm, unrounded.size, frac));
+        }
+        for child in self.annotation_in_flow_children(node_id) {
+            crate::util::ensure_stack(|| self.assert_rounding_is_current(child, wm, unrounded.size, Point::ZERO));
         }
     }
 }

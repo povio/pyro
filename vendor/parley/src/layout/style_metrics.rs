@@ -592,6 +592,8 @@ pub(crate) struct InlineBoxPlacement {
     pub(crate) ascent: f32,
     /// Height of the box below its baseline.
     pub(crate) descent: f32,
+    /// pyro: annotation room over and under the parent span (`StyleMetrics::annotation`).
+    pub(crate) annotation: [f32; 2],
 }
 
 /// Resolve the parent-relative alignment of `inline_box` against the span box of the style
@@ -642,6 +644,7 @@ pub(crate) fn inline_box_placement(
         },
         ascent,
         descent,
+        annotation: parent.annotation,
     }
 }
 

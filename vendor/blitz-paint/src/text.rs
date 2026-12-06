@@ -2614,6 +2614,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
     brush_override: Option<Color>,
     cut: Option<TextCut>,
     first_line: Option<(NodeId, NodeId)>,
+    mut paint_inline_box: Option<&mut dyn FnMut(&mut S, NodeId, Affine)>,
 ) {
     // Glyphs snap to quarter pixels as the text's do (`stroke_text`).
     let snap = !recording && vertical.is_none();
@@ -2769,7 +2770,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                     PositionedLayoutItem::InlineBox(ibox)
                         if ibox.id == annotation.node_id.as_u64() && ibox.kind == parley::InlineBoxKind::SpanStart =>
                     {
-                        Some((f64::from(ibox.x), f64::from(ibox.x + ibox.width)))
+                        Some(((f64::from(ibox.x), f64::from(ibox.x + ibox.width)), default_content))
                     }
                     _ => None,
                 }).or_else(|| {
@@ -2779,13 +2780,16 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                             if ibox.kind == parley::InlineBoxKind::InFlow
                                 && doc.get_node(NodeId::from_u64(ibox.id)).and_then(|n| n.parent) == Some(rp) =>
                         {
-                            Some((f64::from(ibox.x), f64::from(ibox.x + ibox.width)))
+                            Some((
+                                (f64::from(ibox.x), f64::from(ibox.x + ibox.width)),
+                                (f64::from(ibox.y), f64::from(ibox.y + ibox.height)),
+                            ))
                         }
                         _ => None,
                     })
                 });
-                let Some(extent) = found_box else { continue };
-                RubyBase { first: base.start, extent, content: default_content }
+                let Some((extent, content)) = found_box else { continue };
+                RubyBase { first: base.start, extent, content }
             }
             None => continue,
         };
@@ -2825,7 +2829,21 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
             let style = doc.first_line_style(root_id, fl_id, annotation.node_id, &mut fl_cache)?;
             Some(decoration_entry_of(annotation.node_id, &style).fill_color)
         });
-        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, fl_color, doc, transform, scale, snap, fit, atom_slice);
+        let edge = draw_annotation(
+            scene,
+            annotation,
+            ruby_base.extent,
+            content,
+            fl_color,
+            doc,
+            transform,
+            scale,
+            snap,
+            fit,
+            atom_slice,
+            vertical,
+            &mut paint_inline_box,
+        );
         drawn.push(Drawn { under: annotation.under, extent: ruby_base.extent, edge });
     }
     let ruby_drawn = drawn.len();
@@ -2833,7 +2851,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
         let annotation = &annotations[index];
         let color = brush_override.unwrap_or_else(|| emphasis_color(doc, annotation.node_id));
         let content = outside(&drawn[..ruby_drawn], annotation.under, extent, content);
-        draw_annotation(scene, annotation, extent, content, Some(color), doc, transform, scale, snap, fit, None);
+        draw_annotation(scene, annotation, extent, content, Some(color), doc, transform, scale, snap, fit, None, vertical, &mut None);
     }
 }
 
@@ -2891,18 +2909,45 @@ fn draw_annotation<S: PaintScene>(
     snap: bool,
     fit: f64,
     atom_slice: Option<(usize, usize)>,
+    vertical: Option<VerticalLine>,
+    paint_inline_box: &mut Option<&mut dyn FnMut(&mut S, NodeId, Affine)>,
 ) -> f64 {
     let Some(line) = annotation.layout.lines().next() else {
         return if annotation.under { content.1 } else { content.0 };
     };
-    if !line.items().any(|item| matches!(item, PositionedLayoutItem::GlyphRun(_))) {
+    let has_glyphs = line.items().any(|item| matches!(item, PositionedLayoutItem::GlyphRun(_)));
+    let has_in_flow_box = line
+        .items()
+        .any(|item| matches!(item, PositionedLayoutItem::InlineBox(ib) if ib.kind == parley::InlineBoxKind::InFlow));
+    if !has_glyphs && !has_in_flow_box {
         return if annotation.under { content.1 } else { content.0 };
     }
     // pyro: on a line `text-fit` scales, the annotation scales with the text it is over.
     let metrics = line.metrics();
     let baseline = f64::from(metrics.baseline) * fit;
-    let (content_min, content_max) =
-        (f64::from(metrics.content_block_min_coord) * fit, f64::from(metrics.content_block_max_coord) * fit);
+    let (content_min, content_max) = if !has_glyphs {
+        let mut bounds: Option<(f32, f32)> = None;
+        for item in line.items() {
+            if let PositionedLayoutItem::InlineBox(ib) = item
+                && ib.kind == parley::InlineBoxKind::InFlow
+            {
+                let (y0, y1) = (ib.y, ib.y + ib.height);
+                bounds = Some(match bounds {
+                    Some((a, b)) => (a.min(y0), b.max(y1)),
+                    None => (y0, y1),
+                });
+            }
+        }
+        match bounds {
+            Some((min_y, max_y)) => (f64::from(min_y) * fit, f64::from(max_y) * fit),
+            None => (
+                f64::from(metrics.content_block_min_coord) * fit,
+                f64::from(metrics.content_block_max_coord) * fit,
+            ),
+        }
+    } else {
+        (f64::from(metrics.content_block_min_coord) * fit, f64::from(metrics.content_block_max_coord) * fit)
+    };
     let (rt_top_inset, rt_bottom_inset, rt_inline_start, rt_inline_end) = if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
         doc.get_node(annotation.node_id)
             .and_then(|node| node.primary_styles())
@@ -3042,8 +3087,38 @@ fn draw_annotation<S: PaintScene>(
         let ws_step = if fit > 0.0 { (extra_ws / fit) as f32 } else { 0.0 };
         let mut atom_idx = 0usize;
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                continue;
+            let glyph_run = match item {
+                PositionedLayoutItem::GlyphRun(glyph_run) => glyph_run,
+                PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow => {
+                    if let Some(paint_box) = paint_inline_box.as_mut() {
+                        let box_id = NodeId::from_u64(ibox.id);
+                        let margin = doc
+                            .get_node(box_id)
+                            .map(|node| node.unrounded_layout().margin)
+                            .unwrap_or_default();
+                        let box_x = f64::from(ibox.x) + f64::from(margin.left) * scale;
+                        let box_y = f64::from(ibox.y) + f64::from(margin.top) * scale;
+                        let box_xform = match vertical {
+                            Some(v) => {
+                                let box_inline = f64::from(ibox.width) - f64::from(margin.left + margin.right) * scale;
+                                let box_block = f64::from(ibox.height) - f64::from(margin.top + margin.bottom) * scale;
+                                if v.counterclockwise {
+                                    transform
+                                        * Affine::translate((box_x + box_inline, box_y))
+                                        * Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])
+                                } else {
+                                    transform
+                                        * Affine::translate((box_x, box_y + box_block))
+                                        * Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, 0.0])
+                                }
+                            }
+                            None => transform * Affine::translate((box_x, box_y)),
+                        };
+                        paint_box(scene, box_id, box_xform);
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             let run_atoms = glyph_run.atom_spaces().count();
             let brush_opacity = if glyph_run.style().brush.id == annotation.node_id {

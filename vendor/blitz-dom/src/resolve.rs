@@ -3029,6 +3029,35 @@ impl BaseDocument {
                 }
             }
 
+            // InFlow atomic inline boxes inside ruby annotations (`<rt>`) are laid out inside
+            // `inline_layout_data.annotations` rather than `node`'s own `layout_children`.
+            let ann_boxes: Vec<NodeId> = doc.nodes[node_id]
+                .element_data()
+                .and_then(|el| el.inline_layout_data.as_ref())
+                .filter(|il| !il.annotations.is_empty())
+                .map(|il| {
+                    let mut ids = Vec::new();
+                    for ann in &il.annotations {
+                        for ibox in ann.layout.inline_boxes() {
+                            if ibox.kind == parley::InlineBoxKind::InFlow {
+                                let cid = NodeId::from_u64(ibox.id);
+                                if !ids.contains(&cid) {
+                                    ids.push(cid);
+                                }
+                            }
+                        }
+                    }
+                    ids
+                })
+                .unwrap_or_default();
+            for child_id in ann_boxes {
+                crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
+                doc.nodes[child_id].layout_parent.set(Some(node_id));
+                if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+                    data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                }
+            }
+
             doc.nodes[node_id].set_damage(damage);
         }
     }
