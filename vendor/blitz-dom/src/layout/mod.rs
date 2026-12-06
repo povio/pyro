@@ -1721,9 +1721,11 @@ impl LayoutPassState<'_> {
                 (_, false, false) if rtl => free,
                 (_, false, false) => 0.0,
             };
+            let box_end = border.top.max(legend_outer_h);
+            let ideal_y = (border.top - legend_out.size.height) / 2.0;
             let location = taffy::Point {
                 x: border.left + padding.left + ml + start_offset,
-                y: ((border.top - legend_outer_h) / 2.0).max(0.0) + mt,
+                y: ideal_y.clamp(mt, box_end - legend_out.size.height - mb),
             };
             self.set_unrounded_layout(
                 legend_taffy_id,

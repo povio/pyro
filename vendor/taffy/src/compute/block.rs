@@ -1318,9 +1318,11 @@ fn compute_inner(
             (false, false) => 0.0,
             },
         };
+        let box_end = resolved_border.top.max(outer_height);
+        let ideal_y = (resolved_border.top - output.size.height) / 2.0;
         let location = Point {
             x: resolved_border.left + resolved_padding.left + margin_left + start_offset,
-            y: ((resolved_border.top - outer_height) / 2.0).max(0.0) + margin_top,
+            y: ideal_y.clamp(margin_top, box_end - output.size.height - margin_bottom),
         };
         legend.final_layout = Some(Layout {
             order: legend.order,
