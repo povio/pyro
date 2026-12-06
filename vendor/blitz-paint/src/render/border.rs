@@ -497,21 +497,43 @@ impl ElementCx<'_, '_> {
         }
         // pyro: a fieldset's border is not drawn behind its rendered legend's border box (HTML
         // § 15.3.13; Chromium).
-        if let Some((x0, y0, x1, y1)) = self.context.fieldset_legend_gap(self.node.id).filter(|(x0, _, x1, _)| x1 > x0) {
+        if let Some((x0, y0, x1, y1)) = self.context.fieldset_legend_gap(self.node.id) {
+            use style::logical_geometry::PhysicalSide;
             let bb = self.frame.border_box;
-            let top = bb.y0;
-            let band = self.frame.border_width.y0.max(1.0);
-            let mut clip = kurbo::BezPath::new();
-            let whole = bb.inflate(bb.width().max(bb.height()) + 1.0, bb.width().max(bb.height()) + 1.0);
-            clip.extend(kurbo::Shape::path_elements(&whole, 0.1));
-            let gap_y0 = (top - 1.0).min(y0 as f64 * self.scale);
-            let gap_y1 = (top + band).max(y1 as f64 * self.scale);
-            let gap = kurbo::Rect::new(x0 as f64 * self.scale, gap_y0, x1 as f64 * self.scale, gap_y1);
-            clip.extend(kurbo::Shape::path_elements(&gap, 0.1));
-            scene.push_clip_layer(peniko::Fill::EvenOdd, self.transform, &clip);
-            self.draw_border_unclipped(scene);
-            scene.pop_layer();
-            return;
+            let gap = match self.style.writing_mode.block_start_physical_side() {
+                PhysicalSide::Top | PhysicalSide::Bottom if x1 > x0 => {
+                    let top = bb.y0;
+                    let band = self.frame.border_width.y0.max(1.0);
+                    let gap_y0 = (top - 1.0).min(y0 as f64 * self.scale);
+                    let gap_y1 = (top + band).max(y1 as f64 * self.scale);
+                    Some(kurbo::Rect::new(x0 as f64 * self.scale, gap_y0, x1 as f64 * self.scale, gap_y1))
+                }
+                PhysicalSide::Left if y1 > y0 => {
+                    let left = bb.x0;
+                    let band = self.frame.border_width.x0.max(1.0);
+                    let gap_x0 = (left - 1.0).min(x0 as f64 * self.scale);
+                    let gap_x1 = (left + band).max(x1 as f64 * self.scale);
+                    Some(kurbo::Rect::new(gap_x0, y0 as f64 * self.scale, gap_x1, y1 as f64 * self.scale))
+                }
+                PhysicalSide::Right if y1 > y0 => {
+                    let right = bb.x1;
+                    let band = self.frame.border_width.x1.max(1.0);
+                    let gap_x0 = (right - band).min(x0 as f64 * self.scale);
+                    let gap_x1 = (right + 1.0).max(x1 as f64 * self.scale);
+                    Some(kurbo::Rect::new(gap_x0, y0 as f64 * self.scale, gap_x1, y1 as f64 * self.scale))
+                }
+                _ => None,
+            };
+            if let Some(gap) = gap {
+                let mut clip = kurbo::BezPath::new();
+                let whole = bb.inflate(bb.width().max(bb.height()) + 1.0, bb.width().max(bb.height()) + 1.0);
+                clip.extend(kurbo::Shape::path_elements(&whole, 0.1));
+                clip.extend(kurbo::Shape::path_elements(&gap, 0.1));
+                scene.push_clip_layer(peniko::Fill::EvenOdd, self.transform, &clip);
+                self.draw_border_unclipped(scene);
+                scene.pop_layer();
+                return;
+            }
         }
         self.draw_border_unclipped(scene);
     }

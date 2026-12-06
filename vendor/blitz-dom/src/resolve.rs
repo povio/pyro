@@ -2478,11 +2478,16 @@ impl BaseDocument {
         // pyro: a single-line `<input>` does not scroll in the block direction, so block-end
         // padding inflation must not cause block-axis overflow (WPT css-overflow
         // `scrollable-overflow-padding-input`, cssom-view `client-scroll-props-input`).
+        // A `<textarea>` lays text into its `padding-inline-end` without inflating inline-axis
+        // scrollable overflow past it (HTML § 15.5.14; WPT
+        // `textarea-padding-iend-overlaps-content-001.tentative`).
         let vertical = self.nodes[node_id].vertical_block_axis().is_some();
+        let no_end_x = (single_line_input && vertical) || (textarea.is_some() && !vertical);
+        let no_end_y = (single_line_input && !vertical) || (textarea.is_some() && vertical);
         let (end_x, end_y) = if scrolls {
             (
-                if single_line_input && vertical { 0.0 } else { l.padding.right as f64 * scale },
-                if single_line_input && !vertical { 0.0 } else { l.padding.bottom as f64 * scale },
+                if no_end_x { 0.0 } else { l.padding.right as f64 * scale },
+                if no_end_y { 0.0 } else { l.padding.bottom as f64 * scale },
             )
         } else {
             (0.0, 0.0)
@@ -2505,8 +2510,8 @@ impl BaseDocument {
                 // pyro: `sideways-lr` lines run up from the content box's bottom, their end padding
                 // (a scroll container's) the top one.
                 if stylo_taffy::WritingModeExt::line_left_is_bottom(self.nodes[node_id].layout_data().writing_mode) {
+                    let end_top = if scrolls && textarea.is_none() { l.padding.top as f64 * scale } else { 0.0 };
                     let bottom = (l.size.height - l.border.bottom - l.padding.bottom - g.bottom) as f64 * scale;
-                    let end_top = if scrolls { l.padding.top as f64 * scale } else { 0.0 };
                     return Some((Rect::new(b0, bottom - width - end_top, b1, bottom - start), width > 0.0 || height > 0.0));
                 }
                 Rect::new(b0, top + start, b1, top + width + end_y)

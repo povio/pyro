@@ -232,6 +232,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// pyro: while painting a continuation fragment of a `box-decoration-break: clone` fieldset,
     /// suppress the legend's border shift and border gap (the legend only appears in fragment 1).
     pub(crate) suppress_fieldset_legend: std::cell::Cell<bool>,
+    /// pyro: fieldset node id whose rendered legend (and positioned descendants inside it) are
+    /// painted outside the fieldset's anonymous content clip/scroll, so `draw_paint_child` skips
+    /// them inside `content_layer`.
+    pub(crate) skip_fieldset_legend: std::cell::Cell<Option<NodeId>>,
     /// pyro: while a multi-column container paints a spanner's row: the container, whose boxes
     /// that carry the spanner do not paint their own box there (the row is no part of them).
     pub(crate) spanner_row_container: std::cell::Cell<Option<NodeId>>,
@@ -429,6 +433,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             post_frag_clip: RefCell::new(Vec::new()),
             cloned_box_painted: RefCell::new(Vec::new()),
             suppress_fieldset_legend: std::cell::Cell::new(false),
+            skip_fieldset_legend: std::cell::Cell::new(None),
             spanner_row_container: std::cell::Cell::new(None),
             spanner_row_spanner: std::cell::Cell::new(None),
             spanner_row_except: std::cell::Cell::new(None),
@@ -2369,6 +2374,36 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if !hidden {
             cx.stroke_devtools(scene);
         }
+        let (legend_pre, legend_post) = if node.data.is_element_with_tag_name(&local_name!("fieldset"))
+            && (should_clip || *node.scroll_offset() != blitz_dom::Point::ZERO)
+            && self.dom.fieldset_rendered_legend(node.id).is_some()
+        {
+            let mut pre = Vec::new();
+            let mut post = Vec::new();
+            let tree = self.dom.tree();
+            if let Some(children) = &*node.paint_children.borrow() {
+                for &cid in children {
+                    if self.is_in_fieldset_rendered_legend(node.id, cid)
+                        && !cx.skips_positioned(cid)
+                        && !cx.multicol_skips(cid)
+                        && !self.dom.is_in_top_layer(cid)
+                    {
+                        if cx.paint_level(&tree[cid]) == 0 {
+                            pre.push(cid);
+                        } else {
+                            post.push(cid);
+                        }
+                    }
+                }
+            }
+            (pre, post)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_external_legend = !legend_pre.is_empty() || !legend_post.is_empty();
+        for &cid in &legend_pre {
+            cx.draw_paint_child(scene, cid, cx.transform, clip_rect);
+        }
         for _ in 0..post_frag_own_clips.len() { scene.pop_layer(); }
         if wrapper_clip.is_some() { scene.pop_layer(); }
         if handed.is_some() {
@@ -2446,6 +2481,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
             None,
         );
+        let outer_skip_legend = self
+            .skip_fieldset_legend
+            .replace(has_external_legend.then_some(node.id));
         // pyro: a clipping box (`overflow: clip`) of a container's run of columns, painted whole in
         // each column it is in, clips its content to that column's range too: what lies above
         // the column's start belongs to the box's earlier fragment and is not shown (css-break-3
@@ -2654,6 +2692,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene.pop_layer();
         }
         self.layer_manager.maybe_pop_layer(scene, content_layer);
+        self.skip_fieldset_legend.set(outer_skip_legend);
         self.clip_escapes_of.set(outer_escapes);
         self.positioned_after_outline_of.set(outer_defers);
         self.neg_z_outside_clip_of.set(outer_neg);
@@ -2661,6 +2700,28 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // pyro: the deferred positioned children (below) are drawn each in the clip already.
         if let Some(outer) = outer_handed_clips {
             *self.handed_clips.borrow_mut() = outer;
+        }
+        if !legend_post.is_empty() {
+            if let Some((_, device_clip)) = &handed {
+                let pushed = self.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    BlendMode::default(),
+                    1.0,
+                    Affine::IDENTITY,
+                    device_clip,
+                    None,
+                    None,
+                );
+                for &cid in &legend_post {
+                    cx.draw_paint_child(scene, cid, cx.transform, clip_rect);
+                }
+                self.layer_manager.maybe_pop_layer(scene, pushed);
+            } else {
+                for &cid in &legend_post {
+                    cx.draw_paint_child(scene, cid, cx.transform, clip_rect);
+                }
+            }
         }
         // pyro: the borders of a collapsed table with positioned parts, after its last positioned
         // cell (`table_borders_deferred`).
@@ -3425,32 +3486,86 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .then_some(span)
     }
 
-    /// pyro: how far below a fieldset's border box top its block-start border is drawn: centred on
-    /// its rendered legend's border box, clamped to `[0, extra]` where `extra` is how far the
-    /// legend's margin box extends past the border (HTML § 15.3.13).
-    fn fieldset_border_shift(&self, fieldset: NodeId, layout: &Layout) -> Option<f32> {
+    /// pyro: block-start physical side, border shift, and extra anonymous-content inset past the
+    /// block-start border for a fieldset's rendered legend (HTML § 15.3.13; Chromium).
+    pub(crate) fn fieldset_legend_metrics(
+        &self,
+        fieldset: NodeId,
+        layout: &Layout,
+        wm: style::logical_geometry::WritingMode,
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32, f32)> {
+        use style::logical_geometry::PhysicalSide;
+        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
+        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
+        let side = wm.block_start_physical_side();
+        let (outer, border_start, ideal) = match side {
+            PhysicalSide::Top | PhysicalSide::Bottom => {
+                let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
+                let ideal = legend.location.y + (legend.size.height - layout.border.top) / 2.0;
+                (outer, layout.border.top, ideal)
+            }
+            PhysicalSide::Left => {
+                let outer = legend.size.width + legend.margin.left + legend.margin.right;
+                let ideal = legend.location.x + (legend.size.width - layout.border.left) / 2.0;
+                (outer, layout.border.left, ideal)
+            }
+            PhysicalSide::Right => {
+                let outer = legend.size.width + legend.margin.left + legend.margin.right;
+                let ideal = (layout.size.width - (legend.location.x + legend.size.width))
+                    + (legend.size.width - layout.border.right) / 2.0;
+                (outer, layout.border.right, ideal)
+            }
+        };
+        let extra = (outer - border_start).max(0.0);
+        let shift = ideal.clamp(0.0, extra).round();
+        Some((side, shift, extra))
+    }
+
+    /// pyro: how far inward from a fieldset's block-start edge its border is drawn: centred on its
+    /// rendered legend's border box, clamped to `[0, extra]` (HTML § 15.3.13).
+    fn fieldset_border_shift(
+        &self,
+        fieldset: NodeId,
+        layout: &Layout,
+        wm: style::logical_geometry::WritingMode,
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32)> {
         if self.suppress_fieldset_legend.get() {
             return None;
         }
-        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
-        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
-        let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
-        let extra = (outer - layout.border.top).max(0.0);
-        let ideal = legend.location.y + (legend.size.height - layout.border.top) / 2.0;
-        Some(ideal.clamp(0.0, extra).round())
+        let (side, shift, _) = self.fieldset_legend_metrics(fieldset, layout, wm)?;
+        Some((side, shift))
     }
 
-    /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),
-    /// which the fieldset's overflow clip does not cut.
-    pub(crate) fn fieldset_legend_rect(&self, fieldset: NodeId) -> Option<kurbo::Rect> {
-        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
-        let layout = self.dom.as_ref().get_node(legend)?.final_layout();
-        Some(kurbo::Rect::new(
-            layout.location.x as f64,
-            layout.location.y as f64,
-            (layout.location.x + layout.size.width) as f64,
-            (layout.location.y + layout.size.height) as f64,
-        ))
+    /// pyro: how far a fieldset's rendered legend pushes its anonymous content box inward past its
+    /// block-start border (HTML § 15.3.13).
+    pub(crate) fn fieldset_content_extra(
+        &self,
+        fieldset: NodeId,
+        layout: &Layout,
+        wm: style::logical_geometry::WritingMode,
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32)> {
+        let (side, _, extra) = self.fieldset_legend_metrics(fieldset, layout, wm)?;
+        (extra > 0.0).then_some((side, extra))
+    }
+
+    /// pyro: whether `target` is `fieldset`'s rendered legend or a descendant inside it (by layout
+    /// parent), so `fieldset`'s overflow clip leaves it unclipped.
+    pub(crate) fn is_in_fieldset_rendered_legend(&self, fieldset: NodeId, target: NodeId) -> bool {
+        let Some(legend_id) = self.dom.as_ref().fieldset_rendered_legend(fieldset) else {
+            return false;
+        };
+        let tree = self.dom.as_ref().tree();
+        let mut cur = Some(target);
+        while let Some(id) = cur {
+            if id == legend_id {
+                return true;
+            }
+            if id == fieldset {
+                return false;
+            }
+            cur = tree.get(id).and_then(|n| n.layout_parent.get());
+        }
+        false
     }
 
     /// pyro: the part of a fieldset's block-start border its rendered legend leaves out, its
@@ -3610,14 +3725,30 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             },
             // pyro: a fieldset paints its box from its block-start border, which is centred on its
             // rendered legend when that is taller (HTML § 15.3.13, as Chromium).
-            _ => match self.fieldset_border_shift(node.id, &layout) {
-                Some(shift) if shift > 0.0 => {
+            _ => match self.fieldset_border_shift(node.id, &layout, style.writing_mode) {
+                Some((side, shift)) if shift > 0.0 => {
+                    use style::logical_geometry::PhysicalSide;
                     let mut shifted = layout;
-                    let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
-                    shifted.size.height = (layout.size.height - shift).max(min_h);
+                    let delta = match side {
+                        PhysicalSide::Top | PhysicalSide::Bottom => {
+                            let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
+                            shifted.size.height = (layout.size.height - shift).max(min_h);
+                            Vec2::new(0.0, shift as f64 * scale)
+                        }
+                        PhysicalSide::Left => {
+                            let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
+                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            Vec2::new(shift as f64 * scale, 0.0)
+                        }
+                        PhysicalSide::Right => {
+                            let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
+                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            Vec2::ZERO
+                        }
+                    };
                     let frame = create_css_rect(&style, &shifted, scale);
                     CssBox::new(
-                        frame.border_box + Vec2::new(0.0, shift as f64 * scale),
+                        frame.border_box + delta,
                         frame.border_width,
                         frame.padding_width,
                         frame.outline_width,
@@ -4702,12 +4833,24 @@ impl ElementCx<'_, '_> {
         let s = self.scale;
         let g = bars.gutters;
         let (b, size) = (layout.border, layout.size);
-        // The padding box, CSS px from the border box origin.
-        let (px0, py0) = (b.left as f64, b.top as f64);
-        let (px1, py1) = ((size.width - b.right) as f64, (size.height - b.bottom) as f64);
+        let (extra_left, extra_right, extra_top) = {
+            use style::logical_geometry::PhysicalSide;
+            match self
+                .context
+                .fieldset_content_extra(self.node.id, layout, self.style.writing_mode)
+            {
+                Some((PhysicalSide::Top, extra)) => (0.0f32, 0.0f32, extra),
+                Some((PhysicalSide::Left, extra)) => (extra, 0.0, 0.0),
+                Some((PhysicalSide::Right, extra)) => (0.0, extra, 0.0),
+                _ => (0.0, 0.0, 0.0),
+            }
+        };
+        // The padding box (or anonymous fieldset content scrollport), CSS px from border box origin.
+        let (px0, py0) = ((b.left + extra_left) as f64, (b.top + extra_top) as f64);
+        let (px1, py1) = ((size.width - b.right - extra_right) as f64, (size.height - b.bottom) as f64);
         let client = (
-            (self.node.client_width() as f64).max(0.0),
-            (self.node.client_height() as f64).max(0.0),
+            ((self.node.client_width() - extra_left - extra_right) as f64).max(0.0),
+            ((self.node.client_height() - extra_top) as f64).max(0.0),
         );
         // The content's extent as the DOM reports it (`scrollWidth`/`scrollHeight`): the resolved
         // scrollable overflow from the scrollport's start (non-reversed axes).
@@ -7809,16 +7952,20 @@ impl ElementCx<'_, '_> {
             .unwrap_or_default();
         let layers = &self.context.layer_manager;
         for id in positioned {
-            let clipped = should_clip && !self.escapes_own_clip(id);
+            let is_legend = self.context.dom.as_ref().fieldset_rendered_legend(self.node.id) == Some(id);
+            let clipped = should_clip && !(is_legend && self.clip_owner() == self.node.id) && !self.escapes_own_clip(id);
+            let child_transform = if is_legend { self.transform } else { transform };
             layers.maybe_with_layer(scene, clipped, BlendMode::default(), 1.0, self.transform, clip, None, None, |scene| {
-                self.draw_paint_child(scene, id, transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
+                self.draw_paint_child(scene, id, child_transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
             });
         }
         if let Some(sc) = &self.node.stacking_context {
             for child in sc.pos_z_hoisted_children() {
-                let clipped = should_clip && !self.escapes_own_clip(child.node_id);
+                let is_legend = self.context.is_in_fieldset_rendered_legend(self.node.id, child.node_id);
+                let clipped = should_clip && !(is_legend && self.clip_owner() == self.node.id) && !self.escapes_own_clip(child.node_id);
+                let child_transform = if is_legend { self.transform } else { transform };
                 layers.maybe_with_layer(scene, clipped, BlendMode::default(), 1.0, self.transform, clip, None, None, |scene| {
-                    self.draw_hoisted_children(scene, std::iter::once(child), transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
+                    self.draw_hoisted_children(scene, std::iter::once(child), child_transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
                 });
             }
         }
@@ -8091,6 +8238,11 @@ impl ElementCx<'_, '_> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
+        if self.context.skip_fieldset_legend.get() == Some(self.node.id)
+            && self.context.is_in_fieldset_rendered_legend(self.node.id, child_id)
+        {
+            return;
+        }
         // pyro: this element clips its children each (`BlitzDomPainter::handed_clips`): the child
         // that takes its clip over gets it, the others are drawn in it.
         let per_child = self
@@ -8635,6 +8787,7 @@ impl ElementCx<'_, '_> {
     /// all in-flow boxes (a float or positioned box needs its layer).
     fn scroller_in_phases(&self, child: &Node) -> bool {
         child.scroller_paints_in_ancestor_phases()
+            && self.context.dom.as_ref().fieldset_rendered_legend(child.id).is_none()
             && child.paint_children.borrow().as_ref().is_some_and(|children| {
                 let tree = self.context.dom.as_ref().tree();
                 children.iter().all(|&id| self.paint_level(&tree[id]) == 0)
@@ -8895,22 +9048,19 @@ impl ElementCx<'_, '_> {
             between.1 += location.y - scroll.y as f32;
             if let Some(styles) = node.primary_styles().filter(|_| node.element_data().is_some())
                 && self.context.should_clip_node(node, &styles)
+                && !self.context.is_in_fieldset_rendered_legend(id, hoisted_child.node_id)
             {
                 let origin = Vec2::new(
                     f64::from(position.x - between.0 + location.x) * self.scale,
                     f64::from(position.y - between.1 + location.y) * self.scale,
                 );
                 let frame = create_css_rect(&styles, node.final_layout(), self.scale);
-                let mut clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some_and(|t| !t.is_multiline)) {
+                let clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some_and(|t| !t.is_multiline)) {
                     frame.text_input_clip_path()
                 } else {
-                    box_shadow::overflow_clip_path(&frame, &styles, self.scale)
+                    let clip_frame = box_shadow::fieldset_anonymous_clip_frame(self.context, node, &frame, &styles, self.scale);
+                    box_shadow::overflow_clip_path(clip_frame.as_ref().unwrap_or(&frame), &styles, self.scale)
                 };
-                // pyro: a fieldset's clip leaves its rendered legend out (`overflow_clip_path`).
-                if let Some(legend) = self.context.fieldset_legend_rect(id) {
-                    use kurbo::Shape as _;
-                    clip.extend(legend.scale_from_origin(self.scale).path_elements(0.1));
-                }
                 clips.push((id, parent_style_transform.pre_translate(origin), clip));
             }
             current = node.containing_block().or_else(|| node.layout_parent.get());
