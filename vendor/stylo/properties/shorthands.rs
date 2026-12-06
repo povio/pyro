@@ -330,10 +330,13 @@ pub mod corner {
     use crate::values::specified::{BorderCornerRadius, CornerShape};
     use crate::Zero;
 
-    fn parse_corner_spec(
+    pub(super) fn parse_corner_spec(
         context: &ParserContext,
         input: &mut Parser,
     ) -> Result<(BorderCornerRadius, CornerShape), ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
+            return Ok((BorderCornerRadius::zero(), CornerShape::round()));
+        }
         let mut radius = None;
         let mut shape = None;
         loop {
@@ -351,7 +354,7 @@ pub mod corner {
             }
             break;
         }
-        if radius.is_none() && shape.is_none() {
+        if radius.is_none() || shape.is_none() {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
         Ok((
@@ -360,7 +363,33 @@ pub mod corner {
         ))
     }
 
-    /// Parses 1-4 `/`-separated corner specifications (`<border-radius> || <corner-shape>`).
+    pub(super) fn corners_equal(
+        a: (&BorderCornerRadius, &CornerShape),
+        b: (&BorderCornerRadius, &CornerShape),
+    ) -> bool {
+        if a.0.is_zero() && a.1.is_round() && b.0.is_zero() && b.1.is_round() {
+            return true;
+        }
+        a.0 == b.0 && (a.1 == b.1 || (a.1.is_round() && b.1.is_round()))
+    }
+
+    pub(super) fn write_corner_spec<W>(
+        dest: &mut CssWriter<W>,
+        r: &BorderCornerRadius,
+        s: &CornerShape,
+    ) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        if r.is_zero() && s.is_round() {
+            return dest.write_str("normal");
+        }
+        r.to_css(dest)?;
+        dest.write_char(' ')?;
+        s.to_css(dest)
+    }
+
+    /// Parses 1-4 `/`-separated corner specifications (`normal | <border-radius> || <corner-shape>`).
     pub fn parse_value(
         context: &ParserContext,
         input: &mut Parser,
@@ -416,38 +445,121 @@ pub mod corner {
         where
             W: fmt::Write,
         {
-            let write_spec = |dest: &mut CssWriter<W>,
-                              r: &BorderCornerRadius,
-                              s: &CornerShape|
-             -> fmt::Result {
-                r.to_css(dest)?;
-                dest.write_char(' ')?;
-                s.to_css(dest)
-            };
             let tl = (self.border_top_left_radius, self.corner_top_left_shape);
             let tr = (self.border_top_right_radius, self.corner_top_right_shape);
             let br = (self.border_bottom_right_radius, self.corner_bottom_right_shape);
             let bl = (self.border_bottom_left_radius, self.corner_bottom_left_shape);
 
-            write_spec(dest, tl.0, tl.1)?;
-            if tr == tl && br == tl && bl == tl {
+            write_corner_spec(dest, tl.0, tl.1)?;
+            if corners_equal(tr, tl) && corners_equal(br, tl) && corners_equal(bl, tl) {
                 return Ok(());
             }
             dest.write_str(" / ")?;
-            write_spec(dest, tr.0, tr.1)?;
-            if br == tl && bl == tr {
+            write_corner_spec(dest, tr.0, tr.1)?;
+            if corners_equal(br, tl) && corners_equal(bl, tr) {
                 return Ok(());
             }
             dest.write_str(" / ")?;
-            write_spec(dest, br.0, br.1)?;
-            if bl == tr {
+            write_corner_spec(dest, br.0, br.1)?;
+            if corners_equal(bl, tr) {
                 return Ok(());
             }
             dest.write_str(" / ")?;
-            write_spec(dest, bl.0, bl.1)
+            write_corner_spec(dest, bl.0, bl.1)
         }
     }
 }
+
+macro_rules! single_corner_shorthand {
+    ($mod_name:ident, $radius:ident, $shape:ident) => {
+        pub mod $mod_name {
+            pub use crate::properties::generated::shorthands::$mod_name::*;
+
+            use super::*;
+
+            pub fn parse_value(
+                context: &ParserContext,
+                input: &mut Parser,
+            ) -> Result<Longhands, ParseError> {
+                let (r, s) = corner::parse_corner_spec(context, input)?;
+                Ok(expanded! {
+                    $radius: r,
+                    $shape: s,
+                })
+            }
+
+            impl<'a> ToCss for LonghandsToSerialize<'a> {
+                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+                where
+                    W: fmt::Write,
+                {
+                    corner::write_corner_spec(dest, self.$radius, self.$shape)
+                }
+            }
+        }
+    };
+}
+
+macro_rules! two_corner_shorthand {
+    ($mod_name:ident, $r1:ident, $r2:ident, $s1:ident, $s2:ident) => {
+        pub mod $mod_name {
+            pub use crate::properties::generated::shorthands::$mod_name::*;
+
+            use super::*;
+
+            pub fn parse_value(
+                context: &ParserContext,
+                input: &mut Parser,
+            ) -> Result<Longhands, ParseError> {
+                let first = corner::parse_corner_spec(context, input)?;
+                let second = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+                    corner::parse_corner_spec(context, input)?
+                } else {
+                    first.clone()
+                };
+                Ok(expanded! {
+                    $r1: first.0,
+                    $r2: second.0,
+                    $s1: first.1,
+                    $s2: second.1,
+                })
+            }
+
+            impl<'a> ToCss for LonghandsToSerialize<'a> {
+                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+                where
+                    W: fmt::Write,
+                {
+                    let first = (self.$r1, self.$s1);
+                    let second = (self.$r2, self.$s2);
+                    corner::write_corner_spec(dest, first.0, first.1)?;
+                    if !corner::corners_equal(second, first) {
+                        dest.write_str(" / ")?;
+                        corner::write_corner_spec(dest, second.0, second.1)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+    };
+}
+
+single_corner_shorthand!(corner_top_left, border_top_left_radius, corner_top_left_shape);
+single_corner_shorthand!(corner_top_right, border_top_right_radius, corner_top_right_shape);
+single_corner_shorthand!(corner_bottom_right, border_bottom_right_radius, corner_bottom_right_shape);
+single_corner_shorthand!(corner_bottom_left, border_bottom_left_radius, corner_bottom_left_shape);
+single_corner_shorthand!(corner_start_start, border_start_start_radius, corner_start_start_shape);
+single_corner_shorthand!(corner_start_end, border_start_end_radius, corner_start_end_shape);
+single_corner_shorthand!(corner_end_start, border_end_start_radius, corner_end_start_shape);
+single_corner_shorthand!(corner_end_end, border_end_end_radius, corner_end_end_shape);
+two_corner_shorthand!(corner_top, border_top_left_radius, border_top_right_radius, corner_top_left_shape, corner_top_right_shape);
+two_corner_shorthand!(corner_right, border_top_right_radius, border_bottom_right_radius, corner_top_right_shape, corner_bottom_right_shape);
+two_corner_shorthand!(corner_bottom, border_bottom_left_radius, border_bottom_right_radius, corner_bottom_left_shape, corner_bottom_right_shape);
+two_corner_shorthand!(corner_left, border_top_left_radius, border_bottom_left_radius, corner_top_left_shape, corner_bottom_left_shape);
+two_corner_shorthand!(corner_block_start, border_start_start_radius, border_start_end_radius, corner_start_start_shape, corner_start_end_shape);
+two_corner_shorthand!(corner_block_end, border_end_start_radius, border_end_end_radius, corner_end_start_shape, corner_end_end_shape);
+two_corner_shorthand!(corner_inline_start, border_start_start_radius, border_end_start_radius, corner_start_start_shape, corner_end_start_shape);
+two_corner_shorthand!(corner_inline_end, border_start_end_radius, border_end_end_radius, corner_start_end_shape, corner_end_end_shape);
 
 /// pyro: `mask-border` (css-masking-1 §8.6): `border-image`'s grammar plus `<'mask-border-mode'>`.
 pub mod mask_border {

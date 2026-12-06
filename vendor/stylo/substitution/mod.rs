@@ -6,9 +6,11 @@
 //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
 
 pub mod attr;
-pub mod env;
 pub mod conditional;
+pub mod env;
 pub mod function;
+pub mod ident;
+pub mod random_item;
 pub mod var;
 
 use crate::custom_properties::{
@@ -53,6 +55,10 @@ pub enum SubstitutionFunctionKind {
     Attr,
     /// Inline conditional value.
     If,
+    /// Constructed CSS `<ident-token>`.
+    Ident,
+    /// Randomly selected item from a list.
+    RandomItem,
 }
 
 /// Context for parsing an arbitrary substitution function.
@@ -358,7 +364,12 @@ fn parse_block_tokens<const IF_PRELUDE: bool>(
                     // from the outer scope.
                     function.for_each_unparsed_value(|value| {
                         let mut flags = value.references.flags;
-                        if matches!(function, SubstitutionFunction::If(_) | SubstitutionFunction::Inherit(_)) {
+                        if matches!(
+                            function,
+                            SubstitutionFunction::If(_)
+                                | SubstitutionFunction::Inherit(_)
+                                | SubstitutionFunction::RandomItem(_)
+                        ) {
                             // A registered property only depends on font metrics in conditions
                             // that were reached and in the selected value. The graph visits those.
                             flags.remove(ReferenceFlags::NON_CUSTOM);
@@ -558,6 +569,10 @@ pub enum SubstitutionFunction {
     Attr(AttrFunction),
     /// A conditional substitution.
     If(conditional::IfFunction),
+    /// A constructed identifier.
+    Ident(ident::IdentFunction),
+    /// A randomly selected item.
+    RandomItem(random_item::RandomItemFunction),
 }
 
 impl SubstitutionFunction {
@@ -570,6 +585,8 @@ impl SubstitutionFunction {
     ) -> Result<Self, ParseError> {
         Ok(match kind {
             SubstitutionFunctionKind::If => Self::If(conditional::IfFunction::parse(input, context)?),
+            SubstitutionFunctionKind::Ident => Self::Ident(ident::IdentFunction::parse(input, context)?),
+            SubstitutionFunctionKind::RandomItem => Self::RandomItem(random_item::RandomItemFunction::parse(input, context)?),
             SubstitutionFunctionKind::Var => Self::Var(VarFunction::parse(input, context, true)?),
             SubstitutionFunctionKind::Inherit => Self::Inherit(VarFunction::parse(input, context, false)?),
             SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
@@ -581,7 +598,12 @@ impl SubstitutionFunction {
     #[inline]
     pub fn reference_flags(&self) -> ReferenceFlags {
         match self {
-            Self::Custom(..) | Self::Var(..) | Self::If(..) | Self::Inherit(..) => ReferenceFlags::VAR,
+            Self::Custom(..)
+            | Self::Var(..)
+            | Self::If(..)
+            | Self::Ident(..)
+            | Self::RandomItem(..)
+            | Self::Inherit(..) => ReferenceFlags::VAR,
             Self::Env(..) => ReferenceFlags::ENV,
             Self::Attr(..) => ReferenceFlags::ATTR,
         }
@@ -595,6 +617,8 @@ impl SubstitutionFunction {
         match self {
             Self::Custom(function) => function.replace(source, context),
             Self::If(function) => function.replace(source, context),
+            Self::Ident(function) => function.replace(source, context),
+            Self::RandomItem(function) => function.replace(source, context),
             Self::Var(function) => function.replace(source, context, false),
             Self::Inherit(function) => function.replace(source, context, true),
             Self::Env(function) => function.replace(source, context),
@@ -611,6 +635,8 @@ impl SubstitutionFunction {
         match self {
             Self::Custom(function) => function.arguments.iter().for_each(f),
             Self::If(function) => function.for_each_unparsed_value(f),
+            Self::Ident(function) => function.for_each_unparsed_value(f),
+            Self::RandomItem(function) => function.for_each_unparsed_value(f),
             Self::Var(function) | Self::Inherit(function) => function.for_each_unparsed_value(f),
             Self::Env(function) => function.for_each_unparsed_value(f),
             Self::Attr(function) => function.for_each_unparsed_value(f),

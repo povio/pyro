@@ -2548,6 +2548,23 @@ fn substitute_all(
                         }
                         continue;
                     },
+                    SubstitutionFunction::Ident(ref ident_fn) => {
+                        queue_references!(&ident_fn.value.references);
+                        continue;
+                    },
+                    SubstitutionFunction::RandomItem(ref random_fn) => {
+                        let before = *early_random_count;
+                        if !check_declaration_value_cycle!(&random_fn.key) {
+                            let mut replacement = context.replacement_context(property_id);
+                            replacement.early_random_count = before;
+                            let selected = random_fn.select_index(source, &mut replacement).ok();
+                            *early_random_count = replacement.early_random_count;
+                            if let Some((idx, _)) = selected {
+                                queue_references!(&random_fn.items[idx].references);
+                            }
+                        }
+                        continue;
+                    },
                     SubstitutionFunction::Env(ref env_fn) => {
                         let name = match &env_fn.name {
                             SubstitutionArgument::Unparsed(arg) => {

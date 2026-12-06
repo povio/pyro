@@ -1469,8 +1469,13 @@
   // Step keywords that Stylo stores as steps(1, start|end); their specified Typed OM value stays the keyword.
   const STEP_KEYWORDS = new Set(['step-start', 'step-end']);
   const timingFunctionLonghands = new Set(['animation-timing-function', 'transition-timing-function']);
+  const FONT_STRETCH_KEYWORDS = new Set([
+    'normal', 'ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed',
+    'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded',
+  ]);
   function retainsTypedOrigin(name, value, text) {
     if (timingFunctionLonghands.has(name)) return value instanceof CSSKeywordValue && STEP_KEYWORDS.has(text);
+    if (name === 'font-stretch') return value instanceof CSSKeywordValue && FONT_STRETCH_KEYWORDS.has(text.toLowerCase());
     if (name === 'column-rule-width' || name === 'column-rule-style')
       return value instanceof CSSNumericValue || value instanceof CSSKeywordValue && !CSS_WIDE.test(value.value);
     if (opacityLonghands.has(name)) return value instanceof CSSMathValue || isUnit(value) && value.unit === 'percent';
@@ -1508,10 +1513,11 @@
           throw new TypeError(`Failed to execute '${what}' on 'StylePropertyMap': Invalid type for property`);
         }
         const normalized = parse(name, text);
-        if (normalized === null || splitSpaces(normalized).length > 1) throw new TypeError(`Failed to execute '${what}' on 'StylePropertyMap': Invalid type for property`);
-        return text;
-      }
-      if (parse(name, text) !== null) return text;
+        if (normalized !== null) {
+          if (splitSpaces(normalized).length > 1) throw new TypeError(`Failed to execute '${what}' on 'StylePropertyMap': Invalid type for property`);
+          return text;
+        }
+      } else if (parse(name, text) !== null) return text;
       // Typed OM represents a fractional <number> assigned to an <integer> as
       // a one-item sum. CSS calc() rounds it when the property computes.
       if (isUnit(v) && v.unit === 'number' && !Number.isInteger(v.value) && integerLonghands.has(name)) {
@@ -1523,8 +1529,10 @@
       const below = v.value < 0 ? parse(name, unitText(-v.value, v.unit)) !== null : v.unit === 'number' && parse(name, '1') !== null && (Number.isInteger(v.value) || parse(name, '1.5') !== null)
         // A grid line's 0 is no range violation: it is not a line at all.
         && !/^grid-(row|column)-(start|end)$/.test(name);
-      if (isUnit(v) && below && parse(name, `calc(${text})`) !== null) {
-        return `calc(${text})`;
+      if (isUnit(v) && below) {
+        const wrapped = `calc(${text})`;
+        const normalized = parse(name, wrapped);
+        if (normalized !== null && (which !== 1 || splitSpaces(normalized).length <= 1)) return wrapped;
       }
       throw new TypeError(`Failed to execute '${what}' on 'StylePropertyMap': Invalid type for property`);
     }
@@ -1696,6 +1704,8 @@
   for (const [name, cls] of Object.entries(classes)) {
     const names = Object.getOwnPropertyNames(cls.prototype).filter((n) => n !== 'constructor');
     enumerate(cls.prototype, names);
+    const staticNames = Object.getOwnPropertyNames(cls).filter((n) => n !== 'length' && n !== 'name' && n !== 'prototype');
+    enumerate(cls, staticNames);
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
   const paintStyleMap = (entries) => {
