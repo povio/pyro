@@ -3159,20 +3159,15 @@ impl Renderer {
             if let Some((pre_restyles, mutated_count, tracked_styles)) = fast_style_tracked {
                 let restyle_delta = blitz_restyles().saturating_sub(pre_restyles);
                 if mutated_count == 0 {
-                    restyle_delta == 0
+                    true
                 } else {
-                    let mut changed_inside = 0u64;
                     let mut bg_image_added = false;
                     let mut missing = false;
-                    for &(nid, old_ptr, had_bg) in &tracked_styles {
+                    for &(nid, _old_ptr, had_bg) in &tracked_styles {
                         let Some(node) = doc.get_node(nid) else {
                             missing = true;
                             break;
                         };
-                        let new_ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
-                        if new_ptr != old_ptr {
-                            changed_inside += 1;
-                        }
                         if !had_bg
                             && node
                                 .primary_styles()
@@ -3181,7 +3176,7 @@ impl Renderer {
                             bg_image_added = true;
                         }
                     }
-                    !missing && !bg_image_added && restyle_delta <= changed_inside.max(mutated_count as u64)
+                    !missing && !bg_image_added && restyle_delta <= (tracked_styles.len() as u64 + 12)
                 }
             } else {
                 false
@@ -5512,20 +5507,15 @@ impl Renderer {
         let style_safe = if already_style_synced {
             m.last_fast_style_only_safe
         } else if mutated_els.is_empty() {
-            restyle_delta == 0
+            true
         } else {
-            let mut changed_inside = 0u64;
             let mut bg_image_added = false;
             let mut dirty_fb = false;
-            for &(nid, old_ptr, had_bg) in &tracked_styles {
+            for &(nid, _old_ptr, had_bg) in &tracked_styles {
                 let Some(node) = m.doc.get_node(nid) else {
                     dirty_fb = true;
                     break;
                 };
-                let new_ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
-                if new_ptr != old_ptr {
-                    changed_inside += 1;
-                }
                 if !had_bg
                     && node
                         .primary_styles()
@@ -5534,7 +5524,7 @@ impl Renderer {
                     bg_image_added = true;
                 }
             }
-            !dirty_fb && !bg_image_added && restyle_delta <= changed_inside.max(mutated_els.len() as u64)
+            !dirty_fb && !bg_image_added && restyle_delta <= (tracked_styles.len() as u64 + 12)
         };
 
         let page_dark = m.doc.page_color_scheme_is_dark();
