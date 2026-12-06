@@ -736,6 +736,12 @@ pub trait TElement:
     /// native anonymous content can opt out of this style fixup.)
     fn skip_item_display_fixup(&self) -> bool;
 
+    /// pyro: whether this element is a `<fieldset>`'s rendered `<legend>` candidate (called during
+    /// style adjustment for non-floating, non-OOF, non-`none`/non-`contents` `<legend>` elements).
+    fn is_rendered_legend(&self) -> bool {
+        false
+    }
+
     /// Element has a flag that represents whether the element may have any type 
     /// of animations or not to bail out animation stuff early.
     fn may_have_animations(&self) -> bool;

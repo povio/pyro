@@ -911,7 +911,9 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         // This is actually not part of the spec. It is currently unspecified
         // how border and padding should be handled for ruby level container,
         // and suppressing them here make it easier for layout to handle.
-        if self_display.is_ruby_level_container() {
+        // pyro: a rendered `<legend>` inside `<fieldset>` is blockified at layout time (HTML § 15.3.13)
+        // and must preserve its border/padding (WPT `legend-display-rendering`).
+        if self_display.is_ruby_level_container() && !element.is_some_and(|e| e.is_rendered_legend()) {
             self.style.reset_border_struct();
             self.style.reset_padding_struct();
         }

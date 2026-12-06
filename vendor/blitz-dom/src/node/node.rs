@@ -2679,6 +2679,10 @@ impl Node {
     /// the first non-floating, non-OOF, non-`none`/non-`contents` `<legend>` child of a
     /// `<fieldset>` (looking through `display: contents` ancestors).
     pub(crate) fn is_rendered_legend_candidate(&self) -> bool {
+        self.is_rendered_legend_in_fieldset(false)
+    }
+
+    pub(crate) fn is_rendered_legend_in_fieldset(&self, assume_self_eligible: bool) -> bool {
         if !self.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend")) {
             return false;
         }
@@ -2690,7 +2694,7 @@ impl Node {
                     && !style_is_out_of_flow(&s)
             })
         };
-        if !is_eligible(self) {
+        if !assume_self_eligible && !is_eligible(self) {
             return false;
         }
         let tree = self.tree();
@@ -2713,12 +2717,14 @@ impl Node {
         let mut stack: Vec<NodeId> = fs.children.iter().rev().copied().collect();
         while let Some(cid) = stack.pop() {
             let child = &tree[cid];
-            if child.primary_styles().is_some_and(|s| s.clone_display().inside() == DisplayInside::Contents) {
+            if cid != self.id
+                && child.primary_styles().is_some_and(|s| s.clone_display().inside() == DisplayInside::Contents)
+            {
                 stack.extend(child.children.iter().rev().copied());
                 continue;
             }
             if child.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend"))
-                && is_eligible(child)
+                && ((cid == self.id && assume_self_eligible) || is_eligible(child))
             {
                 return cid == self.id;
             }

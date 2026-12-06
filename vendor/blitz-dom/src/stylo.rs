@@ -2032,6 +2032,10 @@ impl<'a> TElement for BlitzNode<'a> {
         false
     }
 
+    fn is_rendered_legend(&self) -> bool {
+        self.is_rendered_legend_in_fieldset(true)
+    }
+
     fn may_have_animations(&self) -> bool {
         self.element_data()
             .is_some_and(|data| data.may_have_animations.load(Ordering::Relaxed))
