@@ -40376,7 +40376,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,7262 @@
+@@ -0,0 +1,7265 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -45036,7 +45036,7 @@ new file mode 100644
 +                // `spanner-fragmentation-005`).
 +                if !found.container.is_some_and(|container| self.is_column_spanner_of(container, child_id)) {
 +                    let clips_y = style.get_box().overflow_y == Overflow::Clip;
-+                    if !style.get_position().height.is_auto()
++                    if (!style.get_position().height.is_auto() && layout.size.height > EPSILON)
 +                        || (clips_y
 +                            && !matches!(style.get_position().max_height, style::values::computed::MaxSize::None)
 +                            && layout.scrollable_overflow_rect.bottom() >= layout.size.height - EPSILON)
@@ -45236,6 +45236,9 @@ new file mode 100644
 +            found.constrained_end = previous_constrained;
 +            found.parallel_lanes = previous_parallel_lanes;
 +            found.parallel = previous_parallel;
++        } else {
++            found.strict.push((child_top, child_bottom));
++            found.loose.push((child_top, child_bottom));
 +        }
 +    }
 +

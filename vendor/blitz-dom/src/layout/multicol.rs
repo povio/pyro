@@ -4657,7 +4657,7 @@ impl BaseDocument {
                 // `spanner-fragmentation-005`).
                 if !found.container.is_some_and(|container| self.is_column_spanner_of(container, child_id)) {
                     let clips_y = style.get_box().overflow_y == Overflow::Clip;
-                    if !style.get_position().height.is_auto()
+                    if (!style.get_position().height.is_auto() && layout.size.height > EPSILON)
                         || (clips_y
                             && !matches!(style.get_position().max_height, style::values::computed::MaxSize::None)
                             && layout.scrollable_overflow_rect.bottom() >= layout.size.height - EPSILON)
@@ -4857,6 +4857,9 @@ impl BaseDocument {
             found.constrained_end = previous_constrained;
             found.parallel_lanes = previous_parallel_lanes;
             found.parallel = previous_parallel;
+        } else {
+            found.strict.push((child_top, child_bottom));
+            found.loose.push((child_top, child_bottom));
         }
     }
 
