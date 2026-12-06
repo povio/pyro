@@ -85,6 +85,8 @@ pub struct PdfStats {
     pub fonts_failed: u32,
     /// `Paint::Resource` / `Paint::Custom` brushes: not drawn.
     pub brushes_skipped: u32,
+    /// Raster images downscaled to the configured print DPI.
+    pub images_downscaled: u32,
 }
 
 /// A font face, as krilla reads it.
@@ -178,7 +180,7 @@ const MAX_CACHED_IMAGES: usize = 256;
 pub struct PdfCache {
     tick: u64,
     fonts: FxHashMap<(u64, u32), (u64, Option<FontEntry>)>,
-    images: FxHashMap<u64, (u64, Option<krilla::image::Image>)>,
+    images: FxHashMap<(u64, Option<(u32, u32)>), (u64, Option<krilla::image::Image>)>,
 }
 
 impl PdfCache {
@@ -253,21 +255,23 @@ impl PdfCache {
         Some((font, entry))
     }
 
-    fn image(&mut self, brush: &ImageBrush) -> Option<krilla::image::Image> {
+    fn image(&mut self, brush: &ImageBrush, target: Option<(u32, u32)>) -> Option<krilla::image::Image> {
         let image = &brush.image;
-        let key = image.data.id();
+        let key = (image.data.id(), target);
         let now = self.next_tick();
         if !self.images.contains_key(&key) {
             Self::evict_lru(&mut self.images, MAX_CACHED_IMAGES);
         }
         let slot = self.images.entry(key).or_insert_with(|| {
             let (w, h) = (image.width, image.height);
-            // A JPEG a PDF reader shows as these pixels goes in as the file it is (a
-            // `/DCTDecode` stream): a tenth of the bytes, and nothing to deflate.
-            if let Some(jpeg) = pyro_raster::jpeg_source(image.data.id()) {
-                let jpeg = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg), false).ok();
-                if let Some(jpeg) = jpeg.filter(|jpeg| jpeg.size() == (w, h)) {
-                    return (now, Some(jpeg));
+            if target.is_none() {
+                // A JPEG a PDF reader shows as these pixels goes in as the file it is (a
+                // `/DCTDecode` stream): a tenth of the bytes, and nothing to deflate.
+                if let Some(jpeg) = pyro_raster::jpeg_source(image.data.id()) {
+                    let jpeg = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg), false).ok();
+                    if let Some(jpeg) = jpeg.filter(|jpeg| jpeg.size() == (w, h)) {
+                        return (now, Some(jpeg));
+                    }
                 }
             }
             let src = image.data.data();
@@ -286,11 +290,43 @@ impl PdfCache {
                     }
                 }
             }
+            if let Some((dw, dh)) = target {
+                let Some(img_buf) = image::RgbaImage::from_raw(w, h, rgba) else {
+                    return (now, None);
+                };
+                let resized = image::imageops::resize(&img_buf, dw, dh, image::imageops::FilterType::Triangle);
+                if pyro_raster::jpeg_source(image.data.id()).is_some() {
+                    if let Ok(jpeg_bytes) = encode_jpeg_rgba(resized.as_raw(), dw as usize, dh as usize, 85) {
+                        if let Ok(jpeg) = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg_bytes), false) {
+                            return (now, Some(jpeg));
+                        }
+                    }
+                }
+                return (now, Some(krilla::image::Image::from_rgba8(resized.into_raw(), dw, dh)));
+            }
             (now, Some(krilla::image::Image::from_rgba8(rgba, w, h)))
         });
         slot.0 = now;
         slot.1.clone()
     }
+}
+
+fn encode_jpeg_rgba(rgba: &[u8], width: usize, height: usize, quality: i32) -> Result<Vec<u8>, turbojpeg::Error> {
+    let mut comp = turbojpeg::Compressor::new()?;
+    comp.set_quality(quality)?;
+    comp.set_subsamp(turbojpeg::Subsamp::Sub2x2)?;
+    let img =
+        turbojpeg::Image { pixels: rgba, width, pitch: width * 4, height, format: turbojpeg::PixelFormat::RGBA };
+    comp.compress_to_vec(img)
+}
+
+fn effective_image_dpi(opt: Option<f64>) -> Option<f64> {
+    opt.filter(|&d| d > 0.0 && d.is_finite()).or_else(|| {
+        std::env::var("PYRO_PDF_IMAGE_DPI")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|&d| d > 0.0 && d.is_finite())
+    })
 }
 
 /// Where a page's content goes on paper larger than it (printing with
@@ -373,9 +409,11 @@ pub fn write(
     scale: f64,
     runs: &[blitz_paint::TextRun],
     extras: Option<&Extras>,
+    image_dpi: Option<f64>,
     cache: &mut PdfCache,
 ) -> Result<(Vec<u8>, PdfStats), String> {
     let mut stats = PdfStats::default();
+    let image_dpi = effective_image_dpi(image_dpi);
     let recorded = Recorded::new(scene, runs);
     let tagged = extras.is_some_and(|e| e.tagged);
     let mut doc = match extras {
@@ -428,6 +466,8 @@ pub fn write(
             extras,
             recorded: &recorded,
             dpr,
+            page_scale: scale,
+            image_dpi,
             glyph_runs: 0,
             leaves: if tagged { Some(&mut leaves) } else { None },
             glyph_buf: Vec::new(),
@@ -629,6 +669,10 @@ struct Replay<'a, 'b> {
     recorded: &'a Recorded<'a>,
     /// Device px per CSS px.
     dpr: f64,
+    /// Effective points per device px on the current page.
+    page_scale: f64,
+    /// Optional maximum image resolution in DPI for downscaling.
+    image_dpi: Option<f64>,
     /// Glyph run commands met so far (an index of `recorded.run_of`).
     glyph_runs: usize,
     /// Tagged content written, with its structure element.
@@ -1485,13 +1529,30 @@ impl Replay<'_, '_> {
     fn fill(&mut self, shape: &BezPath, t: Affine, fill: Fill, brush: &Paint, brush_transform: Option<Affine>) {
         if let Paint::Image(img) = brush {
             let Some(path) = to_path(shape, Affine::IDENTITY) else { return };
-            let Some(image) = self.cache.image(img) else {
+            let bt = brush_transform.unwrap_or(Affine::IDENTITY);
+            let target = self.image_dpi.and_then(|max_dpi| {
+                let total = t * bt;
+                let [a, b, c, d, _, _] = total.as_coeffs();
+                let scale_x_pt = a.hypot(b) * self.page_scale;
+                let scale_y_pt = c.hypot(d) * self.page_scale;
+                if scale_x_pt <= 0.0 || scale_y_pt <= 0.0 {
+                    return None;
+                }
+                let target_w = ((img.image.width as f64) * scale_x_pt * max_dpi / 72.0).ceil() as u32;
+                let target_h = ((img.image.height as f64) * scale_y_pt * max_dpi / 72.0).ceil() as u32;
+                let dw = target_w.clamp(1, img.image.width);
+                let dh = target_h.clamp(1, img.image.height);
+                (dw < img.image.width || dh < img.image.height).then_some((dw, dh))
+            });
+            let Some(image) = self.cache.image(img, target) else {
                 self.stats.brushes_skipped += 1;
                 return;
             };
+            if target.is_some() {
+                self.stats.images_downscaled += 1;
+            }
             self.stats.images += 1;
             self.flush();
-            let bt = brush_transform.unwrap_or(Affine::IDENTITY);
             let (w, h) = (img.image.width as f64, img.image.height as f64);
             // Tiles of a repeated image covering the shape (in image space).
             let tiles = {

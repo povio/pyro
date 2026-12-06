@@ -1178,8 +1178,14 @@ impl EngineHost {
             generate_tagged_pdf: Option<bool>,
             #[allow(dead_code)]
             generate_document_outline: Option<bool>,
+            image_dpi: Option<f64>,
         }
         let p = cmd.command.params::<Option<P>>()?.unwrap_or_default();
+        if let Some(dpi) = p.image_dpi {
+            if !(dpi > 0.0 && dpi.is_finite()) {
+                return Err(CdpError::invalid_params("imageDpi must be a positive finite number"));
+            }
+        }
         let (mut w, mut h) = (p.paper_width.unwrap_or(8.5), p.paper_height.unwrap_or(11.0));
         if !(w > 0.0 && w.is_finite()) {
             return Err(CdpError::invalid_params("paperWidth is zero or negative"));
@@ -1236,6 +1242,7 @@ impl EngineHost {
             }),
             // Chrome's default: tagged.
             tagged: p.generate_tagged_pdf.unwrap_or(true),
+            image_dpi: p.image_dpi,
         };
         let pid = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
         let started = Instant::now();
