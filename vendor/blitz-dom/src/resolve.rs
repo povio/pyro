@@ -2451,6 +2451,11 @@ impl BaseDocument {
             .filter(|line| !line.text_range().is_empty())
             .map(|line| line.metrics().block_max_coord as f64)
             .fold(0.0, f64::max);
+        // pyro: `text-box-trim` trims the block-end side of the container's last formatted line
+        // (`layout::inline` reduces its height by that much): its line box reaches no further
+        // (WPT css-inline `text-box-trim-multicol-014`).
+        let end_trim = if clamp_line.is_none() { inline.map_or(0.0, |t| t.block_end_trim as f64) } else { 0.0 };
+        let height = (height - end_trim).max(0.0);
         let g = self.nodes[node_id].gutter_insets();
         let x0 = (l.border.left + l.padding.left + g.left) as f64 * scale;
         let y0 = (l.border.top + l.padding.top + g.top + block_offset) as f64 * scale;

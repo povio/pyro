@@ -3138,6 +3138,7 @@ impl LayoutPassState<'_> {
         // lines move up by what the first line loses over its edge, and the content is shorter
         // by that and by what the last line loses under its edge (`layout::text_box`).
         let mut text_box_shift = 0.0;
+        let mut text_box_end_trim = 0.0;
         let mut text_box_overflows = false;
         let mut text_box_float_shift = None;
         if has_inline_content {
@@ -3146,10 +3147,8 @@ impl LayoutPassState<'_> {
             if let Some(trim) = start
                 && let Some(line) = layout.get(0)
             {
-                let top = line.metrics().block_min_coord;
-                let edge = line.span_text_edge(line.root_style(), trim.edge, trim.over);
                 // An inverted line (`vertical-lr`) has its under side at the block start.
-                text_box_shift = if trim.over { edge - top } else { line.metrics().block_max_coord - edge };
+                text_box_shift = crate::layout::text_box::line_trim(&line, trim);
             }
             // pyro: the last formatted line: not a phantom line holding only floats or empty
             // boxes (CSS Inline 3 § 4.1), which the end trim passes over.
@@ -3164,8 +3163,7 @@ impl LayoutPassState<'_> {
             if let Some(trim) = end
                 && let Some(line) = last_formatted.and_then(|i| layout.get(i))
             {
-                let edge = line.span_text_edge(line.root_style(), trim.edge, trim.over);
-                end_trim = if trim.over { edge - line.metrics().block_min_coord } else { line.metrics().block_max_coord - edge };
+                end_trim = crate::layout::text_box::line_trim(&line, trim);
             }
             // pyro: an under-ruby annotation on the last line that overflows its bare line box
             // can bleed into the box's bottom padding without expanding its height (CSS Ruby 1
@@ -3180,6 +3178,7 @@ impl LayoutPassState<'_> {
             };
             // (Not above where a `<br>`'s clearance put the end of the content.)
             height = (height - text_box_shift - end_trim - ruby_under).max((br_clear_floor - text_box_shift).min(height));
+            text_box_end_trim = end_trim;
             text_box_overflows = text_box_shift > 0.0 || end_trim > 0.0;
             // pyro: the floats placed among the lines move with them; one placed after the last
             // line moves up by its trimmed end too, as that line box itself is shorter (Blink).
@@ -3310,6 +3309,7 @@ impl LayoutPassState<'_> {
         };
         let block_offset = block_offset - text_box_shift / scale;
         inline_layout.block_offset = block_offset;
+        inline_layout.block_end_trim = text_box_end_trim;
         let line_box_top = container_pb.top + block_offset;
         // pyro: for a line clamp (`layout::line_clamp`), which a later layout of the box that
         // clamps sets again.
