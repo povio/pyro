@@ -58,7 +58,10 @@ impl Parameters {
             superscript_baseline_drop_max: constant(MathConstant::SuperscriptBaselineDropMax),
             sub_superscript_gap_min: constant(MathConstant::SubSuperscriptGapMin),
             superscript_bottom_max_with_subscript: constant(MathConstant::SuperscriptBottomMaxWithSubscript),
-            space_after_script: constant(MathConstant::SpaceAfterScript),
+            // pyro: quantize to 1/64 px (Blink LayoutUnit) so non-dyadic fractions
+            // like font_size/24 keep exact binary offsets under RTL mirroring and
+            // right-alignment without crossing .5px rounding boundaries.
+            space_after_script: (constant(MathConstant::SpaceAfterScript) * 64.0).round() / 64.0,
         }
     }
 

@@ -1640,15 +1640,24 @@ impl LayoutPassState<'_> {
                 ibox.baseline = None;
             } else {
                 let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
+                let child_id = NodeId::from_u64(ibox.id);
                 let mut output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
-                // Flex size-only layout omits its baseline. Atomic inline flex
-                // boxes need the content baseline even during line measurement;
-                // synthesizing a bottom-edge baseline adds a spurious descent.
+                // Flex size-only layout omits its baseline, and Taffy's measure
+                // cache strips baselines on ComputeSize cache hits (e.g. during
+                // classic-scrollbar relayout passes). Recompute with PerformLayout
+                // so atomic inline flex and MathML boxes keep their baseline
+                // instead of synthesizing a bottom-edge baseline with strut descent.
                 if exports_baseline
                     && box_inputs.run_mode == RunMode::ComputeSize
                     && output.baselines.first.is_none()
                     && output.baselines.last.is_none()
-                    && matches!(self.nodes[NodeId::from_u64(ibox.id)].primary_styles().map(|s| s.clone_display().inside()), Some(DisplayInside::Flex))
+                    && (self.nodes[child_id]
+                        .flags
+                        .intersects(NodeFlags::IS_MATH_BOX | NodeFlags::IS_MATH_FRACTION)
+                        || matches!(
+                            self.nodes[child_id].primary_styles().map(|s| s.clone_display().inside()),
+                            Some(DisplayInside::Flex)
+                        ))
                 {
                     output = self.compute_child_layout(
                         taffy::NodeId::from(ibox.id),
