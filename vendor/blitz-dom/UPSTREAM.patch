@@ -34007,7 +34007,7 @@ diff --git a/packages/blitz-dom/src/layout/math/operator.rs b/packages/blitz-dom
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/operator.rs
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,562 @@
 +//! pyro: the layout of an operator `mo` that stretches or is large (MathML Core § 3.2.4, "Layout of
 +//! operators", "Algorithm for stretching operators along the block axis"; Chromium's
 +//! `MathMLRowLayoutAlgorithm` and `MathMLOperatorElement`).
@@ -34245,6 +34245,7 @@ new file mode 100644
 +    descent: f32,
 +    /// The chosen glyph's advance width less the character's own: what the box grows by.
 +    width_delta: f32,
++    large: bool,
 +    paint: MathStretch,
 +}
 +
@@ -34268,8 +34269,10 @@ new file mode 100644
 +    metrics.size.width = (natural.size.width + stretched.width_delta).max(0.0);
 +    metrics.ascent = natural.margin.top + extra_top + stretched.ascent;
 +    metrics.descent = stretched.descent + extra_bottom + natural.margin.bottom;
-+    metrics.ink_ascent = metrics.ascent;
-+    metrics.ink_descent = metrics.descent;
++    if stretched.large {
++        metrics.ink_ascent = metrics.ascent;
++        metrics.ink_descent = metrics.descent;
++    }
 +    metrics
 +}
 +
@@ -34367,6 +34370,7 @@ new file mode 100644
 +            ascent,
 +            descent,
 +            width_delta: length - base_advance,
++            large: false,
 +            paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
 +        });
 +    }
@@ -34450,6 +34454,7 @@ new file mode 100644
 +        ascent,
 +        descent,
 +        width_delta: width - base_advance,
++        large,
 +        paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
 +    })
 +}
