@@ -1130,6 +1130,23 @@ impl StyleEngine {
             Some(p) => self.pseudo_style(dom, el, p, true)?,
             None => self.stylo_style(dom, el)?,
         };
+        let sampled = self.resampled_font_style(dom, el, pseudo, size, line_height, root_size)?;
+        // An unrelated property must keep its normal used-value path (e.g. a flex
+        // item's used width). Apply the transient style only for a changed value.
+        (crate::stylo::serialize(&base, property)? != crate::stylo::serialize(&sampled, property)?).then_some(sampled)
+    }
+
+    /// Re-cascades `el`'s current style with overridden `font-size` / `line-height` / root
+    /// `font-size` when `el` uses font-relative units.
+    pub fn resampled_font_style(
+        &self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>,
+        size: Option<&style::properties::ComputedValues>, line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<crate::timing::StyleSnapshot> {
+        let base = match pseudo {
+            Some(p) => self.pseudo_style(dom, el, p, true)?,
+            None => self.stylo_style(dom, el)?,
+        };
         if !base.flags.contains(style::computed_value_flags::ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) {
             return None;
         }
@@ -1139,12 +1156,9 @@ impl StyleEngine {
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
             PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
         });
-        let sampled = self.external.borrow().as_ref()?.0.sampled_font_style(
+        self.external.borrow().as_ref()?.0.sampled_font_style(
             crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height, root_size,
-        )?;
-        // An unrelated property must keep its normal used-value path (e.g. a flex
-        // item's used width). Apply the transient style only for a changed value.
-        (crate::stylo::serialize(&base, property)? != crate::stylo::serialize(&sampled, property)?).then_some(sampled)
+        )
     }
 
     /// The value a running CSS transition of `longhand` gives `el` now
@@ -2999,6 +3013,12 @@ pub(crate) fn flat_tree_parent_element(dom: &Dom, idx: u32) -> Option<u32> {
         NodeKind::Fragment(f) if f.shadow.is_some() && f.host != NIL => dom.n(f.host).is_element().then_some(f.host),
         _ => None,
     }
+}
+
+/// The inheritance parent element of `el` across shadow roots and `<slot>` assignments.
+pub fn flat_tree_parent_element_id(dom: &Dom, el: NodeId) -> Option<NodeId> {
+    let idx = dom.check(el).ok()?;
+    flat_tree_parent_element(dom, idx).map(|p| dom.id_of(p))
 }
 
 /// [`ua_display`] of an HTML element's local name, lowercased without

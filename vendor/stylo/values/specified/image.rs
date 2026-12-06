@@ -794,7 +794,7 @@ impl Gradient {
             }
         }
 
-        impl<S: Side> From<Component<S>> for PositionComponent<S> {
+        impl<S, D: From<S>> From<Component<S>> for PositionComponent<D> {
             fn from(val: Component<S>) -> Self {
                 match val {
                     Component::Center => PositionComponent::Center,
@@ -805,7 +805,7 @@ impl Gradient {
                     Component::Number(NumberOrPercentage::Percentage(p)) => {
                         PositionComponent::Length(p.to_length_percentage())
                     },
-                    Component::Side(side) => PositionComponent::Side(side, None),
+                    Component::Side(side) => PositionComponent::Side(side.into(), None),
                 }
             }
         }

@@ -1290,10 +1290,14 @@ impl Source {
         } else {
             None
         };
+        let matches_prop = |t: &crate::animation_events::Timeline, prop: &str| {
+            t.name() == prop || t.styles.as_ref().is_some_and(|(_, after)| {
+                pyro_dom::animation::physical_property(prop, after) == Some(t.name())
+            })
+        };
         for t in transitions.iter().rev().filter(|t| t.is_live()) {
             if t.el() == el && t.pseudo() == pseudo {
-                if components.is_none() && (t.name() == longhand || t.styles.as_ref().is_some_and(|(_, after)|
-                    pyro_dom::animation::physical_property(longhand, after) == Some(t.name()))) {
+                if components.is_none() && matches_prop(t, longhand) {
                     return self.sample_timeline(&page, t);
                 }
                 if include_font_dependencies {
@@ -1305,6 +1309,76 @@ impl Source {
                 }
             } else if include_font_dependencies && root_el == Some(t.el()) && t.pseudo().is_none() && t.name() == "font-size" {
                 root_font_size.get_or_insert(t);
+            }
+        }
+        // Check inherited transitions along the inheritance chain (direct inheritance,
+        // `font-size`/`line-height` for font-relative units, and `color` for `currentcolor`).
+        let mut inherited_color = None;
+        if components.is_none() || (include_font_dependencies && (font_size.is_none() || line_height.is_none())) {
+            let layout = page.try_layout();
+            let dom = page.dom.try_borrow().ok();
+            if let (Some(layout), Some(dom)) = (layout, dom) {
+                let style_engine = layout.style();
+                let base = match pseudo {
+                    Some(p) => style_engine.pseudo_style(&dom, el, p, true),
+                    None => style_engine.stylo_style(&dom, el),
+                };
+                if let Some(base) = base {
+                    let find_inherited = |prop: &str| -> Option<&crate::animation_events::Timeline> {
+                        let mut cur_el = el;
+                        let mut cur_pseudo = pseudo;
+                        let mut cur_style = base.clone();
+                        loop {
+                            if !pyro_dom::animation::is_inherited_longhand(&cur_style, prop) {
+                                return None;
+                            }
+                            let next_el = match cur_pseudo {
+                                Some(_) => cur_el,
+                                None => pyro_dom::style::flat_tree_parent_element_id(&dom, cur_el)?,
+                            };
+                            if let Some(t) = transitions.iter().rev().find(|t| {
+                                t.is_live() && t.el() == next_el && t.pseudo().is_none() && matches_prop(t, prop)
+                            }) {
+                                return Some(t);
+                            }
+                            cur_style = style_engine.stylo_style(&dom, next_el)?;
+                            cur_el = next_el;
+                            cur_pseudo = None;
+                        }
+                    };
+                    if components.is_none() {
+                        if let Some(t) = find_inherited(longhand) {
+                            return match self.sample_timeline(&page, t)? {
+                                pyro_dom::animation::TransitionValue::Style(anc_sample) => {
+                                    Some(pyro_dom::animation::TransitionValue::Style(
+                                        pyro_dom::animation::with_longhand_of(base, &anc_sample, longhand),
+                                    ))
+                                }
+                                other => Some(other),
+                            };
+                        }
+                        if longhand != "color" {
+                            if let Some(t) = transitions.iter().rev().find(|t| {
+                                t.is_live() && t.el() == el && t.pseudo() == pseudo && t.name() == "color"
+                            }).or_else(|| find_inherited("color")) {
+                                if let Some(pyro_dom::animation::TransitionValue::Style(color_sample)) = self.sample_timeline(&page, t) {
+                                    let updated = pyro_dom::animation::with_longhand_of(base.clone(), &color_sample, "color");
+                                    if pyro_dom::stylo::serialize(&base, longhand) != pyro_dom::stylo::serialize(&updated, longhand) {
+                                        inherited_color = Some(updated);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if include_font_dependencies {
+                        if font_size.is_none() {
+                            font_size = find_inherited("font-size");
+                        }
+                        if line_height.is_none() {
+                            line_height = find_inherited("line-height");
+                        }
+                    }
+                }
             }
         }
         let mut out = if font_size.is_some() || line_height.is_some() || root_font_size.is_some() {
@@ -1321,6 +1395,9 @@ impl Source {
                 layout.style().sampled_font_style(&dom, el, pseudo, longhand, size.as_deref(), line.as_deref(), root_size.as_deref())
             } else { None }
         } else { None };
+        if out.is_none() {
+            out = inherited_color;
+        }
         if let Some(components) = components {
             for component in components {
                 if let Some(pyro_dom::animation::TransitionValue::Style(s)) = self.transition_sample(el, pseudo, component, false) {
@@ -1337,56 +1414,66 @@ impl Source {
     fn sample_timeline(
         &self, page: &Rc<PageDom>, t: &crate::animation_events::Timeline,
     ) -> Option<pyro_dom::animation::TransitionValue> {
-        let el = t.el();
-        let pseudo = t.pseudo();
-        let longhand = t.name();
-        let now = self.now(page);
-        let state = &page.animation_events;
-        if state.effect_removed.try_borrow().ok()?.contains(&t.id()) {
+        sample_timeline_at(page, t, self.now(page))
+    }
+}
+
+pub(crate) fn sample_timeline_at(
+    page: &PageDom, t: &crate::animation_events::Timeline, now: f64,
+) -> Option<pyro_dom::animation::TransitionValue> {
+    let dom = page.dom.try_borrow().ok()?;
+    let style = page.try_layout()?;
+    sample_timeline_with(&page.animation_events, &dom, style.style(), t, now)
+}
+
+pub(crate) fn sample_timeline_with(
+    state: &crate::animation_events::State,
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
+    t: &crate::animation_events::Timeline,
+    now: f64,
+) -> Option<pyro_dom::animation::TransitionValue> {
+    let el = t.el();
+    let pseudo = t.pseudo();
+    let longhand = t.name();
+    if state.effect_removed.try_borrow().ok()?.contains(&t.id()) {
+        return None;
+    }
+    let (before, after) = t.styles.as_ref()?;
+    let au_per_dev_px = style.app_units_per_device_pixel();
+    // A transition the style no longer runs to (removed, or the value changed again before the
+    // next style change event) is not reported.
+    let current = match pseudo {
+        None => style.stylo_style(dom, el),
+        Some(pseudo) => style.pseudo_style(dom, el, pseudo, false),
+    };
+    if let Some(current) = current {
+        let current = match style.anchor_used(el) {
+            Some(px) => pyro_dom::animation::with_anchor_px(&current, &px, |_| true).unwrap_or(current),
+            None => current,
+        };
+        if !pyro_dom::animation::same_computed_value(longhand, &current, after) {
             return None;
         }
-        let (before, after) = t.styles.as_ref()?;
-        let au_per_dev_px;
-        // A transition the style no longer runs to (removed, or the value changed again before the
-        // next style change event) is not reported.
-        {
-            let dom = page.dom.try_borrow().ok()?;
-            // (An element going `display: none` has no style of the engine's to compare.)
-            let style = page.try_layout()?;
-            au_per_dev_px = style.style().app_units_per_device_pixel();
-            let current = match pseudo {
-                None => style.style().stylo_style(&dom, el),
-                Some(pseudo) => style.style().pseudo_style(&dom, el, pseudo, false),
-            };
-            if let Some(current) = current {
-                let current = match style.style().anchor_used(el) {
-                    Some(px) => pyro_dom::animation::with_anchor_px(&current, &px, |_| true).unwrap_or(current),
-                    None => current,
-                };
-                if !pyro_dom::animation::same_computed_value(longhand, &current, after) {
-                    return None;
-                }
-            }
-        }
-        // In whole frames: a transition started since the last frame is at its start, as in a
-        // browser, whose timeline time moves only at frames.
-        let scripted = state.scripted.try_borrow().ok()?;
-        let (sample, easing) = if let Some(effect) = scripted.values().find(|effect| effect.css == Some(t.id())) {
-            if effect.el != Some(el) || effect.pseudo != Pseudo::of(pseudo) || effect.scroll.is_some() || !effect.keyframes.frames.is_empty() {
-                return None;
-            }
-            (progress(&effect.timing, effect.current(now)?, effect.rate)?, Some(effect.easing.as_deref().unwrap_or("linear")))
-        } else {
-            // Over by the clock itself, it is over: its `CSSTransition` finishes on that time
-            // (a drawer's `await finished` then read the value a frame short of its end).
-            if t.has_ended() || now - t.start_ms() >= t.delay_ms + t.duration_ms {
-                return None;
-            }
-            let local = ((now - t.start_ms()) / FRAME_MS).floor().max(0.0) * FRAME_MS;
-            (progress(&transition_timing(t), local, 1.0)?, Some(t.easing().unwrap_or("ease")))
-        };
-        pyro_dom::animation::transition_value(longhand, before, after, sample.progress, sample.before, easing, au_per_dev_px)
     }
+    // In whole frames: a transition started since the last frame is at its start, as in a
+    // browser, whose timeline time moves only at frames.
+    let scripted = state.scripted.try_borrow().ok()?;
+    let (sample, easing) = if let Some(effect) = scripted.values().find(|effect| effect.css == Some(t.id())) {
+        if effect.el != Some(el) || effect.pseudo != Pseudo::of(pseudo) || effect.scroll.is_some() || !effect.keyframes.frames.is_empty() {
+            return None;
+        }
+        (progress(&effect.timing, effect.current(now)?, effect.rate)?, Some(effect.easing.as_deref().unwrap_or("linear")))
+    } else {
+        // Over by the clock itself, it is over: its `CSSTransition` finishes on that time
+        // (a drawer's `await finished` then read the value a frame short of its end).
+        if t.has_ended() || now - t.start_ms() >= t.delay_ms + t.duration_ms {
+            return None;
+        }
+        let local = ((now - t.start_ms()) / FRAME_MS).floor().max(0.0) * FRAME_MS;
+        (progress(&transition_timing(t), local, 1.0)?, Some(t.easing().unwrap_or("ease")))
+    };
+    pyro_dom::animation::transition_value(longhand, before, after, sample.progress, sample.before, easing, au_per_dev_px)
 }
 
 impl PageDom {
