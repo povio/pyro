@@ -73,6 +73,7 @@ where
         "ScriptProcessorNode",
         "MediaStreamAudioDestinationNode",
         "MediaStreamAudioSourceNode",
+        "MediaStreamTrackAudioSourceNode",
         "MediaElementAudioSourceNode",
         "AudioSinkInfo",
     );

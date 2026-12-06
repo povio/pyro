@@ -653,7 +653,20 @@ fn in_unrendered_svg_container(dom: &Dom, el: NodeId) -> bool {
             e.name.ns == markup5ever::ns!(svg)
                 && matches!(
                     &*e.name.local,
-                    "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter"
+                    "defs"
+                        | "symbol"
+                        | "clipPath"
+                        | "mask"
+                        | "marker"
+                        | "pattern"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "filter"
+                        | "desc"
+                        | "metadata"
+                        | "script"
+                        | "style"
+                        | "title"
                 )
         }) {
             return true;

@@ -2435,6 +2435,13 @@ impl Dom {
             return Ok(e.attr_local(&local_name!("href")).is_some()
                 || e.attrs.iter().any(|a| a.name.ns == markup5ever::ns!(xlink) && &*a.name.local == "href"));
         }
+        // The outermost root `<svg>` element is focusable (SVG 2 Focus).
+        if e.namespace() == &markup5ever::ns!(svg) && e.name.local == local_name!("svg") {
+            let doc = self.n(i).owner_doc;
+            if doc != NIL && matches!(&self.n(doc).kind, NodeKind::Document(d) if d.document_element == i) {
+                return Ok(true);
+            }
+        }
         Ok(e.is_html()
             && match &*e.name.local {
                 "a" | "area" => e.attr_local(&local_name!("href")).is_some(),

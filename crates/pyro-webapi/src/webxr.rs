@@ -149,6 +149,7 @@ where
         MODULE,
         "WebGLRenderingContext",
         "WebGL2RenderingContext",
+        "WebGLObject",
         "WebGLFramebuffer",
         "WebGLTexture",
         "WebGLRenderbuffer",
@@ -157,6 +158,13 @@ where
         "WebGLProgram",
         "WebGLUniformLocation",
         "WebGLActiveInfo",
+        "WebGLShaderPrecisionFormat",
+        "WebGLContextEvent",
+        "WebGLQuery",
+        "WebGLSampler",
+        "WebGLSync",
+        "WebGLTransformFeedback",
+        "WebGLVertexArrayObject",
     );
 }
 

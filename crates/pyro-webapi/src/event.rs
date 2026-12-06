@@ -28,6 +28,7 @@ pub enum EventInterface {
     CompositionEvent,
     TextEvent,
     BeforeUnloadEvent,
+    TimeEvent,
     DeviceMotionEvent,
     DeviceOrientationEvent,
     ProgressEvent,
@@ -498,6 +499,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         EventInterface::CompositionEvent => s.wrap::<CompositionEvent>(d, Some(key)),
         EventInterface::TextEvent => s.wrap::<TextEvent>(d, Some(key)),
         EventInterface::BeforeUnloadEvent => s.wrap::<BeforeUnloadEvent>(d, Some(key)),
+        EventInterface::TimeEvent => s.wrap::<TimeEvent>(d, Some(key)),
         EventInterface::DeviceMotionEvent => s.wrap::<DeviceMotionEvent>(d, Some(key)),
         EventInterface::DeviceOrientationEvent => s.wrap::<DeviceOrientationEvent>(d, Some(key)),
         EventInterface::ProgressEvent => s.wrap::<ProgressEvent>(d, Some(key)),
@@ -1430,6 +1432,38 @@ impl JsClass for TextEvent {
             let mut f = e.fields.borrow_mut();
             f.view = view;
             f.data = Some(data);
+            drop(f);
+            e.refresh_wrappers();
+            Ok(s.undefined())
+        });
+    }
+}
+
+/// SVG Animations `TimeEvent`: no constructor.
+pub struct TimeEvent;
+impl JsClass for TimeEvent {
+    const NAME: &'static str = "TimeEvent";
+    type Data = EventData;
+    type Parent = Event;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("view", |s, e| {
+            if let Some(view) = &e.fields.borrow().view {
+                return Ok(view.get(s));
+            }
+            Ok(s.null())
+        });
+        def.getter("detail", |s, e| Ok(s.number(e.fields.borrow().detail)));
+        def.method("initTimeEvent", 1, |s, e, a| {
+            let ty = arg_string(&a, 0, "TimeEvent.initTimeEvent")?;
+            if e.state.borrow().dispatching {
+                return Ok(s.undefined());
+            }
+            init_event_state(e, &ty, false, false);
+            let view = view_value(s, a.get(1))?;
+            let detail = f64::from(to_i32(a.get(2))?);
+            let mut f = e.fields.borrow_mut();
+            f.view = view;
+            f.detail = detail;
             drop(f);
             e.refresh_wrappers();
             Ok(s.undefined())
@@ -2865,6 +2899,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<GamepadEvent>();
     engine.register::<TextEvent>();
     engine.register::<BeforeUnloadEvent>();
+    engine.register::<TimeEvent>();
     engine.register::<DeviceMotionEvent>();
     engine.register::<DeviceMotionEventAcceleration>();
     engine.register::<DeviceMotionEventRotationRate>();
