@@ -2872,14 +2872,15 @@ impl BaseDocument {
         // pyro: the boxes that left a container's list this pass and that no container
         // collected again are out of the layout tree, with what their subtrees built
         // (`BaseDocument::leave_layout_tree`).
-        resolve_layout_children_recursive(self, self.root_node().id);
+        Self::resolve_layout_children_recursive(self, self.root_node().id);
         for node_id in std::mem::take(&mut self.left_layout_lists) {
             if self.nodes.get(node_id).is_some_and(|node| node.layout_child_of.get().is_none()) {
                 self.leave_layout_tree(node_id);
             }
         }
+    }
 
-        fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
+    fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
             // Anonymous blocks and pseudo-elements can be removed from the slab
             // between render passes. Bail out rather than panicking on a stale key.
             if doc.nodes.get(node_id).is_none() {
@@ -2914,7 +2915,7 @@ impl BaseDocument {
                     if doc.nodes[child_id].is_clean_layout_child_of(node_id) {
                         continue;
                     }
-                    crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
+                    crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
                     doc.nodes[child_id].layout_parent.set(Some(node_id));
                     if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
                         data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -2963,7 +2964,7 @@ impl BaseDocument {
 
                 // Recurse into newly collected layout children
                 for child_id in layout_children.iter().copied() {
-                    crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
+                    crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
                     doc.nodes[child_id].layout_parent.set(Some(node_id));
                     doc.nodes[child_id].layout_child_of.set(Some(node_id));
                     if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
@@ -3003,7 +3004,7 @@ impl BaseDocument {
                         if child.is_clean_layout_child_of(node_id) {
                             continue;
                         }
-                        crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
+                        crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
                         doc.nodes[child_id].layout_parent.set(Some(node_id));
                     }
 
@@ -3021,7 +3022,7 @@ impl BaseDocument {
                     if !doc.nodes.get(fo).is_some_and(crate::layout::construct::is_foreign_object) {
                         continue;
                     }
-                    crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, fo));
+                    crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, fo));
                     doc.nodes[fo].layout_parent.set(Some(node_id));
                     if let Some(mut data) = doc.nodes[fo].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
                         data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -3029,36 +3030,37 @@ impl BaseDocument {
                 }
             }
 
-            // InFlow atomic inline boxes inside ruby annotations (`<rt>`) are laid out inside
-            // `inline_layout_data.annotations` rather than `node`'s own `layout_children`.
-            let ann_boxes: Vec<NodeId> = doc.nodes[node_id]
-                .element_data()
-                .and_then(|el| el.inline_layout_data.as_ref())
-                .filter(|il| !il.annotations.is_empty())
-                .map(|il| {
-                    let mut ids = Vec::new();
-                    for ann in &il.annotations {
-                        for ibox in ann.layout.inline_boxes() {
-                            if ibox.kind == parley::InlineBoxKind::InFlow {
-                                let cid = NodeId::from_u64(ibox.id);
-                                if !ids.contains(&cid) {
-                                    ids.push(cid);
-                                }
+            Self::resolve_annotation_in_flow_children(doc, node_id);
+
+            doc.nodes[node_id].set_damage(damage);
+    }
+
+    fn resolve_annotation_in_flow_children(doc: &mut BaseDocument, node_id: NodeId) {
+        let ann_boxes: Vec<NodeId> = doc.nodes[node_id]
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+            .filter(|il| !il.annotations.is_empty())
+            .map(|il| {
+                let mut ids = Vec::new();
+                for ann in &il.annotations {
+                    for ibox in ann.layout.inline_boxes() {
+                        if ibox.kind == parley::InlineBoxKind::InFlow {
+                            let cid = NodeId::from_u64(ibox.id);
+                            if !ids.contains(&cid) {
+                                ids.push(cid);
                             }
                         }
                     }
-                    ids
-                })
-                .unwrap_or_default();
-            for child_id in ann_boxes {
-                crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
-                doc.nodes[child_id].layout_parent.set(Some(node_id));
-                if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
-                    data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 }
+                ids
+            })
+            .unwrap_or_default();
+        for child_id in ann_boxes {
+            crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
+            doc.nodes[child_id].layout_parent.set(Some(node_id));
+            if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+                data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }
-
-            doc.nodes[node_id].set_damage(damage);
         }
     }
 
@@ -3110,6 +3112,12 @@ impl BaseDocument {
     }
 
     pub fn resolve_deferred_tasks(&mut self) {
+        while !self.deferred_construction_nodes.is_empty() {
+            self.resolve_deferred_tasks_pass();
+        }
+    }
+
+    fn resolve_deferred_tasks_pass(&mut self) {
         let mut deferred_construction_nodes = std::mem::take(&mut self.deferred_construction_nodes);
 
         // Deduplicate deferred tasks by node_id to avoid redundant work
@@ -3252,11 +3260,10 @@ impl BaseDocument {
                 ConstructionTaskResultData::InlineLayout(layout) => {
                     self.nodes[result.node_id].clear_layout_cache();
                     self.nodes[result.node_id].element_data_mut().unwrap().inline_layout_data = Some(layout);
+                    Self::resolve_annotation_in_flow_children(self, result.node_id);
                 }
             }
         }
-
-        self.deferred_construction_nodes.clear();
     }
 
     /// pyro: the `<foreignObject>`s of the inline `<svg>`s in the document

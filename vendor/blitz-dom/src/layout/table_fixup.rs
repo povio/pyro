@@ -321,8 +321,9 @@ pub(crate) fn wrap_inline_table_parts(doc: &mut BaseDocument, root: NodeId, anon
             let node = &doc.nodes[child];
             let Some(element) = node.element_data() else { continue };
             let Some(display) = node.display_style() else { continue };
-            if display.outside() == DisplayOutside::Inline
-                && display.inside() == DisplayInside::Flow
+            if ((display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow)
+                || display == style::values::specified::box_::Display::PyroRubyText
+                || display.is_pyro_ruby_text_container())
                 && !super::replaced::is_inline_box(element)
             {
                 wrap_runs(doc, child, anonymous, made);
