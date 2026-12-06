@@ -2798,23 +2798,32 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                     // pyro: HTML-in-Canvas: a canvas with content=drawable whose children are all
                     // inline is an inline root; that content is laid out, not painted in place.
-                    let eb_inline = (!hidden && !drawable_canvas) || !drawable_canvas;
-                    let eb_inline_pushed = eb_inline && self.push_eb_clip(own_eb_clip, scene);
-                    if !hidden && !drawable_canvas {
-                        cx.draw_inline_backplate(scene, content_position);
-                        cx.draw_marker(scene, content_position);
-                    }
                     if !drawable_canvas {
+                        for rect in &post_frag_own_clips {
+                            scene.push_clip_layer(Fill::NonZero, unscrolled_transform, rect);
+                        }
+                        let eb_inline_pushed = self.push_eb_clip(own_eb_clip, scene);
+                        if !hidden {
+                            cx.draw_inline_backplate(scene, content_position);
+                            cx.draw_marker(scene, content_position);
+                        }
                         cx.draw_inline_layout(scene, content_position);
-                    }
-                    self.layer_manager.maybe_pop_layer(scene, eb_inline_pushed);
-                    if !drawable_canvas {
+                        self.layer_manager.maybe_pop_layer(scene, eb_inline_pushed);
+                        for _ in &post_frag_own_clips {
+                            scene.pop_layer();
+                        }
                         cx.draw_children_above(scene, cx.transform, child_clip_rect);
                     }
                     if !cx.has_positioned_level_children() && !drawable_canvas {
+                        for rect in &post_frag_own_clips {
+                            scene.push_clip_layer(Fill::NonZero, unscrolled_transform, rect);
+                        }
                         let eb_over = self.push_eb_clip(own_eb_clip, scene);
                         cx.draw_inline_boxes_over_atomics(scene, content_position);
                         self.layer_manager.maybe_pop_layer(scene, eb_over);
+                        for _ in &post_frag_own_clips {
+                            scene.pop_layer();
+                        }
                     }
                 }
         }
@@ -8832,7 +8841,10 @@ impl ElementCx<'_, '_> {
             for entry in entries {
                 let (container, start, end, unclipped_top, block_offset) = entry;
                 let vertical_rtl = tree[container].vertical_column_fragments().map(|(_, rtl)| rtl);
-                if !subtree_has_post_frag_offset(tree, child_id, flow_all, vertical_rtl)
+                let defer_own_offset = flow_all
+                    && !tree[child_id].flags.is_inline_root()
+                    && node_has_post_frag_offset(tree, child_id, vertical_rtl);
+                if !(defer_own_offset || subtree_has_post_frag_offset(tree, child_id, false, vertical_rtl))
                     && let Some(local_clip) = self.context.post_frag_local_clip(container, child_id, start, end, unclipped_top, block_offset)
                 {
                     applied.push((entry, local_clip));
