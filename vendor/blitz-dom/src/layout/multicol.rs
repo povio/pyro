@@ -5061,6 +5061,33 @@ impl BaseDocument {
                 }
             }
         }
+        // pyro: an out-of-flow box inside a nested multi-column container whose containing block
+        // is an outer box inside this container (`found.container`) was skipped when the nested
+        // container's own breaks were collected: include it from its containing block's hoisted list.
+        let hoisted = node.hoisted_children.borrow();
+        if !hoisted.is_empty() && found.container.is_some_and(|c| c != parent) {
+            for &hid in hoisted.iter() {
+                if !self.nodes[hid].is_out_of_flow() {
+                    continue;
+                }
+                let mut via_nested_mc = false;
+                let mut cur = self.nodes[hid].layout_parent.get();
+                while let Some(a) = cur {
+                    if a == parent {
+                        break;
+                    }
+                    if is_multicol_node(&self.nodes[a]) {
+                        via_nested_mc = true;
+                        break;
+                    }
+                    cur = self.nodes[a].layout_parent.get();
+                }
+                if via_nested_mc {
+                    self.collect_oof_break(hid, found, trims);
+                }
+            }
+        }
+        drop(hoisted);
         // pyro: CSS Break 3 § 5.2 — a trailing child's bottom margin contained by an auto-height
         // non-collapsing block container (e.g. `flow-root`, `fieldset`) is truncated when an
         // unforced break falls within it (WPT css-break `trailing-child-margin-000`, `-002`).
@@ -5175,7 +5202,29 @@ impl BaseDocument {
             if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
                 found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
             }
+            let strict_len = found.strict.len();
+            let loose_len = found.loose.len();
+            let whole_len = found.whole.len();
             crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+            if cb != container {
+                let clamp_above_cb = |ranges: &mut Vec<(f32, f32)>, from: usize| {
+                    let mut out = from;
+                    for i in from..ranges.len() {
+                        let (mut a, b) = ranges[i];
+                        if a < cb_top {
+                            a = cb_top;
+                        }
+                        if b > a + EPSILON {
+                            ranges[out] = (a, b);
+                            out += 1;
+                        }
+                    }
+                    ranges.truncate(out);
+                };
+                clamp_above_cb(&mut found.strict, strict_len);
+                clamp_above_cb(&mut found.loose, loose_len);
+                clamp_above_cb(&mut found.whole, whole_len);
+            }
             found.oof_bottom = found.oof_bottom.max(found.bottom.min(clip_end));
             if found.nested_in_multicol {
                 found.bottom = previous_bottom;
@@ -5183,8 +5232,11 @@ impl BaseDocument {
             found.in_oof = previous_in_oof;
             found.constrained_end = previous_constrained;
         } else {
-            found.strict.push((child_top, child_bottom));
-            found.loose.push((child_top, child_bottom));
+            let keep_top = if cb != container { child_top.max(cb_top) } else { child_top };
+            if child_bottom > keep_top + EPSILON {
+                found.strict.push((keep_top, child_bottom));
+                found.loose.push((keep_top, child_bottom));
+            }
         }
     }
 
@@ -5327,6 +5379,7 @@ impl BaseDocument {
         found: &mut Found,
     ) {
         if avoids_column_break_inside(style)
+            && !found.parallel
             && !(found.in_oof && found.constrained_end.is_some_and(|anc| child_top >= anc - EPSILON))
         {
             found.strict.push((child_top, child_bottom));
@@ -7114,7 +7167,8 @@ impl BaseDocument {
             for &(cell_id, cell_top, whole, _) in &parts {
                 let cell_layout = self.nodes[cell_id].unrounded_layout();
                 let cell_bottom = cell_top + cell_layout.size.height;
-                if band_of(cell_top).is_some_and(|band| band_cells[band] > 1) {
+                let cell_parallel = band_of(cell_top).is_some_and(|band| band_cells[band] > 1);
+                if cell_parallel {
                     self.collect_parallel_item_monolithics(cell_id, cell_top, found, true);
                 }
                 if whole {
@@ -7131,7 +7185,15 @@ impl BaseDocument {
                         found.whole.push(range);
                     }
                 }
+                let prev_parallel = found.parallel;
+                let prev_parallel_end = found.parallel_end;
+                if cell_parallel {
+                    found.parallel = true;
+                    found.parallel_end = found.parallel_end.max(cell_bottom);
+                }
                 crate::util::ensure_stack(|| self.collect_breaks(cell_id, cell_top, found, None, trims));
+                found.parallel = prev_parallel;
+                found.parallel_end = prev_parallel_end;
             }
             let last = bands.len() - 1;
             found.strict.push((table_box_top, if whole_bands[0] { bands[0].1 } else { bands[0].0 + 2.0 * EPSILON }));
