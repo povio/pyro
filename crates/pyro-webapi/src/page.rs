@@ -3319,6 +3319,11 @@ impl PageDom {
         self.layout.try_borrow().ok()
     }
 
+    /// Returns whether this page has an active CSS Layout API worklet realm.
+    pub fn has_layout_worklet(&self) -> bool {
+        self.layout_worklet.borrow().is_some()
+    }
+
     /// Re-reads a child frame's viewport (see [`PageDom::layout`]). A
     /// changed size after the first queues one `resize` task for the
     /// child's window, as Chrome fires it after the layout that resized the

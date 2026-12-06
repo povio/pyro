@@ -348,6 +348,8 @@ pub struct Snapshot {
     pub paint_worklets: Vec<pyro_dom::geometry::PaintWorkletImage>,
     /// pyro: precomputed CSS Layout API (`display: layout(...)`) snapshots for render-thread layout.
     pub layout_worklets: Vec<(u64, blitz_dom::custom_layout::CustomLayoutSnapshot)>,
+    /// pyro: precomputed CSS Layout API snapshots per child frame document (by frame client id).
+    pub frame_layout_worklets: Vec<(String, Vec<(u64, blitz_dom::custom_layout::CustomLayoutSnapshot)>)>,
     /// The document as HTML: current DOM, form state written into
     /// attributes, `<style>` text from the style engine (CSSOM edits
     /// included), no scripts.
@@ -2249,6 +2251,7 @@ impl Renderer {
                 }
                 if let Some(m) = self.mirrors.get_mut(&live.page) {
                     m.doc.set_frame_animations(snap.frame_animations.iter().cloned().collect());
+                    m.doc.set_frame_layout_worklets(snap.frame_layout_worklets.iter().cloned().collect());
                     // pyro: the `content-visibility: auto` state the layout engine determined (which
                     // contents it skips, the remembered sizes), so this document paints what the page's
                     // queries saw.

@@ -550,8 +550,11 @@ impl BaseDocument {
                 if let Some((x, y)) = frame_scroll {
                     sub_doc.set_viewport_scroll(crate::Point { x, y });
                 }
+                let frame_worklets = entry.and_then(|frame| self.frame_layout_worklets.get(&frame.client).cloned());
                 sub_doc.frame_animations = frame_animations.clone();
                 sub_doc.sample_frame_animations(frame_effects.as_deref().map(|v| v.as_slice()));
+                sub_doc.frame_layout_worklets = self.frame_layout_worklets.clone();
+                sub_doc.install_frame_layout_worklets(frame_worklets.as_deref());
                 // pyro: its scroll timelines read the frame's scroll position as given (its viewport
                 // clamps it until laid out): its resolve places them at it, styling and laying out
                 // again within that one resolve (`resample_scroll_driven`), each frame resolved once.

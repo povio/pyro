@@ -887,6 +887,21 @@ impl Page {
         update_frame_documents_of(&self.frames, self.main_frame.page_dom.as_ref(), None)
     }
 
+    /// Returns `(frame_client, page_dom)` for all child frames with an active layout worklet.
+    pub fn layout_worklet_frames(&self) -> Vec<(String, Rc<pyro_webapi::PageDom>)> {
+        self.frames
+            .keys()
+            .into_iter()
+            .filter(|k| k.child.is_some())
+            .filter_map(|k| {
+                self.frames.with_frame(k, |f| {
+                    let pd = f.page_dom.clone()?;
+                    pd.has_layout_worklet().then(|| (document_client(f), pd))
+                })?
+            })
+            .collect()
+    }
+
     /// Copies the page's own request options (extra headers, cache bypass)
     /// into `defaults`, e.g. those derived from a user agent override.
     fn apply_request_options(&self, defaults: &mut pyro_net::RequestDefaults) {

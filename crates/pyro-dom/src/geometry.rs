@@ -1363,6 +1363,10 @@ pub trait GeometrySource {
     fn page_id(&self) -> Option<u64> {
         None
     }
+    /// pyro: render keys of elements in this document using CSS Layout API (`display: layout(...)`).
+    fn layout_worklet_keys(&self) -> Vec<u64> {
+        Vec::new()
+    }
     /// The elements running view transitions paint as pseudo-elements instead of themselves.
     fn transition_hidden_elements(&self) -> Vec<u64> {
         Vec::new()

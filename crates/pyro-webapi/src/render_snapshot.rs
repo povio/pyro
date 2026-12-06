@@ -134,7 +134,14 @@ impl PageDom {
             .into_iter()
             .map(|(node, json)| (pyro_dom::snapshot::render_key(node), json))
             .collect();
-        if frame.elements.is_empty() && transitions.is_empty() && cues.is_empty() {
+        let layout_keys = if self.layout_worklet.borrow().is_some() {
+            let layout = self.layout();
+            let dom = self.dom.borrow();
+            layout.layout_worklet_keys(&dom)
+        } else {
+            Vec::new()
+        };
+        if frame.elements.is_empty() && transitions.is_empty() && cues.is_empty() && layout_keys.is_empty() {
             return (self.snapshot_as(base_url, None, Form::Html, &[]), None, cues);
         }
         let mut keys: Vec<u64> = frame.elements.iter().map(|e| e.key).collect();
@@ -143,6 +150,7 @@ impl PageDom {
             keys.extend(scope.new.iter().map(|item| item.key));
         }
         keys.extend(cues.iter().map(|&(k, _)| k));
+        keys.extend(layout_keys);
         (
             self.snapshot_as(base_url, None, Form::Html, &keys),
             (!frame.elements.is_empty()).then_some(frame),

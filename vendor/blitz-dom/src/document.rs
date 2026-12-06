@@ -658,6 +658,12 @@ pub struct BaseDocument {
     /// (handed down to nested frames).
     pub(crate) frame_animations:
         std::sync::Arc<HashMap<String, std::sync::Arc<Vec<(u64, crate::animation::ElementEffects)>>>>,
+    /// pyro: precomputed CSS Layout API snapshots of frame documents, by frame client
+    /// (`data-pyro-frame-client`): installed into those sub-documents at each resolve, their
+    /// elements by `data-pyro-key` (handed down to nested frames).
+    pub(crate) frame_layout_worklets: std::sync::Arc<
+        HashMap<String, Vec<(u64, crate::layout::custom_layout::CustomLayoutSnapshot)>>,
+    >,
     /// Load state (abort controller and in-flight request id) for each
     /// `<iframe>` element whose sub-document is loaded automatically
     pub(crate) iframe_loads: HashMap<NodeId, crate::iframe::IframeLoad>,
@@ -1177,6 +1183,7 @@ impl BaseDocument {
             cv_work: std::cell::Cell::new(0),
             ua_stylesheets: config.ua_stylesheets.clone(),
             frame_animations: Default::default(),
+            frame_layout_worklets: Default::default(),
             iframe_loads: HashMap::new(),
 
             #[cfg(feature = "custom-widget")]

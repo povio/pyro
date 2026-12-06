@@ -264,6 +264,48 @@ pub fn mark_relayout(doc: &mut BaseDocument, node_id: NodeId) {
     }
 }
 
+impl BaseDocument {
+    /// pyro: replaces the per-frame CSS Layout API snapshots (by frame client id).
+    pub fn set_frame_layout_worklets(
+        &mut self,
+        frames: std::collections::HashMap<String, Vec<(u64, CustomLayoutSnapshot)>>,
+    ) {
+        if frames.is_empty() && self.frame_layout_worklets.is_empty() {
+            return;
+        }
+        self.frame_layout_worklets = std::sync::Arc::new(frames);
+    }
+
+    /// pyro: installs precomputed CSS Layout API snapshots on a child frame document
+    /// keyed by `data-pyro-key`.
+    pub(crate) fn install_frame_layout_worklets(&mut self, frame: Option<&[(u64, CustomLayoutSnapshot)]>) {
+        let Some(frame) = frame else {
+            if !self.layout_worklet_snapshots.is_empty() {
+                self.layout_worklet_snapshots.clear();
+            }
+            return;
+        };
+        let attr = markup5ever::LocalName::from("data-pyro-key");
+        let keyed: std::collections::HashMap<u64, NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.element_data().is_some_and(|e| crate::engine_marked(&self.frames.nonce, e)))
+            .filter_map(|(id, node)| Some((node.reserved_attr(&attr)?.parse::<u64>().ok()?, id)))
+            .collect();
+        self.layout_worklet_snapshots.clear();
+        let mut to_relayout = Vec::new();
+        for (key, snap) in frame {
+            if let Some(&id) = keyed.get(key) {
+                self.layout_worklet_snapshots.insert(id, snap.clone());
+                to_relayout.push(id);
+            }
+        }
+        for id in to_relayout {
+            mark_relayout(self, id);
+        }
+    }
+}
+
 impl LayoutPassState<'_> {
     pub(crate) fn is_custom_layout_registered(&self, dom_id: NodeId) -> bool {
         let Some(name) = self.nodes[dom_id]
@@ -326,13 +368,13 @@ impl LayoutPassState<'_> {
             min_size.width,
             max_size.width,
         );
-        let stretched_from_indefinite_parent = inputs.parent_size.height.is_none()
-            && known_size.height.is_none()
+        let child_is_vertical = self.nodes[dom_id].writing_mode().is_vertical();
+        let stretched_from_indefinite_parent = known_size.height.is_none()
             && self.nodes[dom_id].parent.is_some_and(|pid| {
                 let p = &self.nodes[pid];
                 match p.taffy_display() {
-                    taffy::Display::Flex => !p.is_column_flex_container(),
-                    taffy::Display::Grid => true,
+                    taffy::Display::Flex => inputs.parent_size.height.is_none() && !p.is_column_flex_container(),
+                    taffy::Display::Grid => grid_parent_block_track_is_indefinite(p, child_is_vertical),
                     _ => false,
                 }
             });
@@ -679,5 +721,43 @@ impl LayoutPassState<'_> {
         entry.registered = true;
         entry.layout_output = res.clone();
         res
+    }
+}
+
+/// Whether a grid parent's block-axis track for a child with `child_is_vertical` has an
+/// indefinite (intrinsic / auto) size that should yield `fixedBlockSize: null`.
+fn grid_parent_block_track_is_indefinite(parent: &crate::Node, child_is_vertical: bool) -> bool {
+    use style::values::generics::grid::{GenericTrackBreadth, GenericTrackListValue, GenericTrackSize, GridTemplateComponent};
+    let Some(styles) = parent.primary_styles() else {
+        return false;
+    };
+    let pos = styles.get_position();
+    let parent_is_vertical = parent.writing_mode().is_vertical();
+    let use_rows = parent_is_vertical == child_is_vertical;
+    let container_indefinite = if child_is_vertical { pos.width.is_auto() } else { pos.height.is_auto() };
+    let template = if use_rows { &pos.grid_template_rows } else { &pos.grid_template_columns };
+    let track_definite = |ts: &style::values::computed::TrackSize| match ts {
+        GenericTrackSize::Breadth(b) => match b {
+            GenericTrackBreadth::Breadth(lp) => lp.to_percentage().is_none() || !container_indefinite,
+            GenericTrackBreadth::Flex(_) => !container_indefinite,
+            GenericTrackBreadth::Auto | GenericTrackBreadth::MinContent | GenericTrackBreadth::MaxContent => false,
+        },
+        GenericTrackSize::Minmax(_, max_b) => match max_b {
+            GenericTrackBreadth::Breadth(lp) => lp.to_percentage().is_none() || !container_indefinite,
+            GenericTrackBreadth::Flex(_) => !container_indefinite,
+            GenericTrackBreadth::Auto | GenericTrackBreadth::MinContent | GenericTrackBreadth::MaxContent => false,
+        },
+        GenericTrackSize::FitContent(_) => false,
+    };
+    match template {
+        GridTemplateComponent::None => {
+            let auto_tracks = if use_rows { &pos.grid_auto_rows } else { &pos.grid_auto_columns };
+            auto_tracks.0.iter().all(|ts| !track_definite(ts))
+        }
+        GridTemplateComponent::TrackList(list) => list.values.iter().any(|v| match v {
+            GenericTrackListValue::TrackSize(ts) => !track_definite(ts),
+            GenericTrackListValue::TrackRepeat(rep) => rep.track_sizes.iter().any(|ts| !track_definite(ts)),
+        }),
+        GridTemplateComponent::Subgrid(_) => false,
     }
 }

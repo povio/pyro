@@ -4996,6 +4996,12 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
                 .and_then(|parent| self.nodes.get(parent))
                 .and_then(|parent| parent.element_data())
                 .is_some_and(|parent| parent.is_drawable_canvas())
+            // pyro: CSS Layout API: children of a registered `layout()` box establish
+            // independent formatting contexts (also when falling back to block layout).
+            || self
+                .node_from_id(child_node_id)
+                .parent
+                .is_some_and(|p| self.is_custom_layout_registered(p))
     }
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {

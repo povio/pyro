@@ -536,6 +536,7 @@ impl BlitzGeometry {
             transition_frames: Vec::new(),
             paint_worklets: Vec::new(),
             layout_worklets: Vec::new(),
+            frame_layout_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
@@ -1694,6 +1695,10 @@ impl GeometrySource for BlitzGeometry {
 
     fn page_id(&self) -> Option<u64> {
         Some(self.page)
+    }
+
+    fn layout_worklet_keys(&self) -> Vec<u64> {
+        collect_layout_worklets(self.page).into_iter().map(|(k, _)| k).collect()
     }
 
     fn paint_worklet_requests(
