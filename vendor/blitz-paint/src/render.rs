@@ -2165,9 +2165,24 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 b.abs() > 1e-9 || c.abs() > 1e-9
             }) && self.has_blending_descendant(node)
         };
+        let will_change_translate = styles
+            .get_box()
+            .will_change
+            .bits
+            .contains(style::values::specified::box_::WillChangeBits::TRANSFORM)
+            && cx.frame.border_width != kurbo::Insets::ZERO
+            && node.transform().as_deref().is_some_and(|t| {
+                let [a, b, c, d, tx, ty] = t.as_coeffs();
+                a == 1.0
+                    && b == 0.0
+                    && c == 0.0
+                    && d == 1.0
+                    && (tx.fract().abs() > 1e-4 || ty.fract().abs() > 1e-4)
+            });
         let local_raster_pushed = self.composite_3d
-            && (node.flags.contains(blitz_dom::node::NodeFlags::FLATTENS_3D) || turned_blending())
-            && node.children.iter().any(|&child| self.dom.get_node(child).is_some_and(|child| child.is_element()))
+            && (((node.flags.contains(blitz_dom::node::NodeFlags::FLATTENS_3D) || turned_blending())
+                && node.children.iter().any(|&child| self.dom.get_node(child).is_some_and(|child| child.is_element())))
+                || will_change_translate)
             // pyro (lane H2): a plane drawn through a perspective is rasterized in its plane already.
             && !(self.three_d.depth.get() > 0 && node.plane_3d().is_some_and(|plane| plane.is_projective()));
         if local_raster_pushed {
@@ -2322,13 +2337,41 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 self.post_frag_local_clip(container, node.id, start, end, unclipped_top, block_offset)
             })
             .collect();
-        for rect in &post_frag_own_clips {
-            scene.push_clip_layer(Fill::NonZero, cx.transform, rect);
+        let is_root = self.root_element_id == Some(node.id);
+        let shared_own_bg = paints_own_box
+            && !is_root
+            && self.canvas_background != Some(node.id)
+            && cx.context.backgrounds
+            && should_clip
+            && handed.is_none()
+            && wrapper_clip.is_none()
+            && !is_text_input
+            && cx.background_inside_overflow(&own_clip);
+        let can_clip_own_bg_directly = !post_frag_own_clips.is_empty()
+            && paints_own_box
+            && !is_root
+            && self.canvas_background != Some(node.id)
+            && !shared_own_bg
+            && cx.context.backgrounds
+            && !cx.devtools.show_layout
+            && !node.data.is_element_with_tag_name(&local_name!("fieldset"))
+            && !matches!(&cx.element.special_data, blitz_dom::node::SpecialElementData::TableRoot(_))
+            && cx.context.dom.table_cell_positioned_parts(node.id).iter().all(Option::is_none);
+        let mut own_bg_drawn_directly = false;
+        if can_clip_own_bg_directly
+            && let Some(combined_clip) = post_frag_own_clips.iter().copied().reduce(|a, b| a.intersect(b))
+        {
+            own_bg_drawn_directly = cx.draw_plain_solid_background_clipped(scene, combined_clip);
         }
-        if paints_own_box {
+        let pushed_post_frag_own_clips = if own_bg_drawn_directly { 0 } else { post_frag_own_clips.len() };
+        if !own_bg_drawn_directly {
+            for rect in &post_frag_own_clips {
+                scene.push_clip_layer(Fill::NonZero, cx.transform, rect);
+            }
+        }
+        if paints_own_box && !own_bg_drawn_directly {
             // pyro: the root element paints the canvas background, under its own shadow, in
             // place of its background; the body whose background that is paints none.
-            let is_root = self.root_element_id == Some(node.id);
             if is_root
                 && cx.context.backgrounds
                 && let Some(source) = self.canvas_background
@@ -2358,8 +2401,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 if !shared_background { cx.draw_background(scene); }
             }
             cx.draw_inset_box_shadow(scene);
+        } else if shared_own_bg {
+            shared_background = true;
         }
-        if cx.context.backgrounds && !hidden {
+        if cx.context.backgrounds && !hidden && !own_bg_drawn_directly {
             cx.draw_table_row_backgrounds(scene);
         }
         // pyro: a collapsed table whose cells hold half of the borders around them draws the
@@ -2370,16 +2415,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let borders_in_phases = cx.table_borders_in_phases();
         let borders_after_cells = !borders_in_phases && matches!(&cx.element.special_data,
             blitz_dom::node::SpecialElementData::TableRoot(table) if table.collapsed_edges.is_some());
-        if !borders_after_cells && !borders_in_phases && !hidden {
+        if !borders_after_cells && !borders_in_phases && !hidden && !own_bg_drawn_directly {
             cx.draw_table_borders(scene);
         }
-        if paints_own_box {
+        if paints_own_box && !own_bg_drawn_directly {
             cx.draw_border(scene);
         }
-        if !hidden {
+        if !hidden && !own_bg_drawn_directly {
             cx.stroke_devtools(scene);
         }
-        let (legend_pre, legend_post) = if node.data.is_element_with_tag_name(&local_name!("fieldset"))
+        let (legend_pre, legend_post) = if !own_bg_drawn_directly
+            && node.data.is_element_with_tag_name(&local_name!("fieldset"))
             && (should_clip || *node.scroll_offset() != blitz_dom::Point::ZERO)
             && self.dom.fieldset_rendered_legend(node.id).is_some()
         {
@@ -2409,7 +2455,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         for &cid in &legend_pre {
             cx.draw_paint_child(scene, cid, cx.transform, clip_rect);
         }
-        for _ in 0..post_frag_own_clips.len() { scene.pop_layer(); }
+        for _ in 0..pushed_post_frag_own_clips { scene.pop_layer(); }
         if wrapper_clip.is_some() { scene.pop_layer(); }
         if handed.is_some() {
             scene.pop_layer();
@@ -8607,10 +8653,11 @@ impl ElementCx<'_, '_> {
             let entries = std::mem::take(&mut *self.context.post_frag_clip.borrow_mut());
             let mut deferred = Vec::new();
             let mut applied = Vec::new();
+            let flow_all = self.context.flow_phase.get() == FlowPhase::All;
             for entry in entries {
                 let (container, start, end, unclipped_top, block_offset) = entry;
                 let vertical_rtl = tree[container].vertical_column_fragments().map(|(_, rtl)| rtl);
-                if !subtree_has_post_frag_offset(tree, child_id, false, vertical_rtl)
+                if !subtree_has_post_frag_offset(tree, child_id, flow_all, vertical_rtl)
                     && let Some(local_clip) = self.context.post_frag_local_clip(container, child_id, start, end, unclipped_top, block_offset)
                 {
                     applied.push((entry, local_clip));
@@ -8618,7 +8665,7 @@ impl ElementCx<'_, '_> {
                     deferred.push(entry);
                 }
             }
-            if !applied.is_empty() {
+            if !applied.is_empty() && !(flow_all && is_plain_solid_bg_leaf(self.context.dom.as_ref(), child_id)) {
                 let lifted_parent = self.paint_child_parent_transform(child_id, parent_style_transform);
                 let child_transform = self.context.node_transform(&tree[child_id], lifted_parent);
                 let mut pushed = 0usize;
@@ -8646,7 +8693,9 @@ impl ElementCx<'_, '_> {
                 }
                 return;
             }
-            *self.context.post_frag_clip.borrow_mut() = deferred;
+            let mut restored: Vec<_> = applied.into_iter().map(|(e, _)| e).collect();
+            restored.extend(deferred);
+            *self.context.post_frag_clip.borrow_mut() = restored;
         }
         // pyro: a spanner's row paints that spanner alone, whole (`spanner_row_spanner`), and the
         // boxes it is in (their own boxes left out: `spanner_row_container`).
@@ -11321,6 +11370,73 @@ fn split_inline_cb_relative_block(tree: &blitz_dom::NodeTree, id: NodeId, vertic
         cur = anc_node.parent;
     }
     0.0
+}
+
+/// pyro: whether `id` is a leaf element whose painting consists only of a plain unrounded
+/// `border-box` solid background color (no children, inline layout, borders, shadows, outlines,
+/// clipping, or effects), so `post_frag_clip` can clip its background rect directly without
+/// pushing a `push_clip_layer`.
+fn is_plain_solid_bg_leaf(dom: &BaseDocument, id: NodeId) -> bool {
+    let Some(node) = dom.get_node(id) else {
+        return false;
+    };
+    if node.paint_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
+        || node.flags.is_inline_root()
+        || node.flags.contains(blitz_dom::node::NodeFlags::INLINE_PASS_ENTRY)
+        || node.is_split_inline()
+        || node.is_inline_with_only_block_children()
+        || node.is_root_element()
+        || node.data.is_element_with_tag_name(&local_name!("fieldset"))
+        || node.layout_data().table_cell_index != u32::MAX
+        || !dom.table_cell_positioned_parts(id).iter().all(Option::is_none)
+    {
+        return false;
+    }
+    let Some(el) = node.element_data() else {
+        return false;
+    };
+    if !matches!(el.special_data, blitz_dom::node::SpecialElementData::None) {
+        return false;
+    }
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    let box_style = style.get_box();
+    let effects = style.get_effects();
+    let border = style.get_border();
+    let outline = style.get_outline();
+    let zero_lp_pct = |lp: &style::values::computed::NonNegativeLengthPercentage| {
+        lp.0.resolve(style::values::computed::CSSPixelLength::new(0.0)).px() == 0.0
+            && lp.0.resolve(style::values::computed::CSSPixelLength::new(100.0)).px() == 0.0
+    };
+    !box_style.display.is_inline_flow()
+        && matches!(box_style.overflow_x, style::values::computed::Overflow::Visible)
+        && matches!(box_style.overflow_y, style::values::computed::Overflow::Visible)
+        && !box_style.used_containment().contains(style::values::specified::box_::Contain::PAINT)
+        && effects.opacity >= 1.0
+        && effects.filter.0.is_empty()
+        && effects.backdrop_filter.0.is_empty()
+        && effects.box_shadow.0.is_empty()
+        && matches!(effects.mix_blend_mode, style::computed_values::mix_blend_mode::T::Normal)
+        && outline.outline_style.none_or_hidden()
+        && border.border_top_style.none_or_hidden()
+        && border.border_right_style.none_or_hidden()
+        && border.border_bottom_style.none_or_hidden()
+        && border.border_left_style.none_or_hidden()
+        && zero_lp_pct(&border.border_top_left_radius.0.width)
+        && zero_lp_pct(&border.border_top_left_radius.0.height)
+        && zero_lp_pct(&border.border_top_right_radius.0.width)
+        && zero_lp_pct(&border.border_top_right_radius.0.height)
+        && zero_lp_pct(&border.border_bottom_right_radius.0.width)
+        && zero_lp_pct(&border.border_bottom_right_radius.0.height)
+        && zero_lp_pct(&border.border_bottom_left_radius.0.width)
+        && zero_lp_pct(&border.border_bottom_left_radius.0.height)
+        && dom.transition_paint.as_deref().is_none_or(|state| !state.roots.contains_key(&id))
+        && !node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)
+        && matches!(style.get_clip_path(), style::values::computed::basic_shape::ClipPath::None)
+        && matches!(effects.clip, style::values::generics::ClipRectOrAuto::Auto)
+        && style.get_svg().mask_image.0.iter().all(|img| matches!(img, style::values::generics::image::GenericImage::None))
+        && matches!(border.border_image_source, style::values::generics::image::GenericImage::None)
 }
 
 /// pyro: whether `id` has a post-fragmentation offset (`position: relative` or CSS `transform`).

@@ -221,6 +221,46 @@ impl ElementCx<'_, '_> {
         self.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
     }
 
+    /// pyro: fast-path for `post_frag_own_clips` when an element's own box paints at most a single
+    /// unrounded, non-image solid `background-color` clipped to `border-box`. Intersects the fill
+    /// rectangle directly with `clip_rect` in the element's own coordinate space so no intermediate
+    /// clip layer is pushed (avoiding clip-layer AA differences on transformed fragments).
+    pub(super) fn draw_plain_solid_background_clipped(
+        &self,
+        scene: &mut impl PaintScene,
+        clip_rect: Rect,
+    ) -> bool {
+        if self.frame.has_border_radius()
+            || self.frame.corner_curvature.is_some()
+            || self.border_shape().is_some()
+            || self.frame.border_width != kurbo::Insets::ZERO
+            || !self.style.get_effects().box_shadow.0.is_empty()
+            || self.node.layout_data().table_cell_index != u32::MAX
+            || self.context.dom.device().forced_colors().is_active()
+        {
+            return false;
+        }
+        let bg_styles = self.style.get_background();
+        if bg_styles.background_image.0.len() != 1
+            || !matches!(bg_styles.background_image.0[0], GenericImage::None)
+            || !matches!(bg_styles.background_clip.0[0], StyloBackgroundClip::BorderBox)
+        {
+            return false;
+        }
+        let current_color = self.style.clone_color();
+        let bg_color = bg_styles
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        if bg_color != Color::TRANSPARENT {
+            let clipped = self.frame.border_box.intersect(clip_rect);
+            if clipped.width() > 0.0 && clipped.height() > 0.0 {
+                scene.fill(Fill::NonZero, self.transform, bg_color, None, &clipped);
+            }
+        }
+        true
+    }
+
     /// pyro: in the collapsed borders model, a cell's background does not extend into wider
     /// collapsed borders of other cells along the same grid lines (WPT css-tables
     /// `collapsed-border-background-inset`).

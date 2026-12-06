@@ -632,7 +632,37 @@ impl ElementCx<'_, '_> {
                         && is_exact(radii.top_right)
                         && is_exact(radii.bottom_right)
                         && is_exact(radii.bottom_left);
-                    if stroke_is_exact {
+                    let is_broken_slice = border.box_decoration_break
+                        == style::values::computed::BoxDecorationBreak::Slice
+                        && self.context.column_pass_container.get().is_some_and(|container| {
+                            let dom = self.context.dom.as_ref();
+                            let tree = dom.tree();
+                            let Some(columns) = dom.column_fragments(container) else {
+                                return false;
+                            };
+                            let vertical = tree[container].vertical_column_fragments().is_some();
+                            let h = if vertical {
+                                self.node.unrounded_layout().size.height
+                            } else {
+                                self.node.final_layout().size.height
+                            };
+                            super::static_top_in_container(tree, container, self.node.id, vertical)
+                                .is_some_and(|top| {
+                                    columns
+                                        .fragments
+                                        .iter()
+                                        .filter(|f| {
+                                            !f.spanner && top + h > f.start + 0.5 && top < f.end - 0.5
+                                        })
+                                        .count()
+                                        > 1
+                                })
+                        });
+                    if stroke_is_exact
+                        && (!is_broken_slice
+                            || !self.frame.has_border_radius()
+                            || width < 2.0 * self.scale)
+                    {
                         let half_width = width / 2.0;
                         // Center-line rect, and corner radii shrunk to match.
                         let centerline_box = bb - Insets::uniform(half_width);
