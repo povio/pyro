@@ -17,21 +17,33 @@ use crate::{
 /// A baseline, cached per name on the connection. The PNG is decoded on the
 /// render thread the first time a render is compared with it (never on a
 /// hash hit), then kept decoded.
+pub type SharedBaselineImage = Arc<OnceLock<Result<RgbaImage, String>>>;
+
 pub struct Baseline {
     /// xxh3 of the PNG bytes.
     pub digest: u64,
     png: Mutex<Option<Vec<u8>>>,
-    image: OnceLock<Result<RgbaImage, String>>,
+    image: SharedBaselineImage,
     /// Display-list hash of a render that matched it exactly (0: none yet).
     scene_hash: AtomicU64,
 }
 
 impl Baseline {
     pub fn from_png(png: Vec<u8>, scene_hash: Option<u64>) -> Baseline {
+        let digest = crate::digest(&png);
+        Self::from_png_with_shared(png, digest, scene_hash, Arc::new(OnceLock::new()))
+    }
+
+    pub fn from_png_with_shared(
+        png: Vec<u8>,
+        digest: u64,
+        scene_hash: Option<u64>,
+        image: SharedBaselineImage,
+    ) -> Baseline {
         Baseline {
-            digest: crate::digest(&png),
+            digest,
             png: Mutex::new(Some(png)),
-            image: OnceLock::new(),
+            image,
             scene_hash: AtomicU64::new(scene_hash.unwrap_or(0)),
         }
     }
@@ -40,7 +52,7 @@ impl Baseline {
         Baseline {
             digest: 0,
             png: Mutex::new(None),
-            image: OnceLock::from(Ok(image)),
+            image: Arc::new(OnceLock::from(Ok(image))),
             scene_hash: AtomicU64::new(scene_hash.unwrap_or(0)),
         }
     }

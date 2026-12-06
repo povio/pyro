@@ -134,6 +134,7 @@ pub(crate) struct Renders {
     captures: HashMap<u64, CaptureWait>,
     matches: HashMap<u64, MatchWait>,
     baselines: HashMap<String, Arc<Baseline>>,
+    baseline_images: HashMap<u64, pyro_render::worker::SharedBaselineImage>,
     next: u64,
     /// `IO` streams by handle: bytes and the read offset.
     streams: HashMap<String, (Vec<u8>, usize)>,
@@ -189,6 +190,7 @@ impl Renders {
         self.captures.clear();
         self.matches.clear();
         self.baselines.clear();
+        self.baseline_images.clear();
         for page in self.live.keys().copied().collect::<Vec<_>>() {
             self.forget(page);
         }
@@ -1632,8 +1634,22 @@ impl EngineHost {
                     let digest = pyro_render::digest(png);
                     let cached = self.renders.baselines.get(&spec.name).filter(|b| b.digest == digest).cloned();
                     let b = cached.unwrap_or_else(|| {
+                        if self.renders.baseline_images.len() >= 32 {
+                            self.renders.baseline_images.clear();
+                        }
+                        let shared = self
+                            .renders
+                            .baseline_images
+                            .entry(digest)
+                            .or_insert_with(|| Arc::new(std::sync::OnceLock::new()))
+                            .clone();
                         // Decoded on the render thread when first compared.
-                        let b = Arc::new(Baseline::from_png(png.clone(), spec.scene_hash));
+                        let b = Arc::new(Baseline::from_png_with_shared(
+                            png.clone(),
+                            digest,
+                            spec.scene_hash,
+                            shared,
+                        ));
                         self.renders.baselines.insert(spec.name.clone(), b.clone());
                         b
                     });
