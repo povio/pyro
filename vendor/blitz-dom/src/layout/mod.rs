@@ -2683,11 +2683,7 @@ impl LayoutPassState<'_> {
                                     *s.get_box().get_appearance(),
                                     style::computed_values::appearance::T::Base
                                         | style::computed_values::appearance::T::None
-                                )
-                                    && matches!(
-                                        s.clone_line_height(),
-                                        style::values::computed::font::LineHeight::Normal
-                                    )
+                                ) && construct::input_line_is_normal(&s)
                             }) {
                                 line.map(|m| m.line_height / scale).or(resolved_line_height)
                             } else if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
