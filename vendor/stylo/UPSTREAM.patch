@@ -9494,7 +9494,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-05 22:09:43
++++ b/servo/selector_parser.rs	2026-12-06 02:58:04
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -9724,7 +9724,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -113,31 +295,130 @@
+@@ -113,31 +295,131 @@
  }
  
  impl ::selectors::parser::PseudoElement for PseudoElement {
@@ -9800,6 +9800,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    | Self::PickerIcon
 +                    | Self::PickerSelect
 +                    | Self::InterestButton
++                    | Self::PermissionIcon
 +                    | Self::ScrollMarkerGroup
 +                    | Self::ScrollMarker
 +            )
@@ -9861,7 +9862,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -145,8 +426,18 @@
+@@ -145,8 +427,18 @@
      pub fn from_eager_index(i: usize) -> Self {
          const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
          assert!(i < EAGER_PSEUDO_COUNT);
@@ -9881,7 +9882,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -159,15 +450,72 @@
+@@ -159,15 +451,72 @@
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -9899,8 +9900,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    #[inline]
 +    pub fn is_scroll_marker(&self) -> bool {
 +        *self == PseudoElement::ScrollMarker
-+    }
-+
+     }
+ 
 +    /// pyro: whether this pseudo-element is a `::scroll-button()`, whatever its argument.
 +    #[inline]
 +    pub fn is_scroll_button(&self) -> bool {
@@ -9916,8 +9917,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                | PseudoElement::ScrollButtonLeft
 +                | PseudoElement::ScrollButtonRight
 +        )
-     }
- 
++    }
++
 +    /// pyro: the key a rule for this pseudo-element is filed under in the stylist's maps: every
 +    /// `::scroll-button()` rule under `::scroll-button(*)`, as which a button's box is styled (its
 +    /// node then matches each rule's argument against its direction).
@@ -9955,7 +9956,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      /// Whether this pseudo-element is the ::selection pseudo.
      #[inline]
      pub fn is_selection(&self) -> bool {
-@@ -249,6 +597,9 @@
+@@ -249,6 +598,9 @@
              | PseudoElement::Before
              | PseudoElement::FirstLetter
              | PseudoElement::FirstLine
@@ -9965,7 +9966,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              | PseudoElement::Selection => PseudoElementCascadeType::Eager,
              PseudoElement::Backdrop
              | PseudoElement::ColorSwatch
-@@ -261,7 +612,37 @@
+@@ -261,7 +613,37 @@
              | PseudoElement::SliderTrack
              | PseudoElement::MozProgressBar
              | PseudoElement::ServoTextControlInnerContainer
@@ -10004,7 +10005,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              PseudoElement::ServoAnonymousBox
              | PseudoElement::ServoAnonymousTable
              | PseudoElement::ServoAnonymousTableCell
-@@ -292,7 +673,10 @@
+@@ -292,7 +674,10 @@
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -10016,7 +10017,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => PropertyFlags::empty(),
          }
      }
-@@ -313,19 +697,22 @@
+@@ -313,19 +698,22 @@
  
      /// Whether this pseudo-element is the ::highlight pseudo.
      pub fn is_highlight(&self) -> bool {
@@ -10042,7 +10043,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -341,7 +728,10 @@
+@@ -341,7 +729,10 @@
      #[inline]
      pub fn is_element_backed(&self) -> bool {
          use selectors::parser::PseudoElement;
@@ -10053,11 +10054,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -356,7 +746,40 @@
-             )
+@@ -357,6 +748,39 @@
      }
  }
-+
+ 
 +/// pyro: the element state `:target-current` matches. Servo has no state of its own for it; this
 +/// Gecko devtools bit is never set by Servo.
 +pub const TARGET_CURRENT: ElementState = ElementState::STYLEEDITOR_TRANSITIONING;
@@ -10065,7 +10065,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 +/// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 +pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
- 
++
 +// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
 +// the states (a block of its own, apart from the ones above).
 +/// pyro: the element state `:interest-source` matches (an invoker that has interest).
@@ -10094,7 +10094,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
  
-@@ -364,6 +787,36 @@
+@@ -364,6 +788,36 @@
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
  
@@ -10131,7 +10131,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -373,9 +826,16 @@
+@@ -373,9 +827,16 @@
      AnyLink,
      Autofill,
      Checked,
@@ -10148,7 +10148,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -388,6 +848,8 @@
+@@ -388,6 +849,8 @@
      Indeterminate,
      Invalid,
      Lang(Lang),
@@ -10157,7 +10157,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Link,
      Modal,
      MozInert,
-@@ -395,9 +857,27 @@
+@@ -395,9 +858,27 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
@@ -10185,7 +10185,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      PlaceholderShown,
      PopoverOpen,
      ReadOnly,
-@@ -405,10 +885,24 @@
+@@ -405,10 +886,24 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -10210,7 +10210,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
-@@ -417,14 +911,33 @@
+@@ -417,14 +912,33 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -10245,7 +10245,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn visit<V>(&self, _: &mut V) -> bool {
          true
      }
-@@ -438,15 +951,76 @@
+@@ -438,15 +952,76 @@
          use self::NonTSPseudoClass::*;
          if let Lang(ref lang) = *self {
              dest.write_str(":lang(")?;
@@ -10323,7 +10323,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::CustomState(ref state) => {
                  dest.write_str(":state(")?;
                  state.0.to_css(dest)?;
-@@ -471,21 +1045,34 @@
+@@ -471,21 +1046,34 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -10359,7 +10359,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,20 +1105,40 @@
+@@ -518,20 +1106,40 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -10401,7 +10401,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +1174,14 @@
+@@ -567,6 +1175,14 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -10416,7 +10416,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -620,9 +1235,13 @@
+@@ -620,9 +1236,13 @@
      fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
@@ -10431,7 +10431,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
              "disabled" => NonTSPseudoClass::Disabled,
-@@ -640,12 +1259,25 @@
+@@ -640,12 +1260,25 @@
              "open" => NonTSPseudoClass::Open,
              "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
@@ -10457,7 +10457,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -658,9 +1290,9 @@
+@@ -658,9 +1291,9 @@
                  }
                  NonTSPseudoClass::MozInert
              },
@@ -10470,7 +10470,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-moz-topmost-modal" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -669,6 +1301,14 @@
+@@ -669,6 +1302,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -10485,7 +10485,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,16 +1327,82 @@
+@@ -687,16 +1328,82 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -10571,7 +10571,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
  
-@@ -714,9 +1420,30 @@
+@@ -714,9 +1421,30 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -10603,7 +10603,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,11 +1496,59 @@
+@@ -769,11 +1497,59 @@
                  }
                  ServoTableWrapper
              },
@@ -10664,7 +10664,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      fn default_namespace(&self) -> Option<Namespace> {
-@@ -959,6 +1734,11 @@
+@@ -959,6 +1735,11 @@
              .map(|v| SelectorAttrValue::from(v as &str))
      }
  

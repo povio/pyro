@@ -3310,6 +3310,7 @@ impl BaseDocument {
         // println!("\n\nRESOLVE LAYOUT\n===========\n");
 
         let foreign_objects = self.foreign_object_roots();
+        let has_top_layer = !self.top_layer.is_empty();
         // pyro: classic scrollbars (`stylo_taffy::scrollbars`): the viewport's scrollbar gutters
         // make the initial containing block smaller, and the root starts after the left and top
         // ones. A pass that turns an `overflow: auto` box's or the viewport's scrollbar on or off
@@ -3389,6 +3390,7 @@ impl BaseDocument {
         // pyro: each `<foreignObject>` is laid out as a root in a box of its `width` and
         // `height` (presentation attributes, `stylo.rs`), placed at its origin; blitz-paint draws
         // it in the `<svg>`'s user space (`draw_svg`).
+        let mut root_hoisted_from_fo = Vec::new();
         for fo in foreign_objects {
             let fo = crate::taffy_node_id(fo);
             #[cfg(feature = "writing-mode")]
@@ -3405,6 +3407,73 @@ impl BaseDocument {
             state.physicalise_and_round_layout(fo);
             #[cfg(not(feature = "writing-mode"))]
             taffy::round_layout(&mut state, fo);
+
+            // pyro: a top-layer element (and any out-of-flow descendant escaping it) inside a
+            // `<foreignObject>` belongs to the document's initial containing block, not the
+            // `<foreignObject>`'s viewport (WPT `fixed-position-child-with-fo-ancestor.html`).
+            if has_top_layer {
+                use taffy::LayoutContainingBlock as _;
+                let fo_dom = crate::dom_node_id(fo);
+                let mut hoisted = state.nodes[fo_dom].hoisted_children.borrow_mut();
+                let mut idx = 0;
+                while idx < hoisted.len() {
+                    let child_dom = hoisted[idx];
+                    if state.containing_block_passes_over(fo, crate::taffy_node_id(child_dom)) {
+                        hoisted.remove(idx);
+                        root_hoisted_from_fo.push(child_dom);
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        if !root_hoisted_from_fo.is_empty() {
+            use taffy::{CoreStyle as _, LayoutContainingBlock as _, LayoutPartialTree as _};
+            #[cfg(feature = "writing-mode")]
+            {
+                state.layout_wm = state.layout_wm_of(crate::dom_node_id(root_element_id));
+            }
+            let icb_size = initial_containing_block.into_options();
+            let root_loc = state.nodes[crate::dom_node_id(root_element_id)].unrounded_layout().location;
+            let root_area = taffy::OofPositioningArea {
+                size: taffy::Size {
+                    width: icb_size.width.unwrap_or(0.0),
+                    height: icb_size.height.unwrap_or(0.0),
+                },
+                offset: taffy::Point { x: -root_loc.x, y: -root_loc.y },
+            };
+            let direction = state.get_core_container_style(root_element_id).direction();
+            let sx = if direction.is_rtl() { root_area.size.width } else { 0.0 };
+            let candidates: Vec<taffy::OofCandidate> = root_hoisted_from_fo
+                .iter()
+                .map(|&child_dom| {
+                    let child_taffy = crate::taffy_node_id(child_dom);
+                    taffy::OofCandidate {
+                        node: child_taffy,
+                        order: state.nodes[child_dom].unrounded_layout().order,
+                        position: state.get_core_container_style(child_taffy).position(),
+                        static_position: taffy::Point {
+                            x: taffy::AxisStaticPosition::from_edge(sx, if direction.is_rtl() { taffy::AxisStaticEdge::End } else { taffy::AxisStaticEdge::Start }),
+                            y: taffy::AxisStaticPosition::from_edge(0.0, taffy::AxisStaticEdge::Start),
+                        },
+                        containing_block: None,
+                    }
+                })
+                .collect();
+            let result = taffy::compute_oof_layout_for_icb(
+                &mut state,
+                root_element_id,
+                &candidates,
+                root_area,
+                direction,
+            );
+            state.add_hoisted_children(root_element_id, &result.hoisted);
+            for hoisted_id in result.hoisted {
+                #[cfg(feature = "writing-mode")]
+                state.physicalise_and_round_layout(hoisted_id);
+                #[cfg(not(feature = "writing-mode"))]
+                taffy::round_layout(&mut state, hoisted_id);
+            }
         }
 
         // println!("\n\n");

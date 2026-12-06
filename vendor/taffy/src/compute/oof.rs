@@ -324,7 +324,7 @@ impl OofAxis {
                                 start: imcb.start.min(self.overflow_limit.start),
                                 end: f32_max(imcb.end, self.overflow_limit.end),
                             };
-                            if self.is_scroll_axis {
+                            if self.is_scroll_axis && self.safety == AlignmentSafety::Default {
                                 if self.reversed {
                                     limit.start = f32::NEG_INFINITY;
                                 } else {
@@ -408,6 +408,7 @@ pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId
         direction,
         claims,
         reversed,
+        false,
     );
     tree.set_oof_scrollable_size(node_id, None);
     // Always record the hoisted child list (even when empty) so that lists recorded by previous
@@ -464,6 +465,28 @@ pub fn compute_oof_layout_for_area(
         direction,
         claims,
         Point { x: direction.is_rtl(), y: false },
+        false,
+    )
+}
+
+/// Lay out out-of-flow candidates against the initial containing block (`geometry_owner`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_oof_layout_for_icb(
+    tree: &mut impl LayoutContainingBlock,
+    geometry_owner: NodeId,
+    candidates: &[OofCandidate],
+    area: OofPositioningArea,
+    direction: Direction,
+) -> OofLayoutResult {
+    compute_oof_layout_for_area_with_origin(
+        tree,
+        geometry_owner,
+        candidates,
+        area,
+        direction,
+        ContainingBlockClaims::ALL,
+        Point { x: direction.is_rtl(), y: false },
+        true,
     )
 }
 
@@ -477,6 +500,7 @@ fn compute_oof_layout_for_area_with_origin(
     direction: Direction,
     claims: ContainingBlockClaims,
     reversed: Point<bool>,
+    initial_containing_block: bool,
 ) -> OofLayoutResult {
     let overflow = tree.get_core_container_style(geometry_owner).overflow();
 
@@ -494,7 +518,7 @@ fn compute_oof_layout_for_area_with_origin(
         reversed,
         &mut hoisted,
         &mut unclaimed,
-        false,
+        initial_containing_block,
     );
 
     #[cfg(feature = "content_size")]
@@ -1175,11 +1199,11 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         x: horizontal.position(final_size.width, horizontal_margin) + area_offset.x,
         y: vertical.position(final_size.height, vertical_margin) + area_offset.y,
     };
-    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>| {
+    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>, shift: f32| {
         let low = offset + axis.inset.start.unwrap_or(0.) + margin.start;
         let high = offset + axis.cb_size - axis.inset.end.unwrap_or(0.) - margin.end - extent;
-        let value = center - (extent + margin.end - margin.start) * 0.5;
-        if axis.safety == AlignmentSafety::Unsafe {
+        let value = (center - shift) - (extent + margin.end - margin.start) * 0.5;
+        let clamped = if axis.safety == AlignmentSafety::Unsafe {
             value
         } else if high < low && axis.safety == AlignmentSafety::Default {
             // CSS Align 3 § 4.4 / CSS Anchor 1: auto-safety falls back to clamping within the
@@ -1193,11 +1217,14 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
             }
         } else {
             value.min(high).max(low)
-        }
+        };
+        clamped + shift
     };
     if let Some(center) = anchor_center {
-        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin); }
-        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin); }
+        let shift = anchor_container.map_or(Point::ZERO, |container| tree.position_try_scroll_offset_in_layout_axes(candidate.node, container));
+        let delta = Point { x: shift.x - area_shift.x, y: shift.y - area_shift.y };
+        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin,delta.x); }
+        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin,delta.y); }
     }
 
     // Note: axis intentionally switched here as scrollbars take up space in the opposite axis

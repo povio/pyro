@@ -13215,9 +13215,18 @@ index 40570991..cb8c380a 100644
      let size = size.maybe_max(padding_border.sum_axes().map(Some));
  
 diff --git a/src/compute/mod.rs b/src/compute/mod.rs
-index bb954acf..b38f371e 100644
+index bb954acf..f1c2dfda 100644
 --- a/src/compute/mod.rs
 +++ b/src/compute/mod.rs
+@@ -38,7 +38,7 @@ pub(crate) mod flexbox;
+ pub(crate) mod grid;
+ 
+ pub use leaf::compute_leaf_layout;
+-pub use oof::{compute_oof_layout, compute_oof_layout_for_area, resolve_static_offset, OofLayoutResult};
++pub use oof::{compute_oof_layout, compute_oof_layout_for_area, compute_oof_layout_for_icb, resolve_static_offset, OofLayoutResult};
+ 
+ #[cfg(feature = "block_layout")]
+ pub use self::block::{compute_block_align_content_offset, compute_block_layout, BlockContext, BlockFormattingContext};
 @@ -50,7 +50,7 @@ pub use self::flexbox::compute_flexbox_layout;
  pub use self::grid::compute_grid_layout;
  
@@ -13446,7 +13455,7 @@ index bb954acf..b38f371e 100644
  }
  
 diff --git a/src/compute/oof.rs b/src/compute/oof.rs
-index 2c6179a4..fe234f26 100644
+index 2c6179a4..ab08d2bb 100644
 --- a/src/compute/oof.rs
 +++ b/src/compute/oof.rs
 @@ -23,7 +23,9 @@ use crate::{AxisStaticEdge, BoxSizing, Direction};
@@ -13519,7 +13528,7 @@ index 2c6179a4..fe234f26 100644
                  } else {
                      align_in_line(sp.area, margin_box_size, sp.align.keyword)
                  };
-@@ -292,21 +310,20 @@ impl OofAxis {
+@@ -292,22 +310,21 @@ impl OofAxis {
                  let edge = self.alignment.physical_edge(self.reversed);
                  let margin_box_start = match self.safety {
                      AlignmentSafety::Unsafe => align_in_line(imcb, margin_box_size, edge),
@@ -13541,13 +13550,15 @@ index 2c6179a4..fe234f26 100644
 +                            // original containing block (not a `position-area` cell), extended to infinity in the scrollable direction
                              // of a scroll container
 -                            let mut limit = Line { start: imcb.start.min(0.0), end: f32_max(imcb.end, self.cb_size) };
+-                            if self.is_scroll_axis {
 +                            let mut limit = Line {
 +                                start: imcb.start.min(self.overflow_limit.start),
 +                                end: f32_max(imcb.end, self.overflow_limit.end),
 +                            };
-                             if self.is_scroll_axis {
++                            if self.is_scroll_axis && self.safety == AlignmentSafety::Default {
                                  if self.reversed {
                                      limit.start = f32::NEG_INFINITY;
+                                 } else {
 @@ -349,6 +366,7 @@ impl OofAxis {
  /// claimed by the final root positioning pass in [`compute_root_layout`](crate::compute_root_layout).
  pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId, output: &mut LayoutOutput) {
@@ -13582,23 +13593,62 @@ index 2c6179a4..fe234f26 100644
  
      let candidates = output.oof_candidates.take();
      #[cfg(feature = "content_size")]
-@@ -373,6 +409,7 @@ pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId
+@@ -372,7 +408,9 @@ pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId
+         direction,
          claims,
          reversed,
++        false,
      );
 +    tree.set_oof_scrollable_size(node_id, None);
      // Always record the hoisted child list (even when empty) so that lists recorded by previous
      // layout runs do not persist
      tree.clear_hoisted_children(node_id);
-@@ -457,6 +494,7 @@ fn compute_oof_layout_for_area_with_origin(
+@@ -427,6 +465,28 @@ pub fn compute_oof_layout_for_area(
+         direction,
+         claims,
+         Point { x: direction.is_rtl(), y: false },
++        false,
++    )
++}
++
++/// Lay out out-of-flow candidates against the initial containing block (`geometry_owner`).
++#[allow(clippy::too_many_arguments)]
++pub fn compute_oof_layout_for_icb(
++    tree: &mut impl LayoutContainingBlock,
++    geometry_owner: NodeId,
++    candidates: &[OofCandidate],
++    area: OofPositioningArea,
++    direction: Direction,
++) -> OofLayoutResult {
++    compute_oof_layout_for_area_with_origin(
++        tree,
++        geometry_owner,
++        candidates,
++        area,
++        direction,
++        ContainingBlockClaims::ALL,
++        Point { x: direction.is_rtl(), y: false },
++        true,
+     )
+ }
+ 
+@@ -440,6 +500,7 @@ fn compute_oof_layout_for_area_with_origin(
+     direction: Direction,
+     claims: ContainingBlockClaims,
+     reversed: Point<bool>,
++    initial_containing_block: bool,
+ ) -> OofLayoutResult {
+     let overflow = tree.get_core_container_style(geometry_owner).overflow();
+ 
+@@ -457,6 +518,7 @@ fn compute_oof_layout_for_area_with_origin(
          reversed,
          &mut hoisted,
          &mut unclaimed,
-+        false,
++        initial_containing_block,
      );
  
      #[cfg(feature = "content_size")]
-@@ -501,6 +539,7 @@ pub(crate) struct OofBoxLayout {
+@@ -501,6 +563,7 @@ pub(crate) struct OofBoxLayout {
  pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      tree: &mut Tree,
      candidate: OofCandidate,
@@ -13606,7 +13656,7 @@ index 2c6179a4..fe234f26 100644
      area_size: Size<f32>,
      area_offset: Point<f32>,
      direction: Direction,
-@@ -508,8 +547,53 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -508,8 +571,53 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
      before_layout: impl FnOnce(&mut Tree, &LayoutInput),
  ) -> OofBoxLayout {
@@ -13660,7 +13710,7 @@ index 2c6179a4..fe234f26 100644
      // If the current node is a grid container then the box is positioned relative to the
      // grid area determined by its grid-placement properties (which falls back to the passed
      // area for `auto` placement)
-@@ -535,12 +619,34 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -535,12 +643,34 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          }
          _ => (area_size, area_offset),
      };
@@ -13696,7 +13746,7 @@ index 2c6179a4..fe234f26 100644
      let padding = child_style.padding().resolve_or_zero(Some(area_width), |val, basis| tree.calc(val, basis));
      let border = child_style.border().resolve_or_zero(Some(area_width), |val, basis| tree.calc(val, basis));
      let padding_border_sum = (padding + border).sum_axes();
-@@ -552,26 +658,43 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -552,26 +682,43 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      let right = child_style.inset().right.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
      let top = child_style.inset().top.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
      let bottom = child_style.inset().bottom.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
@@ -13745,7 +13795,7 @@ index 2c6179a4..fe234f26 100644
  
      let is_replaced = child_style.is_replaced();
      let is_table = child_style.is_table();
-@@ -583,28 +706,74 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -583,28 +730,74 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          child_style.justify_self().unwrap_or(AlignSelf::NORMAL).resolve_self_relative(item_direction, direction, true);
      let align_self =
          child_style.align_self().unwrap_or(AlignSelf::NORMAL).resolve_self_relative(item_direction, direction, false);
@@ -13830,7 +13880,7 @@ index 2c6179a4..fe234f26 100644
          inset: Line { start: left, end: right },
          margin: Line { start: margin.left, end: margin.right },
          static_position: static_position.x,
-@@ -612,10 +781,11 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -612,10 +805,11 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          safety: justify_self.safety,
          is_inline: true,
          reversed: direction.is_rtl(),
@@ -13843,7 +13893,7 @@ index 2c6179a4..fe234f26 100644
          inset: Line { start: top, end: bottom },
          margin: Line { start: margin.top, end: margin.bottom },
          static_position: static_position.y,
-@@ -623,7 +793,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -623,7 +817,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          safety: align_self.safety,
          is_inline: false,
          reversed: false,
@@ -13852,7 +13902,7 @@ index 2c6179a4..fe234f26 100644
      };
      let stretch_fit_size = Size { width: horizontal.stretch_fit_size(), height: vertical.stretch_fit_size() };
      // The space available to the box's border box is its stretch-fit size (the IMCB minus its
-@@ -649,8 +819,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -649,8 +843,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
              &mut known_dimensions,
              size_style,
              area_size,
@@ -13862,7 +13912,7 @@ index 2c6179a4..fe234f26 100644
              SizingMode::ContentSize,
          );
          known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
-@@ -691,8 +860,189 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -691,8 +884,189 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          }
      }
  
@@ -14052,7 +14102,7 @@ index 2c6179a4..fe234f26 100644
          _ => {
              let measured_size = tree.measure_child_size_both(
                  candidate.node,
-@@ -702,23 +1052,113 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -702,23 +1076,113 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
                  SizingMode::ContentSize,
                  Line::FALSE,
              );
@@ -14168,7 +14218,7 @@ index 2c6179a4..fe234f26 100644
  
      // Resolve auto margins <https://www.w3.org/TR/css-position-3/#abspos-margins>
      let horizontal_margin = horizontal.resolve_margins(final_size.width);
-@@ -731,17 +1171,38 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -731,17 +1195,41 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      };
  
      // Align the margin box within the IMCB <https://www.w3.org/TR/css-position-3/#abspos-alignment>
@@ -14177,11 +14227,11 @@ index 2c6179a4..fe234f26 100644
          x: horizontal.position(final_size.width, horizontal_margin) + area_offset.x,
          y: vertical.position(final_size.height, vertical_margin) + area_offset.y,
      };
-+    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>| {
++    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>, shift: f32| {
 +        let low = offset + axis.inset.start.unwrap_or(0.) + margin.start;
 +        let high = offset + axis.cb_size - axis.inset.end.unwrap_or(0.) - margin.end - extent;
-+        let value = center - (extent + margin.end - margin.start) * 0.5;
-+        if axis.safety == AlignmentSafety::Unsafe {
++        let value = (center - shift) - (extent + margin.end - margin.start) * 0.5;
++        let clamped = if axis.safety == AlignmentSafety::Unsafe {
 +            value
 +        } else if high < low && axis.safety == AlignmentSafety::Default {
 +            // CSS Align 3 § 4.4 / CSS Anchor 1: auto-safety falls back to clamping within the
@@ -14195,11 +14245,14 @@ index 2c6179a4..fe234f26 100644
 +            }
 +        } else {
 +            value.min(high).max(low)
-+        }
++        };
++        clamped + shift
 +    };
 +    if let Some(center) = anchor_center {
-+        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin); }
-+        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin); }
++        let shift = anchor_container.map_or(Point::ZERO, |container| tree.position_try_scroll_offset_in_layout_axes(candidate.node, container));
++        let delta = Point { x: shift.x - area_shift.x, y: shift.y - area_shift.y };
++        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin,delta.x); }
++        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin,delta.y); }
 +    }
  
      // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
@@ -14212,7 +14265,7 @@ index 2c6179a4..fe234f26 100644
  
      let layout = Layout {
          order: candidate.order,
-@@ -756,14 +1217,14 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -756,14 +1244,14 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      };
      tree.set_unrounded_layout(candidate.node, &layout);
  
@@ -14229,7 +14282,7 @@ index 2c6179a4..fe234f26 100644
  }
  
  /// Perform final layout on the out-of-flow candidates for which the current node is the
-@@ -801,7 +1262,23 @@ pub(crate) fn perform_oof_layout(
+@@ -801,7 +1289,23 @@ pub(crate) fn perform_oof_layout(
      #[cfg_attr(not(feature = "content_size"), allow(unused_variables))] reversed: Point<bool>,
      hoisted: &mut Vec<NodeId>,
      unclaimed: &mut OofCandidates,
@@ -14253,7 +14306,7 @@ index 2c6179a4..fe234f26 100644
      #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
      let mut absolute_overflow_rect = Rect::ZERO;
      #[cfg(feature = "content_size")]
-@@ -828,7 +1305,8 @@ pub(crate) fn perform_oof_layout(
+@@ -828,7 +1332,8 @@ pub(crate) fn perform_oof_layout(
      // to the work list (Blink-style re-sweep).
      let mut worklist: Vec<OofCandidate> = Vec::new();
      for candidate in candidates {
@@ -14263,7 +14316,7 @@ index 2c6179a4..fe234f26 100644
              worklist.push(*candidate);
          } else {
              unclaimed.push(*candidate);
-@@ -851,17 +1329,22 @@ pub(crate) fn perform_oof_layout(
+@@ -851,17 +1356,22 @@ pub(crate) fn perform_oof_layout(
              overflow,
              #[cfg(feature = "content_size")]
              contain,
@@ -14297,7 +14350,7 @@ index 2c6179a4..fe234f26 100644
          let location = layout.location;
          let final_size = layout.size;
  
-@@ -870,9 +1353,11 @@ pub(crate) fn perform_oof_layout(
+@@ -870,9 +1380,11 @@ pub(crate) fn perform_oof_layout(
          let mut surfaced = surfaced;
          if !surfaced.is_empty() {
              surfaced.translate(location);
@@ -14311,7 +14364,7 @@ index 2c6179a4..fe234f26 100644
                  } else {
                      unclaimed.push(*surfaced_candidate);
                  }
-@@ -900,7 +1385,7 @@ pub(crate) fn perform_oof_layout(
+@@ -900,7 +1412,7 @@ pub(crate) fn perform_oof_layout(
  
  #[cfg(test)]
  mod tests {
@@ -14320,7 +14373,7 @@ index 2c6179a4..fe234f26 100644
      use crate::geometry::{Line, Point, Rect, Size};
      use crate::style::AlignmentSafety;
      use crate::tree::{AxisStaticAlign, AxisStaticEdge, AxisStaticPosition};
-@@ -911,7 +1396,7 @@ mod tests {
+@@ -911,7 +1423,7 @@ mod tests {
          safety: AlignmentSafety,
          fallback: AxisStaticEdge,
      ) -> AxisStaticPosition {
@@ -14329,7 +14382,7 @@ index 2c6179a4..fe234f26 100644
      }
  
      fn resolve_x(sp_x: AxisStaticPosition, width: f32, margin: Rect<f32>) -> f32 {
-@@ -963,6 +1448,38 @@ mod tests {
+@@ -963,6 +1475,38 @@ mod tests {
          assert_eq!(resolve_x(sp_x, 120.0, NO_MARGIN), -10.0);
      }
  
@@ -14369,7 +14422,7 @@ index 2c6179a4..fe234f26 100644
      fn degenerate_area() {
          // A zero-extent area (static positions emitted by block layout) behaves as an anchor point
 diff --git a/src/lib.rs b/src/lib.rs
-index c18fa644..50154417 100644
+index c18fa644..e8139909 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -110,7 +110,7 @@ pub use crate::compute::{compute_block_align_content_offset, compute_block_layou
@@ -14377,7 +14430,7 @@ index c18fa644..50154417 100644
  pub use crate::compute::{
      compute_cached_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_oof_layout_for_area,
 -    compute_root_layout, resolve_static_offset, round_layout, OofLayoutResult,
-+    compute_root_layout, compute_root_layout_in, resolve_static_offset, round_layout, OofLayoutResult,
++    compute_oof_layout_for_icb, compute_root_layout, compute_root_layout_in, resolve_static_offset, round_layout, OofLayoutResult,
  };
  #[doc(inline)]
  pub use crate::style::Style;

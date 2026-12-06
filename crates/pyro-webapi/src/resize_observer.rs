@@ -338,11 +338,13 @@ fn measure(page: &PageDom, id: NodeId) -> Sizes {
     let width = (layout.client_width(&dom, id) - left - right).max(0.0);
     let height = (layout.client_height(&dom, id) - top - bottom).max(0.0);
     let dpr = layout.device_pixel_ratio();
+    let (ox, oy) = layout.content_box_origin(&dom, id);
+    let snap = |start: f64, len: f64| (((start + len) * dpr).round() - (start * dpr).round()).max(0.0);
     let sizes = Sizes {
         origin: (left / zoom, top / zoom),
         content: (width / zoom, height / zoom),
         border: (layout.offset_width(&dom, id) / zoom, layout.offset_height(&dom, id) / zoom),
-        device_pixel_content: ((width * dpr).round(), (height * dpr).round()),
+        device_pixel_content: (snap(ox, width), snap(oy, height)),
         vertical: false,
     };
     Sizes { vertical: has_vertical_writing_mode(&layout, &dom, id), ..sizes }

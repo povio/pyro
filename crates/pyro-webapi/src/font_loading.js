@@ -285,7 +285,11 @@
       for (const [attr, name, initial] of ATTRS) {
         if (attr === 'width') continue;
         const value = face.#values[slotOf(attr)];
-        if (value !== initial) list.push([name, value]);
+        // FontFace descriptors default to `normal` (CSS Font Loading 3), whereas an omitted
+        // `@font-face` descriptor is `auto` (letting fontigue read the SFNT's own style/weight).
+        if (value !== initial || attr === 'style' || attr === 'weight' || attr === 'stretch') {
+          list.push([name, value]);
+        }
       }
       return [face.#familyName, list, face.#data, face.#sources || []];
     }

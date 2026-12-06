@@ -5612,7 +5612,11 @@ impl Layout {
         }
         let mut chosen = none;
         let mut snap = |axis: usize, t: Option<i64>, size: f64| match (t, best[axis]) {
-            (Some(_), Some((b, id))) if mandatory || only.is_some() || target[axis].is_some_and(|t| (b - t).abs() <= size / 3.0) => {
+            (Some(_), Some((b, id)))
+                if mandatory
+                    || only.and_then(|o| o[axis]).is_some()
+                    || target[axis].is_some_and(|t| (b - t).abs() <= size / 3.0) =>
+            {
                 chosen[axis] = Some(id);
                 Some(b.round() as i64)
             }
@@ -5864,13 +5868,21 @@ impl Layout {
         changes
     }
 
-    /// Records the layout `scroller` (`None`: the viewport) is settled in (nothing at the top).
+    fn block_scroll_is_horizontal(&self, dom: &Dom, scroller: Option<NodeId>) -> bool {
+        let doc = self.style.document();
+        let el = scroller.or_else(|| dom.document_element(doc).ok().flatten());
+        el.and_then(|el| self.style.stylo_style(dom, el))
+            .is_some_and(|s| s.writing_mode.is_vertical())
+    }
+
+    /// Records the layout `scroller` (`None`: the viewport) is settled in (nothing at the start).
     fn capture_scroll_anchor(&mut self, dom: &Dom, scroller: Option<NodeId>) {
-        let top = match scroller {
-            Some(el) => self.scroll_top(el),
-            None => self.window_scroll.1,
+        let horiz = self.block_scroll_is_horizontal(dom, scroller);
+        let offset = match scroller {
+            Some(el) => if horiz { self.scroll_left(el) } else { self.scroll_top(el) },
+            None => if horiz { self.window_scroll.0 } else { self.window_scroll.1 },
         };
-        if top <= 0 {
+        if if horiz { offset == 0 } else { offset <= 0 } {
             self.scroll_anchors.remove(&scroller);
             return;
         }
@@ -5935,8 +5947,19 @@ impl Layout {
             let (left, top) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
             let (width, height) = self.without_scrollbars(dom, self.window_size());
             // (An absolute box's containing block is inside the document: `positioned`.)
-            let (pad_top, pad_bottom) = self.scroll_padding_vertical(dom, root, height);
-            let port = [left, top + pad_top, left + width, (top + height - pad_bottom).max(top + pad_top)];
+            let (pad_top, pad_bottom, pad_left, pad_right) = if self.block_scroll_is_horizontal(dom, None) {
+                let (pl, pr) = self.scroll_padding_horizontal(dom, root, width);
+                (0.0, 0.0, pl, pr)
+            } else {
+                let (pt, pb) = self.scroll_padding_vertical(dom, root, height);
+                (pt, pb, 0.0, 0.0)
+            };
+            let port = [
+                left + pad_left,
+                top + pad_top,
+                (left + width - pad_right).max(left + pad_left),
+                (top + height - pad_bottom).max(top + pad_top),
+            ];
             return self
                 .focused_anchor(dom, flow, None, port, keep)
                 .or_else(|| self.anchor_in(dom, flow, self.document(), port, true, keep));
@@ -5948,8 +5971,19 @@ impl Layout {
         let top = sb.rect.y + sb.border[TOP] + self.scroll_top(scroller) as f64;
         let left = sb.rect.x + sb.border[LEFT] + self.scroll_left(scroller) as f64;
         let positioned = self.forms_containing_block(dom, scroller, sb);
-        let (pad_top, pad_bottom) = self.scroll_padding_vertical(dom, scroller, sb.client_height);
-        let port = [left, top + pad_top, left + sb.client_width, (top + sb.client_height - pad_bottom).max(top + pad_top)];
+        let (pad_top, pad_bottom, pad_left, pad_right) = if self.block_scroll_is_horizontal(dom, Some(scroller)) {
+            let (pl, pr) = self.scroll_padding_horizontal(dom, scroller, sb.client_width);
+            (0.0, 0.0, pl, pr)
+        } else {
+            let (pt, pb) = self.scroll_padding_vertical(dom, scroller, sb.client_height);
+            (pt, pb, 0.0, 0.0)
+        };
+        let port = [
+            left + pad_left,
+            top + pad_top,
+            (left + sb.client_width - pad_right).max(left + pad_left),
+            (top + sb.client_height - pad_bottom).max(top + pad_top),
+        ];
         self.focused_anchor(dom, flow, Some(scroller), port, keep)
             .or_else(|| self.anchor_in(dom, flow, scroller, port, positioned, keep))
     }
@@ -5993,6 +6027,16 @@ impl Layout {
         let [top, bottom] = [&padding.scroll_padding_top, &padding.scroll_padding_bottom]
             .map(|value| value.to_used_value(basis).map_or(0.0, Au::to_f64_px));
         (top, bottom)
+    }
+
+    fn scroll_padding_horizontal(&self, dom: &Dom, el: NodeId, width: f64) -> (f64, f64) {
+        use app_units::Au;
+        let Some(style) = self.style.stylo_style(dom, el) else { return (0.0, 0.0) };
+        let padding = style.get_padding();
+        let basis = Au::from_f64_px(width);
+        let [left, right] = [&padding.scroll_padding_left, &padding.scroll_padding_right]
+            .map(|value| value.to_used_value(basis).map_or(0.0, Au::to_f64_px));
+        (left, right)
     }
 
     /// Whether `el` (laid out as `b`) is a containing block for absolutely positioned
@@ -6164,7 +6208,9 @@ impl Layout {
                 }
                 None => self.window_scroll,
             };
-            if y <= 0 {
+            let horiz = self.block_scroll_is_horizontal(dom, scroller);
+            let cur = if horiz { x } else { y };
+            if if horiz { cur == 0 } else { cur <= 0 } {
                 continue;
             }
             let el = scroller;
@@ -6181,30 +6227,49 @@ impl Layout {
             let delta = match el {
                 Some(el) => {
                     let (Some(sb), Some(osb)) = (flow.get(el), old.get(el)) else { continue };
-                    (ab.rect.y - sb.rect.y) - (oab.rect.y - osb.rect.y)
+                    if horiz {
+                        (ab.rect.x - sb.rect.x) - (oab.rect.x - osb.rect.x)
+                    } else {
+                        (ab.rect.y - sb.rect.y) - (oab.rect.y - osb.rect.y)
+                    }
                 }
                 // The viewport has no box: document coordinates.
-                None => ab.rect.y - oab.rect.y,
+                None => if horiz { ab.rect.x - oab.rect.x } else { ab.rect.y - oab.rect.y },
             };
-            let total = y as f64 + self.scroll_anchor_carry.get(&el).copied().unwrap_or(0.0) + delta;
-            let ny = total.round().clamp(0.0, i32::MAX as f64) as i32;
-            let rest = if delta != 0.0 { (total - ny as f64).clamp(-0.5, 0.5) } else { 0.0 };
+            let total = cur as f64 + self.scroll_anchor_carry.get(&el).copied().unwrap_or(0.0) + delta;
+            let (lo, hi) = if horiz {
+                match el {
+                    Some(el) => {
+                        let extent = self.scroll_extent(dom, el, Axis::Width).unwrap_or(i32::MAX as f64).floor();
+                        if self.scroll_reversed(dom, el, Axis::Width) { (-extent, 0.0) } else { (0.0, extent) }
+                    }
+                    None => {
+                        let (rx, _) = self.viewport_scroll_range(dom);
+                        (rx.0 as f64, rx.1 as f64)
+                    }
+                }
+            } else {
+                (0.0, i32::MAX as f64)
+            };
+            let next_val = total.round().clamp(lo, hi) as i32;
+            let rest = if delta != 0.0 { (total - next_val as f64).clamp(-0.5, 0.5) } else { 0.0 };
             if rest != 0.0 {
                 self.scroll_anchor_carry.insert(el, rest);
             } else {
                 self.scroll_anchor_carry.remove(&el);
             }
-            if ny != y {
+            if next_val != cur {
+                let (nx, ny) = if horiz { (next_val, y) } else { (x, next_val) };
                 match el {
                     Some(el) => {
-                        self.element_scroll.insert(el, (x, ny));
+                        self.element_scroll.insert(el, (nx, ny));
                         moved.push(ScrollTarget::Container(el));
                     }
                     None => {
                         // Within the new scroll range (WPT `anchoring-with-bounds-clamping`: the
                         // anchor's move is applied before the range clamps the offset).
-                        let (_, ry) = self.viewport_scroll_range(dom);
-                        self.window_scroll = (x, ny.clamp(ry.0, ry.1));
+                        let (rx, ry) = self.viewport_scroll_range(dom);
+                        self.window_scroll = (nx.clamp(rx.0, rx.1), ny.clamp(ry.0, ry.1));
                         if self.window_scroll == (x, y) {
                             continue;
                         }
@@ -6536,10 +6601,14 @@ impl Layout {
                 }
             }
         }
-        let mut anchored: Vec<Option<NodeId>> =
-            self.element_scroll.iter().filter(|(_, &(_, y))| y > 0).map(|(&k, _)| Some(k)).collect();
+        let mut anchored: Vec<Option<NodeId>> = self
+            .element_scroll
+            .iter()
+            .filter(|(&k, &(x, y))| if self.block_scroll_is_horizontal(dom, Some(k)) { x != 0 } else { y > 0 })
+            .map(|(&k, _)| Some(k))
+            .collect();
         // (The viewport last: after its offset is clamped below.)
-        if self.window_scroll.1 > 0 {
+        if if self.block_scroll_is_horizontal(dom, None) { self.window_scroll.0 != 0 } else { self.window_scroll.1 > 0 } {
             anchored.push(None);
         }
         self.scroll_anchors.retain(|k, _| anchored.contains(k));
