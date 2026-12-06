@@ -4,6 +4,9 @@
   "type": "module",
   "description": "Page.printToPDF: Pyro (krilla) vs Chrome on the ToS pdfgen visual cases",
   "dependencies": {
+    "jpeg-js": "^0.4.4",
+    "pdf-lib": "^1.17.1",
+    "pdfkit": "^0.15.0",
     "pixelmatch": "7.1.0",
     "pngjs": "7.0.0",
     "playwright-core": "1.59.1",

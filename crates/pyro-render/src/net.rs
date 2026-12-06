@@ -545,6 +545,15 @@ impl Bridge {
         }
     }
 
+    pub(crate) fn drain_and_settle(&self, doc: &mut BaseDocument, deadline: Instant) {
+        let arrived: Vec<_> = self.rx.try_iter().collect();
+        if arrived.is_empty() && self.outstanding.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.deliver(arrived);
+        self.settle(doc, deadline, Duration::from_millis(50), false);
+    }
+
     pub(crate) fn settle(
         &self,
         doc: &mut BaseDocument,

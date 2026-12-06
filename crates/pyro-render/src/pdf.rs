@@ -85,6 +85,8 @@ pub struct PdfStats {
     pub fonts_failed: u32,
     /// `Paint::Resource` / `Paint::Custom` brushes: not drawn.
     pub brushes_skipped: u32,
+    /// Raster images downscaled to the configured print DPI.
+    pub images_downscaled: u32,
 }
 
 /// A font face, as krilla reads it.
@@ -178,7 +180,7 @@ const MAX_CACHED_IMAGES: usize = 256;
 pub struct PdfCache {
     tick: u64,
     fonts: FxHashMap<(u64, u32), (u64, Option<FontEntry>)>,
-    images: FxHashMap<u64, (u64, Option<krilla::image::Image>)>,
+    images: FxHashMap<(u64, Option<(u32, u32)>), (u64, Option<krilla::image::Image>)>,
 }
 
 impl PdfCache {
@@ -253,44 +255,225 @@ impl PdfCache {
         Some((font, entry))
     }
 
-    fn image(&mut self, brush: &ImageBrush) -> Option<krilla::image::Image> {
+    fn image(&mut self, brush: &ImageBrush, target: Option<(u32, u32)>) -> Option<krilla::image::Image> {
         let image = &brush.image;
-        let key = image.data.id();
+        let key = (image.data.id(), target);
         let now = self.next_tick();
         if !self.images.contains_key(&key) {
             Self::evict_lru(&mut self.images, MAX_CACHED_IMAGES);
         }
-        let slot = self.images.entry(key).or_insert_with(|| {
-            let (w, h) = (image.width, image.height);
-            // A JPEG a PDF reader shows as these pixels goes in as the file it is (a
-            // `/DCTDecode` stream): a tenth of the bytes, and nothing to deflate.
-            if let Some(jpeg) = pyro_raster::jpeg_source(image.data.id()) {
-                let jpeg = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg), false).ok();
-                if let Some(jpeg) = jpeg.filter(|jpeg| jpeg.size() == (w, h)) {
-                    return (now, Some(jpeg));
-                }
-            }
-            let src = image.data.data();
-            if w == 0 || h == 0 || src.len() < (w * h * 4) as usize {
-                return (now, None);
-            }
-            let mut rgba = src[..(w * h * 4) as usize].to_vec();
-            for px in rgba.chunks_exact_mut(4) {
-                if image.format == ImageFormat::Bgra8 {
-                    px.swap(0, 2);
-                }
-                if image.alpha_type == ImageAlphaType::AlphaPremultiplied && px[3] != 0 && px[3] != 255 {
-                    let a = px[3] as u32;
-                    for c in &mut px[..3] {
-                        *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-                    }
-                }
-            }
-            (now, Some(krilla::image::Image::from_rgba8(rgba, w, h)))
-        });
+        let slot = self.images.entry(key).or_insert_with(|| (now, prepare_image(image, target)));
         slot.0 = now;
         slot.1.clone()
     }
+
+    fn insert_prepared(&mut self, key: (u64, Option<(u32, u32)>), prepared: Option<krilla::image::Image>) {
+        let now = self.next_tick();
+        if !self.images.contains_key(&key) {
+            Self::evict_lru(&mut self.images, MAX_CACHED_IMAGES);
+        }
+        self.images.insert(key, (now, prepared));
+    }
+}
+
+fn prepare_image(image: &peniko::ImageData, target: Option<(u32, u32)>) -> Option<krilla::image::Image> {
+    let (w, h) = (image.width, image.height);
+    if target.is_none() {
+        // A JPEG a PDF reader shows as these pixels goes in as the file it is (a
+        // `/DCTDecode` stream): a tenth of the bytes, and nothing to deflate.
+        if let Some(jpeg) = pyro_raster::jpeg_source(image.data.id()) {
+            let jpeg = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg), false).ok();
+            if let Some(jpeg) = jpeg.filter(|jpeg| jpeg.size() == (w, h)) {
+                return Some(jpeg);
+            }
+        }
+    }
+    if let Some((dw, dh)) = target {
+        if let Some(jpeg_src) = pyro_raster::jpeg_source(image.data.id()) {
+            if let Some(jpeg_bytes) = downscale_jpeg_dct(&jpeg_src, dw, dh, 90) {
+                if let Ok(jpeg) = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg_bytes), false) {
+                    return Some(jpeg);
+                }
+            }
+        }
+    }
+    let src = image.data.data();
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if w == 0 || h == 0 || src.len() < expected {
+        return None;
+    }
+    let slice = &src[..expected];
+    if let Some((dw, dh)) = target {
+        let resized = if image.format == ImageFormat::Rgba8 && image.alpha_type == ImageAlphaType::Alpha {
+            let img_buf = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, slice)?;
+            image::imageops::resize(&img_buf, dw, dh, image::imageops::FilterType::Triangle)
+        } else {
+            let rgba = to_straight_rgba(slice, image.format, image.alpha_type);
+            let img_buf = image::RgbaImage::from_raw(w, h, rgba)?;
+            image::imageops::resize(&img_buf, dw, dh, image::imageops::FilterType::Triangle)
+        };
+        if pyro_raster::jpeg_source(image.data.id()).is_some() {
+            if let Ok(jpeg_bytes) = encode_jpeg_rgba(resized.as_raw(), dw as usize, dh as usize, 90) {
+                if let Ok(jpeg) = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg_bytes), false) {
+                    return Some(jpeg);
+                }
+            }
+        }
+        let out = krilla::image::Image::from_rgba8(resized.into_raw(), dw, dh);
+        out.resolve();
+        return Some(out);
+    }
+    let rgba = to_straight_rgba(slice, image.format, image.alpha_type);
+    let out = krilla::image::Image::from_rgba8(rgba, w, h);
+    out.resolve();
+    Some(out)
+}
+
+fn to_straight_rgba(slice: &[u8], format: ImageFormat, alpha_type: ImageAlphaType) -> Vec<u8> {
+    let mut rgba = slice.to_vec();
+    for px in rgba.chunks_exact_mut(4) {
+        if format == ImageFormat::Bgra8 {
+            px.swap(0, 2);
+        }
+        if alpha_type == ImageAlphaType::AlphaPremultiplied && px[3] != 0 && px[3] != 255 {
+            let a = px[3] as u32;
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    rgba
+}
+
+fn scaling_factors() -> &'static [turbojpeg::ScalingFactor] {
+    static FACTORS: std::sync::OnceLock<Vec<turbojpeg::ScalingFactor>> = std::sync::OnceLock::new();
+    FACTORS.get_or_init(turbojpeg::Decompressor::supported_scaling_factors)
+}
+
+fn downscale_jpeg_dct(jpeg_bytes: &[u8], dw: u32, dh: u32, quality: i32) -> Option<Vec<u8>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static DECOMP: RefCell<Option<turbojpeg::Decompressor>> = const { RefCell::new(None) };
+        static COMP: RefCell<Option<turbojpeg::Compressor>> = const { RefCell::new(None) };
+    }
+    let (sw, sh, rgb) = DECOMP.with(|slot| -> Option<(usize, usize, Vec<u8>)> {
+        let mut guard = slot.borrow_mut();
+        let decomp = match guard.as_mut() {
+            Some(d) => d,
+            None => guard.insert(turbojpeg::Decompressor::new().ok()?),
+        };
+        let header = decomp.read_header(jpeg_bytes).ok()?;
+        let mut best_factor = turbojpeg::ScalingFactor::ONE;
+        let mut best_area = header.width.saturating_mul(header.height);
+        for &factor in scaling_factors() {
+            let scaled = header.scaled(factor);
+            if scaled.width >= dw as usize && scaled.height >= dh as usize {
+                let area = scaled.width.saturating_mul(scaled.height);
+                if area < best_area {
+                    best_area = area;
+                    best_factor = factor;
+                }
+            }
+        }
+        decomp.set_scaling_factor(best_factor).ok()?;
+        let scaled = header.scaled(best_factor);
+        let (sw, sh) = (scaled.width, scaled.height);
+        let mut rgb = vec![0u8; sw.checked_mul(sh)?.checked_mul(3)?];
+        let img = turbojpeg::Image {
+            pixels: rgb.as_mut_slice(),
+            width: sw,
+            pitch: sw * 3,
+            height: sh,
+            format: turbojpeg::PixelFormat::RGB,
+        };
+        decomp.decompress(jpeg_bytes, img).ok()?;
+        Some((sw, sh, rgb))
+    })?;
+
+    let final_rgb = if sw as u32 == dw && sh as u32 == dh {
+        rgb
+    } else {
+        let rgb_img = image::RgbImage::from_raw(sw as u32, sh as u32, rgb)?;
+        image::imageops::resize(&rgb_img, dw, dh, image::imageops::FilterType::CatmullRom).into_raw()
+    };
+
+    COMP.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let comp = match guard.as_mut() {
+            Some(c) => c,
+            None => guard.insert(turbojpeg::Compressor::new().ok()?),
+        };
+        comp.set_quality(quality).ok()?;
+        comp.set_subsamp(turbojpeg::Subsamp::Sub2x2).ok()?;
+        let img = turbojpeg::Image {
+            pixels: final_rgb.as_slice(),
+            width: dw as usize,
+            pitch: dw as usize * 3,
+            height: dh as usize,
+            format: turbojpeg::PixelFormat::RGB,
+        };
+        comp.compress_to_vec(img).ok()
+    })
+}
+
+fn encode_jpeg_rgba(rgba: &[u8], width: usize, height: usize, quality: i32) -> Result<Vec<u8>, turbojpeg::Error> {
+    use std::cell::RefCell;
+    thread_local! {
+        static COMP: RefCell<Option<turbojpeg::Compressor>> = const { RefCell::new(None) };
+    }
+    COMP.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let comp = match guard.as_mut() {
+            Some(c) => c,
+            None => guard.insert(turbojpeg::Compressor::new()?),
+        };
+        comp.set_quality(quality)?;
+        comp.set_subsamp(turbojpeg::Subsamp::Sub2x2)?;
+        let img =
+            turbojpeg::Image { pixels: rgba, width, pitch: width * 4, height, format: turbojpeg::PixelFormat::RGBA };
+        comp.compress_to_vec(img)
+    })
+}
+
+fn target_size(
+    image: &peniko::ImageData,
+    total: Affine,
+    page_scale: f64,
+    image_dpi: Option<f64>,
+) -> Option<(u32, u32)> {
+    let max_dpi = image_dpi?;
+    let [a, b, c, d, _, _] = total.as_coeffs();
+    let scale_x_pt = a.hypot(b) * page_scale;
+    let scale_y_pt = c.hypot(d) * page_scale;
+    if scale_x_pt <= 0.0 || scale_y_pt <= 0.0 {
+        return None;
+    }
+    let target_w = ((image.width as f64) * scale_x_pt * max_dpi / 72.0).ceil() as u32;
+    let target_h = ((image.height as f64) * scale_y_pt * max_dpi / 72.0).ceil() as u32;
+    let dw = target_w.clamp(1, image.width);
+    let dh = target_h.clamp(1, image.height);
+    if dw >= image.width && dh >= image.height {
+        return None;
+    }
+    // For lossless non-JPEG rasters, only downscale when pixel area shrinks by
+    // at least 2x so small resizes don't blur sharp edges and bloat FlateDecode.
+    if pyro_raster::jpeg_source(image.data.id()).is_none() {
+        let new_area = (dw as u64) * (dh as u64);
+        let old_area = (image.width as u64) * (image.height as u64);
+        if new_area * 2 > old_area {
+            return None;
+        }
+    }
+    Some((dw, dh))
+}
+
+fn effective_image_dpi(opt: Option<f64>) -> Option<f64> {
+    opt.filter(|&d| d > 0.0 && d.is_finite()).or_else(|| {
+        std::env::var("PYRO_PDF_IMAGE_DPI")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|&d| d > 0.0 && d.is_finite())
+    })
 }
 
 /// Where a page's content goes on paper larger than it (printing with
@@ -373,9 +556,11 @@ pub fn write(
     scale: f64,
     runs: &[blitz_paint::TextRun],
     extras: Option<&Extras>,
+    image_dpi: Option<f64>,
     cache: &mut PdfCache,
 ) -> Result<(Vec<u8>, PdfStats), String> {
     let mut stats = PdfStats::default();
+    let image_dpi = effective_image_dpi(image_dpi);
     let recorded = Recorded::new(scene, runs);
     let tagged = extras.is_some_and(|e| e.tagged);
     let mut doc = match extras {
@@ -387,6 +572,65 @@ pub fn write(
     let dpr = PX_TO_PT / scale;
     let mut leaves: Leaves = Vec::new();
     let pages: Vec<Rect> = placed.iter().map(|&(page, _)| page).collect();
+    // Prepare unique uncached images in parallel before replaying pages.
+    if !placed.is_empty() {
+        let mut page_scales: Vec<f64> = Vec::new();
+        for &(_, placement) in placed {
+            let ps = match placement {
+                Some(p) => scale * p.scale,
+                None => scale,
+            };
+            if !page_scales.iter().any(|&s| (s - ps).abs() < 1e-12) {
+                page_scales.push(ps);
+            }
+        }
+        let mut seen: rustc_hash::FxHashSet<(u64, Option<(u32, u32)>)> = rustc_hash::FxHashSet::default();
+        let mut jobs: Vec<((u64, Option<(u32, u32)>), &peniko::ImageData)> = Vec::new();
+        for cmd in &scene.commands {
+            if let RenderCommand::Fill(c) = cmd {
+                if let Paint::Image(img) = &c.brush {
+                    let bt = c.brush_transform.unwrap_or(Affine::IDENTITY);
+                    let total = c.transform * bt;
+                    for &ps in &page_scales {
+                        let target = target_size(&img.image, total, ps, image_dpi);
+                        let key = (img.image.data.id(), target);
+                        if !cache.images.contains_key(&key) && seen.insert(key) {
+                            jobs.push((key, &img.image));
+                        }
+                    }
+                }
+            }
+        }
+        let heavy_work =
+            jobs.iter().any(|(key, data)| key.1.is_some() || pyro_raster::jpeg_source(data.data.id()).is_none());
+        if jobs.len() >= 2 && heavy_work {
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<std::sync::Mutex<Vec<((u64, Option<(u32, u32)>), Option<krilla::image::Image>)>>> =
+                (0..workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+            std::thread::scope(|s| {
+                for slot in &results {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (key, data) = jobs[idx];
+                            local.push((key, prepare_image(data, key.1)));
+                        }
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = local;
+                    });
+                }
+            });
+            for slot in results {
+                for (key, img) in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    cache.insert_prepared(key, img);
+                }
+            }
+        }
+    }
     // For multi-page documents, spatially bucket commands into page Y-intervals
     // in a single O(Commands) pass instead of replaying every command on every page.
     let spatial = (placed.len() > 1).then(|| bucket_commands(scene, &pages, extras, &recorded, dpr));
@@ -428,6 +672,8 @@ pub fn write(
             extras,
             recorded: &recorded,
             dpr,
+            page_scale: scale,
+            image_dpi,
             glyph_runs: 0,
             leaves: if tagged { Some(&mut leaves) } else { None },
             glyph_buf: Vec::new(),
@@ -629,6 +875,10 @@ struct Replay<'a, 'b> {
     recorded: &'a Recorded<'a>,
     /// Device px per CSS px.
     dpr: f64,
+    /// Effective points per device px on the current page.
+    page_scale: f64,
+    /// Optional maximum image resolution in DPI for downscaling.
+    image_dpi: Option<f64>,
     /// Glyph run commands met so far (an index of `recorded.run_of`).
     glyph_runs: usize,
     /// Tagged content written, with its structure element.
@@ -1485,13 +1735,17 @@ impl Replay<'_, '_> {
     fn fill(&mut self, shape: &BezPath, t: Affine, fill: Fill, brush: &Paint, brush_transform: Option<Affine>) {
         if let Paint::Image(img) = brush {
             let Some(path) = to_path(shape, Affine::IDENTITY) else { return };
-            let Some(image) = self.cache.image(img) else {
+            let bt = brush_transform.unwrap_or(Affine::IDENTITY);
+            let target = target_size(&img.image, t * bt, self.page_scale, self.image_dpi);
+            let Some(image) = self.cache.image(img, target) else {
                 self.stats.brushes_skipped += 1;
                 return;
             };
+            if target.is_some() {
+                self.stats.images_downscaled += 1;
+            }
             self.stats.images += 1;
             self.flush();
-            let bt = brush_transform.unwrap_or(Affine::IDENTITY);
             let (w, h) = (img.image.width as f64, img.image.height as f64);
             // Tiles of a repeated image covering the shape (in image space).
             let tiles = {

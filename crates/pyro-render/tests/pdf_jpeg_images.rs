@@ -50,7 +50,16 @@ fn exif(orientation: u8) -> Vec<u8> {
     out
 }
 
-fn print(html: &str, files: &[(&'static str, Vec<u8>)]) -> Vec<u8> {
+fn encoded_size(w: u32, h: u32, seed: u32, format: image::ImageFormat) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([(x.wrapping_mul(2) + seed) as u8, (y.wrapping_mul(2)) as u8, ((x ^ y).wrapping_mul(3) + seed) as u8])
+    });
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, format).unwrap();
+    out.into_inner()
+}
+
+fn print_with(html: &str, files: &[(&'static str, Vec<u8>)], f: impl FnOnce(&mut PdfOptions)) -> PdfOutput {
     let snapshot = Snapshot {
         html: format!(
             "<!doctype html><body style='margin:0'><div class=pz-page style='width:816px;height:1056px'>{html}</div>"
@@ -62,7 +71,13 @@ fn print(html: &str, files: &[(&'static str, Vec<u8>)]) -> Vec<u8> {
         ..Default::default()
     };
     let fetcher: Arc<dyn Fetcher> = Arc::new(Files(files.iter().cloned().collect()));
-    Renderer::new().print_pdf(&snapshot, &fetcher, &PdfOptions::new(".pz-page", (816.0, 1056.0))).unwrap().bytes
+    let mut opts = PdfOptions::new(".pz-page", (816.0, 1056.0));
+    f(&mut opts);
+    Renderer::new().print_pdf(&snapshot, &fetcher, &opts).unwrap()
+}
+
+fn print(html: &str, files: &[(&'static str, Vec<u8>)]) -> Vec<u8> {
+    print_with(html, files, |_| {}).bytes
 }
 
 fn count(hay: &[u8], needle: &[u8]) -> usize {
@@ -141,4 +156,79 @@ fn a_photo_a_reader_would_show_otherwise_prints_its_pixels() {
     let tagged = with_segment(&plain, 0xe2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), &p3].concat());
     let pdf = print("<img src='a.jpg'>", &[("a.jpg", tagged)]);
     assert_eq!(count(&pdf, b"/DCTDecode"), 0);
+}
+
+#[test]
+fn object_fit_cover_without_wrapper_clips_dct_decode_jpeg() {
+    let html = "<img src='SRC' style='width:120px;height:60px;object-fit:cover;display:block'>";
+    let jpeg = print(&html.replace("SRC", "a.jpg"), &[("a.jpg", encoded(0, image::ImageFormat::Jpeg))]);
+    let png = print(&html.replace("SRC", "a.png"), &[("a.png", encoded(0, image::ImageFormat::Png))]);
+    assert_eq!(count(&jpeg, b"/DCTDecode"), 1);
+    let text = inflated(&jpeg);
+    assert!(text.contains("90 792 l 90 747 l 0 747 l\nW\nn"), "expected object-fit: cover PDF clip path in:\n{text}");
+    assert_eq!(drawing(&jpeg), drawing(&png));
+}
+
+#[test]
+fn oversized_jpeg_downscales_to_print_dpi_as_dct_decode() {
+    let file = encoded_size(1200, 900, 7, image::ImageFormat::Jpeg);
+    let html = "<img src='a.jpg' style='width:144px;height:108px;display:block'>";
+    let full = print_with(html, &[("a.jpg", file.clone())], |_| {});
+    assert_eq!(count(&full.bytes, b"/DCTDecode"), 1);
+    assert_eq!(full.stats.images_downscaled, 0);
+    let full_text = inflated(&full.bytes);
+    assert!(full_text.contains("/Width 1200"));
+    assert!(full_text.contains("/Height 900"));
+
+    let down = print_with(html, &[("a.jpg", file)], |o| o.image_dpi = Some(150.0));
+    assert_eq!(count(&down.bytes, b"/DCTDecode"), 1);
+    assert_eq!(down.stats.images_downscaled, 1);
+    let down_text = inflated(&down.bytes);
+    assert!(down_text.contains("/Width 225"), "{down_text}");
+    assert!(down_text.contains("/Height 169"), "{down_text}");
+    assert!(down.bytes.len() < full.bytes.len(), "downscaled {} vs full {}", down.bytes.len(), full.bytes.len());
+    assert_eq!(drawing(&down.bytes), drawing(&full.bytes));
+}
+
+#[test]
+fn small_jpeg_not_upscaled_when_below_print_dpi() {
+    let file = encoded_size(96, 120, 0, image::ImageFormat::Jpeg);
+    let html = "<img src='a.jpg' style='width:96px;height:120px;display:block'>";
+    let out = print_with(html, &[("a.jpg", file.clone())], |o| o.image_dpi = Some(300.0));
+    assert_eq!(count(&out.bytes, b"/DCTDecode"), 1);
+    assert_eq!(out.stats.images_downscaled, 0);
+    assert!(find(&out.bytes, &file).is_some(), "original JPEG bytes preserved");
+}
+
+#[test]
+fn oversized_transparent_png_downscales_preserving_alpha() {
+    let img = image::RgbaImage::from_fn(600, 600, |x, y| {
+        image::Rgba([(x % 255) as u8, (y % 255) as u8, 180, 128])
+    });
+    let mut png_bytes = Cursor::new(Vec::new());
+    img.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+    let html = "<img src='a.png' style='width:96px;height:96px;display:block'>";
+    let out = print_with(html, &[("a.png", png_bytes.into_inner())], |o| o.image_dpi = Some(150.0));
+    assert_eq!(count(&out.bytes, b"/DCTDecode"), 0);
+    assert_eq!(out.stats.images_downscaled, 1);
+    let text = inflated(&out.bytes);
+    assert!(text.contains("/Width 150"), "{text}");
+    assert!(text.contains("/Height 150"), "{text}");
+    assert!(text.contains("/SMask"), "expected alpha SMask to be preserved");
+}
+
+#[test]
+fn marginal_png_downscale_skips_blurring_to_avoid_bloat() {
+    let img = image::RgbaImage::from_fn(600, 600, |x, y| {
+        image::Rgba([(x % 255) as u8, (y % 255) as u8, 180, if (x + y) % 2 == 0 { 180 } else { 96 }])
+    });
+    let mut png_bytes = Cursor::new(Vec::new());
+    img.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+    // 600x600 in 150x150 CSS px (1.5625 in -> 384 DPI): 300 DPI target is 469x469 (< 2x area reduction).
+    let html = "<img src='a.png' style='width:150px;height:150px;display:block'>";
+    let out = print_with(html, &[("a.png", png_bytes.into_inner())], |o| o.image_dpi = Some(300.0));
+    assert_eq!(out.stats.images_downscaled, 0);
+    let text = inflated(&out.bytes);
+    assert!(text.contains("/Width 600"), "{text}");
+    assert!(text.contains("/Height 600"), "{text}");
 }

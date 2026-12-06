@@ -12,6 +12,7 @@ rust-version.workspace = true
 perf-trace = []
 
 [dependencies]
+base64 = "0.22"
 pyro-net.workspace = true
 bytes = "1"
 http = "1"

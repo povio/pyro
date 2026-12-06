@@ -379,3 +379,16 @@ tiles match by ink profiles, so regular text can alias: read medians and p95 fir
 Compare only runs from one Chrome version: the summaries say what 156 did on the machine that measured them (macOS,
 its Arial). Word assignment is what the sets pin; a page's y differs by a constant between engines, because pdftotext
 reads a different ascent from each PDF's font.
+
+### PDF image embedding vs Chrome, `pdf-lib`, and `pdfkit` (`bench/pdf/bench-images-pdflib.mjs`, `verify-images-pixels.mjs`)
+
+Compares headless Chrome, `pdf-lib` (`embedJpg` / `embedPng` / `drawImage` with PDF clip operators), and `pdfkit`
+(`doc.image` with `clip()`) against Pyro's `Page.printToPDF` at full resolution (default `/DCTDecode` pass-through)
+and with print-DPI downscaling (`imageDpi: 300`, `imageDpi: 150`) across six synthetic image workloads
+(`photo-grid-20`, `oversized-hero-5`, `png-opaque-10`, `png-alpha-10`, `mixed-jpeg-png`, `repeated-jpeg-50`):
+
+```sh
+cd bench/pdf && bun install
+bun bench/pdf/bench-images-pdflib.mjs --bin $PWD/target/release/pyro --reps 5
+bun bench/pdf/verify-images-pixels.mjs --bin $PWD/target/release/pyro
+```
