@@ -1909,7 +1909,19 @@ impl LayoutPassState<'_> {
                         && (tall_ok || bottom - top <= height + EPSILON)
                         && let Some(&(next, _)) = run.columns.get(index + 1)
                     {
-                        let target = if (end - top).abs() <= EPSILON { start + height } else { next };
+                        // Only skip past an unforced `end < start + height` on initial placement when
+                        // the float itself caused that early break rather than another range in `loose`.
+                        let other_crosses_at_end = breaks.loose.iter().any(|&(a, b)| {
+                            a <= end + EPSILON && b > start + height + EPSILON && (a < top - EPSILON || b < bottom - EPSILON)
+                        });
+                        let target = if (end - top).abs() <= EPSILON
+                            && !self.spanner_floors.contains_key(&id)
+                            && !other_crosses_at_end
+                        {
+                            start + height
+                        } else {
+                            next
+                        };
                         let floor = target - parent_top + m_top;
                         if floor > self.nodes[id].unrounded_layout().location.y + EPSILON {
                             self.spanner_floors.insert(id, floor);
@@ -4424,36 +4436,44 @@ impl BaseDocument {
             let m_bot = layout.margin.bottom.max(0.0);
             found.bottom = found.bottom.max(child_bottom);
             found.floats.push((child_top, child_bottom));
-            if found.parallel && avoids_column_break_inside(&style) {
+            if (found.parallel || found.parallel_tail) && avoids_column_break_inside(&style) {
                 found.parallel_floats.push((child_id, top, child_top - m_top, child_bottom + m_bot, m_top, true));
                 continue;
             }
             if fragmentable(child, &style) {
-                if avoids_column_break_inside(&style) {
+                let single_parallel = if avoids_column_break_inside(&style) {
                     let tall_ok = parent_layout.size.width >= layout.size.width - EPSILON;
                     found.parallel_floats.push((child_id, top, child_top - m_top, child_bottom + m_bot, m_top, tall_ok));
                     found.strict.push((child_top - m_top, child_bottom + m_bot));
+                    false
                 } else {
                     let unit_end = self.first_unit_bottom(child_id, child_top);
                     if unit_end > child_top + EPSILON {
                         let first_whole = self.first_unit_is_held_whole(child_id);
                         found.parallel_floats.push((child_id, top, child_top - m_top, unit_end, m_top, first_whole));
+                        (found.parallel || found.parallel_tail) && first_whole && unit_end >= child_bottom - EPSILON
+                    } else {
+                        false
                     }
+                };
+                if !single_parallel {
+                    crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, (false, false)));
                 }
-                crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, (false, false)));
             } else {
                 let margin_box = (child_top - m_top, child_bottom + m_bot);
                 let tall_ok = layout.size.width >= parent_cw - EPSILON;
                 found.parallel_floats.push((child_id, top, margin_box.0, margin_box.1, m_top, tall_ok));
-                found.strict.push(margin_box);
-                found.loose.push(margin_box);
-                if held_whole(child, &style) && !found.suppress_whole {
-                    found.whole.push((child_top, child_bottom));
-                    if let Some(anc_end) = found.constrained_end
-                        && child_top < anc_end - EPSILON
-                        && child_bottom > anc_end + EPSILON
-                    {
-                        found.constrained_whole.push((child_top, child_bottom, anc_end));
+                if !found.parallel && !found.parallel_tail {
+                    found.strict.push(margin_box);
+                    found.loose.push(margin_box);
+                    if held_whole(child, &style) && !found.suppress_whole {
+                        found.whole.push((child_top, child_bottom));
+                        if let Some(anc_end) = found.constrained_end
+                            && child_top < anc_end - EPSILON
+                            && child_bottom > anc_end + EPSILON
+                        {
+                            found.constrained_whole.push((child_top, child_bottom, anc_end));
+                        }
                     }
                 }
             }
@@ -4773,7 +4793,7 @@ impl BaseDocument {
                 // pyro: a line taller than a column overflows it whole, as in Chromium.
                 found.whole.extend_from_slice(&lines);
             }
-            if found.parallel { return; }
+            if found.parallel || found.parallel_tail { return; }
             let (orphans, widows) = node
                 .primary_styles()
                 .or_else(|| {
@@ -5188,16 +5208,20 @@ impl BaseDocument {
                         found.forced_after.len(),
                     ));
                     let previous_parallel = found.parallel;
+                    let previous_parallel_tail = found.parallel_tail;
                     let previous_end = found.parallel_end;
                     let previous_constrained = found.constrained_end;
                     let previous_after = std::mem::take(&mut found.parallel_break_after);
                     let has_following_parallel = parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON);
                     found.parallel_end = found.parallel_end.max(parallel_ends.get(child_index).copied().unwrap_or(f32::NEG_INFINITY));
-                    found.parallel |= (parallel_tail || (has_following_parallel && layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON))
+                    let zero_height_overflow = layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON
                         && found.fixed_columns
                         && layout.size.height <= EPSILON;
+                    found.parallel |= has_following_parallel && zero_height_overflow;
+                    found.parallel_tail |= parallel_tail && zero_height_overflow;
                     if style.clone_float() != Float::None && child_top >= found.parallel_end - EPSILON {
                         found.parallel = false;
+                        found.parallel_tail = false;
                     }
                     if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
                         found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
@@ -5220,6 +5244,7 @@ impl BaseDocument {
                     }
                     found.parallel_break_after |= previous_after;
                     found.parallel = previous_parallel;
+                    found.parallel_tail = previous_parallel_tail;
                     found.parallel_end = previous_end;
                     found.constrained_end = previous_constrained;
                     if let Some((prev_bottom, s0, wo0, l0, w0, g0, f0, fa0)) = clip_mark {
@@ -6902,15 +6927,17 @@ impl BaseDocument {
                         row_top,
                     ));
                 }
-                let gap_start = prev_bottom + prev_m_bot;
-                let gap_end = row_top - row_m_top;
-                if gap_end > gap_start + EPSILON
-                    && !items.iter().any(|it| it.top < gap_end - EPSILON && it.bottom > gap_start + EPSILON)
-                {
-                    if subgrid_ranges.iter().any(|&(st, sb)| st < gap_end - EPSILON && sb > gap_start + EPSILON) {
-                        found.interior_gaps.push((gap_start, gap_end));
-                    } else {
-                        found.gaps.push((gap_start, gap_end));
+                if track_starts.len() <= 1 {
+                    let gap_start = prev_bottom + prev_m_bot;
+                    let gap_end = row_top - row_m_top;
+                    if gap_end > gap_start + EPSILON
+                        && !items.iter().any(|it| it.top < gap_end - EPSILON && it.bottom > gap_start + EPSILON)
+                    {
+                        if subgrid_ranges.iter().any(|&(st, sb)| st < gap_end - EPSILON && sb > gap_start + EPSILON) {
+                            found.interior_gaps.push((gap_start, gap_end));
+                        } else {
+                            found.gaps.push((gap_start, gap_end));
+                        }
                     }
                 }
             }
@@ -7534,6 +7561,8 @@ struct Found {
     in_parallel_flex_row: bool,
     in_parallel_table_cell: bool,
     parallel: bool,
+    /// Zero-height overflowing tail with no following parallel sibling (`overflow_parents`).
+    parallel_tail: bool,
     parallel_lanes: bool,
     in_grid_item: bool,
     suppress_whole: bool,
