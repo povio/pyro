@@ -1273,7 +1273,7 @@ fn collect_layout_children_with_wrap(
             doc.unfiltered_svgs.borrow_mut().remove(&container_node_id);
             let outer_html = doc.with_svg_sprites(source);
             // pyro: with the resources it references in the page's other `<svg>`s.
-            let outer_html = doc.with_cross_svg_references(outer_html);
+            let outer_html = doc.with_root_svg_view(container_node_id, doc.with_cross_svg_references(outer_html));
 
             // Remove contruction damage from subtree
             // pyro: but for the content of its `<foreignObject>`s, which are boxes of their own:

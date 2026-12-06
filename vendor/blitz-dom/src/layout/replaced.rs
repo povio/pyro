@@ -164,35 +164,52 @@ pub(crate) fn has_natural_ratio(element: &ElementData) -> bool {
 }
 
 #[cfg(feature = "svg")]
-fn subdoc_svg_ratio(sub_doc: &dyn crate::Document) -> Option<f32> {
+pub(crate) fn subdoc_svg_intrinsic_sizes(sub_doc: &dyn crate::Document) -> Option<super::IntrinsicSizes> {
     let inner = sub_doc.inner();
     let root = inner.root_element();
     let svg_el = root.element_data().filter(|e| e.name.local == local_name!("svg"))?;
-    if let Some(crate::node::ImageData::Svg(svg)) = svg_el.image_data() {
-        match (svg.intrinsic_width(), svg.intrinsic_height()) {
-            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => return Some(w / h),
-            _ => {
-                if let Some(r) = svg.viewbox_aspect_ratio().filter(|r| r.is_finite() && *r > 0.0) {
-                    return Some(r);
+    let parse_len = |name: LocalName| -> Option<f32> {
+        let raw = svg_el.attr(name)?.trim();
+        let num = raw.strip_suffix("px").unwrap_or(raw).trim();
+        let val = num.parse::<f32>().ok()?;
+        (val.is_finite() && val >= 0.0).then_some(val)
+    };
+    let width = parse_len(local_name!("width"));
+    let height = parse_len(local_name!("height"));
+    let ratio = match (width, height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => {
+            let frag_override = inner.url().fragment().filter(|f| !f.is_empty()).and_then(|frag| {
+                if crate::node::svg::is_svg_view_fragment(frag) {
+                    crate::node::svg::svg_view_aspect_ratio(frag)
+                } else {
+                    inner.nodes.iter().find_map(|(_, n)| {
+                        let el = n.element_data()?;
+                        (el.name.local == local_name!("view") && el.attr(local_name!("id")) == Some(frag))
+                            .then(|| el.attr(local_name!("viewBox")).and_then(crate::node::svg::view_box_aspect_ratio))
+                            .flatten()
+                    })
                 }
+            });
+            match frag_override {
+                Some(r) => r,
+                None => svg_el
+                    .attr(local_name!("viewBox"))
+                    .and_then(crate::node::svg::view_box_aspect_ratio)
+                    .flatten(),
             }
         }
-    }
-    svg_el.attr(local_name!("viewBox")).and_then(|vb| {
-        let mut parts = vb
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|s| !s.is_empty());
-        let _x: f32 = parts.next()?.parse().ok()?;
-        let _y: f32 = parts.next()?.parse().ok()?;
-        let w: f32 = parts.next()?.parse().ok()?;
-        let h: f32 = parts.next()?.parse().ok()?;
-        (w > 0.0 && h > 0.0).then_some(w / h)
-    })
+    };
+    Some(super::IntrinsicSizes { width, height, ratio })
 }
 
 #[cfg(not(feature = "svg"))]
-fn subdoc_svg_ratio(_sub_doc: &dyn crate::Document) -> Option<f32> {
+pub(crate) fn subdoc_svg_intrinsic_sizes(_sub_doc: &dyn crate::Document) -> Option<super::IntrinsicSizes> {
     None
+}
+
+fn subdoc_svg_ratio(sub_doc: &dyn crate::Document) -> Option<f32> {
+    subdoc_svg_intrinsic_sizes(sub_doc).and_then(|s| s.ratio)
 }
 
 /// pyro: the natural aspect ratio of a replaced element that has one (see [`has_natural_ratio`];

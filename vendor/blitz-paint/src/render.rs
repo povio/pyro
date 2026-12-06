@@ -9098,6 +9098,8 @@ impl ElementCx<'_, '_> {
             unfiltered
         } else if with_selection.is_some() {
             with_selection
+        } else if svg.has_smil_images {
+            self.context.dom.as_ref().inline_svg_at_time(self.node.id, width / units, height / units, self.image_time_ms())
         } else if svg.viewport_dependent {
             self.context.dom.as_ref().inline_svg_at_viewport(self.node.id, width / units, height / units)
         } else {
@@ -9111,7 +9113,11 @@ impl ElementCx<'_, '_> {
         if self.element.name.local != local_name!("svg") && svg.intrinsic_dimensions.degenerate_view_box {
             return;
         }
-        let sized = svg.sized(width / units, height / units);
+        let sized = svg.sized_at_time(
+            width / units,
+            height / units,
+            svg.has_smil_images.then(|| self.image_time_ms()),
+        );
         let svg = sized.as_ref().unwrap_or(svg);
         let svg_size = svg.tree.size();
 

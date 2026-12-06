@@ -2462,6 +2462,7 @@ impl Renderer {
                     doc.replace_font_ctx(self.ensure_fonts());
                 }
                 let (doc, bridge) = fresh.insert((doc, bridge));
+                doc.set_image_time_ms(snap.image_time_ms);
                 let clip = doc.engine_nodes(CLIP_ATTRIBUTE).into_iter().next();
                 (doc, &*bridge, clip, Vec::new())
             }
@@ -8123,6 +8124,37 @@ mod svg_shape_alpha_tests {
         assert!(super::parse_css_canvas_filter("url(#my-filter)").is_none());
         assert!(super::parse_css_canvas_filter("none").is_none());
         assert!(super::parse_css_canvas_filter("drop-shadow(2px 2px 4px rgb(0, 0, 0))").is_none());
+    }
+
+    #[test]
+    fn smil_animated_svg_image_viewbox() {
+        use crate::{Area, Backend, Fetcher, Renderer, Snapshot};
+        use std::sync::Arc;
+        let html = r#"<!doctype html><style>body { margin: 0; }</style><svg width="220" height="120"><rect x="10" y="10" width="200" height="100" fill="red"/><image x="10" y="10" width="200" height="100" preserveAspectRatio="none" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><set attributeName='viewBox' to='50 0 50 100' begin='0.2s' fill='freeze'/><rect width='50' height='100' fill='red'/><rect x='50' width='50' height='100' fill='rgb(0,128,0)'/></svg>"/></svg>"#;
+        let snap = Snapshot {
+            base_url: "http://test/".into(),
+            html: html.into(),
+            width: 220,
+            height: 120,
+            device_scale_factor: 1.0,
+            image_time_ms: 500.0,
+            ..Default::default()
+        };
+        struct NoFetch;
+        impl Fetcher for NoFetch {
+            fn fetch(&self, _url: String, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+                done(Err("offline".into()));
+            }
+        }
+        let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
+        let mut renderer = Renderer::new();
+        let (img, _, _) = renderer.render(&snap, Area::Viewport, Backend::Cpu, &fetcher).expect("render");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * 220 + x) * 4) as usize;
+            [img.data[off], img.data[off + 1], img.data[off + 2], img.data[off + 3]]
+        };
+        assert_eq!(px(50, 50), [0, 128, 0, 255]);
+        assert_eq!(px(150, 50), [0, 128, 0, 255]);
     }
 }
 

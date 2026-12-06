@@ -2822,34 +2822,8 @@ impl LayoutPassState<'_> {
                         SpecialElementData::SubDocument(sub_doc)
                             if matches!(&*element_data.name.local, "embed" | "object") =>
                         {
-                            let inner = sub_doc.as_ref().inner();
-                            let root = inner.root_element();
-                            let svg_root = root
-                                .element_data()
-                                .filter(|e| e.name.local == local_name!("svg"));
-                            if let Some(svg) = svg_root {
-                                let parse_len = |name: markup5ever::LocalName| -> Option<f32> {
-                                    let raw = svg.attr(name)?.trim();
-                                    let num = raw.strip_suffix("px").unwrap_or(raw).trim();
-                                    let val = num.parse::<f32>().ok()?;
-                                    (val.is_finite() && val >= 0.0).then_some(val)
-                                };
-                                let width = parse_len(local_name!("width"));
-                                let height = parse_len(local_name!("height"));
-                                let ratio = match (width, height) {
-                                    (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
-                                    _ => svg.attr(local_name!("viewBox")).and_then(|vb| {
-                                        let mut parts = vb
-                                            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                                            .filter(|s| !s.is_empty());
-                                        let _x: f32 = parts.next()?.parse().ok()?;
-                                        let _y: f32 = parts.next()?.parse().ok()?;
-                                        let w: f32 = parts.next()?.parse().ok()?;
-                                        let h: f32 = parts.next()?.parse().ok()?;
-                                        (w > 0.0 && h > 0.0).then_some(w / h)
-                                    }),
-                                };
-                                (IntrinsicSizes { width, height, ratio }, DEFAULT_OBJECT_SIZE)
+                            if let Some(sizes) = replaced::subdoc_svg_intrinsic_sizes(sub_doc.as_ref()) {
+                                (sizes, DEFAULT_OBJECT_SIZE)
                             } else {
                                 tag_intrinsic_sizes(element_data, attr_size)
                             }

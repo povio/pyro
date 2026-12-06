@@ -723,10 +723,10 @@ pub struct BaseDocument {
     /// natural size (`BaseDocument::update_svg_image_documents`), painted by blitz-paint in place of
     /// the image's usvg tree, which has no HTML content. Set once such an image loaded.
     pub svg_image_documents: HashMap<NodeId, SvgImageDocument>,
-    /// pyro: inline `<svg>`s serialized again at their laid-out size (`inline_svg_at_viewport`), by node:
-    /// the size and the parse.
+    /// pyro: inline `<svg>`s serialized again at their laid-out size (`inline_svg_at_viewport`)
+    /// or animated SMIL time (`inline_svg_at_time`), by node: `(size_x64, time_tenth_ms)` and parse.
     #[cfg(feature = "svg")]
-    pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
+    pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32, u64), Option<Arc<crate::node::SvgImageData>>)>>,
     /// pyro (SECURITY): the same for [`BaseDocument::inline_svg_unfiltered`].
     pub(crate) unfiltered_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
     pub(crate) has_svg_image_documents: bool,
@@ -4568,7 +4568,18 @@ impl BaseDocument {
     /// changes); `None` when that fails.
     #[cfg(feature = "svg")]
     pub fn inline_svg_at_viewport(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
-        let key = ((width * 64.0).round() as u32, (height * 64.0).round() as u32);
+        self.inline_svg_at_viewport_and_time(node_id, width, height, None)
+    }
+
+    #[cfg(feature = "svg")]
+    pub fn inline_svg_at_time(&self, node_id: NodeId, width: f32, height: f32, time_ms: f64) -> Option<Arc<crate::node::SvgImageData>> {
+        self.inline_svg_at_viewport_and_time(node_id, width, height, Some(time_ms))
+    }
+
+    #[cfg(feature = "svg")]
+    fn inline_svg_at_viewport_and_time(&self, node_id: NodeId, width: f32, height: f32, time_ms: Option<f64>) -> Option<Arc<crate::node::SvgImageData>> {
+        let time_key = time_ms.map_or(0, |ms| (ms.max(0.0) * 10.0).round() as u64);
+        let key = ((width * 64.0).round() as u32, (height * 64.0).round() as u32, time_key);
         if let Some((size, svg)) = self.viewport_svgs.borrow().get(&node_id) {
             if *size == key {
                 return svg.clone();
@@ -4576,8 +4587,12 @@ impl BaseDocument {
         }
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
-        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
-        let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
+        let source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
+        let parsed = match time_ms {
+            Some(ms) => crate::util::parse_svg_resources_at_time(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget, (ms / 1000.0).max(0.0)),
+            None => crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget),
+        };
+        let svg = parsed.ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
                 svg.inline_source = crate::util::SvgSource::copy(&source, &self.raster_budget);
             }
@@ -4608,7 +4623,7 @@ impl BaseDocument {
         }
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)), Some(&self.stylist));
-        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
+        let source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
         let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
                 svg.inline_source = crate::util::SvgSource::copy(&source, &self.raster_budget);
@@ -4634,7 +4649,7 @@ impl BaseDocument {
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
-        let mut source = self.with_cross_svg_references(self.with_svg_sprites(source));
+        let mut source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
         // which makes the whole `filter` value invalid) — including filters referenced from
         // outside `node_id` (e.g. inside an external `<mask>`).
@@ -4782,6 +4797,21 @@ impl BaseDocument {
     /// the document's, and usvg reads each `<svg>` alone. What a copied element references is
     /// copied too. (A later change to the definitions does not rebuild the `<svg>`s that use
     /// them.)
+    /// pyro: if `node_id` is this document's root element and its URL fragment selects a `<view>`
+    /// or `#svgView(...)`, apply that view's overrides to `source`.
+    #[cfg(feature = "svg")]
+    pub(crate) fn with_root_svg_view(&self, node_id: NodeId, source: String) -> String {
+        let is_root = self.try_root_element().is_some_and(|r| r.id == node_id);
+        if is_root
+            && let Some(fragment) = self.url().fragment().filter(|f| !f.is_empty())
+            && let Some(applied) = crate::node::svg::apply_svg_fragment(&source, fragment)
+        {
+            return applied;
+        }
+        source
+    }
+
+    /// Searches the owning document when serializing a cross-SVG fragment (`with_cross_svg_references`).
     #[cfg(feature = "svg")]
     pub(crate) fn with_cross_svg_references(&self, mut svg: String) -> String {
         if !svg.contains("(#") && !svg.contains("href=\"#") {
