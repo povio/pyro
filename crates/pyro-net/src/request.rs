@@ -840,7 +840,10 @@ fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
             }
             value
         };
-        if name == "charset" && charset.is_none() && token(&name) {
+        let quoted_token = |s: &str| {
+            s.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
+        };
+        if name == "charset" && charset.is_none() && token(&name) && quoted_token(&value) {
             charset = Some(value.to_ascii_lowercase());
         }
     }

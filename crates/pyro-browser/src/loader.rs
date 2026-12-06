@@ -3277,7 +3277,7 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
     let header = &body[..body.len().min(1445)];
     let start = header.iter().position(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ')).unwrap_or(header.len());
     let rest = &header[start..];
-    const HTML: [&[u8]; 17] = [
+    const HTML: [&[u8]; 16] = [
         b"<!DOCTYPE HTML",
         b"<HTML",
         b"<HEAD",
@@ -3294,7 +3294,6 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
         b"<BODY",
         b"<BR",
         b"<P",
-        b"<!--",
     ];
     for pattern in HTML {
         if rest.len() > pattern.len()
@@ -3303,6 +3302,9 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
         {
             return Some("text/html");
         }
+    }
+    if rest.starts_with(b"<!--") {
+        return Some("text/html");
     }
     if rest.starts_with(b"<?xml") {
         return Some("text/xml");
@@ -3314,6 +3316,24 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
     // Binary data bytes (MIME Sniffing § 3): an image, media or archive keeps its type.
     let binary = |b: &u8| matches!(b, 0x00..=0x08 | 0x0B | 0x0E..=0x1A | 0x1C..=0x1F);
     (!header.iter().any(binary)).then_some("text/plain")
+}
+
+/// MIME Sniffing § 7.2 "rules for distinguishing if a resource is text or binary":
+/// when the supplied type is `text/plain` (without `nosniff` and without a non-Apache-bug
+/// charset), binary bytes without a UTF-8/UTF-16 BOM sniff to `application/octet-stream`.
+fn sniff_text_plain_is_binary(resource: &Resource) -> bool {
+    if resource.nosniff
+        || resource.mime != "text/plain"
+        || !resource.charset.as_deref().is_none_or(|c| matches!(c, "iso-8859-1" | "utf-8"))
+    {
+        return false;
+    }
+    let header = &resource.body[..resource.body.len().min(1445)];
+    if header.starts_with(&[0xFE, 0xFF]) || header.starts_with(&[0xFF, 0xFE]) || header.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        return false;
+    }
+    header.iter().any(|b| matches!(b, 0x00..=0x08 | 0x0B | 0x0E..=0x1A | 0x1C..=0x1F))
 }
 
 /// `scheme://host[:port]` of an absolute URL, or `"null"`.
@@ -3820,7 +3840,9 @@ impl Browser {
                     }
                     Ok(resource)
                         if (200..300).contains(&resource.status)
-                            && resource.content_disposition.as_deref().is_some_and(is_attachment) =>
+                            && (resource.content_disposition.as_deref().is_some_and(is_attachment)
+                                || resource.mime == "application/octet-stream"
+                                || sniff_text_plain_is_binary(&resource)) =>
                     {
                         // A Content-Disposition: attachment response turns the
                         // navigation into a download: nothing commits (Chrome
