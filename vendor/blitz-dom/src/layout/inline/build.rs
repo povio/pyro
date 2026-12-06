@@ -3630,7 +3630,7 @@ impl FoundAnnotations {
             let end = builder.text().len();
             let base_idx = this.alloc_base_idx();
             let (w, _, _) = ruby_extra_of(&this.ruby_extra, base_idx);
-            if w > 0.0 {
+            if w > 0.0 && (!builder.text().is_empty() || this.ruby_state.anon_ruby) {
                 let scale = builder.scale();
                 builder.push_inline_box(InlineBox {
                     id: node_id.as_u64(),
@@ -3671,8 +3671,11 @@ impl FoundAnnotations {
             {
                 let last = resolve_range(builder.text(), last, *last_trail);
                 (first.start..last.end, Some(*first_idx), *first_node)
-            } else {
+            } else if self.ruby_state.anon_ruby {
                 push_empty_base(self, builder)
+            } else {
+                let end = builder.text().len();
+                (end..end, None, None)
             }
         } else {
             let text = builder.text();
