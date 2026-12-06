@@ -1281,19 +1281,24 @@ fn generate_anonymous_flex_items(
             let border = child_style
                 .border()
                 .resolve_or_zero(constants.node_inner_size.width, |val, basis| tree.calc(val, basis));
-            let box_sizing_adjustment = if child_style.box_sizing() == BoxSizing::ContentBox {
-                (padding + border).sum_axes()
+            let padding_border_sum = (padding + border).sum_axes();
+            let is_content_box = child_style.box_sizing() == BoxSizing::ContentBox;
+            let box_sizing_adjustment = if is_content_box {
+                padding_border_sum
             } else {
                 Size::ZERO
             };
             // pyro: a preferred cross size gives the main size through the ratio, but a preferred
             // main size gives no cross size: the cross size follows the used (flexed) main size,
             // determined with it (css-flexbox-1 §9.4; WPT css-sizing `flex-aspect-ratio-011/013`).
+            let size_style = child_style.size();
             let style_size =
-                child_style.size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis));
+                size_style.maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis));
             // (sizes here are border boxes: a `content-box` box's ratio is its content box's too)
-            let ratio_inset = if child_style.aspect_ratio_of_content_box() || child_style.box_sizing() == BoxSizing::ContentBox {
-                (padding + border).sum_axes()
+            let ratio_inset = if aspect_ratio.is_some()
+                && (is_content_box || child_style.aspect_ratio_of_content_box())
+            {
+                padding_border_sum
             } else {
                 Size::ZERO
             };
@@ -1314,21 +1319,21 @@ fn generate_anonymous_flex_items(
                 .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
                 .maybe_add(box_sizing_adjustment);
             if let Some(ratio) = natural_ratio {
-                let padding_border = (padding + border).sum_axes();
                 let main = size.main(constants.dir);
                 if let (None, Some(cross)) = (main, size.cross(constants.dir)) {
                     // The cross size as its minimum and maximum clamp it
                     let cross = cross.maybe_clamp(min_size.cross(constants.dir), max_size.cross(constants.dir));
-                    let content_cross = (cross - padding_border.cross(constants.dir)).max(0.0);
+                    let content_cross = (cross - padding_border_sum.cross(constants.dir)).max(0.0);
                     let content_main = if constants.dir.is_row() { content_cross * ratio } else { content_cross / ratio };
-                    size.set_main(constants.dir, Some(content_main + padding_border.main(constants.dir)));
+                    size.set_main(constants.dir, Some(content_main + padding_border_sum.main(constants.dir)));
                 }
             }
+            let raw_margin = child_style.margin();
             FlexItem {
                 node: child,
                 order: index as u32,
                 size,
-                size_style: child_style.size(),
+                size_style,
                 min_size,
                 max_size,
                 aspect_ratio,
@@ -1349,10 +1354,8 @@ fn generate_anonymous_flex_items(
                 } else {
                     Size::ZERO
                 },
-                margin: child_style
-                    .margin()
-                    .resolve_or_zero(constants.node_inner_size.width, |val, basis| tree.calc(val, basis)),
-                margin_is_auto: child_style.margin().map(LengthPercentageAuto::is_auto),
+                margin: raw_margin.resolve_or_zero(constants.node_inner_size.width, |val, basis| tree.calc(val, basis)),
+                margin_is_auto: raw_margin.map(LengthPercentageAuto::is_auto),
                 padding,
                 border,
                 align_self: resolve_normal_alignment(child_style.align_self().unwrap_or(constants.align_items))

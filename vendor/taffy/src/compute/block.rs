@@ -831,12 +831,17 @@ pub fn compute_block_layout(
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
     // pyro: css-sizing-4 §5 ([`RatioSizes`])
+    let ratio_inset = if aspect_ratio.is_some() {
+        aspect_ratio_inset(&style, padding_border_size)
+    } else {
+        Size::ZERO
+    };
     let sizes = resolve_sizes_with_aspect_ratio(
         style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
         crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis)),
         resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis)),
         aspect_ratio,
-        aspect_ratio_inset(&style, padding_border_size),
+        ratio_inset,
         box_sizing_adjustment,
         padding_border_size,
     );
@@ -990,7 +995,11 @@ fn compute_inner(
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
     // pyro: css-sizing-4 §5 ([`RatioSizes`])
-    let ratio_inset = aspect_ratio_inset(&style, padding_border_size);
+    let ratio_inset = if aspect_ratio.is_some() {
+        aspect_ratio_inset(&style, padding_border_size)
+    } else {
+        Size::ZERO
+    };
     let mut raw_min_size =
         crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis));
     let mut raw_max_size = resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis));
@@ -1747,32 +1756,41 @@ fn generate_item_list(
             #[cfg(not(feature = "float_layout"))]
             let is_not_floated = true;
 
+            let size_style = child_style.size();
+            let raw_min_size = child_style.min_size();
+            let min_size_keyword = child_style.min_size_keyword();
+            let ratio_inset = if aspect_ratio.is_some() {
+                aspect_ratio_inset(&child_style, pb_sum)
+            } else {
+                Size::ZERO
+            };
+
             // pyro: a percentage-height scroll container in a table cell whose height is indefinite
             // is sized as if its height were 0 (`block_container_restricts_percent_scrollers`).
-            let mut own_size = child_style.size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
+            let mut own_size = size_style.maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
             if own_size.height.is_none()
                 && node_inner_size.height.is_none()
-                && child_style.size().height.into_raw().uses_percentage()
+                && size_style.height.into_raw().uses_percentage()
                 && (overflow.x.is_scroll_container() || overflow.y.is_scroll_container())
                 && tree.block_container_restricts_percent_scrollers(node)
                 && tree.block_container_percentage_height(node).is_none()
             {
-                own_size.height = child_style.size().height.maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
+                own_size.height = size_style.height.maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
             }
             // pyro: css-sizing-4 §5 ([`RatioSizes`])
             let sizes = resolve_sizes_with_aspect_ratio(
                 own_size,
-                crate::util::maybe_resolve_min_size(child_style.min_size(), node_inner_size, |val, basis| tree.calc(val, basis)),
+                crate::util::maybe_resolve_min_size(raw_min_size, node_inner_size, |val, basis| tree.calc(val, basis)),
                 resolve_block_maximum(&child_style, node_inner_size, |val, basis| tree.calc(val, basis)),
                 aspect_ratio,
-                aspect_ratio_inset(&child_style, pb_sum),
+                ratio_inset,
                 box_sizing_adjustment,
                 pb_sum,
             );
             // pyro: (a `min-width` keyword reads as `auto` in `min_size`)
             let min_width_is_content = sizes.width_from_ratio
-                && child_style.min_size().width.is_auto()
-                && child_style.min_size_keyword().width.is_auto()
+                && raw_min_size.width.is_auto()
+                && min_size_keyword.width.is_auto()
                 && !child_style.is_compressible_replaced()
                 && !overflow.x.is_scroll_container();
 
@@ -1784,7 +1802,7 @@ fn generate_item_list(
                 child_style.is_compressible_replaced() || tree.block_child_width_fits_content(child_node_id);
             let min_content_width_cap = if child_style.is_compressible_replaced() {
                 let calc = |val, basis| tree.calc(val, basis);
-                let width = child_style.size().width.maybe_resolve(Some(0.0), calc);
+                let width = size_style.width.maybe_resolve(Some(0.0), calc);
                 let max_width = child_style.max_size().width.maybe_resolve(Some(0.0), calc);
                 width.map_or(max_width, |width| Some(width.maybe_min(max_width))).maybe_add(box_sizing_adjustment.width)
             } else {
@@ -1828,7 +1846,7 @@ fn generate_item_list(
                 },
                 #[cfg(feature = "float_layout")]
                 wrap_flow: child_style.wrap_flow(),
-                size_style: child_style.size(),
+                size_style,
                 // pyro: a height the aspect ratio gives is the item's own layout's to settle
                 // (its content can make it taller): it is not handed down as known.
                 size: if sizes.height_from_ratio && is_block && !is_table {
@@ -1842,9 +1860,9 @@ fn generate_item_list(
                 calc_size_min_width: child_style.calc_size_min().width,
                 width_from_ratio: sizes.width_from_ratio,
                 stretch_height_ratio: aspect_ratio
-                    .filter(|_| child_style.size().width.is_auto() && child_style.size().height.is_stretch())
-                    .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),
-                min_size_keyword: child_style.min_size_keyword(),
+                    .filter(|_| size_style.width.is_auto() && size_style.height.is_stretch())
+                    .map(|ratio| (ratio, box_sizing_adjustment + ratio_inset)),
+                min_size_keyword,
                 max_size_keyword: child_style.max_size_keyword(),
                 max_size_calculation: child_style.max_size_calculation(),
                 box_sizing_adjustment,
@@ -1854,11 +1872,11 @@ fn generate_item_list(
                         && !is_table
                         && !child_style.is_compressible_replaced()
                         && !child_style.breaks_lines_in_block_axis()
-                        && child_style.min_size().height.is_auto()
-                        && child_style.min_size_keyword().height.is_auto()
+                        && raw_min_size.height.is_auto()
+                        && min_size_keyword.height.is_auto()
                         && !overflow.y.is_scroll_container()
                 })
-                .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),
+                .map(|ratio| (ratio, box_sizing_adjustment + ratio_inset)),
                 overflow,
                 contain,
                 block_step_size: child_style.block_step_size(),
