@@ -88,6 +88,21 @@ fn a_drop_shadow_function_reaches_past_half_the_elements_box() {
 }
 
 #[test]
+fn css_drop_shadow_function_matches_unclipped_fedropshadow() {
+    let svg_img = render(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140" color-interpolation-filters="sRGB">
+          <rect x="10" y="10" width="80" height="80" fill="crimson" filter="drop-shadow(9px 12px 3px purple)"/></svg>"##,
+    );
+    let fe_img = render(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140" color-interpolation-filters="sRGB">
+          <defs><filter id="f" x="-100%" y="-100%" width="300%" height="300%" color-interpolation-filters="sRGB">
+            <feDropShadow dx="9" dy="12" stdDeviation="3" flood-color="purple"/></filter></defs>
+          <rect x="10" y="10" width="80" height="80" fill="crimson" filter="url(#f)"/></svg>"##,
+    );
+    assert_eq!(max_difference(&svg_img, &fe_img, (0, 0, 140, 140)), 0);
+}
+
+#[test]
 fn the_pages_drop_shadow_with_a_colour_function_reaches_usvg() {
     // Written in the `style` attribute, `drop-shadow(rgb(0, 0, 255) 30px 0px 0px)` was cut at
     // its first `)` by usvg's tokenizer and the element drawn unfiltered; `color-mix()` and

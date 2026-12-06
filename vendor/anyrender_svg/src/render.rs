@@ -635,6 +635,20 @@ fn filter_layers(g: &usvg::Group, ts: Affine) -> Vec<crate::filter::FilterGraph>
             tainted = graph.tainted;
             graph.region = region;
             graph.bounded = bounded;
+            // CSS filter functions have no filter region (`bounded == false`): expose single-primitive
+            // functions as unbounded chains (`inputs.primary = None`) so `anyrender_vello_cpu` does
+            // not clip their source region to the output bounds.
+            if !bounded
+                && let [node] = graph.filter.nodes()
+                && node.inputs.primary
+                    == Some(anyrender::filters::FilterInput::Source(
+                        anyrender::filters::FilterSource::SourceGraphic,
+                    ))
+                && node.inputs.secondary.is_none()
+                && matches!(node.effect, anyrender::filters::FilterEffect::DropShadow(_))
+            {
+                graph.filter = std::sync::Arc::new(anyrender::Filter::single(node.effect.clone()));
+            }
             Some(graph)
         })
         .collect::<Option<Vec<_>>>()
