@@ -4955,7 +4955,8 @@ impl Renderer {
     /// Text is drawn as screenshots draw it (the same text threshold and glyph grid). `None` for an
     /// unknown page or element, or one without an area to paint.
     pub fn paint_element(&mut self, page: u64, key: u64, scale: f64) -> Option<(RgbaImage, bool, (f64, f64), (f64, f64))> {
-        self.paint_element_with_backdrop(page, key, scale, None)
+        let (image, taints, size, offset, _) = self.paint_element_with_backdrop(page, key, scale, None)?;
+        Some((image, taints, size, offset))
     }
 
     pub fn paint_element_with_backdrop(
@@ -4964,7 +4965,7 @@ impl Renderer {
         key: u64,
         scale: f64,
         backdrop: Option<(u32, u32, &[u8], f64, f64)>,
-    ) -> Option<(RgbaImage, bool, (f64, f64), (f64, f64))> {
+    ) -> Option<(RgbaImage, bool, (f64, f64), (f64, f64), Option<std::sync::Arc<dyn pyro_dom::geometry::ElementScene>>)> {
         let scale = scale.clamp(0.1, 16.0);
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
         let subpixel = self.subpixel_text_positioning;
@@ -5004,20 +5005,18 @@ impl Renderer {
         let (scene, size, ink, taints) = anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || blitz_paint::paint_element_subtree(&mut m.doc, id, scale))
         })?;
-        let border_w = size.width.ceil().max(0.0) as u32;
-        let border_h = size.height.ceil().max(0.0) as u32;
-        if border_w == 0 || border_h == 0 || border_w > MAX_WIDTH || border_h > MAX_HEIGHT {
-            return None;
-        }
-        let ink_x0 = ink.x0.floor();
-        let ink_y0 = ink.y0.floor();
-        let ink_w = (ink.x1.ceil() - ink_x0).max(0.0) as u32;
-        let ink_h = (ink.y1.ceil() - ink_y0).max(0.0) as u32;
-        let (ox, oy, width, height) = if ink_w > 0 && ink_h > 0 && ink_w <= MAX_WIDTH && ink_h <= MAX_HEIGHT {
-            (ink_x0, ink_y0, ink_w, ink_h)
-        } else {
-            (0.0, 0.0, border_w, border_h)
-        };
+        let (ox, oy, width, height) = element_raster_bounds(size, ink)?;
+        let retained_scene: Option<std::sync::Arc<dyn pyro_dom::geometry::ElementScene>> =
+            if backdrop.is_none() && (scale - 1.0).abs() < 1e-6 {
+                Some(std::sync::Arc::new(CapturedElementScene {
+                    scene: std::sync::Arc::new(scene.clone()),
+                    size,
+                    ink,
+                    threshold,
+                }))
+            } else {
+                None
+            };
         let scene = if let Some((bw, bh, rgba, dx, dy)) = backdrop {
             let mut combined = Scene::new();
             let img = peniko::ImageData {
@@ -5049,6 +5048,7 @@ impl Renderer {
             taints,
             (size.width / scale, size.height / scale),
             (ox / scale, oy / scale),
+            retained_scene,
         ))
     }
 
@@ -7071,6 +7071,56 @@ pub fn raster_threads() -> u16 {
             None => std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(8) as u16),
         }
     })
+}
+
+fn element_raster_bounds(scaled_size: kurbo::Size, scaled_ink: kurbo::Rect) -> Option<(f64, f64, u32, u32)> {
+    let border_w = scaled_size.width.ceil().max(0.0) as u32;
+    let border_h = scaled_size.height.ceil().max(0.0) as u32;
+    if border_w == 0 || border_h == 0 || border_w > MAX_WIDTH || border_h > MAX_HEIGHT {
+        return None;
+    }
+    let ink_x0 = scaled_ink.x0.floor();
+    let ink_y0 = scaled_ink.y0.floor();
+    let ink_w = (scaled_ink.x1.ceil() - ink_x0).max(0.0) as u32;
+    let ink_h = (scaled_ink.y1.ceil() - ink_y0).max(0.0) as u32;
+    if ink_w > 0 && ink_h > 0 && ink_w <= MAX_WIDTH && ink_h <= MAX_HEIGHT {
+        Some((ink_x0, ink_y0, ink_w, ink_h))
+    } else {
+        Some((0.0, 0.0, border_w, border_h))
+    }
+}
+
+struct CapturedElementScene {
+    scene: std::sync::Arc<Scene>,
+    size: kurbo::Size,
+    ink: kurbo::Rect,
+    threshold: Option<u8>,
+}
+
+impl pyro_dom::geometry::ElementScene for CapturedElementScene {
+    fn rasterize(&self, scale: f64) -> Option<(u32, u32, Vec<u8>, f64, f64)> {
+        let scale = scale.clamp(0.1, 16.0);
+        let scaled_size = kurbo::Size::new(self.size.width * scale, self.size.height * scale);
+        let scaled_ink = kurbo::Rect::new(
+            self.ink.x0 * scale,
+            self.ink.y0 * scale,
+            self.ink.x1 * scale,
+            self.ink.y1 * scale,
+        );
+        let (ox, oy, width, height) = element_raster_bounds(scaled_size, scaled_ink)?;
+        let mut renderer = VelloCpuImageRenderer::new(width, height);
+        renderer.set_text_aliasing_threshold(self.threshold);
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        let xform = Affine::translate((-ox, -oy)) * Affine::scale(scale);
+        renderer.render(
+            |p| {
+                p.reset();
+                p.append_scene((*self.scene).clone(), xform);
+            },
+            &mut data,
+        );
+        Some((width, height, data, ox / scale, oy / scale))
+    }
 }
 
 /// The renderer in `slot`, made with `threads` raster threads, or resized (keeping them).

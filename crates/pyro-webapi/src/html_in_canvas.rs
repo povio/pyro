@@ -400,6 +400,9 @@ pub(crate) struct ElementImage {
     /// The element's computed `mix-blend-mode` when not `normal`, applied when compositing onto
     /// the canvas in `drawElementImage` (unless `backdrop` already composited it).
     pub blend_mode: Option<String>,
+    /// Retained vector scene (when captured at `1.0x` with no backdrop) for crisp re-rasterization
+    /// at higher scales.
+    pub scene: Option<std::sync::Arc<dyn pyro_dom::geometry::ElementScene>>,
 }
 
 fn invalid_state(message: &str) -> pyro_js::JsError {
@@ -497,8 +500,9 @@ pub(crate) fn element_image_with_backdrop(
             pixels: Some((image.pixel_width, image.pixel_height, image.rgba)),
             taints: image.taints,
             blend_mode,
+            scene: image.scene,
         },
-        None => ElementImage { width: rect.width, height: rect.height, offset_x: 0.0, offset_y: 0.0, pixels: None, taints: false, blend_mode },
+        None => ElementImage { width: rect.width, height: rect.height, offset_x: 0.0, offset_y: 0.0, pixels: None, taints: false, blend_mode, scene: None },
     })
 }
 
@@ -569,11 +573,15 @@ pub struct ElementSnapshot {
     /// The element's size in CSS px as of the canvas's last paint.
     pub width: f64,
     pub height: f64,
+    /// The element's rendered border-box size in CSS px at capture time (matching `pixels`).
+    pub paint_width: f64,
+    pub paint_height: f64,
     pub offset_x: f64,
     pub offset_y: f64,
     pub pixels: Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
     pub taints: bool,
     pub blend_mode: Option<String>,
+    pub scene: Option<std::sync::Arc<dyn pyro_dom::geometry::ElementScene>>,
     /// `close()` was called.
     pub closed: Cell<bool>,
     /// The canvas it was captured from ([`owner_key`]): only that canvas, or an OffscreenCanvas
@@ -669,11 +677,14 @@ pub(crate) fn capture<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId, ele
     let snapshot = ElementSnapshot {
         width,
         height,
+        paint_width: image.width,
+        paint_height: image.height,
         offset_x: image.offset_x,
         offset_y: image.offset_y,
         pixels: image.pixels.map(|(w, h, data)| (w, h, std::sync::Arc::new(data))),
         taints: image.taints,
         blend_mode: image.blend_mode,
+        scene: image.scene,
         closed: Cell::new(false),
         owner: owner_key(page, canvas),
         element,

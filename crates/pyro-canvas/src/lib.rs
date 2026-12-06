@@ -556,31 +556,102 @@ impl Surface {
         let linear_ctm = Affine::new([a, b, cc, d, 0.0, 0.0]);
         let mut ctx_filter = state.filter.cloned();
         let draw_alpha = state.alpha;
-        if let Some(render) = FILTER_RENDERER.get() {
-            if let Some(lf) = layer_filter {
-                let mut lf = lf.clone();
-                lf.transform = linear_ctm;
-                if let Some(expanded) = frame.ops.as_deref().filter(|o| !o.is_empty()).and_then(|ops| {
-                    render_filtered_layer_ops(w, h, ops, &lf, linear_ctm, 1.0, *render)
-                }) {
-                    layer = Some(expanded);
-                } else {
-                    if let Some(device_lf) = device_space_layer_filter(&lf, linear_ctm) {
-                        lf = device_lf;
+        let mut drop_shadow_from_filter: Option<Shadow> = None;
+        if state.shadow.is_none() && (state.alpha - 1.0).abs() < 1e-6 {
+            let single = match (layer_filter, ctx_filter.as_ref()) {
+                (Some(lf), None) => Some((lf, true)),
+                (None, Some(cf)) => Some((cf, false)),
+                _ => None,
+            };
+            if let Some((f, is_layer_filter)) = single {
+                if let Some(LayerFilterReach::DropShadow { dx, dy, rx, ry, color, opacity }) =
+                    parse_layer_filter_reach(f)
+                {
+                    if rx == 0.0 && ry == 0.0 {
+                        if let Some(c) = parse_drop_shadow_color(&color, &opacity) {
+                            let (tdx, tdy) = if is_layer_filter {
+                                (a * dx + cc * dy, b * dx + d * dy)
+                            } else {
+                                (dx, dy)
+                            };
+                            drop_shadow_from_filter = Some(Shadow {
+                                color: c,
+                                offset: Vec2::new(tdx, tdy),
+                                blur: 0.0,
+                            });
+                            if !is_layer_filter {
+                                ctx_filter = None;
+                            }
+                        }
                     }
-                    let src = layer.as_ref().map(|b| (*b.pixmap()).clone()).unwrap_or_else(|| Arc::new(Pixmap::new(w, h)));
-                    if let Some(filtered) = render(&src, &lf).filter(|p| p.width() == w && p.height() == h) {
-                        layer = Bitmap::new(filtered);
-                    }
-                }
-            } else if let Some(cf) = ctx_filter.as_ref().filter(|_| (state.alpha - 1.0).abs() < 1e-6) {
-                if let Some(expanded) = frame.ops.as_deref().filter(|o| !o.is_empty()).and_then(|ops| {
-                    render_filtered_layer_ops(w, h, ops, cf, Affine::IDENTITY, 1.0, *render)
-                }) {
-                    layer = Some(expanded);
-                    ctx_filter = None;
                 }
             }
+        }
+        if drop_shadow_from_filter.is_none() {
+            if let Some(render) = FILTER_RENDERER.get() {
+                if let Some(lf) = layer_filter {
+                    let mut lf = lf.clone();
+                    lf.transform = linear_ctm;
+                    if let Some(expanded) = frame.ops.as_deref().filter(|o| !o.is_empty()).and_then(|ops| {
+                        render_filtered_layer_ops(w, h, ops, &lf, linear_ctm, 1.0, *render)
+                    }) {
+                        layer = Some(expanded);
+                    } else {
+                        if let Some(device_lf) = device_space_layer_filter(&lf, linear_ctm) {
+                            lf = device_lf;
+                        }
+                        let src = layer.as_ref().map(|b| (*b.pixmap()).clone()).unwrap_or_else(|| Arc::new(Pixmap::new(w, h)));
+                        if let Some(filtered) = render(&src, &lf).filter(|p| p.width() == w && p.height() == h) {
+                            layer = Bitmap::new(filtered);
+                        }
+                    }
+                } else if let Some(cf) = ctx_filter.as_ref().filter(|_| (state.alpha - 1.0).abs() < 1e-6) {
+                    if let Some(expanded) = frame.ops.as_deref().filter(|o| !o.is_empty()).and_then(|ops| {
+                        render_filtered_layer_ops(w, h, ops, cf, Affine::IDENTITY, 1.0, *render)
+                    }) {
+                        layer = Some(expanded);
+                        ctx_filter = None;
+                    }
+                }
+            }
+        }
+        if let Some(shadow) = drop_shadow_from_filter {
+            let fg = layer.as_ref().map(|b| (*b.pixmap()).clone()).unwrap_or_else(|| Arc::new(Pixmap::new(w, h)));
+            let sh_bytes = if let Some(sh_src) = frame
+                .ops
+                .as_deref()
+                .filter(|o| !o.is_empty())
+                .and_then(|ops| replay_layer_ops(u32::from(w), u32::from(h), ops, shadow.offset))
+            {
+                composite::shadow_cropped(
+                    sh_src.pixmap().data_as_u8_slice(),
+                    usize::from(w),
+                    usize::from(h),
+                    0,
+                    usize::from(w),
+                    usize::from(h),
+                    &shadow,
+                )
+            } else {
+                composite::shadow(fg.data_as_u8_slice(), usize::from(w), usize::from(h), &shadow)
+            };
+            self.flush();
+            let mask = self.clip_mask(state.clip);
+            let op = state.composite;
+            let alpha = state.alpha.clamp(0.0, 1.0);
+            if let Some(pixmap) = self.pixmap_mut() {
+                composite::apply_with_shadow(
+                    pixmap.data_as_u8_slice_mut(),
+                    &sh_bytes,
+                    fg.data_as_u8_slice(),
+                    alpha,
+                    op,
+                    mask.as_deref(),
+                );
+                self.force_opaque();
+                self.changed();
+            }
+            return;
         }
         let whole = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
         // One layer pixel lands on one canvas pixel: nothing to smooth.
@@ -1836,6 +1907,65 @@ fn crop_pixmap(src: &Pixmap, x0: u32, y0: u32, w: u16, h: u16) -> Option<Pixmap>
 enum LayerFilterReach {
     Blur { rx: f64, ry: f64 },
     DropShadow { dx: f64, dy: f64, rx: f64, ry: f64, color: String, opacity: String },
+}
+
+fn parse_drop_shadow_color(color: &str, opacity: &str) -> Option<Color> {
+    let op = opacity.trim().parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(0.0, 1.0);
+    let s = color.trim();
+    let parsed = if s.eq_ignore_ascii_case("black") {
+        Color::from_rgba8(0, 0, 0, 255)
+    } else if s.eq_ignore_ascii_case("transparent") {
+        Color::from_rgba8(0, 0, 0, 0)
+    } else if let Some(hex) = s.strip_prefix('#') {
+        let hex = hex.as_bytes();
+        let hex_u8 = |hi: u8, lo: u8| -> Option<u8> {
+            let d = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            Some((d(hi)? << 4) | d(lo)?)
+        };
+        match hex.len() {
+            6 => Color::from_rgba8(hex_u8(hex[0], hex[1])?, hex_u8(hex[2], hex[3])?, hex_u8(hex[4], hex[5])?, 255),
+            8 => Color::from_rgba8(hex_u8(hex[0], hex[1])?, hex_u8(hex[2], hex[3])?, hex_u8(hex[4], hex[5])?, hex_u8(hex[6], hex[7])?),
+            _ => return None,
+        }
+    } else if let Some(inner) = s
+        .strip_prefix("rgba(")
+        .or_else(|| s.strip_prefix("rgb("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !matches!(parts.len(), 3 | 4) {
+            return None;
+        }
+        let chan = |p: &str| -> Option<f32> {
+            if let Some(pct) = p.strip_suffix('%') {
+                Some(pct.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0)
+            } else {
+                Some(p.parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0)
+            }
+        };
+        let a = match parts.get(3) {
+            Some(p) => {
+                if let Some(pct) = p.strip_suffix('%') {
+                    pct.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0
+                } else {
+                    p.parse::<f32>().ok()?.clamp(0.0, 1.0)
+                }
+            }
+            None => 1.0,
+        };
+        Color::new([chan(parts[0])?, chan(parts[1])?, chan(parts[2])?, a])
+    } else {
+        return None;
+    };
+    Some(parsed.multiply_alpha(op))
 }
 
 fn attr_value<'a>(s: &'a str, name: &str) -> Option<&'a str> {

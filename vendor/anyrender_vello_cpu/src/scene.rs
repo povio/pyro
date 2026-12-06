@@ -116,7 +116,7 @@ fn path_els_bit_eq(a: &[PathEl], b: &[PathEl]) -> bool {
 
 /// pyro: invokes `f` with the device-space (or translated cached) path and transform for `path`
 /// without cloning `path` for straight-line paths or cloning cached flattened paths on `FLAT_CACHE` hits.
-fn with_device_path<R>(
+pub(crate) fn with_device_path<R>(
     path: &BezPath,
     transform: Affine,
     bounds: Rect,
@@ -562,7 +562,7 @@ pub(crate) enum Pushed {
 
 impl VelloCpuScenePainter {
     /// pyro: the raster's bounds, device px.
-    fn raster_bounds(&self) -> Rect {
+    pub(crate) fn raster_bounds(&self) -> Rect {
         Rect::new(0.0, 0.0, f64::from(self.render_ctx.width()), f64::from(self.render_ctx.height()))
     }
 }

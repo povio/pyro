@@ -1286,7 +1286,7 @@ impl GeometrySource for BlitzGeometry {
         scale: f64,
         backdrop: Option<(u32, u32, &[u8], f64, f64)>,
     ) -> Option<pyro_dom::geometry::ElementImage> {
-        let (image, taints, (width, height), (offset_x, offset_y)) = RENDERER.with(|r| {
+        let (image, taints, (width, height), (offset_x, offset_y), scene) = RENDERER.with(|r| {
             r.try_borrow_mut()
                 .ok()?
                 .as_mut()?
@@ -1301,6 +1301,7 @@ impl GeometrySource for BlitzGeometry {
             pixel_height: image.height,
             rgba: image.data,
             taints,
+            scene,
         })
     }
 

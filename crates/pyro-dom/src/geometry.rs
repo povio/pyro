@@ -763,8 +763,15 @@ pub struct TransitionFrame {
     pub job: Option<std::sync::Arc<TransitionJob>>,
 }
 
+/// Retained vector scene of a captured drawable element, re-rasterizable at higher scales.
+pub trait ElementScene: Send + Sync {
+    /// Rasterize the element at `scale` device pixels per CSS px, returning
+    /// `(pixel_width, pixel_height, premultiplied_rgba, offset_x_css, offset_y_css)`.
+    fn rasterize(&self, scale: f64) -> Option<(u32, u32, Vec<u8>, f64, f64)>;
+}
+
 /// HTML-in-Canvas `drawElementImage`: an element painted alone ([`GeometrySource::element_image`]).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ElementImage {
     /// Its border box in CSS px, as laid out (no transform).
     pub width: f64,
@@ -780,6 +787,25 @@ pub struct ElementImage {
     /// The paint may hold content a page must not read back (an image of unknown origin, a
     /// nested document).
     pub taints: bool,
+    /// Optional retained vector scene (when painted at `1.0x` with no backdrop) so an
+    /// `ElementImage` snapshot can be re-rasterized cleanly when scaled up.
+    pub scene: Option<std::sync::Arc<dyn ElementScene>>,
+}
+
+impl std::fmt::Debug for ElementImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElementImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("offset_x", &self.offset_x)
+            .field("offset_y", &self.offset_y)
+            .field("pixel_width", &self.pixel_width)
+            .field("pixel_height", &self.pixel_height)
+            .field("rgba_len", &self.rgba.len())
+            .field("taints", &self.taints)
+            .field("has_scene", &self.scene.is_some())
+            .finish()
+    }
 }
 
 /// pyro: which CSS image slot a `paint()` invocation belongs to.
