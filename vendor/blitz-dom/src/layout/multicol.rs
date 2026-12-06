@@ -394,6 +394,7 @@ struct Breaks {
     /// pyro: the container has no block size (a size-contained one) and no `column-height`: its
     /// strip goes in one column, not in a run of 1px ones.
     one_column_when_empty: bool,
+    suppress_whole_flag: bool,
     /// pyro: line boxes and monolithic boxes a column holds whole even when they are taller than
     /// it, overflowing it (`held_whole`). Merged.
     whole: Vec<(f32, f32)>,
@@ -412,6 +413,9 @@ struct Breaks {
     trims: Vec<(f32, f32, f32, f32)>,
     /// pyro: forced breaks (`break-before`/`break-after: column`, `page`, ...), sorted.
     forced: Vec<f32>,
+    /// pyro: forced breaks on flex items pushed via `forced_parallel_items` (`spanner_floors`):
+    /// split balanced columns during `balance_range` without truncating earlier columns in `fill`.
+    balance_forced: Vec<f32>,
     /// pyro: a forced break-after on a zero-height box right at `start` (CSS Break 3 § 3.2:
     /// allowed at fragmentainer block-start when it is a valid class A break point).
     forced_at_start: bool,
@@ -434,6 +438,9 @@ struct Breaks {
     parallel_inline_items: Vec<(crate::NodeId, bool, Vec<(f32, f32)>)>,
     /// pyro: items in parallel flex/grid-lanes columns with a forced break before them `(id, parent_top, top, prev_top)`.
     forced_parallel_items: Vec<(crate::NodeId, f32, f32, Option<f32>)>,
+    /// pyro: `(id, top, bottom, is_whole)` omitted from `strict`/`loose`/`whole` while `fixed_columns`
+    /// lets `parallel_items` push the box cleanly; promoted back when `!push_if_tall` and taller than `height`.
+    deferred_whole: Vec<(crate::NodeId, f32, f32, bool)>,
     /// pyro: tallest content segment between forced breaks in parallel column-flex lanes.
     forced_lane_min_height: f32,
     /// pyro: collapsed top margins `(parent, child_index, gap_start, child_top)` overlapped by an
@@ -825,9 +832,77 @@ impl Breaks {
         req
     }
 
+    fn promote_tall_parallel_whole(&mut self, height: Option<f32>) {
+        let Some(height) = height else { return };
+        if self.deferred_whole.is_empty() {
+            return;
+        }
+        let eff_h = height.max(1.0);
+        let mut added_strict = false;
+        let mut added_whole = false;
+        for &(id, top, bottom, is_whole) in &self.deferred_whole {
+            let unpushed = self.parallel_items.iter().any(|&(pid, _, pt, pb, push_if_tall)| {
+                pid == id && !push_if_tall && height > EPSILON && pb - pt > eff_h + EPSILON
+            }) || height <= EPSILON;
+            if unpushed {
+                self.strict.push((top, bottom));
+                self.avoid_break.push((top, bottom));
+                self.loose.push((top, bottom));
+                added_strict = true;
+                if is_whole && !self.suppress_whole_flag {
+                    self.whole.push((top, bottom));
+                    added_whole = true;
+                }
+            }
+        }
+        if added_strict {
+            self.strict = merge(std::mem::take(&mut self.strict));
+            self.avoid_break = merge(std::mem::take(&mut self.avoid_break));
+            self.loose = merge(std::mem::take(&mut self.loose));
+        }
+        if added_whole {
+            self.whole = merge(std::mem::take(&mut self.whole));
+        }
+        if !self.suppress_whole_flag && height > EPSILON {
+            let max_iters = self.deferred_whole.len().min(64);
+            for _ in 0..max_iters {
+                let run = self.fill(eff_h, MAX_FRAGMENTS);
+                let mut promoted = false;
+                for &(_, top, bottom, is_whole) in &self.deferred_whole {
+                    if !is_whole || bottom - top <= eff_h + EPSILON {
+                        continue;
+                    }
+                    if self.whole.iter().any(|&(a, b)| a <= top + EPSILON && b >= bottom - EPSILON) {
+                        continue;
+                    }
+                    let idx = run.columns.partition_point(|&(_, end)| end <= top + EPSILON);
+                    let at_start = run.columns.get(idx).is_some_and(|&(s, _)| top <= s + EPSILON);
+                    if at_start {
+                        self.avoid_break.push((top, bottom));
+                        self.strict.push((top, bottom));
+                        self.loose.push((top, bottom));
+                        self.whole.push((top, bottom));
+                        promoted = true;
+                    }
+                }
+                if !promoted {
+                    break;
+                }
+                self.avoid_break = merge(std::mem::take(&mut self.avoid_break));
+                self.strict = merge(std::mem::take(&mut self.strict));
+                self.loose = merge(std::mem::take(&mut self.loose));
+                self.whole = merge(std::mem::take(&mut self.whole));
+            }
+        }
+    }
+
     /// pyro: [`Self::fill`] for the part `from..to` of the strip (no copy of the breaks per
     /// part or row).
     fn fill_range(&self, from: f32, to: f32, height: f32, max_columns: usize) -> FillRun {
+        self.fill_range_with_forced(from, to, height, max_columns, false)
+    }
+
+    fn fill_range_with_forced(&self, from: f32, to: f32, height: f32, max_columns: usize, include_balance_forced: bool) -> FillRun {
         let no_height = self.whole_in_empty_columns && height <= EPSILON;
         if self.one_column_when_empty && height <= EPSILON {
             return FillRun { columns: vec![(from, to)], shortage: None, violations: 0 };
@@ -860,7 +935,16 @@ impl Breaks {
                 continue;
             }
             let forced = (run.columns.len() + 1 < max_columns)
-                .then(|| self.forced.get(self.forced.partition_point(|&f| f <= start + EPSILON)).copied().filter(|&f| f < to - EPSILON))
+                .then(|| {
+                    let f1 = self.forced.get(self.forced.partition_point(|&f| f <= start + EPSILON)).copied().filter(|&f| f < to - EPSILON);
+                    let f2 = include_balance_forced
+                        .then(|| self.balance_forced.get(self.balance_forced.partition_point(|&f| f <= start + EPSILON)).copied().filter(|&f| f < to - EPSILON))
+                        .flatten();
+                    match (f1, f2) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
+                })
                 .flatten();
             if let Some(f) = forced.filter(|&f| f <= limit.max(cap) + EPSILON) {
                 run.columns.push((start, f));
@@ -1002,6 +1086,9 @@ impl Breaks {
         // css-multicol `multicol-fill-balance-002`, `-040`).
         let mut cuts: Vec<f32> = vec![from];
         cuts.extend(self.forced.iter().copied().filter(|&f| f > from + EPSILON && f < to - EPSILON));
+        cuts.extend(self.balance_forced.iter().copied().filter(|&f| f > from + EPSILON && f < to - EPSILON));
+        cuts.sort_by(f32::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
         cuts.push(to);
         let segments = cuts.len() - 1;
         let tallest_segment = cuts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
@@ -1015,7 +1102,7 @@ impl Breaks {
             height = height.min(limit);
         }
         for _ in 0..200 {
-            let run = self.fill_range(from, to, height, MAX_COLUMNS);
+            let run = self.fill_range_with_forced(from, to, height, MAX_COLUMNS, true);
             if run.columns.len() <= fits && run.violations == 0 {
                 break;
             }
@@ -1028,7 +1115,7 @@ impl Breaks {
                 // moves its break by as much as it grows).
                 let top = total.min(limit.unwrap_or(f32::INFINITY));
                 let (mut lo, mut hi) = (height, top);
-                if self.fill_range(from, to, hi, MAX_COLUMNS).columns.len() > fits {
+                if self.fill_range_with_forced(from, to, hi, MAX_COLUMNS, true).columns.len() > fits {
                     height = top;
                     break;
                 }
@@ -1037,7 +1124,7 @@ impl Breaks {
                         break;
                     }
                     let mid = (lo + hi) / 2.0;
-                    if self.fill_range(from, to, mid, MAX_COLUMNS).columns.len() <= fits { hi = mid } else { lo = mid }
+                    if self.fill_range_with_forced(from, to, mid, MAX_COLUMNS, true).columns.len() <= fits { hi = mid } else { lo = mid }
                 }
                 height = hi;
                 continue;
@@ -1056,7 +1143,7 @@ impl Breaks {
             }
         }
         // The tallest column's content, not more.
-        let run = self.fill_range(from, to, height, MAX_COLUMNS);
+        let run = self.fill_range_with_forced(from, to, height, MAX_COLUMNS, true);
         let tallest = run.columns.iter().take(fits.max(1)).map(|&(a, b)| b - a).fold(0.0, f32::max);
         // pyro: (when what is kept together still breaks, the columns stay as tall as balancing
         // stretched them: Chromium; WPT css-multicol `multicol-nested-020`)
@@ -1204,19 +1291,84 @@ impl LayoutPassState<'_> {
             } else {
                 None
             };
+            let (orphans, widows, avoid_inside) = {
+                let node = &self.nodes[*id];
+                let style = node.primary_styles().or_else(|| {
+                    node.parent
+                        .filter(|_| node.is_anonymous())
+                        .and_then(|p| self.nodes[p].primary_styles())
+                });
+                let (o, w) = style.as_ref().map_or((2usize, 2usize), |s| {
+                    let t = s.get_inherited_text();
+                    (t.orphans.0.max(1) as usize, t.widows.0.max(1) as usize)
+                });
+                (o, w, style.as_ref().is_some_and(|s| avoids_column_break_inside(s)))
+            };
+            let total_h = lines.last().map_or(0.0, |&(_, b)| b) - lines[0].0;
+            let n_lines = lines.len();
+            let origin = base_start.unwrap_or(content_top);
+            let mut push_whole_at: Option<f32> = None;
             for (idx, &(lt, lb)) in lines.iter().enumerate() {
                 let t = lt + shift;
                 let b = lb + shift;
                 if (idx > 0 || *allow_first) && t >= content_top - EPSILON && b - t <= height + EPSILON {
-                    let origin = base_start.unwrap_or(content_top);
                     let col_index = ((t - origin) / height + 1e-4).floor().max(0.0);
                     let col_start = origin + col_index * height;
                     let col_end = col_start + height;
                     if t > col_start + EPSILON && b > col_end + EPSILON {
-                        shift += col_end - t;
+                        if idx > 0 {
+                            let max_break = n_lines.saturating_sub(widows);
+                            let split_idx = idx.min(max_break);
+                            if avoid_inside || split_idx < orphans || split_idx == 0 {
+                                if *allow_first && lines[0].0 > origin + EPSILON && total_h <= height + EPSILON {
+                                    let first_col_idx = ((lines[0].0 - origin) / height + 1e-4).floor().max(0.0);
+                                    let first_col_start = origin + first_col_idx * height;
+                                    let first_col_end = first_col_start + height;
+                                    if lines[0].0 > first_col_start + EPSILON {
+                                        push_whole_at = Some(first_col_end);
+                                        break;
+                                    }
+                                }
+                            } else if split_idx < idx {
+                                let back_shift = col_end - (lines[split_idx].0 + shift);
+                                if back_shift > EPSILON {
+                                    for d in deltas.iter_mut().skip(split_idx) {
+                                        *d += back_shift;
+                                    }
+                                    shift += back_shift;
+                                }
+                            }
+                        }
+                        if push_whole_at.is_none() {
+                            shift += col_end - (lt + shift);
+                        }
                     }
                 }
                 deltas.push(shift);
+            }
+            if let Some(target_col_end) = push_whole_at {
+                let parent_abs_y = {
+                    let mut y = 0.0f32;
+                    let mut at = self.nodes[*id].layout_parent.get();
+                    while let Some(n) = at.filter(|&n| n != dom_id) {
+                        y += self.nodes[n].unrounded_layout().location.y;
+                        at = self.nodes[n].layout_parent.get();
+                    }
+                    if at == Some(dom_id) { Some(y) } else { None }
+                };
+                if let Some(p_abs_y) = parent_abs_y {
+                    let il = self.nodes[*id].unrounded_layout();
+                    let old_bottom = p_abs_y + il.location.y + il.size.height;
+                    let new_bottom = target_col_end + il.size.height;
+                    let floor = target_col_end - p_abs_y;
+                    if floor > il.location.y + EPSILON {
+                        self.spanner_floors.insert(*id, floor);
+                        self.push_grid_lanes_dense_overlap(dom_id, *id, old_bottom, new_bottom);
+                        self.clear_caches_up_to(*id, dom_id, false);
+                        changed = true;
+                    }
+                }
+                continue;
             }
             if shift > EPSILON {
                 if std::env::var_os("DEBUG_GRID").is_some() {
@@ -1479,6 +1631,7 @@ impl LayoutPassState<'_> {
             let strip_end = (inline_root || !clamps_block_size).then(|| (strip.size.height - pb.bottom).max(content_top));
             let nested_in_multicol = self.nested_fragmentation.contains_key(&dom_id);
             let mut breaks = self.doc.multicol_breaks(dom_id, content_top, strip_end, fragments_nested, fragmentainer.is_some(), nested_in_multicol);
+            breaks.promote_tall_parallel_whole(fragmentainer);
             if !pushed_nested.is_empty() {
                 breaks.forced.extend(pushed_nested.values().copied().filter(|&y| y > breaks.start + EPSILON));
                 breaks.forced.sort_by(f32::total_cmp);
@@ -1592,7 +1745,7 @@ impl LayoutPassState<'_> {
                     let nom_start = content_top + col_index * eff_height;
                     let ci = run.columns.partition_point(|&(_, end)| end <= y + EPSILON);
                     if let Some(&(s, e)) = run.columns.get(ci)
-                        && (ci > 0 || for_forced)
+                        && (ci > 0 || for_forced || height <= EPSILON)
                     {
                         (s, e.max(s + eff_height))
                     } else {
@@ -1600,7 +1753,7 @@ impl LayoutPassState<'_> {
                     }
                 };
                 let mut changed = false;
-                for &(id, _parent_top, top, prev_top) in &breaks.forced_parallel_items {
+                for &(id, parent_top, top, prev_top) in &breaks.forced_parallel_items {
                     if top < content_top - EPSILON {
                         continue;
                     }
@@ -1612,7 +1765,13 @@ impl LayoutPassState<'_> {
                         && (run.columns[ci - 1].1 - top).abs() <= EPSILON
                         && self.nodes[id].unrounded_layout().location.y < top - EPSILON
                         && breaks.forced.iter().any(|&f| (f - top).abs() <= EPSILON);
-                    if !already_at_forced_break && (top > col_start + EPSILON || same_col_as_prev) {
+                    let row_already_starts_at_col_end = top < parent_top + self.nodes[id].unrounded_layout().location.y - EPSILON
+                        && breaks
+                            .forced_parallel_items
+                            .iter()
+                            .filter(|&&(_oid, opt, otop, _)| opt == parent_top && (otop - top).abs() <= EPSILON)
+                            .all(|&(oid, opt, _, _)| (opt + self.nodes[oid].unrounded_layout().location.y - col_end).abs() <= EPSILON);
+                    if !already_at_forced_break && !row_already_starts_at_col_end && (top > col_start + EPSILON || same_col_as_prev) {
                         let floor = self.nodes[id].unrounded_layout().location.y + (col_end - top);
                         if floor > self.nodes[id].unrounded_layout().location.y + EPSILON {
                             self.spanner_floors.insert(id, floor);
@@ -1811,6 +1970,11 @@ impl LayoutPassState<'_> {
                 continue;
             }
             if breaks.nested.is_empty() || pass > 5 || self.nested_pass_budget == 0 {
+                if fragmentainer.is_none() && !balancing && !breaks.balance_forced.is_empty() {
+                    breaks.forced.append(&mut breaks.balance_forced);
+                    breaks.forced.sort_by(f32::total_cmp);
+                    breaks.forced.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
+                }
                 break (strip, breaks);
             }
             // pyro: a multi-column container nested in these columns is fragmented by them: it is
@@ -2101,6 +2265,7 @@ impl LayoutPassState<'_> {
                 }
                 let nested_in_multicol = self.nested_fragmentation.contains_key(&dom_id);
                 breaks = self.doc.multicol_breaks(dom_id, content_top, None, fragments_nested, fragmentainer.is_some(), nested_in_multicol);
+                breaks.promote_tall_parallel_whole(fragmentainer);
             }
         }
         let mut sink = FragmentSink::new(start_budget, breaks.end, column_x(0), column_width, pb.left);
@@ -3335,6 +3500,23 @@ impl LayoutPassState<'_> {
                 output.size.height += extra;
             }
         }
+        if new_max_bottom > old_max_bottom + EPSILON
+            && let Some(style) = self.nodes[dom_id].primary_styles()
+        {
+            let b = style.get_box();
+            let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+            let contained = b.used_containment().intersects(
+                style::values::specified::box_::Contain::LAYOUT | style::values::specified::box_::Contain::PAINT,
+            );
+            if !contained && !scrolls(b.overflow_x) && !scrolls(b.overflow_y) && b.overflow_y == Overflow::Visible {
+                let mut rect = output.scrollable_overflow_rect.rect();
+                if new_max_bottom > rect.bottom + EPSILON {
+                    let rev = output.scrollable_overflow_rect.is_reversed();
+                    rect.bottom = new_max_bottom;
+                    output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(rect, rev);
+                }
+            }
+        }
     }
 
     /// pyro: the margin-box heights of the column spanners inside box `node_id` of the strip being
@@ -4081,6 +4263,8 @@ impl BaseDocument {
         found.forced.append(&mut found.forced_after);
         found.forced.sort_by(f32::total_cmp);
         found.forced.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
+        found.balance_forced.sort_by(f32::total_cmp);
+        found.balance_forced.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
         let mut all_strict = found.strict.clone();
         all_strict.extend_from_slice(&found.widows_orphans);
         Breaks {
@@ -4094,6 +4278,7 @@ impl BaseDocument {
             loose: merge(found.loose),
             whole_in_empty_columns: false,
             one_column_when_empty: false,
+            suppress_whole_flag: found.suppress_whole,
             whole: merge(found.whole),
             constrained_whole: found.constrained_whole,
             gaps: found.gaps,
@@ -4101,6 +4286,7 @@ impl BaseDocument {
             interior_gaps: found.interior_gaps,
             trims: found.trims,
             forced: found.forced,
+            balance_forced: found.balance_forced,
             forced_at_start,
             forced_row_ends: found.forced_row_ends,
             overflow_breaks: found.overflow_breaks,
@@ -4114,6 +4300,7 @@ impl BaseDocument {
             parallel_row_avoid_items: found.parallel_row_avoid_items,
             parallel_inline_items: found.parallel_inline_items,
             forced_parallel_items: found.forced_parallel_items,
+            deferred_whole: found.deferred_whole,
             forced_lane_min_height: found.forced_lane_min_height,
             parallel_margins: found.parallel_margins,
             parallel_lane_gaps: found.parallel_lane_gaps,
@@ -4203,7 +4390,8 @@ impl BaseDocument {
                 } else {
                     let unit_end = self.first_unit_bottom(child_id, child_top);
                     if unit_end > child_top + EPSILON {
-                        found.parallel_floats.push((child_id, top, child_top - m_top, unit_end, m_top, false));
+                        let first_whole = self.first_unit_is_held_whole(child_id);
+                        found.parallel_floats.push((child_id, top, child_top - m_top, unit_end, m_top, first_whole));
                     }
                 }
                 crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, (false, false)));
@@ -4691,6 +4879,7 @@ impl BaseDocument {
                     || node.primary_styles().is_some_and(|ps| !ps.get_position().height.is_auto());
                 if (forces(style.get_box().break_before) && !first_in_contained)
                     || (!fragmentable(child, &style)
+                        && !fragmentable_flex_or_grid(child, &style)
                         && !contains_layout
                         && self.first_descendant_forces_break(child_id))
                 {
@@ -4817,7 +5006,8 @@ impl BaseDocument {
                             || top + node.unrounded_layout().size.height > child_top + EPSILON
                             || children[child_index + 1..].iter().any(|&id| !self.nodes[id].is_out_of_flow()))
                     {
-                        found.parallel_floats.push((child_id, top, child_top - m_top, unit_end, m_top, false));
+                        let first_whole = self.first_unit_is_held_whole(child_id);
+                        found.parallel_floats.push((child_id, top, child_top - m_top, unit_end, m_top, first_whole));
                     }
                     if m_bot > EPSILON {
                         let leaf = child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
@@ -4839,7 +5029,9 @@ impl BaseDocument {
                 // it avoids breaks inside.
                 found.nested.push((child_id, child_top));
                 if avoids_column_break_inside(&style) {
-                    found.strict.push((child_top, child_bottom));
+                    if !found.suppress_whole {
+                        found.strict.push((child_top, child_bottom));
+                    }
                 }
                 // pyro: what a column of it holds past its row's end (a line or a monolithic box
                 // taller than the row, held whole) stays in the outer column the row is in, which
@@ -4907,7 +5099,9 @@ impl BaseDocument {
                 // fragments tables): breakable through, unless it avoids breaks inside.
                 found.nested.append(&mut cells);
                 if avoids_column_break_inside(&style) {
-                    found.strict.push((child_top, child_bottom));
+                    if !found.suppress_whole {
+                        found.strict.push((child_top, child_bottom));
+                    }
                 }
             } else if fragmentable(child, &style) && !self.is_rendered_legend(parent, child_id) {
                 if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON {
@@ -5027,10 +5221,27 @@ impl BaseDocument {
             } else if child.flags.is_table_root() && !avoids_column_break_inside(&style) {
                 self.collect_table_breaks(child_id, child_top, child_bottom, &style, layout, found, trims);
             } else {
-                if !found.parallel && !found.in_parallel_flex_row {
-                    found.strict.push((child_top, child_bottom));
+                let handled_parallel = found.fixed_columns
+                    && found.parallel_items.iter().any(|&(pid, _, _, _, _)| pid == child_id);
+                if handled_parallel {
+                    if found.suppress_whole {
+                        if held_whole(child, &style) {
+                            found.parallel_monolithic_overflows.push((child_id, child_top, child_bottom));
+                        }
+                    } else {
+                        found.deferred_whole.push((child_id, child_top, child_bottom, held_whole(child, &style)));
+                    }
+                }
+                if !found.parallel && !found.in_parallel_flex_row && !handled_parallel {
+                    if !found.suppress_whole {
+                        found.strict.push((child_top, child_bottom));
+                    }
                     found.loose.push((child_top, child_bottom));
-                    if held_whole(child, &style) {
+                    if (self.is_rendered_legend(parent, child_id)
+                        && child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
+                        && !child.flags.is_inline_root())
+                        || held_whole(child, &style)
+                    {
                         if found.suppress_whole {
                             found.parallel_monolithic_overflows.push((child_id, child_top, child_bottom));
                         } else {
@@ -5378,11 +5589,15 @@ impl BaseDocument {
         child_bottom: f32,
         found: &mut Found,
     ) {
+        let handled_parallel = found.fixed_columns
+            && found.parallel_items.iter().any(|&(pid, _, _, _, _)| pid == node_id);
         if avoids_column_break_inside(style)
-            && !found.parallel
+            && !(found.in_parallel_table_cell || (found.parallel && found.fixed_columns) || handled_parallel)
             && !(found.in_oof && found.constrained_end.is_some_and(|anc| child_top >= anc - EPSILON))
         {
             found.strict.push((child_top, child_bottom));
+        } else if avoids_column_break_inside(style) && handled_parallel {
+            found.deferred_whole.push((node_id, child_top, child_bottom, false));
         }
         // pyro: no break goes through a box's block-start border and padding: a column
         // holds them whole, as Chromium does (WPT css-contain `contain-size-breaks-001`).
@@ -5637,11 +5852,22 @@ impl BaseDocument {
         } else if item.flags.is_table_root() && !avoids_column_break_inside(item_style) {
             self.collect_table_breaks(item_id, item_top, item_bottom, item_style, item_layout, found, trims);
         } else {
-            if !found.parallel || held_whole(item, item_style) {
+            let handled_parallel = found.fixed_columns
+                && found.parallel_items.iter().any(|&(pid, _, _, _, _)| pid == item_id);
+            if handled_parallel {
+                if found.suppress_whole {
+                    if held_whole(item, item_style) {
+                        found.parallel_monolithic_overflows.push((item_id, item_top, item_bottom));
+                    }
+                } else {
+                    found.deferred_whole.push((item_id, item_top, item_bottom, held_whole(item, item_style)));
+                }
+            }
+            if (!found.parallel || held_whole(item, item_style)) && !handled_parallel {
                 found.strict.push((item_top, item_bottom));
                 found.loose.push((item_top, item_bottom));
             }
-            if held_whole(item, item_style) {
+            if held_whole(item, item_style) && !handled_parallel {
                 if found.suppress_whole {
                     if !found.parallel {
                         found.parallel_monolithic_overflows.push((item_id, item_top, item_bottom));
@@ -5688,8 +5914,7 @@ impl BaseDocument {
             && !flex_style.get_position().height.is_auto()
             && !matches!(
                 flex_style.get_position().align_content.primary(),
-                style::values::specified::align::AlignFlags::SPACE_BETWEEN
-                    | style::values::specified::align::AlignFlags::SPACE_AROUND
+                style::values::specified::align::AlignFlags::SPACE_AROUND
                     | style::values::specified::align::AlignFlags::SPACE_EVENLY
                     | style::values::specified::align::AlignFlags::CENTER
                     | style::values::specified::align::AlignFlags::END
@@ -5913,9 +6138,11 @@ impl BaseDocument {
                         if pos == 0 {
                             if !contains_layout {
                                 let boundary = top - flex_layout.margin.top.max(0.0);
-                                found.forced.push(boundary);
                                 if found.container.is_some() && self.nodes[flex_id].layout_parent.get() == found.container {
+                                    found.balance_forced.push(boundary);
                                     found.forced_parallel_items.push((flex_id, top - flex_layout.location.y, boundary, None));
+                                } else {
+                                    found.forced.push(boundary);
                                 }
                             }
                         } else {
@@ -5928,7 +6155,7 @@ impl BaseDocument {
                                 mbox_top,
                                 |(pb, pmb, _, _, _)| mbox_top.max(pb + pmb.max(0.0)),
                             );
-                            found.forced.push(boundary);
+                            found.balance_forced.push(boundary);
                             found.forced_parallel_items.push((it.id, top, forced_top, None));
                         }
                     }
@@ -6096,16 +6323,18 @@ impl BaseDocument {
                     if r_idx == 0 {
                         if !contains_layout {
                             let boundary = top - flex_layout.margin.top.max(0.0);
-                            found.forced.push(boundary);
                             if found.container.is_some() && self.nodes[flex_id].layout_parent.get() == found.container {
+                                found.balance_forced.push(boundary);
                                 found.forced_parallel_items.push((flex_id, top - flex_layout.location.y, boundary, None));
+                            } else {
+                                found.forced.push(boundary);
                             }
                         }
                     } else {
                         let boundary = prev_row.map_or(row_top - row_m_top, |(pb, pmb, _, _, _, _)| (row_top - row_m_top).max(pb + pmb));
                         let forced_top = prev_row.map_or(row_mbox_top, |(pb, pmb, _, _, _, _)| row_mbox_top.max(pb + pmb));
                         let prev_mbox = prev_row.map(|(_, _, _, _, _, pmbox)| pmbox);
-                        found.forced.push(boundary);
+                        found.balance_forced.push(boundary);
                         for &idx in row_items {
                             found.forced_parallel_items.push((items[idx].id, top, forced_top, prev_mbox));
                         }
@@ -6264,7 +6493,7 @@ impl BaseDocument {
                             && it.bottom > bottom + EPSILON;
                         if !overflowing_constrained && (is_monolithic || avoid_inside) {
                             if row_items.len() == 1 || row_all_unbreakable || it.top > row_top + EPSILON {
-                                found.parallel_items.push((it.id, top, it.top, it.bottom, avoid_inside));
+                                found.parallel_items.push((it.id, top, it.top, it.bottom, avoid_inside || flex_style.get_box().overflow_y == Overflow::Clip));
                             } else if avoid_inside {
                                 found.parallel_row_avoid_items.push((it.id, top, it.top, it.bottom));
                             }
@@ -6881,6 +7110,43 @@ impl BaseDocument {
         cur_top
     }
 
+    fn first_unit_is_held_whole(&self, id: crate::NodeId) -> bool {
+        let mut at = id;
+        for _ in 0..8 {
+            let node = &self.nodes[at];
+            if node.flags.is_inline_root() {
+                return false;
+            }
+            let children_ref = node.layout_children.borrow();
+            let Some(children) = children_ref.as_deref() else { return false };
+            let first = children
+                .iter()
+                .filter(|&&c| {
+                    let n = &self.nodes[c];
+                    !n.is_out_of_flow() && n.primary_styles().is_some_and(|s| !s.get_box().display.is_none())
+                })
+                .min_by(|&&a, &&b| {
+                    self.nodes[a].unrounded_layout().location.y.total_cmp(&self.nodes[b].unrounded_layout().location.y)
+                })
+                .copied();
+            drop(children_ref);
+            let Some(first) = first else { return false };
+            let child = &self.nodes[first];
+            if let Some(style) = child.primary_styles()
+                && held_whole(child, &style)
+            {
+                return true;
+            }
+            let is_leaf = child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
+                && !child.flags.is_inline_root();
+            if is_leaf {
+                return false;
+            }
+            at = first;
+        }
+        false
+    }
+
     /// pyro: top of the last breakable unit inside box `id` (whose border box is `top..bottom`),
     /// used when `break-after: avoid` propagates out of a container box.
     fn last_unit_top(&self, id: crate::NodeId, top: f32, bottom: f32) -> f32 {
@@ -7186,13 +7452,16 @@ impl BaseDocument {
                     }
                 }
                 let prev_parallel = found.parallel;
+                let prev_parallel_cell = found.in_parallel_table_cell;
                 let prev_parallel_end = found.parallel_end;
                 if cell_parallel {
                     found.parallel = true;
+                    found.in_parallel_table_cell = true;
                     found.parallel_end = found.parallel_end.max(cell_bottom);
                 }
                 crate::util::ensure_stack(|| self.collect_breaks(cell_id, cell_top, found, None, trims));
                 found.parallel = prev_parallel;
+                found.in_parallel_table_cell = prev_parallel_cell;
                 found.parallel_end = prev_parallel_end;
             }
             let last = bands.len() - 1;
@@ -7217,6 +7486,7 @@ struct Found {
     nested_in_multicol: bool,
     in_oof: bool,
     in_parallel_flex_row: bool,
+    in_parallel_table_cell: bool,
     parallel: bool,
     parallel_lanes: bool,
     in_grid_item: bool,
@@ -7227,6 +7497,7 @@ struct Found {
     parallel_monolithic_overflows: Vec<(crate::NodeId, f32, f32)>,
     parallel_inline_items: Vec<(crate::NodeId, bool, Vec<(f32, f32)>)>,
     forced_parallel_items: Vec<(crate::NodeId, f32, f32, Option<f32>)>,
+    deferred_whole: Vec<(crate::NodeId, f32, f32, bool)>,
     forced_lane_min_height: f32,
     strict: Vec<(f32, f32)>,
     avoid_joins: Vec<(f32, f32, f32)>,
@@ -7250,6 +7521,7 @@ struct Found {
     trims: Vec<(f32, f32, f32, f32)>,
     /// pyro: see [`Breaks::forced`]; `forced_after` from `break-after` (dropped after the last child).
     forced: Vec<f32>,
+    balance_forced: Vec<f32>,
     forced_after: Vec<f32>,
     forced_at_start: bool,
     forced_row_ends: Vec<f32>,
@@ -7748,6 +8020,7 @@ mod tests {
             loose: merge(loose),
             whole_in_empty_columns: false,
             one_column_when_empty: false,
+            suppress_whole_flag: false,
             whole: Vec::new(),
             constrained_whole: Vec::new(),
             gaps: Vec::new(),
@@ -7755,6 +8028,7 @@ mod tests {
             interior_gaps: Vec::new(),
             trims: Vec::new(),
             forced: Vec::new(),
+            balance_forced: Vec::new(),
             forced_at_start: false,
             forced_row_ends: Vec::new(),
             overflow_breaks: Vec::new(),
@@ -7768,6 +8042,7 @@ mod tests {
             parallel_row_avoid_items: Vec::new(),
             parallel_inline_items: Vec::new(),
             forced_parallel_items: Vec::new(),
+            deferred_whole: Vec::new(),
             forced_lane_min_height: 0.0,
             parallel_margins: Vec::new(),
             parallel_lane_gaps: Vec::new(),

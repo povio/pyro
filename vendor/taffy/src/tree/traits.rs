@@ -203,6 +203,19 @@ pub trait LayoutPartialTree: TraversePartialTree {
         0.0
     }
 
+    /// pyro: pass parent-BFC fragmentainer `(first_col_end_rel, col_height)` alongside parallel exclusions.
+    fn take_flex_parallel_exclusions(&mut self, node_id: NodeId) -> crate::util::sys::Vec<(f32, f32, f32, f32, bool)> {
+        let _ = node_id;
+        crate::util::sys::Vec::new()
+    }
+
+    /// pyro: take pending parent-BFC fragmentainer `(first_col_end_rel, col_height)` for a flex child.
+    #[inline]
+    fn take_parallel_fragmentainer(&mut self, node_id: NodeId) -> Option<(f32, f32)> {
+        let _ = node_id;
+        None
+    }
+
     /// pyro: block-axis expansion across column breaks for an indefinite-height column flex item.
     #[inline]
     fn child_column_expansion(&self, child_node_id: NodeId) -> f32 {
@@ -671,8 +684,14 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         let _ = (child_node_id, exclusions);
     }
 
+    /// pyro: pass parent-BFC fragmentainer `(first_col_end_rel, col_height)` alongside parallel exclusions.
+    fn set_parallel_fragmentainer(&mut self, child_node_id: NodeId, fragmentainer: Option<(f32, f32)>) {
+        let _ = (child_node_id, fragmentainer);
+    }
+
     /// pyro: take any pending parent-BFC float exclusions for the active BFC child.
-    fn take_parallel_exclusions(&mut self) -> Vec<(f32, f32, f32, f32, bool)> {
+    fn take_parallel_exclusions(&mut self, node_id: NodeId) -> Vec<(f32, f32, f32, f32, bool)> {
+        let _ = node_id;
         Vec::new()
     }
 

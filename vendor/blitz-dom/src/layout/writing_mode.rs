@@ -1089,17 +1089,33 @@ impl BaseDocument {
     ) -> (crate::util::Point<f32>, Layout) {
         // Without a vertical box on the containing-block chain there is nothing to physicalise.
         let mut pos = crate::util::Point { x: 0.0, y: 0.0 };
+        let mut rel_accum = crate::util::Point { x: 0.0f32, y: 0.0 };
         let mut has_vertical = false;
         let mut current = Some(node_id);
         while let Some(id) = current {
             let node = &self.nodes[id];
             pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
             pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
+            if let Some(cb_id) = node.containing_block()
+                && !node.is_out_of_flow()
+                && let Some(style) = node.primary_styles()
+                && style.get_box().position == style::computed_values::position::T::Relative
+            {
+                let cb_size = self.nodes[cb_id].unrounded_layout().size;
+                let rel = super::inline::relative::relative_offset(&style, cb_size, false);
+                rel_accum.x += rel.x;
+                rel_accum.y += rel.y;
+            }
             has_vertical |= node.layout_data().writing_mode.is_vertical();
             current = node.containing_block();
             // pyro: out of a multi-column container's strip into its columns (`layout::multicol`).
-            if let Some(containing) = current {
-                pos = self.nodes[containing].strip_to_columns(pos);
+            if let Some(containing) = current
+                && self.nodes[containing].column_fragments().is_some()
+            {
+                let strip = crate::util::Point { x: pos.x - rel_accum.x, y: pos.y - rel_accum.y };
+                let mapped = self.nodes[containing].strip_to_columns(strip);
+                pos = crate::util::Point { x: mapped.x + rel_accum.x, y: mapped.y + rel_accum.y };
+                rel_accum = crate::util::Point { x: 0.0, y: 0.0 };
             }
         }
         if !has_vertical {

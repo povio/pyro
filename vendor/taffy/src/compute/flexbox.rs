@@ -329,6 +329,10 @@ struct AlgoConstants {
     container_size: Size<f32>,
     /// The size of the internal container
     inner_container_size: Size<f32>,
+    /// pyro: parent-BFC float exclusions and fragmentainer `(first_col_end_rel, col_height)`
+    /// for a fragmentable column flex container (`clearance-parallel-flow-002`).
+    parallel_exclusions: Vec<(f32, f32, f32, f32, bool)>,
+    parallel_fragmentainer: Option<(f32, f32)>,
 }
 
 impl AlgoConstants {
@@ -699,6 +703,9 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
     // 16. Align all flex lines per align-content.
     debug_log!("align_flex_lines_per_align_content");
     align_flex_lines_per_align_content(&mut flex_lines, &constants, total_line_cross_size);
+
+    constants.parallel_exclusions = tree.take_flex_parallel_exclusions(node);
+    constants.parallel_fragmentainer = tree.take_parallel_fragmentainer(node);
 
     // Do a final layout pass and gather the resulting layouts
     debug_log!("final_layout_pass");
@@ -1200,6 +1207,8 @@ fn compute_constants(
         cross_axis_available_space_is_definite,
         container_size,
         inner_container_size,
+        parallel_exclusions: Vec::new(),
+        parallel_fragmentainer: None,
     }
 }
 
@@ -3639,6 +3648,40 @@ fn calculate_flex_item(
     if col_expansion > 0.0 {
         known_dims.height += col_expansion;
     }
+    let mut par_shift_x = 0.0f32;
+    if !constants.parallel_exclusions.is_empty() && direction == FlexDirection::Column && !constants.is_wrap {
+        if let Some((first_end, frag_h)) = constants.parallel_fragmentainer.filter(|&(_, h)| h > 0.0) {
+            let item_y = *total_offset_main + item.offset_main + item.margin.top;
+            if item_y >= first_end - 0.01 {
+                let idx = crate::util::sys::floor(((item_y - first_end) / frag_h + 1e-4).max(0.0));
+                let band_start = first_end + idx * frag_h;
+                let band_end = band_start + frag_h;
+                let mut par_right_inset = 0.0f32;
+                for &(ex_left, ex_right, ex_top, ex_bot, clear_full) in &constants.parallel_exclusions {
+                    if !clear_full && ex_bot > band_start + 0.01 && ex_top < band_end - 0.01 {
+                        if ex_left <= 0.01 {
+                            par_shift_x = par_shift_x.max(ex_right);
+                        }
+                        if ex_right >= container_size.width - 0.01 {
+                            par_right_inset = par_right_inset.max(container_size.width - ex_left);
+                        }
+                    }
+                }
+                if (par_shift_x > 0.0 || par_right_inset > 0.0)
+                    && item.size_style.width.is_auto()
+                    && item.size.width.is_none()
+                {
+                    let avail = (container_size.width
+                        - constants.content_box_inset.horizontal_axis_sum()
+                        - item.margin.horizontal_axis_sum()
+                        - par_shift_x
+                        - par_right_inset)
+                        .max(0.0);
+                    known_dims.width = known_dims.width.min(avail);
+                }
+            }
+        }
+    }
     let mut layout_output = tree.compute_child_layout(
         item.node,
         LayoutInput {
@@ -3696,7 +3739,7 @@ fn calculate_flex_item(
     } else {
         base_cross
     };
-    let offset_cross = pushed_cross + cross_relative_inset;
+    let offset_cross = pushed_cross + cross_relative_inset + par_shift_x;
 
     let inner_baseline =
         child_first_baseline(layout_output.baselines.first, size.height, item.overflow.y).unwrap_or(size.height);

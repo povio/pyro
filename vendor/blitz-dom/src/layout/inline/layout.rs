@@ -1974,7 +1974,7 @@ impl LayoutPassState<'_> {
         if is_bfc_root {
             block_ctx.set_width((width + pbw) / scale);
             if inputs.run_mode == taffy::RunMode::PerformLayout {
-                for (left, right, top, bottom, clear_full) in taffy::LayoutBlockContainer::take_parallel_exclusions(self) {
+                for (left, right, top, bottom, clear_full) in taffy::LayoutBlockContainer::take_parallel_exclusions(self, crate::taffy_node_id(node_id)) {
                     block_ctx.add_exclusion(
                         left,
                         right,

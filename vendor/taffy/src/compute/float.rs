@@ -429,6 +429,16 @@ impl FloatContext {
             .min_by(|a, b| a.total_cmp(b))
     }
 
+    /// pyro: the lowest `bottom > y` among full-width (`WrapFlow::Clear`) exclusions overlapping `[y, y + height.max(0.001))`.
+    pub fn next_clear_exclusion_end_y(&self, y: f32, height: f32) -> Option<f32> {
+        let end_y = y + height.max(0.001);
+        self.exclusions
+            .iter()
+            .filter(|ex| matches!(ex.wrap_flow, WrapFlow::Clear) && ex.bottom > y + 0.01 && ex.top < end_y - 0.01)
+            .map(|ex| ex.bottom)
+            .max_by(|a, b| a.total_cmp(b))
+    }
+
     /// Whether the float context contains any floats
     #[inline(always)]
     pub fn has_floats(&self) -> bool {

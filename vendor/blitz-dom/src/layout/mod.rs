@@ -285,7 +285,10 @@ pub(crate) struct LayoutPassState<'doc> {
     pub(crate) active_multicol_fragmentainer: Option<(crate::NodeId, f32, f32)>,
     /// pyro: pending parent-BFC float exclusions in child border-box coordinates for a
     /// fragmentable BFC child (`set_parallel_exclusions` / `take_parallel_exclusions`).
+    pub(crate) active_parallel_owner: Option<NodeId>,
     pub(crate) active_parallel_exclusions: Vec<(f32, f32, f32, f32, bool)>,
+    /// pyro: `(first_col_end_rel, col_height)` of the active parallel exclusions.
+    pub(crate) active_parallel_fragmentainer: Option<(f32, f32)>,
     /// pyro: see `multicol::COLUMN_FRAGMENT_BUDGET`.
     pub(crate) column_fragment_budget: usize,
     /// pyro: see `multicol::MEASURE_FRAGMENT_BUDGET`.
@@ -378,7 +381,9 @@ impl<'doc> LayoutPassState<'doc> {
             flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
             active_multicol_fragmentainer: None,
+            active_parallel_owner: None,
             active_parallel_exclusions: Vec::new(),
+            active_parallel_fragmentainer: None,
             column_fragment_budget: multicol::COLUMN_FRAGMENT_BUDGET,
             column_measure_budget: multicol::MEASURE_FRAGMENT_BUDGET,
             nested_pass_budget: multicol::NESTED_PASS_BUDGET,
@@ -3929,6 +3934,22 @@ impl LayoutPartialTree for LayoutPassState<'_> {
         self.column_flex_expansion.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
     }
 
+    fn take_flex_parallel_exclusions(&mut self, node_id: NodeId) -> Vec<(f32, f32, f32, f32, bool)> {
+        if self.active_parallel_owner == Some(node_id) {
+            std::mem::take(&mut self.active_parallel_exclusions)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn take_parallel_fragmentainer(&mut self, node_id: NodeId) -> Option<(f32, f32)> {
+        if self.active_parallel_owner == Some(node_id) {
+            self.active_parallel_fragmentainer.take()
+        } else {
+            None
+        }
+    }
+
     fn stored_flex_line_lengths(&self, node_id: NodeId) -> Option<Vec<usize>> {
         if self.multicol_strip_depth == 0 {
             return None;
@@ -4918,15 +4939,29 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
             use taffy::CacheTree as _;
             self.cache_clear(child_node_id);
         }
+        self.active_parallel_owner = Some(child_node_id);
         self.active_parallel_exclusions = exclusions;
     }
 
-    fn take_parallel_exclusions(&mut self) -> Vec<(f32, f32, f32, f32, bool)> {
-        std::mem::take(&mut self.active_parallel_exclusions)
+    fn set_parallel_fragmentainer(&mut self, child_node_id: NodeId, fragmentainer: Option<(f32, f32)>) {
+        self.active_parallel_owner = Some(child_node_id);
+        self.active_parallel_fragmentainer = fragmentainer;
+    }
+
+    fn take_parallel_exclusions(&mut self, node_id: NodeId) -> Vec<(f32, f32, f32, f32, bool)> {
+        if self.active_parallel_owner == Some(node_id) {
+            self.active_parallel_fragmentainer = None;
+            self.active_parallel_owner = None;
+            std::mem::take(&mut self.active_parallel_exclusions)
+        } else {
+            Vec::new()
+        }
     }
 
     fn clear_parallel_exclusions(&mut self) {
+        self.active_parallel_owner = None;
         self.active_parallel_exclusions.clear();
+        self.active_parallel_fragmentainer = None;
     }
 
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {

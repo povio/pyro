@@ -501,6 +501,19 @@ impl BlockContext<'_> {
         Some(top + ((rel / height + 1e-4).floor() + 1.0) * height)
     }
 
+    /// pyro: `(first_col_end_rel, col_height)` for a child starting at `y`, when laying out a
+    /// multicol strip under a definite fragmentainer height.
+    pub fn fragmentainer_band(&self, y: f32) -> Option<(f32, f32)> {
+        let (_, height) = self.bfc.fragmentainer?;
+        let col_end = self.fragmentainer_end(y)?;
+        Some((col_end - (y + self.y_offset), height))
+    }
+
+    /// pyro: lowest `bottom > y` among `WrapFlow::Clear` exclusions overlapping `[y, y + height)`.
+    pub fn next_clear_exclusion_end_y(&self, y: f32, height: f32) -> Option<f32> {
+        self.bfc.float_context.next_clear_exclusion_end_y(y + self.y_offset, height).map(|b| b - self.y_offset)
+    }
+
     /// Get the bottom of lowest relevant float for the specific clear property before `before_y`
     pub fn cleared_threshold_before(&self, clear: Clear, before_y: Option<f32>) -> Option<f32> {
         self.bfc.float_context.cleared_threshold_before(clear, before_y).map(|threshold| threshold - self.y_offset)
@@ -914,7 +927,7 @@ fn compute_inner_in_new_bfc(
     #[cfg(feature = "float_layout")]
     {
         root_bfc.fragmentainer = tree.block_container_fragmentainer(node_id);
-        for (left, right, top, bottom, clear_full) in tree.take_parallel_exclusions() {
+        for (left, right, top, bottom, clear_full) in tree.take_parallel_exclusions(node_id) {
             root_bfc.float_context.add_exclusion(super::float::ExclusionRect {
                 left,
                 right,
@@ -3020,11 +3033,15 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                             float_avoiding_position.x,
                             float_avoiding_position.y,
                             float_avoiding_width,
-                            inputs.known_dimensions.width,
+                            item.size.width,
                             col_end,
                         );
                         if !par_ex.is_empty() {
                             tree.set_parallel_exclusions(item.node_id, par_ex);
+                            tree.set_parallel_fragmentainer(
+                                item.node_id,
+                                block_ctx.fragmentainer_band(float_avoiding_position.y),
+                            );
                             true
                         } else {
                             false
@@ -3041,7 +3058,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             };
             let (mut item_layout, same_bfc_float_relayout) = item_layout;
             #[cfg(feature = "float_layout")]
-            if item_avoids_floats && tree.child_count(item.node_id) == 0 {
+            if item_avoids_floats && (tree.child_count(item.node_id) == 0 || inputs.known_dimensions.height.is_some()) {
                 if let Some(col_end) = block_ctx.fragmentainer_end(float_avoiding_position.y) {
                     if tree.block_child_is_fragmentable(item.node_id) {
                         let skip = block_ctx.parallel_float_skip_height(
@@ -3137,7 +3154,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             if item.is_in_same_bfc
                 && (!is_collapsing_with_first_margin_set || !own_margins_collapse_with_children.start)
             {
-                y_margin_offset = active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve()
+                y_margin_offset = active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve();
+                #[cfg(feature = "float_layout")]
+                if block_ctx.has_exclusions() {
+                    if let Some(clear_end) = block_ctx.next_clear_exclusion_end_y(committed_y_offset + y_margin_offset, final_size.height) {
+                        y_margin_offset = y_margin_offset.max(clear_end - committed_y_offset);
+                    }
+                }
             };
 
             // Compute clearance (CSS2.2 9.5.2). Clearance is introduced if the hypothetical position of the
