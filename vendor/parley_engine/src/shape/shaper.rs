@@ -260,6 +260,8 @@ pub struct Shaper {
     /// pyro: what fullwidth punctuation trimming knows about fonts (`han_kerning::FontData`), by
     /// font blob, index and language.
     han_fonts: Vec<(u64, u32, Option<harfrust::Language>, han_kerning::FontData)>,
+    /// Reusable scratch for `shape_segment` (`shapes_word_by_word` cache).
+    word_fonts: Vec<(u64, u32, bool)>,
 }
 
 impl Default for Shaper {
@@ -275,6 +277,7 @@ impl Default for Shaper {
             features: Vec::new(),
             char_cluster: CharCluster::default(),
             han_fonts: Vec::new(),
+            word_fonts: Vec::new(),
         }
     }
 }
@@ -890,7 +893,8 @@ fn shape_segment(
     let mut byte_end = text_range.start;
     let mut char_end = char_range.start;
     // pyro: per font of the segment, whether it shapes word by word (`shapes_word_by_word`).
-    let mut word_fonts: Vec<(u64, u32, bool)> = Vec::new();
+    scx.word_fonts.clear();
+    let mut word_fonts = &mut scx.word_fonts;
 
     // pyro: a grapheme of joiners alone (U+200D, U+200C: at the start of the text, after a space)
     // and its font, held to be shaped with the grapheme after it: a joiner is no glyph of its own

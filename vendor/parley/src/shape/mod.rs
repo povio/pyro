@@ -84,18 +84,23 @@ pub(crate) fn shape_text<'a, B: Brush>(
     let mut fq = fcx.collection.query(&mut fcx.source_cache);
 
     let visual_widths = span_visual_widths(text, analysis, inline_boxes);
-    let mut split_bytes: Vec<usize> = inline_boxes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| {
-            (b.inline_box.id != u64::MAX
-                && b.inline_box.kind.is_span_edge()
-                && visual_widths[i] == Some(0.0))
+    let split_bytes: SmallVec<[usize; 8]> = if inline_boxes.is_empty() {
+        SmallVec::new()
+    } else {
+        let mut v: SmallVec<[usize; 8]> = inline_boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                (b.inline_box.id != u64::MAX
+                    && b.inline_box.kind.is_span_edge()
+                    && visual_widths[i] == Some(0.0))
                 .then_some(b.inline_box.index)
-        })
-        .collect();
-    split_bytes.sort_unstable();
-    split_bytes.dedup();
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
 
     let mut inline_box_iter = inline_boxes
         .iter()
@@ -110,7 +115,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
     // which cannot be tied to the lifetime of the call to `Iterator::next`. What we'd need is a
     // lending iterator (i.e., we probably just need to let `parley_engine` take some trait
     // providing the items).
-    let style_features: &'_ Vec<SmallVec<[FontFeature; 8]>> = &styles
+    let style_features_buf: SmallVec<[SmallVec<[FontFeature; 8]>; 8]> = styles
         .iter()
         .map(|style| {
             let style_features = rcx.features(style.font_features).unwrap_or(&[]);
@@ -127,40 +132,52 @@ pub(crate) fn shape_text<'a, B: Brush>(
             }
         })
         .collect();
+    let style_features = style_features_buf.as_slice();
     // pyro: upright glyphs in a vertical line take the font's vertical alternates (`vert`, as
     // HarfBuzz enables it shaping top to bottom, CSS Fonts 4 § 7.1 default features); the
     // style's own settings come after it, so `"vert" 0` turns it off (WPT css-fonts
     // `font-default-04`).
-    let upright_features: &'_ Vec<SmallVec<[FontFeature; 8]>> = &style_features
-        .iter()
-        .map(|features| {
-            core::iter::once(FontFeature::new(Tag::new(b"vert"), 1))
-                .chain(features.iter().copied())
-                .collect()
-        })
-        .collect();
+    let any_vertical = styles.iter().any(|s| s.vertical);
+    let upright_features_buf: SmallVec<[SmallVec<[FontFeature; 8]>; 8]> = if any_vertical {
+        style_features
+            .iter()
+            .map(|features| {
+                core::iter::once(FontFeature::new(Tag::new(b"vert"), 1))
+                    .chain(features.iter().copied())
+                    .collect()
+            })
+            .collect()
+    } else {
+        SmallVec::new()
+    };
+    let upright_features = upright_features_buf.as_slice();
 
     // pyro: the layout's scale (set before shaping), to shape with the unscaled size as the point size.
     let scale = layout.data.scale;
 
-    let style_has_letter_spacing: Vec<bool> = styles
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            let mut idx = i;
-            for _ in 0..128 {
-                let s = &styles[idx];
-                if !nearly_zero(s.letter_spacing) {
-                    return true;
+    let style_has_letter_spacing_buf: SmallVec<[bool; 16]> = if styles.len() <= 1 {
+        SmallVec::new()
+    } else {
+        styles
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let mut idx = i;
+                for _ in 0..128 {
+                    let s = &styles[idx];
+                    if !nearly_zero(s.letter_spacing) {
+                        return true;
+                    }
+                    if usize::from(s.parent) == idx {
+                        break;
+                    }
+                    idx = usize::from(s.parent);
                 }
-                if usize::from(s.parent) == idx {
-                    break;
-                }
-                idx = usize::from(s.parent);
-            }
-            false
-        })
-        .collect();
+                false
+            })
+            .collect()
+    };
+    let style_has_letter_spacing = style_has_letter_spacing_buf.as_slice();
 
     // Split when shaping-relevant style properties change and at inline boxes.
     let items = {
@@ -325,7 +342,9 @@ pub(crate) fn shape_text<'a, B: Brush>(
         font_selector,
         layout.data.shaped_text_mut(),
     );
-    layout.data.shaped_text_mut().split_runs_at_bytes(&split_bytes);
+    if !split_bytes.is_empty() {
+        layout.data.shaped_text_mut().split_runs_at_bytes(&split_bytes);
+    }
 
     let box_levels = inline_box_levels(text, analysis, inline_boxes);
     let mut inline_box_iter = inline_boxes
@@ -437,13 +456,16 @@ fn span_visual_widths(
     text: &str,
     analysis: &Analysis,
     inline_boxes: &[LayoutInlineBox],
-) -> Vec<Option<f32>> {
-    let mut widths: Vec<Option<f32>> = inline_boxes
+) -> SmallVec<[Option<f32>; 16]> {
+    if inline_boxes.is_empty() {
+        return SmallVec::new();
+    }
+    let mut widths: SmallVec<[Option<f32>; 16]> = inline_boxes
         .iter()
         .map(|b| b.inline_box.kind.is_span_edge().then_some(b.inline_box.width))
         .collect();
-    let mut stack: Vec<(usize, u64)> = Vec::new();
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut stack: SmallVec<[(usize, u64); 8]> = SmallVec::new();
+    let mut pairs: SmallVec<[(usize, usize); 8]> = SmallVec::new();
     for (idx, b) in inline_boxes.iter().enumerate() {
         match b.inline_box.kind {
             InlineBoxKind::SpanStart => stack.push((idx, b.inline_box.id)),
@@ -524,12 +546,19 @@ fn span_visual_widths(
 /// follows it and its end edge that of what precedes it (the edges sit inside the span's bidi
 /// formatting characters), characters that rule X9 removes and other edges aside. All at the
 /// paragraph's level when the paragraph needed no resolution.
-fn inline_box_levels(text: &str, analysis: &Analysis, inline_boxes: &[LayoutInlineBox]) -> Vec<BidiLevel> {
+fn inline_box_levels(
+    text: &str,
+    analysis: &Analysis,
+    inline_boxes: &[LayoutInlineBox],
+) -> SmallVec<[BidiLevel; 16]> {
+    if inline_boxes.is_empty() {
+        return SmallVec::new();
+    }
     let paragraph = analysis.paragraph_level();
     let char_levels = analysis.bidi_levels();
     let object_levels = analysis.object_levels();
     if char_levels.is_empty() {
-        return alloc::vec![paragraph; inline_boxes.len()];
+        return smallvec::smallvec![paragraph; inline_boxes.len()];
     }
     // The paragraph in logical order: characters, and the boxes before the character at their
     // index. `None`: a box whose level is still to find (an edge), or a removed character.

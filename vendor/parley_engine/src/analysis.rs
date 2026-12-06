@@ -645,7 +645,8 @@ pub(crate) fn analyze_text(
     let contiguous_substrings = LineBreakSegmentIter::new(text, segments, first_segment);
 
     let mut global_offset = 0;
-    let mut line_boundary_positions: Vec<usize> = Vec::new();
+    analyzer.line_boundary_positions.clear();
+    let line_boundary_positions = &mut analyzer.line_boundary_positions;
 
     let data_sources = AnalysisDataSources::new();
 
@@ -963,9 +964,16 @@ pub(crate) fn analyze_text(
         // pyro: the objects as U+FFFC, before the characters at their indices.
         let object = '\u{FFFC}';
         let mut objects = options.objects.iter().peekable();
-        let mut is_object = Vec::with_capacity(analysis.info.len() + options.objects.len());
-        let mut stream = Vec::with_capacity(is_object.capacity());
-        let mut stream_bytes = Vec::with_capacity(is_object.capacity());
+        analyzer.bidi_is_object.clear();
+        analyzer.bidi_stream.clear();
+        analyzer.bidi_stream_bytes.clear();
+        let is_object = &mut analyzer.bidi_is_object;
+        let stream = &mut analyzer.bidi_stream;
+        let stream_bytes = &mut analyzer.bidi_stream_bytes;
+        let needed = analysis.info.len() + options.objects.len();
+        is_object.reserve(needed);
+        stream.reserve(needed);
+        stream_bytes.reserve(needed);
         for (index, ch) in text.char_indices() {
             while objects.next_if(|&&at| at <= index).is_some() {
                 stream.push(class_of(object));

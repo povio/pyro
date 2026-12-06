@@ -39,7 +39,7 @@ pub(crate) fn apply<B: Brush>(
     }
     // The text positions of the atomic inlines: one between two characters is not text, so the
     // character after it gets the opportunity before it (as after the start of the line).
-    let mut atomic: alloc::vec::Vec<u32> = inline_boxes
+    let mut atomic: smallvec::SmallVec<[u32; 8]> = inline_boxes
         .iter()
         .filter(|layout_box| layout_box.inline_box.kind == crate::InlineBoxKind::InFlow)
         .map(|layout_box| layout_box.inline_box.index as u32)
