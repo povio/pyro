@@ -5121,21 +5121,37 @@ impl ElementCx<'_, '_> {
             // under the line.
             if let Some(turned) = turned {
                 drop(style);
-                let border = taffy::Rect {
-                    top: side(!left, whole_border.top),
-                    bottom: side(!right, whole_border.bottom),
-                    ..whole_border
-                };
-                let padding = taffy::Rect {
-                    top: side(!left, whole_padding.top),
-                    bottom: side(!right, whole_padding.bottom),
-                    ..whole_padding
+                let counterclockwise = self.node.layout_data().writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
+                let (border, padding, over_in, under_in) = if counterclockwise {
+                    let border = taffy::Rect {
+                        bottom: side(!left, whole_border.bottom),
+                        top: side(!right, whole_border.top),
+                        ..whole_border
+                    };
+                    let padding = taffy::Rect {
+                        bottom: side(!left, whole_padding.bottom),
+                        top: side(!right, whole_padding.top),
+                        ..whole_padding
+                    };
+                    (border, padding, border.left + padding.left, border.right + padding.right)
+                } else {
+                    let border = taffy::Rect {
+                        top: side(!left, whole_border.top),
+                        bottom: side(!right, whole_border.bottom),
+                        ..whole_border
+                    };
+                    let padding = taffy::Rect {
+                        top: side(!left, whole_padding.top),
+                        bottom: side(!right, whole_padding.bottom),
+                        ..whole_padding
+                    };
+                    (border, padding, border.right + padding.right, border.left + padding.left)
                 };
                 let rect = Rect::new(
                     fragment.x0 as f64,
-                    (fragment.top - (border.right + padding.right) * scale) as f64,
+                    (fragment.top - over_in * scale) as f64,
                     fragment.x1 as f64,
-                    (fragment.bottom + (border.left + padding.left) * scale) as f64,
+                    (fragment.bottom + under_in * scale) as f64,
                 );
                 let line_transform = turned(fragment.line);
                 let [a, b, c, d, tx, ty] = self.transform.as_coeffs();
@@ -5166,6 +5182,7 @@ impl ElementCx<'_, '_> {
                     x0: fragment.x0,
                     style: fragment.style.clone(),
                     turned: true,
+                    counterclockwise,
                 });
                 continue;
             }
@@ -5236,6 +5253,7 @@ impl ElementCx<'_, '_> {
                 x0: fragment.x0,
                 style: fragment.style.clone(),
                 turned: false,
+                counterclockwise: false,
             });
         }
         painted_fragments
@@ -5290,7 +5308,15 @@ impl ElementCx<'_, '_> {
         // pyro: the open sides' corners are square, left out before overlapping radii are scaled
         // down (a turned (vertical) fragment's open sides are its top and bottom).
         if !(left && right) {
-            let keep = if fragment.turned { [left, left, right, right] } else { [left, right, right, left] };
+            let keep = if fragment.turned {
+                if fragment.counterclockwise {
+                    [right, right, left, left]
+                } else {
+                    [left, left, right, right]
+                }
+            } else {
+                [left, right, right, left]
+            };
             let layout = Layout {
                 size: taffy::Size {
                     width: (size.width / self.scale) as f32,
@@ -5333,7 +5359,11 @@ impl ElementCx<'_, '_> {
         let piece = Rect::from_origin_size(Point::ZERO, size);
         let far = 1e6;
         let outside = if fragment.turned {
-            Rect::new(-far, if left { -far } else { 0.0 }, far, if right { far } else { size.height })
+            if fragment.counterclockwise {
+                Rect::new(-far, if right { -far } else { 0.0 }, far, if left { far } else { size.height })
+            } else {
+                Rect::new(-far, if left { -far } else { 0.0 }, far, if right { far } else { size.height })
+            }
         } else {
             Rect::new(if left { -far } else { 0.0 }, -far, if right { far } else { size.width }, far)
         };
@@ -6125,26 +6155,10 @@ impl ElementCx<'_, '_> {
         };
         let main_pass = (!passes.is_empty()).then_some(None);
 
-        // pyro: the boxes of inline elements, as on horizontal lines (`inline_box_fragments`), but
-        // for `sideways-lr`, whose lines turn the other way (it keeps their background colours).
-        if !wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR) {
-            for fragment in self.inline_box_fragments(text_layout, Affine::IDENTITY, None, Some(&line_transform)) {
-                if self.fragment_in_pass(fragment.node, main_pass) {
-                    self.paint_inline_box_fragment(scene, &fragment, line_transform(fragment.line), None);
-                }
-            }
-        } else if self.context.backgrounds {
-            for (index, line) in text_layout.layout.lines().enumerate() {
-                let vertical = vertical(&line);
-                crate::text::draw_inline_backgrounds(
-                    scene,
-                    std::iter::once(line),
-                    self.context.dom,
-                    line_transform(index),
-                    self.node.id,
-                    vertical,
-                    self.scale,
-                );
+        // pyro: the boxes of inline elements, as on horizontal lines (`inline_box_fragments`).
+        for fragment in self.inline_box_fragments(text_layout, Affine::IDENTITY, None, Some(&line_transform)) {
+            if self.fragment_in_pass(fragment.node, main_pass) {
+                self.paint_inline_box_fragment(scene, &fragment, line_transform(fragment.line), None);
             }
         }
         // pyro: highlighted as on horizontal lines (`highlight`: the `::selection` style, the
@@ -7390,9 +7404,6 @@ impl ElementCx<'_, '_> {
             }
         };
         if let Some(block_lr) = self.node.vertical_block_axis() {
-            if self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR) {
-                return;
-            }
             let line_transform = self.vertical_line_transform(text_layout, pos, block_lr);
             let fragments = self.inline_box_fragments(text_layout, Affine::IDENTITY, None, Some(&line_transform));
             paint(scene, fragments, &line_transform, None, true);
@@ -10511,8 +10522,9 @@ struct InlineBoxFragment {
     /// pyro: its element's style on the first line, in place of its own (`::first-line`).
     style: Option<style::servo_arc::Arc<ComputedValues>>,
     /// pyro: a fragment of a vertical writing mode's turned line: `left` and `right` are its top
-    /// and bottom sides.
+    /// and bottom sides (or bottom and top when `counterclockwise` for `sideways-lr`).
     turned: bool,
+    counterclockwise: bool,
 }
 
 /// pyro: the last cell (in tree order, which is the order positioned boxes paint in) of a collapsed
