@@ -282,24 +282,30 @@ impl RenderWorker {
         // stack on demand (blitz-dom `util::ensure_stack`), so no depth overflows it; 8 MB keeps
         // pages up to about 3,000 levels on the thread's own stack, without mapping segments.
         std::thread::Builder::new().name("pyro-render".into()).stack_size(RENDER_STACK_BYTES).spawn(move || {
-            let mut renderer = None;
+            let mut renderer: Option<Renderer> = None;
             // A job ran since the idle hook did.
             let mut due = false;
             loop {
-                let job = match (due, IDLE_RELEASE.get()) {
-                    (true, Some(release)) => match rx.recv_timeout(IDLE_RELEASE_AFTER) {
+                let job = if due {
+                    match rx.recv_timeout(IDLE_RELEASE_AFTER) {
                         Ok(job) => job,
                         Err(RecvTimeoutError::Timeout) => {
-                            release();
+                            if let Some(r) = renderer.as_mut() {
+                                r.trim_idle_caches();
+                            }
+                            if let Some(release) = IDLE_RELEASE.get() {
+                                release();
+                            }
                             due = false;
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
-                    },
-                    _ => match rx.recv() {
+                    }
+                } else {
+                    match rx.recv() {
                         Ok(job) => job,
                         Err(_) => break,
-                    },
+                    }
                 };
                 let r = renderer.get_or_insert_with(Renderer::new);
                 run(r, job);
@@ -628,7 +634,21 @@ pub fn raster_frame(
     if unless == Some(scene_hash) {
         return Ok(None);
     }
-    let (image, mut timings) = r.raster(painted, Backend::Cpu);
+    if let Some(bytes) = r.try_take_live_fb_encoded_by_hash(scene_hash, painted.width, painted.height, format) {
+        return Ok(Some(Captured {
+            size: bytes.len(),
+            bytes,
+            width: painted.width,
+            height: painted.height,
+            scene_hash,
+            timings: painted.timings,
+        }));
+    }
+    let (image, mut timings) = if let Some(hit) = r.try_reuse_live_fb(&painted) {
+        hit
+    } else {
+        r.raster(painted, Backend::Cpu)
+    };
     let (width, height) = (image.width, image.height);
     let t = Instant::now();
     let (bytes, recycled) = format.encode_recycle(image)?;
@@ -663,7 +683,15 @@ pub fn raster_match_baseline(
             return Ok(outcome(true, true, 0, painted.timings));
         }
     }
-    let (image, mut timings) = r.raster(painted, opts.backend);
+    let (image, mut timings) = if opts.backend == Backend::Cpu {
+        if let Some(hit) = r.try_reuse_live_fb(&painted) {
+            hit
+        } else {
+            r.raster(painted, opts.backend)
+        }
+    } else {
+        r.raster(painted, opts.backend)
+    };
     let Some(b) = baseline else {
         let t = Instant::now();
         let actual = encode_png(&image);
@@ -730,7 +758,15 @@ pub fn match_baseline(
             return Ok(outcome(true, true, 0, painted.timings));
         }
     }
-    let (image, mut timings) = r.raster(painted, opts.backend);
+    let (image, mut timings) = if opts.backend == Backend::Cpu {
+        if let Some(hit) = r.try_reuse_live_fb(&painted) {
+            hit
+        } else {
+            r.raster(painted, opts.backend)
+        }
+    } else {
+        r.raster(painted, opts.backend)
+    };
     let Some(b) = baseline else {
         let t = Instant::now();
         let actual = encode_png(&image);

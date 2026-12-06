@@ -1214,7 +1214,7 @@ pub struct Renderer {
     /// initialized (and also registered into lightweight style-only contexts).
     extra_fonts: Vec<Blob<u8>>,
     /// Content hashes of font and image blobs (`scene_hash`).
-    blob_hashes: HashMap<u64, u64>,
+    blob_hashes: rustc_hash::FxHashMap<u64, u64>,
     cpu: Option<(VelloCpuImageRenderer, (u32, u32))>,
     /// The CPU backend for frames of [`THREADED_RASTER_PIXELS`] or more, on
     /// [`raster_threads`] threads of its own.
@@ -1226,30 +1226,30 @@ pub struct Renderer {
     mirrors: PageMap<mirror::Mirror>,
     /// Animated values to sample into a page's persistent document at its
     /// next sync ([`Renderer::set_animations`]).
-    animations: HashMap<u64, Arc<AnimationFrame>>,
+    animations: PageMap<Arc<AnimationFrame>>,
     /// The page's scroll offsets (scrolled elements by key, the viewport's) as last told, for
     /// scroll-driven animations, and whether the page's document has them. They outlive the
     /// document: one built again ([`Renderer::forget_document`], a rebuild in `mirror`) takes them
     /// at its first sync. (The page tells them once per change, so a document that lost them
     /// would sample its scroll timelines at offset 0 until the next scroll.)
-    timeline_scroll: HashMap<u64, TimelineScroll>,
+    timeline_scroll: PageMap<TimelineScroll>,
     /// pyro: each page's pointer (client position) as last told ([`Renderer::set_pointer`]).
-    pointer: HashMap<u64, (f64, f64)>,
+    pointer: PageMap<(f64, f64)>,
     /// pyro: each page's focused scroll marker group (its scroll container's key, and whether the
     /// focus ring shows) as last told ([`Renderer::set_focused_scroll_group`]).
-    focused_scroll_group: HashMap<u64, (u64, bool)>,
+    focused_scroll_group: PageMap<(u64, bool)>,
     /// pyro: the pages whose selection changed what `content-visibility: auto` holds relevant
     /// since the last [`Renderer::set_interaction_states`].
     cv_selection_changed: std::collections::HashSet<u64>,
     /// pyro: each page's scroll directions as last told ([`Renderer::set_scroll_directions`]),
     /// which a document built again takes at its next sync.
-    scroll_directions: HashMap<u64, Vec<(u64, (i8, i8))>>,
+    scroll_directions: PageMap<Vec<(u64, (i8, i8))>>,
     /// pyro: each page's snap targets as last told ([`Renderer::set_snapped`]), likewise.
-    snapped: HashMap<u64, Vec<(u64, (bool, bool))>>,
+    snapped: PageMap<Vec<(u64, (bool, bool))>>,
     /// pyro: each page's scroll targets as last told ([`Renderer::set_scroll_targets`]), likewise.
-    scroll_targets: HashMap<u64, Vec<(u64, u64)>>,
+    scroll_targets: PageMap<Vec<(u64, u64)>>,
     /// pyro: each page's stuck sticky boxes as last told ([`Renderer::set_stuck`]), likewise.
-    stuck: HashMap<u64, Vec<(u64, u8)>>,
+    stuck: PageMap<Vec<(u64, u8)>>,
     pdf_cache: pdf::PdfCache,
     /// Layout queries of persistent documents, by page (present once the
     /// page's document has been laid out for them).
@@ -1676,22 +1676,22 @@ impl Renderer {
         Self {
             font_ctx: None,
             extra_fonts: Vec::new(),
-            blob_hashes: HashMap::new(),
+            blob_hashes: rustc_hash::FxHashMap::default(),
             cpu: None,
             cpu_threaded: None,
             #[cfg(feature = "gpu")]
             gpu: None,
             resources: net::ResourceCache::default(),
             mirrors: PageMap::default(),
-            animations: HashMap::new(),
-            timeline_scroll: HashMap::new(),
-            pointer: HashMap::new(),
-            focused_scroll_group: HashMap::new(),
+            animations: PageMap::default(),
+            timeline_scroll: PageMap::default(),
+            pointer: PageMap::default(),
+            focused_scroll_group: PageMap::default(),
             cv_selection_changed: Default::default(),
-            scroll_directions: HashMap::new(),
-            snapped: HashMap::new(),
-            scroll_targets: HashMap::new(),
-            stuck: HashMap::new(),
+            scroll_directions: PageMap::default(),
+            snapped: PageMap::default(),
+            scroll_targets: PageMap::default(),
+            stuck: PageMap::default(),
             pdf_cache: pdf::PdfCache::default(),
             sprites: HashMap::new(),
             svg_images: HashMap::new(),
@@ -1812,6 +1812,17 @@ impl Renderer {
         if self.live_fb.as_ref().is_some_and(|fb| fb.page == page) {
             self.live_fb = None;
         }
+    }
+
+    /// Drops transient framebuffer and scratch caches when the render thread
+    /// goes idle so idle pages release their ~4–7 MB buffers without hurting
+    /// active capture latency.
+    pub fn trim_idle_caches(&mut self) {
+        self.live_fb = None;
+        self.cached_fb = None;
+        self.scratch_rgba = Vec::new();
+        self.dirty_rgba = Vec::new();
+        self.cpu_dirty = None;
     }
 
     /// Drops the persistent document of a page that lives on: its next sync builds it again (a
@@ -5314,6 +5325,35 @@ impl Renderer {
             .filter(|fb| fb.page == page && fb.width == width && fb.height == height)?;
         let (cached_fmt, cached_bytes) = fb.encoded.as_ref()?;
         (*cached_fmt == format).then(|| (cached_bytes.clone(), fb.scene_hash))
+    }
+
+    /// Returns cached encoded bytes from `self.live_fb` when `scene_hash`,
+    /// dimensions, and `format` match `painted`.
+    pub fn try_take_live_fb_encoded_by_hash(
+        &self,
+        scene_hash: u64,
+        width: u32,
+        height: u32,
+        format: worker::ImageFormat,
+    ) -> Option<Vec<u8>> {
+        let fb = self
+            .live_fb
+            .as_ref()
+            .filter(|fb| fb.scene_hash == scene_hash && fb.width == width && fb.height == height)?;
+        let (cached_fmt, cached_bytes) = fb.encoded.as_ref()?;
+        (*cached_fmt == format).then(|| cached_bytes.clone())
+    }
+
+    /// Reuses `self.live_fb`'s pixels (into `self.scratch_rgba`) when `scene_hash`
+    /// and dimensions match `painted`, skipping full-frame CPU rasterization.
+    pub fn try_reuse_live_fb(&mut self, painted: &Painted) -> Option<(RgbaImage, Timings)> {
+        let fb = self.live_fb.as_ref().filter(|fb| {
+            fb.scene_hash == painted.hash && fb.width == painted.width && fb.height == painted.height
+        })?;
+        let mut data = std::mem::take(&mut self.scratch_rgba);
+        data.resize(fb.pixels.len(), 0);
+        data.copy_from_slice(&fb.pixels);
+        Some((RgbaImage { width: fb.width, height: fb.height, data }, painted.timings))
     }
 
     /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,

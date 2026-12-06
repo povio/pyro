@@ -28,7 +28,12 @@ impl std::fmt::Write for Xxh3Writer<'_> {
 /// processes and can be stored with a baseline. Before images were memoized,
 /// a page showing a 6168x3600 image spent 4 ms of every frame hashing its
 /// 89 MB of pixels (a tenth of a 3840x2160 frame's CPU time).
-pub fn scene_hash(scene: &Scene, width: u32, height: u32, blob_hashes: &mut HashMap<u64, u64>) -> u64 {
+pub fn scene_hash<S: std::hash::BuildHasher>(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    blob_hashes: &mut HashMap<u64, u64, S>,
+) -> u64 {
     // Every new canvas bitmap or decoded image is a new blob: forget them now and then.
     if blob_hashes.len() > BLOB_HASHES {
         blob_hashes.clear();
@@ -168,7 +173,7 @@ fn color(h: &mut Xxh3, c: &Color) {
 /// Blobs [`scene_hash`] remembers the hash of, at most.
 const BLOB_HASHES: usize = 4096;
 
-fn paint(h: &mut Xxh3, p: &Paint, blob_hashes: &mut HashMap<u64, u64>) {
+fn paint<S: std::hash::BuildHasher>(h: &mut Xxh3, p: &Paint, blob_hashes: &mut HashMap<u64, u64, S>) {
     match p {
         Paint::Solid(c) => {
             h.update(&[0]);

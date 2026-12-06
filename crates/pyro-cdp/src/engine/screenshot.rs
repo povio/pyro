@@ -1101,12 +1101,10 @@ impl EngineHost {
         Some(hit)
     }
 
-    fn try_paint_live(
+    fn live_paint_inputs(
         &self,
         pid: PageId,
-        area: Area,
-        clip: Option<NodeId>,
-    ) -> Option<Result<pyro_render::Painted, String>> {
+    ) -> Option<(std::rc::Rc<pyro_webapi::PageDom>, Option<[u8; 4]>, Vec<String>)> {
         if self.pdf_fetching(pid) {
             return None;
         }
@@ -1125,8 +1123,18 @@ impl EngineHost {
             return None;
         }
         let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
-        let clip_key = clip.map(pyro_dom::snapshot::render_key);
         let visited = self.thread.browser.visited_urls(pid);
+        Some((dom, background, visited))
+    }
+
+    fn try_paint_live(
+        &self,
+        pid: PageId,
+        area: Area,
+        clip: Option<NodeId>,
+    ) -> Option<Result<pyro_render::Painted, String>> {
+        let (dom, background, visited) = self.live_paint_inputs(pid)?;
+        let clip_key = clip.map(pyro_dom::snapshot::render_key);
         let painted = super::blitz_geometry::paint_page(&dom, area, background, clip_key, &visited)?;
         // If syncing triggered a new background network fetch, fall back so PageFetcher waits for it.
         if self.pdf_fetching(pid) {
@@ -1136,25 +1144,7 @@ impl EngineHost {
     }
 
     fn try_paint_live_viewport(&self, pid: PageId) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
-        if self.pdf_fetching(pid) {
-            return None;
-        }
-        let page = self.thread.browser.page(pid)?;
-        let dom = page.main_frame.page_dom.clone()?;
-        if !dom.can_paint_live()
-            || !dom.video_cues().is_empty()
-            || !dom.animation_frame().elements.is_empty()
-            || !dom.render_paint_worklets().is_empty()
-        {
-            return None;
-        }
-        let mut tf = Vec::new();
-        dom.transition_frames("", &mut tf);
-        if !tf.is_empty() {
-            return None;
-        }
-        let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
-        let visited = self.thread.browser.visited_urls(pid);
+        let (dom, background, visited) = self.live_paint_inputs(pid)?;
         let paint = super::blitz_geometry::paint_viewport_capture(&dom, background, &visited)?;
         if self.pdf_fetching(pid) {
             return None;
@@ -1631,7 +1621,18 @@ impl EngineHost {
                     let digest = pyro_render::digest(png);
                     let cached = self.renders.baselines.get(&spec.name).filter(|b| b.digest == digest).cloned();
                     let b = cached.unwrap_or_else(|| {
-                        if self.renders.baseline_images.len() >= 32 {
+                        const BASELINE_IMAGE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+                        let decoded_bytes: usize = self
+                            .renders
+                            .baseline_images
+                            .values()
+                            .filter_map(|img| img.get())
+                            .filter_map(|res| res.as_ref().ok())
+                            .map(|rgba| rgba.data.len())
+                            .sum();
+                        if decoded_bytes >= BASELINE_IMAGE_BUDGET_BYTES
+                            || self.renders.baseline_images.len() >= 32
+                        {
                             self.renders.baseline_images.clear();
                         }
                         let shared = self
