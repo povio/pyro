@@ -5882,7 +5882,7 @@ impl Layout {
             Some(el) => if horiz { self.scroll_left(el) } else { self.scroll_top(el) },
             None => if horiz { self.window_scroll.0 } else { self.window_scroll.1 },
         };
-        if offset == 0 {
+        if if horiz { offset == 0 } else { offset <= 0 } {
             self.scroll_anchors.remove(&scroller);
             return;
         }
@@ -6210,7 +6210,7 @@ impl Layout {
             };
             let horiz = self.block_scroll_is_horizontal(dom, scroller);
             let cur = if horiz { x } else { y };
-            if cur == 0 {
+            if if horiz { cur == 0 } else { cur <= 0 } {
                 continue;
             }
             let el = scroller;

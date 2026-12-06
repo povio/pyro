@@ -15573,7 +15573,7 @@ diff --git a/packages/blitz-dom/src/layout/counters.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/counters.rs
-@@ -0,0 +1,2380 @@
+@@ -0,0 +1,2381 @@
 +//! pyro: CSS counters and quotes in generated content (CSS Lists 3 4, CSS 2.1 12.3-12.4).
 +//!
 +//! Before construction, a walk over the document in tree order applies each box's
@@ -16382,9 +16382,10 @@ new file mode 100644
 +    let value = match (reversed, start) {
 +        (true, Some(start)) => start.saturating_add(1),
 +        (true, None) => {
-+            // pyro: HTML § 4.4.5: an `<ol reversed>` counts its own descendants, not following
-+            // siblings (even if a following sibling has `display: list-item`).
-+            reversed_initial(doc, node, &name, false)
++            // pyro: HTML § 4.4.5: an `<ol reversed>` counts its scope (its descendants and, when
++            // its `list-item` counter is visible to following siblings, those too).
++            let siblings = reversed_scope_has_siblings(walk, &name);
++            reversed_initial(doc, node, &name, siblings)
 +        }
 +        (false, Some(start)) => start.saturating_sub(1),
 +        (false, None) => return,
