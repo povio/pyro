@@ -3606,7 +3606,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             match cur {
                 Some(p) if p == container => {
                     if !tree[prev].is_out_of_flow() {
-                        direct_child_width = Some(tree[prev].unrounded_layout().size.width);
+                        let l = tree[prev].unrounded_layout();
+                        direct_child_width = Some(l.location.x + l.size.width);
                     }
                     break;
                 }
@@ -8493,6 +8494,21 @@ impl ElementCx<'_, '_> {
                     self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
                     self.context.column_range.set(Some((container, start, end, transform, outer_range)));
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                    if !vertical
+                        && let Some(child_node) = self.context.dom.get_node(child_id)
+                        && child_node.paints_gap_rules()
+                        && let Some(style) = child_node.primary_styles()
+                        && matches!(
+                            style.clone_display().inside(),
+                            style::values::specified::box_::DisplayInside::Flex
+                                | style::values::specified::box_::DisplayInside::Grid
+                                | style::values::specified::box_::DisplayInside::GridLanes
+                        )
+                    {
+                        let box_transform = self.context.node_transform(child_node, parent_style_transform);
+                        let cx = self.context.element_cx(child_node, *child_node.final_layout(), box_transform, None);
+                        cx.draw_gap_rules_cap_overflow(scene, clip_rect);
+                    }
                     self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                     // (Repeated borders inside the slice go over its own painting.)
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
@@ -11181,7 +11197,7 @@ pub(super) fn subtree_has_post_frag_offset(
 }
 
 /// pyro: static (pre-relative-offset) block position of `id` relative to `container`.
-fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
+pub(super) fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
     let vertical_rtl = vertical.then(|| tree[container].vertical_column_fragments().is_some_and(|(_, rtl)| rtl));
     let layout = |nid: NodeId| if vertical { tree[nid].unrounded_layout() } else { tree[nid].final_layout() };
     let step_parent = |nid: NodeId| {

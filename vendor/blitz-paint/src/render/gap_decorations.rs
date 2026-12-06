@@ -207,6 +207,16 @@ impl ElementCx<'_, '_> {
     /// The gap rules of a flex, grid, or grid-lanes container, clipped to `clip_rect` (screen space) for the
     /// marks of a dotted or dashed one.
     pub(super) fn draw_gap_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect) {
+        self.draw_gap_rules_mode(scene, clip_rect, false);
+    }
+
+    /// Paints any parts of a fragmented container's gap rules that negative cap insets push outside
+    /// `[frag_lo, frag_hi]` after the fragment's clip layer pops (`render.rs`).
+    pub(super) fn draw_gap_rules_cap_overflow(&self, scene: &mut impl PaintScene, clip_rect: Rect) {
+        self.draw_gap_rules_mode(scene, clip_rect, true);
+    }
+
+    fn draw_gap_rules_mode(&self, scene: &mut impl PaintScene, clip_rect: Rect, cap_overflow_only: bool) {
         let inside = self.style.clone_display().inside();
         let flex = inside == DisplayInside::Flex;
         let grid_lanes = inside == DisplayInside::GridLanes;
@@ -221,7 +231,7 @@ impl ElementCx<'_, '_> {
         } else {
             self.grid_gap_rules(&mut rules);
         }
-        self.paint_gap_rules(scene, clip_rect, &rules, flex);
+        self.paint_gap_rules(scene, clip_rect, &rules, flex, cap_overflow_only);
     }
 
     /// Extends vertical gap rules of a broken flex, grid, or grid-lanes container through the empty space
@@ -791,10 +801,10 @@ impl ElementCx<'_, '_> {
         }
         let mut rules = Vec::new();
         self.multicol_gap_rules(&mut rules);
-        self.paint_gap_rules(scene, clip_rect, &rules, true);
+        self.paint_gap_rules(scene, clip_rect, &rules, true, false);
     }
 
-    fn paint_gap_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect, rules: &[GapRule], merge_solid: bool) {
+    fn paint_gap_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect, rules: &[GapRule], merge_solid: bool, cap_overflow_only: bool) {
         if rules.is_empty() {
             return;
         }
@@ -872,7 +882,20 @@ impl ElementCx<'_, '_> {
                 let (start_join, end_join) = if flip { (rule_end, rule_start) } else { (rule_start, rule_end) };
                 let start_inset = self.inset_px(if self.join_active(start_join) { junction_start } else { cap_start }, start_join, width);
                 let end_inset = self.inset_px(if self.join_active(end_join) { junction_end } else { cap_end }, end_join, width);
-                let (from, to) = if flip { (rule_from + end_inset, rule_to - start_inset) } else { (rule_from + start_inset, rule_to - end_inset) };
+                let (mut from, mut to) = if flip { (rule_from + end_inset, rule_to - start_inset) } else { (rule_from + start_inset, rule_to - end_inset) };
+                if cap_overflow_only {
+                    let Some((frag_lo, frag_hi)) = frag_bounds else { continue };
+                    if !rule.vertical || vertical_wm {
+                        continue;
+                    }
+                    if from < frag_lo {
+                        to = to.min(frag_lo);
+                    } else if to > frag_hi {
+                        from = from.max(frag_hi);
+                    } else {
+                        continue;
+                    }
+                }
                 if to <= from {
                     continue;
                 }

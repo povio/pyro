@@ -1336,8 +1336,17 @@ impl ElementCx<'_, '_> {
         let transposed = edges.is_transposed();
         let (_, _, far, _) = edges.grid_to_physical((0.0, 0.0, 0.0, 0.0), table_width);
         let block_reversed = transposed && far != 0.0;
+        let col_offsets = (!transposed)
+            .then(|| self.context.column_inline_offsets(self.node, self.node.final_layout().location.x, self.scale))
+            .flatten();
         let snap = |origin: f64, at: f64| (origin + at).round() - origin.round();
-        let snap_x = |x: f64, _w: f64| snap(if transposed { ay } else { ax }, x);
+        let snap_x = |x: f64, _w: f64| {
+            if let Some((origin, exact_x, painted_left, _)) = col_offsets {
+                ((f64::from(origin + exact_x) + x) * self.scale).round() / self.scale - painted_left / self.scale
+            } else {
+                snap(if transposed { ay } else { ax }, x)
+            }
+        };
         let snap_y = |y: f64, w: f64| {
             if block_reversed {
                 table_width - w - snap(ax, table_width - y - w)
@@ -1410,17 +1419,34 @@ impl ElementCx<'_, '_> {
                     .collect(),
             )
         };
+        let frag_bounds = (!transposed)
+            .then(|| self.context.transform_column_range.get())
+            .flatten()
+            .and_then(|(container, frag_start, frag_end)| {
+                super::static_top_in_container(self.context.dom.as_ref().tree(), container, self.node.id, false)
+                    .map(|sy| ((frag_start - sy) as f64, (frag_end - sy) as f64))
+            });
+        let at_frag_start = |y: f64| frag_bounds.is_some_and(|(lo, _)| lo.is_finite() && (y - lo).abs() < 0.5);
+        let at_frag_end = |y: f64| frag_bounds.is_some_and(|(_, hi)| hi.is_finite() && (y - hi).abs() < 0.5);
         for line in 0..=edges.rows {
             if row_group[line].0 != line {
                 continue;
             }
             let group = row_group[line];
+            let frag_start = at_frag_start(ys[line]);
+            let frag_end = at_frag_end(ys[line]);
             for (c, end, edge) in line_runs(group, false) {
                 if edge.width > 0.0 {
                     let width = edge.width as f64;
                     let across = |col: usize| {
-                        let up = group.0.checked_sub(1).and_then(|r| best_v(r, col_group[col])).map_or(0.0, |e| e.width);
-                        let down = (group.1 < edges.rows).then(|| best_v(group.1, col_group[col])).flatten().map_or(0.0, |e| e.width);
+                        let up = (!frag_start)
+                            .then(|| group.0.checked_sub(1).and_then(|r| best_v(r, col_group[col])))
+                            .flatten()
+                            .map_or(0.0, |e| e.width);
+                        let down = (!frag_end && group.1 < edges.rows)
+                            .then(|| best_v(group.1, col_group[col]))
+                            .flatten()
+                            .map_or(0.0, |e| e.width);
                         up.max(down) as f64
                     };
                     let (x0, x1) = span(&snap_x, xs[c], across(c), xs[end], across(end));
@@ -1475,6 +1501,8 @@ impl ElementCx<'_, '_> {
             }
             crossings.sort_unstable();
             crossings.dedup();
+            let frag_start = at_frag_start(ys[hl]);
+            let frag_end = at_frag_end(ys[hl]);
             for vl in crossings {
                 let vg = col_group[vl];
                 if vg.0 != vl {
@@ -1482,8 +1510,12 @@ impl ElementCx<'_, '_> {
                 }
                 let left = vg.0.checked_sub(1).and_then(|c| best_h(hg, c));
                 let right = (vg.1 < edges.columns).then(|| best_h(hg, vg.1)).flatten();
-                let above = hg.0.checked_sub(1).and_then(|r| best_v(r, vg));
-                let below = (hg.1 < edges.rows).then(|| best_v(hg.1, vg)).flatten();
+                let above = (!frag_start)
+                    .then(|| hg.0.checked_sub(1).and_then(|r| best_v(r, vg)))
+                    .flatten();
+                let below = (!frag_end && hg.1 < edges.rows)
+                    .then(|| best_v(hg.1, vg))
+                    .flatten();
                 let across = |a: Option<blitz_dom::CollapsedEdge>, b: Option<blitz_dom::CollapsedEdge>| {
                     a.map_or(0.0, |e| e.width).max(b.map_or(0.0, |e| e.width)) as f64
                 };
@@ -1491,7 +1523,12 @@ impl ElementCx<'_, '_> {
                 if h == 0.0 || v == 0.0 {
                     continue;
                 }
-                let meeting = [left, above, right, below].into_iter().flatten().filter(|edge| edge.width > 0.0);
+                let ordered = if frag_start || frag_end {
+                    [above, right, below, left]
+                } else {
+                    [left, above, right, below]
+                };
+                let meeting = ordered.into_iter().flatten().filter(|edge| edge.width > 0.0);
                 // (Rules of one colour leave nothing to paint again: the common case.)
                 let mut colors = meeting.clone().map(|edge| edge.color);
                 let first = colors.next();
