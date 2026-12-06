@@ -699,8 +699,19 @@ impl BaseDocument {
                         _ => None,
                     })
                 {
+                    let pos_styles = styles.get_position();
                     return if property_name == "grid-template-columns" {
-                        info.grid_template_columns(zoom)
+                        if matches!(pos_styles.grid_template_columns, GridTemplateComponent::Subgrid(_))
+                            && !info.columns.subgrid
+                        {
+                            "none".into()
+                        } else {
+                            info.grid_template_columns(zoom)
+                        }
+                    } else if matches!(pos_styles.grid_template_rows, GridTemplateComponent::Subgrid(_))
+                        && !info.rows.subgrid
+                    {
+                        "none".into()
                     } else {
                         info.grid_template_rows(zoom)
                     };
