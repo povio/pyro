@@ -69,6 +69,8 @@ struct GapRule {
     end: Option<Join>,
     /// Snap solid bar thickness outwards to cover fractional column edges (multicol `equal-gap-and-rule`).
     snap_outwards: bool,
+    /// Block-end limit past `frag_hi` when a monolithic flex item overflows the fragmentainer.
+    overflow_hi: Option<f64>,
 }
 
 /// The space between two intervals of one axis (empty, with `lo > hi`, when they overlap).
@@ -493,6 +495,7 @@ impl ElementCx<'_, '_> {
                         start: s_join,
                         end: end_join,
                         snap_outwards: false,
+                        overflow_hi: None,
                     });
                     return;
                 }
@@ -540,6 +543,7 @@ impl ElementCx<'_, '_> {
                         start: st,
                         end: en,
                         snap_outwards: false,
+                        overflow_hi: None,
                     });
                 }
             };
@@ -789,6 +793,7 @@ impl ElementCx<'_, '_> {
                     start,
                     end,
                     snap_outwards: false,
+                    overflow_hi: None,
                 });
             }
         }
@@ -863,8 +868,11 @@ impl ElementCx<'_, '_> {
                             rule_start = None;
                         }
                         if rule_to >= frag_hi - 0.5 {
-                            rule_to = rule_to.min(frag_hi);
-                            rule_end = None;
+                            let cap_hi = rule.overflow_hi.unwrap_or(frag_hi).max(frag_hi);
+                            rule_to = rule_to.min(cap_hi);
+                            if rule_to >= cap_hi - 0.5 {
+                                rule_end = None;
+                            }
                         } else if is_grid && rule_end.is_some_and(|j| rule_to + j.gap >= frag_hi - 0.5) {
                             rule_to = frag_hi;
                             rule_end = None;
@@ -1086,34 +1094,72 @@ impl ElementCx<'_, '_> {
         // boxes of two neighbours, `None` where they overlap.
         // For a fragmented row flex container, only items present in the current fragment form
         // gaps in that fragment, while keeping their complete-line gap indices (css-gaps-1).
-        let regions: Vec<Vec<Option<(f64, f64)>>> = lines
+        // A monolithic item (`contain: size` or scroll container) stays in its starting fragment
+        // and extends adjacent gap rules through its block-end overflow.
+        let is_monolithic_item = |node: &blitz_dom::Node| -> bool {
+            node.primary_styles().is_some_and(|s| {
+                let b = s.get_box();
+                b.used_containment().contains(style::values::specified::box_::Contain::SIZE)
+                    || !matches!(
+                        b.overflow_x,
+                        style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip
+                    )
+                    || !matches!(
+                        b.overflow_y,
+                        style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip
+                    )
+            })
+        };
+        let regions: Vec<Vec<Option<(f64, f64, Option<f64>)>>> = lines
             .iter()
             .map(|line| {
-                let mut items: Vec<(f64, f64, bool)> = line
+                let mut items: Vec<(f64, f64, bool, bool, Option<f64>)> = line
                     .items
                     .iter()
                     .filter_map(|id| {
-                        let element = tree[dom_node_id(*id)].element_data()?;
+                        let node = &tree[dom_node_id(*id)];
+                        let element = node.element_data()?;
                         let laid = &element.layout_data().unrounded_layout;
                         let (start, size, before, after) = if row {
                             (laid.location.x, laid.size.width, laid.margin.left, laid.margin.right)
                         } else {
                             (laid.location.y, laid.size.height, laid.margin.top, laid.margin.bottom)
                         };
+                        let y0 = laid.location.y as f64;
+                        let y1 = (laid.location.y + laid.size.height) as f64;
+                        let mono = row && frag_bounds.is_some() && is_monolithic_item(node);
                         let in_frag = match frag_bounds {
                             Some((frag_lo, frag_hi)) if row => {
-                                let y0 = laid.location.y as f64;
-                                let y1 = (laid.location.y + laid.size.height) as f64;
-                                y1 > frag_lo + 0.5 && y0 < frag_hi - 0.5
+                                if mono {
+                                    y0 >= frag_lo - 0.5 && y0 < frag_hi - 0.5
+                                } else {
+                                    y1 > frag_lo + 0.5 && y0 < frag_hi - 0.5
+                                }
                             }
                             _ => true,
                         };
+                        let suppressed_mono = mono && !in_frag && frag_bounds.is_some_and(|(frag_lo, _)| y0 < frag_lo - 0.5);
+                        let mono_overflow_end = frag_bounds
+                            .filter(|&(_, frag_hi)| mono && in_frag && y1 > frag_hi + 0.5)
+                            .map(|_| y1);
                         // (A negative margin does not widen the gap: WPT css-gaps `flex-gap-decorations-027`.)
-                        Some(((start - before.max(0.0)) as f64, (start + size + after.max(0.0)) as f64, in_frag))
+                        Some(((start - before.max(0.0)) as f64, (start + size + after.max(0.0)) as f64, in_frag, suppressed_mono, mono_overflow_end))
                     })
                     .collect();
                 items.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let mut gaps: Vec<Option<(f64, f64)>> = items.windows(2).map(|pair| (pair[1].0 >= pair[0].1).then_some((pair[0].1, pair[1].0))).collect();
+                let mut gaps: Vec<Option<(f64, f64, Option<f64>)>> = items
+                    .windows(2)
+                    .map(|pair| {
+                        (pair[1].0 >= pair[0].1).then(|| {
+                            let overflow_end = match (pair[0].4, pair[1].4) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            (pair[0].1, pair[1].0, overflow_end)
+                        })
+                    })
+                    .collect();
                 if main_reversed {
                     items.reverse();
                     gaps.reverse();
@@ -1129,6 +1175,8 @@ impl ElementCx<'_, '_> {
                             }
                         }
                         filtered
+                    } else if items.iter().any(|it| it.3) {
+                        vec![None; gaps.len()]
                     } else {
                         gaps
                     }
@@ -1157,7 +1205,7 @@ impl ElementCx<'_, '_> {
             let Some((lo, hi)) = *gap else { continue };
             let center = (lo + hi) / 2.0;
             let gap_half = (hi - lo) / 2.0;
-            let rule = |from: f64, to: f64, start: Option<Join>, end: Option<Join>| GapRule { row, vertical: !row, index: i, total: lines_total, center, gap_half, from, to, start, end, snap_outwards: false };
+            let rule = |from: f64, to: f64, start: Option<Join>, end: Option<Join>| GapRule { row, vertical: !row, index: i, total: lines_total, center, gap_half, from, to, start, end, snap_outwards: false, overflow_hi: None };
             if cross_break != RuleBreak::Intersection {
                 out.push(rule(content.0, content.1, None, None));
                 continue;
@@ -1168,7 +1216,7 @@ impl ElementCx<'_, '_> {
             let mut notches: Vec<(f64, f64, usize)> = Vec::new();
             for line in [i, i + 1] {
                 for (j, region) in regions[line].iter().enumerate() {
-                    if let Some((a, b)) = *region
+                    if let Some((a, b, _)) = *region
                         && self.rule_on(!row, first_gap[line] + j, most)
                     {
                         notches.push((a, b, first_gap[line] + j));
@@ -1244,8 +1292,21 @@ impl ElementCx<'_, '_> {
                 continue;
             }
             for (j, region) in line_regions.iter().enumerate() {
-                let Some((a, b)) = *region else { continue };
-                out.push(GapRule { row: !row, vertical: row, index: first_gap[k] + j, total: most, center: (a + b) / 2.0, gap_half: (b - a) / 2.0, from, to, start, end, snap_outwards: false });
+                let Some((a, b, overflow_end)) = *region else { continue };
+                out.push(GapRule {
+                    row: !row,
+                    vertical: row,
+                    index: first_gap[k] + j,
+                    total: most,
+                    center: (a + b) / 2.0,
+                    gap_half: (b - a) / 2.0,
+                    from,
+                    to,
+                    start,
+                    end,
+                    snap_outwards: false,
+                    overflow_hi: overflow_end.map(|y1| y1.min(to)),
+                });
             }
         }
     }
@@ -1400,7 +1461,7 @@ impl ElementCx<'_, '_> {
             } else {
                 (bands[first].from, bands[i].to, j_first, j_last)
             };
-            out.push(GapRule { row, vertical: !row, index, total, center, gap_half, from, to, start, end, snap_outwards: false });
+            out.push(GapRule { row, vertical: !row, index, total, center, gap_half, from, to, start, end, snap_outwards: false, overflow_hi: None });
             i += 1;
         }
     }
@@ -1616,6 +1677,7 @@ impl ElementCx<'_, '_> {
                     start,
                     end,
                     snap_outwards,
+                    overflow_hi: None,
                 });
                 i += 1;
             }
