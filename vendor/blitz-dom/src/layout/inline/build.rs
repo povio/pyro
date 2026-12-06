@@ -919,12 +919,12 @@ fn push_inside_marker(
             let mut parley_style = stylo_to_parley::style(id, &style);
             // (With the room its emphasis marks take, `FoundAnnotations`.)
             parley_style.annotation_space = space_of(&annotations.space, id);
-            parley_style.separate_snap = true;
+            parley_style.separate_snap = *isolate;
             parley_style
         })
         .unwrap_or_else(|| {
             let mut s = parley_style.clone();
-            s.separate_snap = true;
+            s.separate_snap = *isolate;
             s
         });
     builder.push_style_span(marker_span.clone());
