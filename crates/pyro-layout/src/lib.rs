@@ -1989,6 +1989,37 @@ pub fn paint_viewport_capture(
     })
 }
 
+/// Returns `(scene_hash, width, height)` if `dom`'s live Blitz document is up-to-date and
+/// already has a cached `Painted` scene hash matching `area` and `layout`.
+pub fn cached_live_scene_hash(
+    dom: &Dom,
+    layout: &Layout,
+    area: pyro_render::Area,
+    background: Option<[u8; 4]>,
+    clip: Option<u64>,
+    visited_urls: &[String],
+) -> Option<(u64, u32, u32)> {
+    let source = layout.synced_geometry_source(dom)?;
+    let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
+    let v = layout.viewport();
+    let (scroll_x, scroll_y) = (layout.scroll_x() as f64, layout.scroll_y() as f64);
+    let opts = pyro_render::LivePaintOptions {
+        width: v.width,
+        height: v.height,
+        dpr: v.device_scale_factor,
+        scroll_x,
+        scroll_y,
+        background,
+        clip,
+    };
+    RENDERER.with(|r| {
+        let mut r = r.try_borrow_mut().ok()?;
+        let r = r.as_mut()?;
+        r.set_page_visited_urls(page, visited_urls);
+        r.cached_live_scene_hash(page, area, &opts)
+    })
+}
+
 /// Paints `dom`'s already-synced live Blitz document directly into a `Send`
 /// [`pyro_render::Painted`] display list on the browser thread so `RenderWorker`
 /// only rasterizes and encodes it without maintaining a duplicate `BaseDocument`.

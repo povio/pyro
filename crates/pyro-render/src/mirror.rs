@@ -79,6 +79,29 @@ struct DiffScratch {
     content_dirty: Vec<bool>,
 }
 
+/// Cache key for the last `Painted` scene hash computed on a `Mirror`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CachedSceneHashKey {
+    pub area_tag: u8,
+    pub width: u32,
+    pub height: u32,
+    pub dpr_bits: u64,
+    pub scroll_x_bits: u64,
+    pub scroll_y_bits: u64,
+    pub background: Option<[u8; 4]>,
+    pub clip: Option<u64>,
+    pub geometry_generation: u64,
+    pub page_dark: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CachedSceneHash {
+    pub key: CachedSceneHashKey,
+    pub width: u32,
+    pub height: u32,
+    pub hash: u64,
+}
+
 pub(crate) struct Mirror {
     pub(crate) doc: BaseDocument,
     pub(crate) bridge: crate::net::Bridge,
@@ -105,6 +128,9 @@ pub(crate) struct Mirror {
     /// Metadata of the last `Area::Viewport` live capture cached on `RenderWorker`,
     /// enabling zero-copy dirty-rect partial rasterization without a second `BaseDocument`.
     pub(crate) live_fb_meta: Option<crate::LiveFbMeta>,
+    /// Cached `Painted` scene hash for `Area::Viewport` / `Area::FullPage` / `Area::Element`
+    /// when `geometry_generation()` and paint options match.
+    pub(crate) cached_scene_hash: Option<CachedSceneHash>,
     top: Vec<u64>,
     /// Nodes given a scroll offset by [`Mirror::set_element_scroll`].
     scrolled: Vec<NodeId>,
@@ -325,6 +351,7 @@ impl Mirror {
             dom_slots,
             geometry: Default::default(),
             live_fb_meta: None,
+            cached_scene_hash: None,
             top,
             scrolled: Vec::new(),
             stuck: Vec::new(),
@@ -459,6 +486,7 @@ impl Mirror {
             dom_slots,
             geometry: Default::default(),
             live_fb_meta: None,
+            cached_scene_hash: None,
             top,
             scrolled: Vec::new(),
             stuck: Vec::new(),

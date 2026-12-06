@@ -357,6 +357,16 @@ pub(crate) fn paint_viewport_capture(
 
 /// Paints the page document's live Blitz document on this thread into a `Send`
 /// display list so `RenderWorker` only rasterizes and encodes it.
+pub(crate) fn cached_page_scene_hash(
+    page_dom: &pyro_webapi::PageDom,
+    area: pyro_render::Area,
+    background: Option<[u8; 4]>,
+    clip: Option<u64>,
+    visited_urls: &[String],
+) -> Option<(u64, u32, u32)> {
+    pyro_layout::cached_live_scene_hash(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip, visited_urls)
+}
+
 pub(crate) fn paint_page(
     page_dom: &pyro_webapi::PageDom,
     area: pyro_render::Area,

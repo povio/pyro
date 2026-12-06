@@ -5763,8 +5763,29 @@ impl Renderer {
         }
         doc.set_viewport_scroll(prev_scroll);
         let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
+        let geo_gen = doc.root_node().tree().geometry_generation();
+        let page_dark = doc.page_color_scheme_is_dark();
+        if let Some(key) = scene_hash_key(area, opts, geo_gen, page_dark) {
+            m.cached_scene_hash = Some(mirror::CachedSceneHash { key, width: w, height: h, hash });
+        }
         timings.scene = t.elapsed();
         Ok(Painted { scene, opaque: a == 255, hash, width: w, height: h, timings })
+    }
+
+    /// Returns `(scene_hash, width, height)` if `page`'s `Mirror` has a cached `Painted`
+    /// scene hash whose layout `geometry_generation` and paint options match.
+    pub fn cached_live_scene_hash(
+        &self,
+        page: u64,
+        area: Area,
+        opts: &LivePaintOptions,
+    ) -> Option<(u64, u32, u32)> {
+        let m = self.mirrors.get(&page)?;
+        let cached = m.cached_scene_hash?;
+        let geo_gen = m.doc.root_node().tree().geometry_generation();
+        let page_dark = m.doc.page_color_scheme_is_dark();
+        let key = scene_hash_key(area, opts, geo_gen, page_dark)?;
+        (cached.key == key).then_some((cached.hash, cached.width, cached.height))
     }
 
     /// [`Renderer::print_pdf_page`] up to the PDF writing, which
@@ -7621,6 +7642,33 @@ fn content_extent(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId) -> (f64,
         }
     }
     (right, bottom, culprit)
+}
+
+#[inline]
+fn scene_hash_key(
+    area: Area,
+    opts: &LivePaintOptions,
+    geometry_generation: u64,
+    page_dark: bool,
+) -> Option<mirror::CachedSceneHashKey> {
+    let area_tag = match area {
+        Area::Viewport => 0,
+        Area::FullPage => 1,
+        Area::Element => 2,
+        Area::Clip { .. } => return None,
+    };
+    Some(mirror::CachedSceneHashKey {
+        area_tag,
+        width: opts.width,
+        height: opts.height,
+        dpr_bits: opts.dpr.to_bits(),
+        scroll_x_bits: opts.scroll_x.to_bits(),
+        scroll_y_bits: opts.scroll_y.to_bits(),
+        background: opts.background,
+        clip: opts.clip,
+        geometry_generation,
+        page_dark,
+    })
 }
 
 /// The border box of `id` in device px, document coordinates, through the

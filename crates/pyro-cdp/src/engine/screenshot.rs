@@ -1066,6 +1066,40 @@ impl EngineHost {
     /// display list when safe (no pending network fetches, no canvases/selection/transitions/
     /// worklets/frames), eliminating `EngineHost::snapshot()` and `RenderWorker`'s duplicate
     /// `BaseDocument`. Returns `None` to fall back to the full `Snapshot` path.
+    fn try_cached_live_scene_hash(
+        &self,
+        pid: PageId,
+        area: Area,
+        clip: Option<NodeId>,
+    ) -> Option<(u64, u32, u32)> {
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        let page = self.thread.browser.page(pid)?;
+        let dom = page.main_frame.page_dom.clone()?;
+        if !dom.can_paint_live()
+            || !dom.video_cues().is_empty()
+            || !dom.animation_frame().elements.is_empty()
+            || !dom.settled_animation_frame().elements.is_empty()
+            || !dom.render_paint_worklets().is_empty()
+        {
+            return None;
+        }
+        let mut tf = Vec::new();
+        dom.transition_frames("", &mut tf);
+        if !tf.is_empty() {
+            return None;
+        }
+        let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
+        let clip_key = clip.map(pyro_dom::snapshot::render_key);
+        let visited = self.thread.browser.visited_urls(pid);
+        let hit = super::blitz_geometry::cached_page_scene_hash(&dom, area, background, clip_key, &visited)?;
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        Some(hit)
+    }
+
     fn try_paint_live(
         &self,
         pid: PageId,
@@ -1609,6 +1643,37 @@ impl EngineHost {
             }
         };
         let t = Instant::now();
+        if let Some(b) = baseline.as_deref() {
+            if opts.backend == Backend::Cpu {
+                if let Some(expected_hash) = b.scene_hash() {
+                    if let Some((scene_hash, width, height)) = self.try_cached_live_scene_hash(pid, area, element) {
+                        if scene_hash == expected_hash {
+                            let outcome = MatchOutcome {
+                                pass: true,
+                                hash_hit: true,
+                                recorded: false,
+                                diff_pixels: 0,
+                                scene_hash,
+                                width,
+                                height,
+                                timings: pyro_render::Timings::default(),
+                                actual: None,
+                                diff: None,
+                            };
+                            let wait = MatchWait {
+                                name: spec.name.clone(),
+                                settled: std::rc::Rc::default(),
+                                started,
+                                snapshot_ms: 0.0,
+                            };
+                            let total = ms(started.elapsed());
+                            let res = match_result(&spec.name, outcome, &wait, total);
+                            return Ok(std::rc::Rc::new(std::cell::RefCell::new(Some(res))));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(painted) = self.try_paint_live(pid, area, element) {
             let painted = painted.map_err(CdpError::server)?;
             let token = self.renders.token();
