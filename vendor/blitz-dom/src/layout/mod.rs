@@ -1928,18 +1928,43 @@ impl LayoutPassState<'_> {
         // the control's baseline is the line's, centred in the content box.
         let select_line = if matches!(select_label_chars, Some((false, _))) {
             let doc = &mut *self.doc;
-            let styles = doc.nodes[dom_node_id(node_id)].primary_styles();
-            styles
+            let dom_id = dom_node_id(node_id);
+            let styles = doc.nodes[dom_id].primary_styles();
+            let select_line = styles
+                .as_ref()
                 .filter(|styles| !styles.get_box().used_containment().contains(style::values::computed::Contain::LAYOUT))
                 .and_then(|styles| {
-                let parley_style = crate::stylo_to_parley::style(dom_node_id(node_id), &styles);
+                let parley_style = crate::stylo_to_parley::style(dom_id, styles);
                 let mut font_ctx = doc.font_ctx.lock().unwrap();
                 let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
                 builder.push_text("x");
                 let mut layout = builder.build().0;
                 layout.break_all_lines(None);
                 layout.lines().next().map(|line| *line.metrics())
-            })
+            });
+            // pyro: lay out the selected option's label so blitz-paint can draw it.
+            if inputs.run_mode == taffy::RunMode::PerformLayout {
+                let built = styles.as_ref().and_then(|styles| {
+                    let raw = native_select_selected_label(&doc.nodes, dom_id)?;
+                    let transform = text_transform::CaseTransform::from_style(styles);
+                    let text = text_transform::TextTransformer::default().transform_alone(&raw, &transform);
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let parley_style = crate::stylo_to_parley::style(dom_id, styles);
+                    let mut font_ctx = doc.font_ctx.lock().unwrap();
+                    let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
+                    builder.push_text(&text);
+                    let mut layout = builder.build().0;
+                    layout.break_all_lines(None);
+                    Some(Box::new(crate::node::SelectLabelLayout { text, layout }))
+                });
+                drop(styles);
+                if let Some(el) = doc.nodes[dom_id].element_data_mut() {
+                    el.select_label_layout = built;
+                }
+            }
+            select_line
         } else {
             None
         };
@@ -5741,4 +5766,109 @@ fn positive_html_integer(value: &str) -> Option<u32> {
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
     let n = value[..digits].parse::<u64>().ok()?;
     (n > 0).then(|| n.min(u64::from(u32::MAX)) as u32)
+}
+
+/// pyro: the display label of an `<option>` element (its non-empty `label` attribute, else its
+/// collapsed descendant text).
+fn option_label_text(nodes: &crate::NodeTree, opt_id: blitz_traits::node_id::NodeId) -> String {
+    if let Some(label) = nodes[opt_id]
+        .element_data()
+        .and_then(|el| el.attr(local_name!("label")))
+        .filter(|v| !v.is_empty())
+    {
+        return label.to_string();
+    }
+    let mut text = String::new();
+    let mut stack: Vec<blitz_traits::node_id::NodeId> = nodes[opt_id].children.iter().rev().copied().collect();
+    while let Some(cid) = stack.pop() {
+        let cn = &nodes[cid];
+        if let Some(t) = cn.text_data() {
+            text.push_str(&t.content);
+        } else if let Some(el) = cn.element_data() {
+            if el.name.ns == markup5ever::ns!(html)
+                && matches!(el.name.local, local_name!("script") | local_name!("style"))
+            {
+                continue;
+            }
+            stack.extend(cn.children.iter().rev().copied());
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// pyro: the text displayed inside a native drop-down `<select>` (its selected `<option>`'s label,
+/// or its first-child `<button>`'s text with `<selectedcontent>` substituted by that label).
+fn native_select_selected_label(nodes: &crate::NodeTree, select_id: blitz_traits::node_id::NodeId) -> Option<String> {
+    let mut first_enabled_opt: Option<blitz_traits::node_id::NodeId> = None;
+    let mut selected_opt: Option<blitz_traits::node_id::NodeId> = None;
+    let mut stack: Vec<(blitz_traits::node_id::NodeId, bool)> =
+        nodes[select_id].children.iter().rev().map(|&c| (c, false)).collect();
+    while let Some((id, in_disabled_optgroup)) = stack.pop() {
+        let node = &nodes[id];
+        if let Some(el) = node.element_data() {
+            if el.name.ns == markup5ever::ns!(html) {
+                if matches!(
+                    el.name.local,
+                    local_name!("select")
+                        | local_name!("script")
+                        | local_name!("style")
+                        | local_name!("template")
+                        | local_name!("datalist")
+                ) {
+                    continue;
+                }
+                if el.name.local == local_name!("option") {
+                    let disabled = in_disabled_optgroup
+                        || el.attr(local_name!("disabled")).is_some()
+                        || el.element_state.contains(style_dom::ElementState::DISABLED);
+                    if !disabled && first_enabled_opt.is_none() {
+                        first_enabled_opt = Some(id);
+                    }
+                    if el.element_state.contains(style_dom::ElementState::CHECKED)
+                        || el.attr(local_name!("selected")).is_some()
+                    {
+                        selected_opt = Some(id);
+                    }
+                    continue;
+                }
+                let child_disabled_optgroup = in_disabled_optgroup
+                    || (el.name.local == local_name!("optgroup")
+                        && el.attr(local_name!("disabled")).is_some());
+                stack.extend(node.children.iter().rev().map(|&c| (c, child_disabled_optgroup)));
+                continue;
+            }
+            stack.extend(node.children.iter().rev().map(|&c| (c, in_disabled_optgroup)));
+        }
+    }
+    let no_selection = nodes[select_id]
+        .element_data()
+        .is_some_and(|el| el.attrs.state("no-selection").is_some());
+    let chosen = if no_selection { None } else { selected_opt.or(first_enabled_opt) };
+    if let Some(button_id) = construct::base_select_invoker_button_node(&nodes[select_id]) {
+        let opt_label = chosen.map(|o| option_label_text(nodes, o)).unwrap_or_default();
+        let mut raw = String::new();
+        let mut bstack = vec![button_id];
+        while let Some(id) = bstack.pop() {
+            let node = &nodes[id];
+            if let Some(el) = node.element_data() {
+                if el.name.ns == markup5ever::ns!(html) {
+                    if matches!(el.name.local, local_name!("script") | local_name!("style")) {
+                        continue;
+                    }
+                    if &*el.name.local == "selectedcontent" {
+                        raw.push_str(&opt_label);
+                        continue;
+                    }
+                }
+                bstack.extend(node.children.iter().rev().copied());
+            } else if let Some(t) = node.text_data() {
+                raw.push_str(&t.content);
+            }
+        }
+        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        return (!collapsed.is_empty()).then_some(collapsed);
+    }
+    let opt = chosen?;
+    let label = option_label_text(nodes, opt);
+    (!label.is_empty()).then_some(label)
 }

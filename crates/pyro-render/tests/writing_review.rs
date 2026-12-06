@@ -207,7 +207,7 @@ fn a_right_to_left_vertical_items_outside_marker_image_goes_below_it() {
 #[test]
 fn a_sideways_lr_selects_arrow_is_at_its_inline_end_the_top() {
     let html = "<!doctype html><style>body{margin:0}select{writing-mode:sideways-lr;color:red;width:30px;height:100px}</style>\
-        <select><option>a</option></select>";
+        <select></select>";
     let data = pixels(html);
     let red_rows: Vec<usize> = (0..200)
         .filter(|y| (0..300).any(|x| {
