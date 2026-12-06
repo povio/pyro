@@ -954,29 +954,43 @@ impl Geometry {
             g.map_or(0.0, |g| g.top),
             g.map_or(0.0, |g| g.bottom),
         );
-        let measure_width_from_right = reversed.x || node.primary_styles().is_some_and(|style| {
+        let (vis_right, vis_bottom) = node.primary_styles().map_or((false, false), |style| {
             use style::logical_geometry::PhysicalSide;
             use style::values::computed::Overflow;
             let non_scrolling = |value| matches!(value, Overflow::Visible | Overflow::Clip);
-            let wm = style.writing_mode;
             if !non_scrolling(style.clone_overflow_x()) || !non_scrolling(style.clone_overflow_y()) {
-                return false;
+                return (false, false);
             }
-            let starts_on_right = wm.inline_start_physical_side() == PhysicalSide::Right
+            let wm = style.writing_mode;
+            let mut right = wm.inline_start_physical_side() == PhysicalSide::Right
                 || wm.block_start_physical_side() == PhysicalSide::Right;
-            if !starts_on_right || style.clone_display().inside() != DisplayInside::Flex {
-                return starts_on_right;
+            let mut bottom = wm.inline_start_physical_side() == PhysicalSide::Bottom
+                || wm.block_start_physical_side() == PhysicalSide::Bottom;
+            if style.clone_display().inside() == DisplayInside::Flex {
+                use style::computed_values::flex_direction::T as FlexDirection;
+                use style::values::computed::FlexWrap;
+                let position = style.get_position();
+                let row = matches!(position.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+                let main_is_vertical = row == wm.is_vertical();
+                if matches!(position.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse) {
+                    if main_is_vertical {
+                        bottom = !bottom;
+                    } else {
+                        right = !right;
+                    }
+                }
+                if position.flex_wrap.contains(FlexWrap::WRAP_REVERSE) {
+                    if main_is_vertical {
+                        right = !right;
+                    } else {
+                        bottom = !bottom;
+                    }
+                }
             }
-            use style::computed_values::flex_direction::T as FlexDirection;
-            use style::values::computed::FlexWrap;
-            let position = style.get_position();
-            let row = matches!(position.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-            if row != wm.is_vertical() {
-                !matches!(position.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse)
-            } else {
-                !position.flex_wrap.contains(FlexWrap::WRAP_REVERSE)
-            }
+            (right, bottom)
         });
+        let measure_width_from_right = reversed.x || vis_right;
+        let measure_height_from_bottom = reversed.y || vis_bottom;
         let scroll_width = if measure_width_from_right {
             client_width.max((l.size.width - l.border.right - g.1) as f64 - o.x0)
         } else {
@@ -995,7 +1009,7 @@ impl Geometry {
         } else {
             0.0
         };
-        let scroll_height = if reversed.y {
+        let scroll_height = if measure_height_from_bottom {
             client_height.max((l.size.height - l.border.bottom - g.3) as f64 - o.y0)
         } else {
             client_height.max(o.y1 - (l.border.top + g.2) as f64 - legend_extra)

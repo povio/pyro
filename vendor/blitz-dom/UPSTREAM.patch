@@ -85282,7 +85282,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +435,4282 @@
+@@ -143,326 +435,4289 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -87035,6 +87035,13 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                    && float_clip_bottom.is_none()
 +                    && node_id != self.root_element().id
 +                    && !self.body_overflow_goes_to_viewport(node_id)
++                    && self.nodes[node_id].taffy_display() == taffy::Display::Block
++                    && !taffy::BlockContainerStyle::establishes_independent_formatting_context(&self.nodes[node_id].layout_style())
++                    && !self.nodes[node_id]
++                        .layout_parent
++                        .get()
++                        .or(self.nodes[node_id].parent)
++                        .is_some_and(|p| matches!(self.nodes[p].taffy_display(), taffy::Display::Flex | taffy::Display::Grid))
 +                    && self.nodes[child_id]
 +                        .primary_styles()
 +                        .is_none_or(|s| s.clone_float() == style::computed_values::float::T::None)

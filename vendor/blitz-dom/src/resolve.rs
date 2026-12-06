@@ -1955,6 +1955,13 @@ impl BaseDocument {
                     && float_clip_bottom.is_none()
                     && node_id != self.root_element().id
                     && !self.body_overflow_goes_to_viewport(node_id)
+                    && self.nodes[node_id].taffy_display() == taffy::Display::Block
+                    && !taffy::BlockContainerStyle::establishes_independent_formatting_context(&self.nodes[node_id].layout_style())
+                    && !self.nodes[node_id]
+                        .layout_parent
+                        .get()
+                        .or(self.nodes[node_id].parent)
+                        .is_some_and(|p| matches!(self.nodes[p].taffy_display(), taffy::Display::Flex | taffy::Display::Grid))
                     && self.nodes[child_id]
                         .primary_styles()
                         .is_none_or(|s| s.clone_float() == style::computed_values::float::T::None)

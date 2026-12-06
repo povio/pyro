@@ -201,6 +201,15 @@ fn line_segmenter_impl(opt: LineBreakOptions<'_>) -> LineSegmenterBorrowed<'stat
     LineSegmenter::new_for_non_complex_scripts(opt)
 }
 
+fn is_ja_zh_language(config: &LineBreakConfig) -> bool {
+    config.language.is_some_and(|language| match language.script() {
+        Some(script) => {
+            matches!(script, "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hani" | "Hans" | "Hant" | "Bopo")
+        }
+        None => matches!(language.language(), "ja" | "zh"),
+    })
+}
+
 /// The line segmenter configuration for a [`LineBreakConfig`].
 ///
 /// Configurations which result in the same segmentation map to the same key.
@@ -244,17 +253,10 @@ impl SegmenterKey {
             WordBreak::KeepAll => LineBreakWordOption::KeepAll,
         };
         let ja_zh = match strictness {
-            LineBreakStrictness::Normal | LineBreakStrictness::Loose => config
-                .language
-                // pyro: in a Chinese or Japanese writing system: the script subtag decides where
-                // there is one (`ja-Hang` is not, `en-Hrkt` is: WPT css-text
-                // `writing-system-line-break-001/002`), else the language.
-                .is_some_and(|language| match language.script() {
-                    Some(script) => {
-                        matches!(script, "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hani" | "Hans" | "Hant" | "Bopo")
-                    }
-                    None => matches!(language.language(), "ja" | "zh"),
-                }),
+            // pyro: in a Chinese or Japanese writing system: the script subtag decides where
+            // there is one (`ja-Hang` is not, `en-Hrkt` is: WPT css-text
+            // `writing-system-line-break-001/002`), else the language.
+            LineBreakStrictness::Normal | LineBreakStrictness::Loose => is_ja_zh_language(config),
             _ => false,
         };
         Self {
@@ -737,6 +739,7 @@ pub(crate) fn analyze_text(
         .filter(|(_, config)| config.word_break == WordBreak::BreakAll && config.line_break != LineBreak::Anywhere)
         .map(|(range, _)| range)
         .peekable();
+    let mut lb_config_iter = options.line_break.iter().peekable();
     let boundary_iter = text.char_indices().map(|(byte_pos, ch)| {
         // advance any stale word boundary positions
         while let Some(&w) = wb_iter.peek() {
@@ -821,6 +824,13 @@ pub(crate) fn analyze_text(
         while break_all_iter.peek().is_some_and(|range| range.end <= byte_pos) {
             _ = break_all_iter.next();
         }
+        while lb_config_iter.peek().is_some_and(|(range, _)| range.end <= byte_pos) {
+            _ = lb_config_iter.next();
+        }
+        let lb_config = lb_config_iter
+            .peek()
+            .filter(|(range, _)| range.contains(&byte_pos))
+            .map(|(_, config)| config);
         let is_break_all = break_all_iter.peek().is_some_and(|range| range.contains(&byte_pos));
         let is_break_anywhere = break_anywhere_iter
             .peek()
@@ -861,9 +871,55 @@ pub(crate) fn analyze_text(
                         false => is_icu_line,
                     }
                 };
-                (is_icu_line && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
+                let loose_inseparable = lb_config.is_some_and(|c| c.line_break == LineBreak::Loose)
+                    && matches!(ch, '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{22EF}' | '\u{FE19}')
+                    && prev_char.is_some_and(|p| {
+                        !matches!(
+                            p,
+                            ' ' | '\r'
+                                | '\t'
+                                | '\n'
+                                | '\u{00A0}'
+                                | '\u{2060}'
+                                | '\u{FEFF}'
+                                | '('
+                                | '['
+                                | '{'
+                                | '«'
+                                | '‘'
+                                | '“'
+                                | '「'
+                                | '『'
+                                | '（'
+                                | '【'
+                                | '〈'
+                                | '《'
+                                | '〔'
+                                | '〖'
+                                | '〘'
+                                | '〚'
+                        )
+                    });
+                let cjk_suppress_pr = lb_config.is_some_and(|c| {
+                    matches!(c.line_break, LineBreak::Normal | LineBreak::Strict)
+                        && c.word_break != WordBreak::BreakAll
+                        && is_ja_zh_language(c)
+                }) && matches!(
+                    ch,
+                    '\u{00A4}'
+                        | '\u{00B1}'
+                        | '\u{20AC}'
+                        | '\u{2116}'
+                        | '\u{FE69}'
+                        | '\u{FF04}'
+                        | '\u{FFE1}'
+                        | '\u{FFE5}'
+                        | '\u{FFE6}'
+                ) && prev_char.is_some_and(|p| !p.is_whitespace() && p != '\u{200B}');
+                (is_icu_line && !cjk_suppress_pr && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
                     // (Nor before a word joiner or zero width space, which UAX #14 LB7 and LB11
                     // keep: `a &#x2060;b`.)
+                    || loose_inseparable
                     || (matches!(prev_char, Some(' ' | '\r'))
                         && !matches!(ch, ' ' | '\r' | ')' | ']' | '}' | '\u{2060}' | '\u{FEFF}' | '\u{200B}'))
                     || after_break_space

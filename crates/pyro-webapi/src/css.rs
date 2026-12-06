@@ -2030,10 +2030,14 @@ impl JsClass for CssFontFaceDescriptors {
             )*};
         }
         attributes!(("src", "src"), ("fontFamily", "font-family"), ("fontStyle", "font-style"), ("fontWeight", "font-weight"),
-            ("fontStretch", "font-stretch"), ("fontWidth", "font-width"), ("sizeAdjust", "size-adjust"), ("unicodeRange", "unicode-range"),
-            ("fontFeatureSettings", "font-feature-settings"), ("fontVariationSettings", "font-variation-settings"), ("fontDisplay", "font-display"),
+            ("fontStretch", "font-stretch"), ("fontWidth", "font-width"), ("fontSize", "font-size"),
+            ("sizeAdjust", "size-adjust"), ("unicodeRange", "unicode-range"),
+            ("fontFeatureSettings", "font-feature-settings"), ("fontVariationSettings", "font-variation-settings"),
+            ("fontNamedInstance", "font-named-instance"), ("fontDisplay", "font-display"),
             ("fontLanguageOverride", "font-language-override"), ("ascentOverride", "ascent-override"), ("descentOverride", "descent-override"),
-            ("lineGapOverride", "line-gap-override"));
+            ("lineGapOverride", "line-gap-override"), ("superscriptPositionOverride", "superscript-position-override"),
+            ("subscriptPositionOverride", "subscript-position-override"), ("superscriptSizeOverride", "superscript-size-override"),
+            ("subscriptSizeOverride", "subscript-size-override"));
     }
 }
 /// `style` of a rule whose block holds declarations: one object per rule
@@ -2226,6 +2230,7 @@ rule_class!(CssFontFeatureValuesRule, "CSSFontFeatureValuesRule", CssRule, |def|
     def.getter("annotation", feature_map::<3>);
     def.getter("characterVariant", feature_map::<4>);
     def.getter("styleset", feature_map::<5>);
+    def.getter("historicalForms", feature_map::<6>);
 });
 
 pub struct FeatureMapData {
