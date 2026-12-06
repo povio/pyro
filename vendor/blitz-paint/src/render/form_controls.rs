@@ -250,6 +250,13 @@ impl ElementCx<'_, '_> {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
+        let b = self.style.get_box();
+        if matches!(b.overflow_x, style::values::computed::Overflow::Clip)
+            && matches!(b.overflow_y, style::values::computed::Overflow::Clip)
+        {
+            scene.fill(Fill::NonZero, self.transform, color, None, &rect);
+            return;
+        }
         let radii = self.frame.border_radii;
         let bw = self.frame.border_width;
         let inset = |v: Vec2, dx: f64, dy: f64| ((v.x - dx).max(0.0) + (v.y - dy).max(0.0)) * 0.5;

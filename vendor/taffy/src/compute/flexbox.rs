@@ -435,7 +435,9 @@ pub fn compute_flexbox_layout(
     // pyro: a container whose width is not known yet (it shrinks to fit) resolves its items'
     // percentage padding and margins against zero while it finds its width, then lays them out
     // against that width (cyclic percentages, css-sizing-3 § 5.2.1; WPT css-flexbox
-    // `percentage-padding-002`): it is laid out again at its width.
+    // `percentage-padding-002`) — and likewise main/inline `stretch` sizing once its clamped
+    // width is known (e.g. `inline-flex` with `min-inline-size`; WPT css-forms
+    // `input-color-base-appearance-rendering`): it is laid out again at its width.
     if run_mode == RunMode::PerformLayout
         && styled_based_known_dimensions.width.is_none()
         && tree.child_ids(node).any(|child| {
@@ -448,7 +450,11 @@ pub fn compute_flexbox_layout(
                     .any(|p| p.into_raw().uses_percentage())
                     || [margin.left, margin.right, margin.top, margin.bottom]
                         .iter()
-                        .any(|m| m.into_raw().uses_percentage()))
+                        .any(|m| m.into_raw().uses_percentage())
+                    || style.size().width.is_stretch()
+                    || style.flex_basis().is_stretch()
+                    || style.min_size_keyword().width.is_stretch()
+                    || style.max_size_keyword().width.is_stretch())
         })
     {
         let width = compute_flexbox_layout(
