@@ -45,10 +45,10 @@ pub type Position = GenericPosition<HorizontalPosition, VerticalPosition>;
 pub type PositionOrAuto = GenericPositionOrAuto<Position>;
 
 /// The specified value of a horizontal position.
-pub type HorizontalPosition = PositionComponent<HorizontalPositionKeyword>;
+pub type HorizontalPosition = PositionComponent<PositionHorizontalKeyword>;
 
 /// The specified value of a vertical position.
-pub type VerticalPosition = PositionComponent<VerticalPositionKeyword>;
+pub type VerticalPosition = PositionComponent<PositionVerticalKeyword>;
 
 /// The specified value of a component of a CSS `<position>`.
 #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
@@ -83,6 +83,76 @@ pub enum PositionComponent<S> {
 pub enum HorizontalPositionKeyword {
     Left,
     Right,
+}
+
+/// A keyword for the X direction of `<position>` / `background-position-x`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[allow(missing_docs)]
+#[repr(u8)]
+pub enum PositionHorizontalKeyword {
+    Left,
+    Right,
+    XStart,
+    XEnd,
+}
+
+impl From<HorizontalPositionKeyword> for PositionHorizontalKeyword {
+    #[inline]
+    fn from(keyword: HorizontalPositionKeyword) -> Self {
+        match keyword {
+            HorizontalPositionKeyword::Left => Self::Left,
+            HorizontalPositionKeyword::Right => Self::Right,
+        }
+    }
+}
+
+/// A keyword for the Y direction of `<position>` / `background-position-y`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[allow(missing_docs)]
+#[repr(u8)]
+pub enum PositionVerticalKeyword {
+    Top,
+    Bottom,
+    YStart,
+    YEnd,
+}
+
+impl From<VerticalPositionKeyword> for PositionVerticalKeyword {
+    #[inline]
+    fn from(keyword: VerticalPositionKeyword) -> Self {
+        match keyword {
+            VerticalPositionKeyword::Top => Self::Top,
+            VerticalPositionKeyword::Bottom => Self::Bottom,
+        }
+    }
 }
 
 /// A keyword for the Y direction.
@@ -147,7 +217,7 @@ impl Position {
                     let y_pos = PositionComponent::Center;
                     return Ok(Self::new(x_pos, y_pos));
                 }
-                if let Ok(y_keyword) = input.try_parse(VerticalPositionKeyword::parse) {
+                if let Ok(y_keyword) = input.try_parse(PositionVerticalKeyword::parse) {
                     let y_lp = input
                         .try_parse(|i| LengthPercentage::parse_quirky(context, i, allow_quirks))
                         .ok();
@@ -160,7 +230,7 @@ impl Position {
                 return Ok(Self::new(x_pos, y_pos));
             },
             Ok(x_pos @ PositionComponent::Length(_)) => {
-                if let Ok(y_keyword) = input.try_parse(VerticalPositionKeyword::parse) {
+                if let Ok(y_keyword) = input.try_parse(PositionVerticalKeyword::parse) {
                     let y_pos = PositionComponent::Side(y_keyword, None);
                     return Ok(Self::new(x_pos, y_pos));
                 }
@@ -176,12 +246,12 @@ impl Position {
             },
             Err(_) => {},
         }
-        let y_keyword = VerticalPositionKeyword::parse(input)?;
+        let y_keyword = PositionVerticalKeyword::parse(input)?;
         let lp_and_x_pos: Result<_, ParseError> = input.try_parse(|i| {
             let y_lp = i
                 .try_parse(|i| LengthPercentage::parse_quirky(context, i, allow_quirks))
                 .ok();
-            if let Ok(x_keyword) = i.try_parse(HorizontalPositionKeyword::parse) {
+            if let Ok(x_keyword) = i.try_parse(PositionHorizontalKeyword::parse) {
                 let x_lp = i
                     .try_parse(|i| LengthPercentage::parse_quirky(context, i, allow_quirks))
                     .ok();
@@ -311,13 +381,14 @@ impl<S: Side> ToComputedValue for PositionComponent<S> {
     type ComputedValue = ComputedLengthPercentage;
 
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        let wm = context.style().writing_mode;
         match *self {
             PositionComponent::Center => ComputedLengthPercentage::new_percent(Percentage(0.5)),
             PositionComponent::Side(ref keyword, None) => {
-                let p = Percentage(if keyword.is_start() { 0. } else { 1. });
+                let p = Percentage(if keyword.is_start_in(wm) { 0. } else { 1. });
                 ComputedLengthPercentage::new_percent(p)
             },
-            PositionComponent::Side(ref keyword, Some(ref length)) if !keyword.is_start() => {
+            PositionComponent::Side(ref keyword, Some(ref length)) if !keyword.is_start_in(wm) => {
                 let length = length.to_computed_value(context);
                 // We represent `<end-side> <length>` as `calc(100% - <length>)`.
                 ComputedLengthPercentage::hundred_percent_minus(length, AllowedNumericType::All)
@@ -1544,8 +1615,14 @@ pub trait Side {
     /// Returns the start side.
     fn start() -> Self;
 
-    /// Returns whether this side is the start side.
+    /// Returns whether this side is the start side in default writing mode.
     fn is_start(&self) -> bool;
+
+    /// Returns whether this side is the start side in the given writing mode.
+    #[inline]
+    fn is_start_in(&self, _wm: WritingMode) -> bool {
+        self.is_start()
+    }
 }
 
 impl Side for HorizontalPositionKeyword {
@@ -1569,6 +1646,62 @@ impl Side for VerticalPositionKeyword {
     #[inline]
     fn is_start(&self) -> bool {
         *self == Self::start()
+    }
+}
+
+impl Side for PositionHorizontalKeyword {
+    #[inline]
+    fn start() -> Self {
+        PositionHorizontalKeyword::Left
+    }
+
+    #[inline]
+    fn is_start(&self) -> bool {
+        matches!(*self, Self::Left | Self::XStart)
+    }
+
+    #[inline]
+    fn is_start_in(&self, wm: WritingMode) -> bool {
+        match *self {
+            Self::Left => true,
+            Self::Right => false,
+            Self::XStart => {
+                if wm.is_horizontal() {
+                    wm.is_bidi_ltr()
+                } else {
+                    wm.is_vertical_lr()
+                }
+            },
+            Self::XEnd => {
+                if wm.is_horizontal() {
+                    !wm.is_bidi_ltr()
+                } else {
+                    !wm.is_vertical_lr()
+                }
+            },
+        }
+    }
+}
+
+impl Side for PositionVerticalKeyword {
+    #[inline]
+    fn start() -> Self {
+        PositionVerticalKeyword::Top
+    }
+
+    #[inline]
+    fn is_start(&self) -> bool {
+        matches!(*self, Self::Top | Self::YStart)
+    }
+
+    #[inline]
+    fn is_start_in(&self, wm: WritingMode) -> bool {
+        match *self {
+            Self::Top => true,
+            Self::Bottom => false,
+            Self::YStart => wm.is_horizontal() || wm.is_inline_tb(),
+            Self::YEnd => !wm.is_horizontal() && !wm.is_inline_tb(),
+        }
     }
 }
 

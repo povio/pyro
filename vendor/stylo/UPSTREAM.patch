@@ -10935,6 +10935,22 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      /// Returns true if the snapshot has stored state for custom states
      #[inline]
      fn has_custom_states(&self) -> bool {
+diff -ruN a/shared_lock.rs b/shared_lock.rs
+--- a/shared_lock.rs	2026-11-11 19:55:57
++++ b/shared_lock.rs	2026-12-06 22:32:49
+@@ -158,6 +158,12 @@
+         // * The returned reference borrows *both* the data and the guard,
+         //   so that it can outlive neither.
+         unsafe { &*ptr }
++    }
++
++    /// pyro: borrow the data using this object's own `SharedRwLock`.
++    pub fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
++        let guard = self.shared_lock.read();
++        f(self.read_with(&guard))
+     }
+ 
+     /// Access the data for reading without verifying the lock. Use with caution.
 diff -ruN a/sharing/checks.rs b/sharing/checks.rs
 --- a/sharing/checks.rs	2026-11-11 19:55:57
 +++ b/sharing/checks.rs	2026-11-23 06:58:46
@@ -23929,7 +23945,7 @@ diff -ruN a/values/specified/grid.rs b/values/specified/grid.rs
                                      repeat_type = RepeatType::Normal // <track-size> for sure
 diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 --- a/values/specified/image.rs	2026-11-11 19:55:57
-+++ b/values/specified/image.rs	2026-12-03 10:29:47
++++ b/values/specified/image.rs	2026-12-06 22:48:06
 @@ -38,7 +38,8 @@
  
  /// Specified values for an image according to CSS-IMAGES.
@@ -24206,6 +24222,24 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      }
  
      /// <cf-image> = <percentage>? && [ <image> | <color> ]
+@@ -618,7 +794,7 @@
+             }
+         }
+ 
+-        impl<S: Side> From<Component<S>> for PositionComponent<S> {
++        impl<S, D: From<S>> From<Component<S>> for PositionComponent<D> {
+             fn from(val: Component<S>) -> Self {
+                 match val {
+                     Component::Center => PositionComponent::Center,
+@@ -629,7 +805,7 @@
+                     Component::Number(NumberOrPercentage::Percentage(p)) => {
+                         PositionComponent::Length(p.to_length_percentage())
+                     },
+-                    Component::Side(side) => PositionComponent::Side(side, None),
++                    Component::Side(side) => PositionComponent::Side(side.into(), None),
+                 }
+             }
+         }
 @@ -1347,6 +1523,35 @@
      Optimizequality,
  }
@@ -25044,8 +25078,148 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
              dest.write_str(&self.value.0)?;
 diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 --- a/values/specified/position.rs	2026-11-11 19:55:57
-+++ b/values/specified/position.rs	2026-12-04 11:09:12
-@@ -427,6 +427,15 @@
++++ b/values/specified/position.rs	2026-12-06 22:48:06
+@@ -45,10 +45,10 @@
+ pub type PositionOrAuto = GenericPositionOrAuto<Position>;
+ 
+ /// The specified value of a horizontal position.
+-pub type HorizontalPosition = PositionComponent<HorizontalPositionKeyword>;
++pub type HorizontalPosition = PositionComponent<PositionHorizontalKeyword>;
+ 
+ /// The specified value of a vertical position.
+-pub type VerticalPosition = PositionComponent<VerticalPositionKeyword>;
++pub type VerticalPosition = PositionComponent<PositionVerticalKeyword>;
+ 
+ /// The specified value of a component of a CSS `<position>`.
+ #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
+@@ -85,6 +85,76 @@
+     Right,
+ }
+ 
++/// A keyword for the X direction of `<position>` / `background-position-x`.
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Eq,
++    Hash,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++)]
++#[allow(missing_docs)]
++#[repr(u8)]
++pub enum PositionHorizontalKeyword {
++    Left,
++    Right,
++    XStart,
++    XEnd,
++}
++
++impl From<HorizontalPositionKeyword> for PositionHorizontalKeyword {
++    #[inline]
++    fn from(keyword: HorizontalPositionKeyword) -> Self {
++        match keyword {
++            HorizontalPositionKeyword::Left => Self::Left,
++            HorizontalPositionKeyword::Right => Self::Right,
++        }
++    }
++}
++
++/// A keyword for the Y direction of `<position>` / `background-position-y`.
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Eq,
++    Hash,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++)]
++#[allow(missing_docs)]
++#[repr(u8)]
++pub enum PositionVerticalKeyword {
++    Top,
++    Bottom,
++    YStart,
++    YEnd,
++}
++
++impl From<VerticalPositionKeyword> for PositionVerticalKeyword {
++    #[inline]
++    fn from(keyword: VerticalPositionKeyword) -> Self {
++        match keyword {
++            VerticalPositionKeyword::Top => Self::Top,
++            VerticalPositionKeyword::Bottom => Self::Bottom,
++        }
++    }
++}
++
+ /// A keyword for the Y direction.
+ #[derive(
+     Clone,
+@@ -147,7 +217,7 @@
+                     let y_pos = PositionComponent::Center;
+                     return Ok(Self::new(x_pos, y_pos));
+                 }
+-                if let Ok(y_keyword) = input.try_parse(VerticalPositionKeyword::parse) {
++                if let Ok(y_keyword) = input.try_parse(PositionVerticalKeyword::parse) {
+                     let y_lp = input
+                         .try_parse(|i| LengthPercentage::parse_quirky(context, i, allow_quirks))
+                         .ok();
+@@ -160,7 +230,7 @@
+                 return Ok(Self::new(x_pos, y_pos));
+             },
+             Ok(x_pos @ PositionComponent::Length(_)) => {
+-                if let Ok(y_keyword) = input.try_parse(VerticalPositionKeyword::parse) {
++                if let Ok(y_keyword) = input.try_parse(PositionVerticalKeyword::parse) {
+                     let y_pos = PositionComponent::Side(y_keyword, None);
+                     return Ok(Self::new(x_pos, y_pos));
+                 }
+@@ -176,12 +246,12 @@
+             },
+             Err(_) => {},
+         }
+-        let y_keyword = VerticalPositionKeyword::parse(input)?;
++        let y_keyword = PositionVerticalKeyword::parse(input)?;
+         let lp_and_x_pos: Result<_, ParseError> = input.try_parse(|i| {
+             let y_lp = i
+                 .try_parse(|i| LengthPercentage::parse_quirky(context, i, allow_quirks))
+                 .ok();
+-            if let Ok(x_keyword) = i.try_parse(HorizontalPositionKeyword::parse) {
++            if let Ok(x_keyword) = i.try_parse(PositionHorizontalKeyword::parse) {
+                 let x_lp = i
+                     .try_parse(|i| LengthPercentage::parse_quirky(context, i, allow_quirks))
+                     .ok();
+@@ -311,13 +381,14 @@
+     type ComputedValue = ComputedLengthPercentage;
+ 
+     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
++        let wm = context.style().writing_mode;
+         match *self {
+             PositionComponent::Center => ComputedLengthPercentage::new_percent(Percentage(0.5)),
+             PositionComponent::Side(ref keyword, None) => {
+-                let p = Percentage(if keyword.is_start() { 0. } else { 1. });
++                let p = Percentage(if keyword.is_start_in(wm) { 0. } else { 1. });
+                 ComputedLengthPercentage::new_percent(p)
+             },
+-            PositionComponent::Side(ref keyword, Some(ref length)) if !keyword.is_start() => {
++            PositionComponent::Side(ref keyword, Some(ref length)) if !keyword.is_start_in(wm) => {
+                 let length = length.to_computed_value(context);
+                 // We represent `<end-side> <length>` as `calc(100% - <length>)`.
+                 ComputedLengthPercentage::hundred_percent_minus(length, AllowedNumericType::All)
+@@ -427,6 +498,15 @@
  );
  
  impl ScopedNameList {
@@ -25061,7 +25235,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
      /// Return the `none` value.
      pub fn none() -> Self {
          Self(crate::ArcSlice::default())
-@@ -513,6 +522,8 @@
+@@ -513,6 +593,8 @@
      None,
      /// `auto`
      Auto,
@@ -25070,7 +25244,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
      /// `<dashed-ident>`
      Ident(DashedIdent),
  }
-@@ -520,7 +531,7 @@
+@@ -520,7 +602,7 @@
  impl IsTreeScoped for PositionAnchorKeyword {
      fn is_tree_scoped(&self) -> bool {
          match *self {
@@ -25079,7 +25253,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
              Self::Ident(_) => true,
          }
      }
-@@ -827,7 +838,7 @@
+@@ -827,7 +909,7 @@
      ToShmem,
      ToTyped,
  )]
@@ -25088,7 +25262,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  #[repr(C)]
  /// Specified keyword values for the position-visibility property.
  pub struct PositionVisibility(u8);
-@@ -835,10 +846,10 @@
+@@ -835,10 +917,10 @@
      impl PositionVisibility: u8 {
          /// Element is displayed without regard for its anchors or its overflowing status.
          const ALWAYS = 0;
@@ -25103,10 +25277,12 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
          /// no-overflow
          const NO_OVERFLOW = 1 << 2;
      }
-@@ -1222,6 +1233,27 @@
+@@ -1220,6 +1302,27 @@
+             PositionAreaAxis::Horizontal
+         };
          Self::from_u8(new_track as u8 | ((new_axis as u8) << AXIS_SHIFT)).unwrap()
-     }
- 
++    }
++
 +    /// pyro: the physical axis (`true` for horizontal) and the track, counted from the left or
 +    /// top, that this keyword selects; an inferred axis resolves to `inferred`. None for an
 +    /// axis-less keyword (`center`, `span-all`, `none`), whose axis its partner decides.
@@ -25126,12 +25302,10 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +            _ => return None,
 +        };
 +        Some((horizontal, physical.track()?))
-+    }
-+
+     }
+ 
      fn flip_track(self) -> Self {
-         let Some(old_track) = self.track() else {
-             return self;
-@@ -1451,9 +1483,13 @@
+@@ -1451,9 +1554,13 @@
      }
  
      fn flip_logical_axis(&mut self, wm: WritingMode, axis: LogicalAxis) {
@@ -25146,10 +25320,95 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
              self.second = self.second.flip_track();
          }
      }
-@@ -1607,6 +1643,75 @@
-     }
+@@ -1508,8 +1615,14 @@
+     /// Returns the start side.
+     fn start() -> Self;
+ 
+-    /// Returns whether this side is the start side.
++    /// Returns whether this side is the start side in default writing mode.
+     fn is_start(&self) -> bool;
++
++    /// Returns whether this side is the start side in the given writing mode.
++    #[inline]
++    fn is_start_in(&self, _wm: WritingMode) -> bool {
++        self.is_start()
++    }
  }
  
+ impl Side for HorizontalPositionKeyword {
+@@ -1533,9 +1646,65 @@
+     #[inline]
+     fn is_start(&self) -> bool {
+         *self == Self::start()
++    }
++}
++
++impl Side for PositionHorizontalKeyword {
++    #[inline]
++    fn start() -> Self {
++        PositionHorizontalKeyword::Left
+     }
++
++    #[inline]
++    fn is_start(&self) -> bool {
++        matches!(*self, Self::Left | Self::XStart)
++    }
++
++    #[inline]
++    fn is_start_in(&self, wm: WritingMode) -> bool {
++        match *self {
++            Self::Left => true,
++            Self::Right => false,
++            Self::XStart => {
++                if wm.is_horizontal() {
++                    wm.is_bidi_ltr()
++                } else {
++                    wm.is_vertical_lr()
++                }
++            },
++            Self::XEnd => {
++                if wm.is_horizontal() {
++                    !wm.is_bidi_ltr()
++                } else {
++                    !wm.is_vertical_lr()
++                }
++            },
++        }
++    }
+ }
+ 
++impl Side for PositionVerticalKeyword {
++    #[inline]
++    fn start() -> Self {
++        PositionVerticalKeyword::Top
++    }
++
++    #[inline]
++    fn is_start(&self) -> bool {
++        matches!(*self, Self::Top | Self::YStart)
++    }
++
++    #[inline]
++    fn is_start_in(&self, wm: WritingMode) -> bool {
++        match *self {
++            Self::Top => true,
++            Self::Bottom => false,
++            Self::YStart => wm.is_horizontal() || wm.is_inline_tb(),
++            Self::YEnd => !wm.is_horizontal() && !wm.is_inline_tb(),
++        }
++    }
++}
++
+ /// Controls how the auto-placement algorithm works specifying exactly how auto-placed items
+ /// get flowed into the grid: [ row | column ] || dense
+ /// https://drafts.csswg.org/css-grid-2/#grid-auto-flow-property
+@@ -1604,7 +1773,76 @@
+         } else {
+             dest.write_str("column")
+         }
++    }
++}
++
 +/// pyro: the orientation and fill directions of a grid lanes container (css-grid-3):
 +/// `normal | [ row | column ] [ fill-reverse || track-reverse ]?`
 +#[derive(
@@ -25186,7 +25445,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +        const FILL_REVERSE = 1 << 2;
 +        /// `track-reverse`: auto-placement starts at the last track
 +        const TRACK_REVERSE = 1 << 3;
-+    }
+     }
 +}
 +
 +impl GridLanesDirection {
@@ -25217,15 +25476,15 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +pub enum GridLanesPack {
 +    Normal,
 +    Dense,
-+}
-+
- /// Whether the `balance` value of `flex-wrap` is enabled.
- #[inline]
- fn flex_wrap_balance_enabled() -> bool {
-@@ -2166,6 +2271,38 @@
-     BorderBox,
  }
  
+ /// Whether the `balance` value of `flex-wrap` is enabled.
+@@ -2164,6 +2402,38 @@
+ pub enum BoxSizing {
+     ContentBox,
+     BorderBox,
++}
++
 +/// pyro: `frame-sizing` (css-sizing-4 responsive iframes): whether an iframe takes its natural size from
 +/// its embedded document's content.
 +/// https://drafts.csswg.org/css-sizing-4/#frame-sizing
@@ -25256,11 +25515,9 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +    ContentHeight,
 +    ContentBlockSize,
 +    ContentInlineSize,
-+}
-+
+ }
+ 
  /// https://drafts.csswg.org/css-images/#propdef-object-fit
- #[allow(missing_docs)]
- #[derive(
 diff -ruN a/values/specified/random.rs b/values/specified/random.rs
 --- a/values/specified/random.rs	2026-11-11 19:55:57
 +++ b/values/specified/random.rs	2026-11-23 06:58:46
