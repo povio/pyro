@@ -1,5 +1,5 @@
 diff --git a/src/compute/block.rs b/src/compute/block.rs
-index 3cd3e713..b2a1c4f2 100644
+index 3cd3e713..4cffbab6 100644
 --- a/src/compute/block.rs
 +++ b/src/compute/block.rs
 @@ -6,8 +6,8 @@ use crate::style::{
@@ -1891,8 +1891,9 @@ index 3cd3e713..b2a1c4f2 100644
 +    // through, and whether there is one.
 +    let mut last_solid_item_bottom: Option<f32> = None;
 +    let mut has_in_flow_box = false;
-+
-+    #[cfg(feature = "float_layout")]
+ 
+     #[cfg(feature = "float_layout")]
+-    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset);
 +    {
 +        let cb_w = (container_outer_width - resolved_border.horizontal_axis_sum()).max(0.0);
 +        let cb_h = container_percentage_resolution_height;
@@ -1940,9 +1941,8 @@ index 3cd3e713..b2a1c4f2 100644
 +            }
 +        }
 +    }
- 
-     #[cfg(feature = "float_layout")]
--    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset);
++
++    #[cfg(feature = "float_layout")]
 +    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset) || block_ctx.has_exclusions();
      #[cfg(not(feature = "float_layout"))]
      let has_active_floats = false;
@@ -2118,7 +2118,29 @@ index 3cd3e713..b2a1c4f2 100644
              };
  
              let mut y_margin_offset: f32 = 0.0;
-@@ -1503,6 +2809,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1489,6 +2795,21 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+             #[cfg(feature = "float_layout")]
+             let mut item_pushed_below_float = false;
+ 
++            // pyro: the narrowest border box the item can have in a slot: a table, a
++            // replaced element or a box of an intrinsic width is as wide as it is laid
++            // out in the slot (WPT `floats-wrap-bfc-004`), any other auto width shrinks
++            // to the slot, down to its padding and border, its `min-width` and what its
++            // negative margins prop it up to (CSS2 §10.3.3).
++            let plain_auto = !item.is_in_same_bfc
++                && item.size.width.is_none()
++                && item.size_style.width.is_auto()
++                && !item.is_table
++                && !item.is_compressible_replaced
++                && non_stretch_justify_self.is_none()
++                // pyro: an orthogonal box's width is its block size, set by its
++                // content: it is as wide as it is laid out in the slot.
++                && !tree.block_child_is_orthogonal(item.node_id);
++
+             let (stretch_width, float_avoiding_position, float_avoiding_width) = if item.is_in_same_bfc {
+                 let stretch_width = (container_inner_width - item_non_auto_x_margin_sum).max(0.0);
+                 let position = Point { x: 0.0, y: 0.0 };
+@@ -1503,6 +2824,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                              active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
                      };
                      let min_y = committed_y_offset + y_margin_offset;
@@ -2132,7 +2154,7 @@ index 3cd3e713..b2a1c4f2 100644
  
                      // In addition to the running flag, check the float context directly:
                      // floats placed by the subtree of a preceding in-flow sibling (in the same
-@@ -1518,14 +2831,35 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1518,14 +2846,21 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                          // for the item's border box, which must not overlap any float
                          // The item's height isn't known until it is laid out, so only its styled
                          // (minimum) height is checked against floats below its top edge
@@ -2150,26 +2172,12 @@ index 3cd3e713..b2a1c4f2 100644
 +                            let bfc_min_y = min_y + block_ctx.y_offset;
 +                            min_height = min_height.min((col_end - bfc_min_y).max(1.0));
 +                        }
-+                        // pyro: the narrowest border box the item can have in a slot: a table, a
-+                        // replaced element or a box of an intrinsic width is as wide as it is laid
-+                        // out in the slot (WPT `floats-wrap-bfc-004`), any other auto width shrinks
-+                        // to the slot, down to its padding and border, its `min-width` and what its
-+                        // negative margins prop it up to (CSS2 §10.3.3). The layout is the one the
-+                        // item gets below if the slot stands (the same inputs: cached).
-+                        let plain_auto = item.size.width.is_none()
-+                            && item.size_style.width.is_auto()
-+                            && !item.is_table
-+                            && !item.is_compressible_replaced
-+                            && non_stretch_justify_self.is_none()
-+                            // pyro: an orthogonal box's width is its block size, set by its
-+                            // content: it is as wide as it is laid out in the slot.
-+                            && !tree.block_child_is_orthogonal(item.node_id);
                          let mut slot_segment = None;
 +                        let mut height_retries = 0;
                          let slot = loop {
                              let slot = block_ctx.find_bfc_slot(
                                  min_y,
-@@ -1534,17 +2868,69 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1534,17 +2869,69 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                                  direction,
                                  item.clear,
                                  slot_segment,
@@ -2223,7 +2231,8 @@ index 3cd3e713..b2a1c4f2 100644
 +                                    tree.set_block_child_float_floor(item.node_id, slot.y);
 +                                    break slot;
 +                                }
-+                            }
+                             }
+-                            slot_segment = Some(segment_id);
 +                            // pyro: the item must not overlap the floats beside any of its height,
 +                            // which it has once laid out in the slot: taller than the slot stays as
 +                            // wide, it is placed again beside the floats of its height (WPT
@@ -2241,13 +2250,12 @@ index 3cd3e713..b2a1c4f2 100644
 +                                    height_retries += 1;
 +                                    continue;
 +                                }
-                             }
--                            slot_segment = Some(segment_id);
++                            }
 +                            break slot;
                          };
  
                          // If the item had to move down to avoid floats then it "separates from the
-@@ -1576,7 +2962,17 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1576,7 +2963,17 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
              let inputs = item_inputs(tree, stretch_width);
  
              #[cfg(feature = "float_layout")]
@@ -2266,7 +2274,7 @@ index 3cd3e713..b2a1c4f2 100644
              #[cfg(feature = "float_layout")]
              let clear_pos = clear_threshold.unwrap_or(f32::NEG_INFINITY);
              #[cfg(not(feature = "float_layout"))]
-@@ -1601,8 +2997,15 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1601,8 +2998,15 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                  // the preceding margins (the child's own collapsed-through margins are not yet known).
                  let estimated_y = committed_y_offset
                      + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
@@ -2283,7 +2291,7 @@ index 3cd3e713..b2a1c4f2 100644
  
                  // Extract float contribution from child block context
                  #[cfg(feature = "float_layout")]
-@@ -1614,15 +3017,116 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1614,15 +3018,168 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                      block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
                  }
  
@@ -2330,17 +2338,69 @@ index 3cd3e713..b2a1c4f2 100644
              };
 +            let (mut item_layout, same_bfc_float_relayout) = item_layout;
 +            #[cfg(feature = "float_layout")]
-+            if item_avoids_floats && (tree.child_count(item.node_id) == 0 || inputs.known_dimensions.height.is_some()) {
-+                if let Some(col_end) = block_ctx.fragmentainer_end(float_avoiding_position.y) {
-+                    if tree.block_child_is_fragmentable(item.node_id) {
++            if item_avoids_floats && tree.block_child_is_fragmentable(item.node_id) {
++                let min_auto_width = -item_non_auto_x_margin_sum;
++                let min_req_width = if plain_auto {
++                    min_auto_width.maybe_clamp(item.min_size.width, item.max_size.width).max(item.padding_border_sum.width)
++                } else {
++                    item_layout.size.width.max(item.padding_border_sum.width)
++                };
++                if tree.child_count(item.node_id) == 0 || inputs.known_dimensions.height.is_some() {
++                    if let Some(col_end) = block_ctx.fragmentainer_end(float_avoiding_position.y) {
 +                        let skip = block_ctx.parallel_float_skip_height(
 +                            float_avoiding_position.y,
 +                            item_layout.size.height,
-+                            item_layout.size.width.max(item.padding_border_sum.width),
++                            min_req_width,
 +                            col_end,
 +                        );
 +                        if skip > 0.0 {
 +                            item_layout.size.height += skip;
++                        }
++                    }
++                }
++                if inputs.run_mode == RunMode::PerformLayout && plain_auto {
++                    if let Some((first_col_end_rel, col_height)) = block_ctx.fragmentainer_band(float_avoiding_position.y) {
++                        if col_height > 0.0 && item_layout.size.height > first_col_end_rel + FIT_TOLERANCE {
++                            let x_margins = FloatInsets::new(item_non_auto_margin.left, item_non_auto_margin.right);
++                            let total_h = item_layout.size.height;
++                            let mut slice_rects = Vec::new();
++                            slice_rects.push((0.0, first_col_end_rel.min(total_h), 0.0, item_layout.size.width));
++                            let mut rel_start = first_col_end_rel;
++                            while rel_start < total_h - FIT_TOLERANCE {
++                                let rel_end = (rel_start + col_height).min(total_h);
++                                let slice_min_y = float_avoiding_position.y + rel_start;
++                                let mut slice_seg = None;
++                                let slice_slot = loop {
++                                    let s = block_ctx.find_bfc_slot(
++                                        slice_min_y,
++                                        (rel_end - rel_start).max(1.0),
++                                        x_margins,
++                                        direction,
++                                        Clear::None,
++                                        slice_seg,
++                                        None,
++                                    );
++                                    if let Some(seg_id) = s.segment_id {
++                                        if s.border_width.max(0.0) + FIT_TOLERANCE < min_req_width {
++                                            slice_seg = Some(seg_id);
++                                            continue;
++                                        }
++                                    }
++                                    break s;
++                                };
++                                let w = slice_slot.border_width.max(min_req_width).max(0.0);
++                                let dx = slice_slot.x - float_avoiding_position.x;
++                                let s0 = rel_start + (slice_slot.y - slice_min_y).max(0.0);
++                                if s0 < rel_end - FIT_TOLERANCE {
++                                    slice_rects.push((s0, rel_end, dx, w));
++                                }
++                                rel_start = rel_end;
++                            }
++                            if slice_rects.iter().any(|&(_, _, dx, w)| {
++                                dx.abs() > FIT_TOLERANCE || (w - item_layout.size.width).abs() > FIT_TOLERANCE
++                            }) {
++                                tree.set_parallel_bfc_inline_rects(item.node_id, slice_rects);
++                            }
 +                        }
 +                    }
 +                }
@@ -2405,7 +2465,7 @@ index 3cd3e713..b2a1c4f2 100644
  
              // Expand auto margins to fill available space
              // Note: Vertical auto-margins for relatively positioned block items simply resolve to 0.
-@@ -1644,13 +3148,19 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1644,13 +3201,19 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
              };
  
              // Resolve item inset
@@ -2427,7 +2487,7 @@ index 3cd3e713..b2a1c4f2 100644
              };
  
              // Compute clearance (CSS2.2 9.5.2). Clearance is introduced if the hypothetical position of the
-@@ -1674,7 +3184,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1674,7 +3237,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                      // adjoining the margin-collapse strut that the item's top margin would collapse into:
                      // if the margins were allowed to collapse they would pull the float down with the item,
                      // so clearance is inserted to separate the two, placing the item just below the float.
@@ -2435,7 +2495,7 @@ index 3cd3e713..b2a1c4f2 100644
                      if forced_clearance || hypothetical_y < threshold {
                          has_clearance = true;
                          // Clearance stops the item's top margin collapsing with preceding margins. If those
-@@ -1690,6 +3199,37 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1690,6 +3252,37 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                          y_margin_offset = threshold - committed_y_offset - escaped_margin;
                      }
                  }
@@ -2473,7 +2533,7 @@ index 3cd3e713..b2a1c4f2 100644
              }
  
              item.computed_size = item_layout.size;
-@@ -1756,14 +3296,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1756,14 +3349,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                  }
              };
  
@@ -2489,7 +2549,7 @@ index 3cd3e713..b2a1c4f2 100644
  
              // Apply alignment. `justify-self` aligns the item's margin box within its alignment
              // container and takes precedence over legacy `text-align`, but auto margins (which have
-@@ -1791,7 +3324,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1791,7 +3377,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                  };
                  let align_to_end = match keyword {
                      AlignItemsKeyword::Center => None,
@@ -2502,7 +2562,7 @@ index 3cd3e713..b2a1c4f2 100644
                      _ => Some(false),
                  };
                  let offset = match align_to_end {
-@@ -1821,10 +3358,61 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1821,10 +3411,61 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
  
              // A block container's first baseline is the first baseline of its first in-flow child
              // that has one. The child's relative offset does not affect it.
@@ -2565,7 +2625,7 @@ index 3cd3e713..b2a1c4f2 100644
              }
  
              // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
-@@ -1845,6 +3433,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1845,6 +3486,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                  margin
              };
  
@@ -2579,7 +2639,7 @@ index 3cd3e713..b2a1c4f2 100644
              // Defer `set_unrounded_layout` to the post-loop pass in `compute_inner` so that
              // `align-content` can shift `location.y` before the layout is committed to the tree.
              item.final_layout = Some(Layout {
-@@ -1907,7 +3502,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1907,7 +3555,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                      .collapse_with_set(bottom_margin_set);
                  y_offset_for_absolute = committed_y_offset + item_layout.size.height + y_margin_offset;
              } else {
@@ -2590,7 +2650,7 @@ index 3cd3e713..b2a1c4f2 100644
                  // A self-collapsing item with clearance is not collapsed through (its margins do not collapse
                  // with margins of preceding siblings), but its top and bottom margins still collapse with each
                  // other and with the margins of following siblings.
-@@ -1931,6 +3528,52 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1931,6 +3581,52 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
          }
      }
  
@@ -2643,7 +2703,7 @@ index 3cd3e713..b2a1c4f2 100644
      // The margins of a self-collapsing element with clearance do not collapse with the bottom
      // margin of the parent block: they extend the parent's content height instead of escaping it
      let last_child_bottom_margin_set =
-@@ -1947,5 +3590,5 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1947,5 +3643,5 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
  
      committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
      let content_height = f32_max(0.0, committed_y_offset);
@@ -16607,7 +16667,7 @@ index 983e40d2..c61cca9e 100644
      }
  }
 diff --git a/src/tree/traits.rs b/src/tree/traits.rs
-index 7d4adf22..28a0f223 100644
+index 7d4adf22..73d01fc3 100644
 --- a/src/tree/traits.rs
 +++ b/src/tree/traits.rs
 @@ -188,6 +188,55 @@ pub trait LayoutPartialTree: TraversePartialTree {
@@ -16935,7 +16995,7 @@ index 7d4adf22..28a0f223 100644
  }
  
  #[cfg(feature = "block_layout")]
-@@ -373,6 +630,212 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
+@@ -373,6 +630,218 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_>;
  
@@ -17008,6 +17068,12 @@ index 7d4adf22..28a0f223 100644
 +    /// pyro: pass parent-BFC fragmentainer `(first_col_end_rel, col_height)` alongside parallel exclusions.
 +    fn set_parallel_fragmentainer(&mut self, child_node_id: NodeId, fragmentainer: Option<(f32, f32)>) {
 +        let _ = (child_node_id, fragmentainer);
++    }
++
++    /// pyro: record per-fragmentainer `(rel_y0, rel_y1, dx, width)` border-box inline rects for
++    /// a fragmentable auto-width BFC child placed beside floats.
++    fn set_parallel_bfc_inline_rects(&mut self, child_node_id: NodeId, rects: Vec<(f32, f32, f32, f32)>) {
++        let _ = (child_node_id, rects);
 +    }
 +
 +    /// pyro: take any pending parent-BFC float exclusions for the active BFC child.
@@ -17148,7 +17214,7 @@ index 7d4adf22..28a0f223 100644
      /// Compute the specified node's size or full layout given the specified constraints
      #[cfg(feature = "block_layout")]
      fn compute_block_child_layout(
-@@ -403,6 +866,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -403,6 +872,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          sizing_mode: SizingMode,
          axis: AbsoluteAxis,
          vertical_margins_are_collapsible: Line<bool>,
@@ -17181,7 +17247,7 @@ index 7d4adf22..28a0f223 100644
      ) -> f32 {
          self.compute_child_layout(
              node_id,
-@@ -415,6 +904,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -415,6 +910,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: axis.into(),
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -17189,7 +17255,7 @@ index 7d4adf22..28a0f223 100644
              },
          )
          .size
-@@ -444,6 +934,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -444,6 +940,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -17197,7 +17263,7 @@ index 7d4adf22..28a0f223 100644
              },
          )
          .size
-@@ -459,6 +950,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -459,6 +956,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          available_space: Size<AvailableSpace>,
          sizing_mode: SizingMode,
          vertical_margins_are_collapsible: Line<bool>,
@@ -17228,7 +17294,7 @@ index 7d4adf22..28a0f223 100644
      ) -> LayoutOutput {
          self.compute_child_layout(
              node_id,
-@@ -471,6 +986,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -471,6 +992,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::PerformLayout,
                  vertical_margins_are_collapsible,
