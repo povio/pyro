@@ -1062,6 +1062,7 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
     // Script animations, in the order they were made.
     let mut script: Vec<&Scripted> = scripted.values().filter(|s| s.css.is_none()).collect();
     script.sort_by_key(|s| s.seq);
+    let use_clones = (!script.is_empty()).then(|| crate::svg_use::shadow_instances(page));
     for s in script {
         let Some(el) = s.el else { continue };
         let Some(local) = s.current_on(page, now) else { continue };
@@ -1093,6 +1094,11 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             }
             _ => continue,
         };
+        if let Some(clones) = use_clones.as_ref().and_then(|m| m.get(&el)) {
+            for &clone in clones {
+                visit(clone, level, effect.clone());
+            }
+        }
         visit(el, level, effect);
     }
     motion
