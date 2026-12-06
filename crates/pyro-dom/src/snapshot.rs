@@ -96,6 +96,16 @@ pub const FRAME_ATTRIBUTE: &str = "data-pyro-frame";
 /// other (CSS matches them in the renderer); the engine's travel under names carrying the
 /// document's nonce ([`engine_name`]), which page content cannot know, so none collides.
 fn page_attribute_allowed(name: &QualName, engine: &[String], nonce: &str) -> bool {
+    if engine.is_empty()
+        && name.prefix.as_ref().is_none_or(|p| p.is_empty())
+        && !str::eq_ignore_ascii_case(&name.local, "srcdoc")
+        && (nonce.is_empty()
+            || name.local.len() < ENGINE_ATTRIBUTE_PREFIX.len()
+            || !name.local.as_bytes()[..ENGINE_ATTRIBUTE_PREFIX.len()]
+                .eq_ignore_ascii_case(ENGINE_ATTRIBUTE_PREFIX.as_bytes()))
+    {
+        return true;
+    }
     let local = name.local.to_string().to_ascii_lowercase();
     let serialised = match &name.prefix {
         Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", name.local).to_ascii_lowercase(),
@@ -655,14 +665,15 @@ impl Dom {
         opts: &RenderHtml<'_>,
         visit: &mut dyn FnMut(VisitNode<'_>),
     ) -> DomResult<()> {
-        let mut sink = VisitSink { visit, open: Vec::new(), count: 0 };
+        let mut sink = VisitSink { visit, open: Vec::with_capacity(32), count: 0 };
         self.render_walk(doc, opts, &mut sink)
     }
 
     fn render_walk(&self, doc: NodeId, opts: &RenderHtml<'_>, sink: &mut dyn Sink) -> DomResult<()> {
         let d = self.check(doc)?;
         let root = self.child_idx_iter(d).find(|&c| self.n(c).is_element()).unwrap_or(NIL);
-        self.render_walk_from(self.child_idx_iter(d).collect(), opts, sink, root, false);
+        let roots: Vec<u32> = self.child_idx_iter(d).collect();
+        self.render_walk_from(&roots, opts, sink, root, false);
         Ok(())
     }
 
@@ -723,14 +734,14 @@ impl Dom {
     /// end with the document's adopted sheets), `NIL` when not walked.
     /// `single`: stop after the first node written to `sink` (its own
     /// content, no subtree).
-    fn render_walk_from(&self, roots: Vec<u32>, opts: &RenderHtml<'_>, sink: &mut dyn Sink, root: u32, single: bool) {
+    fn render_walk_from(&self, roots: &[u32], opts: &RenderHtml<'_>, sink: &mut dyn Sink, root: u32, single: bool) {
         // pyro: the nonce of the document walked (its engine attributes' names, [`state_ns`]).
         let walk_nonce = roots.first().map(|&r| self.snapshot_nonce(self.n(r).owner_doc)).unwrap_or_default();
         let mark = opts.mark.and_then(|(id, _)| self.check(id).ok());
         // Shadow hosts entered: (host, the host's own scope).
         let mut hosts: Vec<(u32, Scope)> = Vec::new();
         // Tags of the open elements, for `close`.
-        let mut tags: Vec<String> = Vec::new();
+        let mut tags: Vec<String> = Vec::with_capacity(if single { 0 } else { 32 });
         // Adopted sheets rendered so far.
         let mut emitted = 0usize;
         // The element index of each light child of a shadow host or `<details>` (`LIGHT_INDEX_ATTR`),
@@ -739,7 +750,7 @@ impl Dom {
         let mut light_counts: rustc_hash::FxHashMap<u32, usize> = Default::default();
         // The selected options of each select met, worked out once (see `option_selected_cached`).
         let mut selected_options: rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>> = Default::default();
-        let mut stack = Vec::new();
+        let mut stack = Vec::with_capacity(if single { 1 } else { 64 });
         push_children(&mut stack, roots, NONE);
         while let Some(step) = stack.pop() {
             let (n, scope) = match step {
@@ -804,7 +815,7 @@ impl Dom {
                     sink.open(key, "slot", &name, &attrs, false, false);
                     tags.push("slot".into());
                     stack.push(Step::Close);
-                    push_children(&mut stack, kids, kids_scope);
+                    push_children(&mut stack, &kids, kids_scope);
                     continue;
                 }
                 Step::Enter(n, scope) => (n, scope),
@@ -819,7 +830,7 @@ impl Dom {
                 }
                 NodeKind::Comment(_) | NodeKind::ProcessingInstruction(_) | NodeKind::Attr(_) => {}
                 NodeKind::Document(_) | NodeKind::Fragment(_) => {
-                    push_children(&mut stack, self.child_idx_iter(n).collect(), scope);
+                    self.push_dom_children(&mut stack, n, scope);
                 }
                 NodeKind::Element(e) => {
                     let html = e.is_html();
@@ -1092,33 +1103,37 @@ impl Dom {
                         attrs.push(marker(SHADOW_HOST_ATTR));
                     }
                     // pyro: the engine's attributes first, then the page's that collide with none.
-                    let page: Vec<RAttr<'_>> = attrs.drain(..page_end).collect();
-                    // pyro: the engine's reserved ones under their nonce names ([`engine_name`]).
                     let nonce = self.snapshot_nonce(self.n(n).owner_doc);
-                    for a in attrs.iter_mut() {
-                        if a.name.ns == ns!() && a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX) {
-                            let renamed = engine_name(&nonce, &a.name.local);
-                            a.name = Cow::Owned(QualName::new(None, ns!(), renamed.into()));
-                        } else if &*a.name.ns == STATE_NS {
-                            // pyro: and its state in the nonce namespace ([`state_ns`]).
-                            a.name = Cow::Owned(QualName::new(None, state_ns(&nonce).into(), a.name.local.clone()));
+                    if attrs.len() == page_end && opts.mark.is_none() {
+                        attrs.retain(|a| page_attribute_allowed(&a.name, &[], &nonce));
+                    } else {
+                        let page: Vec<RAttr<'_>> = attrs.drain(..page_end).collect();
+                        // pyro: the engine's reserved ones under their nonce names ([`engine_name`]).
+                        for a in attrs.iter_mut() {
+                            if a.name.ns == ns!() && a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX) {
+                                let renamed = engine_name(&nonce, &a.name.local);
+                                a.name = Cow::Owned(QualName::new(None, ns!(), renamed.into()));
+                            } else if &*a.name.ns == STATE_NS {
+                                // pyro: and its state in the nonce namespace ([`state_ns`]).
+                                a.name = Cow::Owned(QualName::new(None, state_ns(&nonce).into(), a.name.local.clone()));
+                            }
                         }
+                        // (The engine's state, in the nonce namespace, collides with no page attribute.)
+                        let own_state_ns = state_ns(&nonce);
+                        let mut engine: Vec<String> = attrs
+                            .iter()
+                            .filter(|a| *a.name.ns != *own_state_ns)
+                            .map(|a| match &a.name.prefix {
+                                Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", a.name.local),
+                                _ => a.name.local.to_string(),
+                            })
+                            .map(|name| name.to_ascii_lowercase())
+                            .collect();
+                        if let Some((_, name)) = opts.mark {
+                            engine.push(name.to_ascii_lowercase());
+                        }
+                        attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, &nonce)));
                     }
-                    // (The engine's state, in the nonce namespace, collides with no page attribute.)
-                    let own_state_ns = state_ns(&nonce);
-                    let mut engine: Vec<String> = attrs
-                        .iter()
-                        .filter(|a| *a.name.ns != *own_state_ns)
-                        .map(|a| match &a.name.prefix {
-                            Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", a.name.local),
-                            _ => a.name.local.to_string(),
-                        })
-                        .map(|name| name.to_ascii_lowercase())
-                        .collect();
-                    if let Some((_, name)) = opts.mark {
-                        engine.push(name.to_ascii_lowercase());
-                    }
-                    attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, &nonce)));
                     let tag = self.serialized_tag(n);
                     let void = html
                         && is_void(local)
@@ -1162,7 +1177,7 @@ impl Dom {
                         continue;
                     }
                     if let Some((kids, kids_scope, _)) = slot_kids {
-                        push_children(&mut stack, kids, kids_scope);
+                        push_children(&mut stack, &kids, kids_scope);
                     } else if details_slots {
                         // pyro: its first `<summary>` in the summary slot, everything else in the
                         // content slot (Chromium's user-agent shadow tree for `<details>`).
@@ -1189,12 +1204,12 @@ impl Dom {
                             stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope));
                         }
                         self.push_adopted(&mut stack, opts, e.shadow_root, &mut emitted);
-                        push_children(&mut stack, self.child_idx_iter(e.shadow_root).collect(), hosts.len() - 1);
+                        self.push_dom_children(&mut stack, e.shadow_root, hosts.len() - 1);
                     } else {
                         if n == root && self.n(n).parent != NIL {
                             self.push_adopted(&mut stack, opts, self.n(n).parent, &mut emitted);
                         }
-                        push_children(&mut stack, self.child_idx_iter(n).collect(), scope);
+                        self.push_dom_children(&mut stack, n, scope);
                         if n == root {
                             self.push_pi_sheets(&mut stack, opts, self.n(n).parent);
                         }
@@ -1216,9 +1231,11 @@ impl Dom {
         if self.child_idx_iter(d).any(|c| self.is_xml_stylesheet_pi(c)) {
             return None;
         }
-        let mut out: Vec<FastDomChange<'_>> = Vec::new();
-        let mut seen: Vec<u32> = Vec::new();
-        for c in self.changes_since(since)? {
+        let changes = self.changes_since(since)?;
+        let cap = changes.size_hint().0;
+        let mut out: Vec<FastDomChange<'_>> = Vec::with_capacity(cap);
+        let mut seen: Vec<u32> = Vec::with_capacity(cap);
+        for c in changes {
             match c {
                 Change::Pseudo => {}
                 Change::Text(idx) => {
@@ -1290,54 +1307,59 @@ impl Dom {
                     let NodeKind::Element(ref e) = self.n(idx).kind else {
                         return None;
                     };
-                    if !e.is_html() {
+                    let html = e.is_html();
+                    let svg = e.name.ns == ns!(svg);
+                    let mathml = e.name.ns == ns!(mathml);
+                    if !html && !svg && !mathml {
                         return None;
                     }
                     let local: &str = &e.name.local;
-                    if matches!(
-                        local,
-                        "input"
-                            | "textarea"
-                            | "select"
-                            | "option"
-                            | "optgroup"
-                            | "button"
-                            | "fieldset"
-                            | "form"
-                            | "label"
-                            | "output"
-                            | "meter"
-                            | "progress"
-                            | "link"
-                            | "style"
-                            | "iframe"
-                            | "frame"
-                            | "object"
-                            | "embed"
-                            | "img"
-                            | "video"
-                            | "template"
-                            | "slot"
-                            | "details"
-                            | "summary"
-                            | "dialog"
-                            | "script"
-                            | "noscript"
-                            | "geolocation"
-                            | "install"
-                            | "usermedia"
-                            | "camera"
-                            | "microphone"
-                    ) {
+                    if html
+                        && matches!(
+                            local,
+                            "input"
+                                | "textarea"
+                                | "select"
+                                | "option"
+                                | "optgroup"
+                                | "button"
+                                | "fieldset"
+                                | "form"
+                                | "output"
+                                | "progress"
+                                | "link"
+                                | "style"
+                                | "iframe"
+                                | "frame"
+                                | "object"
+                                | "embed"
+                                | "img"
+                                | "video"
+                                | "template"
+                                | "slot"
+                                | "details"
+                                | "dialog"
+                        )
+                    {
+                        return None;
+                    }
+                    if svg
+                        && (matches!(local, "script" | "style" | "image" | "feImage" | "use")
+                            || (local == "svg" && self.svg_pans.contains_key(&idx)))
+                    {
                         return None;
                     }
                     if e.semantic_inline_style().is_some()
                         || self.style_attribute_blocked_idx(idx)
                         || self.render_states(idx).is_some()
                         || self.render_custom_states(idx).is_some()
-                        || e.attrs
-                            .iter()
-                            .any(|a| a.name.ns != ns!() || &*a.name.local == "dir" || &*a.name.local == "popover")
+                        || e.attrs.iter().any(|a| {
+                            a.name.ns != ns!()
+                                || &*a.name.local == "dir"
+                                || &*a.name.local == "popover"
+                                || str::eq_ignore_ascii_case(&a.name.local, "srcdoc")
+                                || a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX)
+                        })
                     {
                         return None;
                     }
@@ -1418,15 +1440,17 @@ impl Dom {
         if self.child_idx_iter(d).any(|c| self.is_xml_stylesheet_pi(c)) {
             return None;
         }
-        let mut changed: Vec<u32> = Vec::new();
+        let changes = self.changes_since(since)?;
+        let cap = changes.size_hint().0;
+        let mut changed: Vec<u32> = Vec::with_capacity(cap);
         // Attribute-only textarea patches do not replace the synthetic value
         // child. A state change in the same interval must keep the fallback.
         let mut textarea_attributes = rustc_hash::FxHashMap::<u32, bool>::default();
         let is_textarea =
             |i| self.slot_live(i) && self.n(i).element().is_some_and(|e| e.is_html() && &*e.name.local == "textarea");
-        let mut parents: Vec<u32> = Vec::new();
+        let mut parents: Vec<u32> = Vec::with_capacity(cap.min(64));
         let mut inserted: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
-        for c in self.changes_since(since)? {
+        for c in changes {
             match c {
                 Change::Attr(i, hash, _) => {
                     // An SVG `<style>` whose `type` changed gains or loses its sheet, which is its
@@ -1545,10 +1569,10 @@ impl Dom {
             }
             false
         };
-        let mut ops = Vec::new();
-        let mut seen = rustc_hash::FxHashSet::default();
         parents.sort_unstable();
         parents.dedup();
+        let mut ops = Vec::with_capacity(parents.len() + changed.len());
+        let mut seen = rustc_hash::FxHashSet::default();
         for &p in &parents {
             // pyro: a `<details>` element whose children came or went renders them in its slots
             // again (its first `<summary>` may be another one): the whole tree. A change deeper in
@@ -1577,7 +1601,7 @@ impl Dom {
             let kids: Vec<u32> = self.child_idx_iter(p).filter(|&k| self.render_child(k)).collect();
             let fresh: Vec<u32> = kids.iter().copied().filter(|k| inserted.contains(k)).collect();
             let mut sink = TreeSink::default();
-            self.render_walk_from(fresh, opts, &mut sink, NIL, false);
+            self.render_walk_from(&fresh, opts, &mut sink, NIL, false);
             ops.push(DeltaOp::Children {
                 parent: (p != d).then(|| render_key(self.id_of(p))),
                 kids: kids.iter().map(|&k| render_key(self.id_of(k))).collect(),
@@ -1656,7 +1680,7 @@ impl Dom {
             // The node alone: the walk stops at the first node it writes
             // (the node's own content, not its subtree).
             let mut sink = TreeSink::default();
-            self.render_walk_from(vec![i], opts, &mut sink, NIL, true);
+            self.render_walk_from(&[i], opts, &mut sink, NIL, true);
             let Some(first) = sink.tree.nodes.into_iter().next() else { continue };
             if first.key != render_key(self.id_of(i)) {
                 return None;
@@ -1987,6 +2011,14 @@ fn adopted_key(n: usize) -> u64 {
 }
 
 impl Dom {
+    fn push_dom_children(&self, stack: &mut Vec<Step>, parent: u32, scope: Scope) {
+        let mut c = self.n(parent).last_child;
+        while c != NIL {
+            stack.push(Step::Enter(c, scope));
+            c = self.n(c).prev;
+        }
+    }
+
     /// pyro: whether element `n` is a `<details>` element the render tree gives its user-agent
     /// shadow tree (its slots: `Step::DetailsSlot`): an HTML one that is no shadow host itself.
     fn renders_details_slots(&self, n: u32) -> bool {
@@ -1996,6 +2028,55 @@ impl Dom {
     }
 }
 
-fn push_children(stack: &mut Vec<Step>, kids: Vec<u32>, scope: Scope) {
-    stack.extend(kids.into_iter().rev().map(|k| Step::Enter(k, scope)));
+fn push_children(stack: &mut Vec<Step>, kids: &[u32], scope: Scope) {
+    stack.extend(kids.iter().copied().rev().map(|k| Step::Enter(k, scope)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_dom_changes_broadened_svg_and_plain_html_and_safety_guards() {
+        let dom = std::rc::Rc::new(std::cell::RefCell::new(Dom::new()));
+        let doc = crate::parse::parse_html_unsafe(
+            &dom,
+            "<!doctype html><html><body>\
+            <label id=\"l\">hi</label>\
+            <meter id=\"m\" value=\"0.5\"></meter>\
+            <svg><rect id=\"r\" width=\"10\"/><image id=\"img\" href=\"a.png\"/><style id=\"st\"></style></svg>\
+            <div id=\"d\"></div>\
+            </body></html>",
+        );
+
+        let mut dom = dom.borrow_mut();
+        let label = dom.get_element_by_id(doc, "l").unwrap().unwrap();
+        let meter = dom.get_element_by_id(doc, "m").unwrap().unwrap();
+        let rect = dom.get_element_by_id(doc, "r").unwrap().unwrap();
+        let svg_img = dom.get_element_by_id(doc, "img").unwrap().unwrap();
+        let svg_style = dom.get_element_by_id(doc, "st").unwrap().unwrap();
+        let div = dom.get_element_by_id(doc, "d").unwrap().unwrap();
+
+        let v0 = dom.version();
+        dom.set_attribute(label, "for", "x").unwrap();
+        dom.set_attribute(meter, "value", "0.8").unwrap();
+        dom.set_attribute(rect, "width", "20").unwrap();
+        let fast = dom.fast_dom_changes(doc, v0).expect("label, meter, and svg rect should use fast path");
+        assert_eq!(fast.len(), 3);
+        assert!(matches!(fast[0], FastDomChange::PlainElementAttrs { key, .. } if key == render_key(label)));
+        assert!(matches!(fast[1], FastDomChange::PlainElementAttrs { key, .. } if key == render_key(meter)));
+        assert!(matches!(fast[2], FastDomChange::PlainElementAttrs { key, .. } if key == render_key(rect)));
+
+        let v1 = dom.version();
+        dom.set_attribute(svg_img, "href", "b.png").unwrap();
+        assert!(dom.fast_dom_changes(doc, v1).is_none(), "svg <image> must fall back");
+
+        let v2 = dom.version();
+        dom.set_attribute(svg_style, "type", "text/plain").unwrap();
+        assert!(dom.fast_dom_changes(doc, v2).is_none(), "svg <style> must fall back");
+
+        let v3 = dom.version();
+        dom.set_attribute(div, "srcdoc", "<p>x</p>").unwrap();
+        assert!(dom.fast_dom_changes(doc, v3).is_none(), "srcdoc attribute must fall back");
+    }
 }
