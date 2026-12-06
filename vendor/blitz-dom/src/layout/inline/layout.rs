@@ -2883,6 +2883,13 @@ impl LayoutPassState<'_> {
 
         let mut height = if has_inline_content {
             inline_layout.layout.height()
+        } else if crate::layout::is_editing_host(&self.nodes, node_id) {
+            let h = inline_layout.layout.height();
+            if h > 0.0 {
+                h
+            } else {
+                crate::layout::editing_host_strut_height(self.doc, node_id, scale).unwrap_or(0.0) * scale
+            }
         } else {
             0.0
         };

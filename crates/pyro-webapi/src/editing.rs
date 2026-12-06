@@ -1289,7 +1289,7 @@ fn delete_content(
         return from;
     }
     if start == end && from.0 == to.0 && is_text(dom, from.0) {
-        return remove_character(dom, host, start, from, to);
+        return remove_character(page, dom, host, start, from, to);
     }
     if start == end && from.0 != to.0 && is_text(dom, from.0) && is_text(dom, to.0) && block_of(dom, from.0, host) == block_of(dom, to.0, host) {
         let _ = dom.replace_data(to.0, 0, to.1, "");
@@ -1339,7 +1339,7 @@ fn adjacent_list_boundary(dom: &Dom, host: NodeId, from: Point, to: Point) -> Op
     [a, b].into_iter().all(|n| n != host && matches!(local(dom, n).as_str(), "dl" | "ul" | "ol")).then_some(b)
 }
 
-fn remove_character(dom: &mut Dom, host: NodeId, start: Point, from: Point, to: Point) -> Point {
+fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, start: Point, from: Point, to: Point) -> Point {
     let _ = dom.replace_data(from.0, from.1, to.1 - from.1, "");
     let block = block_of(dom, from.0, host);
     // When deleting across a boundary into an adjacent inline element emptied its sole text node
@@ -1371,7 +1371,24 @@ fn remove_character(dom: &mut Dom, host: NodeId, start: Point, from: Point, to: 
             }
         }
     }
-    placeholder_if_empty(dom, block).unwrap_or(from)
+    if let Some(caret) = placeholder_if_empty(dom, block) {
+        return caret;
+    }
+    if dom.char_data(from.0).is_ok_and(|t| t.ends_with('\n'))
+        && dom.parent(from.0).ok().flatten() == Some(block)
+        && dom.next_sibling(from.0).ok().flatten().is_none()
+        && matches!(
+            page.layout().computed_style_value(dom, block, "white-space").as_str(),
+            "pre" | "pre-wrap" | "break-spaces"
+        )
+    {
+        if let (Ok(doc),) = (dom.node_document(block),) {
+            if let Ok(br) = dom.create_element(doc, "br") {
+                let _ = dom.append_child(block, br);
+            }
+        }
+    }
+    from
 }
 
 /// If emptying `text` leaves an anonymous line between/adjacent to non-editable block children
