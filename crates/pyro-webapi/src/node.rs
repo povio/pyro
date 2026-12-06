@@ -2812,6 +2812,8 @@ impl JsClass for Document {
         def.getter("fonts", |s, n| crate::font_loading::fonts(s, n.page()));
         // WebMCP: `[SecureContext, SameObject] readonly attribute ModelContext modelContext`.
         def.getter_this("modelContext", |s, n, this| crate::webmcp::model_context(s, this, n));
+        // Permissions Policy: `[SameObject] readonly attribute PermissionsPolicy permissionsPolicy`.
+        def.getter_this("permissionsPolicy", |s, n, this| crate::permissions_policy::document_policy(s, this, n));
     }
 }
 

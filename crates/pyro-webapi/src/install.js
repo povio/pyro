@@ -787,6 +787,16 @@
       const descriptor = getOwnPropertyDescriptor({ get canConstructInDedicatedWorker() { return true; } }, 'canConstructInDedicatedWorker');
       defineProperty(constructor, 'canConstructInDedicatedWorker', descriptor);
     },
+    iframePermissionsPolicy(nativeGet) {
+      return (proto) => {
+        defineProperty(proto, 'permissionsPolicy', {
+          __proto__: null,
+          get: named(function () { return nativeGet(this); }, 'get permissionsPolicy'),
+          enumerable: true,
+          configurable: true,
+        });
+      };
+    },
     structuredClone: (guard, fail, domException) => structuredCloneFactory(guard, fail, domException, tracker),
     wasmStreaming,
     // Element's own [Unscopable] `slot` (DOM) joins ChildNode's and ParentNode's.

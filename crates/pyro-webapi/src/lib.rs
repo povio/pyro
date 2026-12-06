@@ -303,6 +303,7 @@ pub fn register(engine: &pyro_js::Engine) {
     validity::register(engine);
     fetch_later::register(engine);
     window::register(engine);
+    engine.register::<permissions_policy::PermissionsPolicyApi>();
     engine.register::<origin::Origin>();
     mutation_observer::register(engine);
     intersection_observer::register(engine);
@@ -603,6 +604,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.after_populate::<node::DocumentType>(hook(2)?)?;
     scope.after_populate::<node::Document>(hook(3)?)?;
     scope.after_populate::<node::DocumentFragment>(hook(4)?)?;
+    permissions_policy::install_iframe(scope, helpers.get_atom("iframePermissionsPolicy")?)?;
     Ok(helpers)
 }
 
