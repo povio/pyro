@@ -4623,10 +4623,18 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
  /// The default color for text selection highlights
  const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
  
-@@ -50,6 +72,314 @@
-     x_offset: u32,
-     y_offset: u32,
- ) {
+@@ -42,6 +64,277 @@
+ /// Generally this will involve executing them to draw a rasterized image/texture. But in some cases it may choose to
+ /// transform them to a vector format (e.g. SVG/PDF) or serialize them in raw form for later use.
+ pub fn paint_scene(
++    scene: &mut impl PaintScene,
++    doc: &mut BaseDocument,
++    scale: f64,
++    width: u32,
++    height: u32,
++    x_offset: u32,
++    y_offset: u32,
++) {
 +    // pyro: screenshots draw flat elements with a 3D transform as Chromium composites them
 +    // (`BlitzDomPainter::composite_3d`); printed output stays vector.
 +    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, true, true, true, Some(kurbo::Affine::IDENTITY), None)
@@ -4709,6 +4717,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +        .map(|(&id, _)| id)
 +        .collect();
 +    let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
++    painter.fractional_text_x = true;
 +    painter.transition_children = Some(&named);
 +    let non_backdrop: Vec<NodeId> = named.iter().copied().collect();
 +    painter.draw_text_context.borrow_mut().transition_exclude = Some(non_backdrop);
@@ -4889,15 +4898,15 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +/// pixel its box is painted at (`fractional_text_x`).
 +#[allow(clippy::too_many_arguments)]
 +pub fn paint_scene_with(
-+    scene: &mut impl PaintScene,
-+    doc: &mut BaseDocument,
-+    scale: f64,
-+    width: u32,
-+    height: u32,
-+    x_offset: u32,
-+    y_offset: u32,
+     scene: &mut impl PaintScene,
+     doc: &mut BaseDocument,
+     scale: f64,
+@@ -49,7 +342,45 @@
+     height: u32,
+     x_offset: u32,
+     y_offset: u32,
 +    backgrounds: bool,
-+) {
+ ) {
 +    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, backgrounds, true, false, None, None)
 +}
 +
@@ -4938,7 +4947,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
      // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
      // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
      //
-@@ -59,7 +389,7 @@
+@@ -59,7 +390,7 @@
      #[cfg(feature = "custom-widget")]
      build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
  
@@ -4947,7 +4956,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
          doc,
          scale,
          width,
-@@ -68,6 +398,11 @@
+@@ -68,6 +399,11 @@
          y_offset as f64,
          &custom_widget_scenes,
      );
@@ -4959,7 +4968,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
      generator.paint_scene(scene);
  
      // println!(
-@@ -78,6 +413,134 @@
+@@ -78,6 +414,134 @@
      // );
  }
  
@@ -5094,7 +5103,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
  #[cfg(feature = "custom-widget")]
  fn build_custom_widget_scenes(
      custom_widget_scenes: &mut CustomWidgetSceneMap,
-@@ -142,3 +605,9 @@
+@@ -142,3 +606,9 @@
  
      Some(widget_scene)
  }
@@ -27451,10 +27460,12 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
  fn draw_radio_button(
      scene: &mut impl PaintScene,
      checked: bool,
-@@ -102,3 +168,452 @@
+@@ -100,5 +166,461 @@
+         const GRAY: Color = color::palette::css::GRAY;
+         scene.fill(Fill::NonZero, transform, GRAY, None, &outer_ring);
          scene.fill(Fill::NonZero, transform, Color::WHITE, None, &gap);
-     }
- }
++    }
++}
 +
 +impl ElementCx<'_, '_> {
 +    /// pyro: the drop-down arrow of a native drop-down `<select>` (a menu list; a list box,
@@ -27535,6 +27546,13 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +        };
 +        let rect = self.frame.content_box;
 +        if rect.width() <= 0.0 || rect.height() <= 0.0 {
++            return;
++        }
++        let b = self.style.get_box();
++        if matches!(b.overflow_x, style::values::computed::Overflow::Clip)
++            && matches!(b.overflow_y, style::values::computed::Overflow::Clip)
++        {
++            scene.fill(Fill::NonZero, self.transform, color, None, &rect);
 +            return;
 +        }
 +        let radii = self.frame.border_radii;
@@ -27870,7 +27888,7 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +                scene.fill(Fill::NonZero, transform, thumb_override.unwrap_or(fill), None, &Circle::new(Point::new(x, mid), radius));
 +            }
 +        }
-+    }
+     }
 +
 +    /// pyro: native `<audio controls>` bar (HTML § 15.4.3): a pill-shaped media bar with a play
 +    /// button and progress track inside the content box.
@@ -27903,7 +27921,7 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +            scene.fill(Fill::NonZero, self.transform, track_bg, None, &track);
 +        }
 +    }
-+}
+ }
 diff --git a/packages/blitz-paint/src/render/gap_decorations.rs b/packages/blitz-paint/src/render/gap_decorations.rs
 new file mode 100644
 --- /dev/null
