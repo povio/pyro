@@ -858,6 +858,20 @@ pub struct TransitionBox {
 }
 
 /// Stages 1 and 2: the display list, not rasterized yet.
+/// Parameters for painting a page's already-synced live document directly
+/// ([`Renderer::paint_live_page`]) without building a [`Snapshot`] or [`Tree`].
+#[derive(Clone, Copy, Debug)]
+pub struct LivePaintOptions {
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub background: Option<[u8; 4]>,
+    pub clip: Option<u64>,
+}
+
+/// A rendered display list ready for [`Renderer::raster`] (and `Send` across threads).
 pub struct Painted {
     scene: Scene,
     /// Every pixel is opaque (raster output needs no un-premultiplying).
@@ -4917,6 +4931,170 @@ impl Renderer {
     ) -> Result<PdfOutput, RenderError> {
         let paint = self.paint_pdf_page(page, viewport, dpr, opts)?;
         write_pdf(paint, &mut self.pdf_cache)
+    }
+
+    /// Paints `page`'s already-synced persistent document directly into a `Send` [`Painted`]
+    /// display list (for off-thread rasterization on `RenderWorker`), avoiding a second
+    /// `BaseDocument` and avoiding [`Snapshot`]/[`Tree`] serialization.
+    pub fn paint_live_page(
+        &mut self,
+        page: u64,
+        area: Area,
+        opts: &LivePaintOptions,
+    ) -> Result<Painted, RenderError> {
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let subpixel = self.subpixel_text_positioning;
+        let mut timings = Timings::default();
+        let dpr = opts.dpr.clamp(0.1, 16.0);
+        let (vw, vh) = (opts.width.max(1), opts.height.max(1));
+        let physical = |css: f64| (css * dpr).round() as u32;
+
+        let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let clip = opts.clip.and_then(|k| m.node(k));
+        let doc = &mut m.doc;
+        doc.clear_content_visibility_forcing();
+        doc.commit_anchor_frame();
+
+        let t = Instant::now();
+        let prev_scroll = doc.viewport_scroll();
+        let scrolled = matches!(area, Area::Viewport | Area::Clip { beyond_viewport: false, .. });
+        if !scrolled {
+            doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
+        }
+        let root = match doc.try_root_element() {
+            Some(root) => {
+                let (size, overflow) = (
+                    root.final_layout().size,
+                    root.scrollable_overflow().scale_from_origin(1.0 / doc.viewport().scale_f64()),
+                );
+                let clipped = root.primary_styles().is_some_and(|s| {
+                    matches!(
+                        s.clone_overflow_y(),
+                        style::values::computed::Overflow::Hidden | style::values::computed::Overflow::Clip
+                    )
+                });
+                (size.width as f64, if clipped { size.height as f64 } else { (size.height as f64).max(overflow.y1) })
+            }
+            None => (0.0, 0.0),
+        };
+        let (origin, scale, w, h) = match area {
+            Area::Viewport => {
+                doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+                if doc.tracks_scroll_states() {
+                    doc.resolve(0.0);
+                }
+                ((0.0, 0.0), dpr, physical(vw as f64), physical(vh as f64))
+            }
+            Area::FullPage => {
+                let height = root.1.max(vh as f64);
+                ((0.0, 0.0), dpr, physical(vw as f64), physical(height))
+            }
+            Area::Clip { x, y, width, height, scale, beyond_viewport } => {
+                let s = dpr * scale.clamp(0.01, 16.0);
+                let origin = match beyond_viewport {
+                    true => (x, y),
+                    false => {
+                        doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+                        if doc.tracks_scroll_states() {
+                            doc.resolve(0.0);
+                        }
+                        (x - opts.scroll_x, y - opts.scroll_y)
+                    }
+                };
+                (origin, s, (width * s).round() as u32, (height * s).round() as u32)
+            }
+            Area::Element => {
+                let id = clip.ok_or(RenderError::NoElement)?;
+                let node = doc.get_node(id).ok_or(RenderError::NoElement)?;
+                let size = node.final_layout().size;
+                if size.width <= 0.0 || size.height <= 0.0 {
+                    doc.set_viewport_scroll(prev_scroll);
+                    return Err(RenderError::NoElement);
+                }
+                let bounds = match element_bounds(doc, id, dpr) {
+                    Some(b) => b,
+                    None => {
+                        doc.set_viewport_scroll(prev_scroll);
+                        return Err(RenderError::NoElement);
+                    }
+                };
+                (
+                    (bounds.x0 / dpr, bounds.y0 / dpr),
+                    dpr,
+                    (bounds.width().round() as u32).max(1),
+                    (bounds.height().round() as u32).max(1),
+                )
+            }
+        };
+        if w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT {
+            doc.set_viewport_scroll(prev_scroll);
+            return Err(RenderError::BadArea(format!(
+                "capture area {w}x{h} device px is empty or larger than {MAX_WIDTH}x{MAX_HEIGHT}"
+            )));
+        }
+        let mut scene = Scene::new();
+        let default = if doc.page_color_scheme_is_dark() { [18, 18, 18, 255] } else { [255; 4] };
+        let [r, g, b, a] = opts.background.unwrap_or(default);
+        if a > 0 {
+            let color = Color::from_rgba8(r, g, b, a);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(0.0, 0.0, w as f64, h as f64));
+        }
+        let extent_w = ((origin.0 * dpr) as u32).saturating_add((w as f64 * dpr / scale).ceil() as u32);
+        let extent_h = ((origin.1 * dpr) as u32).saturating_add((h as f64 * dpr / scale).ceil() as u32);
+        let transform = Affine::scale(scale / dpr) * Affine::translate((-origin.0 * dpr, -origin.1 * dpr));
+        if transform == Affine::IDENTITY {
+            let bg_cmds = scene.commands.len();
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                    });
+                });
+            });
+            let backdrops = scene.commands[bg_cmds..].iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
+                scene.pop_layer();
+            }
+        } else {
+            let mut page_scene = Scene::new();
+            let clip_rect = Rect::new(
+                ((origin.0 * dpr).floor() - 2.0).max(0.0),
+                ((origin.1 * dpr).floor() - 2.0).max(0.0),
+                (origin.0 * dpr + (w as f64) * (dpr / scale)).ceil() + 2.0,
+                (origin.1 * dpr + (h as f64) * (dpr / scale)).ceil() + 2.0,
+            );
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        blitz_paint::paint_scene_for_device_clipped(
+                            &mut page_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                        );
+                    });
+                });
+            });
+            let backdrops = page_scene.commands.iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                scene.append_scene(page_scene, transform);
+                scene.pop_layer();
+            } else {
+                scene.append_scene(page_scene, transform);
+            }
+        }
+        doc.set_viewport_scroll(prev_scroll);
+        let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
+        timings.scene = t.elapsed();
+        Ok(Painted { scene, opaque: a == 255, hash, width: w, height: h, timings })
     }
 
     /// [`Renderer::print_pdf_page`] up to the PDF writing, which

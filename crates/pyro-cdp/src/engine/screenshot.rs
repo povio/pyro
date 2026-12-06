@@ -1062,6 +1062,44 @@ impl EngineHost {
         }
     }
 
+    /// Paints `pid`'s live browser-thread Blitz document directly into a `Send` `Painted`
+    /// display list when safe (no pending network fetches, no canvases/selection/transitions/
+    /// worklets/frames), eliminating `EngineHost::snapshot()` and `RenderWorker`'s duplicate
+    /// `BaseDocument`. Returns `None` to fall back to the full `Snapshot` path.
+    fn try_paint_live(
+        &self,
+        pid: PageId,
+        area: Area,
+        clip: Option<NodeId>,
+    ) -> Option<Result<pyro_render::Painted, String>> {
+        if self.pdf_fetching(pid) || !self.thread.browser.visited_urls(pid).is_empty() {
+            return None;
+        }
+        let page = self.thread.browser.page(pid)?;
+        let dom = page.main_frame.page_dom.clone()?;
+        if !dom.can_paint_live()
+            || !dom.video_cues().is_empty()
+            || !dom.animation_frame().elements.is_empty()
+            || !dom.settled_animation_frame().elements.is_empty()
+            || !dom.render_paint_worklets().is_empty()
+        {
+            return None;
+        }
+        let mut tf = Vec::new();
+        dom.transition_frames("", &mut tf);
+        if !tf.is_empty() {
+            return None;
+        }
+        let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
+        let clip_key = clip.map(pyro_dom::snapshot::render_key);
+        let painted = super::blitz_geometry::paint_page(&dom, area, background, clip_key)?;
+        // If syncing triggered a new background network fetch, fall back so PageFetcher waits for it.
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        Some(painted)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_capture(
         &mut self,
@@ -1073,6 +1111,27 @@ impl EngineHost {
         out: Option<std::path::PathBuf>,
         started: Instant,
     ) -> CdpResult<()> {
+        // Non-viewport captures (FullPage, Clip, Element) never use RenderWorker's dirty-rect
+        // framebuffer cache, so painting directly from the browser thread's single document
+        // eliminates Snapshot serialization and a duplicate BaseDocument on RenderWorker.
+        if !matches!(area, Area::Viewport) {
+            if let Some(painted) = self.try_paint_live(pid, area, None) {
+                let painted = painted.map_err(CdpError::server)?;
+                let token = self.renders.token();
+                let deliver = self.renders.deliver(self.thread.handle());
+                let job = Job::RasterCapture {
+                    painted,
+                    format,
+                    backend: Backend::Cpu,
+                    out,
+                    done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+                };
+                self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+                let wait = CaptureWait { id, session, started, snapshot_ms: 0.0, stream: false };
+                self.renders.captures.insert(token, wait);
+                return Ok(());
+            }
+        }
         let snapshot = self.snapshot(pid, None)?;
         let snapshot_ms = ms(started.elapsed());
         let fetcher = self.fetcher(pid);
@@ -1104,6 +1163,35 @@ impl EngineHost {
         format: ImageFormat,
         unless: Option<u64>,
     ) -> CdpResult<(u64, FrameView)> {
+        if let Some(page) = self.thread.browser.page(pid) {
+            if let Some(dom) = page.main_frame.page_dom.clone() {
+                let (vw, vh, dpr, scroll_x, scroll_y) = {
+                    let l = dom.layout();
+                    let v = l.viewport();
+                    (v.width, v.height, v.device_scale_factor.clamp(0.1, 16.0), l.scroll_x() as f64, l.scroll_y() as f64)
+                };
+                let (width, height) = (f64::from(vw.max(1)), f64::from(vh.max(1)));
+                let scale = [max.0.map(|m| f64::from(m) / (width * dpr)), max.1.map(|m| f64::from(m) / (height * dpr))]
+                    .into_iter()
+                    .flatten()
+                    .fold(1.0, f64::min);
+                let area = if scale < 1.0 {
+                    Area::Clip { x: scroll_x, y: scroll_y, width, height, scale, beyond_viewport: false }
+                } else {
+                    Area::Viewport
+                };
+                if let Some(painted) = self.try_paint_live(pid, area, None) {
+                    let painted = painted.map_err(CdpError::server)?;
+                    let view = FrameView { width: vw, height: vh, scroll_x, scroll_y };
+                    let token = self.renders.token();
+                    let deliver = self.renders.deliver(self.thread.handle());
+                    let done = Box::new(move |r| deliver(Finished::Frame(token, r)));
+                    let job = Job::RasterFrame { painted, format, unless, done };
+                    self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+                    return Ok((token, view));
+                }
+            }
+        }
         let snapshot = self.snapshot(pid, None)?;
         let view = FrameView {
             width: snapshot.width,
@@ -1470,6 +1558,22 @@ impl EngineHost {
             }
         };
         let t = Instant::now();
+        if let Some(painted) = self.try_paint_live(pid, area, element) {
+            let painted = painted.map_err(CdpError::server)?;
+            let token = self.renders.token();
+            let deliver = self.renders.deliver(self.thread.handle());
+            let job = Job::RasterMatch {
+                painted,
+                baseline,
+                opts,
+                done: Box::new(move |r| deliver(Finished::Match(token, r))),
+            };
+            self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+            let settled: RenderSettlement = std::rc::Rc::default();
+            let wait = MatchWait { name: spec.name.clone(), settled: settled.clone(), started, snapshot_ms: 0.0 };
+            self.renders.matches.insert(token, wait);
+            return Ok(settled);
+        }
         let mut snapshot = self.snapshot(pid, element)?;
         if spec.settle_animations {
             // A screenshot assertion compares stable pixels: no animation mid-flight.

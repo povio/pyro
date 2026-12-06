@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     compare, decode_png, diff_image, encode_jpeg, encode_png, encode_rgb24, encode_yuv420p, Area, Backend, Fetcher,
-    Renderer, RgbaImage, Snapshot, Timings,
+    Painted, Renderer, RgbaImage, Snapshot, Timings,
 };
 
 /// A baseline, cached per name on the connection. The PNG is decoded on the
@@ -196,6 +196,28 @@ pub enum Job {
     },
     /// Writes pages painted elsewhere ([`crate::Renderer::paint_pdf_page`]).
     PdfWrite { paint: Box<crate::PdfPaint>, done: Box<dyn FnOnce(Result<crate::PdfOutput, String>) + Send> },
+    /// Rasterizes and encodes a scene already painted on the browser thread's single document.
+    RasterCapture {
+        painted: Painted,
+        format: ImageFormat,
+        backend: Backend,
+        out: Option<PathBuf>,
+        done: Box<dyn FnOnce(Result<Captured, String>) + Send>,
+    },
+    /// Rasterizes and encodes a screencast frame already painted on the browser thread.
+    RasterFrame {
+        painted: Painted,
+        format: ImageFormat,
+        unless: Option<u64>,
+        done: Box<dyn FnOnce(Result<Option<Captured>, String>) + Send>,
+    },
+    /// Rasterizes and compares a screenshot assertion already painted on the browser thread.
+    RasterMatch {
+        painted: Painted,
+        baseline: Option<Arc<Baseline>>,
+        opts: MatchOptions,
+        done: Box<dyn FnOnce(Result<MatchOutcome, String>) + Send>,
+    },
     /// Drops a page's persistent document ([`crate::Live`]).
     Forget { page: u64 },
 }
@@ -293,6 +315,25 @@ fn run(r: &mut Renderer, job: Job) {
             let out = catch_unwind(AssertUnwindSafe(|| r.write_pdf(*paint).map_err(|e| e.to_string())))
                 .unwrap_or_else(|_| Err("the PDF writer panicked".into()));
             done(out);
+        }
+        Job::RasterCapture { painted, format, backend, out, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                raster_capture(r, painted, format, backend, out.as_deref())
+            }))
+            .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
+        }
+        Job::RasterFrame { painted, format, unless, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| raster_frame(r, painted, format, unless)))
+                .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
+        }
+        Job::RasterMatch { painted, baseline, opts, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                raster_match_baseline(r, painted, baseline.as_deref(), opts)
+            }))
+            .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
         }
         Job::Forget { page } => r.forget(page),
     }
@@ -465,6 +506,118 @@ pub fn frame(
     }
     timings.encode = t.elapsed();
     Ok(Some(Captured { size: bytes.len(), bytes, width, height, scene_hash, timings }))
+}
+
+pub fn raster_capture(
+    r: &mut Renderer,
+    painted: Painted,
+    format: ImageFormat,
+    backend: Backend,
+    out: Option<&Path>,
+) -> Result<Captured, String> {
+    let cpu = process_cpu();
+    let scene_hash = painted.hash;
+    let (image, mut timings) = r.raster(painted, backend);
+    let (width, height) = (image.width, image.height);
+    let t = Instant::now();
+    let (mut bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
+    timings.encode = t.elapsed();
+    let size = bytes.len();
+    if let Some(path) = out {
+        let t = Instant::now();
+        append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        timings.write = t.elapsed();
+        bytes = Vec::new();
+    }
+    timings.cpu = process_cpu().saturating_sub(cpu);
+    Ok(Captured { bytes, size, width, height, scene_hash, timings })
+}
+
+pub fn raster_frame(
+    r: &mut Renderer,
+    painted: Painted,
+    format: ImageFormat,
+    unless: Option<u64>,
+) -> Result<Option<Captured>, String> {
+    let scene_hash = painted.hash;
+    if unless == Some(scene_hash) {
+        return Ok(None);
+    }
+    let (image, mut timings) = r.raster(painted, Backend::Cpu);
+    let (width, height) = (image.width, image.height);
+    let t = Instant::now();
+    let (bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
+    timings.encode = t.elapsed();
+    Ok(Some(Captured { size: bytes.len(), bytes, width, height, scene_hash, timings }))
+}
+
+pub fn raster_match_baseline(
+    r: &mut Renderer,
+    painted: Painted,
+    baseline: Option<&Baseline>,
+    opts: MatchOptions,
+) -> Result<MatchOutcome, String> {
+    let (scene_hash, width, height) = (painted.hash, painted.width, painted.height);
+    let outcome = |pass, hash_hit, diff_pixels, timings| MatchOutcome {
+        pass,
+        hash_hit,
+        recorded: false,
+        diff_pixels,
+        scene_hash,
+        width,
+        height,
+        timings,
+        actual: None,
+        diff: None,
+    };
+    if let Some(b) = baseline {
+        if opts.backend == Backend::Cpu && b.scene_hash() == Some(scene_hash) {
+            return Ok(outcome(true, true, 0, painted.timings));
+        }
+    }
+    let (image, mut timings) = r.raster(painted, opts.backend);
+    let Some(b) = baseline else {
+        let t = Instant::now();
+        let actual = encode_png(&image);
+        timings.encode = t.elapsed();
+        r.recycle_rgba(image.data);
+        let mut o = outcome(true, false, 0, timings);
+        o.recorded = true;
+        o.actual = Some(actual);
+        return Ok(o);
+    };
+    let t = Instant::now();
+    let expected = b.image()?;
+    timings.decode = t.elapsed();
+    let t = Instant::now();
+    let allowed = opts.allowed(width, height);
+    let cmp = compare(&image, expected, opts.tolerance, Some(allowed));
+    timings.compare = t.elapsed();
+    let pass = cmp.diff_pixels <= allowed;
+    if cmp.equal && opts.backend == Backend::Cpu {
+        b.scene_hash.store(scene_hash, Ordering::Release);
+    }
+    if pass {
+        r.recycle_rgba(image.data);
+        return Ok(outcome(true, false, cmp.diff_pixels, timings));
+    }
+    let t = Instant::now();
+    let full = compare(&image, expected, opts.tolerance, None);
+    let diff = diff_image(&image, expected, opts.tolerance);
+    timings.compare += t.elapsed();
+    let t = Instant::now();
+    let mut o = outcome(false, false, full.diff_pixels, timings);
+    o.actual = Some(encode_png(&image));
+    o.diff = Some(encode_png(&diff));
+    o.timings.encode = t.elapsed();
+    r.recycle_rgba(image.data);
+    Ok(o)
 }
 
 pub fn match_baseline(

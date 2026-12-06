@@ -345,6 +345,17 @@ pub(crate) fn sync_for_pdf(page_dom: &pyro_webapi::PageDom) -> Option<()> {
     page_dom.layout().synced_geometry_source(&dom).map(|_| ())
 }
 
+/// Paints the page document's live Blitz document on this thread into a `Send`
+/// display list so `RenderWorker` only rasterizes and encodes it.
+pub(crate) fn paint_page(
+    page_dom: &pyro_webapi::PageDom,
+    area: pyro_render::Area,
+    background: Option<[u8; 4]>,
+    clip: Option<u64>,
+) -> Option<Result<pyro_render::Painted, String>> {
+    pyro_layout::paint_page(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip)
+}
+
 /// The PDF pages of the page document's Blitz document, painted on this
 /// thread; the render thread writes them.
 pub(crate) fn paint_pdf(

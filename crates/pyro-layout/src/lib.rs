@@ -1770,6 +1770,35 @@ pub fn print_pdf(
     })
 }
 
+/// Paints `dom`'s already-synced live Blitz document directly into a `Send`
+/// [`pyro_render::Painted`] display list on the browser thread so `RenderWorker`
+/// only rasterizes and encodes it without maintaining a duplicate `BaseDocument`.
+pub fn paint_page(
+    dom: &Dom,
+    layout: &Layout,
+    area: pyro_render::Area,
+    background: Option<[u8; 4]>,
+    clip: Option<u64>,
+) -> Option<Result<pyro_render::Painted, String>> {
+    let source = layout.synced_geometry_source(dom)?;
+    let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
+    let v = layout.viewport();
+    let (scroll_x, scroll_y) = (layout.scroll_x() as f64, layout.scroll_y() as f64);
+    let opts = pyro_render::LivePaintOptions {
+        width: v.width,
+        height: v.height,
+        dpr: v.device_scale_factor,
+        scroll_x,
+        scroll_y,
+        background,
+        clip,
+    };
+    RENDERER.with(|r| {
+        let mut r = r.try_borrow_mut().ok()?;
+        Some(r.as_mut()?.paint_live_page(page, area, &opts).map_err(|e| e.to_string()))
+    })
+}
+
 /// [`print_pdf`] up to the PDF writing ([`pyro_render::Renderer::write_pdf`],
 /// which another thread can do).
 pub fn paint_pdf(
