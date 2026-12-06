@@ -776,11 +776,17 @@ fn delete_range_with_merging(
             }
         }
         // Remove everything strictly between the two points.
+        let mut emptied_parents = Vec::new();
         for n in between {
             if let Ok(Some(p)) = dom.parent(n) {
-                if dom.is_connected(n).unwrap_or(false) {
-                    let _ = dom.remove_child(p, n);
+                if dom.is_connected(n).unwrap_or(false) && dom.remove_child(p, n).is_ok() {
+                    emptied_parents.push(p);
                 }
+            }
+        }
+        for p in emptied_parents {
+            if p != end_block || !merge_blocks {
+                prune_empty_ancestors(dom, host, start_block, p);
             }
         }
         if merge_blocks && start_block != end_block && dom.is_connected(end_block).unwrap_or(false) {
@@ -810,8 +816,12 @@ fn delete_range_with_merging(
                 }
                 if let Ok(Some(p)) = dom.parent(end_block) {
                     let _ = dom.remove_child(p, end_block);
+                    prune_empty_ancestors(dom, host, start_block, p);
                 }
             }
+        }
+        if !merge_blocks && start_block != end_block && dom.is_connected(end_block).unwrap_or(false) {
+            prune_empty_ancestors(dom, host, start_block, end_block);
         }
     }
     if placeholder {
@@ -1340,18 +1350,31 @@ fn adjacent_list_boundary(dom: &Dom, host: NodeId, from: Point, to: Point) -> Op
     [a, b].into_iter().all(|n| n != host && matches!(local(dom, n).as_str(), "dl" | "ul" | "ol")).then_some(b)
 }
 
-fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, start: Point, from: Point, to: Point) -> Point {
+fn prune_empty_ancestors(dom: &mut Dom, host: NodeId, keep_block: NodeId, mut cur: NodeId) {
+    let protected = |dom: &Dom, n: NodeId| matches!(local(dom, n).as_str(), "body" | "head" | "html" | "td" | "th");
+    while cur != host
+        && cur != keep_block
+        && !protected(dom, cur)
+        && !dom.contains(cur, keep_block).unwrap_or(false)
+        && dom.child_count(cur).ok() == Some(0)
+    {
+        let Ok(Some(gp)) = dom.parent(cur) else { break };
+        let _ = dom.remove_child(gp, cur);
+        cur = gp;
+    }
+}
+
+fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, _start: Point, from: Point, to: Point) -> Point {
     let _ = dom.replace_data(from.0, from.1, to.1 - from.1, "");
     let block = block_of(dom, from.0, host);
-    // When deleting across a boundary into an adjacent inline element emptied its sole text node
-    // (e.g. `a[]<span style="white-space:pre;"> </span>b`), prune the empty text node and any
-    // now-empty inline wrappers up to `block`.
-    if from.0 != start.0 && len(dom, from.0) == 0 {
+    // Prune an emptied text node and any now-empty inline wrappers up to `block`
+    // (e.g. `<p>a<span>b[]</span>c</p>` or `a[]<span style="white-space:pre;"> </span>b`).
+    if len(dom, from.0) == 0 {
         if let Ok(Some(parent)) = dom.parent(from.0) {
             if parent != host && parent != block && !is_block(dom, parent) {
+                let mut fallback = (parent, dom.index_in_parent(from.0).unwrap_or(0));
                 let _ = dom.remove_child(parent, from.0);
                 let mut cur = parent;
-                let mut fallback = (parent, 0u32);
                 while cur != host && cur != block && !is_block(dom, cur) && dom.child_count(cur).ok() == Some(0) {
                     let Ok(Some(gp)) = dom.parent(cur) else { break };
                     let idx = dom.index_in_parent(cur).unwrap_or(0);
@@ -1508,7 +1531,11 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
     }
     // An empty following paragraph contributes no line content.
     if placeholder_block(dom, second) || dom.child_count(second).ok() == Some(0) {
+        let second_parent = dom.parent(second).ok()?;
         dom.remove_node(second).ok()?;
+        if let Some(p) = second_parent {
+            prune_empty_ancestors(dom, host, first, p);
+        }
         whitespace::after_join(page, dom, host, from);
         return Some(from);
     }
@@ -1578,7 +1605,11 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                     let _ = dom.remove_node(ws);
                 }
             }
+            let second_parent = dom.parent(second).ok()?;
             dom.remove_node(second).ok()?;
+            if let Some(p) = second_parent {
+                prune_empty_ancestors(dom, host, first, p);
+            }
         } else if stopped_hidden {
             if let Ok(Some(ws)) = dom.next_sibling(first) {
                 if is_text(dom, ws)

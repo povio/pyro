@@ -122,6 +122,7 @@ impl Format {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TypingValues {
     range: (Point, Point),
     values: Vec<Format>,
@@ -183,6 +184,23 @@ pub(super) fn reselect(page: &Rc<PageDom>, original: (Point, Point), points: [Po
         pending.range = range;
         page.typing_values.replace(Some(pending));
     }
+}
+
+pub(crate) fn peek_matching(page: &PageDom) -> Option<TypingValues> {
+    let range = editing::selection_range(page)?;
+    page.typing_values.borrow().as_ref().filter(|v| v.range == range).cloned()
+}
+
+pub(crate) fn restore_collapsed(page: &PageDom, mut pending: TypingValues) {
+    let Some((start, end)) = editing::selection_range(page) else { return };
+    if start != end {
+        return;
+    }
+    if page.typing_values.borrow().as_ref().is_some_and(|v| v.range == (start, end)) {
+        return;
+    }
+    pending.range = (start, end);
+    page.typing_values.replace(Some(pending));
 }
 
 /// Fully selected text may lose its formatting element on Enter. Preserve
