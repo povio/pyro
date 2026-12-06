@@ -141,6 +141,7 @@
     whiteBalanceMode: STR, exposureMode: STR, focusMode: STR, pointsOfInterest: ANY,
     exposureCompensation: NUM, exposureTime: NUM, colorTemperature: NUM, iso: NUM, brightness: NUM,
     contrast: NUM, saturation: NUM, sharpness: NUM, focusDistance: NUM, pan: NUM, tilt: NUM, zoom: NUM, torch: BOOL,
+    backgroundBlur: BOOL, backgroundSegmentationMask: BOOL, eyeGazeCorrection: BOOL, faceFraming: BOOL,
   };
   const AUDIO_PROPS = {
     sampleRate: ULONG, sampleSize: ULONG, echoCancellation: BOOLSTR, autoGainControl: BOOL, noiseSuppression: BOOL,
@@ -158,6 +159,7 @@
     'deviceId', 'groupId', 'whiteBalanceMode', 'exposureMode', 'focusMode', 'pointsOfInterest',
     'exposureCompensation', 'exposureTime', 'colorTemperature', 'iso', 'brightness', 'contrast', 'saturation',
     'sharpness', 'focusDistance', 'pan', 'tilt', 'zoom', 'torch',
+    'backgroundBlur', 'backgroundSegmentationMask', 'eyeGazeCorrection', 'faceFraming',
     // Screen Capture's partial MediaTrackSupportedConstraints.
     'displaySurface', 'logicalSurface', 'cursor', 'restrictOwnAudio', 'suppressLocalAudioPlayback',
   ];
@@ -356,6 +358,10 @@
     resizeMode: ['none', 'crop-and-scale'],
     deviceId: deviceId(d),
     groupId: groupId(d),
+    backgroundBlur: [false, true],
+    backgroundSegmentationMask: [false, true],
+    eyeGazeCorrection: [false, true],
+    faceFraming: [false, true],
   });
   const audioCapabilities = (d) => ({
     sampleRate: { min: AUDIO_RATE, max: AUDIO_RATE },
@@ -370,7 +376,10 @@
     groupId: groupId(d),
   });
   // Properties a device does not have at all: a hard constraint on them cannot be met.
-  const VIDEO_CAP_NAMES = ['width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'resizeMode', 'deviceId', 'groupId'];
+  const VIDEO_CAP_NAMES = [
+    'width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'resizeMode', 'deviceId', 'groupId',
+    'backgroundBlur', 'backgroundSegmentationMask', 'eyeGazeCorrection', 'faceFraming',
+  ];
   const AUDIO_CAP_NAMES = ['sampleRate', 'sampleSize', 'echoCancellation', 'autoGainControl', 'noiseSuppression', 'voiceIsolation', 'latency', 'channelCount', 'deviceId', 'groupId'];
   // The numeric part of a video candidate (device, native format, resize mode) against a parsed set.
   const evalVideo = (cand, set) => {
@@ -435,7 +444,19 @@
       frameRate = v;
       fit += distance(v, fr.ideal);
     }
-    return { w, h, frameRate, fit };
+    const ext = {};
+    for (const name of ['backgroundBlur', 'backgroundSegmentationMask', 'eyeGazeCorrection', 'faceFraming']) {
+      const c = set[name];
+      if (c) {
+        const v = pickBool(c, [false, true], false);
+        if (v === null) return { fail: name };
+        ext[name] = v;
+        if (c.ideal !== undefined && c.ideal !== v) fit += 1;
+      } else {
+        ext[name] = false;
+      }
+    }
+    return { w, h, frameRate, fit, ext };
   };
   const evalAudio = (cand, set) => {
     const d = cand.device;
@@ -552,7 +573,7 @@
     const { cand, r } = best;
     return { cand, r };
   };
-  const videoSettingsOf = (cand, r) => ({
+  const videoSettingsOf = (cand, r) => O.assign({
     deviceId: deviceId(cand.device),
     groupId: groupId(cand.device),
     width: r.w,
@@ -561,7 +582,7 @@
     frameRate: r.frameRate,
     facingMode: cand.device.facing,
     resizeMode: cand.mode,
-  });
+  }, r.ext || { backgroundBlur: false, backgroundSegmentationMask: false, eyeGazeCorrection: false, faceFraming: false });
   const audioSettingsOf = (cand, r) => O.assign({ deviceId: deviceId(cand.device), groupId: groupId(cand.device) }, r.settings);
   const videoCandidates = (devs) => {
     const out = [];
@@ -605,13 +626,39 @@
     else resumeStats(st);
     fire(st.object, new EventC(muted ? 'mute' : 'unmute'));
   };
+  const subscribeTrack = (st) => {
+    const source = st.source;
+    if (!source.sharedId || st.subId || st.readyState !== 'live') return;
+    st.subId = native.subscribeSource(source.sharedId, (ev) => {
+      if (ev === null) endTrack(st, false);
+      else setMuted(st, !!ev);
+    }, true);
+  };
+  const unsubscribeTrack = (st) => {
+    if (st.subId && st.source.sharedId) {
+      const subId = st.subId;
+      st.subId = 0;
+      native.unsubscribeSource(st.source.sharedId, subId, true);
+    }
+  };
+  const ensureSharedSource = (source, st) => {
+    if (source.sharedId) return source.sharedId;
+    const w = (st && st.settings && st.settings.width) || 640;
+    const h = (st && st.settings && st.settings.height) || 480;
+    const muted = !!(source.muted || (st && st.muted));
+    const ended = source.tracks.size === 0 && st && st.readyState === 'ended';
+    source.sharedId = native.createSharedSource(w, h, muted, ended);
+    for (const tr of source.tracks) subscribeTrack(tr);
+    return source.sharedId;
+  };
   const endTrack = (st, byUser) => {
     if (st.readyState === 'ended') return;
     flushStats(st);
     st.readyState = 'ended';
     const source = st.source;
     source.tracks.delete(st);
-    if (source.tracks.size === 0 && typeof source.stop === 'function') source.stop();
+    unsubscribeTrack(st);
+    if (!source.sharedId && source.tracks.size === 0 && typeof source.stop === 'function') source.stop();
     if (!byUser) fire(st.object, new EventC('ended'));
     // Processors reading the track close their streams.
     if (st.watchers) for (const f of st.watchers.splice(0)) f();
@@ -840,12 +887,14 @@
       enabled: init.enabled !== undefined ? init.enabled : true, muted: !!init.muted,
       readyState: 'live', source, constraints: init.constraints || {}, settings: init.settings || source.settings(),
       contentHint: init.contentHint || '', statsObject: null, activeMs: 0, since: null, extra: init.extra,
+      detached: false, subId: 0,
     };
     tracks.set(t, st);
     if (init.ended) {
       st.readyState = 'ended';
     } else {
       source.tracks.add(st);
+      if (source.sharedId) subscribeTrack(st);
       resumeStats(st);
     }
     return t;
@@ -1975,6 +2024,69 @@
   }
   idl(MediaStreamTrackGenerator, 'MediaStreamTrackGenerator');
 
+  const videoTrackGenerators = new WeakMap();
+  class VideoTrackGenerator {
+    constructor() {
+      const source = generatorSource('video');
+      source.muted = false;
+      const track = createTrack(MediaStreamTrack, 'video', source, {});
+      const st = tracks.get(track);
+      const writable = new WritableStream({
+        async write(chunk) {
+          const Want = globalThis.VideoFrame;
+          if (!isObj(chunk) || typeof Want !== 'function' || !(chunk instanceof Want)) {
+            throw new TypeErrorC('The chunk is not a VideoFrame.');
+          }
+          try {
+            if (st.readyState !== 'live' && !source.sharedId) return;
+            let bitmap;
+            try {
+              bitmap = await createImageBitmap(chunk);
+            } catch (e) {
+              const canvas = new OffscreenCanvas(MathC.max(1, chunk.displayWidth), MathC.max(1, chunk.displayHeight));
+              canvas.getContext('2d').drawImage(chunk, 0, 0);
+              bitmap = canvas.transferToImageBitmap();
+            }
+            const log = source.log;
+            log.push({ seq: ++source.seq, bitmap });
+            while (log.length > FRAME_LOG) log.shift().bitmap.close();
+            st.settings = { width: bitmap.width, height: bitmap.height, aspectRatio: bitmap.height ? bitmap.width / bitmap.height : 0 };
+            if (source.sharedId) native.setSourceSize(source.sharedId, bitmap.width, bitmap.height);
+          } finally {
+            chunk.close();
+          }
+        },
+      });
+      videoTrackGenerators.set(this, { source, track, st, writable, muted: false });
+    }
+    get writable() {
+      const g = videoTrackGenerators.get(this);
+      if (!g) throw invocation('writable', 'VideoTrackGenerator');
+      return g.writable;
+    }
+    get track() {
+      const g = videoTrackGenerators.get(this);
+      if (!g) throw invocation('track', 'VideoTrackGenerator');
+      return g.track;
+    }
+    get muted() {
+      const g = videoTrackGenerators.get(this);
+      if (!g) throw invocation('muted', 'VideoTrackGenerator');
+      return g.muted;
+    }
+    set muted(v) {
+      const g = videoTrackGenerators.get(this);
+      if (!g) throw invocation('muted', 'VideoTrackGenerator');
+      const next = !!v;
+      if (g.muted === next) return;
+      g.muted = next;
+      g.source.muted = next;
+      if (g.source.sharedId) native.setSourceMuted(g.source.sharedId, next);
+      for (const tr of g.source.tracks) setMuted(tr, next);
+    }
+  }
+  idl(VideoTrackGenerator, 'VideoTrackGenerator');
+
   // ---- ImageCapture ---------------------------------------------------------------------------
   const captures = new WeakMap();
   const capturerOf = (c, what) => {
@@ -2187,6 +2299,90 @@
     return [audio, video, w, h];
   };
 
+  const sharedSourceOf = (kind, label, settingsObj, capsObj, sharedId, initW, initH, isDevice, isDisplay, muted) => {
+    let w = initW || settingsObj.width || 640;
+    let h = initH || settingsObj.height || 480;
+    const source = {
+      kind, label, tracks: new Set(), sharedId, muted: !!muted,
+      device: isDevice ? { kind: kind === 'video' ? 'videoinput' : 'audioinput', label } : undefined,
+      display: isDisplay,
+      frameRate: settingsObj.frameRate || NATIVE_FPS,
+      sampleRate: settingsObj.sampleRate || AUDIO_RATE,
+      capabilities: () => O.assign({}, capsObj),
+      settings: () => O.assign({}, settingsObj),
+    };
+    if (kind === 'video') {
+      source.pullFrame = (s) => {
+        const fw = (s && s.width) || w;
+        const fh = (s && s.height) || h;
+        const c = new OffscreenCanvas(MathC.max(1, fw), MathC.max(1, fh));
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#204060';
+        ctx.fillRect(0, 0, c.width, c.height);
+        return resolve(c.transferToImageBitmap());
+      };
+    } else {
+      let pos = 0;
+      source.cursor = () => ({ pos });
+      source.pullAudio = (count) => {
+        const channels = settingsObj.channelCount || 1;
+        const data = new Float32Array(count);
+        pos += count;
+        const out = [];
+        for (let c = 0; c < channels; c++) out.push(c === 0 ? data : data.slice());
+        return out;
+      };
+    }
+    return source;
+  };
+  const exportTrack = (value, mode) => {
+    if (!isTrack(value)) return null;
+    const st = tracks.get(value);
+    if (st.detached) throw new DOMExceptionC('MediaStreamTrack is already detached.', 'DataCloneError');
+    if (mode === 'probe') return true;
+    if (mode === 'detach') {
+      st.detached = true;
+      flushStats(st);
+      st.readyState = 'ended';
+      st.source.tracks.delete(st);
+      unsubscribeTrack(st);
+      if (st.watchers) for (const f of st.watchers.splice(0)) f();
+      return true;
+    }
+    const sharedId = ensureSharedSource(st.source, st);
+    const meta = JSON.stringify({
+      id: st.id,
+      kind: st.kind,
+      label: st.label,
+      enabled: st.enabled,
+      muted: st.muted,
+      readyState: st.readyState,
+      contentHint: st.contentHint,
+      constraints: st.constraints,
+      settings: st.settings,
+      capabilities: st.source.capabilities(),
+      isDevice: !!st.source.device,
+      isDisplay: !!st.source.display,
+    });
+    return [meta, sharedId, st.readyState === 'live'];
+  };
+  const importTrack = (metaJson, sharedId, sourceMuted, sourceEnded, w, h) => {
+    const m = JSON.parse(metaJson);
+    const ended = m.readyState === 'ended' || !!sourceEnded;
+    const muted = ended ? m.muted : (m.muted || !!sourceMuted);
+    const source = sharedSourceOf(m.kind, m.label, m.settings, m.capabilities, sharedId, w, h, m.isDevice, m.isDisplay, sourceMuted);
+    return createTrack(MediaStreamTrack, m.kind, source, {
+      id: m.id,
+      label: m.label,
+      enabled: m.enabled,
+      muted,
+      ended,
+      constraints: m.constraints,
+      settings: m.settings,
+      contentHint: m.contentHint,
+    });
+  };
+
   return {
     // For rtc_peer_connection.js (first in the list so that other lanes' additions at the end do not touch it):
     // remote tracks and streams are made and changed by the user agent.
@@ -2198,7 +2394,8 @@
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
     CaptureController, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
-    MediaStreamTrackProcessor, MediaStreamTrackGenerator,
+    MediaStreamTrackProcessor, MediaStreamTrackGenerator, VideoTrackGenerator,
+    exportTrack, importTrack,
     captureCanvas, captureElement, getUserMedia, enumerate, supportedConstraints, streamInfo, attachElement,
     makeTrack, trackSource, outputDeviceIds, mediaSinkId, mediaSetSinkId,
   };

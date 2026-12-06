@@ -4,12 +4,17 @@
 //! `navigator.mediaDevices` (media_devices.js) reaches `getUserMedia` and the device list through
 //! [`stream_helper`]. The fake devices are the embedder's explicit option (`media_devices.rs`).
 
-use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Persistent, Scope, Value, WeakRealm};
 
 use crate::lazy_module::{lazy_globals, LazyModule};
-use crate::page::PageDom;
+use crate::page::{AgentCluster, PageDom, RemotePoster};
 use crate::window::WindowHost;
-use std::rc::Rc;
 
 pub(crate) static MODULE: LazyModule = LazyModule {
     key: "lpMediaStream",
@@ -40,6 +45,349 @@ where
         "MediaStreamTrackProcessor",
         "MediaStreamTrackGenerator",
     );
+}
+
+pub(crate) fn define_worker_globals<W: JsClass>(def: &mut ClassDef<W>)
+where
+    W::Data: WindowHost,
+{
+    lazy_globals!(
+        def,
+        MODULE,
+        "MediaStream",
+        "MediaStreamTrack",
+        "MediaStreamTrackEvent",
+        "OverconstrainedError",
+        "MediaStreamTrackVideoStats",
+        "MediaStreamTrackAudioStats",
+        "MediaStreamTrackProcessor",
+        "MediaStreamTrackGenerator",
+        "VideoTrackGenerator",
+    );
+}
+
+#[derive(Clone, Copy)]
+enum SourceEvent {
+    Muted(bool),
+    Ended,
+}
+
+struct WatcherEntry {
+    sub_id: u64,
+    poster: Option<RemotePoster>,
+}
+
+struct SharedSourceInner {
+    muted: bool,
+    ended: bool,
+    live_count: usize,
+    watchers: Vec<WatcherEntry>,
+}
+
+pub(crate) struct SharedTrackSource {
+    pub(crate) id: u64,
+    owner_page_id: u64,
+    width: AtomicU32,
+    height: AtomicU32,
+    inner: Mutex<SharedSourceInner>,
+}
+
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SUB_ID: AtomicU64 = AtomicU64::new(1);
+static SHARED_SOURCES: LazyLock<Mutex<HashMap<u64, Arc<SharedTrackSource>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct LocalWatcher {
+    sub_id: u64,
+    page_id: u64,
+    source: Arc<SharedTrackSource>,
+    realm: WeakRealm,
+    callback: Persistent,
+    counted: bool,
+}
+
+thread_local! {
+    static LOCAL_WATCHERS: RefCell<Vec<LocalWatcher>> = const { RefCell::new(Vec::new()) };
+}
+
+impl SharedTrackSource {
+    fn create(owner_page_id: u64, width: u32, height: u32, muted: bool, ended: bool) -> Arc<Self> {
+        let id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        let src = Arc::new(Self {
+            id,
+            owner_page_id,
+            width: AtomicU32::new(width),
+            height: AtomicU32::new(height),
+            inner: Mutex::new(SharedSourceInner {
+                muted,
+                ended,
+                live_count: 0,
+                watchers: Vec::new(),
+            }),
+        });
+        SHARED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).insert(id, src.clone());
+        src
+    }
+
+    fn get(id: u64) -> Option<Arc<Self>> {
+        SHARED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+    }
+
+    fn inc_live(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.ended {
+            g.live_count += 1;
+        }
+    }
+
+    fn dec_live(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.live_count > 0 {
+            g.live_count -= 1;
+        }
+        if g.live_count == 0 && !g.ended && g.watchers.is_empty() {
+            drop(g);
+            SHARED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+
+    fn broadcast(&self, event: SourceEvent) {
+        let targets: Vec<(u64, Option<RemotePoster>)> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match event {
+                SourceEvent::Muted(m) => {
+                    if g.muted == m || g.ended {
+                        return;
+                    }
+                    g.muted = m;
+                }
+                SourceEvent::Ended => {
+                    if g.ended {
+                        return;
+                    }
+                    g.ended = true;
+                }
+            }
+            g.watchers.iter().map(|w| (w.sub_id, w.poster.clone())).collect()
+        };
+        for (sub_id, poster) in targets {
+            let source_id = self.id;
+            if let Some(poster) = poster {
+                poster(Box::new(move || deliver_local_event(source_id, sub_id, event)));
+            } else {
+                deliver_local_event(source_id, sub_id, event);
+            }
+        }
+    }
+
+    fn remove_watcher(&self, sub_id: u64) {
+        let empty = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.watchers.retain(|w| w.sub_id != sub_id);
+            g.watchers.is_empty() && g.live_count == 0
+        };
+        if empty {
+            SHARED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+}
+
+fn deliver_local_event(source_id: u64, sub_id: u64, event: SourceEvent) {
+    let target = LOCAL_WATCHERS.with(|list| {
+        let list = list.borrow();
+        list.iter()
+            .find(|w| w.sub_id == sub_id && w.source.id == source_id)
+            .map(|w| (w.realm.clone(), w.callback.clone()))
+    });
+    let Some((weak_realm, cb)) = target else { return };
+    let Some(realm) = weak_realm.upgrade() else { return };
+    let Ok(s) = realm.scope() else { return };
+    let Some(f) = cb.get(&s).as_object() else { return };
+    let arg = match event {
+        SourceEvent::Muted(m) => s.boolean(m),
+        SourceEvent::Ended => s.null(),
+    };
+    if let Err(e) = f.call(None, &[arg]) {
+        s.report_exception(&e);
+    }
+}
+
+pub(crate) fn release_document(page: &PageDom) {
+    let page_id = page.id();
+    let owned: Vec<Arc<SharedTrackSource>> = {
+        let map = SHARED_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().filter(|s| s.owner_page_id == page_id).cloned().collect()
+    };
+    for src in owned {
+        src.broadcast(SourceEvent::Ended);
+        SHARED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).remove(&src.id);
+    }
+    let removed: Vec<LocalWatcher> = LOCAL_WATCHERS.with(|list| {
+        let mut list = list.borrow_mut();
+        let mut keep = Vec::with_capacity(list.len());
+        let mut out = Vec::new();
+        for w in list.drain(..) {
+            if w.page_id == page_id {
+                out.push(w);
+            } else {
+                keep.push(w);
+            }
+        }
+        *list = keep;
+        out
+    });
+    for w in removed {
+        if w.counted {
+            w.source.dec_live();
+        }
+        w.source.remove_watcher(w.sub_id);
+    }
+}
+
+pub(crate) fn worker_gone() {
+    let removed: Vec<LocalWatcher> = LOCAL_WATCHERS.with(|list| list.borrow_mut().drain(..).collect());
+    for w in removed {
+        if w.counted {
+            w.source.dec_live();
+        }
+        w.source.remove_watcher(w.sub_id);
+    }
+}
+
+pub(crate) struct InFlightTrack {
+    source: Arc<SharedTrackSource>,
+    consumed: AtomicBool,
+    counted: bool,
+}
+
+impl Drop for InFlightTrack {
+    fn drop(&mut self) {
+        if self.counted && !self.consumed.load(Ordering::Acquire) {
+            self.source.dec_live();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TransferredTrack {
+    meta_json: String,
+    source: Arc<SharedTrackSource>,
+    cluster: AgentCluster,
+    in_flight: Option<Arc<InFlightTrack>>,
+}
+
+impl TransferredTrack {
+    pub(crate) fn readable_in(&self, page: &PageDom) -> bool {
+        self.cluster == page.agent_cluster()
+    }
+
+    pub(crate) fn wrap<'s>(&self, s: &Scope<'s>) -> JsResult<Value<'s>> {
+        let page = crate::target::page_of(s)?;
+        let (muted, ended, w, h) = {
+            let g = self.source.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.muted,
+                g.ended,
+                self.source.width.load(Ordering::Relaxed),
+                self.source.height.load(Ordering::Relaxed),
+            )
+        };
+        let res = MODULE.helper(
+            s,
+            &page,
+            "importTrack",
+            &[
+                s.string(&self.meta_json),
+                s.number(self.source.id as f64),
+                s.boolean(muted),
+                s.boolean(ended),
+                s.number(f64::from(w)),
+                s.number(f64::from(h)),
+            ],
+        )?;
+        if let Some(guard) = self.in_flight.as_ref() {
+            if guard.counted && !guard.consumed.swap(true, Ordering::AcqRel) {
+                self.source.dec_live();
+            }
+        }
+        Ok(res)
+    }
+}
+
+fn export_in_owner_realm<'s>(
+    s: &Scope<'s>,
+    value: Value<'s>,
+    mode: &str,
+) -> JsResult<Option<(Value<'s>, crate::page::AgentCluster)>> {
+    let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)) else {
+        return Ok(None);
+    };
+    let scope = realm.scope()?;
+    let page = crate::target::page_of(&scope)?;
+    let Some(module) = MODULE.existing(&scope, &page)? else {
+        return Ok(None);
+    };
+    let export = module.get_atom("exportTrack")?.as_object().ok_or(JsError::ContextDestroyed)?;
+    let result = export.call(None, &[scope.rehome(value), scope.string(mode)])?;
+    if result.is_nullish() {
+        return Ok(None);
+    }
+    Ok(Some((Persistent::new(&scope, result).get(s), page.agent_cluster())))
+}
+
+pub(crate) fn can_transfer_track(s: &Scope<'_>, value: Value<'_>) -> JsResult<bool> {
+    Ok(export_in_owner_realm(s, value, "probe")?.is_some())
+}
+
+pub(crate) fn detach_track(s: &Scope<'_>, value: Value<'_>) -> JsResult<bool> {
+    Ok(export_in_owner_realm(s, value, "detach")?.is_some())
+}
+
+fn export_track_inner(s: &Scope<'_>, value: Value<'_>, for_wire: bool) -> JsResult<Option<TransferredTrack>> {
+    let Some((parts, cluster)) = export_in_owner_realm(s, value, "export")? else {
+        return Ok(None);
+    };
+    let arr = parts.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed MediaStreamTrack"))?;
+    let meta_json = arr.get_index(0)?.to_string()?;
+    let source_id = arr.get_index(1)?.to_number()? as u64;
+    let live = arr.get_index(2)?.to_bool();
+    let source = SharedTrackSource::get(source_id)
+        .ok_or_else(|| JsError::dom("DataCloneError", "MediaStreamTrack source is unavailable"))?;
+    let in_flight = if for_wire && live {
+        source.inc_live();
+        Some(Arc::new(InFlightTrack {
+            source: source.clone(),
+            consumed: AtomicBool::new(false),
+            counted: true,
+        }))
+    } else if !for_wire && live {
+        // Same-VM clone holds live count until wrap() consumes it.
+        source.inc_live();
+        Some(Arc::new(InFlightTrack {
+            source: source.clone(),
+            consumed: AtomicBool::new(false),
+            counted: true,
+        }))
+    } else {
+        None
+    };
+    Ok(Some(TransferredTrack {
+        meta_json,
+        source,
+        cluster,
+        in_flight,
+    }))
+}
+
+pub(crate) fn export_track_wire(s: &Scope<'_>, value: Value<'_>) -> JsResult<Option<TransferredTrack>> {
+    export_track_inner(s, value, true)
+}
+
+pub(crate) fn clone_track<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Value<'s>>> {
+    let Some(transferred) = export_track_inner(s, value, false)? else {
+        return Ok(None);
+    };
+    transferred.wrap(s).map(Some)
 }
 
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
@@ -99,6 +447,109 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.boolean(had))
     })?;
     native.set_atom("consumeActivation", activation.value())?;
+    let create_shared_source = s.function("createSharedSource", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let w = a.get(0).to_number()? as u32;
+        let h = a.get(1).to_number()? as u32;
+        let muted = a.get(2).to_bool();
+        let ended = a.get(3).to_bool();
+        let src = SharedTrackSource::create(page.id(), w, h, muted, ended);
+        Ok(s.number(src.id as f64))
+    })?;
+    native.set_atom("createSharedSource", create_shared_source.value())?;
+    let set_source_muted = s.function("setSourceMuted", |s, _, a| {
+        let id = a.get(0).to_number()? as u64;
+        let muted = a.get(1).to_bool();
+        if let Some(src) = SharedTrackSource::get(id) {
+            src.broadcast(SourceEvent::Muted(muted));
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("setSourceMuted", set_source_muted.value())?;
+    let end_source = s.function("endSharedSource", |s, _, a| {
+        let id = a.get(0).to_number()? as u64;
+        if let Some(src) = SharedTrackSource::get(id) {
+            src.broadcast(SourceEvent::Ended);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("endSharedSource", end_source.value())?;
+    let set_source_size = s.function("setSourceSize", |s, _, a| {
+        let id = a.get(0).to_number()? as u64;
+        let w = a.get(1).to_number()? as u32;
+        let h = a.get(2).to_number()? as u32;
+        if let Some(src) = SharedTrackSource::get(id) {
+            src.width.store(w, Ordering::Relaxed);
+            src.height.store(h, Ordering::Relaxed);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("setSourceSize", set_source_size.value())?;
+    let source_live_delta = s.function("sourceLiveDelta", |s, _, a| {
+        let id = a.get(0).to_number()? as u64;
+        let delta = a.get(1).to_number()? as i32;
+        if let Some(src) = SharedTrackSource::get(id) {
+            if delta > 0 {
+                src.inc_live();
+            } else if delta < 0 {
+                src.dec_live();
+            }
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("sourceLiveDelta", source_live_delta.value())?;
+    let subscribe_source = s.function("subscribeSource", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let id = a.get(0).to_number()? as u64;
+        let cb = a.get(1);
+        let counted = a.get(2).to_bool();
+        let Some(src) = SharedTrackSource::get(id) else {
+            return Ok(s.number(0.0));
+        };
+        let sub_id = NEXT_SUB_ID.fetch_add(1, Ordering::Relaxed);
+        let poster = page.remote_poster();
+        {
+            let mut g = src.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if counted && !g.ended {
+                g.live_count += 1;
+            }
+            g.watchers.push(WatcherEntry {
+                sub_id,
+                poster,
+            });
+        }
+        LOCAL_WATCHERS.with(|list| {
+            list.borrow_mut().push(LocalWatcher {
+                sub_id,
+                page_id: page.id(),
+                source: src,
+                realm: s.realm().downgrade(),
+                callback: Persistent::new(s, cb),
+                counted,
+            });
+        });
+        Ok(s.number(sub_id as f64))
+    })?;
+    native.set_atom("subscribeSource", subscribe_source.value())?;
+    let unsubscribe_source = s.function("unsubscribeSource", |s, _, a| {
+        let id = a.get(0).to_number()? as u64;
+        let sub_id = a.get(1).to_number()? as u64;
+        let dec = a.get(2).to_bool();
+        let removed = LOCAL_WATCHERS.with(|list| {
+            let mut list = list.borrow_mut();
+            list.iter()
+                .position(|w| w.sub_id == sub_id && w.source.id == id)
+                .map(|idx| list.remove(idx))
+        });
+        if let Some(w) = removed {
+            if dec && w.counted {
+                w.source.dec_live();
+            }
+            w.source.remove_watcher(sub_id);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("unsubscribeSource", unsubscribe_source.value())?;
     Ok(native)
 }
 
