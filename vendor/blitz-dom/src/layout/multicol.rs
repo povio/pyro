@@ -426,6 +426,7 @@ struct Breaks {
     overlapping_starts: Vec<FlowContinuation>,
     overflow_parents: Vec<FlowContinuation>,
     definite_boxes: Vec<(crate::NodeId, f32, f32)>,
+    definite_expansions: Vec<(f32, f32, f32)>,
     column_flex_expandable: Vec<(crate::NodeId, f32, f32, f32)>,
     overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32, f32, bool)>,
@@ -609,7 +610,7 @@ impl Part<'_> {
         } else {
             self.end
         };
-        self.breaks.balance_range(self.start, to, count, limit)
+        self.breaks.balance_range(self.start, self.breaks.unexpanded_to(self.start, to), count, limit)
     }
 }
 
@@ -1069,9 +1070,19 @@ impl Breaks {
 
     /// The balanced column height: the least that fits the strip in `count` columns, keeping
     /// together what `strict` keeps where it can, no more than `limit`.
+    fn unexpanded_to(&self, from: f32, to: f32) -> f32 {
+        let extra = self
+            .definite_expansions
+            .iter()
+            .filter(|&&(origin, box_bottom, _)| origin >= from - EPSILON && box_bottom <= to + EPSILON)
+            .map(|&(_, _, exp)| exp)
+            .fold(0.0f32, f32::max);
+        (to - extra).max(from)
+    }
+
     fn balance(&self, count: usize, limit: Option<f32>) -> f32 {
         let to = if self.inflow_end > self.start + EPSILON { self.inflow_end } else { self.end };
-        self.balance_range(self.start, to, count, limit)
+        self.balance_range(self.start, self.unexpanded_to(self.start, to), count, limit)
     }
 
     /// pyro: [`Self::balance`] for the part `from..to` of the strip.
@@ -1144,7 +1155,28 @@ impl Breaks {
         }
         // The tallest column's content, not more.
         let run = self.fill_range_with_forced(from, to, height, MAX_COLUMNS, true);
-        let tallest = run.columns.iter().take(fits.max(1)).map(|&(a, b)| b - a).fold(0.0, f32::max);
+        let mut tallest = run.columns.iter().take(fits.max(1)).map(|&(a, b)| b - a).fold(0.0, f32::max);
+        // When a suppressed gap inside a definite-height box sits between balanced columns,
+        // keep the box's definite height distributed across the columns rather than shrinking it.
+        if !self.definite_boxes.is_empty() && run.columns.len() <= fits && run.violations == 0 && tallest < height - EPSILON {
+            let skipped_in_definite: f32 = run
+                .columns
+                .windows(2)
+                .filter_map(|w| {
+                    let (end, next) = (w[0].1, w[1].0);
+                    (next > end + EPSILON
+                        && self.definite_boxes.iter().any(|&(_, box_top, box_bottom)| {
+                            box_top <= end + EPSILON && next <= box_bottom + EPSILON
+                        }))
+                    .then_some(next - end)
+                })
+                .sum();
+            if skipped_in_definite > EPSILON {
+                let sum_content: f32 = run.columns.iter().map(|&(a, b)| b - a).sum();
+                let min_balanced = ((sum_content + skipped_in_definite) / run.columns.len().max(1) as f32).min(height);
+                tallest = tallest.max(min_balanced);
+            }
+        }
         // pyro: (when what is kept together still breaks, the columns stay as tall as balancing
         // stretched them: Chromium; WPT css-multicol `multicol-nested-020`)
         let capped = if tallest <= height + EPSILON { tallest } else { height };
@@ -1677,6 +1709,13 @@ impl LayoutPassState<'_> {
             let strip_end = (inline_root || !clamps_block_size).then(|| (strip.size.height - pb.bottom).max(content_top));
             let nested_in_multicol = self.nested_fragmentation.contains_key(&dom_id);
             let mut breaks = self.doc.multicol_breaks(dom_id, content_top, strip_end, fragments_nested, fragmentainer.is_some(), nested_in_multicol);
+            for &(id, origin, box_bottom) in &breaks.definite_boxes {
+                if let Some(&used) = self.column_space_used.get(&id)
+                    && used < -EPSILON
+                {
+                    breaks.definite_expansions.push((origin, box_bottom, -used));
+                }
+            }
             breaks.promote_tall_parallel_whole(fragmentainer);
             if !pushed_nested.is_empty() {
                 breaks.forced.extend(pushed_nested.values().copied().filter(|&y| y > breaks.start + EPSILON));
@@ -1893,9 +1932,13 @@ impl LayoutPassState<'_> {
                     continue;
                 }
             }
-            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_floats.is_empty() || !breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty() || !breaks.parallel_inline_items.is_empty() || !breaks.column_flex_expandable.is_empty()) {
+            let balance_definite_height = (space_frag.is_none() && balancing && spanning.is_none() && !breaks.definite_boxes.is_empty())
+                .then(|| breaks.balance(count, limit))
+                .filter(|&h| h >= 1.0);
+            if let Some(height) = space_frag.or(balance_definite_height) && pass <= 5 && self.nested_pass_budget > 0 && (space_frag.is_none() || !breaks.parallel_floats.is_empty() || !breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty() || !breaks.parallel_inline_items.is_empty() || !breaks.column_flex_expandable.is_empty()) {
                 let run = breaks.fill(height, MAX_COLUMNS);
                 let mut changed = false;
+                if space_frag.is_some() {
                 for &(id, parent_top, top, bottom, m_top, tall_ok) in &breaks.parallel_floats {
                     let index = run.columns.partition_point(|&(s, end)| {
                         end < top - EPSILON
@@ -1935,11 +1978,14 @@ impl LayoutPassState<'_> {
                         }
                     }
                 }
+                }
                 let mut parents = std::collections::BTreeMap::new();
+                if space_frag.is_some() {
                 for token in &breaks.overflow_parents {
                     let start = token.origin + token.consumed;
                     let entry = parents.entry(token.owner).or_insert((token.origin, start));
                     entry.1 = entry.1.min(start);
+                }
                 }
                 for &(id, origin, _) in &breaks.definite_boxes {
                     parents.entry(id).or_insert((origin, origin));
@@ -1947,14 +1993,23 @@ impl LayoutPassState<'_> {
                 for (id, (origin, parallel_start)) in parents {
                     let bottom = origin + self.nodes[id].unrounded_layout().size.height;
                     let prior = self.column_space_used.get(&id).copied().unwrap_or(0.0);
+                    let is_definite = breaks.definite_boxes.iter().any(|&(did, _, _)| did == id);
                     let mut used = 0.0;
                     let short = &run.columns[..run.columns.len().saturating_sub(1)];
                     let first = short.partition_point(|&(_, end)| end <= parallel_start);
-                    for &(start, end) in &short[first..] {
+                    for i in first..short.len() {
+                        let (start, end) = run.columns[i];
+                        let next = run.columns[i + 1].0;
                         let left = bottom + prior - used - end;
                         if left <= EPSILON { break; }
                         let content_h = (height - breaks.clone_room(start, height)).max(0.0);
-                        used += (content_h - (end - start)).clamp(0.0, left);
+                        let mut col_used = (content_h - (end - start)).clamp(0.0, left);
+                        if is_definite && next > end + EPSILON && end <= start + content_h + EPSILON {
+                            col_used -= next - end;
+                        }
+                        if space_frag.is_some() || col_used < -EPSILON {
+                            used += col_used;
+                        }
                     }
                     if (prior - used).abs() > EPSILON {
                         self.column_space_used.insert(id, used);
@@ -1962,6 +2017,7 @@ impl LayoutPassState<'_> {
                         changed = true;
                     }
                 }
+                if space_frag.is_some() {
                 for &(id, item_top, item_bottom, overflow_bottom) in &breaks.column_flex_expandable {
                     let crosses = run
                         .columns
@@ -1980,6 +2036,7 @@ impl LayoutPassState<'_> {
                 }
                 if self.apply_parallel_inline_shifts(dom_id, content_top, height, Some(&run.columns), &breaks.parallel_inline_items) {
                     changed = true;
+                }
                 }
                 if changed {
                     self.nested_pass_budget -= 1;
@@ -4351,6 +4408,7 @@ impl BaseDocument {
             overlapping_starts: found.overlapping_starts,
             overflow_parents: found.overflow_parents,
             definite_boxes: found.definite_boxes,
+            definite_expansions: Vec::new(),
             column_flex_expandable: found.column_flex_expandable,
             overflow_continuations: found.overflow_continuations,
             parallel_floats: found.parallel_floats,
