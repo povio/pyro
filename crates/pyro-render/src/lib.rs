@@ -1786,6 +1786,9 @@ impl Renderer {
         self.snapped.remove(&page);
         self.scroll_targets.remove(&page);
         self.stuck.remove(&page);
+        if self.live_fb.as_ref().is_some_and(|fb| fb.page == page) {
+            self.live_fb = None;
+        }
         // Auto-trim transient raster buffers and CPU renderers when all pages
         // on this thread have closed so RSS does not ratchet across sequential
         // tests/contexts.
@@ -1793,6 +1796,9 @@ impl Renderer {
             self.scratch_rgba = Vec::new();
             self.dirty_rgba = Vec::new();
             self.cached_fb = None;
+            if self.live_fb.is_none() {
+                self.cpu_dirty = None;
+            }
             self.cpu = None;
             self.cpu_threaded = None;
             self.cpu_dirty = None;
