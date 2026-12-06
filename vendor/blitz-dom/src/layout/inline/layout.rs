@@ -3811,6 +3811,20 @@ impl LayoutPassState<'_> {
         box_id: NodeId,
         position: taffy::Position,
     ) -> Option<NodeId> {
+        self.doc.split_inline_holding(parent, box_id, position)
+    }
+}
+
+impl crate::BaseDocument {
+    /// pyro: the split inline that is the containing block of the out-of-flow box `box_id`
+    /// (`position`), when it is a layout child of `parent`: the box's nearest containing-block
+    /// ancestor for `position`.
+    pub(crate) fn split_inline_holding(
+        &self,
+        parent: NodeId,
+        box_id: NodeId,
+        position: taffy::Position,
+    ) -> Option<NodeId> {
         let mut current = self.nodes[box_id].parent;
         while let Some(id) = current {
             if id == parent {
@@ -3831,7 +3845,9 @@ impl LayoutPassState<'_> {
         }
         None
     }
+}
 
+impl LayoutPassState<'_> {
     /// pyro: the containing block of the absolutely positioned boxes in the split inline `span`
     /// (a positioned inline box split around block-level content), a layout child of `parent`: the
     /// bounding box of the padding boxes of its first and last fragments (CSS 2.1 § 10.1 4.1), its
