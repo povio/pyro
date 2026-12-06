@@ -2240,7 +2240,7 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
         parent_style.and_then(|ps| {
             let read_guard = doc.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            let sampled = node.element_data().and_then(|e| e.sampled_picker_icon.clone());
+            let sampled = node.element_data().and_then(|e| e.sampled_picker_icon().cloned());
             let style = doc.stylist.lazily_compute_pseudo_element_style_with_animations::<&Node>(
                 &guards,
                 node,
@@ -2251,7 +2251,7 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
                 None,
                 sampled,
             )?;
-            let style = match node.element_data().and_then(|e| e.sampled_picker_icon.as_ref()) {
+            let style = match node.element_data().and_then(|e| e.sampled_picker_icon()) {
                 Some(block) => doc
                     .animated_pseudo_style(node, &PseudoElement::PickerIcon, &ps, Some(&style), block)
                     .unwrap_or(style),
@@ -2266,7 +2266,11 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
     } else {
         None
     };
-    sync_extra_pseudo(doc, node_id, existing_icon, icon_spec, |el, v| el.picker_icon = v);
+    sync_extra_pseudo(doc, node_id, existing_icon, icon_spec, |el, v| {
+        if v.is_some() || el.rare.is_some() {
+            el.rare_mut().picker_icon = v;
+        }
+    });
 
     // 2. Default-button selected option label on `base-select` (when no custom first-child `<button>`),
     //    or `label` attribute text on a `base-select` `<option>` (used when the option is flex/grid).
@@ -2303,7 +2307,11 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
     } else {
         None
     };
-    sync_extra_pseudo(doc, node_id, existing_label, label_spec, |el, v| el.select_label = v);
+    sync_extra_pseudo(doc, node_id, existing_label, label_spec, |el, v| {
+        if v.is_some() || el.rare.is_some() {
+            el.rare_mut().select_label = v;
+        }
+    });
 
     // 3. `option::checkmark` and `input[type=checkbox|radio]::checkmark` (for `appearance: base`)
     let existing_check = doc.nodes[node_id].checkmark();
@@ -2313,7 +2321,7 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
         parent_style.and_then(|ps| {
             let read_guard = doc.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            let sampled = node.element_data().and_then(|e| e.sampled_checkmark.clone());
+            let sampled = node.element_data().and_then(|e| e.sampled_checkmark().cloned());
             let style = doc.stylist.lazily_compute_pseudo_element_style_with_animations::<&Node>(
                 &guards,
                 node,
@@ -2324,7 +2332,7 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
                 None,
                 sampled,
             )?;
-            let style = match node.element_data().and_then(|e| e.sampled_checkmark.as_ref()) {
+            let style = match node.element_data().and_then(|e| e.sampled_checkmark()) {
                 Some(block) => doc
                     .animated_pseudo_style(node, &PseudoElement::Checkmark, &ps, Some(&style), block)
                     .unwrap_or(style),
@@ -2341,7 +2349,11 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
     } else {
         None
     };
-    sync_extra_pseudo(doc, node_id, existing_check, check_spec, |el, v| el.checkmark = v);
+    sync_extra_pseudo(doc, node_id, existing_check, check_spec, |el, v| {
+        if v.is_some() || el.rare.is_some() {
+            el.rare_mut().checkmark = v;
+        }
+    });
 
     // 4. `select::picker(select)` popover when open (`:open`) or styled visible with `appearance: base-select`.
     let existing_picker = doc.nodes[node_id].picker();
@@ -2362,7 +2374,7 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
                 None,
             )?;
             drop(read_guard);
-            let style = match node.element_data().map(|e| (&e.sampled_picker.0, &e.sampled_picker.1)) {
+            let style = match node.element_data().map(|e| e.sampled_picker()) {
                 Some((anim, trans)) if anim.is_some() || trans.is_some() => doc
                     .cascade_pseudo_effects(
                         node,
@@ -2389,8 +2401,10 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
         (Some(pe_id), None) => {
             doc.top_layer.remove(pe_id);
             doc.remove_and_drop_pe(pe_id);
-            if let Some(el) = doc.nodes[node_id].element_data_mut() {
-                el.picker = None;
+            if let Some(el) = doc.nodes[node_id].element_data_mut()
+                && let Some(rare) = el.rare.as_deref_mut()
+            {
+                rare.picker = None;
             }
             restyle_picker_children(doc, node_id);
             doc.nodes[node_id].insert_damage(ALL_DAMAGE);
@@ -2403,7 +2417,7 @@ pub(crate) fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) 
                 doc.nodes[new_id].flags.insert(NodeFlags::IS_IN_DOCUMENT);
             }
             if let Some(el) = doc.nodes[node_id].element_data_mut() {
-                el.picker = Some(new_id);
+                el.rare_mut().picker = Some(new_id);
             }
             doc.note_tracked_style(new_id, &pe_style);
             doc.nodes[new_id].record_out_of_flow(&pe_style);
@@ -2708,8 +2722,16 @@ fn sync_meter_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
     if !is_base_meter(&doc.nodes[node_id]) {
         if let Some(track_id) = existing_track {
             let existing_fill = doc.nodes[track_id].slider_fill();
-            sync_extra_pseudo(doc, track_id, existing_fill, None, |el, v| el.slider_fill = v);
-            sync_extra_pseudo(doc, node_id, Some(track_id), None, |el, v| el.slider_track = v);
+            sync_extra_pseudo(doc, track_id, existing_fill, None, |el, v| {
+                if v.is_some() || el.rare.is_some() {
+                    el.rare_mut().slider_fill = v;
+                }
+            });
+            sync_extra_pseudo(doc, node_id, Some(track_id), None, |el, v| {
+                if v.is_some() || el.rare.is_some() {
+                    el.rare_mut().slider_track = v;
+                }
+            });
         }
         return;
     }
@@ -2787,12 +2809,24 @@ fn sync_meter_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         && let Some(track_id) = existing_track
     {
         let existing_fill = doc.nodes[track_id].slider_fill();
-        sync_extra_pseudo(doc, track_id, existing_fill, None, |el, v| el.slider_fill = v);
+        sync_extra_pseudo(doc, track_id, existing_fill, None, |el, v| {
+            if v.is_some() || el.rare.is_some() {
+                el.rare_mut().slider_fill = v;
+            }
+        });
     }
-    sync_extra_pseudo(doc, node_id, existing_track, track_spec, |el, v| el.slider_track = v);
+    sync_extra_pseudo(doc, node_id, existing_track, track_spec, |el, v| {
+        if v.is_some() || el.rare.is_some() {
+            el.rare_mut().slider_track = v;
+        }
+    });
     if let Some(track_id) = doc.nodes[node_id].slider_track() {
         let existing_fill = doc.nodes[track_id].slider_fill();
-        sync_extra_pseudo(doc, track_id, existing_fill, fill_spec, |el, v| el.slider_fill = v);
+        sync_extra_pseudo(doc, track_id, existing_fill, fill_spec, |el, v| {
+            if v.is_some() || el.rare.is_some() {
+                el.rare_mut().slider_fill = v;
+            }
+        });
     }
 }
 
@@ -3229,7 +3263,7 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
         let mut text_input_data = TextInputData::new(is_multiline);
         let editor = &mut text_input_data.editor;
         editor.set_text(&initial_text);
-        element.special_data = SpecialElementData::TextInput(text_input_data);
+        element.special_data = SpecialElementData::TextInput(Box::new(text_input_data));
 
         // An input focused before its editor existed (e.g. focused before the first layout)
         // could not enable IME when it was focused, so enable it now.

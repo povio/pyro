@@ -2153,7 +2153,7 @@ impl BaseDocument {
             }
             // pyro: its scroll pseudo-element boxes (its group with the markers in it, its
             // buttons), and its marker, which leaves its group.
-            if let Some(pseudos) = node.element_data().and_then(|element| element.scroll.as_deref()).cloned() {
+            if let Some(pseudos) = node.element_data().and_then(|element| element.scroll()).cloned() {
                 for owned in pseudos.group.into_iter().chain(pseudos.buttons.iter().flatten().copied()).chain(pseudos.column) {
                     self.drop_scroll_pseudo_node(owned);
                 }
@@ -2171,7 +2171,7 @@ impl BaseDocument {
                 self.scroll_markers_dirty = true;
             }
             // pyro: and its `::first-line` style.
-            if let Some(first_line) = node.element_data().and_then(|element| element.first_line) {
+            if let Some(first_line) = node.element_data().and_then(|element| element.first_line()) {
                 self.remove_node_from_tree(first_line);
             }
 
@@ -2311,7 +2311,7 @@ impl BaseDocument {
 
         match &mut data {
             NodeData::Element(elem) | NodeData::AnonymousBlock(elem) => {
-                if let Some(arc) = elem.style_attribute.as_mut() {
+                if let Some(arc) = elem.rare.as_deref_mut().and_then(|r| r.style_attribute.as_mut()) {
                     let read_guard = self.guard().read();
                     let block = arc.read_with(&read_guard);
                     *arc = ServoArc::new(self.guard().wrap(block.clone()));
@@ -2529,7 +2529,7 @@ impl BaseDocument {
         self.nodes.iter().filter_map(|(_, node)| {
             node.flags.is_in_document().then(|| node.element_data()).flatten()
         }).flat_map(|element| {
-            let styles = [element.first_letter, element.first_line, element.marker_style];
+            let styles = [element.first_letter, element.first_line(), element.marker_style];
             std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
         })
     }

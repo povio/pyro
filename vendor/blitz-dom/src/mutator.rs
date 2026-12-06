@@ -2625,9 +2625,9 @@ impl<'doc> DocumentMutator<'doc> {
         if let Some(raw_src) = node.attr(local_name!("src")) {
             if let Ok(custom_paint_source_id) = raw_src.parse::<u64>() {
                 self.recompute_is_animating = true;
-                let canvas_data = SpecialElementData::Canvas(CanvasData {
+                let canvas_data = SpecialElementData::Canvas(Box::new(CanvasData {
                     custom_paint_source_id,
-                });
+                }));
                 node.element_data_mut().unwrap().special_data = canvas_data;
             }
         }
@@ -3460,8 +3460,8 @@ mod test {
                 .unwrap()
                 .element_data()
                 .unwrap()
-                .style_attribute
-                .clone()
+                .style_attribute()
+                .cloned()
                 .unwrap()
         };
 

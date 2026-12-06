@@ -4762,7 +4762,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     fn get_detailed_layout_info(&self, node_id: NodeId) -> &DetailedLayoutInfo<Atom> {
         self.node_from_id(node_id)
             .element_data()
-            .map(|element| &element.detailed_layout_info)
+            .map(|element| element.detailed_layout_info())
             .unwrap_or(&DetailedLayoutInfo::None)
     }
 }
@@ -5377,7 +5377,11 @@ impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
         let node = self.node_from_id_mut(owner);
         let wanted = node.paints_gap_rules();
         if let Some(el) = node.element_data_mut() {
-            el.flex_lines = if wanted { Some(Box::new(lines())) } else { None };
+            if wanted {
+                el.rare_mut().flex_lines = Some(Box::new(lines()));
+            } else if let Some(rare) = el.rare.as_deref_mut() {
+                rare.flex_lines = None;
+            }
         }
     }
 
@@ -5386,9 +5390,11 @@ impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
         let requested = node.primary_styles().is_some_and(|s| s.get_position().reading_flow == style::values::computed::ReadingFlow::FlexVisual);
         if let Some(el) = node.element_data_mut() {
             if requested {
-                el.detailed_layout_info = DetailedLayoutInfo::FlexReadingOrder(Box::new(items.collect()));
-            } else if matches!(el.detailed_layout_info, DetailedLayoutInfo::FlexReadingOrder(_)) {
-                el.detailed_layout_info = DetailedLayoutInfo::None;
+                el.rare_mut().detailed_layout_info = DetailedLayoutInfo::FlexReadingOrder(Box::new(items.collect()));
+            } else if let Some(rare) = el.rare.as_deref_mut()
+                && matches!(rare.detailed_layout_info, DetailedLayoutInfo::FlexReadingOrder(_))
+            {
+                rare.detailed_layout_info = DetailedLayoutInfo::None;
             }
         }
     }
@@ -5428,7 +5434,7 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
     ) {
         let node = self.node_from_id_mut(node_id);
         if let Some(element) = node.element_data_mut() {
-            element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
+            element.rare_mut().detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
         }
     }
 

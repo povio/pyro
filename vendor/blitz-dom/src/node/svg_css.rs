@@ -3377,7 +3377,7 @@ impl<'a> Writer<'a> {
                 .map(|s| s.get_ui().link_parameters.clone())
                 .filter(|lp| !lp.0.is_empty());
             if lp.is_none()
-                && let (Some(style_lock), Some(guard)) = (&data.style_attribute, &self.guard)
+                && let (Some(style_lock), Some(guard)) = (data.style_attribute(), &self.guard)
             {
                 let block = style_lock.read_with(guard);
                 for decl in block.declarations() {

@@ -304,7 +304,7 @@ impl ElementCx<'_, '_> {
 
     /// The column and row gap rules of a `grid-lanes` (masonry) container (css-gaps-1 / css-grid-3).
     fn grid_lanes_gap_rules(&self, out: &mut Vec<GapRule>) {
-        let taffy::DetailedLayoutInfo::Grid(info) = &self.element.detailed_layout_info else { return };
+        let taffy::DetailedLayoutInfo::Grid(info) = self.element.detailed_layout_info() else { return };
         let Some(lanes) = taffy::GridContainerStyle::grid_lanes(&self.node.layout_style()) else { return };
         let col_lanes = lanes.stacking_axis == taffy::AbsoluteAxis::Vertical;
         let (g_live, g_pos, s_pos) = if col_lanes {
@@ -1315,7 +1315,7 @@ impl ElementCx<'_, '_> {
     /// and not where an item spans the gap (css-gaps-1 §3.3: `rule-break: normal` stops at an item
     /// that spans it).
     fn grid_gap_rules(&self, out: &mut Vec<GapRule>) {
-        let taffy::DetailedLayoutInfo::Grid(info) = &self.element.detailed_layout_info else { return };
+        let taffy::DetailedLayoutInfo::Grid(info) = self.element.detailed_layout_info() else { return };
         // The tracks that are there: the gutters of collapsed `auto-fit` tracks overlap, a gap is
         // between the tracks on both sides of them.
         let column_tracks = live_tracks(info.columns.positions.len(), &info.columns.collapsed_tracks);

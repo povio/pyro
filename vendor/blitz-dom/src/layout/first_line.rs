@@ -127,13 +127,13 @@ fn recascade(doc: &BaseDocument, node: &Node, own: &Arc<ComputedValues>, parent:
 /// inline root holding the line as its parent.
 fn style_node(doc: &mut BaseDocument, origin_id: NodeId, root: NodeId, style: Arc<ComputedValues>) -> NodeId {
     const NAME: QualName = QualName { prefix: None, ns: ns!(html), local: local_name!("span") };
-    let node_id = match doc.nodes[origin_id].element_data().and_then(|element| element.first_line) {
+    let node_id = match doc.nodes[origin_id].element_data().and_then(|element| element.first_line()) {
         Some(node_id) if doc.nodes.contains_key(node_id) => node_id,
         _ => {
             let node_id =
                 doc.create_node(crate::NodeData::AnonymousBlock(Box::new(ElementData::new(NAME, Vec::new()))));
             if let Some(element) = doc.nodes[origin_id].element_data_mut() {
-                element.first_line = Some(node_id);
+                element.rare_mut().first_line = Some(node_id);
             }
             node_id
         }
@@ -161,7 +161,7 @@ pub(crate) fn style_changed(doc: &mut BaseDocument, origin_id: NodeId) {
     if !doc.nodes.contains_key(origin_id) {
         return;
     }
-    let node_id = doc.nodes[origin_id].element_data().and_then(|element| element.first_line);
+    let node_id = doc.nodes[origin_id].element_data().and_then(|element| element.first_line());
     let root = node_id.and_then(|id| doc.nodes.get(id)).and_then(|node| node.parent);
     if let (Some(node_id), Some(root)) = (node_id, root)
         && doc.nodes.get(root).is_some_and(|root| {
@@ -179,7 +179,7 @@ pub(crate) fn style_changed(doc: &mut BaseDocument, origin_id: NodeId) {
     // The root that held the line (the block itself, or an anonymous block in it).
     if let Some(root) = doc.nodes[origin_id]
         .element_data()
-        .and_then(|element| element.first_line)
+        .and_then(|element| element.first_line())
         .and_then(|node_id| doc.nodes.get(node_id))
         .and_then(|node| node.parent)
         .filter(|&root| root != block && doc.nodes.contains_key(root))
@@ -234,7 +234,8 @@ pub(crate) fn drop_style_node(doc: &mut BaseDocument, origin_id: NodeId) {
         .nodes
         .get_mut(origin_id)
         .and_then(|node| node.element_data_mut())
-        .and_then(|element| element.first_line.take())
+        .and_then(|element| element.rare.as_deref_mut())
+        .and_then(|rare| rare.first_line.take())
     else {
         return;
     };

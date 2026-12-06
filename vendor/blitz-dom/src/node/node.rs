@@ -1483,7 +1483,7 @@ impl Node {
 
     /// Flex item identities and their indices within the logical flex lines.
     pub fn flex_reading_positions(&self) -> Option<&[(taffy::NodeId, usize, usize)]> {
-        match &self.element_data()?.detailed_layout_info {
+        match self.element_data()?.detailed_layout_info() {
             taffy::DetailedLayoutInfo::FlexReadingOrder(items) => Some(items),
             _ => None,
         }
@@ -1508,12 +1508,12 @@ impl Node {
 
     /// pyro: the lines of this flex container, when it paints gap decorations (`paints_gap_rules`).
     pub fn flex_lines(&self) -> Option<&taffy::FlexLinesInfo> {
-        self.element_data()?.flex_lines.as_deref()
+        self.element_data()?.flex_lines()
     }
 
     /// Placed in-flow items of this grid, as recorded by Taffy.
     pub fn placed_grid_items(&self) -> Option<&[taffy::DetailedGridItemsInfo]> {
-        match &self.element_data()?.detailed_layout_info {
+        match self.element_data()?.detailed_layout_info() {
             taffy::DetailedLayoutInfo::Grid(info) => Some(&info.items),
             _ => None,
         }
@@ -1528,30 +1528,30 @@ impl Node {
     }
 
     pub fn picker_icon(&self) -> Option<NodeId> {
-        self.element_data().and_then(|el| el.picker_icon)
+        self.element_data().and_then(|el| el.picker_icon())
     }
     pub fn interest_button(&self) -> Option<NodeId> {
         self.element_data().and_then(|el| el.interest_button)
     }
 
     pub fn picker(&self) -> Option<NodeId> {
-        self.element_data().and_then(|el| el.picker)
+        self.element_data().and_then(|el| el.picker())
     }
 
     pub fn select_label(&self) -> Option<NodeId> {
-        self.element_data().and_then(|el| el.select_label)
+        self.element_data().and_then(|el| el.select_label())
     }
 
     pub fn checkmark(&self) -> Option<NodeId> {
-        self.element_data().and_then(|el| el.checkmark)
+        self.element_data().and_then(|el| el.checkmark())
     }
 
     pub fn slider_track(&self) -> Option<NodeId> {
-        self.element_data().and_then(|el| el.slider_track)
+        self.element_data().and_then(|el| el.slider_track())
     }
 
     pub fn slider_fill(&self) -> Option<NodeId> {
-        self.element_data().and_then(|el| el.slider_fill)
+        self.element_data().and_then(|el| el.slider_fill())
     }
 
     pub fn set_pe_by_index(&mut self, index: usize, value: Option<NodeId>) {
@@ -3123,7 +3123,7 @@ impl Node {
         // pyro: an animation, current or in effect, of a property that makes a stacking context
         // (the `will-change` side effect of Web Animations 1; WPT
         // `individual-transform/stacking-context-001`: in its delay).
-        if self.element_data().is_some_and(|data| data.animation_stacking_context) {
+        if self.element_data().is_some_and(|data| data.animation_stacking_context()) {
             return true;
         }
 

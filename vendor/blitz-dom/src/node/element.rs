@@ -130,11 +130,13 @@ bitflags! {
         const CONTENT_CROSS_FADE = 1 << 4;
         /// Whether Stylo has a snapshot for this element.
         const HAS_SNAPSHOT = 1 << 5;
+        /// pyro: an animation of this element that is current or in effect animates a property
+        /// that makes a stacking context, which makes the element one (`animation.rs`).
+        const ANIMATION_STACKING_CONTEXT = 1 << 6;
     }
 }
 
 /// Cold per-element state, allocated lazily behind [`ElementData::rare`].
-#[derive(Default)]
 pub struct ElementRareData {
     pub background_images: ThinVec<Option<ImageResourceData>>,
     pub mask_images: ThinVec<Option<ImageResourceData>>,
@@ -182,7 +184,109 @@ pub struct ElementRareData {
     pub select_label_layout: Option<Box<SelectLabelLayout>>,
     /// The element's template contents (\<template\> elements only)
     pub template_contents: Option<NodeId>,
+    /// The element's parsed style attribute (used by stylo)
+    pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the animated values the embedder samples into this element's
+    /// cascade at the animations and transitions levels (`animation.rs`).
+    pub sampled_animations: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the sampled values of the animations on the element's `::marker`
+    /// (`ElementEffects::marker`): cascaded onto the marker's style (`layout::list`).
+    pub sampled_marker: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on the element's `::backdrop` (sampled by
+    /// `BaseDocument::sample_animations`), which paint cascades on the backdrop's style.
+    pub sampled_backdrop: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on an `<option>`'s `::checkmark`.
+    pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
+    pub sampled_picker_icon: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations and transitions in effect on a `<select>`'s
+    /// `::picker(select)` (`(animations, transitions)`).
+    pub sampled_picker: (
+        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    ),
+    /// pyro: the sampled values of the effects on the element's `::before` (`[0]`) and `::after`
+    /// (`[1]`): at the animations level (`.0`) and the transitions level (`.1`) of the pseudo's
+    /// cascade (`animation::cascade_sampled_pseudos`).
+    pub sampled_pseudos: [SampledBlocks; 2],
+    pub sampled_transitions: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: `select::picker-icon` pseudo-element box for `appearance: base-select`.
+    pub picker_icon: Option<NodeId>,
+    /// pyro: `select::picker(select)` popover pseudo-element box for open `appearance: base-select`.
+    pub picker: Option<NodeId>,
+    /// pyro: anonymous label box for a default-button `appearance: base-select`.
+    pub select_label: Option<NodeId>,
+    /// pyro: `option::checkmark` pseudo-element box for `appearance: base-select`.
+    pub checkmark: Option<NodeId>,
+    /// pyro: `meter::slider-track` pseudo-element box for `appearance: base`.
+    pub slider_track: Option<NodeId>,
+    /// pyro: `meter::slider-fill` pseudo-element box inside `::slider-track`.
+    pub slider_fill: Option<NodeId>,
+    /// pyro: the node holding this element's `::first-line` style, whose parent is the inline
+    /// root holding the first line it styles (`layout::first_line`). Not in the tree.
+    pub first_line: Option<NodeId>,
+    /// pyro: the element's scroll pseudo-element boxes (its `::scroll-marker-group`,
+    /// `::scroll-button()`s and `::scroll-marker`), or what pseudo-element box this node is
+    /// (`layout::scroll_markers`).
+    pub scroll: Option<Box<crate::layout::scroll_markers::ScrollPseudos>>,
+    /// Detailed layout information from the most recent layout (currently
+    /// grid track sizing information for grid containers only). Used by
+    /// devtools grid inspection and out-of-flow grid-area positioning.
+    pub detailed_layout_info: taffy::DetailedLayoutInfo<Atom>,
+    /// pyro: the lines of this flex container from its last layout, kept only while it paints gap
+    /// decorations (`Node::paints_gap_rules`; css-gaps-1).
+    pub flex_lines: Option<Box<taffy::FlexLinesInfo>>,
 }
+
+impl Default for ElementRareData {
+    fn default() -> Self {
+        Self {
+            background_images: Default::default(),
+            mask_images: Default::default(),
+            border_images: Default::default(),
+            reference_images: Default::default(),
+            list_style_images: Default::default(),
+            shape_images: Default::default(),
+            cursor_images: Default::default(),
+            content_cross_fade_images: Default::default(),
+            content_image: None,
+            content_image_options: Default::default(),
+            source_image_request: None,
+            math_fraction_bar: None,
+            math_radical: None,
+            math_stretch: None,
+            math_kind: None,
+            math_italic_correction: 0.0,
+            math_ink: None,
+            select_label_layout: None,
+            template_contents: None,
+            style_attribute: None,
+            sampled_animations: None,
+            sampled_marker: None,
+            sampled_backdrop: None,
+            sampled_checkmark: None,
+            sampled_picker_icon: None,
+            sampled_picker: (None, None),
+            sampled_pseudos: Default::default(),
+            sampled_transitions: None,
+            picker_icon: None,
+            picker: None,
+            select_label: None,
+            checkmark: None,
+            slider_track: None,
+            slider_fill: None,
+            first_line: None,
+            scroll: None,
+            detailed_layout_info: taffy::DetailedLayoutInfo::None,
+            flex_lines: None,
+        }
+    }
+}
+
+pub(crate) static DEFAULT_DETAILED_LAYOUT_INFO: taffy::DetailedLayoutInfo<Atom> =
+    taffy::DetailedLayoutInfo::None;
+pub(crate) static DEFAULT_SAMPLED_PSEUDOS: [SampledBlocks; 2] = [(None, None), (None, None)];
+pub(crate) static DEFAULT_NONE_BLOCK: Option<ServoArc<Locked<PropertyDeclarationBlock>>> = None;
 
 impl ElementRareData {
     #[inline]
@@ -199,6 +303,7 @@ impl ElementRareData {
             || self.content_image_options != Default::default()
             || self.source_image_request.is_some()
             || self.template_contents.is_some()
+            || self.style_attribute.is_some()
     }
 }
 
@@ -219,9 +324,6 @@ pub struct ElementData {
     pub attrs: Attributes,
 
     pub flags: ElementFlags,
-
-    /// The element's parsed style attribute (used by stylo)
-    pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
 
     /// Heterogeneous data that depends on the element's type.
     /// For example:
@@ -266,75 +368,21 @@ pub struct ElementData {
     /// element (or its pseudo-elements). Lets Stylo skip the animation lookups
     /// for elements that have never animated.
     pub may_have_animations: AtomicBool,
-    /// pyro: the animated values the embedder samples into this element's
-    /// cascade at the animations and transitions levels (`animation.rs`).
-    pub sampled_animations: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    /// pyro: the sampled values of the animations on the element's `::marker`
-    /// (`ElementEffects::marker`): cascaded onto the marker's style (`layout::list`).
-    pub sampled_marker: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    /// pyro: the values of the animations in effect on the element's `::backdrop` (sampled by
-    /// `BaseDocument::sample_animations`), which paint cascades on the backdrop's style.
-    pub sampled_backdrop: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    /// pyro: the values of the animations in effect on an `<option>`'s `::checkmark`.
-    pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
-    pub sampled_picker_icon: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    /// pyro: the values of the animations and transitions in effect on a `<select>`'s
-    /// `::picker(select)` (`(animations, transitions)`).
-    pub sampled_picker: (
-        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    ),
-    /// pyro: the sampled values of the effects on the element's `::before` (`[0]`) and `::after`
-    /// (`[1]`): at the animations level (`.0`) and the transitions level (`.1`) of the pseudo's
-    /// cascade (`animation::cascade_sampled_pseudos`).
-    pub sampled_pseudos: [SampledBlocks; 2],
-    pub sampled_transitions: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    /// pyro: an animation of this element that is current or in effect animates a property that
-    /// makes a stacking context, which makes the element one (`animation.rs`).
-    pub animation_stacking_context: bool,
 
     // Pseudo element nodes
     pub before: Option<NodeId>,
     pub after: Option<NodeId>,
-    /// pyro: `select::picker-icon` pseudo-element box for `appearance: base-select`.
-    pub picker_icon: Option<NodeId>,
     pub interest_button: Option<NodeId>,
-    /// pyro: `select::picker(select)` popover pseudo-element box for open `appearance: base-select`.
-    pub picker: Option<NodeId>,
-    /// pyro: anonymous label box for a default-button `appearance: base-select`.
-    pub select_label: Option<NodeId>,
-    /// pyro: `option::checkmark` pseudo-element box for `appearance: base-select`.
-    pub checkmark: Option<NodeId>,
-    /// pyro: `meter::slider-track` pseudo-element box for `appearance: base`.
-    pub slider_track: Option<NodeId>,
-    /// pyro: `meter::slider-fill` pseudo-element box inside `::slider-track`.
-    pub slider_fill: Option<NodeId>,
     /// pyro: the node holding this element's `::first-letter` style, the brush of its first
     /// letter in the inline layout that holds it (`layout::first_letter`). Not in the tree: no
     /// children, no damage, its parent is the letter's text's parent.
     pub first_letter: Option<NodeId>,
-    /// pyro: the node holding this element's `::first-line` style, whose parent is the inline
-    /// root holding the first line it styles (`layout::first_line`). Not in the tree.
-    pub first_line: Option<NodeId>,
     /// pyro: the node holding this list item's `::marker` style, the brush of its marker's text
     /// (`layout::list`). Not in the tree; its parent is the item.
     pub marker_style: Option<NodeId>,
     /// pyro: the box of this list item's inside marker when its `::marker` style combines it in a
     /// vertical line (`text-combine-upright: all`, `layout::combined_text`). Not in the tree.
     pub marker_combined_box: Option<NodeId>,
-    /// pyro: the element's scroll pseudo-element boxes (its `::scroll-marker-group`,
-    /// `::scroll-button()`s and `::scroll-marker`), or what pseudo-element box this node is
-    /// (`layout::scroll_markers`).
-    pub scroll: Option<Box<crate::layout::scroll_markers::ScrollPseudos>>,
-
-    /// Detailed layout information from the most recent layout (currently
-    /// grid track sizing information for grid containers only). Used by
-    /// devtools grid inspection and out-of-flow grid-area positioning.
-    pub detailed_layout_info: taffy::DetailedLayoutInfo<Atom>,
-    /// pyro: the lines of this flex container from its last layout, kept only while it paints gap
-    /// decorations (`Node::paints_gap_rules`; css-gaps-1).
-    pub flex_lines: Option<Box<taffy::FlexLinesInfo>>,
 
     // Taffy layout data:
     pub display_constructed_as: StyloDisplay,
@@ -566,7 +614,7 @@ impl std::fmt::Debug for ElementData {
             .field("id", &self.id)
             .field("attrs", &self.attrs)
             .field("flags", &self.flags)
-            .field("style_attribute", &self.style_attribute)
+            .field("style_attribute", &self.style_attribute())
             .field("special_data", &self.special_data)
             .field("background_images", &self.background_images())
             .field("mask_images", &self.mask_images())
@@ -596,8 +644,7 @@ impl Clone for ElementData {
             id: self.id.clone(),
             classes: self.classes.clone(),
             attrs: self.attrs.clone(),
-            flags: self.flags - ElementFlags::HAS_SNAPSHOT,
-            style_attribute: self.style_attribute.clone(),
+            flags: self.flags - ElementFlags::HAS_SNAPSHOT - ElementFlags::ANIMATION_STACKING_CONTEXT,
             special_data: self.special_data.clone(),
             vtt_overlay: None,
             inline_layout_data: self.inline_layout_data.clone(),
@@ -617,6 +664,7 @@ impl Clone for ElementData {
                         content_image_options: r.content_image_options.clone(),
                         source_image_request: r.source_image_request.clone(),
                         template_contents: r.template_contents,
+                        style_attribute: r.style_attribute.clone(),
                         ..Default::default()
                     })
                 })
@@ -631,31 +679,12 @@ impl Clone for ElementData {
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
             may_have_animations: AtomicBool::new(false),
-            sampled_animations: None,
-            sampled_marker: None,
-            sampled_backdrop: None,
-            sampled_checkmark: None,
-            sampled_picker_icon: None,
-            sampled_picker: (None, None),
             marker_combined_box: None,
-            sampled_pseudos: Default::default(),
-            sampled_transitions: None,
-            animation_stacking_context: false,
             before: None,
             after: None,
-            picker_icon: None,
             interest_button: None,
-            picker: None,
-            select_label: None,
-            checkmark: None,
-            slider_track: None,
-            slider_fill: None,
             first_letter: None,
-            first_line: None,
             marker_style: None,
-            scroll: None,
-            detailed_layout_info: taffy::DetailedLayoutInfo::None,
-            flex_lines: None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
             transform: None,
@@ -686,22 +715,22 @@ pub enum SpecialElementData {
     SubDocument(Box<dyn Document>),
     /// A custom widget
     #[cfg(feature = "custom-widget")]
-    CustomWidget(CustomWidgetData),
+    CustomWidget(Box<CustomWidgetData>),
     /// A stylesheet
     Stylesheet(DocumentStyleSheet),
     /// An \<img\> element's image data
     Image(Box<ImageData>),
     /// A \<canvas\> element's custom paint source
-    Canvas(CanvasData),
+    Canvas(Box<CanvasData>),
     /// Pre-computed table layout data
     TableRoot(Arc<TableContext>),
     /// Parley text editor (text inputs)
-    TextInput(TextInputData),
+    TextInput(Box<TextInputData>),
     /// Checkbox checked state
     CheckboxInput(bool),
     /// Selected files
     #[cfg(feature = "file-input")]
-    FileInput(FileData),
+    FileInput(Box<FileData>),
     /// No data (for nodes that don't need any node-specific data)
     #[default]
     None,
@@ -753,7 +782,6 @@ impl ElementData {
             classes,
             attrs: Attributes::new(attrs),
             flags: ElementFlags::empty(),
-            style_attribute: Default::default(),
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
@@ -768,31 +796,12 @@ impl ElementData {
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
             may_have_animations: AtomicBool::new(false),
-            sampled_animations: None,
-            sampled_marker: None,
-            sampled_backdrop: None,
-            sampled_checkmark: None,
-            sampled_picker_icon: None,
-            sampled_picker: (None, None),
             marker_combined_box: None,
-            sampled_pseudos: Default::default(),
-            sampled_transitions: None,
-            animation_stacking_context: false,
             before: None,
             after: None,
-            picker_icon: None,
             interest_button: None,
-            picker: None,
-            select_label: None,
-            checkmark: None,
-            slider_track: None,
-            slider_fill: None,
             first_letter: None,
-            first_line: None,
             marker_style: None,
-            scroll: None,
-            detailed_layout_info: taffy::DetailedLayoutInfo::None,
-            flex_lines: None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
             transform: None,
@@ -841,6 +850,124 @@ impl ElementData {
     #[inline]
     pub fn rare_mut(&mut self) -> &mut ElementRareData {
         self.rare.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
+    pub fn style_attribute(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.style_attribute.as_ref())
+    }
+
+    #[inline]
+    pub fn detailed_layout_info(&self) -> &taffy::DetailedLayoutInfo<Atom> {
+        self.rare().map_or(&DEFAULT_DETAILED_LAYOUT_INFO, |r| &r.detailed_layout_info)
+    }
+
+    #[inline]
+    pub fn detailed_layout_info_mut(&mut self) -> &mut taffy::DetailedLayoutInfo<Atom> {
+        &mut self.rare_mut().detailed_layout_info
+    }
+
+    #[inline]
+    pub fn flex_lines(&self) -> Option<&taffy::FlexLinesInfo> {
+        self.rare().and_then(|r| r.flex_lines.as_deref())
+    }
+
+    #[inline]
+    pub fn sampled_animations(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_animations.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_transitions(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_transitions.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_marker(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_marker.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_backdrop(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_backdrop.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_checkmark(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_checkmark.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_picker_icon(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_picker_icon.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_picker(
+        &self,
+    ) -> (
+        &Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+        &Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    ) {
+        match self.rare() {
+            Some(r) => (&r.sampled_picker.0, &r.sampled_picker.1),
+            None => (&DEFAULT_NONE_BLOCK, &DEFAULT_NONE_BLOCK),
+        }
+    }
+
+    #[inline]
+    pub fn sampled_pseudos(&self) -> &[SampledBlocks; 2] {
+        self.rare().map_or(&DEFAULT_SAMPLED_PSEUDOS, |r| &r.sampled_pseudos)
+    }
+
+    #[inline]
+    pub fn animation_stacking_context(&self) -> bool {
+        self.flags.contains(ElementFlags::ANIMATION_STACKING_CONTEXT)
+    }
+
+    #[inline]
+    pub fn set_animation_stacking_context(&mut self, value: bool) {
+        self.flags.set(ElementFlags::ANIMATION_STACKING_CONTEXT, value);
+    }
+
+    #[inline]
+    pub fn picker_icon(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.picker_icon)
+    }
+
+    #[inline]
+    pub fn picker(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.picker)
+    }
+
+    #[inline]
+    pub fn select_label(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.select_label)
+    }
+
+    #[inline]
+    pub fn checkmark(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.checkmark)
+    }
+
+    #[inline]
+    pub fn slider_track(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.slider_track)
+    }
+
+    #[inline]
+    pub fn slider_fill(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.slider_fill)
+    }
+
+    #[inline]
+    pub fn first_line(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.first_line)
+    }
+
+    #[inline]
+    pub fn scroll(&self) -> Option<&crate::layout::scroll_markers::ScrollPseudos> {
+        self.rare().and_then(|r| r.scroll.as_deref())
     }
 
     #[inline]
@@ -1161,7 +1288,7 @@ impl ElementData {
 
     pub fn canvas_data(&self) -> Option<&CanvasData> {
         match &self.special_data {
-            SpecialElementData::Canvas(data) => Some(data),
+            SpecialElementData::Canvas(data) => Some(&**data),
             _ => None,
         }
     }
@@ -1190,14 +1317,14 @@ impl ElementData {
 
     pub fn text_input_data(&self) -> Option<&TextInputData> {
         match &self.special_data {
-            SpecialElementData::TextInput(data) => Some(data),
+            SpecialElementData::TextInput(data) => Some(&**data),
             _ => None,
         }
     }
 
     pub fn text_input_data_mut(&mut self) -> Option<&mut TextInputData> {
         match &mut self.special_data {
-            SpecialElementData::TextInput(data) => Some(data),
+            SpecialElementData::TextInput(data) => Some(&mut **data),
             _ => None,
         }
     }
@@ -1205,7 +1332,7 @@ impl ElementData {
     #[cfg(feature = "custom-widget")]
     pub fn custom_widget_data(&self) -> Option<&CustomWidgetData> {
         match &self.special_data {
-            SpecialElementData::CustomWidget(data) => Some(data),
+            SpecialElementData::CustomWidget(data) => Some(&**data),
             _ => None,
         }
     }
@@ -1213,7 +1340,7 @@ impl ElementData {
     #[cfg(feature = "custom-widget")]
     pub fn custom_widget_data_mut(&mut self) -> Option<&mut CustomWidgetData> {
         match &mut self.special_data {
-            SpecialElementData::CustomWidget(data) => Some(data),
+            SpecialElementData::CustomWidget(data) => Some(&mut **data),
             _ => None,
         }
     }
@@ -1266,7 +1393,7 @@ impl ElementData {
     #[cfg(feature = "file-input")]
     pub fn file_data(&self) -> Option<&FileData> {
         match &self.special_data {
-            SpecialElementData::FileInput(data) => Some(data),
+            SpecialElementData::FileInput(data) => Some(&**data),
             _ => None,
         }
     }
@@ -1274,7 +1401,7 @@ impl ElementData {
     #[cfg(feature = "file-input")]
     pub fn file_data_mut(&mut self) -> Option<&mut FileData> {
         match &mut self.special_data {
-            SpecialElementData::FileInput(data) => Some(data),
+            SpecialElementData::FileInput(data) => Some(&mut **data),
             _ => None,
         }
     }
@@ -1321,7 +1448,7 @@ impl ElementData {
     }
 
     pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
-        self.style_attribute = self.inline_declarations().map(|style_str| {
+        let parsed = self.inline_declarations().map(|style_str| {
             ServoArc::new(guard.wrap(parse_style_attribute(
                 style_str,
                 url_extra_data,
@@ -1330,6 +1457,11 @@ impl ElementData {
                 CssRuleType::Style,
             )))
         });
+        if parsed.is_some() {
+            self.rare_mut().style_attribute = parsed;
+        } else if let Some(rare) = self.rare.as_deref_mut() {
+            rare.style_attribute = None;
+        }
     }
 
     pub fn set_style_property(
@@ -1383,7 +1515,7 @@ impl ElementData {
         &mut self,
         guard: &SharedRwLock,
     ) -> &ServoArc<Locked<PropertyDeclarationBlock>> {
-        let cloned = match &self.style_attribute {
+        let cloned = match self.style_attribute() {
             None => Some(PropertyDeclarationBlock::new()),
             Some(arc) => {
                 let read = guard.read();
@@ -1394,10 +1526,11 @@ impl ElementData {
                     .then(|| block.clone())
             }
         };
+        let rare = self.rare_mut();
         if let Some(block) = cloned {
-            self.style_attribute = Some(ServoArc::new(guard.wrap(block)));
+            rare.style_attribute = Some(ServoArc::new(guard.wrap(block)));
         }
-        self.style_attribute.as_ref().unwrap()
+        rare.style_attribute.as_ref().unwrap()
     }
 
     pub fn remove_style_property(
@@ -1423,7 +1556,7 @@ impl ElementData {
             return false;
         };
 
-        if self.style_attribute.is_none() {
+        if self.style_attribute().is_none() {
             return false;
         }
         let style = self.mutable_style_attribute(guard);
@@ -1451,7 +1584,7 @@ impl ElementData {
         for attr in self.attrs.iter() {
             widget.attribute_changed(&attr.name.local, None, Some(&attr.value));
         }
-        self.special_data = SpecialElementData::CustomWidget(CustomWidgetData::new(widget));
+        self.special_data = SpecialElementData::CustomWidget(Box::new(CustomWidgetData::new(widget)));
     }
 
     #[cfg(feature = "custom-widget")]

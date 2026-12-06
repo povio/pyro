@@ -792,7 +792,7 @@ pub(crate) fn handle_click(
                     if files.is_empty() {
                         el.special_data = SpecialElementData::None;
                     } else {
-                        el.special_data = SpecialElementData::FileInput(files.into())
+                        el.special_data = SpecialElementData::FileInput(Box::new(files.into()))
                     }
                     let child_label_id = doc.nodes[node_id].children[1];
                     let child_text_id = doc.nodes[child_label_id].children[0];

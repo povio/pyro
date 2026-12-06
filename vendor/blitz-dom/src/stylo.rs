@@ -643,7 +643,7 @@ impl crate::document::BaseDocument {
     pub fn backdrop_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
         let base = self.pseudo_element_style_in_tree(node_id, &style::selector_parser::PseudoElement::Backdrop, false, false)?;
         let node = self.nodes.get(node_id)?;
-        let Some(block) = node.element_data().and_then(|e| e.sampled_backdrop.as_ref()) else {
+        let Some(block) = node.element_data().and_then(|e| e.sampled_backdrop()) else {
             return Some(base);
         };
         let primary = node.primary_styles()?;
@@ -690,7 +690,7 @@ impl crate::document::BaseDocument {
         if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
             let (anim, trans) = node
                 .element_data()
-                .map(|e| (&e.sampled_picker.0, &e.sampled_picker.1))?;
+                .map(|e| e.sampled_picker())?;
             if anim.is_none() && trans.is_none() {
                 return Some(base);
             }
@@ -703,10 +703,10 @@ impl crate::document::BaseDocument {
         }
         let sampled = match pseudo {
             style::selector_parser::PseudoElement::Checkmark => {
-                node.element_data().and_then(|e| e.sampled_checkmark.as_ref())
+                node.element_data().and_then(|e| e.sampled_checkmark())
             }
             style::selector_parser::PseudoElement::PickerIcon => {
-                node.element_data().and_then(|e| e.sampled_picker_icon.as_ref())
+                node.element_data().and_then(|e| e.sampled_picker_icon())
             }
             _ => None,
         };
@@ -1906,8 +1906,7 @@ impl<'a> TElement for BlitzNode<'a> {
     fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element_data()
             .expect("Not an element")
-            .style_attribute
-            .as_ref()
+            .style_attribute()
             .map(|f| f.borrow_arc())
     }
 
