@@ -1495,6 +1495,14 @@ impl LayoutPassState<'_> {
                     if height <= EPSILON || top < content_top - EPSILON || (!push_if_tall && bottom - top > height + EPSILON) {
                         continue;
                     }
+                    let ci = run.columns.partition_point(|&(_, end)| end <= top + EPSILON);
+                    if let Some(&(s, e)) = run.columns.get(ci)
+                        && ci > 0
+                        && top > s + EPSILON
+                        && bottom <= e.max(s + height) + EPSILON
+                    {
+                        continue;
+                    }
                     let (col_start, col_end) = col_of(top, false);
                     if top > col_start + EPSILON && bottom > col_end + EPSILON {
                         let floor = col_end - parent_top;
