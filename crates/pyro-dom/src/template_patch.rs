@@ -37,7 +37,7 @@ impl Patches {
 
     pub fn prepare(&mut self, dom: &mut Dom, parser_doc: u32, scope: u32, template: u32) -> bool {
         let Some(el) = dom.n(template).element() else { return false };
-        let contents = el.template_contents;
+        let contents = el.template_contents();
         // External content has a separate fetch and parsing lifecycle.
         if contents == NIL
             || el.attr("src").is_some()
@@ -86,7 +86,7 @@ impl Patches {
     }
 
     pub fn close(&mut self, dom: &mut Dom, template: u32) {
-        let Some(contents) = dom.n(template).element().map(|e| e.template_contents) else { return };
+        let Some(contents) = dom.n(template).element().map(|e| e.template_contents()) else { return };
         if let Some(patch) = self.by_contents.remove(&contents) {
             remove_if_parented(dom, patch.start);
             if let Some(end) = patch.end.filter(|&id| id != patch.start) {

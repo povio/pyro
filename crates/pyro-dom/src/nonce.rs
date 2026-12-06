@@ -302,7 +302,7 @@ impl Dom {
     /// Whether the parser dropped a duplicate attribute of `el`'s start tag (HTML parse error
     /// "duplicate-attribute"): CSP3 "is element nonceable" returns "Not Nonceable" for it.
     pub fn had_duplicate_attributes(&self, el: NodeId) -> bool {
-        self.element(el).is_ok_and(|e| e.had_duplicate_attributes)
+        self.element(el).is_ok_and(|e| e.had_duplicate_attributes())
     }
 
     /// Whether inline style CSP checks wait for `doc` (or for another document of this DOM).

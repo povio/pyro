@@ -713,7 +713,7 @@ impl Parser<'_> {
                         element_flags::SCRIPT_ALREADY_STARTED
                     };
                     // The XML parser's scripts are not force async either.
-                    element.script_force_async = false;
+                    element.set_script_force_async(false);
                     let mut expanded = FxHashSet::default();
                     for (key, value) in attributes {
                         let ns = if key.as_namespace_binding().is_some() {
@@ -1195,7 +1195,7 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
     }
     let inert = dom.inert_doc_for_pub(owner);
     let frag = dom.alloc_raw(NodeKind::Fragment(FragmentData::new(id, None, 0)), inert);
-    dom.n_mut(id).element_mut().expect("template element").template_contents = frag;
+    dom.n_mut(id).element_mut().expect("template element").set_template_contents(frag);
     (id, frag)
 }
 

@@ -99,7 +99,7 @@ impl Dom {
     /// then updates nothing (a list box without a selected option keeps its selectedcontent when
     /// an unselected option is removed), and none is left showing an option no longer selected.
     fn fill_one_selectedcontent(&mut self, select: u32, option: u32, sc: u32) {
-        let shown = self.n(select).element().and_then(|e| e.control.as_ref()).and_then(|c| c.selectedcontent_option);
+        let shown = self.n(select).element().and_then(|e| e.control()).and_then(|c| c.selectedcontent_option);
         if shown == Some(option) {
             self.fill_selectedcontent(option, sc);
         } else {
@@ -118,7 +118,7 @@ impl Dom {
         if select == NIL {
             return;
         }
-        let control = self.n(select).element().and_then(|e| e.control.as_ref());
+        let control = self.n(select).element().and_then(|e| e.control());
         if !control.is_some_and(|c| c.selectedcontent_option.is_some()) {
             if let Some(option) = self.selectedcontent_shown_option(select) {
                 self.fill_one_selectedcontent(select, option, sc);
@@ -132,7 +132,7 @@ impl Dom {
     /// Records the option `select`'s selectedcontents were filled from.
     pub(crate) fn note_selectedcontent_option(&mut self, select: u32, option: u32) {
         if let Some(e) = self.n_mut(select).element_mut() {
-            e.control.get_or_insert_with(Default::default).selectedcontent_option = Some(option);
+            e.control_or_insert().selectedcontent_option = Some(option);
         }
     }
 
@@ -143,7 +143,7 @@ impl Dom {
             return;
         }
         let Some(option) = self.selectedcontent_shown_option(select) else { return };
-        let shown = self.n(select).element().and_then(|e| e.control.as_ref()).and_then(|c| c.selectedcontent_option);
+        let shown = self.n(select).element().and_then(|e| e.control()).and_then(|c| c.selectedcontent_option);
         if !force && shown == Some(option) {
             return;
         }
