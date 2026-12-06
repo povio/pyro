@@ -1088,11 +1088,12 @@ fn selection_range_object<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Val
 /// focusing steps observe it and do not initialize a new collapsed caret.
 fn focus_nested_selection_host(page: &Rc<PageDom>, anchor: Point, focus: Point) {
     let dom = page.dom.borrow();
-    let Some(active) = dom.focused(page.document()).ok().flatten() else { return };
-    let Some(outer) = editing::editing_host(&dom, active) else { return };
     let Some(inner) = editing::editing_host(&dom, anchor.0) else { return };
-    if inner == outer || !dom.contains(outer, inner).unwrap_or(false)
-        || editing::editing_host(&dom, focus.0) != Some(inner) || editing::plaintext_at(&dom, inner) { return; }
+    if editing::editing_host(&dom, focus.0) != Some(inner) || editing::plaintext_at(&dom, inner) { return; }
+    if let Some(active) = dom.focused(page.document()).ok().flatten() {
+        let Some(outer) = editing::editing_host(&dom, active) else { return };
+        if inner == outer || !dom.contains(outer, inner).unwrap_or(false) { return; }
+    }
     drop(dom);
     crate::input::focus_element(page, inner);
 }

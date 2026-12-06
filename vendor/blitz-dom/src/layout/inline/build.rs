@@ -1981,7 +1981,8 @@ fn build_inline_layout_with(
                 let holder = annotations.ruby_state.ruby.unwrap_or(node_id);
                 annotations.found.push((node_id, TextAnnotationKind::Ruby { base: end..end }, holder, Some(base_idx), None));
             } else {
-                annotations.annotate_ruby_base(node_id, builder, is_rtc);
+                let pushed_strut = annotations.annotate_ruby_base(node_id, builder, is_rtc);
+                bidi_scan.empty_box_struts |= pushed_strut;
             }
             // pyro: its absolutely positioned and floating descendants (its `::before` and
             // `::after` too) are no annotation text: they are positioned as out of flow boxes of
@@ -2319,7 +2320,7 @@ fn build_inline_layout_with(
                                     annotations.flush_anon_base(builder);
                                     annotations.ruby_state.reset_segment();
                                 }
-                                annotations.open_anon_base_if_needed(builder);
+                                annotations.open_anon_base_if_needed(builder, false);
                                 None
                             } else {
                                 None
@@ -2741,7 +2742,7 @@ fn build_inline_layout_with(
                                     annotations.flush_anon_base(builder);
                                     annotations.ruby_state.reset_segment();
                                 }
-                                annotations.open_anon_base_if_needed(builder);
+                                annotations.open_anon_base_if_needed(builder, false);
                                 annotations.ruby_state.anon_base_node.get_or_insert(node_id);
                             }
                         }
@@ -2814,7 +2815,7 @@ fn build_inline_layout_with(
                             });
                         }
                         if let Some((base_idx, start)) = ruby_base_box {
-                            annotations.ruby_state.bases.push((base_idx, start..start, Some(node_id), false));
+                            annotations.ruby_state.bases.push((base_idx, start..start, Some(node_id), false, false));
                         }
                         if in_explicit_rb {
                             builder.push_text("\u{2060}");
@@ -2941,7 +2942,7 @@ fn build_inline_layout_with(
                                     {
                                         annotations.ruby_state.reset_segment();
                                     }
-                                    annotations.open_anon_base_if_needed(builder);
+                                    annotations.open_anon_base_if_needed(builder, true);
                                     let text = text_transformer.transform(&data.content, parent_text_transform, builder);
                                     let text = text.replace(['\n', '\r'], " ");
                                     push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
@@ -2961,8 +2962,8 @@ fn build_inline_layout_with(
                                         .ruby_state
                                         .bases
                                         .get(annotations.ruby_state.rt_idx)
-                                        .and_then(|(_, r, base_node, _)| {
-                                            base_node.is_none().then(|| builder.text().get(r.clone())).flatten()
+                                        .and_then(|(_, r, base_node, _, bare_ws)| {
+                                            (*bare_ws && base_node.is_none()).then(|| builder.text().get(r.clone())).flatten()
                                         })
                                         .is_some_and(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
                                     if next_is_ws {
@@ -3021,7 +3022,7 @@ fn build_inline_layout_with(
                                         annotations.flush_anon_base(builder);
                                         annotations.ruby_state.reset_segment();
                                     }
-                                    annotations.open_anon_base_if_needed(builder);
+                                    annotations.open_anon_base_if_needed(builder, true);
                                 }
                                 (
                                     _,
@@ -3035,7 +3036,7 @@ fn build_inline_layout_with(
                                         annotations.flush_anon_base(builder);
                                         annotations.ruby_state.reset_segment();
                                     }
-                                    annotations.open_anon_base_if_needed(builder);
+                                    annotations.open_anon_base_if_needed(builder, true);
                                     let text = text_transformer.transform(&data.content, parent_text_transform, builder);
                                     let text = text.replace(['\n', '\r'], " ");
                                     push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
@@ -3050,7 +3051,7 @@ fn build_inline_layout_with(
                             annotations.flush_anon_base(builder);
                             annotations.ruby_state.reset_segment();
                         }
-                        annotations.open_anon_base_if_needed(builder);
+                        annotations.open_anon_base_if_needed(builder, false);
                     }
                 } else if letter.is_none()
                     && annotations.ruby_state.rtc_rt_idx.is_some()
@@ -3104,7 +3105,7 @@ fn build_inline_layout_with(
                                 annotations.flush_anon_base(builder);
                                 annotations.ruby_state.reset_segment();
                             }
-                            annotations.open_anon_base_if_needed(builder);
+                            annotations.open_anon_base_if_needed(builder, false);
                         }
                         let content = &data.content;
                         let head = &content[..split.range.start];
@@ -3342,10 +3343,12 @@ struct RubySegmentState {
     ruby: Option<NodeId>,
     /// Whether `ruby` is an anonymous ruby container (for misparented `<rb>`/`<rt>`/`<rbc>`/`<rtc>`).
     anon_ruby: bool,
-    /// Bases in the current ruby segment: `(base_idx, byte_range, base_node_id, trailing_pending)` into `builder.text()`.
-    bases: Vec<(usize, std::ops::Range<usize>, Option<NodeId>, bool)>,
+    /// Bases in the current ruby segment: `(base_idx, byte_range, base_node_id, trailing_pending, bare_ws)` into `builder.text()`.
+    bases: Vec<(usize, std::ops::Range<usize>, Option<NodeId>, bool, bool)>,
     /// Open anonymous ruby base `(base_idx, start_byte_offset, had_pending_ws)` in `builder.text()`, if any.
     anon_base: Option<(usize, usize, bool)>,
+    /// Whether the currently open anonymous ruby base has seen only bare whitespace text nodes.
+    anon_base_bare_ws: bool,
     /// Atomic in-flow inline box inside an open anonymous ruby base (if any).
     anon_base_node: Option<NodeId>,
     /// Next base index to pair with a direct `<rt>` in this segment.
@@ -3362,6 +3365,7 @@ impl RubySegmentState {
     fn reset_segment(&mut self) {
         self.bases.clear();
         self.anon_base = None;
+        self.anon_base_bare_ws = false;
         self.anon_base_node = None;
         self.rt_idx = 0;
         self.in_annotations = false;
@@ -3413,7 +3417,10 @@ impl FoundAnnotations {
         id
     }
 
-    fn open_anon_base_if_needed(&mut self, builder: &mut TreeBuilder<TextBrush>) {
+    fn open_anon_base_if_needed(&mut self, builder: &mut TreeBuilder<TextBrush>, bare_ws: bool) {
+        if !bare_ws {
+            self.ruby_state.anon_base_bare_ws = false;
+        }
         if self.ruby_state.anon_base.is_some() {
             return;
         }
@@ -3421,6 +3428,7 @@ impl FoundAnnotations {
         let start = builder.text().len();
         let had_pending = builder.has_pending_whitespace();
         self.ruby_state.anon_base = Some((base_idx, start, had_pending));
+        self.ruby_state.anon_base_bare_ws = bare_ws;
         let (lead, _, extra_ws) = ruby_extra_of(&self.ruby_extra, base_idx);
         if lead > 0.0 {
             let scale = builder.scale();
@@ -3445,6 +3453,7 @@ impl FoundAnnotations {
 
     fn flush_anon_base(&mut self, builder: &mut TreeBuilder<TextBrush>) {
         let anon_node = self.ruby_state.anon_base_node.take();
+        let bare_ws = std::mem::take(&mut self.ruby_state.anon_base_bare_ws);
         let Some((base_idx, mut start, had_pending)) = self.ruby_state.anon_base.take() else {
             return;
         };
@@ -3473,7 +3482,7 @@ impl FoundAnnotations {
                 break;
             }
         }
-        self.ruby_state.bases.push((base_idx, start..end, anon_node, false));
+        self.ruby_state.bases.push((base_idx, start..end, anon_node, false, bare_ws));
         let (_, trail, extra_ws) = ruby_extra_of(&self.ruby_extra, base_idx);
         if extra_ws > 0.0 {
             builder.pop_style_span();
@@ -3546,7 +3555,7 @@ impl FoundAnnotations {
             }
         }
         let own_trailing = trailing_pending && (end > start || !had_pending);
-        self.ruby_state.bases.push((base_idx, start..end, Some(node_id), own_trailing));
+        self.ruby_state.bases.push((base_idx, start..end, Some(node_id), own_trailing, false));
     }
 
     /// pyro: the style of element `node_id` on the first line, when its content starting at text
@@ -3605,7 +3614,8 @@ impl FoundAnnotations {
     }
 
     /// The annotation `node_id` paired with its corresponding base in the current segment.
-    fn annotate_ruby_base(&mut self, node_id: NodeId, builder: &mut TreeBuilder<TextBrush>, is_rtc: bool) {
+    /// Returns whether an empty-box strut was pushed into `builder`.
+    fn annotate_ruby_base(&mut self, node_id: NodeId, builder: &mut TreeBuilder<TextBrush>, is_rtc: bool) -> bool {
         self.ruby_state.in_annotations = true;
         let resolve_range = |text: &str, r: &std::ops::Range<usize>, trailing: bool| {
             if trailing && text.as_bytes().get(r.end) == Some(&b' ') {
@@ -3614,27 +3624,67 @@ impl FoundAnnotations {
                 r.clone()
             }
         };
+        let mut pushed_strut = false;
+        let mut push_empty_base = |this: &mut Self, builder: &mut TreeBuilder<TextBrush>| {
+            let end = builder.text().len();
+            let base_idx = this.alloc_base_idx();
+            let (w, _, _) = ruby_extra_of(&this.ruby_extra, base_idx);
+            if w > 0.0 {
+                let scale = builder.scale();
+                builder.push_inline_box(InlineBox {
+                    id: node_id.as_u64(),
+                    kind: InlineBoxKind::SpanStart,
+                    index: 0,
+                    width: w * scale,
+                    height: 0.0,
+                    baseline: None,
+                    vertical_align: Default::default(),
+                    rtl: false,
+                    central: false,
+                    glue: false,
+                    clone: false,
+                });
+                builder.push_inline_box(InlineBox {
+                    id: node_id.as_u64(),
+                    kind: InlineBoxKind::SpanEnd,
+                    index: 0,
+                    width: 0.0,
+                    height: 0.0,
+                    baseline: None,
+                    vertical_align: Default::default(),
+                    rtl: false,
+                    central: false,
+                    glue: false,
+                    clone: false,
+                });
+                if builder.text().is_empty() {
+                    builder.push_empty_box_strut();
+                    pushed_strut = true;
+                }
+            }
+            (end..end, Some(base_idx), None)
+        };
         let (base, base_idx, base_node) = if is_rtc {
-            if let (Some((first_idx, first, first_node, _)), Some((_, last, _, last_trail))) =
+            if let (Some((first_idx, first, first_node, _, _)), Some((_, last, _, last_trail, _))) =
                 (self.ruby_state.bases.first(), self.ruby_state.bases.last())
             {
                 let last = resolve_range(builder.text(), last, *last_trail);
                 (first.start..last.end, Some(*first_idx), *first_node)
             } else {
-                let end = builder.text().len();
-                (end..end, None, None)
+                push_empty_base(self, builder)
             }
         } else {
             let text = builder.text();
-            let is_anon_ws = |range: &std::ops::Range<usize>, base_node: Option<NodeId>| {
-                base_node.is_none()
+            let is_anon_ws = |range: &std::ops::Range<usize>, base_node: Option<NodeId>, bare_ws: bool| {
+                bare_ws
+                    && base_node.is_none()
                     && text
                         .get(range.clone())
                         .is_some_and(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()))
             };
             let idx = if let Some(ref mut rtc_idx) = self.ruby_state.rtc_rt_idx {
-                while let Some((_, range, base_node, _)) = self.ruby_state.bases.get(*rtc_idx) {
-                    if is_anon_ws(range, *base_node) {
+                while let Some((_, range, base_node, _, bare_ws)) = self.ruby_state.bases.get(*rtc_idx) {
+                    if is_anon_ws(range, *base_node, *bare_ws) {
                         *rtc_idx += 1;
                     } else {
                         break;
@@ -3644,8 +3694,8 @@ impl FoundAnnotations {
                 *rtc_idx += 1;
                 i
             } else {
-                while let Some((_, range, base_node, _)) = self.ruby_state.bases.get(self.ruby_state.rt_idx) {
-                    if is_anon_ws(range, *base_node) {
+                while let Some((_, range, base_node, _, bare_ws)) = self.ruby_state.bases.get(self.ruby_state.rt_idx) {
+                    if is_anon_ws(range, *base_node, *bare_ws) {
                         self.ruby_state.rt_idx += 1;
                     } else {
                         break;
@@ -3655,46 +3705,15 @@ impl FoundAnnotations {
                 self.ruby_state.rt_idx += 1;
                 i
             };
-            if let Some((base_idx, range, base_node, trailing)) = self.ruby_state.bases.get(idx) {
+            if let Some((base_idx, range, base_node, trailing, _)) = self.ruby_state.bases.get(idx) {
                 (resolve_range(text, range, *trailing), Some(*base_idx), *base_node)
             } else {
-                let end = builder.text().len();
-                let base_idx = self.alloc_base_idx();
-                let (w, _, _) = ruby_extra_of(&self.ruby_extra, base_idx);
-                if w > 0.0 && !builder.text().is_empty() {
-                    let scale = builder.scale();
-                    builder.push_inline_box(InlineBox {
-                        id: node_id.as_u64(),
-                        kind: InlineBoxKind::SpanStart,
-                        index: 0,
-                        width: w * scale,
-                        height: 0.0,
-                        baseline: None,
-                        vertical_align: Default::default(),
-                        rtl: false,
-                        central: false,
-                        glue: false,
-                        clone: false,
-                    });
-                    builder.push_inline_box(InlineBox {
-                        id: node_id.as_u64(),
-                        kind: InlineBoxKind::SpanEnd,
-                        index: 0,
-                        width: 0.0,
-                        height: 0.0,
-                        baseline: None,
-                        vertical_align: Default::default(),
-                        rtl: false,
-                        central: false,
-                        glue: false,
-                        clone: false,
-                    });
-                }
-                (end..end, Some(base_idx), None)
+                push_empty_base(self, builder)
             }
         };
         let holder = self.ruby_state.ruby.unwrap_or(node_id);
         self.found.push((node_id, TextAnnotationKind::Ruby { base }, holder, base_idx, base_node));
+        pushed_strut
     }
 }
 
