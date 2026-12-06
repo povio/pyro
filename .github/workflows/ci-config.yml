@@ -7,6 +7,7 @@ on:
       - .github/actions/**
       - .github/actionlint.yaml
       - scripts/ci/**
+      - scripts/setup-forge.sh
       - bench/wpt/fetch-wpt.sh
       - bench/wpt/prepare-ci-wpt.sh
   push:
@@ -16,6 +17,7 @@ on:
       - .github/actions/**
       - .github/actionlint.yaml
       - scripts/ci/**
+      - scripts/setup-forge.sh
       - bench/wpt/fetch-wpt.sh
       - bench/wpt/prepare-ci-wpt.sh
   workflow_dispatch:

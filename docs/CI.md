@@ -30,8 +30,11 @@ untracked files. Hosted jobs still use Actions caching. The first job per regist
 skip the Actions cache download and extraction (the 74 MB subset cache took 6m34s just to extract in one main run).
 
 Registry/git downloads are cached separately from compiler objects. WPT does not save large Cargo target archives;
-sccache covers ordinary Rust compilation, including vendored/path crates. PGO scripts explicitly disable the compiler
-wrapper for instrumented/profile-use builds because sccache does not hash the profile file. JSC consumers on macOS
+`wptiter` CI builds (`wpt.yml` and `native-tests.yml` `workflow_dispatch`) use Forge (`scripts/setup-forge.sh` via
+`.github/actions/rust-setup` with `forge: 'true'`) and share compiled crates through Forge's content-addressed store
+(`$HOME/Library/Caches/pyro-forge` on self-hosted macOS, `/mnt/pyro-forge` on hosted Linux). Shipping release, Windows,
+and PGO builds remain on LLVM (`sccache` covers non-PGO LLVM builds, while PGO scripts explicitly disable the compiler
+wrapper for instrumented/profile-use builds because sccache does not hash the profile file). JSC consumers on macOS
 use their workspace artifact instead of deleting a shared home-directory build another runner might be using.
 
 Validation:
