@@ -34,7 +34,7 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  
 diff -ruN a/color/color_function.rs b/color/color_function.rs
 --- a/color/color_function.rs	2026-11-11 19:55:57
-+++ b/color/color_function.rs	2026-12-06 15:52:25
++++ b/color/color_function.rs	2026-12-06 18:41:58
 @@ -13,11 +13,13 @@
      parsing::{NumberOrAngleComponent, NumberOrPercentageComponent},
  };
@@ -864,7 +864,7 @@ diff -ruN a/color/mod.rs b/color/mod.rs
  
 diff -ruN a/color/parsing.rs b/color/parsing.rs
 --- a/color/parsing.rs	2026-11-11 19:55:57
-+++ b/color/parsing.rs	2026-12-06 15:52:25
++++ b/color/parsing.rs	2026-12-06 18:41:58
 @@ -14,6 +14,7 @@
      component::{ColorComponent, ColorComponentType},
  };
@@ -1756,7 +1756,7 @@ diff -ruN a/device/servo.rs b/device/servo.rs
                  // Deprecated system colors (CSS Color 4) mapped to Canvas.
 diff -ruN a/dom.rs b/dom.rs
 --- a/dom.rs	2026-11-11 19:55:57
-+++ b/dom.rs	2026-12-06 15:49:56
++++ b/dom.rs	2026-12-06 18:41:58
 @@ -498,6 +498,11 @@
  
      /// Get this element's style attribute.
@@ -2067,7 +2067,7 @@ diff -ruN a/invalidation/element/element_wrapper.rs b/invalidation/element/eleme
              Some(snapshot) if snapshot.has_attrs() => snapshot.has_class(name, case_sensitivity),
 diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/invalidation_map.rs
 --- a/invalidation/element/invalidation_map.rs	2026-11-11 19:55:57
-+++ b/invalidation/element/invalidation_map.rs	2026-12-05 22:09:43
++++ b/invalidation/element/invalidation_map.rs	2026-12-06 18:55:08
 @@ -399,6 +399,11 @@
      pub used: bool,
      /// Flag indicating if invalidating a relative selector requires ancestor traversal.
@@ -2108,16 +2108,20 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      // In normal invalidations, type-based dependencies don't need to be explicitly tracked;
      // elements don't change their types, and mutations cause invalidations to go descendant
      // (Where they are about to be styled anyway), and/or later-sibling direction (Where they
-@@ -703,6 +715,8 @@
+@@ -703,6 +715,12 @@
              return add_attr_dependency(&local_name!("size"), collector);
          },
          NonTSPseudoClass::Lang(..) => local_name!("lang"),
++        NonTSPseudoClass::Heading(..) => {
++            add_attr_dependency(&LocalName::from("headingoffset"), collector)?;
++            return add_attr_dependency(&LocalName::from("headingreset"), collector);
++        },
 +        #[cfg(feature = "servo")]
 +        NonTSPseudoClass::LinkTo(..) => local_name!("href"),
          NonTSPseudoClass::CustomState(ref name) => {
              return add_custom_state_dependency(&name.0, collector);
          },
-@@ -720,6 +734,7 @@
+@@ -720,6 +738,7 @@
      if element_state.is_empty() {
          return Ok(());
      }
@@ -2125,7 +2129,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      let dependency = collector.dependency();
      collector.state_map().insert(
          StateDependency {
-@@ -913,6 +928,13 @@
+@@ -913,6 +932,13 @@
          }
      }
  
@@ -2139,18 +2143,18 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
          if self.relative_inner_collector.is_none() {
              &mut self.map.other_attribute_affecting_selectors
-@@ -1436,6 +1458,11 @@
-         &mut self
-             .relative_selector_invalidation_map
+@@ -1438,6 +1464,11 @@
              .state_affecting_selectors
-+    }
-+
+     }
+ 
 +    fn note_state_dependency(&mut self, element_state: ElementState) {
 +        self.additional_relative_selector_invalidation_map
 +            .state_dependencies |= element_state;
-     }
- 
++    }
++
      fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
+         &mut self
+             .relative_selector_invalidation_map
 diff -ruN a/invalidation/element/relative_selector.rs b/invalidation/element/relative_selector.rs
 --- a/invalidation/element/relative_selector.rs	2026-11-11 19:55:57
 +++ b/invalidation/element/relative_selector.rs	2026-11-18 10:25:16
@@ -2252,7 +2256,7 @@ diff -ruN a/invalidation/media_queries.rs b/invalidation/media_queries.rs
  /// media queries that evaluated successfully.
 diff -ruN a/invalidation/stylesheets.rs b/invalidation/stylesheets.rs
 --- a/invalidation/stylesheets.rs	2026-11-11 19:55:57
-+++ b/invalidation/stylesheets.rs	2026-12-06 15:52:25
++++ b/invalidation/stylesheets.rs	2026-12-06 18:41:58
 @@ -669,7 +669,12 @@
                      // Do nothing, this animation can't affect the style of existing elements.
                  }
@@ -9749,7 +9753,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-06 06:28:54
++++ b/servo/selector_parser.rs	2026-12-06 18:41:58
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -10960,7 +10964,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-06 15:49:56
++++ b/style_adjuster.rs	2026-12-06 18:41:58
 @@ -184,8 +184,101 @@
          self.style
              .mutate_box()
@@ -11807,7 +11811,7 @@ diff -ruN a/style_resolver.rs b/style_resolver.rs
          stylist.push_applicable_declarations(
 diff -ruN a/stylesheets/color_profile_rule.rs b/stylesheets/color_profile_rule.rs
 --- a/stylesheets/color_profile_rule.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/stylesheets/color_profile_rule.rs	2026-12-06 15:52:25
++++ b/stylesheets/color_profile_rule.rs	2026-12-06 18:41:58
 @@ -0,0 +1,211 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -13106,7 +13110,7 @@ diff -ruN a/stylesheets/location_rule.rs b/stylesheets/location_rule.rs
 +}
 diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
 --- a/stylesheets/mod.rs	2026-11-11 19:55:57
-+++ b/stylesheets/mod.rs	2026-12-06 15:52:25
++++ b/stylesheets/mod.rs	2026-12-06 18:41:58
 @@ -5,6 +5,7 @@
  //! Style sheets and their CSS rules.
  
@@ -13304,7 +13308,7 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
  }
 diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
 --- a/stylesheets/rule_parser.rs	2026-11-11 19:55:57
-+++ b/stylesheets/rule_parser.rs	2026-12-06 15:52:25
++++ b/stylesheets/rule_parser.rs	2026-12-06 18:41:58
 @@ -30,9 +30,9 @@
  use crate::stylesheets::{
      AllowImportRules, AppearanceBaseRule, CorsMode, CssRule, CssRuleType, CssRuleTypes, CssRules,
@@ -13524,7 +13528,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
          Ok(())
 diff -ruN a/stylesheets/rules_iterator.rs b/stylesheets/rules_iterator.rs
 --- a/stylesheets/rules_iterator.rs	2026-11-11 19:55:57
-+++ b/stylesheets/rules_iterator.rs	2026-12-06 15:52:25
++++ b/stylesheets/rules_iterator.rs	2026-12-06 18:41:58
 @@ -91,10 +91,13 @@
              | CssRule::Property(_)
              | CssRule::LayerStatement(_)
@@ -13569,7 +13573,7 @@ diff -ruN a/stylesheets/scope_rule.rs b/stylesheets/scope_rule.rs
                  proximity: ScopeProximity::new(proximity),
 diff -ruN a/stylesheets/stylesheet.rs b/stylesheets/stylesheet.rs
 --- a/stylesheets/stylesheet.rs	2026-11-11 19:55:57
-+++ b/stylesheets/stylesheet.rs	2026-12-06 15:52:25
++++ b/stylesheets/stylesheet.rs	2026-12-06 18:41:58
 @@ -229,6 +229,9 @@
      pub media: Arc<Locked<MediaList>>,
      /// Whether this stylesheet should be disabled.
@@ -13671,7 +13675,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-06 15:52:25
++++ b/stylist.rs	2026-12-06 18:41:58
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -17114,7 +17118,7 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
                  *value = op(*value);
 diff -ruN a/values/computed/color.rs b/values/computed/color.rs
 --- a/values/computed/color.rs	2026-11-11 19:55:57
-+++ b/values/computed/color.rs	2026-12-06 15:52:25
++++ b/values/computed/color.rs	2026-12-06 18:41:58
 @@ -5,6 +5,8 @@
  //! Computed color values.
  
@@ -17700,7 +17704,7 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
          }
 diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percentage.rs
 --- a/values/computed/length_percentage.rs	2026-11-11 19:55:57
-+++ b/values/computed/length_percentage.rs	2026-12-06 00:03:54
++++ b/values/computed/length_percentage.rs	2026-12-06 18:41:58
 @@ -149,6 +149,10 @@
          Self::new_percent(Percentage::hundred())
      }
