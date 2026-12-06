@@ -832,6 +832,7 @@ pub enum ElClass {
     SvgAnimateMotion,
     SvgAnimateTransform,
     MathMl,
+    MathMlA,
     Other,
 }
 
@@ -907,7 +908,7 @@ pub fn class_for(dom: &Dom, id: NodeId) -> ElClass {
         };
     }
     if e.namespace() == &markup5ever::ns!(mathml) {
-        return ElClass::MathMl;
+        return if &*e.name.local == "a" { ElClass::MathMlA } else { ElClass::MathMl };
     }
     if !e.is_html() {
         return ElClass::Other;
@@ -1156,6 +1157,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         SvgAnimateMotion => s.wrap::<crate::svg_animation_element::SvgAnimateMotionElement>(d, k),
         SvgAnimateTransform => s.wrap::<crate::svg_animation_element::SvgAnimateTransformElement>(d, k),
         MathMl => s.wrap::<MathMlElement>(d, k),
+        MathMlA => s.wrap::<MathMlAnchorElement>(d, k),
         Other => s.wrap::<Element>(d, k),
     }
 }
@@ -1382,6 +1384,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         SvgAnimateMotion => crate::svg_animation_element::SvgAnimateMotionElement::NAME,
         SvgAnimateTransform => crate::svg_animation_element::SvgAnimateTransformElement::NAME,
         MathMl => MathMlElement::NAME,
+        MathMlA => MathMlAnchorElement::NAME,
         Other => Element::NAME,
     }
 }
@@ -1549,6 +1552,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         SvgAnimateMotion => crate::node::wrap_new_node::<crate::svg_animation_element::SvgAnimateMotionElement>(s, page, el, new_target),
         SvgAnimateTransform => crate::node::wrap_new_node::<crate::svg_animation_element::SvgAnimateTransformElement>(s, page, el, new_target),
         MathMl => crate::node::wrap_new_node::<MathMlElement>(s, page, el, new_target),
+        MathMlA => crate::node::wrap_new_node::<MathMlAnchorElement>(s, page, el, new_target),
         Other => crate::node::wrap_new_node::<Element>(s, page, el, new_target),
     }
 }
@@ -2434,7 +2438,7 @@ fn define_hyperlink_parts<C: JsClass<Data = NodeData>, const SVG: bool>(def: &mu
     part!("password", password, set_password, "");
 }
 
-fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
+fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>, stringifier: bool) {
     reflect_url!(def, "href", "href");
     reflect_str!(def, "target", "target");
     reflect_str!(def, "download", "download");
@@ -2444,10 +2448,12 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "ping", "ping");
     reflect_tokens!(def, "relList", "rel");
-    def.pure_method("toString", 0, |s, n, _a| {
-        let dom = n.page().dom.borrow();
-        Ok(s.string(&dom.get_attribute(n.id, "href").js()?.map(|h| resolve_url(&dom, n.id, h)).unwrap_or_default()))
-    });
+    if stringifier {
+        def.pure_method("toString", 0, |s, n, _a| {
+            let dom = n.page().dom.borrow();
+            Ok(s.string(&dom.get_attribute(n.id, "href").js()?.map(|h| resolve_url(&dom, n.id, h)).unwrap_or_default()))
+        });
+    }
     define_hyperlink_parts::<C, false>(def);
 }
 
@@ -2477,7 +2483,7 @@ fn define_interest_invoker<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
 
 simple_class!(HtmlAnchorElement, "HTMLAnchorElement", HtmlElement, |def| {
     define_interest_invoker(def);
-    define_hyperlink(def);
+    define_hyperlink(def, true);
     reflect_str!(def, "coords", "coords");
     reflect_str!(def, "charset", "charset");
     reflect_str!(def, "name", "name");
@@ -2494,7 +2500,7 @@ simple_class!(HtmlAnchorElement, "HTMLAnchorElement", HtmlElement, |def| {
 });
 simple_class!(HtmlAreaElement, "HTMLAreaElement", HtmlElement, |def| {
     define_interest_invoker(def);
-    define_hyperlink(def);
+    define_hyperlink(def, true);
     reflect_str!(def, "alt", "alt");
     reflect_str!(def, "coords", "coords");
     reflect_str!(def, "shape", "shape");
@@ -4659,6 +4665,11 @@ impl JsClass for MathMlElement {
         });
     }
 }
+simple_class!(MathMlAnchorElement, "MathMLAnchorElement", MathMlElement, |def| {
+    // MathML Core § 3.2.1: MathMLAnchorElement includes HyperlinkElementUtils
+    // (no `stringifier` on href, unlike HTMLHyperlinkElementUtils).
+    define_hyperlink(def, false);
+});
 /// The nearest `<svg>` ancestor of an SVG element (SVG 2 `ownerSVGElement`): none for the outermost
 /// one, and not through a `foreignObject` or a non-SVG ancestor (an `<svg>` in HTML content is outermost).
 fn svg_owner(dom: &Dom, el: NodeId) -> Option<NodeId> {
@@ -6736,6 +6747,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlMicrophoneElement>();
     engine.register::<SvgElement>();
     engine.register::<MathMlElement>();
+    engine.register::<MathMlAnchorElement>();
     engine.register::<SvgGraphicsElement>();
     engine.register::<SvgGElement>();
     engine.register::<SvgDefsElement>();

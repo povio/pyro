@@ -229,7 +229,7 @@ impl Dom {
     }
 
     /// `node` came into or is about to leave its parent: when that is a `<picture>`, a relevant
-    /// mutation of the `<img>` itself, or of the picture's `<img>` children for a `<source>`.
+    /// mutation of the `<img>` itself, or of following `<img>` siblings for a `<source>`.
     pub(crate) fn note_picture_child_change(&mut self, node: u32) {
         if !self.resources.enabled {
             return;
@@ -242,10 +242,13 @@ impl Dom {
         }
         if self.is_html_img(node) {
             self.note_current_src_update(node);
+            self.push_resource(node, ResourceKind::Img, ResourceReason::SourceChanged);
         } else if self.n(node).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("source")) {
-            let images: Vec<u32> = self.child_idx_iter(parent).filter(|&c| self.is_html_img(c)).collect();
+            let images: Vec<u32> =
+                self.child_idx_iter(parent).skip_while(|&c| c != node).skip(1).filter(|&c| self.is_html_img(c)).collect();
             for img in images {
                 self.note_current_src_update(img);
+                self.push_resource(img, ResourceKind::Img, ResourceReason::SourceChanged);
             }
         }
     }
@@ -534,8 +537,7 @@ impl Dom {
                 let later: Vec<u32> = self.child_idx_iter(parent).skip_while(|&c| c != idx).skip(1).filter(|&c| self.is_html_img(c)).collect();
                 for img in later {
                     self.note_current_src_update(img);
-                    let id = self.id_of(img);
-                    self.queue_image_update(id);
+                    self.push_resource(img, ResourceKind::Img, ResourceReason::SourceChanged);
                 }
             }
         }
@@ -582,7 +584,7 @@ impl Dom {
         // An `<img>`'s CORS settings and referrer policy are relevant mutations too (HTML "update
         // the image data" restarts with them).
         let relevant = matches!(local, "src" | "href" | "rel" | "media" | "srcset" | "type" | "disabled" | "data")
-            || (matches!(local, "crossorigin" | "referrerpolicy" | "loading")
+            || (matches!(local, "crossorigin" | "referrerpolicy" | "loading" | "sizes")
                 && self.n(idx).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("img")))
             // pyro: an SVG `<image>`'s CORS settings are its request's mode too (a change is a new
             // request, with its own tainting).
@@ -600,7 +602,7 @@ impl Dom {
             // it is connected (`new Image()`, a tree built before insertion).
             // The loader drops events of a document without a browsing
             // context (template contents, createHTMLDocument).
-            if matches!(local, "src" | "srcset" | "loading")
+            if matches!(local, "src" | "srcset" | "sizes" | "loading")
                 && self.n(idx).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("img"))
             {
                 let reason =
@@ -617,7 +619,7 @@ impl Dom {
             if k == ResourceKind::Script && !script_src {
                 return;
             }
-            let reason = if k == ResourceKind::Img && matches!(local, "src" | "srcset") {
+            let reason = if k == ResourceKind::Img && matches!(local, "src" | "srcset" | "sizes") {
                 ResourceReason::SourceChanged
             } else {
                 ResourceReason::AttrChanged

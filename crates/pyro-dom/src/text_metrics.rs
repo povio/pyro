@@ -96,8 +96,14 @@ pub fn parse_font(value: &str, parent_size: f64) -> Option<FontSpec> {
 
 /// [`parse_font`] with the `line-height` the `lh` unit of the font size resolves against
 /// (CSS Values 4: the computed `line-height` of the element the font is relative to, which for
-/// canvas is the canvas element's).
-pub fn parse_font_lh(value: &str, parent_size: f64, parent_line_height: f64) -> Option<FontSpec> {
+/// canvas is the canvas element's) and the root element's computed `font-size` and `line-height`.
+pub fn parse_font_with_root(
+    value: &str,
+    parent_size: f64,
+    parent_line_height: f64,
+    root_size: f64,
+    root_line_height: f64,
+) -> Option<FontSpec> {
     use style::context::QuirksMode;
     use style::stylesheets::{CssRuleType, Origin};
     use style_traits::ToCss;
@@ -143,7 +149,7 @@ pub fn parse_font_lh(value: &str, parent_size: f64, parent_line_height: f64) -> 
     };
     let stretch_css = font.font_width.to_css_string();
     let stretch = STRETCHES.iter().copied().find(|k| *k == stretch_css).unwrap_or("normal");
-    let size = font_size_px(&font.font_size.to_css_string(), parent_size, parent_line_height)?;
+    let size = font_size_px(&font.font_size.to_css_string(), parent_size, parent_line_height, root_size, root_line_height)?;
     let family = font.font_family.to_css_string();
     if family.is_empty() {
         return None;
@@ -151,7 +157,11 @@ pub fn parse_font_lh(value: &str, parent_size: f64, parent_line_height: f64) -> 
     Some(FontSpec { style, variant_caps, weight, stretch, size, family })
 }
 
-fn font_size_px(v: &str, parent: f64, parent_lh: f64) -> Option<f64> {
+pub fn parse_font_lh(value: &str, parent_size: f64, parent_line_height: f64) -> Option<FontSpec> {
+    parse_font_with_root(value, parent_size, parent_line_height, 16.0, 16.0 * 1.2)
+}
+
+fn font_size_px(v: &str, parent: f64, parent_lh: f64, root: f64, root_lh: f64) -> Option<f64> {
     let v = v.trim().to_ascii_lowercase();
     let keyword = match v.as_str() {
         "xx-small" => Some(9.0),
@@ -172,16 +182,22 @@ fn font_size_px(v: &str, parent: f64, parent_lh: f64) -> Option<f64> {
     let unit = |suffix: &str| v.strip_suffix(suffix).and_then(|n| n.parse::<f64>().ok());
     let px = if let Some(n) = unit("px") {
         n
-    } else if let Some(n) = unit("rem") {
-        n * 16.0
-    } else if let Some(n) = unit("em") {
+    } else if let Some(n) = unit("rem").or_else(|| unit("ric")) {
+        n * root
+    } else if let Some(n) = unit("em").or_else(|| unit("ic")) {
         n * parent
     } else if let Some(n) = unit("rlh") {
-        n * 16.0 * 1.2
+        n * root_lh
     } else if let Some(n) = unit("lh") {
         n * parent_lh
+    } else if let Some(n) = unit("rex").or_else(|| unit("rch")) {
+        n * root / 2.0
+    } else if let Some(n) = unit("rcap") {
+        n * root * 0.7
     } else if let Some(n) = unit("ex").or_else(|| unit("ch")) {
         n * parent / 2.0
+    } else if let Some(n) = unit("cap") {
+        n * parent * 0.7
     } else if let Some(n) = unit("pt") {
         n * 4.0 / 3.0
     } else if let Some(n) = unit("pc") {

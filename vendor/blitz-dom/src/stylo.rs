@@ -3196,22 +3196,36 @@ impl Node {
                 }
             }
 
-            if *name == local_name!("align") && !(*tag == local_name!("table") && elem.name.ns == ns!(html)) {
+            if *name == local_name!("align")
+                && !matches!(*tag, local_name!("table") | local_name!("legend"))
+            {
                 use style::values::specified::TextAlign;
                 // The HTML rendering rules for divs, table row groups, rows and
                 // cells also accept "middle" and "justify", case-insensitively.
-                let html_alignment = elem.name.ns == ns!(html)
-                    && matches!(*tag, local_name!("div") | local_name!("thead")
-                        | local_name!("tbody") | local_name!("tfoot") | local_name!("tr")
-                        | local_name!("td") | local_name!("th"));
+                // Table row groups, rows, and cells map to standard CSS `left`/`right`/`center`
+                // (HTML § 15.3.10), not `-webkit-left`/`-webkit-right`/`-webkit-center`.
+                let table_part = elem.name.ns == ns!(html)
+                    && matches!(
+                        *tag,
+                        local_name!("thead")
+                            | local_name!("tbody")
+                            | local_name!("tfoot")
+                            | local_name!("tr")
+                            | local_name!("td")
+                            | local_name!("th")
+                    );
+                let html_alignment = table_part || (elem.name.ns == ns!(html) && *tag == local_name!("div"));
+                let left = if table_part { StyloTextAlign::Left } else { StyloTextAlign::MozLeft };
+                let right = if table_part { StyloTextAlign::Right } else { StyloTextAlign::MozRight };
+                let center = if table_part { StyloTextAlign::Center } else { StyloTextAlign::MozCenter };
                 let keyword = match value {
-                    "left" => Some(StyloTextAlign::MozLeft),
-                    "right" => Some(StyloTextAlign::MozRight),
-                    "center" => Some(StyloTextAlign::MozCenter),
-                    s if html_alignment && s.eq_ignore_ascii_case("left") => Some(StyloTextAlign::MozLeft),
-                    s if html_alignment && s.eq_ignore_ascii_case("right") => Some(StyloTextAlign::MozRight),
+                    "left" => Some(left),
+                    "right" => Some(right),
+                    "center" => Some(center),
+                    s if html_alignment && s.eq_ignore_ascii_case("left") => Some(left),
+                    s if html_alignment && s.eq_ignore_ascii_case("right") => Some(right),
                     s if html_alignment && (s.eq_ignore_ascii_case("center") || s.eq_ignore_ascii_case("middle")) => {
-                        Some(StyloTextAlign::MozCenter)
+                        Some(center)
                     }
                     s if html_alignment && s.eq_ignore_ascii_case("justify") => Some(StyloTextAlign::Justify),
                     _ => None,
@@ -3292,6 +3306,17 @@ impl Node {
                         ListStyleType(CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))))
                     };
                     push_style(PropertyDeclaration::ListStyleType(value));
+                }
+            }
+
+            // pyro: `<li value>` maps to `counter-set: list-item <value>` (HTML § 15.3.8).
+            if *name == local_name!("value")
+                && *tag == local_name!("li")
+                && elem.name.ns == ns!(html)
+                && let Some(n) = crate::layout::counters::parse_integer(value)
+            {
+                for decl in parse_css_declaration("counter-set", &format!("list-item {n}")) {
+                    push_style(decl);
                 }
             }
 
@@ -3654,14 +3679,41 @@ impl Node {
 
             // pyro: HTML `[hidden]` (HTML § 15.3.1): applies only to HTML elements (not SVG);
             // `hidden="until-found"` maps to `content-visibility: hidden`, otherwise `display: none`
-            // (not `<embed>`, which HTML keeps inline at 0x0 via the UA sheet's `embed[hidden]`).
+            // (not `<embed>` or table columns/rows/groups, which use UA stylesheet rules).
             if *name == local_name!("hidden") && elem.name.ns == ns!(html) {
                 if value.eq_ignore_ascii_case("until-found") {
                     use style::values::specified::box_::ContentVisibility;
                     push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
-                } else if *tag != local_name!("embed") {
+                } else if !matches!(
+                    *tag,
+                    local_name!("embed")
+                        | local_name!("colgroup")
+                        | local_name!("col")
+                        | local_name!("thead")
+                        | local_name!("tbody")
+                        | local_name!("tfoot")
+                        | local_name!("tr")
+                ) {
                     use style::values::specified::Display;
                     push_style(PropertyDeclaration::Display(Display::None));
+                }
+            }
+        }
+
+        if *tag == local_name!("ol") && elem.name.ns == ns!(html) {
+            let start = elem
+                .attr(local_name!("start"))
+                .and_then(crate::layout::counters::parse_integer);
+            let reversed = elem.attr(local_name!("reversed")).is_some();
+            let css = match (reversed, start) {
+                (true, Some(n)) => Some(format!("reversed(list-item) {}", n.saturating_add(1))),
+                (true, None) => Some("reversed(list-item)".to_owned()),
+                (false, Some(n)) => Some(format!("list-item {}", n.saturating_sub(1))),
+                (false, None) => None,
+            };
+            if let Some(css) = css {
+                for decl in parse_css_declaration("counter-reset", &css) {
+                    push_style(decl);
                 }
             }
         }

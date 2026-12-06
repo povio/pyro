@@ -4853,31 +4853,26 @@ impl PageDom {
         Some((bitmap, entry.clean))
     }
 
-    /// Like [`PageDom::image_pixmap`], but when the image is a PNG carrying a `cICP` chunk for a
-    /// wide-gamut or linear canvas color space (`srgb-linear`, `display-p3`, `display-p3-linear`),
-    /// decodes the raw PNG channels without clamping to sRGB and returns the `cICP` bytes.
-    pub(crate) fn image_pixmap_with_cicp(
+    /// Like [`PageDom::image_pixmap`], but preserves wide-gamut or linear-light colour spaces
+    /// (from PNG `cICP` or a non-sRGB RGB `iCCP` ICC profile) without clamping channels to sRGB.
+    /// Returns `(pixmap, clean, decoded_space, optional_display_p3_pixmap)`.
+    pub(crate) fn image_pixmap_with_space(
         &self,
         node: NodeId,
         oriented: bool,
-    ) -> Option<(pyro_canvas::Bitmap, bool, Option<[u8; 4]>)> {
-        let cicp_raw = {
+    ) -> Option<(pyro_canvas::Bitmap, bool, pyro_canvas::codec::DecodedColorSpace, Option<pyro_canvas::Bitmap>)> {
+        let wide = {
             let images = self.image_bytes.borrow();
             let entry = images.get(&node)?;
-            let cicp = pyro_canvas::codec::png_cicp(entry.bytes.bytes());
-            match cicp {
-                Some([1, 8, 0, 1] | [12, 13, 0, 1] | [12, 8, 0, 1]) => {
-                    let budget = self.raster_budget()?;
-                    let bitmap = pyro_canvas::codec::decode_raw_png_bitmap(entry.bytes.bytes(), &budget)?;
-                    Some((bitmap, entry.clean, cicp))
-                }
-                _ => None,
-            }
+            let budget = self.raster_budget()?;
+            pyro_canvas::codec::decode_wide_gamut_bitmap(entry.bytes.bytes(), oriented, &budget)
+                .map(|w| (w.pixmap, entry.clean, w.space, w.display_p3))
         };
-        if cicp_raw.is_some() {
-            return cicp_raw;
+        if wide.is_some() {
+            return wide;
         }
-        self.image_pixmap(node, oriented).map(|(b, clean)| (b, clean, None))
+        self.image_pixmap(node, oriented)
+            .map(|(b, clean)| (b, clean, pyro_canvas::codec::DecodedColorSpace::Srgb, None))
     }
     /// Decodes `node`'s image bytes without applying ICC/cICP color-space conversion
     /// (`createImageBitmap` with `colorSpaceConversion: "none"`).

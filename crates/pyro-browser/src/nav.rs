@@ -3059,7 +3059,7 @@ fn set_url_part(s: &Scope<'_>, nav: &PageNav, change: impl FnOnce(&mut Url) -> J
 /// parent first, while the Location's document is the frame's fully active
 /// one; empty once it is not (the frame removed, or navigated away). The
 /// same list on every read until then, a new empty one after. Chrome's list
-/// is a DOMStringList (an array here: the length, the indices, iteration).
+/// is a `DOMStringList`.
 fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
     let window = s.global_data::<crate::Window>();
     let active = window.is_some_and(|w| {
