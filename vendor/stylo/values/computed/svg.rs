@@ -19,6 +19,9 @@ pub use crate::values::specified::{DProperty, MozContextProperties, SVGPaintOrde
 /// Computed SVG Paint value
 pub type SVGPaint = generic::GenericSVGPaint<Color, ComputedUrl>;
 
+/// Computed value for `text-decoration-fill` / `text-decoration-stroke`.
+pub type TextDecorationPaint = generic::GenericTextDecorationPaint<SVGPaint>;
+
 /// Computed SVG Paint Kind value
 pub type SVGPaintKind = generic::GenericSVGPaintKind<Color, ComputedUrl>;
 

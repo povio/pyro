@@ -130,6 +130,29 @@ pub fn parse_command(text: &str) -> Result<Command<'_>, ParseFailure> {
     })
 }
 
+/// Serializes `{"id":..,"result":{"data":"<base64>","pyro":..},"sessionId":..}`
+/// straight into a frame without an intermediate base64 `String` allocation.
+pub fn binary_result_frame(id: u64, data: &[u8], pyro: &serde_json::Value, session_id: Option<&str>) -> OutFrame {
+    use std::io::Write;
+    let _t = crate::perf::span("json.serialize");
+    let b64_len = data.len().div_ceil(3) * 4;
+    let mut frame = OutFrame::with_capacity(b64_len + 512);
+    {
+        let payload = frame.payload();
+        write!(payload, "{{\"id\":{id},\"result\":{{\"data\":\"").expect("write to Vec");
+        crate::network_protocol::base64_encode_into(data, payload);
+        payload.extend_from_slice(b"\",\"pyro\":");
+        serde_json::to_writer(&mut *payload, pyro).expect("CDP pyro metadata serializes");
+        payload.push(b'}');
+        if let Some(sid) = session_id {
+            payload.extend_from_slice(b",\"sessionId\":");
+            serde_json::to_writer(&mut *payload, sid).expect("CDP sessionId serializes");
+        }
+        payload.push(b'}');
+    }
+    frame
+}
+
 /// Serializes `{"id":..,"result":..,"sessionId":..}` straight into a frame.
 pub fn result_frame<T: Serialize + ?Sized>(id: u64, result: &T, session_id: Option<&str>) -> OutFrame {
     #[derive(Serialize)]
@@ -295,5 +318,19 @@ mod tests {
             text(event_frame("Page.loadEventFired", &serde_json::json!({"timestamp":1.5}), Some("S"))),
             r#"{"method":"Page.loadEventFired","params":{"timestamp":1.5},"sessionId":"S"}"#
         );
+        let pyro = serde_json::json!({"ok": true});
+        let raw = b"hello world\x00\xff";
+        let expected = text(result_frame(
+            7,
+            &serde_json::json!({"data": crate::network_protocol::base64_encode(raw), "pyro": pyro}),
+            Some("S1"),
+        ));
+        assert_eq!(text(binary_result_frame(7, raw, &pyro, Some("S1"))), expected);
+        let expected_no_sid = text(result_frame(
+            8,
+            &serde_json::json!({"data": crate::network_protocol::base64_encode(raw), "pyro": pyro}),
+            None,
+        ));
+        assert_eq!(text(binary_result_frame(8, raw, &pyro, None)), expected_no_sid);
     }
 }

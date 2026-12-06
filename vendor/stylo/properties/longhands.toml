@@ -985,6 +985,14 @@ boxed = true
 spec = "https://svgwg.org/svg2-draft/painting.html#SpecifyingFillPaint"
 affects = "paint"
 
+[fill-color]
+type = "Color"
+initial = "computed_value::T::BLACK"
+struct = "inherited_svg"
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#fill-color"
+affects = "paint"
+
 [fill-opacity]
 type = "SVGOpacity"
 initial = "Default::default()"
@@ -2292,6 +2300,14 @@ boxed = true
 spec = "https://svgwg.org/svg2-draft/painting.html#SpecifyingStrokePaint"
 affects = "paint"
 
+[stroke-color]
+type = "Color"
+initial = "computed_value::T::TRANSPARENT_BLACK"
+struct = "inherited_svg"
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#stroke-color"
+affects = "paint"
+
 [stroke-dasharray]
 type = "SVGStrokeDashArray"
 initial = "Default::default()"
@@ -3211,6 +3227,24 @@ struct = "text"
 ignored_when_colors_disabled = true
 spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration-color"
 servo_restyle_damage = "recalculate_overflow"
+affects = "paint"
+
+[text-decoration-fill]
+type = "TextDecorationPaint"
+initial = "crate::values::computed::TextDecorationPaint::MatchText"
+struct = "text"
+boxed = true
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#text-decor"
+affects = "paint"
+
+[text-decoration-stroke]
+type = "TextDecorationPaint"
+initial = "crate::values::computed::TextDecorationPaint::MatchText"
+struct = "text"
+boxed = true
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#text-decor"
 affects = "paint"
 
 [text-decoration-inset]

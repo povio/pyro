@@ -698,6 +698,12 @@ pub struct PdfOptions {
     /// Write a tag tree (headings, paragraphs, links) when no element
     /// matches (`generateTaggedPDF`, Chrome's default).
     pub tagged: bool,
+    /// Maximum image resolution in pixels per inch (DPI) when embedding
+    /// raster images. When `Some(dpi)` (positive, finite), images whose
+    /// rendered resolution in the PDF exceeds `dpi` are downscaled to `dpi`
+    /// before embedding; `None` keeps full resolution (or falls back to
+    /// `PYRO_PDF_IMAGE_DPI` if set).
+    pub image_dpi: Option<f64>,
 }
 
 impl PdfOptions {
@@ -715,6 +721,7 @@ impl PdfOptions {
             place_on_paper: false,
             print_media: true,
             tagged: true,
+            image_dpi: None,
         }
     }
 }
@@ -749,6 +756,7 @@ pub struct PdfPaint {
     extras: Option<Box<pdf::Extras>>,
     /// The document was laid out again at the paper's width (and back).
     relaid: bool,
+    image_dpi: Option<f64>,
     timings: Timings,
 }
 
@@ -4894,6 +4902,7 @@ impl Renderer {
         opts: &PdfOptions,
     ) -> Result<PdfPaint, RenderError> {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        m.bridge.drain_and_settle(&mut m.doc, Instant::now() + Duration::from_secs(2));
         let paint = paint_document(&mut m.doc, viewport, dpr.clamp(0.1, 16.0), opts, Timings::default())?;
         if paint.relaid {
             self.geometry.entry(page).or_default();
@@ -5751,7 +5760,17 @@ fn paint_document(
     });
     timings.scene = t.elapsed();
     let scale = pdf::PX_TO_PT / dpr;
-    Ok(PdfPaint { scene, pages, by_selector: true, scale, runs, extras: None, relaid: false, timings })
+    Ok(PdfPaint {
+        scene,
+        pages,
+        by_selector: true,
+        scale,
+        runs,
+        extras: None,
+        relaid: false,
+        image_dpi: opts.image_dpi,
+        timings,
+    })
 }
 
 /// The CSS text with `@page` rules of the document's `<style>` elements and `<link>` sheets, in
@@ -5928,6 +5947,7 @@ fn paint_paper(
         runs,
         extras: Some(Box::new(extras)),
         relaid,
+        image_dpi: opts.image_dpi,
         timings,
     })
 }
@@ -6689,11 +6709,11 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
 
 /// The PDF of painted pages.
 fn write_pdf(paint: PdfPaint, cache: &mut pdf::PdfCache) -> Result<PdfOutput, RenderError> {
-    let PdfPaint { scene, pages, by_selector, scale, runs, extras, mut timings, .. } = paint;
+    let PdfPaint { scene, pages, by_selector, scale, runs, extras, image_dpi, mut timings, .. } = paint;
     let t = Instant::now();
     let placed: Vec<(Rect, Option<pdf::Placement>)> = pages.iter().map(|p| (p.rect, p.placement)).collect();
-    let (bytes, stats) =
-        pdf::write(&scene, &placed, scale, &runs, extras.as_deref(), cache).map_err(RenderError::Resource)?;
+    let (bytes, stats) = pdf::write(&scene, &placed, scale, &runs, extras.as_deref(), image_dpi, cache)
+        .map_err(RenderError::Resource)?;
     timings.raster = t.elapsed();
     Ok(PdfOutput { bytes, pages, by_selector, stats, commands: scene.commands.len(), timings })
 }

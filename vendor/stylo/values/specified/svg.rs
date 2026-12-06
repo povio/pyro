@@ -23,6 +23,9 @@ use style_traits::{StyleParseErrorKind, ToCss};
 /// Specified SVG Paint value
 pub type SVGPaint = generic::GenericSVGPaint<Color, SpecifiedUrl>;
 
+/// Specified value for `text-decoration-fill` / `text-decoration-stroke`.
+pub type TextDecorationPaint = generic::GenericTextDecorationPaint<SVGPaint>;
+
 /// `<length> | <percentage> | <number>` (preserves unitless `<number>` including `calc(3)` for
 /// specified serialization, while computing to `<length-percentage>` in user units).
 #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]

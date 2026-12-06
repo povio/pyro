@@ -1279,7 +1279,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  }
 diff -ruN a/custom_properties.rs b/custom_properties.rs
 --- a/custom_properties.rs	2026-11-11 19:55:57
-+++ b/custom_properties.rs	2026-12-02 14:41:22
++++ b/custom_properties.rs	2026-12-06 23:07:02
 @@ -540,11 +540,14 @@
          if !context.missing_closing_characters.is_empty() {
              // Unescaped backslash at EOF in a quoted string is ignored.
@@ -1365,12 +1365,16 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
              context
                  .builder
                  .substitution_functions
-@@ -862,8 +866,9 @@
+@@ -862,8 +866,13 @@
                  .substitution_functions
                  .insert_attr(name, value);
          },
 -        SubstitutionFunctionKind::Env => unreachable!("Kind cannot be env."),
-+        SubstitutionFunctionKind::Env | SubstitutionFunctionKind::If | SubstitutionFunctionKind::Inherit => unreachable!("Only var and attr populate the substitution map."),
++        SubstitutionFunctionKind::Env
++        | SubstitutionFunctionKind::If
++        | SubstitutionFunctionKind::Ident
++        | SubstitutionFunctionKind::RandomItem
++        | SubstitutionFunctionKind::Inherit => unreachable!("Only var and attr populate the substitution map."),
      }
 +    None
  }
@@ -2488,7 +2492,7 @@ diff -ruN a/parser.rs b/parser.rs
          &mut self,
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-12-05 09:27:28
++++ b/properties/cascade.rs	2026-12-06 23:08:59
 @@ -329,6 +329,8 @@
          tree_counting_caches,
      );
@@ -2516,10 +2520,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  LonghandIdSet::late_group()
              }
          },
-@@ -476,6 +489,15 @@
+@@ -474,6 +487,15 @@
+         Appearance::Base => *box_style.get__moz_default_appearance() != Appearance::None,
+         _ => false,
      }
- }
- 
++}
++
 +/// pyro: whether the element is a select (a widget `appearance: base-select` applies to).
 +fn is_select_widget(context: &computed::Context) -> bool {
 +    use computed::Appearance;
@@ -2527,11 +2533,9 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +        context.builder.get_box().get__moz_default_appearance(),
 +        Appearance::Listbox | Appearance::Menulist
 +    )
-+}
-+
+ }
+ 
  fn tweak_when_ignoring_colors(
-     context: &computed::Context,
-     longhand_id: LonghandId,
 @@ -542,10 +564,10 @@
                  .push(PropertyDeclaration::BackgroundColor(color.into()))
          },
@@ -2557,7 +2561,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              {
                  let color = context.builder.device.default_color();
                  declarations_to_apply_unless_overridden.push(PropertyDeclaration::Color(
-@@ -566,10 +593,13 @@
+@@ -566,15 +593,51 @@
              }
          },
          // We honor url background-images if backplating.
@@ -2573,10 +2577,11 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  && bkg
                      .0
                      .iter()
-@@ -578,6 +608,39 @@
-                 return;
-             }
-         },
+                     .all(|image| matches!(*image, Image::Url(..) | Image::None))
+             {
++                return;
++            }
++        },
 +        PropertyDeclaration::CaretColor(ref caret) => {
 +            if let crate::values::generics::color::GenericColorOrAuto::Color(ref color) = caret.0 {
 +                if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) {
@@ -2607,12 +2612,9 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                }),
 +            });
 +            if honored {
-+                return;
-+            }
-+        },
-         _ => {
-             // We honor system colors more generally for all colors.
-             //
+                 return;
+             }
+         },
 @@ -639,6 +702,7 @@
  pub(crate) struct Declarations<'a> {
      /// Whether we have any prioritary property. This is just a minor optimization.
@@ -2760,12 +2762,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -1504,6 +1631,43 @@
-             return;
-         }
+@@ -1506,6 +1633,43 @@
          builder.mutate_font().set_font_size(new_size);
-+    }
-+
+     }
+ 
 +    /// pyro: `font-size: math` for servo (MathML Core § 3.1.2): the parent's size scaled by the
 +    /// change of `math-depth`, by the first available font's MATH script scale-downs or else
 +    /// 0.71 a level (no `script-min-size` clamping, as Blink).
@@ -2801,9 +2801,11 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            keyword_info: context.builder.get_font().slow_clone_font_size().keyword_info,
 +        };
 +        context.builder.mutate_font().set_font_size(size);
-     }
- 
++    }
++
      /// Special handling of font-size: math (used for MathML).
+     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
+     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
 @@ -1674,11 +1838,14 @@
          shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
          attribute_tracker: &mut AttributeTracker,
@@ -2913,7 +2915,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  );
                  *lowlink = cmp::min(*lowlink, arg_lowlink);
                  *self_ref |= arg_self_ref;
-@@ -2278,20 +2476,88 @@
+@@ -2278,20 +2476,105 @@
          }
  
          // FIXME: Maybe avoid visiting the same var twice if not needed?
@@ -2994,6 +2996,23 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                        }
 +                        continue;
 +                    },
++                    SubstitutionFunction::Ident(ref ident_fn) => {
++                        queue_references!(&ident_fn.value.references);
++                        continue;
++                    },
++                    SubstitutionFunction::RandomItem(ref random_fn) => {
++                        let before = *early_random_count;
++                        if !check_declaration_value_cycle!(&random_fn.key) {
++                            let mut replacement = context.replacement_context(property_id);
++                            replacement.early_random_count = before;
++                            let selected = random_fn.select_index(source, &mut replacement).ok();
++                            *early_random_count = replacement.early_random_count;
++                            if let Some((idx, _)) = selected {
++                                queue_references!(&random_fn.items[idx].references);
++                            }
++                        }
++                        continue;
++                    },
                      SubstitutionFunction::Env(ref env_fn) => {
                          let name = match &env_fn.name {
                              SubstitutionArgument::Unparsed(arg) => {
@@ -3007,7 +3026,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  env_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2313,21 +2579,20 @@
+@@ -2313,21 +2596,20 @@
                              })
                              .is_some();
                          if !present && let Some(ref fallback) = env_fn.fallback {
@@ -3034,7 +3053,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                      .value
                                      .map(|arg| Cow::Owned(arg.into_owned()))
                              },
-@@ -2336,7 +2601,7 @@
+@@ -2336,7 +2618,7 @@
                          };
                          let Some(arg) = arg else {
                              if let Some(ref fallback) = attr_fn.fallback {
@@ -3043,7 +3062,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                              }
                              continue;
                          };
-@@ -2359,14 +2624,16 @@
+@@ -2359,14 +2641,16 @@
                              attr_fn.fallback.as_ref(),
                          )
                      },
@@ -3061,7 +3080,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  var_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2377,10 +2644,21 @@
+@@ -2377,10 +2661,21 @@
                          };
                          let Some(name) = name else {
                              if let Some(ref fallback) = var_fn.fallback {
@@ -3084,7 +3103,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                      },
                  };
-@@ -2420,7 +2698,7 @@
+@@ -2420,7 +2715,7 @@
                  }
  
                  if !primary_valid && let Some(fallback) = fallback {
@@ -3093,7 +3112,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              }
          }
-@@ -2485,6 +2763,7 @@
+@@ -2485,6 +2780,7 @@
          // of the match so we can create the corresponding nodes once we've pushed this variable.
          let mut value_non_custom_refs = ReferenceFlags::empty();
          let mut registered = false;
@@ -3101,7 +3120,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          let value = match var {
              VarType::Custom(ref name) | VarType::Attr(ref name) => {
                  let map = &context.computed_context.builder.substitution_functions;
-@@ -2506,6 +2785,11 @@
+@@ -2506,6 +2802,11 @@
                  let is_root = context.computed_context.is_root_element();
                  value_non_custom_refs = find_non_custom_references(registration, value, is_root);
                  registered = !registration.is_universal();
@@ -3113,7 +3132,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let has_dependency = value
                      .references
                      .flags
-@@ -2588,11 +2872,15 @@
+@@ -2588,11 +2889,15 @@
                  &mut lowlink,
                  &mut self_ref,
                  &mut value_non_custom_refs,
@@ -3129,7 +3148,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              if registered && !value_non_custom_refs.is_empty() {
                  value_non_custom_refs.for_each_non_custom(is_root, |r| {
                      visit_link(
-@@ -2652,6 +2940,7 @@
+@@ -2652,6 +2957,7 @@
                          &mut lowlink,
                          &mut self_ref,
                          &mut Default::default(),
@@ -3137,7 +3156,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      );
                  }
              }
-@@ -2709,14 +2998,21 @@
+@@ -2709,14 +3015,21 @@
                      };
                      // We know we're not in a loop now, perform substitution.
                      // TODO(emilio): Merge with the cycle detection loop instead?
@@ -3161,7 +3180,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              VarType::NonCustom(non_custom) => {
-@@ -2729,6 +3025,7 @@
+@@ -2729,6 +3042,7 @@
  
      let mut context = Context {
          count: 0,
@@ -3169,7 +3188,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          index_map: OrderIndexMap::default(),
          non_custom_index_map: NonCustomReferenceMap::default(),
          stack: SmallVec::new(),
-@@ -2739,6 +3036,7 @@
+@@ -2739,6 +3053,7 @@
          decls,
          cache: &mut *shorthand_cache,
          attribute_tracker: attr_tracker,
@@ -3177,7 +3196,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      };
      let mut first = true;
      let mut reset = |context: &mut Context| {
-@@ -2747,6 +3045,44 @@
+@@ -2747,6 +3062,44 @@
          }
          first = false;
      };
@@ -3222,7 +3241,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // Note that `seen` doesn't contain names inherited from our parent, but
      // those can't have variable references (since we inherit the computed
      // variables) so we don't want to spend cycles traversing them anyway.
-@@ -2782,6 +3118,50 @@
+@@ -2782,6 +3135,50 @@
              &mut lowlink,
              &mut self_ref,
              &mut Default::default(),
@@ -3316,8 +3335,21 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-12-05 11:43:50
-@@ -186,7 +186,7 @@
++++ b/properties/data.py	2026-12-06 23:16:00
+@@ -137,8 +137,12 @@
+     "-webkit-text-fill-color",
+     "-webkit-text-stroke-color",
+     "text-decoration-color",
++    "text-decoration-fill",
++    "text-decoration-stroke",
+     "fill",
++    "fill-color",
+     "stroke",
++    "stroke-color",
+     "caret-color",
+     "background-color",
+     "border-top-color",
+@@ -186,7 +190,7 @@
  
  def to_rust_ident(name):
      name = name.replace("-", "_")
@@ -3326,10 +3358,12 @@ diff -ruN a/properties/data.py b/properties/data.py
          name += "_"
      return name
  
-@@ -248,6 +248,21 @@
+@@ -246,6 +250,21 @@
+ 
+ def to_phys(name, logical, physical):
      return name.replace(logical, physical).replace("inset-", "")
- 
- 
++
++
 +PAGE_BOX_PROPERTIES = set('''
 +    direction unicode-bidi background background-color background-image background-repeat
 +    background-attachment background-position background-position-x background-position-y
@@ -3343,12 +3377,10 @@ diff -ruN a/properties/data.py b/properties/data.py
 +    text-align text-decoration text-indent text-transform white-space word-spacing visibility
 +    width min-width max-width
 +'''.split())
-+
-+
+ 
+ 
  class Property(object):
-     def __init__(
-         self,
-@@ -271,6 +286,8 @@
+@@ -271,6 +290,8 @@
          self.gecko_pref = gecko_pref
          self.idl_method = idl_method(name, self.camel_case)
          self.rule_types_allowed = rule_values_from_arg(rule_types_allowed)
@@ -3357,7 +3389,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          # For enabled_in, the setup is as follows:
          # It needs to be one of the four values: ["", "ua", "chrome", "content"]
          #  * "chrome" implies "ua", and implies that they're explicitly
-@@ -342,9 +359,19 @@
+@@ -342,9 +363,19 @@
          allow_quirks=False,
          ignored_when_colors_disabled=False,
          vector=None,
@@ -3378,7 +3410,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          Property.__init__(
              self,
              name=name,
-@@ -502,12 +529,46 @@
+@@ -502,12 +533,46 @@
              ty = "Box<{}>".format(ty)
          return ty
  
@@ -3426,7 +3458,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              "BorderSpacing",
              "BoxShadow",
              "Filter",
-@@ -583,6 +644,7 @@
+@@ -583,6 +648,7 @@
                  "MaskType",
                  "ObjectFit",
                  "BoxSizing",
@@ -3434,7 +3466,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "FlexDirection",
                  "ListStylePosition",
                  "TextWrapStyle",
-@@ -591,6 +653,7 @@
+@@ -591,6 +657,7 @@
                  "TextRendering",
                  "TextCombineUpright",
                  "RubyAlign",
@@ -3442,7 +3474,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextSizeAdjust",
                  "Hyphens",
                  "EmptyCells",
-@@ -600,16 +663,28 @@
+@@ -600,16 +667,28 @@
                  "ShapeRendering",
                  "TextAnchor",
                  "ImageOrientation",
@@ -3471,7 +3503,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TopLayer",
                  "FloatEdge",
                  "ImageLayerAttachment",
-@@ -628,6 +703,8 @@
+@@ -628,6 +707,8 @@
                  "BorderStyle",
                  "table::CaptionSide",
                  "Clear",
@@ -3480,7 +3512,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "Contain",
                  "ContentVisibility",
                  "ContainerType",
-@@ -643,7 +720,10 @@
+@@ -643,7 +724,10 @@
                  "FontVariantLigatures",
                  "FontVariantNumeric",
                  "GridAutoFlow",
@@ -3491,7 +3523,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "ImageRendering",
                  "Inert",
                  "Interactivity",
-@@ -670,6 +750,8 @@
+@@ -670,6 +754,8 @@
                  "OverscrollBehavior",
                  "PageOrientation",
                  "PointerEvents",
@@ -3500,7 +3532,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "PositionTryOrder",
                  "PositionVisibility",
                  "PrintColorAdjust",
-@@ -681,11 +763,19 @@
+@@ -681,11 +767,19 @@
                  "ScrollSnapAlign",
                  "ScrollSnapAxis",
                  "ScrollSnapStop",
@@ -3520,7 +3552,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextBoxEdge",
                  "TextBoxTrim",
                  "TextDecorationLine",
-@@ -1226,6 +1316,7 @@
+@@ -1226,6 +1320,7 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -3528,7 +3560,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  # Kinda like css-backgrounds?
                  "background-blend-mode",
                  # Not yet in css-text spec, but coming
-@@ -1261,6 +1352,7 @@
+@@ -1261,6 +1356,7 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -3536,7 +3568,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  # Kinda like css-backgrounds?
                  "background-blend-mode",
                  # Not yet in css-text spec, but coming
-@@ -1323,8 +1415,17 @@
+@@ -1323,8 +1419,17 @@
                  "cursor",
                  "direction",
                  "hyphens",
@@ -4055,13 +4087,11 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-12-05 11:43:50
-@@ -103,6 +103,39 @@
- gecko_pref = "layout.css.line-clamp.enabled"
- gecko_ffi_name = "mWebkitLineClamp"
++++ b/properties/longhands.toml	2026-12-06 23:16:45
+@@ -105,6 +105,39 @@
  spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[continue]
 +type = "Continue"
 +initial = "computed::Continue::Auto"
@@ -4093,9 +4123,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::Perspective::none()"
 +struct = "box"
 +spec = "https://drafts.csswg.org/css-rhythm/#block-step-size"
- affects = "layout"
- 
++affects = "layout"
++
  [-x-lang]
+ type = "XLang"
+ initial = "computed::XLang::get_initial_value()"
 @@ -129,7 +162,6 @@
  type = "ColorOrAuto"
  initial = "generics::color::ColorOrAuto::Auto"
@@ -4247,10 +4279,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/masking.html#ClipRuleProperty"
  affects = "paint"
-@@ -569,6 +651,62 @@
+@@ -567,8 +649,64 @@
+ animation_type = "discrete"
+ ignored_when_colors_disabled = true
  servo_restyle_damage = "repaint"
- affects = "paint"
- 
++affects = "paint"
++
 +[column-rule-inset-cap-start]
 +type = "length::RuleInset"
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
@@ -4277,8 +4311,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
 +struct = "column"
 +spec = "https://drafts.csswg.org/css-gaps-1/#inset"
-+affects = "paint"
-+
+ affects = "paint"
+ 
 +[row-rule-inset-cap-start]
 +type = "length::RuleInset"
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
@@ -4347,7 +4381,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial_specified_value = "specified::BorderSideWidth::medium().into()"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-rule-width"
  affects = "layout"
- 
++
 +[column-rule-break]
 +type = "column::RuleBreak"
 +initial = "computed::column::RuleBreak::Normal"
@@ -4411,7 +4445,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +spec = "https://drafts.csswg.org/css-gaps-1/#column-row-rule-style"
 +servo_restyle_damage = "rebuild_box" # pyro: a flex container keeps its lines for its rules (`Node::paints_gap_rules`)
 +affects = "paint"
-+
+ 
 +[row-rule-width]
 +type = "column::RuleWidth"
 +initial = "computed::BorderSideWidth::medium().into()"
@@ -4493,7 +4527,22 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [fill]
  type = "SVGPaint"
  initial = "crate::values::computed::SVGPaint::BLACK"
-@@ -844,7 +1062,6 @@
+@@ -767,6 +985,14 @@
+ spec = "https://svgwg.org/svg2-draft/painting.html#SpecifyingFillPaint"
+ affects = "paint"
+ 
++[fill-color]
++type = "Color"
++initial = "computed_value::T::BLACK"
++struct = "inherited_svg"
++ignored_when_colors_disabled = true
++spec = "https://drafts.fxtf.org/fill-stroke/#fill-color"
++affects = "paint"
++
+ [fill-opacity]
+ type = "SVGOpacity"
+ initial = "Default::default()"
+@@ -844,7 +1070,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -4501,7 +4550,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodColorProperty"
  affects = "paint"
  
-@@ -852,7 +1069,6 @@
+@@ -852,7 +1077,6 @@
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -4509,7 +4558,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodOpacityProperty"
  affects = "paint"
  
-@@ -890,8 +1106,7 @@
+@@ -890,8 +1114,7 @@
  type = "FontPalette"
  initial = "computed::FontPalette::normal()"
  struct = "font"
@@ -4519,12 +4568,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-fonts/#font-palette-prop"
  affects = "layout"
  
-@@ -1042,6 +1257,26 @@
- struct = "position"
- animation_type = "discrete"
+@@ -1044,6 +1267,26 @@
  spec = "https://drafts.csswg.org/css-grid/#propdef-grid-auto-flow"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[grid-lanes-direction]
 +type = "GridLanesDirection"
 +engine = "servo"
@@ -4543,10 +4590,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +animation_type = "discrete"
 +servo_pref = "layout.css.display-grid-lanes.enabled"
 +spec = "https://drafts.csswg.org/css-grid-3/#grid-lanes-pack"
- affects = "layout"
- 
++affects = "layout"
++
  [fit-tolerance]
-@@ -1138,6 +1373,33 @@
+ aliases = ["flow-tolerance:layout.css.display-grid-lanes.enabled"]
+ type = "length::FitTolerance"
+@@ -1138,6 +1381,33 @@
  animation_type = "discrete"
  affects = "paint"
  
@@ -4580,7 +4629,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [-moz-image-decoding]
  type = "ImageDecoding"
  initial = "specified::ImageDecoding::Auto"
-@@ -1255,7 +1517,6 @@
+@@ -1255,7 +1525,6 @@
  type = "Color"
  initial = "computed::Color::WHITE"
  struct = "svg"
@@ -4588,7 +4637,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1#LightingColorProperty"
  affects = "paint"
  
-@@ -1274,13 +1535,11 @@
+@@ -1274,13 +1543,11 @@
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-link-params-1/#propdef-link-parameters"
  affects = "paint"
@@ -4603,7 +4652,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "list"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-lists/#propdef-list-style-image"
-@@ -1300,7 +1559,6 @@
+@@ -1300,7 +1567,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -4611,7 +4660,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1309,7 +1567,6 @@
+@@ -1309,7 +1575,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -4619,7 +4668,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1318,7 +1575,6 @@
+@@ -1318,7 +1583,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -4627,10 +4676,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1427,11 +1683,20 @@
+@@ -1425,13 +1689,22 @@
+ struct = "position"
+ boxed = true
  spec = "https://drafts.csswg.org/css-images-3/#the-object-position"
- affects = "layout"
- 
++affects = "layout"
++
 +# pyro: `object-view-box: none | <basic-shape-rect>` (CSS Images 5): the part of a replaced
 +# element's content that is its view, as a `clip-path` value of `none` or one rectangle.
 +[object-view-box]
@@ -4639,8 +4690,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "position"
 +parse_method = "parse_object_view_box"
 +spec = "https://drafts.csswg.org/css-images-5/#the-object-view-box"
-+affects = "layout"
-+
+ affects = "layout"
+ 
  [offset-anchor]
  type = "PositionOrAuto"
  initial = "computed::PositionOrAuto::auto()"
@@ -4649,7 +4700,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-anchor-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1442,7 +1707,6 @@
+@@ -1442,7 +1715,6 @@
  type = "LengthPercentage"
  initial = "computed::LengthPercentage::zero()"
  struct = "box"
@@ -4657,7 +4708,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-distance-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1462,7 +1726,6 @@
+@@ -1462,7 +1734,6 @@
  type = "OffsetPosition"
  initial = "computed::OffsetPosition::normal()"
  struct = "box"
@@ -4665,7 +4716,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-position-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1473,7 +1736,6 @@
+@@ -1473,7 +1744,6 @@
  type = "OffsetRotate"
  initial = "computed::OffsetRotate::auto()"
  struct = "box"
@@ -4673,7 +4724,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-rotate-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1488,6 +1750,23 @@
+@@ -1488,6 +1758,23 @@
  servo_restyle_damage = "repaint"
  affects = "paint"
  
@@ -4697,7 +4748,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [order]
  type = "Integer"
  initial = "0"
-@@ -1498,8 +1777,9 @@
+@@ -1498,8 +1785,9 @@
  affects = "layout"
  
  [outline-color]
@@ -4709,7 +4760,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  ignored_when_colors_disabled = true
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-color"
-@@ -1507,8 +1787,9 @@
+@@ -1507,8 +1795,9 @@
  affects = "paint"
  
  [outline-offset]
@@ -4721,7 +4772,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-offset"
  servo_restyle_damage = "repaint"
-@@ -1536,7 +1817,6 @@
+@@ -1536,7 +1825,6 @@
  type = "OverflowAnchor"
  initial = "computed::OverflowAnchor::Auto"
  struct = "box"
@@ -4729,7 +4780,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  gecko_pref = "layout.css.scroll-anchoring.enabled"
  spec = "https://drafts.csswg.org/css-scroll-anchoring/#exclusion-api"
  animation_type = "discrete"
-@@ -1557,6 +1837,7 @@
+@@ -1557,6 +1845,7 @@
  type = "OverflowClipMargin"
  initial = "computed::OverflowClipMargin::zero()"
  struct = "margin"
@@ -4737,7 +4788,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-overflow/#propdef-overflow-clip-margin"
  affects = "overflow"
  
-@@ -1647,7 +1928,6 @@
+@@ -1647,7 +1936,6 @@
  type = "PageName"
  initial = "computed::PageName::auto()"
  struct = "page"
@@ -4745,7 +4796,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#using-named-pages"
  animation_type = "discrete"
  affects = "layout"
-@@ -1656,7 +1936,6 @@
+@@ -1656,7 +1944,6 @@
  type = "PageOrientation"
  initial = "computed::PageOrientation::Upright"
  struct = "page"
@@ -4753,7 +4804,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-orientation-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1666,7 +1945,6 @@
+@@ -1666,7 +1953,6 @@
  type = "SVGPaintOrder"
  initial = "computed::SVGPaintOrder::normal()"
  struct = "inherited_svg"
@@ -4761,7 +4812,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#PaintOrder"
  affects = "paint"
-@@ -1761,7 +2039,7 @@
+@@ -1761,7 +2047,7 @@
  
  [position-visibility]
  type = "PositionVisibility"
@@ -4770,7 +4821,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "position"
  servo_pref = "layout.css.anchor-positioning.enabled"
  animation_type = "discrete"
-@@ -1791,7 +2069,6 @@
+@@ -1791,7 +2077,6 @@
  type = "Resize"
  initial = "computed::Resize::None"
  struct = "box"
@@ -4778,7 +4829,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  gecko_ffi_name = "mResize"
  spec = "https://drafts.csswg.org/css-ui/#propdef-resize"
-@@ -1843,7 +2120,6 @@
+@@ -1843,7 +2128,6 @@
  type = "ScrollSnapAlign"
  initial = "computed::ScrollSnapAlign::none()"
  struct = "box"
@@ -4786,7 +4837,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align"
  animation_type = "discrete"
  affects = "paint"
-@@ -1852,16 +2128,44 @@
+@@ -1852,16 +2136,44 @@
  type = "ScrollSnapStop"
  initial = "computed::ScrollSnapStop::Normal"
  struct = "box"
@@ -4833,7 +4884,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-type"
  animation_type = "discrete"
  affects = "paint"
-@@ -1932,7 +2236,6 @@
+@@ -1932,7 +2244,6 @@
  type = "ScrollbarGutter"
  initial = "computed::ScrollbarGutter::AUTO"
  struct = "box"
@@ -4841,7 +4892,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-overflow-3/#scrollbar-gutter-property"
  affects = "layout"
-@@ -1941,7 +2244,6 @@
+@@ -1941,7 +2252,6 @@
  type = "Opacity"
  initial = "0.0"
  struct = "box"
@@ -4849,7 +4900,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-image-threshold-property"
  affects = "layout"
  
-@@ -1949,7 +2251,6 @@
+@@ -1949,7 +2259,6 @@
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "box"
@@ -4857,7 +4908,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-margin-property"
  affects = "layout"
  
-@@ -1957,7 +2258,6 @@
+@@ -1957,7 +2266,6 @@
  type = "basic_shape::ShapeOutside"
  initial = "generics::basic_shape::ShapeOutside::None"
  struct = "box"
@@ -4865,7 +4916,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-outside-property"
  affects = "layout"
  
-@@ -1965,7 +2265,6 @@
+@@ -1965,7 +2273,6 @@
  type = "PageSize"
  initial = "computed::PageSize::auto()"
  struct = "page"
@@ -4873,7 +4924,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-size-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1975,7 +2274,6 @@
+@@ -1975,7 +2282,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -4881,7 +4932,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopColorProperties"
  affects = "paint"
  
-@@ -1983,7 +2281,6 @@
+@@ -1983,7 +2289,6 @@
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -4889,7 +4940,22 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopOpacityProperty"
  affects = "paint"
  
-@@ -2107,7 +2404,6 @@
+@@ -1995,6 +2300,14 @@
+ spec = "https://svgwg.org/svg2-draft/painting.html#SpecifyingStrokePaint"
+ affects = "paint"
+ 
++[stroke-color]
++type = "Color"
++initial = "computed_value::T::TRANSPARENT_BLACK"
++struct = "inherited_svg"
++ignored_when_colors_disabled = true
++spec = "https://drafts.fxtf.org/fill-stroke/#stroke-color"
++affects = "paint"
++
+ [stroke-dasharray]
+ type = "SVGStrokeDashArray"
+ initial = "Default::default()"
+@@ -2107,7 +2420,6 @@
  type = "Transform"
  initial = "generics::transform::Transform::none()"
  struct = "box"
@@ -4897,7 +4963,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.csswg.org/css-transforms/#propdef-transform"
  servo_restyle_damage = "recalculate_overflow"
-@@ -2117,7 +2413,6 @@
+@@ -2117,7 +2429,6 @@
  type = "TransformBox"
  initial = "computed::TransformBox::ViewBox"
  struct = "box"
@@ -4905,7 +4971,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2152,6 +2447,22 @@
+@@ -2152,6 +2463,22 @@
  spec = "https://drafts.csswg.org/css-transitions-2/#transition-behavior-property"
  affects = ""
  
@@ -4928,7 +4994,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [transition-delay]
  type = "Time"
  initial = "computed::Time::zero()"
-@@ -2272,10 +2583,10 @@
+@@ -2272,10 +2599,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -4940,7 +5006,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2284,10 +2595,10 @@
+@@ -2284,10 +2611,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -4952,7 +5018,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2296,10 +2607,10 @@
+@@ -2296,10 +2623,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -4964,7 +5030,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2308,10 +2619,10 @@
+@@ -2308,10 +2635,10 @@
  type = "ViewTimelineInset"
  initial = "computed::ViewTimelineInset::default()"
  struct = "ui"
@@ -4976,7 +5042,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2320,10 +2631,10 @@
+@@ -2320,10 +2647,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -4988,7 +5054,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2335,8 +2646,28 @@
+@@ -2335,8 +2662,28 @@
  servo_pref = "layout.css.view-transitions.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-class-prop"
@@ -5017,7 +5083,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [view-transition-name]
  type = "ViewTransitionName"
  initial = "computed::ViewTransitionName::none()"
-@@ -2350,7 +2681,6 @@
+@@ -2350,7 +2697,6 @@
  type = "VectorEffect"
  initial = "computed::VectorEffect::none()"
  struct = "svg"
@@ -5025,7 +5091,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/coords.html#VectorEffects"
  affects = "layout"
-@@ -2422,6 +2752,13 @@
+@@ -2422,6 +2768,13 @@
  vector = { animation_type = "repeatable_list" }
  affects = "paint"
  
@@ -5039,7 +5105,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [r]
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
-@@ -2521,7 +2858,6 @@
+@@ -2521,7 +2874,6 @@
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "inherited_text"
@@ -5047,7 +5113,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  ignored_when_colors_disabled = true
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
  affects = "paint"
-@@ -2530,7 +2866,6 @@
+@@ -2530,7 +2882,6 @@
  type = "LineWidth"
  initial = "app_units::Au(0)"
  struct = "inherited_text"
@@ -5055,7 +5121,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2562,6 +2897,15 @@
+@@ -2562,6 +2913,15 @@
  affects = "layout"
  boxed = true
  
@@ -5071,12 +5137,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [line-break]
  type = "LineBreak"
  initial = "computed::LineBreak::Auto"
-@@ -2586,8 +2930,58 @@
- struct = "inherited_text"
- spec = "https://drafts.csswg.org/css-text-3/#tab-size-property"
+@@ -2588,6 +2948,56 @@
  extra_gecko_aliases = ["-moz-tab-size"]
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[hanging-punctuation]
 +type = "HangingPunctuation"
 +initial = "computed::text::HangingPunctuation::NONE"
@@ -5105,8 +5169,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-text-4/#wrap-inside"
 +servo_restyle_damage = "rebuild_box"
- affects = "layout"
- 
++affects = "layout"
++
 +[white-space-trim]
 +type = "WhiteSpaceTrim"
 +initial = "computed::text::WhiteSpaceTrim::NONE"
@@ -5130,7 +5194,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace]
  type = "TextAutospace"
  initial = "computed::text::TextAutospace::NO_AUTOSPACE"
-@@ -2599,11 +2993,33 @@
+@@ -2599,11 +3009,33 @@
  spec = "https://drafts.csswg.org/css-text-4/#text-autospace-property"
  affects = "layout"
  
@@ -5165,7 +5229,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  gecko_pref = "layout.css.text-autospace-size.enabled"
  has_effect_on_gecko_scrollbars = false
  spec = "https://github.com/w3c/csswg-drafts/issues/8510#issuecomment-6438888621"
-@@ -2635,11 +3051,19 @@
+@@ -2635,11 +3067,19 @@
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
@@ -5186,7 +5250,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-emphasis-color]
  type = "Color"
  initial = "computed_value::T::currentcolor()"
-@@ -2665,6 +3089,7 @@
+@@ -2665,6 +3105,7 @@
  servo_pref = "layout.css.text-emphasis.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-style"
@@ -5194,7 +5258,32 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "overflow"
  
  [text-underline-offset]
-@@ -3171,6 +3596,14 @@
+@@ -2788,6 +3229,24 @@
+ servo_restyle_damage = "recalculate_overflow"
+ affects = "paint"
+ 
++[text-decoration-fill]
++type = "TextDecorationPaint"
++initial = "crate::values::computed::TextDecorationPaint::MatchText"
++struct = "text"
++boxed = true
++ignored_when_colors_disabled = true
++spec = "https://drafts.fxtf.org/fill-stroke/#text-decor"
++affects = "paint"
++
++[text-decoration-stroke]
++type = "TextDecorationPaint"
++initial = "crate::values::computed::TextDecorationPaint::MatchText"
++struct = "text"
++boxed = true
++ignored_when_colors_disabled = true
++spec = "https://drafts.fxtf.org/fill-stroke/#text-decor"
++affects = "paint"
++
+ [text-decoration-inset]
+ type = "TextDecorationInset"
+ initial = "computed::text::TextDecorationInset::get_initial_value()"
+@@ -3171,6 +3630,14 @@
  boxed = true
  logical_group = "border-radius"
  logical = true
@@ -5209,7 +5298,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "paint"
  
  [corner-top-left-shape]
-@@ -3383,9 +3816,9 @@
+@@ -3383,9 +3850,9 @@
  type = "MarginTrim"
  initial = "computed::MarginTrim::empty()"
  struct = "margin"
@@ -5220,7 +5309,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-box-4/#propdef-margin-trim"
  affects = "layout"
  
-@@ -3393,7 +3826,6 @@
+@@ -3393,7 +3860,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5228,7 +5317,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3835,6 @@
+@@ -3403,7 +3869,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5236,7 +5325,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3844,6 @@
+@@ -3413,7 +3878,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5244,7 +5333,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3853,6 @@
+@@ -3423,7 +3887,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5252,7 +5341,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3862,6 @@
+@@ -3433,7 +3896,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5260,7 +5349,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3872,6 @@
+@@ -3444,7 +3906,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5268,7 +5357,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3882,6 @@
+@@ -3455,7 +3916,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5276,7 +5365,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +3892,6 @@
+@@ -3466,7 +3926,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5284,7 +5373,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3567,7 +3992,6 @@
+@@ -3567,7 +4026,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5292,7 +5381,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +4001,6 @@
+@@ -3577,7 +4035,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5300,7 +5389,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +4010,6 @@
+@@ -3587,7 +4044,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5308,7 +5397,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +4019,6 @@
+@@ -3597,7 +4053,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5316,7 +5405,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +4028,6 @@
+@@ -3607,7 +4062,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5324,7 +5413,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +4038,6 @@
+@@ -3618,7 +4072,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5332,7 +5421,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +4048,6 @@
+@@ -3629,7 +4082,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5340,7 +5429,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +4058,6 @@
+@@ -3640,7 +4092,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5348,7 +5437,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3694,6 +4111,7 @@
+@@ -3694,6 +4145,7 @@
  [box-decoration-break]
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
@@ -5356,10 +5445,14 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  affects = "layout"
  type = "BoxDecorationBreak"
-@@ -3730,6 +4148,27 @@
- type = "TopLayer"
- initial = "computed::TopLayer::None"
- 
+@@ -3726,10 +4178,31 @@
+ spec = "Internal (not web-exposed)"
+ animation_type = "none"
+ enabled_in = "ua"
++affects = "layout"
++type = "TopLayer"
++initial = "computed::TopLayer::None"
++
 +# pyro: css-position-4 `overlay`, for Servo: whether an element in the top layer is rendered there
 +# (`auto`). The UA sheet sets it on top-layer elements; a discrete transition keeps it, and the element in
 +# the top layer, past their removal (pyro-dom, blitz-paint).
@@ -5368,10 +5461,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-position-4/#overlay"
 +animation_type = "discrete"
-+affects = "layout"
-+type = "TopLayer"
-+initial = "computed::TopLayer::None"
-+
+ affects = "layout"
+ type = "TopLayer"
+ initial = "computed::TopLayer::None"
+ 
 +[scroll-axis-lock]
 +struct = "box"
 +engine = "servo"
@@ -5384,7 +5477,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [scroll-behavior]
  struct = "box"
  servo_pref = "layout.css.scroll-behavior.enabled"
-@@ -3770,13 +4209,31 @@
+@@ -3770,12 +4243,30 @@
  
  [column-fill]
  struct = "column"
@@ -5394,7 +5487,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "layout"
  type = "ColumnFill"
  initial = "computed::ColumnFill::Balance"
- 
++
 +# pyro: css-multicol-2 `column-height` and `column-wrap` (blitz-dom lays them out: multicol.rs).
 +[column-height]
 +type = "length::NonNegativeLengthOrAuto"
@@ -5413,11 +5506,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_pref = "layout.css.columns.enabled"
 +type = "ColumnWrap"
 +initial = "computed::ColumnWrap::Auto"
-+
+ 
  [column-span]
  struct = "column"
- spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
-@@ -3845,7 +4302,7 @@
+@@ -3845,7 +4336,7 @@
  
  [math-shift]
  struct = "font"
@@ -5426,7 +5518,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://w3c.github.io/mathml-core/#the-math-shift"
  animation_type = "discrete"
  affects = "layout"
-@@ -3865,6 +4322,15 @@
+@@ -3865,6 +4356,15 @@
  type = "FontSmoothing"
  initial = "computed::FontSmoothing::Auto"
  
@@ -5442,7 +5534,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [visibility]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-box/#propdef-visibility"
-@@ -3873,6 +4339,15 @@
+@@ -3873,6 +4373,15 @@
  type = "Visibility"
  initial = "computed::Visibility::Visible"
  
@@ -5458,7 +5550,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [direction]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-writing-modes/#propdef-direction"
-@@ -3901,9 +4376,9 @@
+@@ -3901,9 +4410,9 @@
  type = "TextOrientation"
  initial = "computed::TextOrientation::Mixed"
  
@@ -5469,7 +5561,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4387,6 @@
+@@ -3912,7 +4421,6 @@
  
  [text-anchor]
  struct = "inherited_svg"
@@ -5477,7 +5569,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4395,6 @@
+@@ -3921,7 +4429,6 @@
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -5485,7 +5577,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4403,6 @@
+@@ -3930,7 +4437,6 @@
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -5493,7 +5585,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4411,6 @@
+@@ -3939,7 +4445,6 @@
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -5501,11 +5593,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -4000,6 +4471,16 @@
- aliases = ["-webkit-text-size-adjust"]
+@@ -4001,6 +4506,16 @@
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
-+
+ 
 +[text-size-adjust]
 +struct = "inherited_text"
 +engine = "servo"
@@ -5515,10 +5606,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +aliases = ["-webkit-text-size-adjust"]
 +type = "TextAdjustment"
 +initial = "computed::TextAdjustment::Auto"
- 
++
  [ruby-align]
  struct = "inherited_text"
-@@ -4010,6 +4491,16 @@
+ servo_pref = "layout.css.ruby.enabled"
+@@ -4010,6 +4525,16 @@
  type = "RubyAlign"
  initial = "computed::RubyAlign::SpaceAround"
  
@@ -5535,7 +5627,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-combine-upright]
  struct = "inherited_text"
  servo_pref = "layout.css.text-combine-upright.enabled"
-@@ -4093,6 +4584,17 @@
+@@ -4093,6 +4618,17 @@
  type = "BoxSizing"
  initial = "computed::BoxSizing::ContentBox"
  
@@ -5553,7 +5645,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [object-fit]
  struct = "position"
  spec = "https://drafts.csswg.org/css-images/#propdef-object-fit"
-@@ -4109,7 +4611,62 @@
+@@ -4109,7 +4645,62 @@
  affects = "paint"
  type = "MaskType"
  initial = "computed::MaskType::Luminance"
@@ -5616,7 +5708,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [mask-mode]
  struct = "svg"
  servo_pref = "layout.css.masking.enabled"
-@@ -4249,7 +4806,7 @@
+@@ -4249,7 +4840,7 @@
  
  [field-sizing]
  struct = "ui"
@@ -5625,7 +5717,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4290,6 +4847,61 @@
+@@ -4290,6 +4881,61 @@
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
  
@@ -5687,7 +5779,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [-moz-box-pack]
  struct = "xul"
  engine = "gecko"
-@@ -4344,8 +4956,92 @@
+@@ -4344,8 +4990,92 @@
  type = "ScopedName"
  initial = "computed::ScopedName::none()"
  struct = "ui"
@@ -6139,11 +6231,13 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-12-03 10:29:47
-@@ -231,6 +231,60 @@
++++ b/properties/shorthands.rs	2026-12-06 23:20:13
+@@ -229,8 +229,62 @@
+             BorderRadius::serialize_rects(widths, heights, dest)
+         }
      }
- }
- 
++}
++
 +macro_rules! border_side_radius_shorthand {
 +    ($mod_name:ident, $first:ident, $second:ident) => {
 +        pub mod $mod_name {
@@ -6187,8 +6281,8 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +        }
 +    };
-+}
-+
+ }
+ 
 +border_side_radius_shorthand!(border_top_radius, border_top_left_radius, border_top_right_radius);
 +border_side_radius_shorthand!(border_right_radius, border_top_right_radius, border_bottom_right_radius);
 +border_side_radius_shorthand!(border_bottom_radius, border_bottom_left_radius, border_bottom_right_radius);
@@ -6201,13 +6295,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod corner_shape {
      pub use crate::properties::generated::shorthands::corner_shape::*;
  
-@@ -265,10 +319,282 @@
-                 self.corner_bottom_left_shape,
-             )
-             .to_css(dest)
-+        }
-+    }
-+}
+@@ -268,7 +322,391 @@
+         }
+     }
+ }
 +
 +pub mod corner {
 +    pub use crate::properties::generated::shorthands::corner::*;
@@ -6216,10 +6307,13 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +    use crate::values::specified::{BorderCornerRadius, CornerShape};
 +    use crate::Zero;
 +
-+    fn parse_corner_spec(
++    pub(super) fn parse_corner_spec(
 +        context: &ParserContext,
 +        input: &mut Parser,
 +    ) -> Result<(BorderCornerRadius, CornerShape), ParseError> {
++        if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
++            return Ok((BorderCornerRadius::zero(), CornerShape::round()));
++        }
 +        let mut radius = None;
 +        let mut shape = None;
 +        loop {
@@ -6237,7 +6331,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +            break;
 +        }
-+        if radius.is_none() && shape.is_none() {
++        if radius.is_none() || shape.is_none() {
 +            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
 +        }
 +        Ok((
@@ -6245,8 +6339,34 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            shape.unwrap_or_else(CornerShape::round),
 +        ))
 +    }
+ 
++    pub(super) fn corners_equal(
++        a: (&BorderCornerRadius, &CornerShape),
++        b: (&BorderCornerRadius, &CornerShape),
++    ) -> bool {
++        if a.0.is_zero() && a.1.is_round() && b.0.is_zero() && b.1.is_round() {
++            return true;
++        }
++        a.0 == b.0 && (a.1 == b.1 || (a.1.is_round() && b.1.is_round()))
++    }
 +
-+    /// Parses 1-4 `/`-separated corner specifications (`<border-radius> || <corner-shape>`).
++    pub(super) fn write_corner_spec<W>(
++        dest: &mut CssWriter<W>,
++        r: &BorderCornerRadius,
++        s: &CornerShape,
++    ) -> fmt::Result
++    where
++        W: fmt::Write,
++    {
++        if r.is_zero() && s.is_round() {
++            return dest.write_str("normal");
++        }
++        r.to_css(dest)?;
++        dest.write_char(' ')?;
++        s.to_css(dest)
++    }
++
++    /// Parses 1-4 `/`-separated corner specifications (`normal | <border-radius> || <corner-shape>`).
 +    pub fn parse_value(
 +        context: &ParserContext,
 +        input: &mut Parser,
@@ -6302,39 +6422,122 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +        where
 +            W: fmt::Write,
 +        {
-+            let write_spec = |dest: &mut CssWriter<W>,
-+                              r: &BorderCornerRadius,
-+                              s: &CornerShape|
-+             -> fmt::Result {
-+                r.to_css(dest)?;
-+                dest.write_char(' ')?;
-+                s.to_css(dest)
-+            };
 +            let tl = (self.border_top_left_radius, self.corner_top_left_shape);
 +            let tr = (self.border_top_right_radius, self.corner_top_right_shape);
 +            let br = (self.border_bottom_right_radius, self.corner_bottom_right_shape);
 +            let bl = (self.border_bottom_left_radius, self.corner_bottom_left_shape);
 +
-+            write_spec(dest, tl.0, tl.1)?;
-+            if tr == tl && br == tl && bl == tl {
++            write_corner_spec(dest, tl.0, tl.1)?;
++            if corners_equal(tr, tl) && corners_equal(br, tl) && corners_equal(bl, tl) {
 +                return Ok(());
 +            }
 +            dest.write_str(" / ")?;
-+            write_spec(dest, tr.0, tr.1)?;
-+            if br == tl && bl == tr {
++            write_corner_spec(dest, tr.0, tr.1)?;
++            if corners_equal(br, tl) && corners_equal(bl, tr) {
 +                return Ok(());
 +            }
 +            dest.write_str(" / ")?;
-+            write_spec(dest, br.0, br.1)?;
-+            if bl == tr {
++            write_corner_spec(dest, br.0, br.1)?;
++            if corners_equal(bl, tr) {
 +                return Ok(());
 +            }
 +            dest.write_str(" / ")?;
-+            write_spec(dest, bl.0, bl.1)
-         }
-     }
- }
- 
++            write_corner_spec(dest, bl.0, bl.1)
++        }
++    }
++}
++
++macro_rules! single_corner_shorthand {
++    ($mod_name:ident, $radius:ident, $shape:ident) => {
++        pub mod $mod_name {
++            pub use crate::properties::generated::shorthands::$mod_name::*;
++
++            use super::*;
++
++            pub fn parse_value(
++                context: &ParserContext,
++                input: &mut Parser,
++            ) -> Result<Longhands, ParseError> {
++                let (r, s) = corner::parse_corner_spec(context, input)?;
++                Ok(expanded! {
++                    $radius: r,
++                    $shape: s,
++                })
++            }
++
++            impl<'a> ToCss for LonghandsToSerialize<'a> {
++                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++                where
++                    W: fmt::Write,
++                {
++                    corner::write_corner_spec(dest, self.$radius, self.$shape)
++                }
++            }
++        }
++    };
++}
++
++macro_rules! two_corner_shorthand {
++    ($mod_name:ident, $r1:ident, $r2:ident, $s1:ident, $s2:ident) => {
++        pub mod $mod_name {
++            pub use crate::properties::generated::shorthands::$mod_name::*;
++
++            use super::*;
++
++            pub fn parse_value(
++                context: &ParserContext,
++                input: &mut Parser,
++            ) -> Result<Longhands, ParseError> {
++                let first = corner::parse_corner_spec(context, input)?;
++                let second = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
++                    corner::parse_corner_spec(context, input)?
++                } else {
++                    first.clone()
++                };
++                Ok(expanded! {
++                    $r1: first.0,
++                    $r2: second.0,
++                    $s1: first.1,
++                    $s2: second.1,
++                })
++            }
++
++            impl<'a> ToCss for LonghandsToSerialize<'a> {
++                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++                where
++                    W: fmt::Write,
++                {
++                    let first = (self.$r1, self.$s1);
++                    let second = (self.$r2, self.$s2);
++                    corner::write_corner_spec(dest, first.0, first.1)?;
++                    if !corner::corners_equal(second, first) {
++                        dest.write_str(" / ")?;
++                        corner::write_corner_spec(dest, second.0, second.1)?;
++                    }
++                    Ok(())
++                }
++            }
++        }
++    };
++}
++
++single_corner_shorthand!(corner_top_left, border_top_left_radius, corner_top_left_shape);
++single_corner_shorthand!(corner_top_right, border_top_right_radius, corner_top_right_shape);
++single_corner_shorthand!(corner_bottom_right, border_bottom_right_radius, corner_bottom_right_shape);
++single_corner_shorthand!(corner_bottom_left, border_bottom_left_radius, corner_bottom_left_shape);
++single_corner_shorthand!(corner_start_start, border_start_start_radius, corner_start_start_shape);
++single_corner_shorthand!(corner_start_end, border_start_end_radius, corner_start_end_shape);
++single_corner_shorthand!(corner_end_start, border_end_start_radius, corner_end_start_shape);
++single_corner_shorthand!(corner_end_end, border_end_end_radius, corner_end_end_shape);
++two_corner_shorthand!(corner_top, border_top_left_radius, border_top_right_radius, corner_top_left_shape, corner_top_right_shape);
++two_corner_shorthand!(corner_right, border_top_right_radius, border_bottom_right_radius, corner_top_right_shape, corner_bottom_right_shape);
++two_corner_shorthand!(corner_bottom, border_bottom_left_radius, border_bottom_right_radius, corner_bottom_left_shape, corner_bottom_right_shape);
++two_corner_shorthand!(corner_left, border_top_left_radius, border_bottom_left_radius, corner_top_left_shape, corner_bottom_left_shape);
++two_corner_shorthand!(corner_block_start, border_start_start_radius, border_start_end_radius, corner_start_start_shape, corner_start_end_shape);
++two_corner_shorthand!(corner_block_end, border_end_start_radius, border_end_end_radius, corner_end_start_shape, corner_end_end_shape);
++two_corner_shorthand!(corner_inline_start, border_start_start_radius, border_end_start_radius, corner_start_start_shape, corner_end_start_shape);
++two_corner_shorthand!(corner_inline_end, border_start_end_radius, border_end_end_radius, corner_start_end_shape, corner_end_end_shape);
++
 +/// pyro: `mask-border` (css-masking-1 §8.6): `border-image`'s grammar plus `<'mask-border-mode'>`.
 +pub mod mask_border {
 +    pub use crate::properties::generated::shorthands::mask_border::*;
@@ -6484,7 +6687,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod border_image {
      pub use crate::properties::generated::shorthands::border_image::*;
  
-@@ -542,7 +868,6 @@
+@@ -542,7 +980,6 @@
      }
  }
  
@@ -6492,7 +6695,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod container {
      use super::*;
      pub use crate::properties::generated::shorthands::container::*;
-@@ -611,9 +936,13 @@
+@@ -611,9 +1048,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
@@ -6507,7 +6710,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              baseline_shift: baseline_shift.unwrap_or(BaselineShift::zero()),
          })
      }
-@@ -641,7 +970,6 @@
+@@ -641,7 +1082,6 @@
      }
  }
  
@@ -6515,7 +6718,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod offset {
      use super::*;
      use crate::Zero;
-@@ -707,7 +1035,12 @@
+@@ -707,7 +1147,12 @@
          {
              // The basic concept is: we must serialize offset-position or offset-path group.
              // offset-path group means "offset-path offset-distance offset-rotate".
@@ -6529,7 +6732,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  || (!self.offset_distance.is_zero() || !self.offset_rotate.is_auto());
              let position_is_default = matches!(self.offset_position, OffsetPosition::Normal);
              if !position_is_default || !must_serialize_path {
-@@ -718,7 +1051,7 @@
+@@ -718,7 +1163,7 @@
                  if !position_is_default {
                      dest.write_char(' ')?;
                  }
@@ -6538,7 +6741,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
  
              if !self.offset_distance.is_zero() {
-@@ -744,7 +1077,7 @@
+@@ -744,7 +1189,7 @@
      pub use crate::properties::generated::shorthands::columns::*;
  
      use super::*;
@@ -6547,7 +6750,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  
      pub fn parse_value(
          context: &ParserContext,
-@@ -783,13 +1116,21 @@
+@@ -783,13 +1228,21 @@
  
          let values = autos + column_count.iter().len() + column_width.iter().len();
          if values == 0 || values > 2 {
@@ -6575,7 +6778,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      }
  
      impl<'a> ToCss for LonghandsToSerialize<'a> {
-@@ -797,54 +1138,66 @@
+@@ -797,54 +1250,66 @@
          where
              W: fmt::Write,
          {
@@ -6677,7 +6880,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod text_wrap {
      pub use crate::properties::generated::shorthands::text_wrap::*;
  
-@@ -1000,7 +1353,7 @@
+@@ -1000,7 +1465,7 @@
      }
  }
  
@@ -6686,7 +6889,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod _webkit_text_stroke {
      pub use crate::properties::generated::shorthands::_webkit_text_stroke::*;
  
-@@ -1178,7 +1531,42 @@
+@@ -1178,7 +1643,42 @@
      }
  }
  
@@ -6730,7 +6933,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod marker {
      pub use crate::properties::generated::shorthands::marker::*;
  
-@@ -1653,7 +2041,7 @@
+@@ -1653,7 +2153,7 @@
      }
  }
  
@@ -6739,7 +6942,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod scroll_timeline {
      pub use crate::properties::generated::shorthands::scroll_timeline::*;
  
-@@ -1710,7 +2098,7 @@
+@@ -1710,7 +2210,7 @@
      }
  }
  
@@ -6748,7 +6951,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod view_timeline {
      pub use crate::properties::generated::shorthands::view_timeline::*;
  
-@@ -1797,7 +2185,7 @@
+@@ -1797,7 +2297,7 @@
      }
  }
  
@@ -6757,7 +6960,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod animation_range {
      pub use crate::properties::generated::shorthands::animation_range::*;
  
-@@ -1872,9 +2260,412 @@
+@@ -1872,9 +2372,412 @@
              }
              Ok(())
          }
@@ -6779,9 +6982,9 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            GenericCalcNode::Leaf(Leaf::Percentage(p)) if p.value.get() == v
 +        ),
 +        _ => false,
-+    }
-+}
-+
+     }
+ }
+ 
 +fn serialize_trigger_range_value<W: fmt::Write>(
 +    value: &crate::values::specified::animation::AnimationRangeValue,
 +    dest: &mut CssWriter<W>,
@@ -6790,7 +6993,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +    use crate::values::specified::animation::TimelineRangeName;
 +    if matches!(value.name, TimelineRangeName::Normal) {
 +        return dest.write_str("normal");
-     }
++    }
 +    if matches!(value.name, TimelineRangeName::Auto) {
 +        return dest.write_str("auto");
 +    }
@@ -6803,7 +7006,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +        value.lp.to_css(dest)?;
 +    }
 +    Ok(())
- }
++}
 +
 +// pyro: timeline triggers (css-animations-2): `timeline-trigger-activation-range`, the same
 +// shape as `animation-range` (an omitted end is the start's range name at 100%, else `normal`).
@@ -6831,7 +7034,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                    use crate::values::specified::animation::{
 +                        AnimationRangeValue, TimelineRangeName,
 +                    };
- 
++
 +                    let name = if start.0.name.is_none() {
 +                        TimelineRangeName::Normal
 +                    } else {
@@ -7170,7 +7373,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod transition {
      pub use crate::properties::generated::shorthands::transition::*;
  
-@@ -2092,7 +2883,13 @@
+@@ -2092,7 +2995,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          Ok(expanded! {
@@ -7185,7 +7388,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              outline_style: unwrap_or_initial!(outline_style, style),
              outline_width: unwrap_or_initial!(outline_width, width),
          })
-@@ -2103,15 +2900,17 @@
+@@ -2103,15 +3012,17 @@
          where
              W: fmt::Write,
          {
@@ -7207,7 +7410,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
              if !writer.has_written() {
                  self.outline_style.to_css(dest)?;
-@@ -2455,7 +3254,7 @@
+@@ -2455,7 +3366,7 @@
          let mut variant_caps = None;
          let mut weight = None;
          let mut width = None;
@@ -7216,7 +7419,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              return Ok(Longhands {
                  font_family: font_family::SpecifiedValue::system_font(sys),
                  font_size: font_size::SpecifiedValue::system_font(sys),
-@@ -2555,12 +3354,6 @@
+@@ -2555,12 +3466,6 @@
          where
              W: fmt::Write,
          {
@@ -7229,7 +7432,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2633,6 +3426,12 @@
+@@ -2633,6 +3538,12 @@
              }
              if self.font_feature_settings != &font_feature_settings::get_initial_specified_value() {
                  return Ok(());
@@ -7242,7 +7445,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
  
              let font_width = match self.font_width {
-@@ -2700,7 +3499,7 @@
+@@ -2700,7 +3611,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
                          Some(s) => {
@@ -7251,7 +7454,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                              sys = Some(s);
                          },
                          None => {
-@@ -3399,8 +4198,9 @@
+@@ -3399,8 +4310,9 @@
                      dest.write_str(", ")?;
                  }
  
@@ -7263,7 +7466,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  let has_timing_function = !self.animation_timing_function.0[i].is_ease();
                  let has_delay = !self.animation_delay.0[i].is_zero();
                  let has_iteration_count = !self.animation_iteration_count.0[i].is_one();
-@@ -3455,6 +4255,10 @@
+@@ -3455,6 +4367,10 @@
      pub use crate::properties::generated::shorthands::mask::*;
  
      use super::*;
@@ -7274,7 +7477,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      use crate::parser::Parse;
      use crate::properties::longhands::{
          mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
-@@ -3581,6 +4385,12 @@
+@@ -3581,6 +4497,12 @@
             mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
             mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
             mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
@@ -7287,7 +7490,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -3594,6 +4404,15 @@
+@@ -3594,6 +4516,15 @@
              use style_traits::values::SequenceWriter;
  
              let len = self.mask_image.0.len();
@@ -7303,17 +7506,19 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3682,18 +4501,8 @@
-                     writer.item(repeat)?;
-                 }
+@@ -3680,20 +4611,10 @@
  
+                 if has_repeat {
+                     writer.item(repeat)?;
+-                }
+-
 -                #[cfg(feature = "gecko")]
 -                {
 -                    if has_origin || (has_clip && *clip != Clip::NoClip) {
 -                        writer.item(origin)?;
 -                    }
--                }
--
+                 }
+ 
 -                #[cfg(feature = "servo")]
 -                {
 -                    if has_origin || has_clip {
@@ -7326,7 +7531,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  if has_clip && *clip != From::from(*origin) {
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
-+++ b/properties/shorthands.toml	2026-12-03 10:29:47
++++ b/properties/shorthands.toml	2026-12-06 23:16:00
 @@ -1,3 +1,78 @@
 +[column-rule-inset]
 +sub_properties = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"]
@@ -7446,18 +7651,18 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["scroll-padding-inline-start", "scroll-padding-inline-end"]
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-inline"
  kind = "two_properties"
-@@ -168,6 +237,11 @@
- [border-inline]
+@@ -169,6 +238,11 @@
  sub_properties = ["border-inline-start-width", "border-inline-start-style", "border-inline-start-color", "border-inline-end-width", "border-inline-end-style", "border-inline-end-color"]
  spec = "https://drafts.csswg.org/css-logical/#propdef-border-inline"
-+
+ 
 +[mask-border]
 +sub_properties = ["mask-border-mode", "mask-border-outset", "mask-border-repeat", "mask-border-slice", "mask-border-source", "mask-border-width"]
 +servo_pref = "layout.css.masking.enabled"
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border"
- 
++
  [border-image]
  sub_properties = ["border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width"]
+ extra_prefixes = ["moz:layout.css.prefixes.border-image", "webkit"]
 @@ -209,7 +283,7 @@
  kind = "two_properties"
  
@@ -7574,7 +7779,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  spec = "https://drafts.fxtf.org/css-masking/#propdef-mask"
  extra_prefixes = ["webkit"]
  servo_pref = "layout.css.masking.enabled"
-@@ -404,6 +494,53 @@
+@@ -404,6 +494,149 @@
  spec = "https://drafts.csswg.org/css-backgrounds/#border-radius"
  extra_prefixes = ["webkit"]
  
@@ -7625,10 +7830,106 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 +gecko_pref = "layout.css.corner-shape.enabled"
 +servo_pref = "layout.css.corner-shape.enabled"
 +
++[corner-top-left]
++sub_properties = ["border-top-left-radius", "corner-top-left-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-top-right]
++sub_properties = ["border-top-right-radius", "corner-top-right-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-bottom-right]
++sub_properties = ["border-bottom-right-radius", "corner-bottom-right-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-bottom-left]
++sub_properties = ["border-bottom-left-radius", "corner-bottom-left-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-start-start]
++sub_properties = ["border-start-start-radius", "corner-start-start-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-start-end]
++sub_properties = ["border-start-end-radius", "corner-start-end-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-end-start]
++sub_properties = ["border-end-start-radius", "corner-end-start-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-end-end]
++sub_properties = ["border-end-end-radius", "corner-end-end-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-top]
++sub_properties = ["border-top-left-radius", "border-top-right-radius", "corner-top-left-shape", "corner-top-right-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-right]
++sub_properties = ["border-top-right-radius", "border-bottom-right-radius", "corner-top-right-shape", "corner-bottom-right-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-bottom]
++sub_properties = ["border-bottom-left-radius", "border-bottom-right-radius", "corner-bottom-left-shape", "corner-bottom-right-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-left]
++sub_properties = ["border-top-left-radius", "border-bottom-left-radius", "corner-top-left-shape", "corner-bottom-left-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-block-start]
++sub_properties = ["border-start-start-radius", "border-start-end-radius", "corner-start-start-shape", "corner-start-end-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-block-end]
++sub_properties = ["border-end-start-radius", "border-end-end-radius", "corner-end-start-shape", "corner-end-end-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-inline-start]
++sub_properties = ["border-start-start-radius", "border-end-start-radius", "corner-start-start-shape", "corner-end-start-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
++[corner-inline-end]
++sub_properties = ["border-start-end-radius", "border-end-end-radius", "corner-start-end-shape", "corner-end-end-shape"]
++spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
  [corner-shape]
  sub_properties = ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"]
  spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner-shape"
-@@ -471,16 +608,58 @@
+@@ -471,16 +704,58 @@
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
  
  [columns]
@@ -7690,7 +7991,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [text-decoration]
  sub_properties = ["text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration"
-@@ -550,13 +729,11 @@
+@@ -550,13 +825,11 @@
  derive_value_info = false
  
  [-webkit-text-stroke]
@@ -15436,19 +15737,122 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +        Ok(Substitution::from_value(v, tainted))
 +    }
 +}
+diff -ruN a/substitution/ident.rs b/substitution/ident.rs
+--- a/substitution/ident.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/substitution/ident.rs	2026-12-06 23:09:07
+@@ -0,0 +1,96 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The `ident()` arbitrary substitution function.
++//! https://drafts.csswg.org/css-values-5/#ident
++
++use super::{
++    ArbitraryDeclarationValue, Substitution, SubstitutionParserContext,
++    SubstitutionReplacementContext,
++};
++use crate::custom_properties::VariableValue;
++use crate::derives::*;
++use crate::parser::Parse;
++use crate::values::computed::ToComputedValue;
++use crate::values::specified::Integer;
++use cssparser::{Delimiter, Parser, Token, serialize_identifier};
++use std::borrow::Cow;
++use style_traits::{ParseError, StyleParseErrorKind};
++
++/// An `ident(<ident-arg>+)` substitution function.
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
++pub struct IdentFunction {
++    /// The inner `<declaration-value>` holding `<ident-arg>+` after substitution.
++    pub value: ArbitraryDeclarationValue,
++}
++
++impl IdentFunction {
++    /// Parses the argument of `ident(...)` inside its parenthesized block.
++    pub fn parse(
++        input: &mut Parser,
++        context: &mut SubstitutionParserContext,
++    ) -> Result<Self, ParseError> {
++        let (value, _) = ArbitraryDeclarationValue::parse_free_form(
++            input,
++            context,
++            Delimiter::None,
++            /* is_non_strict = */ false,
++        )?;
++        if value.is_empty() {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        Ok(Self { value })
++    }
++
++    /// Evaluates `ident(...)`, producing a canonical `<ident-token>`.
++    pub fn replace<'a>(
++        &'a self,
++        source: &'a VariableValue,
++        context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
++    ) -> Result<Substitution<'a>, ()> {
++        let sub = context.substitute_declaration_value(&self.value, source)?;
++        let parser_context = context.parser_context(&source.url_data);
++        let mut input = Parser::new(&sub.css);
++        let mut out = String::new();
++        let mut count = 0usize;
++        while !input.is_exhausted() {
++            let token_part = input.try_parse(|i| -> Result<String, ()> {
++                match i.next() {
++                    Ok(Token::Ident(s) | Token::QuotedString(s)) => Ok(s.as_ref().to_owned()),
++                    _ => Err(()),
++                }
++            });
++            let part = match token_part {
++                Ok(s) => s,
++                Err(_) => {
++                    let n = Integer::parse(&parser_context, &mut input).map_err(|_| ())?;
++                    n.to_computed_value(context.computed_context).to_string()
++                },
++            };
++            out.push_str(&part);
++            count += 1;
++        }
++        if count == 0 || out.is_empty() {
++            return Err(());
++        }
++        let mut css = String::new();
++        serialize_identifier(&out, &mut css).map_err(|_| ())?;
++        let ident_token_type = Token::Ident("".into()).serialization_type();
++        Ok(Substitution::new(
++            Cow::Owned(css),
++            ident_token_type,
++            ident_token_type,
++            sub.attr_tainted,
++        ))
++    }
++
++    /// Calls `f` for nested arbitrary declaration values.
++    #[inline]
++    pub fn for_each_unparsed_value<F>(&self, mut f: F)
++    where
++        F: FnMut(&ArbitraryDeclarationValue),
++    {
++        f(&self.value);
++    }
++}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-11-29 18:33:52
-@@ -7,6 +7,8 @@
++++ b/substitution/mod.rs	2026-12-06 23:07:02
+@@ -6,7 +6,11 @@
+ //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
  
  pub mod attr;
- pub mod env;
 +pub mod conditional;
+ pub mod env;
 +pub mod function;
++pub mod ident;
++pub mod random_item;
  pub mod var;
  
  use crate::custom_properties::{
-@@ -43,10 +45,14 @@
+@@ -43,10 +47,18 @@
  pub enum SubstitutionFunctionKind {
      /// CSS variable / custom property
      Var,
@@ -15460,10 +15864,14 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      Attr,
 +    /// Inline conditional value.
 +    If,
++    /// Constructed CSS `<ident-token>`.
++    Ident,
++    /// Randomly selected item from a list.
++    RandomItem,
  }
  
  /// Context for parsing an arbitrary substitution function.
-@@ -89,6 +95,14 @@
+@@ -89,6 +101,14 @@
          context: &mut SubstitutionParserContext,
          additional_delimiters: Delimiters,
      ) -> Result<Self, ParseError> {
@@ -15478,7 +15886,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let start = num::NonZeroUsize::new(
              input.position().byte_index() - context.input_start.byte_index(),
          )
-@@ -96,8 +110,11 @@
+@@ -96,8 +116,11 @@
          let mut references = References::default();
          // NOTE(emilio): Intentionally using parse_declaration_value rather than
          // parse_declaration_value_block, since that's what parse_fallback used to do.
@@ -15492,7 +15900,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let end = num::NonZeroUsize::new(
              input.position().byte_index() - context.input_start.byte_index()
                  + context.missing_closing_characters.len(),
-@@ -161,13 +178,40 @@
+@@ -161,13 +184,40 @@
      input: &mut Parser,
      context: &mut SubstitutionParserContext,
  ) -> Result<Option<ArbitraryDeclarationValue>, ParseError> {
@@ -15535,7 +15943,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          Ok(Some(fallback))
      } else {
          let state = input.state();
-@@ -200,22 +244,41 @@
+@@ -200,22 +250,41 @@
      context: &mut SubstitutionParserContext,
      references: &mut References,
  ) -> Result<(TokenSerializationType, TokenSerializationType), ParseError> {
@@ -15581,7 +15989,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
  
          macro_rules! nested {
-@@ -232,8 +295,10 @@
+@@ -232,8 +301,10 @@
                  result
              }};
          }
@@ -15594,7 +16002,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
          match *token {
              Token::Comment(_) => {
-@@ -270,12 +335,15 @@
+@@ -270,12 +341,15 @@
              },
              Token::Function(ref name) => {
                  let substitution_kind = SubstitutionFunctionKind::from_ident(name).ok();
@@ -15613,13 +16021,18 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                          input.expect_exhausted()?;
                          input_end_position = Some(input.position());
                          Ok(function)
-@@ -289,7 +357,13 @@
+@@ -289,7 +363,18 @@
                      // Bubble up flags from our nested values, so we know what we might reference
                      // from the outer scope.
                      function.for_each_unparsed_value(|value| {
 -                        references.flags |= value.references.flags
 +                        let mut flags = value.references.flags;
-+                        if matches!(function, SubstitutionFunction::If(_) | SubstitutionFunction::Inherit(_)) {
++                        if matches!(
++                            function,
++                            SubstitutionFunction::If(_)
++                                | SubstitutionFunction::Inherit(_)
++                                | SubstitutionFunction::RandomItem(_)
++                        ) {
 +                            // A registered property only depends on font metrics in conditions
 +                            // that were reached and in the selected value. The graph visits those.
 +                            flags.remove(ReferenceFlags::NON_CUSTOM);
@@ -15628,7 +16041,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                      });
                      prev_reference_index = Some(references.refs.len());
                      references.refs.push(SubstitutionFunctionReference {
-@@ -348,6 +422,39 @@
+@@ -348,6 +433,39 @@
      Ok((first_token_type, last_token_type))
  }
  
@@ -15668,7 +16081,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  /// An argument of a substitution function that is parsed as `T` at substitution time.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
  pub enum SubstitutionArgument<T> {
-@@ -439,12 +546,18 @@
+@@ -439,12 +557,22 @@
  /// A substitution function along with the data specific to it.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
  pub enum SubstitutionFunction {
@@ -15684,53 +16097,68 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      Attr(AttrFunction),
 +    /// A conditional substitution.
 +    If(conditional::IfFunction),
++    /// A constructed identifier.
++    Ident(ident::IdentFunction),
++    /// A randomly selected item.
++    RandomItem(random_item::RandomItemFunction),
  }
  
  impl SubstitutionFunction {
-@@ -456,7 +569,9 @@
+@@ -456,7 +584,11 @@
          context: &mut SubstitutionParserContext,
      ) -> Result<Self, ParseError> {
          Ok(match kind {
 -            SubstitutionFunctionKind::Var => Self::Var(VarFunction::parse(input, context)?),
 +            SubstitutionFunctionKind::If => Self::If(conditional::IfFunction::parse(input, context)?),
++            SubstitutionFunctionKind::Ident => Self::Ident(ident::IdentFunction::parse(input, context)?),
++            SubstitutionFunctionKind::RandomItem => Self::RandomItem(random_item::RandomItemFunction::parse(input, context)?),
 +            SubstitutionFunctionKind::Var => Self::Var(VarFunction::parse(input, context, true)?),
 +            SubstitutionFunctionKind::Inherit => Self::Inherit(VarFunction::parse(input, context, false)?),
              SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
              SubstitutionFunctionKind::Attr => Self::Attr(AttrFunction::parse(input, context)?),
          })
-@@ -466,7 +581,7 @@
+@@ -466,7 +598,12 @@
      #[inline]
      pub fn reference_flags(&self) -> ReferenceFlags {
          match self {
 -            Self::Var(..) => ReferenceFlags::VAR,
-+            Self::Custom(..) | Self::Var(..) | Self::If(..) | Self::Inherit(..) => ReferenceFlags::VAR,
++            Self::Custom(..)
++            | Self::Var(..)
++            | Self::If(..)
++            | Self::Ident(..)
++            | Self::RandomItem(..)
++            | Self::Inherit(..) => ReferenceFlags::VAR,
              Self::Env(..) => ReferenceFlags::ENV,
              Self::Attr(..) => ReferenceFlags::ATTR,
          }
-@@ -478,7 +593,10 @@
+@@ -478,7 +615,12 @@
          context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
      ) -> Result<Substitution<'a>, ()> {
          match self {
 -            Self::Var(function) => function.replace(source, context),
 +            Self::Custom(function) => function.replace(source, context),
 +            Self::If(function) => function.replace(source, context),
++            Self::Ident(function) => function.replace(source, context),
++            Self::RandomItem(function) => function.replace(source, context),
 +            Self::Var(function) => function.replace(source, context, false),
 +            Self::Inherit(function) => function.replace(source, context, true),
              Self::Env(function) => function.replace(source, context),
              Self::Attr(function) => function.replace(source, context),
          }
-@@ -491,7 +609,9 @@
+@@ -491,7 +633,11 @@
          F: FnMut(&ArbitraryDeclarationValue),
      {
          match self {
 -            Self::Var(function) => function.for_each_unparsed_value(f),
 +            Self::Custom(function) => function.arguments.iter().for_each(f),
 +            Self::If(function) => function.for_each_unparsed_value(f),
++            Self::Ident(function) => function.for_each_unparsed_value(f),
++            Self::RandomItem(function) => function.for_each_unparsed_value(f),
 +            Self::Var(function) | Self::Inherit(function) => function.for_each_unparsed_value(f),
              Self::Env(function) => function.for_each_unparsed_value(f),
              Self::Attr(function) => function.for_each_unparsed_value(f),
          }
-@@ -545,6 +665,25 @@
+@@ -545,6 +691,25 @@
  }
  
  impl ReferenceFlags {
@@ -15756,7 +16184,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      fn from_unit(value: &CowRcStr) -> Self {
          // For registered properties, any reference to font-relative dimensions
          // make it dependent on font-related properties.
-@@ -646,7 +785,7 @@
+@@ -646,7 +811,7 @@
      }
  
      #[inline(always)]
@@ -15765,7 +16193,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let mut taint = Self::default();
          taint.push(0, end);
          taint
-@@ -750,6 +889,15 @@
+@@ -750,6 +915,15 @@
      pub computed_context: &'b computed::Context<'c>,
      /// Tracks the attributes queried by `attr()`.
      pub attribute_tracker: &'b mut AttributeTracker<'t>,
@@ -15781,7 +16209,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      /// The custom properties currently being resolved, for cycle detection.
      pub seen: SmallVec<[Name; 8]>,
  }
-@@ -770,6 +918,11 @@
+@@ -770,6 +944,11 @@
              computed_context,
              attribute_tracker,
              seen: SmallVec::new(),
@@ -15793,7 +16221,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  
-@@ -840,8 +993,10 @@
+@@ -840,8 +1019,10 @@
          let mut attr_tainted = false;
          for reference in references {
              if reference.start != cur_pos {
@@ -15805,7 +16233,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                      next_token_type,
                      reference.prev_token_type,
                      /* attr_taint */ None,
-@@ -849,6 +1004,7 @@
+@@ -849,6 +1030,7 @@
              }
  
              let substitution = reference.function.replace(source, self)?;
@@ -15813,7 +16241,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  
              // Optimize the property: var(--...) case to avoid allocating at all.
              if reference.start == start && reference.end == end {
-@@ -873,7 +1029,7 @@
+@@ -873,7 +1055,7 @@
          // Push the rest of the value if needed.
          if cur_pos != end {
              substituted.push(
@@ -15822,6 +16250,144 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                  next_token_type,
                  last_token_type,
                  /* attr_taint */ None,
+diff -ruN a/substitution/random_item.rs b/substitution/random_item.rs
+--- a/substitution/random_item.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/substitution/random_item.rs	2026-12-06 23:15:20
+@@ -0,0 +1,134 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The `random-item()` arbitrary substitution function.
++//! https://drafts.csswg.org/css-values-5/#funcdef-random-item
++
++use super::{
++    ArbitraryDeclarationValue, Substitution, SubstitutionParserContext,
++    SubstitutionReplacementContext,
++};
++use crate::custom_properties::VariableValue;
++use crate::derives::*;
++use crate::parser::{EarlyRandomIndices, Parse};
++use crate::values::computed::ToComputedValue;
++use crate::values::specified::random::RandomKey;
++use cssparser::{Delimiter, Parser};
++use smallvec::SmallVec;
++use style_traits::{ParseError, StyleParseErrorKind};
++
++/// A `random-item(<random-key>, <declaration-value>#)` substitution function.
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
++pub struct RandomItemFunction {
++    /// Byte position in the parent value, used for `auto` random index ordering.
++    pub position: usize,
++    /// The `<random-key>` argument before substitution.
++    pub key: ArbitraryDeclarationValue,
++    /// Candidate items (some may be empty).
++    pub items: SmallVec<[ArbitraryDeclarationValue; 4]>,
++}
++
++impl RandomItemFunction {
++    /// Parses `random-item(<random-key>, [<declaration-value>?]#)` inside its block.
++    pub fn parse(
++        input: &mut Parser,
++        context: &mut SubstitutionParserContext,
++    ) -> Result<Self, ParseError> {
++        let position = input.position().byte_index() - context.input_start.byte_index();
++        let missing_before = context.missing_closing_characters.len();
++        let (key, _) = ArbitraryDeclarationValue::parse_free_form(
++            input,
++            context,
++            Delimiter::None,
++            /* is_non_strict = */ false,
++        )?;
++        if key.is_empty() || context.missing_closing_characters[missing_before..].contains('}') {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        input.expect_comma()?;
++
++        let mut items = SmallVec::new();
++        loop {
++            let missing_before = context.missing_closing_characters.len();
++            let (item, _) = ArbitraryDeclarationValue::parse_free_form(
++                input,
++                context,
++                Delimiter::None,
++                /* is_non_strict = */ false,
++            )?;
++            if context.missing_closing_characters[missing_before..].contains('}') {
++                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++            }
++            items.push(item);
++            if input.try_parse(|i| i.expect_comma()).is_err() {
++                break;
++            }
++        }
++        Ok(Self {
++            position,
++            key,
++            items,
++        })
++    }
++
++    /// Resolves the `<random-key>` and returns the selected item index plus whether the key was attr()-tainted.
++    pub fn select_index<'a>(
++        &'a self,
++        source: &'a VariableValue,
++        context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
++    ) -> Result<(usize, bool), ()> {
++        if context.computed_context.in_media_or_container_query() {
++            return Err(());
++        }
++        let sub_key = context.substitute_declaration_value(&self.key, source)?;
++        let parser_context = context.parser_context(&source.url_data);
++        let mut indices = EarlyRandomIndices::new(context.early_random_count, context.stylist);
++        indices.function_rule = context.function_frame.as_ref().map(|f| f.rule.as_ref());
++        let parsed_key = parser_context.with_random_scope(context.property_id, Some(&indices), |cx| {
++            cx.property_declaration_context
++                .increment_random_count(self.position);
++            Parser::new(&sub_key.css).parse_entirely(|i| RandomKey::parse(cx, i))
++        });
++        let Ok(random_key) = parsed_key else {
++            return Err(());
++        };
++        context.early_random_count = indices.end();
++
++        let base = random_key.to_computed_value(context.computed_context);
++        if !base.is_finite() {
++            return Err(());
++        }
++        let len = self.items.len();
++        let idx = ((base.clamp(0.0, 1.0) * (len as f32)).floor() as usize).min(len - 1);
++        Ok((idx, sub_key.attr_tainted))
++    }
++
++    /// Evaluates `random-item(...)`, picking and substituting the selected item.
++    pub fn replace<'a>(
++        &'a self,
++        source: &'a VariableValue,
++        context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
++    ) -> Result<Substitution<'a>, ()> {
++        let (idx, key_tainted) = self.select_index(source, context)?;
++        let item = &self.items[idx];
++        if item.is_empty() {
++            return Err(());
++        }
++        let mut result = context.substitute_declaration_value(item, source)?;
++        result.attr_tainted |= key_tainted;
++        Ok(result)
++    }
++
++    /// Calls `f` for each nested arbitrary declaration value.
++    #[inline]
++    pub fn for_each_unparsed_value<F>(&self, mut f: F)
++    where
++        F: FnMut(&ArbitraryDeclarationValue),
++    {
++        f(&self.key);
++        for item in &self.items {
++            f(item);
++        }
++    }
++}
 diff -ruN a/substitution/var.rs b/substitution/var.rs
 --- a/substitution/var.rs	2026-11-11 19:55:57
 +++ b/substitution/var.rs	2026-11-23 06:58:46
@@ -17134,13 +17700,13 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
                  *value = op(*value);
 diff -ruN a/values/computed/color.rs b/values/computed/color.rs
 --- a/values/computed/color.rs	2026-11-11 19:55:57
-+++ b/values/computed/color.rs	2026-12-06 18:41:58
++++ b/values/computed/color.rs	2026-12-06 23:21:08
 @@ -5,6 +5,8 @@
  //! Computed color values.
  
  use crate::color::AbsoluteColor;
 +use crate::derives::*;
-+use crate::values::specified::color::DynamicRangeLevel;
++use crate::values::specified::color::{ColorBlendMode, DynamicRangeLevel};
  use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
  use crate::values::animated::ToAnimatedZero;
  use crate::values::computed::percentage::Percentage;
@@ -17188,13 +17754,17 @@ diff -ruN a/values/computed/color.rs b/values/computed/color.rs
  /// The computed value of the `color` property.
  pub type ColorPropertyValue = AbsoluteColor;
  
-@@ -41,6 +80,16 @@
+@@ -41,6 +80,20 @@
                  c.to_css(dest)?;
                  dest.write_char(')')
              },
 +            Self::ColorLayers(ref layers) => {
 +                dest.write_str("color-layers(")?;
-+                for (i, layer) in layers.iter().enumerate() {
++                if layers.blend_mode != ColorBlendMode::Normal {
++                    layers.blend_mode.to_css(dest)?;
++                    dest.write_str(", ")?;
++                }
++                for (i, layer) in layers.layers.iter().enumerate() {
 +                    if i > 0 {
 +                        dest.write_str(", ")?;
 +                    }
@@ -17205,34 +17775,167 @@ diff -ruN a/values/computed/color.rs b/values/computed/color.rs
          }
      }
  }
-@@ -107,9 +156,44 @@
+@@ -107,9 +160,177 @@
                  let bg_color = c.resolve_to_absolute(current_color);
                  Self::resolve_contrast_color(&bg_color)
              },
 +            Self::ColorLayers(ref layers) => {
 +                let resolved: Vec<AbsoluteColor> = layers
++                    .layers
 +                    .iter()
 +                    .map(|c| c.resolve_to_absolute(current_color))
 +                    .collect();
-+                Self::resolve_color_layers(&resolved)
++                Self::resolve_color_layers(layers.blend_mode, &resolved)
 +            },
          }
      }
  
-+    /// Composite `layers` (top-first) using normal sRGB source-over compositing.
-+    pub fn resolve_color_layers(layers: &[AbsoluteColor]) -> AbsoluteColor {
++    /// Composite `layers` (top-first) using the given CSS Compositing blend mode in sRGB.
++    pub fn resolve_color_layers(
++        blend_mode: ColorBlendMode,
++        layers: &[AbsoluteColor],
++    ) -> AbsoluteColor {
 +        use crate::color::ColorSpace;
++
++        fn blend_channel(mode: ColorBlendMode, cb: f32, cs: f32) -> f32 {
++            match mode {
++                ColorBlendMode::Normal => cs,
++                ColorBlendMode::Multiply => cb * cs,
++                ColorBlendMode::Screen => cb + cs - cb * cs,
++                ColorBlendMode::Overlay => {
++                    if cb <= 0.5 {
++                        2.0 * cb * cs
++                    } else {
++                        1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
++                    }
++                },
++                ColorBlendMode::Darken => cb.min(cs),
++                ColorBlendMode::Lighten => cb.max(cs),
++                ColorBlendMode::ColorDodge => {
++                    if cb == 0.0 {
++                        0.0
++                    } else if cs == 1.0 {
++                        1.0
++                    } else {
++                        (cb / (1.0 - cs)).min(1.0)
++                    }
++                },
++                ColorBlendMode::ColorBurn => {
++                    if cb == 1.0 {
++                        1.0
++                    } else if cs == 0.0 {
++                        0.0
++                    } else {
++                        1.0 - ((1.0 - cb) / cs).min(1.0)
++                    }
++                },
++                ColorBlendMode::HardLight => {
++                    if cs <= 0.5 {
++                        2.0 * cb * cs
++                    } else {
++                        1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
++                    }
++                },
++                ColorBlendMode::SoftLight => {
++                    if cs <= 0.5 {
++                        cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
++                    } else {
++                        let d = if cb <= 0.25 {
++                            ((16.0 * cb - 12.0) * cb + 4.0) * cb
++                        } else {
++                            cb.sqrt()
++                        };
++                        cb + (2.0 * cs - 1.0) * (d - cb)
++                    }
++                },
++                ColorBlendMode::Difference => (cb - cs).abs(),
++                ColorBlendMode::Exclusion => cb + cs - 2.0 * cb * cs,
++                _ => cs,
++            }
++        }
++
++        fn lum(c: [f32; 3]) -> f32 {
++            0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
++        }
++
++        fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
++            let l = lum(c);
++            let n = c[0].min(c[1]).min(c[2]);
++            let x = c[0].max(c[1]).max(c[2]);
++            if n < 0.0 {
++                for ch in &mut c {
++                    *ch = l + ((*ch - l) * l) / (l - n);
++                }
++            }
++            if x > 1.0 {
++                for ch in &mut c {
++                    *ch = l + ((*ch - l) * (1.0 - l)) / (x - l);
++                }
++            }
++            c
++        }
++
++        fn set_lum(mut c: [f32; 3], l: f32) -> [f32; 3] {
++            let d = l - lum(c);
++            for ch in &mut c {
++                *ch += d;
++            }
++            clip_color(c)
++        }
++
++        fn sat(c: [f32; 3]) -> f32 {
++            c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
++        }
++
++        fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
++            let mut idx = [0usize, 1, 2];
++            idx.sort_by(|&i, &j| c[i].total_cmp(&c[j]));
++            let (min_i, mid_i, max_i) = (idx[0], idx[1], idx[2]);
++            let mut out = [0.0f32; 3];
++            if c[max_i] > c[min_i] {
++                out[mid_i] = ((c[mid_i] - c[min_i]) * s) / (c[max_i] - c[min_i]);
++                out[max_i] = s;
++            }
++            out
++        }
++
++        fn blend_rgb(mode: ColorBlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
++            match mode {
++                ColorBlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
++                ColorBlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
++                ColorBlendMode::Color => set_lum(cs, lum(cb)),
++                ColorBlendMode::Luminosity => set_lum(cb, lum(cs)),
++                _ => [
++                    blend_channel(mode, cb[0], cs[0]),
++                    blend_channel(mode, cb[1], cs[1]),
++                    blend_channel(mode, cb[2], cs[2]),
++                ],
++            }
++        }
++
 +        let mut acc = [0.0f32; 4];
 +        for color in layers.iter().rev() {
 +            let srgb = color.to_color_space(ColorSpace::Srgb);
 +            let [r, g, b, a] = srgb.raw_components();
-+            let (r, g, b) = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
-+            let a = a.clamp(0.0, 1.0);
-+            let inv_a = 1.0 - a;
-+            acc[0] = r * a + acc[0] * inv_a;
-+            acc[1] = g * a + acc[1] * inv_a;
-+            acc[2] = b * a + acc[2] * inv_a;
-+            acc[3] = a + acc[3] * inv_a;
++            let cs = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
++            let a_s = a.clamp(0.0, 1.0);
++            if a_s == 0.0 {
++                continue;
++            }
++            let a_b = acc[3];
++            let cb = if a_b > 0.0 {
++                [acc[0] / a_b, acc[1] / a_b, acc[2] / a_b]
++            } else {
++                [0.0; 3]
++            };
++            let blended = blend_rgb(blend_mode, cb, cs);
++            let inv_ab = 1.0 - a_b;
++            let inv_as = 1.0 - a_s;
++            for i in 0..3 {
++                let cr = inv_ab * cs[i] + a_b * blended[i];
++                acc[i] = a_s * cr + a_b * inv_as * cb[i];
++            }
++            acc[3] = a_s + a_b * inv_as;
 +        }
 +        if acc[3] > 0.0 {
 +            AbsoluteColor::new(
@@ -17250,7 +17953,7 @@ diff -ruN a/values/computed/color.rs b/values/computed/color.rs
      /// Performs the resolution of contrast-color given a background color.
      pub fn resolve_contrast_color(bg_color: &AbsoluteColor) -> AbsoluteColor {
          if Self::contrast_ratio(bg_color, &AbsoluteColor::BLACK)
-@@ -155,3 +239,93 @@
+@@ -155,3 +376,93 @@
  
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
@@ -18046,7 +18749,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +}
 diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 --- a/values/computed/mod.rs	2026-11-11 19:55:57
-+++ b/values/computed/mod.rs	2026-12-05 11:43:50
++++ b/values/computed/mod.rs	2026-12-06 23:15:20
 @@ -51,7 +51,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -18115,7 +18818,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
      ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
  };
 -pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind};
-+pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind, SVGPathLength};
++pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind, SVGPathLength, TextDecorationPaint};
  pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
  pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
  pub use self::text::{
@@ -18345,8 +19048,18 @@ diff -ruN a/values/computed/position.rs b/values/computed/position.rs
      //
 diff -ruN a/values/computed/svg.rs b/values/computed/svg.rs
 --- a/values/computed/svg.rs	2026-11-11 19:55:57
-+++ b/values/computed/svg.rs	2026-12-04 21:43:38
-@@ -68,3 +68,7 @@
++++ b/values/computed/svg.rs	2026-12-06 23:15:20
+@@ -19,6 +19,9 @@
+ /// Computed SVG Paint value
+ pub type SVGPaint = generic::GenericSVGPaint<Color, ComputedUrl>;
+ 
++/// Computed value for `text-decoration-fill` / `text-decoration-stroke`.
++pub type TextDecorationPaint = generic::GenericTextDecorationPaint<SVGPaint>;
++
+ /// Computed SVG Paint Kind value
+ pub type SVGPaintKind = generic::GenericSVGPaintKind<Color, ComputedUrl>;
+ 
+@@ -68,3 +71,7 @@
          generic::SVGOpacity::Opacity(1.)
      }
  }
@@ -19346,17 +20059,42 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
 diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 --- a/values/generics/color.rs	2026-11-11 19:55:57
-+++ b/values/generics/color.rs	2026-12-03 10:29:47
-@@ -29,6 +29,8 @@
++++ b/values/generics/color.rs	2026-12-06 23:32:55
+@@ -14,6 +14,24 @@
+ use std::fmt::{self, Write};
+ use style_traits::{CssWriter, ToCss, owned_slice::OwnedSlice};
+ 
++/// Layers and blend mode for CSS Color 6 `color-layers()`.
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
++#[repr(C)]
++pub struct GenericColorLayers<Color> {
++    /// Blend mode applied when compositing layers.
++    pub blend_mode: crate::values::specified::color::ColorBlendMode,
++    /// Color layers from top-most to bottom-most.
++    pub layers: OwnedSlice<Color>,
++}
++
++impl<Color> GenericColorLayers<Color> {
++    /// Iterate over color layers from top-most to bottom-most.
++    #[inline]
++    pub fn iter(&self) -> std::slice::Iter<'_, Color> {
++        self.layers.iter()
++    }
++}
++
+ /// This struct represents a combined color from a numeric color and
+ /// the current foreground color (currentcolor keyword).
+ #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
+@@ -29,6 +47,8 @@
      ColorMix(Box<GenericColorMix<Self, Percentage>>),
      /// The contrast-color() function.
      ContrastColor(Box<Self>),
 +    /// The color-layers() function (CSS Color 6).
-+    ColorLayers(Box<OwnedSlice<Self>>),
++    ColorLayers(Box<GenericColorLayers<Self>>),
  }
  
  /// Flags used to modify the calculation of a color mix result.
-@@ -41,6 +43,8 @@
+@@ -41,6 +61,8 @@
          const NORMALIZE_WEIGHTS = 1 << 0;
          /// The result should always be converted to the modern color syntax.
          const RESULT_IN_MODERN_SYNTAX = 1 << 1;
@@ -19365,7 +20103,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
      }
  }
  
-@@ -240,6 +244,9 @@
+@@ -240,6 +262,9 @@
  
  /// Caret color is effectively a ColorOrAuto, but resolves `auto` to
  /// currentColor.
@@ -19375,7 +20113,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
  #[derive(
      Animate,
      Clone,
-@@ -252,22 +259,65 @@
+@@ -252,22 +277,65 @@
      ToAnimatedValue,
      ToAnimatedZero,
      ToComputedValue,
@@ -19393,9 +20131,9 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
      pub fn auto() -> Self {
 -        GenericCaretColor(GenericColorOrAuto::Auto)
 +        GenericCaretColor(GenericColorOrAuto::Auto, GenericColorOrAuto::Auto)
-     }
- }
- 
++    }
++}
++
 +impl<C: ToCss> ToCss for GenericCaretColor<C> {
 +    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
 +    where
@@ -19407,11 +20145,11 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 +            text.to_css(dest)?;
 +        }
 +        Ok(())
-+    }
-+}
-+
+     }
+ }
+ 
  pub use self::GenericCaretColor as CaretColor;
-+
+ 
 +/// pyro: outline-color, `auto | <color>` (CSS UI 4): `auto` is the accent colour (else
 +/// currentcolor) of an `outline-style: auto` outline, currentcolor for the other styles.
 +#[derive(
@@ -19432,7 +20170,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 +)]
 +#[repr(transparent)]
 +pub struct GenericOutlineColor<C>(pub GenericColorOrAuto<C>);
- 
++
 +impl<C> GenericOutlineColor<C> {
 +    /// Returns the `auto` value.
 +    pub fn auto() -> Self {
@@ -20137,8 +20875,46 @@ diff -ruN a/values/generics/position.rs b/values/generics/position.rs
      Debug,
 diff -ruN a/values/generics/svg.rs b/values/generics/svg.rs
 --- a/values/generics/svg.rs	2026-11-11 19:55:57
-+++ b/values/generics/svg.rs	2026-12-04 21:43:38
-@@ -224,3 +224,32 @@
++++ b/values/generics/svg.rs	2026-12-06 23:15:20
+@@ -70,6 +70,37 @@
+ }
+ 
+ pub use self::GenericSVGPaint as SVGPaint;
++
++/// A paint value for `text-decoration-fill` and `text-decoration-stroke`:
++/// `match-text | <paint>`.
++#[derive(
++    Animate,
++    Clone,
++    ComputeSquaredDistance,
++    Debug,
++    MallocSizeOf,
++    PartialEq,
++    Parse,
++    SpecifiedValueInfo,
++    ToAnimatedValue,
++    ToAnimatedZero,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(C, u8)]
++#[typed(todo_derive_fields)]
++pub enum GenericTextDecorationPaint<P> {
++    /// `match-text`
++    #[animation(error)]
++    MatchText,
++    /// `<paint>`
++    Paint(P),
++}
++
++pub use self::GenericTextDecorationPaint as TextDecorationPaint;
+ 
+ impl<C, U> Default for SVGPaint<C, U> {
+     fn default() -> Self {
+@@ -224,3 +255,32 @@
  }
  
  pub use self::GenericSVGOpacity as SVGOpacity;
@@ -22985,7 +23761,7 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
          context: &ParserContext,
 diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 --- a/values/specified/color.rs	2026-11-11 19:55:57
-+++ b/values/specified/color.rs	2026-12-03 21:12:09
++++ b/values/specified/color.rs	2026-12-06 23:22:00
 @@ -123,7 +123,7 @@
                  match missing {
                      0 => None,
@@ -22995,42 +23771,116 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
                  }
              };
  
-@@ -195,6 +195,8 @@
+@@ -175,6 +175,58 @@
+             self.color.to_css(dest)
+         }
+     }
++}
++
++/// `<blend-mode>` accepted by `color-layers()`.
++/// https://drafts.csswg.org/css-color-6/#color-layers
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Default,
++    Eq,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    ToAnimatedValue,
++    ToCss,
++    ToShmem,
++)]
++#[repr(u8)]
++pub enum ColorBlendMode {
++    /// `normal`
++    #[default]
++    Normal,
++    /// `multiply`
++    Multiply,
++    /// `screen`
++    Screen,
++    /// `overlay`
++    Overlay,
++    /// `darken`
++    Darken,
++    /// `lighten`
++    Lighten,
++    /// `color-dodge`
++    ColorDodge,
++    /// `color-burn`
++    ColorBurn,
++    /// `hard-light`
++    HardLight,
++    /// `soft-light`
++    SoftLight,
++    /// `difference`
++    Difference,
++    /// `exclusion`
++    Exclusion,
++    /// `hue`
++    Hue,
++    /// `saturation`
++    Saturation,
++    /// `color`
++    Color,
++    /// `luminosity`
++    Luminosity,
+ }
+ 
+ /// Specified color value
+@@ -195,6 +247,8 @@
      LightDark(Box<GenericLightDark<Self>>),
      /// The contrast-color function.
      ContrastColor(Box<Color>),
 +    /// The color-layers() function (CSS Color 6).
-+    ColorLayers(Box<OwnedSlice<Color>>),
++    ColorLayers(Box<crate::values::generics::color::GenericColorLayers<Color>>),
      /// Quirksmode-only rule for inheriting color from the body
      MozInheritFromBody,
  }
-@@ -603,6 +605,19 @@
+@@ -601,6 +655,30 @@
+                     i.parse_nested_block(|i| Self::parse_internal(context, i, preserve_authored))
+                 }) {
                      return Ok(Color::ContrastColor(Box::new(c)));
-                 }
- 
-+                if let Ok(layers) = input.try_parse(|i| {
-+                    i.expect_function_matching("color-layers")?;
-+                    i.parse_nested_block(|i| {
-+                        let _ = i.try_parse(|i| {
-+                            i.expect_ident_matching("normal")?;
-+                            i.expect_comma()
-+                        });
-+                        i.parse_comma_separated(|i| Self::parse_internal(context, i, preserve_authored))
-+                    })
-+                }) {
-+                    return Ok(Color::ColorLayers(Box::new(OwnedSlice::from_slice(&layers))));
 +                }
 +
++                if let Ok((blend_mode, layers)) = input.try_parse(|i| {
++                    i.expect_function_matching("color-layers")?;
++                    i.parse_nested_block(|i| {
++                        let blend_mode = i
++                            .try_parse(|i| {
++                                let mode = ColorBlendMode::parse(i)?;
++                                i.expect_comma()?;
++                                Ok::<_, ParseError>(mode)
++                            })
++                            .unwrap_or(ColorBlendMode::Normal);
++                        let layers = i.parse_comma_separated(|i| {
++                            Self::parse_internal(context, i, preserve_authored)
++                        })?;
++                        Ok((blend_mode, layers))
++                    })
++                }) {
++                    return Ok(Color::ColorLayers(Box::new(
++                        crate::values::generics::color::GenericColorLayers {
++                            blend_mode,
++                            layers: OwnedSlice::from_slice(&layers),
++                        },
++                    )));
+                 }
+ 
                  Err(e)
-             },
-         }
-@@ -656,6 +671,16 @@
+@@ -656,6 +734,20 @@
                  c.to_css(dest)?;
                  dest.write_char(')')
              },
 +            Color::ColorLayers(ref layers) => {
 +                dest.write_str("color-layers(")?;
-+                for (i, layer) in layers.iter().enumerate() {
++                if layers.blend_mode != ColorBlendMode::Normal {
++                    layers.blend_mode.to_css(dest)?;
++                    dest.write_str(", ")?;
++                }
++                for (i, layer) in layers.layers.iter().enumerate() {
 +                    if i > 0 {
 +                        dest.write_str(", ")?;
 +                    }
@@ -23041,17 +23891,18 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              Color::System(system) => system.to_css(dest),
              Color::MozInheritFromBody => dest.write_str("-moz-inherit-from-body"),
          }
-@@ -712,6 +737,9 @@
+@@ -712,6 +804,10 @@
              Self::ContrastColor(ref c) => {
                  c.honored_in_forced_colors_mode(context, allow_transparent)
              },
 +            Self::ColorLayers(ref layers) => layers
++                .layers
 +                .iter()
 +                .all(|c| c.honored_in_forced_colors_mode(context, allow_transparent)),
          }
      }
  
-@@ -841,6 +869,11 @@
+@@ -841,6 +937,11 @@
                  ) {
                      $color.components.0 = normalize($color.components.0);
                  }
@@ -23063,7 +23914,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  
                  // Computed RGB and XYZ components can not be NaN.
                  if !$color.is_legacy_syntax() && $color.color_space.is_rgb_or_xyz_like() {
-@@ -859,7 +892,15 @@
+@@ -859,7 +960,15 @@
                  ComputedColor::Absolute(color)
              },
              Color::ColorFunction(ref color_function) => {
@@ -23080,13 +23931,13 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              },
              Color::LightDark(ref ld) => ld.compute(context.ok_or(())?),
              Color::ColorMix(ref mix) => {
-@@ -891,6 +932,21 @@
+@@ -891,6 +1000,29 @@
                      ComputedColor::ContrastColor(Box::new(computed))
                  }
              },
 +            Color::ColorLayers(ref layers) => {
-+                let mut computed = Vec::with_capacity(layers.len());
-+                for c in layers.iter() {
++                let mut computed = Vec::with_capacity(layers.layers.len());
++                for c in layers.layers.iter() {
 +                    computed.push(c.to_computed_color(context)?);
 +                }
 +                if computed.iter().all(|c| c.as_absolute().is_some()) {
@@ -23094,29 +23945,43 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +                        .iter()
 +                        .map(|c| *c.as_absolute().unwrap())
 +                        .collect();
-+                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(&abs))
++                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(
++                        layers.blend_mode,
++                        &abs,
++                    ))
 +                } else {
-+                    ComputedColor::ColorLayers(Box::new(OwnedSlice::from_slice(&computed)))
++                    ComputedColor::ColorLayers(Box::new(
++                        crate::values::generics::color::GenericColorLayers {
++                            blend_mode: layers.blend_mode,
++                            layers: OwnedSlice::from_slice(&computed),
++                        },
++                    ))
 +                }
 +            },
              Color::System(system) => system.compute(context.ok_or(())?),
              Color::MozInheritFromBody => {
                  ComputedColor::Absolute(context.ok_or(())?.device().body_text_color())
-@@ -928,6 +984,13 @@
+@@ -928,6 +1060,19 @@
              ComputedColor::ContrastColor(ref c) => {
                  Self::ContrastColor(Box::new(ToComputedValue::from_computed_value(&**c)))
              },
 +            ComputedColor::ColorLayers(ref layers) => {
 +                let specified: Vec<Color> = layers
++                    .layers
 +                    .iter()
 +                    .map(ToComputedValue::from_computed_value)
 +                    .collect();
-+                Self::ColorLayers(Box::new(OwnedSlice::from_slice(&specified)))
++                Self::ColorLayers(Box::new(
++                    crate::values::generics::color::GenericColorLayers {
++                        blend_mode: layers.blend_mode,
++                        layers: OwnedSlice::from_slice(&specified),
++                    },
++                ))
 +            },
          }
      }
  }
-@@ -966,12 +1029,21 @@
+@@ -966,12 +1111,21 @@
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
  pub struct ColorPropertyValue(pub Color);
  
@@ -23139,13 +24004,14 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          self.0
              .to_computed_value(context)
              .resolve_to_absolute(current_color)
-@@ -995,9 +1067,20 @@
+@@ -994,10 +1148,21 @@
+ 
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
- 
++
 +/// pyro: outline-color.
 +pub type OutlineColor = crate::values::generics::color::GenericOutlineColor<Color>;
-+
+ 
  impl Parse for CaretColor {
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 -        ColorOrAuto::parse(context, input).map(GenericCaretColor)
@@ -23161,7 +24027,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
      }
  }
  
-@@ -1184,6 +1267,8 @@
+@@ -1184,6 +1349,8 @@
      Auto,
      /// Respect specified colors.
      None,
@@ -23170,10 +24036,12 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  }
  
  /// Possible values for the forced-colors media query.
-@@ -1206,3 +1291,117 @@
+@@ -1204,5 +1371,119 @@
+     /// Returns whether forced-colors is active for this page.
+     pub fn is_active(self) -> bool {
          matches!(self, Self::Active)
-     }
- }
++    }
++}
 +
 +/// The three contributions in a computed dynamic range limit, in CSS serialization order.
 +#[derive(Clone, Copy, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
@@ -23219,8 +24087,8 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +            })?;
 +            Ok(Self::Mix(items.into_boxed_slice()))
 +        })
-+    }
-+}
+     }
+ }
 +
 +impl ToCss for DynamicRangeLimit {
 +    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {
@@ -23367,6 +24235,26 @@ diff -ruN a/values/specified/column.rs b/values/specified/column.rs
  /// https://drafts.csswg.org/css-multicol/#propdef-column-span
  #[allow(missing_docs)]
  #[derive(
+diff -ruN a/values/specified/corner_shape.rs b/values/specified/corner_shape.rs
+--- a/values/specified/corner_shape.rs	2026-11-11 19:55:57
++++ b/values/specified/corner_shape.rs	2026-12-06 23:16:00
+@@ -88,6 +88,16 @@
+     pub fn round() -> Self {
+         CornerShape::Round
+     }
++
++    /// Whether this corner shape is `round` (`round` keyword or `superellipse(1)`).
++    #[inline]
++    pub fn is_round(&self) -> bool {
++        match self {
++            CornerShape::Round => true,
++            CornerShape::Superellipse(SuperellipseArg::Number(n)) => n.resolve() == Some(1.0),
++            _ => false,
++        }
++    }
+ }
+ 
+ impl Parse for CornerShape {
 diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
 --- a/values/specified/counters.rs	2026-11-11 19:55:57
 +++ b/values/specified/counters.rs	2026-11-29 16:23:34
@@ -24609,7 +25497,7 @@ diff -ruN a/values/specified/list.rs b/values/specified/list.rs
              .try_parse(|input| input.expect_ident_matching("none"))
 diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
 --- a/values/specified/mod.rs	2026-11-11 19:55:57
-+++ b/values/specified/mod.rs	2026-12-05 11:43:50
++++ b/values/specified/mod.rs	2026-12-06 23:15:20
 @@ -30,7 +30,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -24679,7 +25567,7 @@ diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
      ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
  };
 -pub use self::svg::{SVGLength, SVGOpacity, SVGPaint};
-+pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPathLength};
++pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPathLength, TextDecorationPaint};
  pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
  pub use self::svg_path::SVGPathData;
  pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
@@ -25604,7 +26492,7 @@ diff -ruN a/values/specified/random.rs b/values/specified/random.rs
  }
 diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 --- a/values/specified/svg.rs	2026-11-11 19:55:57
-+++ b/values/specified/svg.rs	2026-12-04 21:43:38
++++ b/values/specified/svg.rs	2026-12-06 23:15:20
 @@ -13,7 +13,8 @@
  use crate::values::specified::SVGPathData;
  use crate::values::specified::color::Color;
@@ -25615,10 +26503,13 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
  use cssparser::{Parser, Token};
  use std::fmt::{self, Write};
  use style_traits::{CommaWithSpace, CssWriter, ParseError, Separator};
-@@ -22,14 +23,108 @@
+@@ -22,14 +23,111 @@
  /// Specified SVG Paint value
  pub type SVGPaint = generic::GenericSVGPaint<Color, SpecifiedUrl>;
  
++/// Specified value for `text-decoration-fill` / `text-decoration-stroke`.
++pub type TextDecorationPaint = generic::GenericTextDecorationPaint<SVGPaint>;
++
 +/// `<length> | <percentage> | <number>` (preserves unitless `<number>` including `calc(3)` for
 +/// specified serialization, while computing to `<length-percentage>` in user units).
 +#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
@@ -25660,7 +26551,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +    /// `context-value`
 +    ContextValue,
 +}
-+
+ 
 +impl ToComputedValue for SVGLength {
 +    type ComputedValue = computed::SVGLength;
 +
@@ -25683,7 +26574,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +        }
 +    }
 +}
- 
++
  /// A non-negative version of SVGLength.
 -pub type SVGWidth = generic::GenericSVGLength<NonNegativeLengthPercentage>;
 +#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
@@ -25727,7 +26618,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
  
  /// Whether the `context-value` value is enabled.
  pub fn is_context_value_enabled() -> bool {
-@@ -37,18 +132,21 @@
+@@ -37,18 +135,21 @@
  }
  
  macro_rules! parse_svg_length {
@@ -25753,7 +26644,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
                      },
                  }
              }
-@@ -56,14 +154,18 @@
+@@ -56,14 +157,18 @@
      };
  }
  
@@ -25775,7 +26666,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
              })
          }) {
              return Ok(generic::SVGStrokeDashArray::Values(values.into()));
-@@ -80,6 +182,10 @@
+@@ -80,6 +185,10 @@
  
  /// <opacity-value> | context-fill-opacity | context-stroke-opacity
  pub type SVGOpacity = generic::SVGOpacity<Opacity>;
