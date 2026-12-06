@@ -8282,6 +8282,7 @@ impl ElementCx<'_, '_> {
         {
             let scale = self.scale;
             let use_post_frag = subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true, None);
+            let outer_transform_range = self.context.transform_column_range.get();
             self.context.hoisted_in_column.set(Some(container));
             // (The columns its range reaches, not spanners' rows: `ColumnFragments::hoisted_columns`.)
             for fragment in columns.hoisted_columns(child_top, child_bottom) {
@@ -8293,12 +8294,16 @@ impl ElementCx<'_, '_> {
                 );
                 let offset = Vec2::new(fragment.offset.x as f64 * scale, fragment.offset.y as f64 * scale);
                 let moved = parent_style_transform.pre_translate(offset);
+                let unclipped_top = fragment.start.is_infinite() || child_top >= fragment.start - 0.01;
+                self.context
+                    .transform_column_range
+                    .set(Some((container, fragment.start, fragment.end)));
                 let pushed = if use_post_frag {
                     self.context.post_frag_clip.borrow_mut().push((
                         container,
                         fragment.start,
                         fragment.end,
-                        fragment.start.is_infinite(),
+                        unclipped_top,
                         self.context.column_block_offset.get(),
                     ));
                     false
@@ -8321,6 +8326,7 @@ impl ElementCx<'_, '_> {
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
                 }
             }
+            self.context.transform_column_range.set(outer_transform_range);
             self.context.hoisted_in_column.set(None);
             return;
         }
@@ -9167,6 +9173,7 @@ impl ElementCx<'_, '_> {
                 let use_post_frag = subtree_has_post_frag_offset(self.node.tree(), hoisted_child.node_id, true, None);
                 let direct_post_frag = use_post_frag
                     && !subtree_has_post_frag_offset(self.node.tree(), hoisted_child.node_id, false, None);
+                let outer_transform_range = self.context.transform_column_range.get();
                 // (The columns its range reaches, not spanners' rows: as hit testing finds it.)
                 for fragment in columns.hoisted_columns(child_top, child_bottom) {
                     let range = Rect::new(
@@ -9186,6 +9193,10 @@ impl ElementCx<'_, '_> {
                     let x = (((fragment.offset.x + exact) as f64 + along + unrounded) * scale).round() - (along + rounded) * scale;
                     let offset = Vec2::new(x, fragment.offset.y as f64 * scale);
                     let moved = parent_style_transform.pre_translate(offset);
+                    let unclipped_top = fragment.start.is_infinite() || child_top >= fragment.start - 0.01;
+                    self.context
+                        .transform_column_range
+                        .set(Some((container, fragment.start, fragment.end)));
                     let pushed = if use_post_frag {
                         false
                     } else {
@@ -9210,7 +9221,7 @@ impl ElementCx<'_, '_> {
                                 hoisted_child.node_id,
                                 fragment.start,
                                 fragment.end,
-                                fragment.start.is_infinite(),
+                                unclipped_top,
                                 self.context.column_block_offset.get(),
                             )
                             .is_some_and(|local_clip| {
@@ -9232,7 +9243,7 @@ impl ElementCx<'_, '_> {
                                 container,
                                 fragment.start,
                                 fragment.end,
-                                fragment.start.is_infinite(),
+                                unclipped_top,
                                 self.context.column_block_offset.get(),
                             ));
                         }
@@ -9249,6 +9260,7 @@ impl ElementCx<'_, '_> {
                     }
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
                 }
+                self.context.transform_column_range.set(outer_transform_range);
                 continue;
             }
             let mut recorded = None;
