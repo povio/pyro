@@ -297,10 +297,14 @@
              leading: metrics.leading,
              underline_offset,
              underline_size,
-@@ -132,6 +241,121 @@
-     }
- }
- 
+@@ -128,10 +237,125 @@
+             strikethrough_size,
+             x_height: metrics.x_height,
+             cap_height: metrics.cap_height,
++        }
++    }
++}
++
 +/// pyro: WebKit's and Chromium's (macOS) extra ascent for Times,
 +/// Helvetica and Courier, "to closely match the vertical metrics of their
 +/// Microsoft counterparts": 15% of the rounded ascent plus descent, rounded
@@ -392,10 +396,10 @@
 +            font_metrics: FontMetrics::from_skrifa_metrics(&font_ref, &metrics, font_size)
 +                .with_face_metrics(font.synthesis.face_metrics(), font_size),
 +            hyphen,
-+        }
-+    }
-+}
-+
+         }
+     }
+ }
+ 
 +/// The metrics of the runs of one font at one size and variation location in a [`ShapedText`].
 +#[derive(Clone, Debug, PartialEq)]
 +struct RunMetricsEntry {
@@ -437,7 +441,118 @@
      }
  
      /// Get a [`ShapedSlice`] of the run at `run_index`.
-@@ -215,7 +443,290 @@
+@@ -197,6 +425,110 @@
+         }
+     }
+ 
++    /// Splits any shaped run strictly spanning any sorted byte offset in `split_bytes` into
++    /// contiguous sub-runs at the first cluster starting at or after that byte offset, preserving
++    /// the original shaping across the boundary.
++    pub fn split_runs_at_bytes(&mut self, split_bytes: &[usize]) {
++        if split_bytes.is_empty() {
++            return;
++        }
++        let mut out = Vec::with_capacity(self.runs.len() + split_bytes.len());
++        for run in self.runs.drain(..) {
++            let start_pos = split_bytes.partition_point(|&b| b <= run.range.byte_range.start);
++            let end_pos = split_bytes.partition_point(|&b| b < run.range.byte_range.end);
++            if start_pos >= end_pos {
++                out.push(run);
++                continue;
++            }
++            let mut cur_byte_start = run.range.byte_range.start;
++            let mut cur_char_start = run.characters_range.start;
++            let mut cur_cluster_start = run.shaped_clusters_range.start;
++            let make_sub_run = |byte_range: Range<usize>,
++                                char_range: Range<usize>,
++                                chars_range: Range<u32>,
++                                clusters_range: Range<u32>,
++                                glyphs: &[Glyph],
++                                shaped_clusters: &[ShapedCluster]| {
++                let advance: f32 = shaped_clusters[clusters_range.start as usize..clusters_range.end as usize]
++                    .iter()
++                    .map(|c| c.advance)
++                    .sum();
++                let mut glyph_min = usize::MAX;
++                let mut glyph_max = 0;
++                for c in &shaped_clusters[clusters_range.start as usize..clusters_range.end as usize] {
++                    if !c.has_inline_glyph() && c.glyph_len() > 0 {
++                        let gs = c.glyph_offset as usize;
++                        let ge = gs + usize::from(c.glyph_len());
++                        glyph_min = glyph_min.min(gs);
++                        glyph_max = glyph_max.max(ge);
++                    }
++                }
++                let glyphs_range = if glyph_min < glyph_max {
++                    glyph_min..glyph_max.min(glyphs.len())
++                } else {
++                    run.glyphs_range.start..run.glyphs_range.start
++                };
++                ShapedRun {
++                    segment_start: run.segment_start,
++                    range: TextRange {
++                        byte_range,
++                        char_range,
++                    },
++                    font_size: run.font_size,
++                    font_index: run.font_index,
++                    characters_range: chars_range,
++                    shaped_clusters_range: clusters_range,
++                    glyphs_range,
++                    normalized_coords_range: run.normalized_coords_range.clone(),
++                    bidi_level: run.bidi_level,
++                    advance,
++                    hyphen: run.hyphen,
++                    upright_advance: run.upright_advance,
++                    vertical_shaped: run.vertical_shaped,
++                    font_metrics: run.font_metrics,
++                }
++            };
++            let range_char_offset = |idx: u32| run.range.char_range.start + (idx - run.characters_range.start) as usize;
++            for &split_byte in &split_bytes[start_pos..end_pos] {
++                let split_cluster = (cur_cluster_start..run.shaped_clusters_range.end).find(|&c_idx| {
++                    let first_char = self.shaped_clusters[c_idx as usize].chars_range().start as usize;
++                    self.characters[first_char].text_byte_start as usize >= split_byte
++                });
++                let Some(split_cluster) = split_cluster else {
++                    break;
++                };
++                if split_cluster == cur_cluster_start || split_cluster >= run.shaped_clusters_range.end {
++                    continue;
++                }
++                let split_char_local = self.shaped_clusters[split_cluster as usize].chars_range().start;
++                let split_byte_actual = self.characters[split_char_local as usize].text_byte_start as usize;
++                let sub_char_start = range_char_offset(cur_char_start);
++                let sub_char_end = range_char_offset(split_char_local);
++                out.push(make_sub_run(
++                    cur_byte_start..split_byte_actual,
++                    sub_char_start..sub_char_end,
++                    cur_char_start..split_char_local,
++                    cur_cluster_start..split_cluster,
++                    &self.glyphs,
++                    &self.shaped_clusters,
++                ));
++                cur_byte_start = split_byte_actual;
++                cur_char_start = split_char_local;
++                cur_cluster_start = split_cluster;
++            }
++            let sub_char_start = range_char_offset(cur_char_start);
++            out.push(make_sub_run(
++                cur_byte_start..run.range.byte_range.end,
++                sub_char_start..run.range.char_range.end,
++                cur_char_start..run.characters_range.end,
++                cur_cluster_start..run.shaped_clusters_range.end,
++                &self.glyphs,
++                &self.shaped_clusters,
++            ));
++        }
++        self.runs = out;
++    }
++
+     /// The shaped runs.
+     ///
+     /// Each run contains glyphs that can be rendered with a single font.
+@@ -215,9 +547,292 @@
          }
          for shaped_cluster in self.shaped_clusters.iter_mut() {
              shaped_cluster.style_index = remap[shaped_cluster.style_index as usize];
@@ -502,9 +617,9 @@
 +        if let Some(run) = self.runs.get_mut(run_index) {
 +            run.upright_advance = Some(advance);
 +            run.hyphen = run.hyphen.map(|(glyph, _)| (glyph, advance));
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// Sets the advance width of the cluster at `index` and adjusts its trailing glyph.
 +    pub fn set_cluster_advance(&mut self, index: u32, advance: f32) {
 +        let Some(cluster) = self.shaped_clusters.get_mut(index as usize) else {
@@ -715,7 +830,7 @@
 +        let cluster = self.shaped_clusters.get_mut(index as usize)?;
 +        if cluster.glyph_len() != 1 {
 +            return None;
-         }
++        }
 +        let before_advance = cluster.advance;
 +        cluster.advance = advance;
 +        if cluster.has_inline_glyph() {
@@ -725,10 +840,12 @@
 +            glyph.advance = advance;
 +            Some((core::mem::replace(&mut glyph.id, id), before_advance))
 +        }
-     }
- 
++    }
++
      /// The character data of the text, in logical order.
-@@ -273,7 +784,14 @@
+     ///
+     /// [`ShapedRun::characters_range`] indexes into this. The nth [`Character`] corresponds exactly
+@@ -273,7 +888,14 @@
          font: &FontInstance,
          glyph_buffer: &harfrust::GlyphBuffer,
          normalized_coords: &[harfrust::NormalizedCoord],
@@ -744,7 +861,7 @@
          debug_assert_eq!(
              range.char_range.len(),
              text[range.byte_range.clone()].chars().count(),
-@@ -302,42 +820,71 @@
+@@ -302,42 +924,71 @@
                  index
              });
  
@@ -834,7 +951,7 @@
                  grapheme_start: info.is_grapheme_start(),
              });
          }
-@@ -352,6 +899,7 @@
+@@ -352,6 +1003,7 @@
                  &mut self.shaped_clusters,
                  &mut self.glyphs,
                  scale_factor,
@@ -842,7 +959,7 @@
                  glyph_infos.iter(),
                  glyph_positions.iter(),
                  &self.characters,
-@@ -362,6 +910,7 @@
+@@ -362,6 +1014,7 @@
                  &mut self.shaped_clusters,
                  &mut self.glyphs,
                  scale_factor,
@@ -850,7 +967,7 @@
                  glyph_infos.iter().rev(),
                  glyph_positions.iter().rev(),
                  &self.characters,
-@@ -386,6 +935,7 @@
+@@ -386,6 +1039,7 @@
  
          self.runs.push(ShapedRun {
              range,
@@ -858,7 +975,7 @@
              font_size: options.font_size,
              font_index,
              characters_range: characters_start as u32..self.characters.len() as u32,
-@@ -395,13 +945,19 @@
+@@ -395,13 +1049,19 @@
              bidi_level: segment.bidi_level,
              advance: run_advance,
              font_metrics,
@@ -878,7 +995,7 @@
      /// The range of text this run corresponds to.
      pub range: TextRange,
      /// Font size.
-@@ -423,6 +979,14 @@
+@@ -423,6 +1083,14 @@
      pub bidi_level: BidiLevel,
      /// Total advance of the run.
      pub advance: f32,
@@ -893,7 +1010,7 @@
      /// The font metrics of this run.
      pub font_metrics: FontMetrics,
  }
-@@ -448,6 +1012,7 @@
+@@ -448,6 +1116,7 @@
      shaped_clusters: &mut Vec<ShapedCluster>,
      glyphs: &mut Vec<Glyph>,
      scale_factor: f32,
@@ -901,12 +1018,19 @@
      glyph_infos: impl Iterator<Item = &'a harfrust::GlyphInfo>,
      glyph_positions: impl Iterator<Item = &'a harfrust::GlyphPosition>,
      characters: &[Character],
-@@ -486,8 +1051,12 @@
+@@ -486,8 +1155,19 @@
              )
          };
  
++        // Also split when a zero-glyph joiner or format character following whitespace carries a soft
++        // wrap opportunity that HarfBuzz absorbed into the whitespace's cluster.
 +        let mut breaks = (cluster.characters_start..char_end.saturating_sub(1))
-+            .filter(|&index| characters[index].flags.is_soft_hyphen())
++            .filter(|&index| {
++                characters[index].flags.is_soft_hyphen()
++                    || (first_character.whitespace != Whitespace::None
++                        && characters[index + 1].grapheme_start
++                        && characters[index + 1].flags.is_soft_wrap_opportunity())
++            })
 +            .map(|index| index + 1);
 +        let split = breaks.next();
          shaped_clusters.push(ShapedCluster {
@@ -915,7 +1039,7 @@
              style_index: first_character.style_index,
              flags: ShapedClusterFlags::new(glyph_len)
                  .with_grapheme_start(first_character.grapheme_start)
-@@ -501,6 +1070,21 @@
+@@ -501,6 +1181,24 @@
              glyph_offset,
              advance,
          });
@@ -923,13 +1047,16 @@
 +        while let Some(start) = next {
 +            next = breaks.next();
 +            let first = characters[start];
++            let mut flags = ShapedClusterFlags::new(0)
++                .with_grapheme_start(true)
++                .with_first_char(first.flags.is_soft_wrap_opportunity(), first.whitespace);
++            if characters[start - 1].flags.is_soft_hyphen() {
++                flags = flags.discretionary_continuation();
++            }
 +            shaped_clusters.push(ShapedCluster {
 +                chars_range: (start as u32, next.unwrap_or(char_end) as u32),
 +                style_index: first.style_index,
-+                flags: ShapedClusterFlags::new(0)
-+                    .discretionary_continuation()
-+                    .with_grapheme_start(true)
-+                    .with_first_char(first.flags.is_soft_wrap_opportunity(), first.whitespace),
++                flags,
 +                glyph_offset: 0,
 +                advance: 0.,
 +            });
@@ -937,7 +1064,7 @@
      }
  
      let mut cluster = Cluster {
-@@ -531,10 +1115,18 @@
+@@ -531,10 +1229,18 @@
              id: glyph_info.glyph_id,
              x: (glyph_pos.x_offset as f32) * scale_factor,
              // Convert from font space (Y-up) to layout space (Y-down)
@@ -958,7 +1085,7 @@
              // Defer this potential zero-offset, single glyph cluster
              cluster.inline_glyph = Some(glyph);
          } else {
-@@ -647,9 +1239,20 @@
+@@ -647,9 +1353,20 @@
              char_end: text.chars().count().try_into().unwrap(),
              options: ShapeOptions {
                  font_size: 32.0,
@@ -979,7 +1106,7 @@
              },
          }];
          shaper.shape_text(
-@@ -765,7 +1368,8 @@
+@@ -765,7 +1482,8 @@
  
      #[test]
      fn newlines_removed() {
@@ -989,7 +1116,7 @@
              let shaped = shape_with_font(&alloc::format!("a{newline}b"), ROBOTO);
  
              let index = shaped
-@@ -805,18 +1409,40 @@
+@@ -805,18 +1523,40 @@
                  char_end: 1,
                  options: ShapeOptions {
                      font_size: 32.0,
@@ -2405,10 +2532,12 @@
  
      fn new(
          script: Script,
-@@ -281,6 +356,27 @@
+@@ -279,6 +354,27 @@
+                 | (is_emoji_modifier as u16) << Self::EMOJI_MODIFIER_SHIFT
+                 | (is_emoji_modifier_base as u16) << Self::EMOJI_MODIFIER_BASE_SHIFT,
          }
-     }
- 
++    }
++
 +    /// pyro: sets whether there is a soft wrap opportunity before the character.
 +    #[inline(always)]
 +    fn set_soft_wrap_opportunity(&mut self, value: bool) {
@@ -2428,12 +2557,21 @@
 +    #[inline(always)]
 +    pub fn is_phrase_fallback(self) -> bool {
 +        self.flags & Self::PHRASE_FALLBACK_MASK != 0
-+    }
-+
+     }
+ 
      /// Whether this character is a variation selector.
-     #[inline(always)]
-     pub fn is_variation_selector(self) -> bool {
-@@ -636,6 +732,13 @@
+@@ -534,9 +630,7 @@
+     }
+ 
+     if text.is_empty() {
+-        analyzer
+-            .bidi
+-            .resolve(core::iter::empty(), options.base_direction);
++        analyzer.bidi.resolve(core::iter::empty(), options.base_direction);
+         analysis.paragraph_level = analyzer.bidi.base_level();
+         return;
+     }
+@@ -636,6 +730,13 @@
          .filter(|(_, config)| config.line_break == LineBreak::Anywhere)
          .map(|(range, _)| range)
          .peekable();
@@ -2447,7 +2585,7 @@
      let boundary_iter = text.char_indices().map(|(byte_pos, ch)| {
          // advance any stale word boundary positions
          while let Some(&w) = wb_iter.peek() {
-@@ -709,7 +812,7 @@
+@@ -709,19 +810,23 @@
          prev_is_break_space = break_spaces_iter
              .peek()
              .is_some_and(|range| range.contains(&byte_pos))
@@ -2456,13 +2594,13 @@
  
          while break_anywhere_iter
              .peek()
-@@ -717,11 +820,15 @@
+             .is_some_and(|range| range.end <= byte_pos)
          {
              _ = break_anywhere_iter.next();
-         }
++        }
 +        while break_all_iter.peek().is_some_and(|range| range.end <= byte_pos) {
 +            _ = break_all_iter.next();
-+        }
+         }
 +        let is_break_all = break_all_iter.peek().is_some_and(|range| range.contains(&byte_pos));
          let is_break_anywhere = break_anywhere_iter
              .peek()
@@ -2473,7 +2611,7 @@
  
          // We never have a soft wrap opportunity before a mandatory break (following UAX #14 LB6),
          // and we never have one right after a mandatory break: the mandatory break is handled
-@@ -733,7 +840,35 @@
+@@ -733,7 +838,35 @@
                  // `line-break: anywhere`: an opportunity around every grapheme.
                  prev_char.is_some() && is_grapheme_start
              } else {
@@ -2510,7 +2648,21 @@
              };
              // Consumers can override soft wrap opportunities, except around a mandatory
              // break.
-@@ -808,21 +943,313 @@
+@@ -750,6 +883,13 @@
+             opportunity
+         };
+ 
++        // Join controls (ZWNJ/ZWJ) following white space still allow a soft wrap between the
++        // space and the join control without merging combining marks applied to a space.
++        let is_grapheme_start = is_grapheme_start
++            || (matches!(ch, '\u{200C}' | '\u{200D}')
++                && is_soft_wrap_opportunity
++                && prev_char.is_some_and(char::is_whitespace));
++
+         prev_prev_char = prev_char;
+         prev_char = Some(ch);
+         prev_is_mandatory_linebreak = is_mandatory_linebreak;
+@@ -808,21 +948,313 @@
          ));
      }
  
@@ -2590,16 +2742,16 @@
 +        if analysis.paragraph_levels.iter().all(|&(_, level)| level == first) {
 +            analysis.paragraph_levels.clear();
 +        }
-     }
- }
- 
++    }
++}
++
 +/// pyro: `word-break: keep-all` keeps letters together, not what a hyphen-minus separates: the
 +/// line may break after one before a letter, as under `normal` (UAX #14: HY ÷ AL; ICU4X's
 +/// keep-all data drops it; WPT css-text `word-break-keep-all-u002d`).
 +fn keep_all_hyphen_breaks(text: &str, options: &AnalysisOptions<'_>, info: &mut [CharInfo]) {
 +    if !text.contains('-') || !options.line_break.iter().any(|(_, config)| config.word_break == WordBreak::KeepAll) {
 +        return;
-+    }
+     }
 +    let config_at = |byte: usize| {
 +        options
 +            .line_break
@@ -2623,8 +2775,8 @@
 +            info[index + 1].set_soft_wrap_opportunity(true);
 +        }
 +    }
-+}
-+
+ }
+ 
 +/// pyro: a soft hyphen whose style ends no line there (`hyphens: none`) is no soft wrap
 +/// opportunity, so it does not narrow min-content sizes either; under `word-break: auto-phrase`
 +/// it is a phrase fallback. Runs after [`phrase_breaks`].

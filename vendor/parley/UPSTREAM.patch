@@ -2655,7 +2655,7 @@ index e6ab383..0c9c484 100644
              self.soft_break(true);
              // Nothing has been placed on the new line yet.
 diff --git a/src/layout/layout.rs b/src/layout/layout.rs
-index 4b0cf9a..0f0200e 100644
+index 4b0cf9a..8a28b86 100644
 --- a/src/layout/layout.rs
 +++ b/src/layout/layout.rs
 @@ -20,7 +20,7 @@ use core::fmt;
@@ -2870,10 +2870,31 @@ index 4b0cf9a..0f0200e 100644
      /// Returns line breaker to compute lines for the layout.
      pub fn break_lines(&mut self) -> BreakLines<'_, B> {
          BreakLines::new(self)
-@@ -227,6 +402,58 @@ impl<B: Brush> Layout<B> {
+@@ -227,6 +402,79 @@ impl<B: Brush> Layout<B> {
          align(&mut self.data, alignment, options);
      }
  
++    /// pyro: restores each line's `inline_max_coord` after breaking with ulp `slack` so alignment
++    /// uses the box's exact width, returning the previous coordinates for [`Self::restore_max_coords`].
++    pub fn trim_max_coord_slack(&mut self, slack: f32) -> alloc::vec::Vec<f32> {
++        let mut saved = alloc::vec::Vec::with_capacity(self.data.lines.len());
++        if slack <= 0.0 {
++            return saved;
++        }
++        for line in &mut self.data.lines {
++            saved.push(line.metrics.inline_max_coord);
++            line.metrics.inline_max_coord = (line.metrics.inline_max_coord - slack).max(line.metrics.inline_min_coord);
++        }
++        saved
++    }
++
++    /// pyro: restores `inline_max_coord` values saved by [`Self::trim_max_coord_slack`].
++    pub fn restore_max_coords(&mut self, saved: &[f32]) {
++        for (line, &max) in self.data.lines.iter_mut().zip(saved) {
++            line.metrics.inline_max_coord = max;
++        }
++    }
++
 +    /// pyro: CSS Text 4 `text-group-align`: aligns the lines (as [`Self::align`]) within a group
 +    /// as wide as the widest line's content, then places the group in each line box: `left` of
 +    /// the free space goes to the group's left (0 at the left edge, 1 at the right, 0.5 centred).
@@ -2886,7 +2907,7 @@ index 4b0cf9a..0f0200e 100644
 +            .fold(0.0f32, f32::max);
 +        // As wide as a box of the group's min-content width: whole layout units (1/64 CSS px).
 +        let scale = if self.data.scale > 0.0 { self.data.scale } else { 1.0 };
-+        let group = (group / scale * 64.0).ceil() / 64.0 * scale;
++        let group = (group / scale * 64.0 - 0.01).ceil() / 64.0 * scale;
 +        let saved: alloc::vec::Vec<(f32, f32)> = self
 +            .data
 +            .lines
@@ -3646,7 +3667,7 @@ index 1569071..6fa8489 100644
                  }
              }
 diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
-index 3c3798c..ab7c0d2 100644
+index 3c3798c..9a5f77d 100644
 --- a/src/layout/line_break.rs
 +++ b/src/layout/line_break.rs
 @@ -10,7 +10,9 @@ use alloc::vec::Vec;
@@ -3766,7 +3787,7 @@ index 3c3798c..ab7c0d2 100644
  }
  
  impl LineState {
-@@ -91,7 +166,48 @@ impl LineState {
+@@ -91,9 +166,50 @@ impl LineState {
          self.x = 0.0;
          self.box_metrics.reset();
          self.num_word_separators = 0;
@@ -3790,9 +3811,9 @@ index 3c3798c..ab7c0d2 100644
 +            .iter()
 +            .map(|&(_, end_idx)| inline_boxes[end_idx].inline_box.width)
 +            .sum()
-+    }
-+}
-+
+     }
+ }
+ 
 +fn find_cloned_span_end(inline_boxes: &[LayoutInlineBox], start_idx: usize) -> Option<usize> {
 +    let start = &inline_boxes[start_idx];
 +    let mut depth = 0usize;
@@ -3810,11 +3831,13 @@ index 3c3798c..ab7c0d2 100644
 +            }
 +            _ => {}
 +        }
-     }
++    }
 +    None
- }
- 
++}
++
  /// The metrics of a line box.
+ ///
+ /// Note a line box is distinct from an *inline* box. A line box is a single line within the layout,
 @@ -123,6 +239,10 @@ struct LineBoxMetrics {
      line_relative_top_height: f32,
      /// Height of the tallest `vertical-align: bottom` inline box.
@@ -5193,7 +5216,7 @@ index 3c3798c..ab7c0d2 100644
 +                            self.state.mark_line_break_opportunity_at_depth(
 +                                self.layout.data.styles[usize::from(box_style)].wrap_avoid_depth,
 +                            );
-                         }
++                        }
 +                    } else if after_span_start {
 +                        // pyro: the line wraps before the start edges the box follows, or not
 +                        // at all when the line starts with them.
@@ -5204,7 +5227,7 @@ index 3c3798c..ab7c0d2 100644
 +                                max_advance,
 +                                line_indent,
 +                            );
-+                        }
+                         }
 +                        self.append_layout_inline_box(item.index, next_x);
 +                        self.state.mark_line_break_opportunity();
                      } else {
@@ -5387,7 +5410,7 @@ index 3c3798c..ab7c0d2 100644
                              if max_height_exceeded {
                                  return self.max_height_break_data(line_height);
                              }
-@@ -1216,7 +2377,71 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1216,7 +2377,33 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                  spacing,
                                  item.bidi_level.is_rtl(),
                              );
@@ -5419,17 +5442,13 @@ index 3c3798c..ab7c0d2 100644
 +                                    || (advance == 0.0 && atom.characters()[0].whitespace == Whitespace::None)
 +                                    || next_x - hanging - trailing_letter <= clone_fit_advance + FIT_TOLERANCE)
 +                            {
-+                                if max_height_exceeded {
-+                                    return self.max_height_break_data(line_height);
-+                                }
-+                                self.state.append_atom_to_line(
-+                                    &atom,
-+                                    next_x,
-+                                    style_index,
-+                                    &self.layout.data,
-+                                    is_separator,
-+                                );
-+                            }
+                                 if max_height_exceeded {
+                                     return self.max_height_break_data(line_height);
+                                 }
+@@ -1228,6 +2415,45 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                                     is_separator,
+                                 );
+                             }
 +                            // pyro: closing punctuation that does not fit is set half-width
 +                            // if the line then ends with it (CSS `text-spacing-trim`, not
 +                            // `space-all`).
@@ -5457,17 +5476,21 @@ index 3c3798c..ab7c0d2 100644
 +                                    self.layout.data.shaped_text.runs()[run_idx].shaped_clusters_range.end,
 +                                )
 +                            {
-                                 if max_height_exceeded {
-                                     return self.max_height_break_data(line_height);
-                                 }
-@@ -1227,6 +2452,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
-                                     &self.layout.data,
-                                     is_separator,
-                                 );
++                                if max_height_exceeded {
++                                    return self.max_height_break_data(line_height);
++                                }
++                                self.state.append_atom_to_line(
++                                    &atom,
++                                    next_x,
++                                    style_index,
++                                    &self.layout.data,
++                                    is_separator,
++                                );
 +                                hang_now = hanging;
-                             }
++                            }
                              // Case: we have previously encountered a REGULAR line-breaking opportunity in the current line
                              //
+                             // We "take" the line-breaking opportunity by starting a new line and resetting our
 @@ -1244,6 +2470,27 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                              //
                              // We "take" the line-breaking opportunity by starting a new line and resetting our
@@ -5893,10 +5916,71 @@ index 3c3798c..ab7c0d2 100644
      });
  
      // Reset state for the new line
-@@ -1841,6 +3315,145 @@ fn commit_line<B: Brush>(
+@@ -1841,6 +3315,222 @@ fn commit_line<B: Brush>(
      };
  }
  
++/// pyro: returns the paragraph-level UAX #9 visual order of content items (`(kind, index, bidi_level, lca_style)`)
++/// when `layout.data.items` has mixed bidi levels; empty otherwise. Used to detect inline boxes
++/// separated by paragraph bidi reordering even when line breaking places fragments next to each other.
++fn paragraph_visual_order<B: Brush>(
++    layout: &Layout<B>,
++) -> SmallVec<[(LayoutItemKind, usize, u8, u16); 32]> {
++    let items = &layout.data.items;
++    if items.len() <= 1 {
++        return SmallVec::new();
++    }
++    let first_level = items[0].bidi_level;
++    if items.iter().all(|item| item.bidi_level == first_level) {
++        return SmallVec::new();
++    }
++    let styles = &layout.data.styles;
++    let mut out: SmallVec<[(LayoutItemKind, usize, u8, u16); 32]> = SmallVec::with_capacity(items.len());
++    let mut seg_start = 0;
++    for item in items {
++        match item.kind {
++            LayoutItemKind::InlineBox => {
++                let ibox = &layout.data.inline_boxes[item.index];
++                if ibox.inline_box.kind == InlineBoxKind::InFlow {
++                    let style = u16::try_from(ibox.parent_style_index).unwrap_or(0);
++                    out.push((item.kind, item.index, item.bidi_level.to_u8(), style));
++                }
++            }
++            LayoutItemKind::TextRun => {
++                let slice = layout.data.shaped_text.run_slice(item.index as u32);
++                let chars = slice.characters();
++                if chars.is_empty() {
++                    continue;
++                }
++                let has_newline = chars.iter().any(|c| c.whitespace == Whitespace::Newline);
++                let has_content = slice.atoms_start().any(|a| {
++                    a.shaped_clusters().iter().any(|c| c.glyph_len() != 0)
++                        && (a.advance() != 0.0 || a.characters()[0].whitespace != Whitespace::None)
++                });
++                if has_content {
++                    let mut run_lca = chars
++                        .iter()
++                        .find(|c| c.whitespace != Whitespace::Newline)
++                        .unwrap_or(&chars[0])
++                        .style_index;
++                    for c in chars {
++                        if c.whitespace != Whitespace::Newline {
++                            run_lca = crate::layout::spacing::lca_style(styles, run_lca, c.style_index);
++                        }
++                    }
++                    out.push((item.kind, item.index, item.bidi_level.to_u8(), run_lca));
++                }
++                if has_newline {
++                    reorder_bidi_levels(&mut out[seg_start..], |e| e.2);
++                    seg_start = out.len();
++                }
++            }
++        }
++    }
++    reorder_bidi_levels(&mut out[seg_start..], |e| e.2);
++    out
++}
++
 +/// pyro: applies CSS `letter-spacing` between visually adjacent items on a line (using their
 +/// lowest common ancestor style, never at the start or end of a line, and never between two
 +/// atomic inline boxes) and trims the trailing `letter-spacing` of each text run's last atom.
@@ -5913,6 +5997,7 @@ index 3c3798c..ab7c0d2 100644
 +    if fast_skip || line_items.is_empty() {
 +        return;
 +    }
++    let para_visual = paragraph_visual_order(layout);
 +
 +    // Helper: first and last visual atom with glyphs in a `TextRun` item.
 +    let run_endpoints = |item: &LineItemData| -> Option<(u16, u16, bool, bool, f32, bool, bool)> {
@@ -6011,7 +6096,22 @@ index 3c3798c..ab7c0d2 100644
 +        if (l_inflow && r_inflow) || l_bt || r_nl || l_cursive {
 +            continue;
 +        }
-+        let lca = crate::layout::spacing::lca_style(styles, l_style, r_style);
++        let mut lca = crate::layout::spacing::lca_style(styles, l_style, r_style);
++        if !para_visual.is_empty() {
++            let l_item = &line_items[l_idx];
++            let r_item = &line_items[r_idx];
++            if let (Some(p_l), Some(p_r)) = (
++                para_visual.iter().position(|e| e.0 == l_item.kind && e.1 == l_item.index),
++                para_visual.iter().position(|e| e.0 == r_item.kind && e.1 == r_item.index),
++            ) {
++                let (lo, hi) = if p_l <= p_r { (p_l, p_r) } else { (p_r, p_l) };
++                if lo + 1 < hi {
++                    for &(_, _, _, m_lca) in &para_visual[lo + 1..hi] {
++                        lca = crate::layout::spacing::lca_style(styles, lca, m_lca);
++                    }
++                }
++            }
++        }
 +        let gap = styles[usize::from(lca)].letter_spacing;
 +        if gap == 0.0 {
 +            continue;
@@ -6039,7 +6139,7 @@ index 3c3798c..ab7c0d2 100644
  /// Returns the advance of the whitespace hanging past the end of the line made up of `line_items`,
  /// the index one past its logically last shaped cluster that's eligible for justification (see
  /// [`Justification::justification_end_cluster`]), and the number of justification opportunities
-@@ -1866,8 +3479,11 @@ fn hanging_whitespace<B: Brush>(
+@@ -1866,8 +3556,11 @@ fn hanging_whitespace<B: Brush>(
      layout: &Layout<B>,
      line_items: &[LineItemData],
      overflow: f32,
@@ -6052,7 +6152,7 @@ index 3c3798c..ab7c0d2 100644
      // Atoms with shaped clusters before this index may be stretched by justification.
      let mut justification_end_cluster = u32::MAX;
      let mut hanging_opportunities = 0;
-@@ -1888,8 +3504,8 @@ fn hanging_whitespace<B: Brush>(
+@@ -1888,8 +3581,8 @@ fn hanging_whitespace<B: Brush>(
              LayoutItemKind::InlineBox => {
                  let item = &layout.data.inline_boxes[line_item.index].inline_box;
  
@@ -6063,7 +6163,7 @@ index 3c3798c..ab7c0d2 100644
                      break;
                  }
              }
-@@ -1898,7 +3514,7 @@ fn hanging_whitespace<B: Brush>(
+@@ -1898,7 +3591,7 @@ fn hanging_whitespace<B: Brush>(
                  // reordering. We don't currently apply UAX #9 L1 (resetting trailing whitespace to
                  // paragraph level), so only logically-last items that match the paragraph level are
                  // guaranteed to be at that edge.
@@ -6072,7 +6172,7 @@ index 3c3798c..ab7c0d2 100644
                      break;
                  }
  
-@@ -1913,6 +3529,16 @@ fn hanging_whitespace<B: Brush>(
+@@ -1913,6 +3606,16 @@ fn hanging_whitespace<B: Brush>(
                      .narrow(line_item.shaped_cluster_range.clone());
  
                  for atom in slice.atoms_end().rev() {
@@ -6089,7 +6189,7 @@ index 3c3798c..ab7c0d2 100644
                      let (hanging, all_hang) = atom_hanging_advance(
                          slice,
                          &atom,
-@@ -1920,7 +3546,6 @@ fn hanging_whitespace<B: Brush>(
+@@ -1920,7 +3623,6 @@ fn hanging_whitespace<B: Brush>(
                          effective_spacing,
                          line_item.is_rtl(),
                      );
@@ -6097,7 +6197,7 @@ index 3c3798c..ab7c0d2 100644
                      if in_conditional_suffix && whitespace != Whitespace::Newline {
                          // The atom hangs from its logical end, so use the last cluster's style to
                          // decide whether it hangs conditionally.
-@@ -1943,12 +3568,32 @@ fn hanging_whitespace<B: Brush>(
+@@ -1943,12 +3645,32 @@ fn hanging_whitespace<B: Brush>(
                          }
                      }
                      hanging_whitespace_advance += hanging;
@@ -6131,7 +6231,7 @@ index 3c3798c..ab7c0d2 100644
                      if !all_hang {
                          break 'items;
                      }
-@@ -1965,9 +3610,283 @@ fn hanging_whitespace<B: Brush>(
+@@ -1965,43 +3687,316 @@ fn hanging_whitespace<B: Brush>(
          hanging_whitespace_advance,
          justification_end_cluster,
          hanging_opportunities,
@@ -6413,9 +6513,66 @@ index 3c3798c..ab7c0d2 100644
 +}
 +
  /// Reorder items within line according to the bidi levels of the items
- fn reorder_line_items(runs: &mut [LineItemData]) {
-     let run_count = runs.len();
-@@ -2015,12 +3934,7 @@ mod tests {
+-fn reorder_line_items(runs: &mut [LineItemData]) {
+-    let run_count = runs.len();
++fn reorder_bidi_levels<T>(items: &mut [T], level_of: impl Fn(&T) -> u8) {
++    let count = items.len();
+ 
+     // Find the max level and the min *odd* level
+     let mut max_level = 0;
+     let mut lowest_odd_level = 255;
+-    for run in runs.iter() {
+-        let level = run.bidi_level;
+-        let is_odd = level.to_u8() & 1 != 0;
++    for item in items.iter() {
++        let level = level_of(item);
++        let is_odd = level & 1 != 0;
+ 
+         // Update max level
+-        if level.to_u8() > max_level {
+-            max_level = level.to_u8();
++        if level > max_level {
++            max_level = level;
+         }
+ 
+         // Update min odd level
+-        if is_odd && level.to_u8() < lowest_odd_level {
+-            lowest_odd_level = level.to_u8();
++        if is_odd && level < lowest_odd_level {
++            lowest_odd_level = level;
+         }
+     }
+ 
+     // Iterate over bidi levels
+     for level in (lowest_odd_level..=max_level).rev() {
+-        // Iterate over text runs
+         let mut i = 0;
+-        while i < run_count {
+-            if runs[i].bidi_level.to_u8() >= level {
++        while i < count {
++            if level_of(&items[i]) >= level {
+                 let mut end = i + 1;
+-                while end < run_count && runs[end].bidi_level.to_u8() >= level {
++                while end < count && level_of(&items[end]) >= level {
+                     end += 1;
+                 }
+ 
+-                runs[i..end].reverse();
++                items[i..end].reverse();
+                 i = end;
+             }
+             i += 1;
+@@ -2009,18 +4004,17 @@ fn reorder_line_items(runs: &mut [LineItemData]) {
+     }
+ }
+ 
++fn reorder_line_items(runs: &mut [LineItemData]) {
++    reorder_bidi_levels(runs, |r| r.bidi_level.to_u8());
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{BoxMetrics, BreakerState};
  
      #[test]
      fn subtree_extents_restored_at_break_opportunities() {
@@ -8831,7 +8988,7 @@ index 0000000..aad4fad
 +    }
 +}
 diff --git a/src/shape/mod.rs b/src/shape/mod.rs
-index 060a32d..3136591 100644
+index 060a32d..767313d 100644
 --- a/src/shape/mod.rs
 +++ b/src/shape/mod.rs
 @@ -4,6 +4,10 @@
@@ -8866,20 +9023,34 @@ index 060a32d..3136591 100644
      // If we have both empty text and no inline boxes, shape with a fake space
      // to generate metrics that can be used to size a cursor.
      if text.is_empty() && inline_boxes.is_empty() {
-@@ -73,7 +83,11 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -73,7 +83,25 @@ pub(crate) fn shape_text<'a, B: Brush>(
  
      let mut fq = fcx.collection.query(&mut fcx.source_cache);
  
 -    let mut inline_box_iter = inline_boxes.iter().map(|b| &b.inline_box).peekable();
++    let visual_widths = span_visual_widths(text, analysis, inline_boxes);
++    let mut split_bytes: Vec<usize> = inline_boxes
++        .iter()
++        .enumerate()
++        .filter_map(|(i, b)| {
++            (b.inline_box.id != u64::MAX
++                && b.inline_box.kind.is_span_edge()
++                && visual_widths[i] == Some(0.0))
++                .then_some(b.inline_box.index)
++        })
++        .collect();
++    split_bytes.sort_unstable();
++    split_bytes.dedup();
++
 +    let mut inline_box_iter = inline_boxes
 +        .iter()
-+        .map(|b| &b.inline_box)
-+        .filter(|b| b.kind != InlineBoxKind::OutOfFlow)
++        .enumerate()
++        .filter(|(_, b)| b.inline_box.kind != InlineBoxKind::OutOfFlow)
 +        .peekable();
  
      // Merge font features with letter-spacing ligature suppression.
      //
-@@ -86,7 +100,9 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -86,7 +114,9 @@ pub(crate) fn shape_text<'a, B: Brush>(
          .iter()
          .map(|style| {
              let style_features = rcx.features(style.font_features).unwrap_or(&[]);
@@ -8890,7 +9061,7 @@ index 060a32d..3136591 100644
                  // Later values override earlier values.
                  OPTIONAL_LIGATURES_OFF
                      .into_iter()
-@@ -97,6 +113,40 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -97,6 +127,40 @@ pub(crate) fn shape_text<'a, B: Brush>(
              }
          })
          .collect();
@@ -8931,7 +9102,7 @@ index 060a32d..3136591 100644
  
      // Split when shaping-relevant style properties change and at inline boxes.
      let items = {
-@@ -109,6 +159,8 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -109,6 +173,8 @@ pub(crate) fn shape_text<'a, B: Brush>(
  
          // Positioned at `item_start_char`, i.e., the first character not yet covered by an item.
          let mut chars = text.char_indices().enumerate().peekable();
@@ -8940,7 +9111,7 @@ index 060a32d..3136591 100644
          core::iter::from_fn(move || {
              if item_start_char == char_count {
                  return None;
-@@ -119,24 +171,39 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -119,67 +185,137 @@ pub(crate) fn shape_text<'a, B: Brush>(
  
              // Items are at least one character long, therefore the item's own first character is
              // never a split point.
@@ -8967,23 +9138,31 @@ index 060a32d..3136591 100644
                  //
                  // We loop because there may be multiple boxes at this index.
                  let mut split = false;
+-                while let Some(inline_box) = inline_box_iter.peek() {
 +                let mut atomic = false;
-                 while let Some(inline_box) = inline_box_iter.peek() {
++                while let Some(&(box_idx, layout_box)) = inline_box_iter.peek() {
++                    let inline_box = &layout_box.inline_box;
                      if inline_box.index < byte_index {
                          // Inline boxes *before* this index are popped (this occurs if the itemizer
                          // split a run and we were not called, such as at a bidi boundary).
                          inline_box_iter.next();
                      } else if inline_box.index == byte_index {
-+                        // pyro: an atomic inline, or the edge of an inline box with a margin,
-+                        // border or padding, breaks the shaping context: no joining across it
-+                        // (CSS Text 3 § 7.3, WPT css-text `shaping-009`).
++                        // pyro: an atomic inline, or the edge of an inline box with a visual
++                        // margin, border or padding at this boundary, breaks the shaping context
++                        // (CSS Text 3 § 7.3, WPT css-text `boundary-shaping-009`). Span edges
++                        // whose visual width here is 0 keep shaping whole and split `ShapedRun` afterward.
++                        let defer_split = inline_box.id != u64::MAX
++                            && inline_box.kind.is_span_edge()
++                            && visual_widths[box_idx] == Some(0.0);
 +                        atomic |= inline_box.kind == InlineBoxKind::InFlow
 +                            || (matches!(inline_box.kind, InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd)
-+                                && inline_box.width > 0.0);
++                                && visual_widths[box_idx].unwrap_or(inline_box.width) != 0.0);
                          inline_box_iter.next();
-                         split = true;
+-                        split = true;
++                        split |= !defer_split;
                      } else {
-@@ -145,41 +212,91 @@ pub(crate) fn shape_text<'a, B: Brush>(
+                         break;
+                     }
                  }
  
                  if split {
@@ -9080,19 +9259,20 @@ index 060a32d..3136591 100644
  
      scx.shape_text(
          text,
-@@ -187,9 +304,10 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -187,9 +323,11 @@ pub(crate) fn shape_text<'a, B: Brush>(
          char_style_indices,
          items,
          font_selector,
 -        &mut layout.data.shaped_text,
 +        layout.data.shaped_text_mut(),
      );
++    layout.data.shaped_text_mut().split_runs_at_bytes(&split_bytes);
  
 +    let box_levels = inline_box_levels(text, analysis, inline_boxes);
      let mut inline_box_iter = inline_boxes
          .iter()
          .map(|b| &b.inline_box)
-@@ -198,22 +316,24 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -198,22 +336,24 @@ pub(crate) fn shape_text<'a, B: Brush>(
      for shaped_run_idx in 0..layout.data.shaped_text.runs().len() {
          let shaped_run = &layout.data.shaped_text.runs()[shaped_run_idx];
          let run_text_byte_start = shaped_run.range.byte_range.start;
@@ -9128,7 +9308,7 @@ index 060a32d..3136591 100644
                  inline_box_iter.next();
              } else {
                  break;
-@@ -228,25 +348,149 @@ pub(crate) fn shape_text<'a, B: Brush>(
+@@ -228,25 +368,238 @@ pub(crate) fn shape_text<'a, B: Brush>(
              // we probably shouldn't itemize on them; we should just ensure we don't ligate if
              // they're non-zero).
              run_style,
@@ -9206,6 +9386,95 @@ index 060a32d..3136591 100644
 +    }
 +}
 +
++/// pyro: visual edge width at each `SpanStart`/`SpanEnd` boundary in `inline_boxes`. When a
++/// span's content runs opposite to its `rtl` direction in bidi reordering, its physical edges trade
++/// visual sides relative to its logical start and end bytes.
++fn span_visual_widths(
++    text: &str,
++    analysis: &Analysis,
++    inline_boxes: &[LayoutInlineBox],
++) -> Vec<Option<f32>> {
++    let mut widths: Vec<Option<f32>> = inline_boxes
++        .iter()
++        .map(|b| b.inline_box.kind.is_span_edge().then_some(b.inline_box.width))
++        .collect();
++    let mut stack: Vec<(usize, u64)> = Vec::new();
++    let mut pairs: Vec<(usize, usize)> = Vec::new();
++    for (idx, b) in inline_boxes.iter().enumerate() {
++        match b.inline_box.kind {
++            InlineBoxKind::SpanStart => stack.push((idx, b.inline_box.id)),
++            InlineBoxKind::SpanEnd => {
++                if let Some(pos) = stack.iter().rposition(|&(_, id)| id == b.inline_box.id) {
++                    let (start_idx, _) = stack.remove(pos);
++                    pairs.push((start_idx, idx));
++                }
++            }
++            _ => {}
++        }
++    }
++    if pairs.is_empty() {
++        return widths;
++    }
++    let char_levels = analysis.bidi_levels();
++    let para_rtl = analysis.paragraph_level().is_rtl();
++    let removed = |c: char| {
++        matches!(c, '\u{202A}'..='\u{202E}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
++    };
++    let char_offsets: Vec<usize> = if char_levels.is_empty() {
++        Vec::new()
++    } else {
++        text.char_indices().map(|(b, _)| b).collect()
++    };
++    for (start_idx, end_idx) in pairs {
++        let s_box = &inline_boxes[start_idx].inline_box;
++        let e_box = &inline_boxes[end_idx].inline_box;
++        let s_byte = s_box.index.min(text.len());
++        let e_byte = e_box.index.min(text.len());
++        if s_byte >= e_byte {
++            let w = s_box.width.max(e_box.width);
++            widths[start_idx] = Some(w);
++            widths[end_idx] = Some(w);
++            continue;
++        }
++        let mut saw_content = false;
++        let mut all_opposite = true;
++        if char_levels.is_empty() {
++            for c in text[s_byte..e_byte].chars() {
++                if !removed(c) {
++                    saw_content = true;
++                    if para_rtl == s_box.rtl {
++                        all_opposite = false;
++                        break;
++                    }
++                }
++            }
++        } else {
++            let first_char = char_offsets.partition_point(|&b| b < s_byte);
++            for (offset, c) in text[s_byte..e_byte].chars().enumerate() {
++                if !removed(c) {
++                    saw_content = true;
++                    let level_rtl = char_levels
++                        .get(first_char + offset)
++                        .map_or(para_rtl, |l| l.is_rtl());
++                    if level_rtl == s_box.rtl {
++                        all_opposite = false;
++                        break;
++                    }
++                }
++            }
++        }
++        if !saw_content {
++            let w = s_box.width.max(e_box.width);
++            widths[start_idx] = Some(w);
++            widths[end_idx] = Some(w);
++        } else if all_opposite {
++            widths[start_idx] = Some(e_box.width);
++            widths[end_idx] = Some(s_box.width);
++        }
+     }
++    widths
++}
++
 +/// pyro: the bidi level of each inline box. An atomic or out-of-flow box takes the level it
 +/// resolved to as U+FFFC (`Analysis::object_levels`); a span's start edge takes the level of what
 +/// follows it and its end edge that of what precedes it (the edges sit inside the span's bidi
@@ -9245,7 +9514,7 @@ index 060a32d..3136591 100644
 +    }
 +    for (index, b) in boxes {
 +        place_box(&mut slots, &mut levels, index, b.inline_box.kind);
-     }
++    }
 +    let level_of = |slot: &Slot, levels: &[Option<BidiLevel>]| match *slot {
 +        Slot::Char(level) => level,
 +        Slot::Box(index) => levels[index].filter(|_| !inline_boxes[index].inline_box.kind.is_span_edge()),
@@ -9290,7 +9559,7 @@ index 060a32d..3136591 100644
  }
  
  /// The font to use if a font query doesn't return any font candidates at all.
-@@ -259,6 +503,15 @@ enum LastResortFont {
+@@ -259,6 +612,15 @@ enum LastResortFont {
  
  struct FontSelector<'a, 'b, B: Brush> {
      query: &'b mut Query<'a>,
@@ -9306,7 +9575,7 @@ index 060a32d..3136591 100644
      fonts_id: Option<usize>,
      rcx: &'a ResolveContext,
      styles: &'a [ResolvedStyle<B>],
-@@ -284,11 +537,14 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
+@@ -284,11 +646,14 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
          rcx: &'a ResolveContext,
          styles: &'a [ResolvedStyle<B>],
          analysis_data_sources: &'a AnalysisDataSources,
@@ -9321,7 +9590,7 @@ index 060a32d..3136591 100644
              fonts_id: None,
              rcx,
              styles,
-@@ -322,7 +578,10 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+@@ -322,7 +687,10 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
          cluster: &mut CharCluster,
      ) -> Option<FontInstanceRef<'_>> {
          let style_index = cluster.style_index();
@@ -9333,7 +9602,7 @@ index 060a32d..3136591 100644
  
          if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
              self.style_index = style_index;
-@@ -360,12 +619,36 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+@@ -360,12 +728,36 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
          // not *too* expensive, once the new borrow checker (Polonius) is stable, we could remove
          // this check and do the last-resort scan after the failed query:
          // <https://blog.rust-lang.org/2026/08/04/enabling-polonius-alpha-on-nightly/>.
@@ -9372,7 +9641,7 @@ index 060a32d..3136591 100644
                      fontique::QueryStatus::Stop
                  } else {
                      fontique::QueryStatus::Continue
-@@ -373,6 +656,12 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+@@ -373,6 +765,12 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
              });
              yields_font
          });
@@ -9385,7 +9654,7 @@ index 060a32d..3136591 100644
          if !query_yields_font {
              if matches!(self.last_resort_font, LastResortFont::Unresolved) {
                  if let Some(font) = any_font(self.query) {
-@@ -399,29 +688,63 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+@@ -399,29 +797,63 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
  
          let mut selected_font = None;
          let mut best_coverage = Coverage::NONE;
@@ -9457,7 +9726,7 @@ index 060a32d..3136591 100644
                      fontique::QueryStatus::Stop
                  } else {
                      fontique::QueryStatus::Continue
-@@ -434,7 +757,7 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+@@ -434,7 +866,7 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
              }
          });
  
@@ -9466,7 +9735,7 @@ index 060a32d..3136591 100644
              data: &font.blob,
              index: font.index,
              synthesis: &font.synthesis,
-@@ -442,6 +765,36 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+@@ -442,6 +874,36 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
      }
  }
  
@@ -9503,7 +9772,7 @@ index 060a32d..3136591 100644
  /// Just query for any generic family's font from the font collection.
  ///
  /// This sets generic families on `query`, so callers need to make sure to set families back again.
-@@ -473,3 +826,64 @@ fn any_font(query: &mut Query<'_>) -> Option<QueryFont> {
+@@ -473,3 +935,64 @@ fn any_font(query: &mut Query<'_>) -> Option<QueryFont> {
  
      found
  }

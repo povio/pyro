@@ -1440,7 +1440,7 @@ index 3370fa2..0daa95d 100644
      fn fill_rule_does_not_control_clipping() {
          assert_eq!(clip_rule("", r#"fill-rule="evenodd""#), Fill::NonZero);
 diff --git a/src/render.rs b/src/render.rs
-index 2e9e1c4..e8a6ace 100644
+index 2e9e1c4..4208593 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -2,112 +2,232 @@
@@ -1768,7 +1768,7 @@ index 2e9e1c4..e8a6ace 100644
                              scene.draw_image(image.as_ref(), image_ts);
                          }
  
-@@ -135,30 +254,1318 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -135,30 +254,1332 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                          }
                      }
                      usvg::ImageKind::SVG(svg) => {
@@ -1817,8 +1817,8 @@ index 2e9e1c4..e8a6ace 100644
                      text.flattened(),
 -                    Affine::IDENTITY,
 +                    base,
-                     global_transform,
-                     error_handler,
++                    global_transform,
++                    error_handler,
 +                    ctx,
 +                );
 +                scene.pop_layer();
@@ -1925,8 +1925,8 @@ index 2e9e1c4..e8a6ace 100644
 +                    inner,
 +                    transform,
 +                    inner_transform,
-+                    global_transform,
-+                    error_handler,
+                     global_transform,
+                     error_handler,
 +                    ctx,
 +                    Some(&draw),
 +                );
@@ -1939,7 +1939,7 @@ index 2e9e1c4..e8a6ace 100644
 +                    &draw.1,
 +                    None,
 +                    None,
-+                );
+                 );
 +                emit_backdrop_draw(scene, &(draw.0, draw.1, draw.2));
 +                render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
 +                scene.pop_layer();
@@ -2068,9 +2068,9 @@ index 2e9e1c4..e8a6ace 100644
 +        if let (Some(shapes), false, None, true) = (&clip_shapes, blends, mask, filters.is_empty()) {
 +            if fill_clip_shapes(scene, g, base, global_transform, shapes, ctx) {
 +                return;
-+            }
-+        }
-+    }
+             }
+         }
+     }
 +
 +    // One shape clipping the group (with its opacity and blend mode): one
 +    // layer, as upstream (a clip layer composites a level apart).
@@ -2156,6 +2156,20 @@ index 2e9e1c4..e8a6ace 100644
 +            tainted = graph.tainted;
 +            graph.region = region;
 +            graph.bounded = bounded;
++            // CSS filter functions have no filter region (`bounded == false`): expose single-primitive
++            // functions as unbounded chains (`inputs.primary = None`) so `anyrender_vello_cpu` does
++            // not clip their source region to the output bounds.
++            if !bounded
++                && let [node] = graph.filter.nodes()
++                && node.inputs.primary
++                    == Some(anyrender::filters::FilterInput::Source(
++                        anyrender::filters::FilterSource::SourceGraphic,
++                    ))
++                && node.inputs.secondary.is_none()
++                && matches!(node.effect, anyrender::filters::FilterEffect::DropShadow(_))
++            {
++                graph.filter = std::sync::Arc::new(anyrender::Filter::single(node.effect.clone()));
++            }
 +            Some(graph)
 +        })
 +        .collect::<Option<Vec<_>>>()
@@ -2624,8 +2638,8 @@ index 2e9e1c4..e8a6ace 100644
 +                    Color::BLACK,
 +                    None,
 +                    &util::to_bez_path(path),
-                 );
-             }
++                );
++            }
 +            Node::Text(text) => draw_clip_shapes(scene, text.flattened(), clip_ts, rect),
 +            Node::Group(g) => match g.clip_path() {
 +                // A shape clipped by its own clip path is drawn in a layer of
@@ -2680,8 +2694,8 @@ index 2e9e1c4..e8a6ace 100644
 +    if !(box_reference && fill_mask_shapes(scene, mask, ts, rect)) {
 +        if let Some((image, image_ts)) = mask_image(mask, ts, rect) {
 +            scene.draw_image(image.as_ref(), image_ts);
-         }
-     }
++        }
++    }
 +    scene.pop_layer();
 +}
 +
@@ -3090,7 +3104,7 @@ index 2e9e1c4..e8a6ace 100644
  }
  
  fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
-@@ -168,9 +1575,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -168,9 +1589,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
      transform: Affine,
      local_path: &BezPath,
      node: &Node,
@@ -3105,7 +3119,7 @@ index 2e9e1c4..e8a6ace 100644
              scene.fill(
                  match fill.rule() {
                      usvg::FillRule::NonZero => Fill::NonZero,
-@@ -181,31 +1592,69 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -181,31 +1606,69 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                  Some(brush_transform),
                  local_path,
              );

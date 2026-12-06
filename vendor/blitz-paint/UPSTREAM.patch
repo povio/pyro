@@ -3861,7 +3861,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
  use super::non_uniform_radii::NonUniformRoundedRectRadii;
  use super::{Corner, CssBoxKind, Direction, Edge, add_insets, get_corner_insets};
  
-@@ -40,8 +41,54 @@
+@@ -40,9 +41,71 @@
      pub outline_width: f64,
  
      pub border_radii: NonUniformRoundedRectRadii,
@@ -3882,6 +3882,22 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
 +    pub contour_origin: Option<(Rect, NonUniformRoundedRectRadii)>,
  }
  
+ impl CssBox {
++    /// pyro: translates every box rect (and `contour_origin`) by `delta`, keeping all widths and
++    /// radii unchanged.
++    pub fn translated(&self, delta: Vec2) -> Self {
++        let shift = |r: Rect| Rect::new(r.x0 + delta.x, r.y0 + delta.y, r.x1 + delta.x, r.y1 + delta.y);
++        Self {
++            border_box: shift(self.border_box),
++            padding_box: shift(self.padding_box),
++            content_box: shift(self.content_box),
++            outline_box: shift(self.outline_box),
++            contour_origin: self.contour_origin.as_ref().map(|(r, radii)| (shift(*r), *radii)),
++            ..self.clone()
++        }
++    }
++}
++
 +/// pyro: the scale an inner box's radii need to fit it, as Blink fits them
 +/// (`FloatRoundedRect::AdjustRadii` when the rect is not renderable): CSS Backgrounds 3 §5.5 has
 +/// the padding edge's radii the border radii less the border widths, which overflow a box with
@@ -3913,10 +3929,11 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
 +        .min(1.0)
 +}
 +
- impl CssBox {
++impl CssBox {
      pub fn new(
          border_box: Rect,
-@@ -74,6 +121,10 @@
+         border: Insets,
+@@ -74,6 +137,10 @@
              border_radii *= min_factor
          }
  
@@ -3927,7 +3944,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          Self {
              padding_box,
              border_box,
-@@ -83,9 +134,130 @@
+@@ -83,9 +150,130 @@
              padding_width: padding,
              border_width: border,
              border_radii,
@@ -4058,7 +4075,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
      /// Construct a BezPath representing one edge of a box's border.
      /// Takes into account border-radius and the possibility that the edges
      /// are different colors.
-@@ -98,6 +270,10 @@
+@@ -98,6 +286,10 @@
      pub fn border_edge_shape(&self, edge: Edge) -> BezPath {
          use {Corner::*, CssBoxKind::*, Direction::*, Edge::*};
  
@@ -4069,7 +4086,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          let mut path = BezPath::new();
  
          let (c0, c1) = match edge {
-@@ -193,9 +369,13 @@
+@@ -193,9 +385,13 @@
              0.0,
              slice_radii,
          )
@@ -4083,7 +4100,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
      pub fn outline(&self) -> BezPath {
          let mut path = BezPath::new();
  
-@@ -209,8 +389,44 @@
+@@ -209,8 +405,44 @@
          path
      }
  
@@ -4128,7 +4145,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          let mut path = BezPath::new();
          self.shape(&mut path, CssBoxKind::BorderBox, Direction::Clockwise);
          path
-@@ -218,6 +434,9 @@
+@@ -218,6 +450,9 @@
  
      /// Construct a bezpath drawing the frame padding
      pub fn padding_box_path(&self) -> BezPath {
@@ -4138,7 +4155,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          let mut path = BezPath::new();
          self.shape(&mut path, CssBoxKind::PaddingBox, Direction::Clockwise);
          path
-@@ -225,6 +444,9 @@
+@@ -225,6 +460,9 @@
  
      /// Construct a bezpath drawing the frame content
      pub fn content_box_path(&self) -> BezPath {
@@ -4148,7 +4165,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          let mut path = BezPath::new();
          self.shape(&mut path, CssBoxKind::ContentBox, Direction::Clockwise);
          path
-@@ -252,6 +474,9 @@
+@@ -252,6 +490,9 @@
      /// path (see [`Self::is_uniform_corner_border`]); this catches the true ellipses
      /// (unequal axes) that a rounded rect can't represent.
      pub fn is_elliptical_border(&self) -> bool {
@@ -4158,7 +4175,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          let (rx, ry) = (
              self.border_box.width() / 2.0,
              self.border_box.height() / 2.0,
-@@ -274,6 +499,9 @@
+@@ -274,6 +515,9 @@
      /// width/color and each radius to be 0 or ≥ the border width for the stroke to
      /// reproduce the CSS shape exactly.)
      pub fn is_uniform_corner_border(&self) -> bool {
@@ -4168,7 +4185,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          let is_circular = |c: Vec2| (c.x - c.y).abs() < 0.01;
          let radii = &self.border_radii;
          is_circular(radii.top_left)
-@@ -301,6 +529,13 @@
+@@ -301,6 +545,13 @@
  
      /// Construct a bezpath drawing the frame
      pub fn shadow_clip(&self, shadow_rect: Rect) -> BezPath {
@@ -4182,7 +4199,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          let mut path = BezPath::new();
          self.shadow_clip_shape(&mut path, shadow_rect);
          path
-@@ -585,6 +820,24 @@
+@@ -585,6 +836,24 @@
              }
          };
  
@@ -4207,7 +4224,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
          (border_box.origin() + center, radii)
      }
  
-@@ -594,6 +847,64 @@
+@@ -594,6 +863,64 @@
      }
  }
  
@@ -4272,7 +4289,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
  /// Makes it easier to insert objects into a bezpath without having to do checks
  /// Mostly because I consider the vello api slightly defficient
  trait BuildBezpath {
-@@ -627,9 +938,21 @@
+@@ -627,9 +954,21 @@
  
  /// Get the start angle of the arc based on the border width and the radii
  fn start_angle(bt_width: f64, br_width: f64, radii: Vec2) -> f64 {
@@ -4294,7 +4311,7 @@ diff --git a/packages/blitz-paint/src/kurbo_css/css_box.rs b/packages/blitz-pain
  
      /*
      Any point on an ellipse is given by:
-@@ -777,7 +1100,35 @@
+@@ -777,7 +1116,35 @@
          assert_solves(10.0, 40.0, Vec2 { x: 80.0, y: 40.0 });
      }
  
@@ -21584,7 +21601,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
  }
  
  /// The (outer half, inner half) colours of a single edge of a `groove`/`ridge`
-@@ -84,70 +91,490 @@
+@@ -84,70 +91,523 @@
  ///
  /// A `groove` looks carved into the page: its outer half is shaded like `inset`
  /// and its inner half like `outset`. `ridge` is the reverse (raised).
@@ -22071,8 +22088,41 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
 +                clip.extend(kurbo::Shape::path_elements(&whole, 0.1));
 +                clip.extend(kurbo::Shape::path_elements(&gap, 0.1));
 +                scene.push_clip_layer(peniko::Fill::EvenOdd, self.transform, &clip);
-+                self.draw_border_unclipped(scene);
++                self.draw_border_unclipped_column_local(scene);
 +                scene.pop_layer();
++                return;
++            }
++        }
++        self.draw_border_unclipped_column_local(scene);
++    }
++
++    /// pyro: when painting a rounded border inside a later multicol fragment, shift `frame` into
++    /// column-local `f64` coordinates before building corner Bezier arcs so `-offset.y` isn't folded
++    /// only after `with_device_path` / `vello_cpu` `f32` conversion (WPT `css/css-break/borders-005`).
++    fn draw_border_unclipped_column_local(&self, scene: &mut impl PaintScene) {
++        if self.context.column_pass_container.get().is_some()
++            && self.frame.has_border_radius()
++            && self.transform.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0]
++        {
++            let col_offset_y = self.context.column_block_offset.get() * self.scale;
++            if col_offset_y != 0.0 {
++                let delta = Vec2::new(0.0, col_offset_y);
++                let cx = Self {
++                    context: self.context,
++                    frame: self.frame.translated(delta),
++                    style: self.style.clone(),
++                    scale: self.scale,
++                    node: self.node,
++                    element: self.element,
++                    transform: self.transform.pre_translate(-delta),
++                    #[cfg(feature = "svg")]
++                    svg: self.svg,
++                    text_input: self.text_input,
++                    list_item: self.list_item,
++                    devtools: self.devtools,
++                    custom_widget_scene: self.custom_widget_scene,
++                };
++                cx.draw_border_unclipped(scene);
 +                return;
 +            }
 +        }
@@ -22119,7 +22169,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
          let style = &*self.style;
          let border = style.get_border();
          let current_color = style.clone_color();
-@@ -196,12 +623,46 @@
+@@ -196,12 +656,46 @@
                      // `r`, inner radius `r - width`, concentric). For 0 < r < width CSS
                      // draws a rounded outer edge against a sharp inner corner, which a
                      // stroke can't represent — leave those to the per-edge fill.
@@ -22168,7 +22218,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
                          let half_width = width / 2.0;
                          // Center-line rect, and corner radii shrunk to match.
                          let centerline_box = bb - Insets::uniform(half_width);
-@@ -227,6 +688,39 @@
+@@ -227,6 +721,39 @@
              }
          }
  
@@ -22208,7 +22258,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
          // (colour, path) pairs to be filled. Several entries may share a colour;
          // they are grouped before filling so that adjacent same-coloured regions
          // are drawn together, avoiding anti-aliasing seams between them.
-@@ -234,6 +728,7 @@
+@@ -234,6 +761,7 @@
          // At most 8 entries: 4 edges, each of which can contribute 2 (the outer
          // and inner halves of a `groove`/`ridge`).
          let mut borders: SmallVec<[(Color, BezPath); 8]> = SmallVec::new();
@@ -22216,7 +22266,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
  
          for &edge in &[Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
              let (color, edge_style) = match edge {
-@@ -244,7 +739,11 @@
+@@ -244,7 +772,11 @@
              };
              let color = color.resolve_to_absolute(&current_color).as_srgb_color();
  
@@ -22229,7 +22279,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
                  continue;
              }
  
-@@ -253,10 +752,9 @@
+@@ -253,10 +785,9 @@
                  // guard against drawing them anyway.
                  BorderStyle::None | BorderStyle::Hidden => {}
  
@@ -22243,7 +22293,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
  
                  // A double border is two solid lines separated by a gap, splitting
                  // the border width into three equal parts (outer line / gap / inner
-@@ -315,29 +813,228 @@
+@@ -315,29 +846,228 @@
              }
          }
  
@@ -22488,7 +22538,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
          }
      }
  
-@@ -351,163 +1048,170 @@
+@@ -351,163 +1081,170 @@
          }
      }
  
@@ -22595,39 +22645,6 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
 -            };
 -            if length <= 0.0 {
 -                return;
--            }
--            let dash0 = dash_ratio * thickness;
--            let gap0 = gap_ratio * thickness;
--            // `count` dashes with `count - 1` gaps between them.
--            let count = ((length + gap0) / (dash0 + gap0)).round().max(1.0);
--            let r = dash_ratio / gap_ratio;
--            let gap = length / (count * r + count - 1.0);
--
--            let mut line = BezPath::new();
--            line.move_to(start);
--            line.line_to(end);
--            (line, r * gap, gap)
--        };
--
--        let stroke = Stroke::new(thickness)
--            .with_caps(Cap::Butt)
--            .with_dashes(0.0, [dash, gap]);
--        let clip = self.frame.border_edge_shape(edge);
--        scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
--        scene.stroke(&stroke, self.transform, color, None, &centerline);
--        scene.pop_layer();
--    }
--
--    /// Draw a single `dotted` border edge.
--    ///
--    /// Dots are filled circles (diameter == border thickness). Unlike dashes they
--    /// can't be produced by stroking, because kurbo doesn't emit zero-length dashes
--    /// (so a round-capped dash pattern would render nothing); drawing them
--    /// explicitly also lets us anchor a dot in each square corner. Everything is
--    /// clipped to the edge's region, as for the other styles.
--    fn draw_dotted_border_edge(&self, scene: &mut impl PaintScene, edge: Edge, color: Color) {
--        let thickness = self.edge_width(edge);
--        if thickness <= 0.0 {
 +            for (i, &edge) in SIDES.iter().enumerate() {
 +                let Some((style, color)) = marked(sides[i]) else {
 +                    continue;
@@ -22686,7 +22703,39 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
 +                    scene.fill(Fill::NonZero, self.transform, color, None, &dots);
 +                }
 +                scene.pop_layer();
-+            }
+             }
+-            let dash0 = dash_ratio * thickness;
+-            let gap0 = gap_ratio * thickness;
+-            // `count` dashes with `count - 1` gaps between them.
+-            let count = ((length + gap0) / (dash0 + gap0)).round().max(1.0);
+-            let r = dash_ratio / gap_ratio;
+-            let gap = length / (count * r + count - 1.0);
+-
+-            let mut line = BezPath::new();
+-            line.move_to(start);
+-            line.line_to(end);
+-            (line, r * gap, gap)
+-        };
+-
+-        let stroke = Stroke::new(thickness)
+-            .with_caps(Cap::Butt)
+-            .with_dashes(0.0, [dash, gap]);
+-        let clip = self.frame.border_edge_shape(edge);
+-        scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
+-        scene.stroke(&stroke, self.transform, color, None, &centerline);
+-        scene.pop_layer();
+-    }
+-
+-    /// Draw a single `dotted` border edge.
+-    ///
+-    /// Dots are filled circles (diameter == border thickness). Unlike dashes they
+-    /// can't be produced by stroking, because kurbo doesn't emit zero-length dashes
+-    /// (so a round-capped dash pattern would render nothing); drawing them
+-    /// explicitly also lets us anchor a dot in each square corner. Everything is
+-    /// clipped to the edge's region, as for the other styles.
+-    fn draw_dotted_border_edge(&self, scene: &mut impl PaintScene, edge: Edge, color: Color) {
+-        let thickness = self.edge_width(edge);
+-        if thickness <= 0.0 {
              return;
          }
 -        let radius = thickness / 2.0;
@@ -22805,7 +22854,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
      }
  
      pub(crate) fn draw_table_borders(&self, scene: &mut impl PaintScene) {
-@@ -522,6 +1226,10 @@
+@@ -522,6 +1259,10 @@
          let Some(grid_info) = &mut *table.computed_grid_info.borrow_mut() else {
              return;
          };
@@ -22816,7 +22865,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
          let Some(border_style) = table.border_style.as_deref() else {
              return;
          };
-@@ -531,35 +1239,57 @@
+@@ -531,35 +1272,57 @@
          let cols = PhysicalTracks::from_tracks(&grid_info.columns);
          let rows = PhysicalTracks::from_tracks(&grid_info.rows);
  
@@ -22890,7 +22939,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
          };
  
          // Horizontal borders: the outer edges, then the gutters between adjacent row tracks.
-@@ -571,12 +1301,12 @@
+@@ -571,12 +1334,12 @@
              fill(left, bottom - border_width.height, right, bottom);
          }
          for (prev, next) in rows.iter().zip(rows.iter().skip(1)) {
@@ -22905,7 +22954,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
              if outer_border_style.border_left_style != BorderStyle::Hidden {
                  fill(left, y0, left + border_width.width, y1);
              }
-@@ -589,44 +1319,869 @@
+@@ -589,44 +1352,869 @@
          }
      }
  
@@ -28167,7 +28216,7 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-paint/src/render/form_controls.rs
 --- a/packages/blitz-paint/src/render/form_controls.rs
 +++ b/packages/blitz-paint/src/render/form_controls.rs
-@@ -9,37 +9,82 @@
+@@ -9,37 +9,87 @@
  
  impl ElementCx<'_, '_> {
      pub(super) fn draw_input(&self, scene: &mut impl PaintScene) {
@@ -28175,6 +28224,11 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +            return;
 +        }
 +        if matches!(&**self.node.local_name(), "progress" | "meter") {
++            if *self.node.local_name() == *"meter"
++                && *self.style.get_box().get_appearance() == style::computed_values::appearance::T::Base
++            {
++                return;
++            }
 +            self.draw_bar_widget(scene);
 +            return;
 +        }
@@ -28257,7 +28311,7 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
              }
              _ => {}
          }
-@@ -81,6 +126,27 @@
+@@ -81,6 +131,27 @@
      }
  }
  
@@ -28285,12 +28339,10 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
  fn draw_radio_button(
      scene: &mut impl PaintScene,
      checked: bool,
-@@ -100,5 +166,461 @@
-         const GRAY: Color = color::palette::css::GRAY;
-         scene.fill(Fill::NonZero, transform, GRAY, None, &outer_ring);
+@@ -102,3 +173,459 @@
          scene.fill(Fill::NonZero, transform, Color::WHITE, None, &gap);
-+    }
-+}
+     }
+ }
 +
 +impl ElementCx<'_, '_> {
 +    /// pyro: the drop-down arrow of a native drop-down `<select>` (a menu list; a list box,
@@ -28713,7 +28765,7 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +                scene.fill(Fill::NonZero, transform, thumb_override.unwrap_or(fill), None, &Circle::new(Point::new(x, mid), radius));
 +            }
 +        }
-     }
++    }
 +
 +    /// pyro: native `<audio controls>` bar (HTML § 15.4.3): a pill-shaped media bar with a play
 +    /// button and progress track inside the content box.
@@ -28746,7 +28798,7 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +            scene.fill(Fill::NonZero, self.transform, track_bg, None, &track);
 +        }
 +    }
- }
++}
 diff --git a/packages/blitz-paint/src/render/gap_decorations.rs b/packages/blitz-paint/src/render/gap_decorations.rs
 new file mode 100644
 --- /dev/null
