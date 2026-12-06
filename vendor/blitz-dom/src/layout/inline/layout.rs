@@ -1876,9 +1876,16 @@ impl LayoutPassState<'_> {
                         let mut left_band: f32 = 0.0;
                         let mut right_band: f32 = 0.0;
                         let mut width: f32 = 0.0;
+                        let mut br_idx: usize = 0;
+                        let br_offsets = &inline_layout.br_offsets;
                         for ibox in inline_layout.layout.inline_boxes_mut() {
                             if ibox.kind.is_span_edge() {
                                 continue;
+                            }
+                            while br_offsets.get(br_idx).is_some_and(|&(off, _)| off < ibox.index) {
+                                left_band = 0.0;
+                                right_band = 0.0;
+                                br_idx += 1;
                             }
                             let (float, clear, margin) = {
                                 let style =
@@ -1966,6 +1973,18 @@ impl LayoutPassState<'_> {
         #[cfg(feature = "floats")]
         if is_bfc_root {
             block_ctx.set_width((width + pbw) / scale);
+            if inputs.run_mode == taffy::RunMode::PerformLayout {
+                for (left, right, top, bottom, clear_full) in taffy::LayoutBlockContainer::take_parallel_exclusions(self) {
+                    block_ctx.add_exclusion(
+                        left,
+                        right,
+                        top,
+                        bottom,
+                        if clear_full { taffy::WrapFlow::Clear } else { taffy::WrapFlow::Both },
+                        false,
+                    );
+                }
+            }
         }
 
         // Create sub-context to account for the inline layout's padding/border
@@ -2655,6 +2674,7 @@ impl LayoutPassState<'_> {
                                         Some(line_slot.x + line_slot.width + 0.01),
                                     );
                                     if next_on_row.segment_id.is_some()
+                                        && next_on_row.x >= line_slot.x + line_slot.width - 0.01
                                         && (next_on_row.y - line_y_start).abs() <= FIT_TOLERANCE
                                     {
                                         row_max_y_end = Some(
@@ -4000,26 +4020,50 @@ impl LayoutPassState<'_> {
         box_id: NodeId,
         position: taffy::Position,
     ) -> Option<NodeId> {
-        let mut current = self.nodes[box_id].parent;
-        while let Some(id) = current {
-            if id == parent {
-                return None;
-            }
-            let node = &self.nodes[id];
-            if let Some(style) = node.primary_styles() {
-                let claims = if node.is_split_inline() {
-                    stylo_taffy::convert::inline_containing_block_claims(&style)
-                } else {
-                    stylo_taffy::convert::containing_block_claims(&style)
-                };
-                if claims.for_position(position) {
-                    return (node.is_split_inline() && node.layout_parent.get() == Some(parent)).then_some(id);
-                }
-            }
-            current = node.parent;
-        }
-        None
+        self.doc.split_inline_holding(parent, box_id, position)
     }
+}
+
+impl crate::BaseDocument {
+    /// pyro: the split inline child of `parent` that holds the out-of-flow box `box_id`.
+    pub(crate) fn split_inline_holding(
+        &self,
+        parent: NodeId,
+        box_id: NodeId,
+        position: taffy::Position,
+    ) -> Option<NodeId> {
+        split_inline_holding_in(&self.nodes, parent, box_id, position)
+    }
+}
+
+pub(crate) fn split_inline_holding_in(
+    nodes: &crate::NodeTree,
+    parent: NodeId,
+    box_id: NodeId,
+    position: taffy::Position,
+) -> Option<NodeId> {
+    let mut current = nodes[box_id].parent;
+    while let Some(id) = current {
+        if id == parent {
+            return None;
+        }
+        let node = &nodes[id];
+        if let Some(style) = node.primary_styles() {
+            let claims = if node.is_split_inline() {
+                stylo_taffy::convert::inline_containing_block_claims(&style)
+            } else {
+                stylo_taffy::convert::containing_block_claims(&style)
+            };
+            if claims.for_position(position) {
+                return (node.is_split_inline() && node.layout_parent.get() == Some(parent)).then_some(id);
+            }
+        }
+        current = node.parent;
+    }
+    None
+}
+
+impl LayoutPassState<'_> {
 
     /// pyro: the containing block of the absolutely positioned boxes in the split inline `span`
     /// (a positioned inline box split around block-level content), a layout child of `parent`: the
@@ -4048,11 +4092,12 @@ impl LayoutPassState<'_> {
             height: parent_layout.size.height - parent_layout.border.top - parent_layout.border.bottom
                 - parent_layout.padding.top - parent_layout.padding.bottom,
         };
+        let parent_wm = self.nodes[parent].layout_data().writing_mode;
         let parent_rtl = self.nodes[parent]
             .primary_styles()
             .is_some_and(|style| style.clone_direction() == style::computed_values::direction::T::Rtl);
         let relative = if style.clone_position() == style::computed_values::position::T::Relative {
-            crate::layout::inline::relative::relative_offset(&style, cb_size, parent_rtl)
+            crate::layout::inline::relative::relative_offset_in_wm(&style, cb_size, parent_wm, parent_rtl)
         } else {
             taffy::Point::ZERO
         };
@@ -4085,14 +4130,15 @@ impl LayoutPassState<'_> {
             let (top, bottom) = (metrics.block_min_coord / scale, metrics.block_max_coord / scale);
             Some((origin.0 + x, origin.1 + top, origin.0 + x, origin.1 + bottom, false))
         };
+        let empty_x = if parent_rtl { own_x + own.size.width } else { own_x };
         let head = at
             .checked_sub(1)
             .and_then(|before| piece(children[before], true))
-            .unwrap_or((own_x, own_y, own_x, own_y, false));
+            .unwrap_or((empty_x, own_y, empty_x, own_y, false));
         let tail = children
             .get(at + 1)
             .and_then(|&after| piece(after, false))
-            .unwrap_or((own_x, own_y + own.size.height, own_x, own_y + own.size.height, false));
+            .unwrap_or((empty_x, own_y + own.size.height, empty_x, own_y + own.size.height, false));
         // The start edge and the top of the first fragment, the end edge and the bottom of the last
         // (CSS 2.1 § 10.1 4.1: left/top of the first box, right/bottom of the last, in `ltr`); the
         // tail's line can start left of the head's (WPT `position-absolute-in-inline-007b`).

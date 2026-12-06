@@ -771,6 +771,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 }
             };
             let mut position = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
+            let mut min_start = 0.0f32;
             if saxis == AbsoluteAxis::Vertical && !lanes.fill_reverse {
                 if let Some(floor) = tree.child_min_top(lane_items[index].item.node) {
                     let m_top = lane_items[index]
@@ -778,7 +779,8 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                         .margin
                         .top
                         .resolve_or_zero(outer_node_size.width, |v, b| tree.resolve_calc_value(v, b));
-                    position = position.max((floor - content_box_inset.top - m_top).max(0.0));
+                    min_start = (floor - content_box_inset.top - m_top).max(0.0);
+                    position = position.max(min_start);
                 }
             }
             let area = track_size(&g_tracks, tracks);
@@ -814,7 +816,8 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             if lanes.dense {
                 let fits_in_tracks = |cand: Line<usize>, start: f32| {
                     // Must actually fill an earlier gap in at least one track (not just beat fit-tolerance on open tracks)
-                    (cand.start..cand.end).any(|track| start + 0.01 < running[track])
+                    start + 0.01 >= min_start
+                        && (cand.start..cand.end).any(|track| start + 0.01 < running[track])
                         && (cand.start..cand.end).all(|track| {
                             start + 0.01 >= running[track]
                                 || free_spaces[track]
@@ -825,7 +828,11 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 if lane_items[index].definite.is_some() {
                     let mut best: Option<f32> = None;
                     for track in tracks.start..tracks.end {
-                        for start in free_spaces[track].iter().map(|space| space.start).chain(core::iter::once(running[track])) {
+                        for start in free_spaces[track]
+                            .iter()
+                            .flat_map(|space| [space.start, space.start.max(min_start)])
+                            .chain(core::iter::once(running[track].max(min_start)))
+                        {
                             if start >= position - 0.01 {
                                 continue;
                             }

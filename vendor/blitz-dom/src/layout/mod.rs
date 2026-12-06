@@ -274,11 +274,18 @@ pub(crate) struct LayoutPassState<'doc> {
     spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
     column_space_used: std::collections::HashMap<crate::NodeId, f32>,
     column_expansion: std::collections::HashMap<crate::NodeId, f32>,
+    column_flex_expansion: std::collections::HashMap<crate::NodeId, f32>,
     parallel_monolithic_trims: std::collections::HashMap<crate::NodeId, f32>,
     pub(crate) line_shifts: std::collections::HashMap<crate::NodeId, Vec<f32>>,
     flex_line_lengths: std::collections::HashMap<crate::NodeId, Vec<usize>>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
     pub(crate) multicol_strip_depth: u32,
+    /// pyro: `(dom_id, content_top, fragmentainer_height)` of the active multicol strip when
+    /// `fragmentainer` is definite (`block_container_fragmentainer`).
+    pub(crate) active_multicol_fragmentainer: Option<(crate::NodeId, f32, f32)>,
+    /// pyro: pending parent-BFC float exclusions in child border-box coordinates for a
+    /// fragmentable BFC child (`set_parallel_exclusions` / `take_parallel_exclusions`).
+    pub(crate) active_parallel_exclusions: Vec<(f32, f32, f32, f32, bool)>,
     /// pyro: see `multicol::COLUMN_FRAGMENT_BUDGET`.
     pub(crate) column_fragment_budget: usize,
     /// pyro: see `multicol::MEASURE_FRAGMENT_BUDGET`.
@@ -365,10 +372,13 @@ impl<'doc> LayoutPassState<'doc> {
             spanner_border_heights: std::collections::HashMap::new(),
             column_space_used: std::collections::HashMap::new(),
             column_expansion: std::collections::HashMap::new(),
+            column_flex_expansion: std::collections::HashMap::new(),
             parallel_monolithic_trims: std::collections::HashMap::new(),
             line_shifts: std::collections::HashMap::new(),
             flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
+            active_multicol_fragmentainer: None,
+            active_parallel_exclusions: Vec::new(),
             column_fragment_budget: multicol::COLUMN_FRAGMENT_BUDGET,
             column_measure_budget: multicol::MEASURE_FRAGMENT_BUDGET,
             nested_pass_budget: multicol::NESTED_PASS_BUDGET,
@@ -1063,6 +1073,7 @@ impl LayoutPassState<'_> {
             }
         }
         let has_split_inline = !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id);
+        let mut any_split_inline = false;
         if has_split_inline {
             for index in 0..output.oof_candidates.as_mut_slice().len() {
                 let candidate = output.oof_candidates.as_mut_slice()[index];
@@ -1072,6 +1083,7 @@ impl LayoutPassState<'_> {
                 let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position) else { continue };
                 if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
                     output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
+                    any_split_inline = true;
                 }
             }
         }
@@ -1090,6 +1102,7 @@ impl LayoutPassState<'_> {
                     if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
                         output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
                         any = true;
+                        any_split_inline = true;
                     }
                 }
                 if !any {
@@ -1109,6 +1122,9 @@ impl LayoutPassState<'_> {
                 self.add_hoisted_children(node_id, &result.hoisted);
                 output.oof_candidates = result.unclaimed;
             }
+        }
+        if any_split_inline && self.nodes[dom_id].column_fragments().is_some() {
+            self.extend_multicol_for_split_inline_oofs(dom_id);
         }
     }
 
@@ -1712,7 +1728,7 @@ impl LayoutPassState<'_> {
     ) -> taffy::tree::LayoutOutput {
         let fill = if inputs.sizing_mode == taffy::SizingMode::InherentSize && inputs.known_dimensions.height.is_none() {
             let quirky = self.quirky_fill_height(dom_node_id(node_id), inputs.parent_size);
-            let line = self.editable_empty_line_height(dom_node_id(node_id), inputs.parent_size.width);
+            let line = self.doc.editable_empty_line_height(dom_node_id(node_id), inputs.parent_size.width);
             match (quirky, line) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
@@ -2301,7 +2317,7 @@ impl LayoutPassState<'_> {
                         let scale = doc.viewport.scale();
                         let node = &mut doc.nodes[dom_node_id(node_id)];
                         let style = node.primary_styles().map(|style| style::servo_arc::Arc::clone(&*style));
-                        let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
+                        let _is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
                         if let Some(input) = node
                             .data
                             .downcast_element_mut()
@@ -3411,17 +3427,20 @@ impl LayoutPassState<'_> {
             }
         }
 
-        // HACK: Cap scrollable overflow at node size to prevent scrolling
-        let overflow = output.scrollable_overflow_rect;
-        output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
-            taffy::Rect {
-                left: 0.0,
-                top: 0.0,
-                right: overflow.right().min(output.size.width),
-                bottom: overflow.bottom().min(output.size.height),
-            },
-            output.scrollable_overflow_rect.is_reversed(),
-        );
+        // HACK: Cap scrollable overflow at node size to prevent scrolling (except inside multicol,
+        // where cell overflow determines which later columns paint the table's continuations).
+        if self.multicol_strip_depth == 0 {
+            let overflow = output.scrollable_overflow_rect;
+            output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+                taffy::Rect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: overflow.right().min(output.size.width),
+                    bottom: overflow.bottom().min(output.size.height),
+                },
+                output.scrollable_overflow_rect.is_reversed(),
+            );
+        }
 
         output
     }
@@ -3894,6 +3913,13 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             return 0.0;
         }
         self.column_space_used.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
+    }
+
+    fn child_column_expansion(&self, child_node_id: NodeId) -> f32 {
+        if self.multicol_strip_depth == 0 || self.column_flex_expansion.is_empty() {
+            return 0.0;
+        }
+        self.column_flex_expansion.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
     }
 
     fn stored_flex_line_lengths(&self, node_id: NodeId) -> Option<Vec<usize>> {
@@ -4867,6 +4893,35 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         self.parallel_monolithic_trims.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
     }
 
+    fn block_container_fragmentainer(&self, node_id: NodeId) -> Option<(f32, f32)> {
+        let (active_id, content_top, height) = self.active_multicol_fragmentainer?;
+        (dom_node_id(node_id) == active_id).then_some((content_top, height))
+    }
+
+    fn block_child_is_fragmentable(&self, child_node_id: NodeId) -> bool {
+        let node = &self.nodes[dom_node_id(child_node_id)];
+        node.primary_styles().is_some_and(|style| {
+            (multicol::fragmentable(node, &style) || multicol::fragmentable_flex_or_grid(node, &style))
+                && !multicol::avoids_column_break_inside(&style)
+        })
+    }
+
+    fn set_parallel_exclusions(&mut self, child_node_id: NodeId, exclusions: Vec<(f32, f32, f32, f32, bool)>) {
+        if !exclusions.is_empty() {
+            use taffy::CacheTree as _;
+            self.cache_clear(child_node_id);
+        }
+        self.active_parallel_exclusions = exclusions;
+    }
+
+    fn take_parallel_exclusions(&mut self) -> Vec<(f32, f32, f32, f32, bool)> {
+        std::mem::take(&mut self.active_parallel_exclusions)
+    }
+
+    fn clear_parallel_exclusions(&mut self) {
+        self.active_parallel_exclusions.clear();
+    }
+
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {
         // pyro: a column spanner comes after the floats before it: they are in the row of columns
         // it ends (Chromium; WPT css-multicol `spanner-in-child-after-parallel-flow-*`).
@@ -5663,6 +5718,63 @@ impl LayoutPassState<'_> {
             at = node.parent;
         }
         None
+    }
+}
+
+impl crate::BaseDocument {
+    /// pyro: an editable flex or grid container without in-flow children "has a line if empty"
+    /// (as Blink): its border box is at least one line (its `line-height`) tall in its block axis,
+    /// which is the height of its own algorithm (WPT css-flexbox
+    /// `flex-container-line-if-empty-vertical-writing-mode`).
+    pub(super) fn editable_empty_line_height(&self, dom_id: crate::NodeId, parent_width: Option<f32>) -> Option<f32> {
+        use style::values::computed::font::LineHeight;
+        let node = &self.nodes[dom_id];
+        let editable = node
+            .element_data()?
+            .attr(local_name!("contenteditable"))
+            .is_some_and(|value| !value.eq_ignore_ascii_case("false"));
+        if !editable {
+            return None;
+        }
+        let in_flow = |id: &crate::NodeId| {
+            let child = &self.nodes[*id];
+            if child.is_text_node() {
+                return !child.is_whitespace_node();
+            }
+            child.primary_styles().is_some_and(|style| {
+                style.clone_display() != style::values::specified::box_::Display::None
+                    && !style.get_box().position.is_absolutely_positioned()
+            })
+        };
+        if node.children.iter().any(in_flow) {
+            return None;
+        }
+        let style = node.primary_styles()?;
+        let font_size = style.slow_clone_font_size().used_size().px();
+        let line = match style.clone_line_height() {
+            LineHeight::Normal => font_size * 1.2,
+            LineHeight::Number(num) => font_size * num.0,
+            LineHeight::Length(value) => value.0.px(),
+        };
+        drop(style);
+        let layout_style = node.layout_style();
+        // Only an `auto` height grows to the line (its `height` is the box's otherwise), and no
+        // higher than its `max-height`.
+        if !taffy::CoreStyle::size(&layout_style).height.is_auto() {
+            return None;
+        }
+        let edges = layout_style.padding().resolve_or_zero(parent_width, resolve_calc_value).vertical_axis_sum()
+            + layout_style.border().resolve_or_zero(parent_width, resolve_calc_value).vertical_axis_sum();
+        let max = {
+            use taffy::MaybeResolve as _;
+            taffy::CoreStyle::max_size(&layout_style).height.maybe_resolve(None, resolve_calc_value).map(|max| {
+                match taffy::CoreStyle::box_sizing(&layout_style) {
+                    taffy::BoxSizing::ContentBox => max + edges,
+                    taffy::BoxSizing::BorderBox => max.max(edges),
+                }
+            })
+        };
+        Some(max.map_or(line + edges, |max| (line + edges).min(max)))
     }
 }
 

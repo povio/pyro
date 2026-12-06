@@ -92,6 +92,9 @@ pub struct PlacedFloatedBox {
     pub x_inset: f32,
     /// Vertical distance from top edge of the container
     pub y: f32,
+    /// pyro: whether this float was placed in parallel flow inside an earlier sibling BFC box
+    /// (later fragmentainer than the sibling's committed bottom).
+    pub parallel_flow: bool,
 }
 
 /// A non-overlapping horizontal segment of the Block Formatting Context container
@@ -828,6 +831,7 @@ impl FloatContext {
                 height: floated_box.height,
                 y: start_y,
                 x_inset: containing_block_insets[direction],
+                parallel_flow: false,
             };
         }
 
@@ -909,7 +913,14 @@ impl FloatContext {
         // Update last_placed_float
         self.update_last_placed_float(direction, start_idx..(end_idx + 1));
 
-        PlacedFloatedBox { id, width: floated_box.width, height: floated_box.height, y: start_y, x_inset: placed_inset }
+        PlacedFloatedBox {
+            id,
+            width: floated_box.width,
+            height: floated_box.height,
+            y: start_y,
+            x_inset: placed_inset,
+            parallel_flow: false,
+        }
     }
 
     /// Get the end segment of the last float on side(s) specified by the clear parameter (if any)
@@ -923,6 +934,142 @@ impl FloatContext {
             Clear::Right if right_end > 0 => Some(right_end),
             Clear::Both if left_end > 0 || right_end > 0 => Some(left_end.max(right_end)),
             _ => None,
+        }
+    }
+
+    /// pyro: marks floats placed since `(left_mark, right_mark)` whose top lies at or past `min_y`
+    /// as parallel-flow floats (placed inside an earlier sibling's overflow into a later fragmentainer).
+    pub fn mark_parallel_floats_from(&mut self, left_mark: usize, right_mark: usize, min_y: f32) {
+        for f in self.left_floats.get_mut(left_mark..).into_iter().flatten() {
+            if f.y >= min_y - 0.01 {
+                f.parallel_flow = true;
+            }
+        }
+        for f in self.right_floats.get_mut(right_mark..).into_iter().flatten() {
+            if f.y >= min_y - 0.01 {
+                f.parallel_flow = true;
+            }
+        }
+    }
+
+    /// pyro: parent-BFC float exclusions after `col_end`, in child border-box coordinates.
+    pub fn parallel_exclusions(
+        &self,
+        start_x: f32,
+        start_y: f32,
+        width: f32,
+        definite_width: Option<f32>,
+        col_end: f32,
+    ) -> Vec<(f32, f32, f32, f32, bool)> {
+        let mut out = Vec::new();
+        for seg in &self.segments {
+            if !(seg.has_float[0] || seg.has_float[1]) || !seg.y.end.is_finite() || seg.y.end <= col_end + 0.01 {
+                continue;
+            }
+            let seg_top = seg.y.start.max(col_end) - start_y;
+            let seg_bot = seg.y.end - start_y;
+            if seg_bot <= seg_top + 0.01 {
+                continue;
+            }
+            let left_edge = if seg.has_float[0] { seg.insets.left } else { 0.0 };
+            let right_edge = if seg.has_float[1] { self.available_width - seg.insets.right } else { self.available_width };
+            let avail_w = (right_edge.min(start_x + width) - left_edge.max(start_x)).max(0.0);
+            if definite_width.is_some_and(|req| avail_w + 0.01 < req) {
+                out.push((0.0, width, seg_top, seg_bot, true));
+                continue;
+            }
+            if seg.has_float[0] && left_edge > start_x + 0.01 {
+                out.push((0.0, (left_edge - start_x).min(width), seg_top, seg_bot, false));
+            }
+            if seg.has_float[1] && right_edge < start_x + width - 0.01 {
+                out.push(((right_edge - start_x).max(0.0), width, seg_top, seg_bot, false));
+            }
+        }
+        out
+    }
+
+    /// pyro: extra height skipped by a fragmentable BFC root (starting before `col_end`) across
+    /// subsequent-column floats that leave less than `min_width` horizontal space.
+    pub fn parallel_float_skip_height(&self, start_y: f32, height: f32, min_width: f32, col_end: f32) -> f32 {
+        if height <= 0.0 || start_y + height <= col_end + 0.01 {
+            return 0.0;
+        }
+        let mut cursor = col_end;
+        let mut remaining = start_y + height - col_end;
+        let mut skip = 0.0f32;
+        for seg in &self.segments {
+            if seg.y.end <= cursor + 0.01 {
+                continue;
+            }
+            if seg.y.start >= cursor + remaining - 0.01 {
+                break;
+            }
+            if seg.y.start > cursor {
+                let used = seg.y.start - cursor;
+                remaining -= used;
+                cursor = seg.y.start;
+            }
+            let avail = self.available_width - seg.insets.left.max(0.0) - seg.insets.right.max(0.0);
+            if (seg.has_wide_float[0] || seg.has_wide_float[1]) && avail + FIT_TOLERANCE < min_width {
+                let gap = seg.y.end - cursor;
+                skip += gap;
+                cursor = seg.y.end;
+            } else {
+                let span = seg.y.end - cursor;
+                if span >= remaining {
+                    break;
+                }
+                remaining -= span;
+                cursor = seg.y.end;
+            }
+        }
+        skip
+    }
+
+    /// Get the end segment of the last float on side(s) specified by the clear parameter (if any)
+    /// excluding parallel-flow floats whose top is at or past `before_y`.
+    fn cleared_segment_before(&self, clear: Clear, before_y: Option<f32>) -> Option<usize> {
+        let Some(limit) = before_y else {
+            return self.cleared_segment(clear);
+        };
+        let side_end = |floats: &[PlacedFloatedBox], range: &Range<usize>| -> Option<usize> {
+            (range.end > 0 && !floats.iter().any(|f| f.parallel_flow && f.y >= limit - 0.01)).then_some(range.end)
+        };
+        match clear {
+            Clear::Left => side_end(&self.left_floats, &self.last_placed_floats[0]),
+            Clear::Right => side_end(&self.right_floats, &self.last_placed_floats[1]),
+            Clear::Both => match (
+                side_end(&self.left_floats, &self.last_placed_floats[0]),
+                side_end(&self.right_floats, &self.last_placed_floats[1]),
+            ) {
+                (Some(l), Some(r)) => Some(l.max(r)),
+                (l, r) => l.or(r),
+            },
+            Clear::None => None,
+        }
+    }
+
+    /// Get the bottom of lowest relevant float for the specific clear property, excluding
+    /// parallel-flow floats whose top is at or past `before_y`.
+    pub fn cleared_threshold_before(&self, clear: Clear, before_y: Option<f32>) -> Option<f32> {
+        let Some(limit) = before_y else {
+            return self.cleared_threshold(clear);
+        };
+        let max_bottom = |floats: &[PlacedFloatedBox]| {
+            floats
+                .iter()
+                .filter(|f| !f.parallel_flow || f.y < limit - 0.01)
+                .map(|f| f.y + f.height)
+                .reduce(f32::max)
+        };
+        match clear {
+            Clear::Left => max_bottom(&self.left_floats),
+            Clear::Right => max_bottom(&self.right_floats),
+            Clear::Both => match (max_bottom(&self.left_floats), max_bottom(&self.right_floats)) {
+                (Some(l), Some(r)) => Some(l.max(r)),
+                (l, r) => l.or(r),
+            },
+            Clear::None => None,
         }
     }
 
@@ -1054,7 +1201,10 @@ impl FloatContext {
     /// height of its border box) below its top edge: e.g. a box pulled up above a float by a
     /// negative top margin may only stay there if it also fits beside that float.
     #[allow(clippy::too_many_arguments)]
-    pub fn find_bfc_slot(
+    /// Search for a space suitable for laying out a box that establishes an independent
+    /// formatting context (whose border box must not overlap floats), optionally bounding `clear`
+    /// to floats placed before `clear_limit`.
+    pub fn find_bfc_slot_with_limit(
         &self,
         min_y: f32,
         min_height: f32,
@@ -1063,6 +1213,7 @@ impl FloatContext {
         direction: Direction,
         clear: Clear,
         after: Option<usize>,
+        clear_limit: Option<f32>,
     ) -> BfcSlot {
         let margin_insets = containing_block_insets + margins;
         let no_float_width = self.available_width - margin_insets.left - margin_insets.right;
@@ -1081,11 +1232,11 @@ impl FloatContext {
 
         // Clearance clears past the bottom of floats on the relevant side, including
         // zero-sized floats which occupy no segment
-        let min_y = min_y.max(self.cleared_threshold(clear).unwrap_or(f32::NEG_INFINITY));
+        let min_y = min_y.max(self.cleared_threshold_before(clear, clear_limit).unwrap_or(f32::NEG_INFINITY));
 
         // The min starting segment index
         let at_least = after.map(|idx| idx + 1).unwrap_or(0);
-        let hwm = at_least.max(self.cleared_segment(clear).unwrap_or(0));
+        let hwm = at_least.max(self.cleared_segment_before(clear, clear_limit).unwrap_or(0));
 
         let start_idx = self
             .segments

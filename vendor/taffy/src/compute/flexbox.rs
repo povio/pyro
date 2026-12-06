@@ -105,6 +105,8 @@ struct FlexItem {
     inner_flex_basis: f32,
     /// The amount by which this item has deviated from its target size
     violation: f32,
+    /// Whether the item hit its minimum main size while shrinking under negative free space.
+    shrank_to_min: bool,
     /// Is the size of this item locked
     frozen: bool,
 
@@ -595,10 +597,10 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
         let lines = if constants.is_balance {
             collect_balanced_flex_lines(&constants, available_space, &mut flex_items)
         } else {
-            collect_flex_lines(&constants, available_space, &mut flex_items)
+            collect_flex_lines(tree, &constants, available_space, &mut flex_items)
         };
         #[cfg(not(feature = "flexbox_balance"))]
-        let lines = collect_flex_lines(&constants, available_space, &mut flex_items);
+        let lines = collect_flex_lines(tree, &constants, available_space, &mut flex_items);
         if run_mode == RunMode::PerformLayout && !constants.is_row && constants.is_wrap {
             let lengths: Vec<usize> = lines.iter().map(|l| l.items.len()).collect();
             tree.store_flex_line_lengths(node, lengths);
@@ -950,10 +952,10 @@ fn measure_collapsed_item_struts(
     let mut flex_lines = if constants.is_balance {
         collect_balanced_flex_lines(&constants, available_space, flex_items)
     } else {
-        collect_flex_lines(&constants, available_space, flex_items)
+        collect_flex_lines(tree, &constants, available_space, flex_items)
     };
     #[cfg(not(feature = "flexbox_balance"))]
-    let mut flex_lines = collect_flex_lines(&constants, available_space, flex_items);
+    let mut flex_lines = collect_flex_lines(tree, &constants, available_space, flex_items);
     size_container_main_axis(tree, node, available_space, &mut flex_lines, &mut constants);
     for line in &mut flex_lines {
         resolve_flexible_lengths(line, &constants);
@@ -1349,6 +1351,7 @@ fn generate_anonymous_flex_items(
                 flex_basis: 0.0,
                 inner_flex_basis: 0.0,
                 violation: 0.0,
+                shrank_to_min: false,
                 frozen: false,
 
                 resolved_minimum_main_size: 0.0,
@@ -1960,6 +1963,7 @@ fn resolve_size_keyword(
 ///       **Note that the "collect as many" line will collect zero-sized flex items onto the end of the previous line even if the last non-zero item exactly "filled up" the line**.
 #[inline]
 fn collect_flex_lines<'a>(
+    tree: &impl LayoutFlexboxContainer,
     constants: &AlgoConstants,
     available_space: Size<AvailableSpace>,
     flex_items: &'a mut Vec<FlexItem>,
@@ -2047,6 +2051,14 @@ fn collect_flex_lines<'a>(
                             // So first item in the line does not contribute a gap to the line length
                             let gap_contribution = if sized_items == 0 { 0.0 } else { main_axis_gap };
                             sized_items += 1;
+                            if constants.dir == FlexDirection::Column {
+                                if let Some(floor) = tree.child_min_top(child.node) {
+                                    let min_start = floor - constants.content_box_inset.top - child.margin.top;
+                                    if min_start > line_length + gap_contribution {
+                                        line_length = min_start - gap_contribution;
+                                    }
+                                }
+                            }
                             line_length += child.hypothetical_outer_size.main(constants.dir) + gap_contribution;
                             line_length > main_axis_available_space && idx != 0
                         })
@@ -2771,6 +2783,9 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
         //        Freeze all the items with max violations.
 
         for child in line.items.iter_mut().filter(|child| !child.frozen) {
+            if shrinking && child.violation > 0.0 {
+                child.shrank_to_min = true;
+            }
             match total_violation {
                 v if v > 0.0 => child.frozen = child.violation > 0.0,
                 v if v < 0.0 => child.frozen = child.violation < 0.0,
@@ -3588,6 +3603,7 @@ fn calculate_flex_item(
     total_offset_cross: f32,
     line_offset_cross: f32,
     max_cross_end: &mut f32,
+    min_cross_start: &mut f32,
     max_bottom: &mut f32,
     line_pushed: &mut bool,
     #[cfg(feature = "content_size")] total_overflow_rect: &mut Rect<f32>,
@@ -3600,9 +3616,22 @@ fn calculate_flex_item(
     let layout_direction = constants.layout_direction;
     let item_known_dimension_definiteness = item_known_dimension_definiteness(constants, item);
     let used_space = if direction.is_row() { tree.child_column_space_used(item.node) } else { 0.0 };
+    let col_expansion = if !direction.is_row()
+        && !constants.has_definite_main_size
+        && item.flex_basis_is_definite
+        && item.size_style.height.is_auto()
+        && !item.shrank_to_min
+    {
+        tree.child_column_expansion(item.node)
+    } else {
+        0.0
+    };
     let mut known_dims = item.target_size;
     if used_space > 0.0 {
         known_dims.height += used_space;
+    }
+    if col_expansion > 0.0 {
+        known_dims.height += col_expansion;
     }
     let mut layout_output = tree.compute_child_layout(
         item.node,
@@ -3671,6 +3700,7 @@ fn calculate_flex_item(
     if direction.is_row() {
         let baseline_offset_cross = pushed_cross;
         let item_cross_end = pushed_cross + size.height + item.margin.cross_end(direction);
+        *min_cross_start = (*min_cross_start).min(pushed_cross - item.margin.cross_start(direction));
         *max_cross_end = (*max_cross_end).max(item_cross_end);
         *max_bottom = (*max_bottom).max(item_cross_end);
         item.baseline = baseline_offset_cross + inner_baseline;
@@ -3795,6 +3825,7 @@ fn calculate_layout_line(
     let saved_offset_main = total_offset_main;
     let line_offset_cross = line.offset_cross;
     let mut max_cross_end = *total_offset_cross + line_offset_cross + line.cross_size;
+    let mut min_cross_start = f32::INFINITY;
     let mut line_pushed = false;
 
     let is_rtl_column = layout_direction.is_rtl() && direction.is_column();
@@ -3811,6 +3842,7 @@ fn calculate_layout_line(
                 *total_offset_cross,
                 line_offset_cross,
                 &mut max_cross_end,
+                &mut min_cross_start,
                 max_bottom,
                 &mut line_pushed,
                 #[cfg(feature = "content_size")]
@@ -3829,6 +3861,7 @@ fn calculate_layout_line(
                 *total_offset_cross,
                 line_offset_cross,
                 &mut max_cross_end,
+                &mut min_cross_start,
                 max_bottom,
                 &mut line_pushed,
                 #[cfg(feature = "content_size")]
@@ -3844,8 +3877,9 @@ fn calculate_layout_line(
         if direction.is_row() && !constants.is_wrap_reverse {
             let expanded_end = max_cross_end;
             let orig_end = *total_offset_cross + line_offset_cross + line.cross_size;
-            if line_pushed && expanded_end > orig_end + 1e-4 {
-                let new_line_cross = expanded_end - (*total_offset_cross + line_offset_cross);
+            let line_start = min_cross_start.max(*total_offset_cross + line_offset_cross);
+            if line_pushed && expanded_end > line_start + line.cross_size + 1e-4 && expanded_end > orig_end + 1e-4 {
+                let new_line_cross = expanded_end - line_start;
                 let mut restretched = false;
                 for item in line.items.iter_mut() {
                     if item.align_self.keyword == AlignItemsKeyword::Stretch
@@ -3863,6 +3897,7 @@ fn calculate_layout_line(
                 if restretched {
                     let mut main_cursor = saved_offset_main;
                     let mut dummy_ce = max_cross_end;
+                    let mut dummy_cs = min_cross_start;
                     let mut dummy_lp = false;
                     if direction.is_reverse() {
                         for item in line.items.iter_mut().rev() {
@@ -3873,6 +3908,7 @@ fn calculate_layout_line(
                                 *total_offset_cross,
                                 line_offset_cross,
                                 &mut dummy_ce,
+                                &mut dummy_cs,
                                 max_bottom,
                                 &mut dummy_lp,
                                 #[cfg(feature = "content_size")]
@@ -3891,6 +3927,7 @@ fn calculate_layout_line(
                                 *total_offset_cross,
                                 line_offset_cross,
                                 &mut dummy_ce,
+                                &mut dummy_cs,
                                 max_bottom,
                                 &mut dummy_lp,
                                 #[cfg(feature = "content_size")]

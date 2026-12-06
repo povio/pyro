@@ -203,6 +203,13 @@ pub trait LayoutPartialTree: TraversePartialTree {
         0.0
     }
 
+    /// pyro: block-axis expansion across column breaks for an indefinite-height column flex item.
+    #[inline]
+    fn child_column_expansion(&self, child_node_id: NodeId) -> f32 {
+        let _ = child_node_id;
+        0.0
+    }
+
     /// pyro: flex line item counts from the pre-fragmentation pass of a wrapping column flex
     /// container so fragmentation expansion does not re-wrap items into new flex lines.
     #[inline]
@@ -643,6 +650,34 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         let _ = child_node_id;
         0.0
     }
+
+    /// pyro: the active multi-column container's `(content_top, fragmentainer_height)` when laying
+    /// out its strip under a definite fragmentainer height (`None` for any other BFC).
+    fn block_container_fragmentainer(&self, node_id: NodeId) -> Option<(f32, f32)> {
+        let _ = node_id;
+        None
+    }
+
+    /// pyro: whether a BFC-establishing block child can fragment across column breaks rather than
+    /// avoiding future-column floats as a whole monolithic block.
+    fn block_child_is_fragmentable(&self, child_node_id: NodeId) -> bool {
+        let _ = child_node_id;
+        false
+    }
+
+    /// pyro: pass parent-BFC float exclusions (`(left, right, top, bottom, clear_full)`) in
+    /// child border-box coordinates into a fragmentable BFC child layout pass.
+    fn set_parallel_exclusions(&mut self, child_node_id: NodeId, exclusions: Vec<(f32, f32, f32, f32, bool)>) {
+        let _ = (child_node_id, exclusions);
+    }
+
+    /// pyro: take any pending parent-BFC float exclusions for the active BFC child.
+    fn take_parallel_exclusions(&mut self) -> Vec<(f32, f32, f32, f32, bool)> {
+        Vec::new()
+    }
+
+    /// pyro: clear any unconsumed parent-BFC float exclusions after child layout returns.
+    fn clear_parallel_exclusions(&mut self) {}
 
     /// pyro: whether a block-level child clears every float before it whatever its `clear` (a
     /// column spanner: the floats before it are in the row of columns it ends).

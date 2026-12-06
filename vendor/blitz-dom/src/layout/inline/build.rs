@@ -552,8 +552,9 @@ pub(crate) fn build_inline_layout_into(
             .primary_styles()
             .is_some_and(|s| s.get_box().display.is_list_item());
     if (marker || (text_layout.layout.inline_boxes().len() > 0 && !line_height_quirk))
-        // (The zero-width span an outside image marker adds to the first line is no text.)
-        && text_layout.text.chars().all(|c| (c.is_whitespace() && c != '\n') || is_bidi_control(c) || c == '\u{2060}')
+        // (The zero-width span an outside image marker adds to the first line is no text;
+        // non-breaking space U+00A0 is preserved text that already gives its line the strut.)
+        && text_layout.text.chars().all(|c| (c.is_whitespace() && !matches!(c, '\n' | '\u{00A0}')) || is_bidi_control(c) || c == '\u{2060}')
     {
         build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, true, &[], &[], &[], bidi);
     }

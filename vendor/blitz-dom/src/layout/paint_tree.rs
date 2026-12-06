@@ -776,6 +776,9 @@ impl BaseDocument {
         let mc_sc = sc_of(Some(mc));
         let mut stack = vec![mc];
         let mut seen = 0usize;
+        let mut has_clip = false;
+        let mut has_positioned = false;
+        let mut has_nested_mc = false;
         while let Some(id) = stack.pop() {
             seen += 1;
             if seen > 256 {
@@ -783,6 +786,22 @@ impl BaseDocument {
             }
             if id != mc {
                 let node = &self.nodes[id];
+                if node.column_fragments().is_some() || node.vertical_column_fragments().is_some() {
+                    has_nested_mc = true;
+                }
+                if node.primary_styles().is_some_and(|s| {
+                    let b = s.get_box();
+                    !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+                        || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+                        || b.used_containment().contains(style::values::specified::box_::Contain::PAINT)
+                }) {
+                    has_clip = true;
+                }
+                if node.z_index() == 0 {
+                    if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static) || is_sc(id) {
+                        has_positioned = true;
+                    }
+                }
                 if node.is_out_of_flow()
                     && node.z_index() == 0
                     && let Some(cb) = node.oof_containing_block.get()
@@ -811,6 +830,47 @@ impl BaseDocument {
             let lc = self.nodes[id].layout_children.borrow();
             let children = lc.as_deref().unwrap_or(&self.nodes[id].children);
             stack.extend(children.iter().copied());
+        }
+        if has_clip || !has_positioned {
+            return false;
+        }
+        let Some(sc) = mc_sc else { return false };
+        let mut at = crate::layout::scroll_markers::box_parent(&self.nodes, mc);
+        for _ in 0..64 {
+            let Some(cur) = at else { break };
+            if self.nodes[cur].column_fragments().is_some() || self.nodes[cur].vertical_column_fragments().is_some() {
+                return false;
+            }
+            if cur == sc {
+                break;
+            }
+            at = crate::layout::scroll_markers::box_parent(&self.nodes, cur);
+        }
+        if has_nested_mc {
+            return false;
+        }
+        let mut peer_stack = vec![sc];
+        let mut peer_seen = 0usize;
+        while let Some(id) = peer_stack.pop() {
+            if id == mc {
+                continue;
+            }
+            peer_seen += 1;
+            if peer_seen > 256 {
+                return false;
+            }
+            if id != sc {
+                let node = &self.nodes[id];
+                if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static) || is_sc(id) {
+                    return true;
+                }
+                if node.is_paint_layer_root() {
+                    continue;
+                }
+            }
+            let lc = self.nodes[id].layout_children.borrow();
+            let children = lc.as_deref().unwrap_or(&self.nodes[id].children);
+            peer_stack.extend(children.iter().copied());
         }
         false
     }

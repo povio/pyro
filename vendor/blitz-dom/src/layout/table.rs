@@ -5084,6 +5084,12 @@ impl BaseDocument {
         offset
     }
 
+    pub(crate) fn table_cell_relative_offset_of(&self, cell_id: NodeId) -> taffy::Point<f32> {
+        let parts = self.table_cell_parts(cell_id);
+        let row = parts.and_then(|p| p[1].map(|r| (r, p[0])));
+        table_cell_relative_offset(self, cell_id, row).unwrap_or(taffy::Point::ZERO)
+    }
+
     /// pyro: the row group and row (`[group, row]`) of table cell `cell_id`, from its table's
     /// context; `None` for a node that is no cell of a table laid out.
     pub fn table_cell_parts(&self, cell_id: NodeId) -> Option<[Option<NodeId>; 2]> {

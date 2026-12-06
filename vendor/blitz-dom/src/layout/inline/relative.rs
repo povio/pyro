@@ -30,6 +30,34 @@ pub(crate) fn relative_offset(style: &ComputedValues, cb: taffy::Size<f32>, cb_r
     }
 }
 
+/// [`relative_offset`] in the logical axes of `wm` (`logical_cb` is in `wm` coordinates).
+pub(crate) fn relative_offset_in_wm(
+    style: &ComputedValues,
+    logical_cb: taffy::Size<f32>,
+    wm: stylo_taffy::WritingMode,
+    cb_rtl: bool,
+) -> taffy::Point<f32> {
+    if !wm.is_vertical() {
+        return relative_offset(style, logical_cb, cb_rtl);
+    }
+    let phys_cb = logical_cb.transpose();
+    let position = style.get_position();
+    let resolve = |inset: &Inset, basis: f32| match inset {
+        Inset::LengthPercentage(value) => Some(value.resolve(Length::new(basis)).px()),
+        _ => None,
+    };
+    let left = resolve(&position.left, phys_cb.width);
+    let right = resolve(&position.right, phys_cb.width).map(|right| -right);
+    let top = resolve(&position.top, phys_cb.height);
+    let bottom = resolve(&position.bottom, phys_cb.height).map(|bottom| -bottom);
+    let phys_x = if wm.is_vertical_lr() { left.or(right) } else { right.or(left) }.unwrap_or(0.0);
+    let phys_y = if cb_rtl { bottom.or(top) } else { top.or(bottom) }.unwrap_or(0.0);
+    taffy::Point {
+        x: phys_y,
+        y: if wm.is_vertical_lr() { phys_x } else { -phys_x },
+    }
+}
+
 /// How far `position: relative` moves the inline content of `node_id`, laid out by the inline
 /// root `root_id` (CSS px): the sum of the relative offsets of the inline boxes that are not
 /// atomic from `node_id` up to the root. A split inline (`NodeFlags::IS_SPLIT_INLINE`) whose box
