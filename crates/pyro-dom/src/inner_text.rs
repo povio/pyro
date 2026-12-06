@@ -22,7 +22,7 @@ use markup5ever::ns;
 use crate::dom::Dom;
 use crate::error::{DomError, DomErrorKind, DomResult};
 use crate::node::{NodeId, NodeKind, NIL};
-use crate::style::{BoxKind, CheckVisibilityOptions, StyleEngine, TextTransform, WhiteSpace};
+use crate::style::{BoxKind, CheckVisibilityOptions, StyleEngine, TextTransform, TextTransformCase, WhiteSpace};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum TextDisplay {
@@ -289,19 +289,103 @@ fn lower_codepoint(cp: u32) -> u32 {
     }
 }
 
-/// applyTextTransform (CSS Text 3 § 2.1: full Unicode case mapping).
+/// Titlecase mapping for `text-transform: capitalize` (CSS Text 3 § 2.1):
+/// Georgian Mkhedruli has no titlecase mapping (stays unchanged), and Unicode
+/// titlecase digraphs map to their titlecase codepoint rather than uppercase.
+fn titlecase_char(c: char, out: &mut String) {
+    match c {
+        '\u{10D0}'..='\u{10FA}' | '\u{10FD}'..='\u{10FF}' => out.push(c),
+        '\u{01C4}' | '\u{01C6}' => out.push('\u{01C5}'),
+        '\u{01C7}' | '\u{01C9}' => out.push('\u{01C8}'),
+        '\u{01CA}' | '\u{01CC}' => out.push('\u{01CB}'),
+        '\u{01F1}' | '\u{01F3}' => out.push('\u{01F2}'),
+        _ => out.extend(c.to_uppercase()),
+    }
+}
+
+/// Maps `c` to its full-width form (CSS Text 3 § 2.1).
+fn full_width_char(c: char) -> char {
+    const HALFWIDTH_KATAKANA: [char; 63] = [
+        '\u{3002}', '\u{300C}', '\u{300D}', '\u{3001}', '\u{30FB}', '\u{30F2}', '\u{30A1}',
+        '\u{30A3}', '\u{30A5}', '\u{30A7}', '\u{30A9}', '\u{30E3}', '\u{30E5}', '\u{30E7}',
+        '\u{30C3}', '\u{30FC}', '\u{30A2}', '\u{30A4}', '\u{30A6}', '\u{30A8}', '\u{30AA}',
+        '\u{30AB}', '\u{30AD}', '\u{30AF}', '\u{30B1}', '\u{30B3}', '\u{30B5}', '\u{30B7}',
+        '\u{30B9}', '\u{30BB}', '\u{30BD}', '\u{30BF}', '\u{30C1}', '\u{30C4}', '\u{30C6}',
+        '\u{30C8}', '\u{30CA}', '\u{30CB}', '\u{30CC}', '\u{30CD}', '\u{30CE}', '\u{30CF}',
+        '\u{30D2}', '\u{30D5}', '\u{30D8}', '\u{30DB}', '\u{30DE}', '\u{30DF}', '\u{30E0}',
+        '\u{30E1}', '\u{30E2}', '\u{30E4}', '\u{30E6}', '\u{30E8}', '\u{30E9}', '\u{30EA}',
+        '\u{30EB}', '\u{30EC}', '\u{30ED}', '\u{30EF}', '\u{30F3}', '\u{3099}', '\u{309A}',
+    ];
+    let codepoint = match c {
+        ' ' => 0x3000,
+        '!'..='~' => c as u32 + 0xFEE0,
+        '\u{A2}' => 0xFFE0,
+        '\u{A3}' => 0xFFE1,
+        '\u{A5}' => 0xFFE5,
+        '\u{A6}' => 0xFFE4,
+        '\u{AC}' => 0xFFE2,
+        '\u{AF}' => 0xFFE3,
+        '\u{20A9}' => 0xFFE6,
+        '\u{2985}' => 0xFF5F,
+        '\u{2986}' => 0xFF60,
+        '\u{FF61}'..='\u{FF9F}' => return HALFWIDTH_KATAKANA[c as usize - 0xFF61],
+        '\u{FFA0}' => 0x3164,
+        '\u{FFA1}'..='\u{FFBE}' => c as u32 - 0xCE70,
+        '\u{FFC2}'..='\u{FFC7}' => c as u32 - 0xCE73,
+        '\u{FFCA}'..='\u{FFCF}' => c as u32 - 0xCE75,
+        '\u{FFD2}'..='\u{FFD7}' => c as u32 - 0xCE77,
+        '\u{FFDA}'..='\u{FFDC}' => c as u32 - 0xCE79,
+        '\u{FFE8}' => 0x2502,
+        '\u{FFE9}'..='\u{FFEC}' => c as u32 - 0xDE59,
+        '\u{FFED}' => 0x25A0,
+        '\u{FFEE}' => 0x25CB,
+        _ => return c,
+    };
+    char::from_u32(codepoint).unwrap()
+}
+
+/// Maps small kana to full-size kana (CSS Text 3 § 2.1).
+fn full_size_kana_char(c: char) -> char {
+    const SMALL_KATAKANA_EXTENSIONS: [char; 16] = [
+        '\u{30AF}', '\u{30B7}', '\u{30B9}', '\u{30C8}', '\u{30CC}', '\u{30CF}', '\u{30D2}',
+        '\u{30D5}', '\u{30D8}', '\u{30DB}', '\u{30E0}', '\u{30E9}', '\u{30EA}', '\u{30EB}',
+        '\u{30EC}', '\u{30ED}',
+    ];
+    let codepoint = match c {
+        '\u{3041}' | '\u{3043}' | '\u{3045}' | '\u{3047}' | '\u{3049}' | '\u{3063}'
+        | '\u{3083}' | '\u{3085}' | '\u{3087}' | '\u{308E}' | '\u{30A1}' | '\u{30A3}'
+        | '\u{30A5}' | '\u{30A7}' | '\u{30A9}' | '\u{30C3}' | '\u{30E3}' | '\u{30E5}'
+        | '\u{30E7}' | '\u{30EE}' => c as u32 + 1,
+        '\u{3095}' => 0x304B,
+        '\u{3096}' => 0x3051,
+        '\u{30F5}' => 0x30AB,
+        '\u{30F6}' => 0x30B1,
+        '\u{31F0}'..='\u{31FF}' => return SMALL_KATAKANA_EXTENSIONS[c as usize - 0x31F0],
+        '\u{FF67}'..='\u{FF6B}' => c as u32 + 10,
+        '\u{FF6C}' => 0xFF94,
+        '\u{FF6D}' => 0xFF95,
+        '\u{FF6E}' => 0xFF96,
+        '\u{FF6F}' => 0xFF82,
+        '\u{1B132}' => 0x3053,
+        '\u{1B150}'..='\u{1B152}' => c as u32 - 0x180C0,
+        '\u{1B155}' => 0x30B3,
+        '\u{1B164}'..='\u{1B167}' => c as u32 - 0x18074,
+        _ => return c,
+    };
+    char::from_u32(codepoint).unwrap()
+}
+
+/// applyTextTransform (CSS Text 3 § 2.1: full Unicode case mapping + full-width + full-size-kana).
 fn apply_text_transform(text: &str, transform: TextTransform, in_word: &mut bool) -> String {
-    match transform {
-        TextTransform::Uppercase => text.to_uppercase(),
-        TextTransform::Lowercase => text.to_lowercase(),
-        TextTransform::Capitalize => {
+    let cased = match transform.case {
+        TextTransformCase::Uppercase => text.to_uppercase(),
+        TextTransformCase::Lowercase => text.to_lowercase(),
+        TextTransformCase::Capitalize => {
             let mut out = String::with_capacity(text.len());
             for c in text.chars() {
                 if c.is_alphanumeric() {
                     if !*in_word {
-                        for uc in c.to_uppercase() {
-                            out.push(uc);
-                        }
+                        titlecase_char(c, &mut out);
                         *in_word = true;
                     } else {
                         out.push(c);
@@ -315,8 +399,22 @@ fn apply_text_transform(text: &str, transform: TextTransform, in_word: &mut bool
             }
             out
         }
-        _ => text.to_owned(),
+        TextTransformCase::None | TextTransformCase::MathAuto => text.to_owned(),
+    };
+    if !transform.full_width && !transform.full_size_kana {
+        return cased;
     }
+    let mut out = String::with_capacity(cased.len());
+    for mut c in cased.chars() {
+        if transform.full_width {
+            c = full_width_char(c);
+        }
+        if transform.full_size_kana {
+            c = full_size_kana_char(c);
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Dom {
@@ -863,7 +961,7 @@ fn write_text(s: &str, state: &mut State<'_>) {
             return;
         }
     }
-    if !matches!(state.transform, TextTransform::Uppercase | TextTransform::Lowercase | TextTransform::Capitalize) {
+    if state.transform.inherit || state.transform == TextTransform::None {
         let mark = state.out.len();
         write_rendered_text(s, state);
         for c in state.out[mark..].chars() {

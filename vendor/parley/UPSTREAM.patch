@@ -8172,7 +8172,7 @@ index f465832..3e4b510 100644
      }
  }
 diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
-index c102610..5f0703f 100644
+index c102610..423eb0b 100644
 --- a/src/resolve/tree.rs
 +++ b/src/resolve/tree.rs
 @@ -16,6 +16,9 @@ struct StyleTreeNode<B: Brush> {
@@ -8200,10 +8200,10 @@ index c102610..5f0703f 100644
 +    matches!(c, '\n' | '\u{2028}' | '\u{2029}')
 +}
 +
-+/// pyro: whether `c` is one of the explicit bidi formatting characters (embeddings, overrides,
-+/// isolates and their terminators) that an inline element's `unicode-bidi` stands for.
++/// pyro: whether `c` is a bidi formatting/mark character (embeddings, overrides, isolates and
++/// their terminators, plus LRM/RLM/ALM) ignored for white space collapsing around segment breaks.
 +pub(crate) fn is_bidi_control(c: char) -> bool {
-+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
++    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 +}
 +
 +/// pyro: the invisible character an empty inline box puts in its line (U+2061 FUNCTION

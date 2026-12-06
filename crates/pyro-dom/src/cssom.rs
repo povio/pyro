@@ -75,8 +75,9 @@ pub struct PaletteRule {
     pub text: String,
 }
 
-/// The six feature maps supported by the font engine, in CSS serialization order.
-pub const FEATURE_BLOCKS: [&str; 6] = ["swash", "stylistic", "ornaments", "annotation", "character-variant", "styleset"];
+/// The seven feature maps in CSS serialization order (`historical-forms` last).
+pub const FEATURE_BLOCKS: [&str; 7] =
+    ["swash", "stylistic", "ornaments", "annotation", "character-variant", "styleset", "historical-forms"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FeatureMap {
@@ -114,7 +115,7 @@ impl FeatureMap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureRule {
     pub family: String,
-    pub maps: [FeatureMap; 6],
+    pub maps: [FeatureMap; 7],
     display: Option<String>,
 }
 
@@ -681,7 +682,7 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
         let mut input = Parser::new(&block);
         let location = input.current_source_location();
         let rule = FontFeatureValuesRule::parse(&context, &mut input, families, location);
-        let mut maps: [FeatureMap; 6] = Default::default();
+        let mut maps: [FeatureMap; 7] = Default::default();
         for (map, entries) in maps.iter_mut().zip([rule.swash, rule.stylistic, rule.ornaments, rule.annotation]) {
             for entry in entries { map.set(entry.name.to_string(), vec![entry.value.0]); }
         }

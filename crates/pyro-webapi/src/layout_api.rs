@@ -2085,8 +2085,14 @@ impl JsClass for MediaQueryList {
         def.getter("media", |s, m| Ok(s.string(&m.media)));
         def.getter("matches", |s, m| Ok(s.boolean(m.target.page.layout().style().matches_media_list(&m.query))));
         // Legacy aliases of addEventListener/removeEventListener('change').
-        def.method("addListener", 1, |s, m, a| mql_listener(s, m, "addEventListener", a.get(0)));
-        def.method("removeListener", 1, |s, m, a| mql_listener(s, m, "removeEventListener", a.get(0)));
+        def.method("addListener", 1, |s, m, a| {
+            a.require(1, "MediaQueryList.addListener")?;
+            mql_listener(s, m, "addEventListener", a.get(0))
+        });
+        def.method("removeListener", 1, |s, m, a| {
+            a.require(1, "MediaQueryList.removeListener")?;
+            mql_listener(s, m, "removeEventListener", a.get(0))
+        });
         def.accessor(
             "onchange",
             |s, m| crate::target::event_handler(s, &m.target, "change"),

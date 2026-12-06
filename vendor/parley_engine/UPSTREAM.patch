@@ -2437,7 +2437,23 @@
          line_segmenter_impl(opt)
      }
  
-@@ -174,6 +213,8 @@
+@@ -162,6 +201,15 @@
+     LineSegmenter::new_for_non_complex_scripts(opt)
+ }
+ 
++fn is_ja_zh_language(config: &LineBreakConfig) -> bool {
++    config.language.is_some_and(|language| match language.script() {
++        Some(script) => {
++            matches!(script, "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hani" | "Hans" | "Hant" | "Bopo")
++        }
++        None => matches!(language.language(), "ja" | "zh"),
++    })
++}
++
+ /// The line segmenter configuration for a [`LineBreakConfig`].
+ ///
+ /// Configurations which result in the same segmentation map to the same key.
+@@ -174,6 +222,8 @@
      /// [`LineBreak::Normal`] and [`LineBreak::Loose`], so we only track whether one of them
      /// applies.
      ja_zh: bool,
@@ -2446,7 +2462,7 @@
  }
  
  impl SegmenterKey {
-@@ -181,6 +222,7 @@
+@@ -181,6 +231,7 @@
          word_option: LineBreakWordOption::Normal,
          strictness: LineBreakStrictness::Strict,
          ja_zh: false,
@@ -2454,7 +2470,7 @@
      };
  
      fn new(config: &LineBreakConfig) -> Self {
-@@ -189,7 +231,12 @@
+@@ -189,7 +240,12 @@
              LineBreak::Normal => LineBreakStrictness::Normal,
              LineBreak::Loose => LineBreakStrictness::Loose,
              // We add opportunities per grapheme ourselves.
@@ -2468,20 +2484,17 @@
          };
          let word_option = match config.word_break {
              WordBreak::Normal => LineBreakWordOption::Normal,
-@@ -199,13 +246,22 @@
+@@ -197,15 +253,17 @@
+             WordBreak::KeepAll => LineBreakWordOption::KeepAll,
+         };
          let ja_zh = match strictness {
-             LineBreakStrictness::Normal | LineBreakStrictness::Loose => config
-                 .language
+-            LineBreakStrictness::Normal | LineBreakStrictness::Loose => config
+-                .language
 -                .is_some_and(|language| matches!(language.language(), "ja" | "zh")),
-+                // pyro: in a Chinese or Japanese writing system: the script subtag decides where
-+                // there is one (`ja-Hang` is not, `en-Hrkt` is: WPT css-text
-+                // `writing-system-line-break-001/002`), else the language.
-+                .is_some_and(|language| match language.script() {
-+                    Some(script) => {
-+                        matches!(script, "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hani" | "Hans" | "Hant" | "Bopo")
-+                    }
-+                    None => matches!(language.language(), "ja" | "zh"),
-+                }),
++            // pyro: in a Chinese or Japanese writing system: the script subtag decides where
++            // there is one (`ja-Hang` is not, `en-Hrkt` is: WPT css-text
++            // `writing-system-line-break-001/002`), else the language.
++            LineBreakStrictness::Normal | LineBreakStrictness::Loose => is_ja_zh_language(config),
              _ => false,
          };
          Self {
@@ -2492,7 +2505,7 @@
          }
      }
  }
-@@ -219,6 +275,23 @@
+@@ -219,6 +277,23 @@
  }
  
  impl CharInfo {
@@ -2516,7 +2529,7 @@
      const VARIATION_SELECTOR_SHIFT: u16 = 0;
      const REGION_INDICATOR_SHIFT: u16 = 1;
      const CONTROL_SHIFT: u16 = 2;
-@@ -232,6 +305,7 @@
+@@ -232,6 +307,7 @@
      const EMOJI_PRESENTATION_SHIFT: u16 = 10;
      const EMOJI_MODIFIER_SHIFT: u16 = 11;
      const EMOJI_MODIFIER_BASE_SHIFT: u16 = 12;
@@ -2524,7 +2537,7 @@
  
      const VARIATION_SELECTOR_MASK: u16 = 1 << Self::VARIATION_SELECTOR_SHIFT;
      const REGION_INDICATOR_MASK: u16 = 1 << Self::REGION_INDICATOR_SHIFT;
-@@ -246,6 +320,7 @@
+@@ -246,6 +322,7 @@
      const EMOJI_PRESENTATION_MASK: u16 = 1 << Self::EMOJI_PRESENTATION_SHIFT;
      const EMOJI_MODIFIER_MASK: u16 = 1 << Self::EMOJI_MODIFIER_SHIFT;
      const EMOJI_MODIFIER_BASE_MASK: u16 = 1 << Self::EMOJI_MODIFIER_BASE_SHIFT;
@@ -2532,7 +2545,7 @@
  
      fn new(
          script: Script,
-@@ -279,6 +354,27 @@
+@@ -279,6 +356,27 @@
                  | (is_emoji_modifier as u16) << Self::EMOJI_MODIFIER_SHIFT
                  | (is_emoji_modifier_base as u16) << Self::EMOJI_MODIFIER_BASE_SHIFT,
          }
@@ -2560,7 +2573,7 @@
      }
  
      /// Whether this character is a variation selector.
-@@ -534,9 +630,7 @@
+@@ -534,9 +632,7 @@
      }
  
      if text.is_empty() {
@@ -2571,21 +2584,24 @@
          analysis.paragraph_level = analyzer.bidi.base_level();
          return;
      }
-@@ -636,6 +730,13 @@
+@@ -634,8 +730,16 @@
+         .line_break
+         .iter()
          .filter(|(_, config)| config.line_break == LineBreak::Anywhere)
-         .map(|(range, _)| range)
-         .peekable();
++        .map(|(range, _)| range)
++        .peekable();
 +    // pyro: the `word-break: break-all` ranges.
 +    let mut break_all_iter = options
 +        .line_break
 +        .iter()
 +        .filter(|(_, config)| config.word_break == WordBreak::BreakAll && config.line_break != LineBreak::Anywhere)
-+        .map(|(range, _)| range)
-+        .peekable();
+         .map(|(range, _)| range)
+         .peekable();
++    let mut lb_config_iter = options.line_break.iter().peekable();
      let boundary_iter = text.char_indices().map(|(byte_pos, ch)| {
          // advance any stale word boundary positions
          while let Some(&w) = wb_iter.peek() {
-@@ -709,19 +810,23 @@
+@@ -709,7 +813,7 @@
          prev_is_break_space = break_spaces_iter
              .peek()
              .is_some_and(|range| range.contains(&byte_pos))
@@ -2594,13 +2610,20 @@
  
          while break_anywhere_iter
              .peek()
-             .is_some_and(|range| range.end <= byte_pos)
+@@ -717,11 +821,22 @@
          {
              _ = break_anywhere_iter.next();
-+        }
+         }
 +        while break_all_iter.peek().is_some_and(|range| range.end <= byte_pos) {
 +            _ = break_all_iter.next();
-         }
++        }
++        while lb_config_iter.peek().is_some_and(|(range, _)| range.end <= byte_pos) {
++            _ = lb_config_iter.next();
++        }
++        let lb_config = lb_config_iter
++            .peek()
++            .filter(|(range, _)| range.contains(&byte_pos))
++            .map(|(_, config)| config);
 +        let is_break_all = break_all_iter.peek().is_some_and(|range| range.contains(&byte_pos));
          let is_break_anywhere = break_anywhere_iter
              .peek()
@@ -2611,7 +2634,7 @@
  
          // We never have a soft wrap opportunity before a mandatory break (following UAX #14 LB6),
          // and we never have one right after a mandatory break: the mandatory break is handled
-@@ -733,7 +838,35 @@
+@@ -733,7 +848,81 @@
                  // `line-break: anywhere`: an opportunity around every grapheme.
                  prev_char.is_some() && is_grapheme_start
              } else {
@@ -2639,16 +2662,62 @@
 +                        false => is_icu_line,
 +                    }
 +                };
-+                (is_icu_line && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
++                let loose_inseparable = lb_config.is_some_and(|c| c.line_break == LineBreak::Loose)
++                    && matches!(ch, '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{22EF}' | '\u{FE19}')
++                    && prev_char.is_some_and(|p| {
++                        !matches!(
++                            p,
++                            ' ' | '\r'
++                                | '\t'
++                                | '\n'
++                                | '\u{00A0}'
++                                | '\u{2060}'
++                                | '\u{FEFF}'
++                                | '('
++                                | '['
++                                | '{'
++                                | '«'
++                                | '‘'
++                                | '“'
++                                | '「'
++                                | '『'
++                                | '（'
++                                | '【'
++                                | '〈'
++                                | '《'
++                                | '〔'
++                                | '〖'
++                                | '〘'
++                                | '〚'
++                        )
++                    });
++                let cjk_suppress_pr = lb_config.is_some_and(|c| {
++                    matches!(c.line_break, LineBreak::Normal | LineBreak::Strict)
++                        && c.word_break != WordBreak::BreakAll
++                        && is_ja_zh_language(c)
++                }) && matches!(
++                    ch,
++                    '\u{00A4}'
++                        | '\u{00B1}'
++                        | '\u{20AC}'
++                        | '\u{2116}'
++                        | '\u{FE69}'
++                        | '\u{FF04}'
++                        | '\u{FFE1}'
++                        | '\u{FFE5}'
++                        | '\u{FFE6}'
++                ) && prev_char.is_some_and(|p| !p.is_whitespace() && p != '\u{200B}');
++                (is_icu_line && !cjk_suppress_pr && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
 +                    // (Nor before a word joiner or zero width space, which UAX #14 LB7 and LB11
 +                    // keep: `a &#x2060;b`.)
++                    || loose_inseparable
 +                    || (matches!(prev_char, Some(' ' | '\r'))
 +                        && !matches!(ch, ' ' | '\r' | ')' | ']' | '}' | '\u{2060}' | '\u{FEFF}' | '\u{200B}'))
 +                    || after_break_space
              };
              // Consumers can override soft wrap opportunities, except around a mandatory
              // break.
-@@ -750,6 +883,13 @@
+@@ -750,6 +939,13 @@
              opportunity
          };
  
@@ -2662,7 +2731,7 @@
          prev_prev_char = prev_char;
          prev_char = Some(ch);
          prev_is_mandatory_linebreak = is_mandatory_linebreak;
-@@ -808,21 +948,313 @@
+@@ -808,21 +1004,313 @@
          ));
      }
  
@@ -2742,16 +2811,16 @@
 +        if analysis.paragraph_levels.iter().all(|&(_, level)| level == first) {
 +            analysis.paragraph_levels.clear();
 +        }
-+    }
-+}
-+
+     }
+ }
+ 
 +/// pyro: `word-break: keep-all` keeps letters together, not what a hyphen-minus separates: the
 +/// line may break after one before a letter, as under `normal` (UAX #14: HY ÷ AL; ICU4X's
 +/// keep-all data drops it; WPT css-text `word-break-keep-all-u002d`).
 +fn keep_all_hyphen_breaks(text: &str, options: &AnalysisOptions<'_>, info: &mut [CharInfo]) {
 +    if !text.contains('-') || !options.line_break.iter().any(|(_, config)| config.word_break == WordBreak::KeepAll) {
 +        return;
-     }
++    }
 +    let config_at = |byte: usize| {
 +        options
 +            .line_break
@@ -2775,8 +2844,8 @@
 +            info[index + 1].set_soft_wrap_opportunity(true);
 +        }
 +    }
- }
- 
++}
++
 +/// pyro: a soft hyphen whose style ends no line there (`hyphens: none`) is no soft wrap
 +/// opportunity, so it does not narrow min-content sizes either; under `word-break: auto-phrase`
 +/// it is a phrase fallback. Runs after [`phrase_breaks`].

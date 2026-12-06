@@ -101,12 +101,10 @@ impl PseudoElement {
     }
 }
 
-/// The case-changing part of `text-transform` (StyleManager.zig:1321-1376).
-/// `Inherit` is both the `inherit`/`unset` keywords and "nothing declared".
+/// Case-changing component of `text-transform`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
-pub enum TextTransform {
+pub enum TextTransformCase {
     #[default]
-    Inherit,
     None,
     Capitalize,
     Uppercase,
@@ -114,7 +112,30 @@ pub enum TextTransform {
     MathAuto,
 }
 
+/// `text-transform` value (`inherit`/`unset`/undeclared vs none/case/width/kana).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TextTransform {
+    pub inherit: bool,
+    pub case: TextTransformCase,
+    pub full_width: bool,
+    pub full_size_kana: bool,
+}
+
+impl Default for TextTransform {
+    fn default() -> Self {
+        Self::Inherit
+    }
+}
+
+#[allow(non_upper_case_globals)]
 impl TextTransform {
+    pub const Inherit: Self = Self { inherit: true, case: TextTransformCase::None, full_width: false, full_size_kana: false };
+    pub const None: Self = Self { inherit: false, case: TextTransformCase::None, full_width: false, full_size_kana: false };
+    pub const Capitalize: Self = Self { inherit: false, case: TextTransformCase::Capitalize, full_width: false, full_size_kana: false };
+    pub const Uppercase: Self = Self { inherit: false, case: TextTransformCase::Uppercase, full_width: false, full_size_kana: false };
+    pub const Lowercase: Self = Self { inherit: false, case: TextTransformCase::Lowercase, full_width: false, full_size_kana: false };
+    pub const MathAuto: Self = Self { inherit: false, case: TextTransformCase::MathAuto, full_width: false, full_size_kana: false };
+
     /// `None` for an invalid value, which drops the declaration.
     fn parse(value: &str) -> Option<TextTransform> {
         let t = value.trim();
@@ -125,42 +146,79 @@ impl TextTransform {
         if ci("initial") || ci("none") {
             return Some(TextTransform::None);
         }
-        let mut result = None;
+        let mut case = None;
+        let mut full_width = false;
+        let mut full_size_kana = false;
         let mut any = false;
         for token in t.split(is_ascii_ws_char).filter(|s| !s.is_empty()) {
             any = true;
-            let case = if token.eq_ignore_ascii_case("uppercase") {
-                TextTransform::Uppercase
-            } else if token.eq_ignore_ascii_case("lowercase") {
-                TextTransform::Lowercase
-            } else if token.eq_ignore_ascii_case("capitalize") {
-                TextTransform::Capitalize
-            } else if token.eq_ignore_ascii_case("math-auto") {
-                TextTransform::MathAuto
-            } else if token.eq_ignore_ascii_case("full-width") || token.eq_ignore_ascii_case("full-size-kana") {
+            if token.eq_ignore_ascii_case("full-width") {
+                if full_width || case == Some(TextTransformCase::MathAuto) {
+                    return None;
+                }
+                full_width = true;
                 continue;
+            }
+            if token.eq_ignore_ascii_case("full-size-kana") {
+                if full_size_kana || case == Some(TextTransformCase::MathAuto) {
+                    return None;
+                }
+                full_size_kana = true;
+                continue;
+            }
+            let parsed_case = if token.eq_ignore_ascii_case("uppercase") {
+                TextTransformCase::Uppercase
+            } else if token.eq_ignore_ascii_case("lowercase") {
+                TextTransformCase::Lowercase
+            } else if token.eq_ignore_ascii_case("capitalize") {
+                TextTransformCase::Capitalize
+            } else if token.eq_ignore_ascii_case("math-auto") {
+                if full_width || full_size_kana {
+                    return None;
+                }
+                TextTransformCase::MathAuto
             } else {
                 return None;
             };
-            if result.is_some() {
+            if case.is_some() {
                 return None;
             }
-            result = Some(case);
+            case = Some(parsed_case);
         }
         if !any {
             return None;
         }
-        Some(result.unwrap_or(TextTransform::None))
+        Some(TextTransform {
+            inherit: false,
+            case: case.unwrap_or(TextTransformCase::None),
+            full_width,
+            full_size_kana,
+        })
     }
 
     /// The computed-value keyword, as getComputedStyle reports it.
-    pub fn keyword(self) -> &'static str {
-        match self {
-            TextTransform::Inherit | TextTransform::None => "none",
-            TextTransform::Capitalize => "capitalize",
-            TextTransform::Uppercase => "uppercase",
-            TextTransform::Lowercase => "lowercase",
-            TextTransform::MathAuto => "math-auto",
+    pub fn keyword(self) -> String {
+        if self.inherit || self == Self::None {
+            return "none".into();
+        }
+        let mut parts = Vec::new();
+        match self.case {
+            TextTransformCase::None => {}
+            TextTransformCase::Capitalize => parts.push("capitalize"),
+            TextTransformCase::Uppercase => parts.push("uppercase"),
+            TextTransformCase::Lowercase => parts.push("lowercase"),
+            TextTransformCase::MathAuto => parts.push("math-auto"),
+        }
+        if self.full_width {
+            parts.push("full-width");
+        }
+        if self.full_size_kana {
+            parts.push("full-size-kana");
+        }
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(" ")
         }
     }
 }
