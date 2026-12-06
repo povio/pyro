@@ -565,6 +565,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             self.paint_viewport_scrollbars(scene, port, viewport_bars, viewport_scroll);
         }
 
+        if let Some((anchor_id, message)) = self.dom.validation_bubble() {
+            self.paint_validation_bubble(scene, anchor_id, message);
+        }
+
         // Render debug overlay
         if self.dom.devtools().highlight_hover {
             if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
@@ -2040,9 +2044,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 if let Some(privacy) = self.privacy.as_ref() {
                     use anyrender::recording::RenderCommand;
                     let mut recorded = Scene::new();
-                    graph.push_images(&mut recorded, cx.transform * *space);
+                    let mut foreign: Vec<std::ops::Range<usize>> = Vec::new();
+                    let mut handler = |scene: &mut Scene, node: &anyrender_svg::usvg::Node| {
+                        self.handle_svg_error_recording(scene, node, &mut foreign);
+                    };
+                    graph.push_images_with(&mut recorded, cx.transform * *space, &mut handler);
                     let mut allowed = privacy.allowed.borrow_mut();
-                    for cmd in &recorded.commands {
+                    for (index, cmd) in recorded.commands.iter().enumerate() {
+                        if foreign.iter().any(|range| range.contains(&index)) {
+                            continue;
+                        }
                         match cmd {
                             RenderCommand::Fill(f) => {
                                 if let anyrender::Paint::Image(brush) = &f.brush {
@@ -2059,7 +2070,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                     scene.append_scene(recorded, Affine::IDENTITY);
                 } else {
-                    graph.push_images(scene, cx.transform * *space);
+                    graph.push_images_with(scene, cx.transform * *space, &mut |s, node| self.handle_svg_error(s, node));
                 }
             }
             scene.pop_layer();
@@ -2833,6 +2844,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             // brushes emitted by `graph.push_layer` as allowed so `subtree_may_taint` does not
             // falsely taint the canvas.
             let mut filtered = Scene::new();
+            let mut foreign: Vec<std::ops::Range<usize>> = Vec::new();
             for step in steps.iter().rev() {
                 match step {
                     FilterStep::Chain(filter) => filtered.push_layer(
@@ -2844,13 +2856,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(filter.clone()),
                         None,
                     ),
-                    FilterStep::Graph(graph) => graph.push_layer(&mut filtered, transform * user),
+                    FilterStep::Graph(graph) => graph.push_layer_with(
+                        &mut filtered,
+                        transform * user,
+                        &mut |scene, node| self.handle_svg_error_recording(scene, node, &mut foreign),
+                    ),
                 }
             }
             {
                 use anyrender::recording::RenderCommand;
                 let mut allowed = privacy.allowed.borrow_mut();
-                for cmd in &filtered.commands {
+                for (index, cmd) in filtered.commands.iter().enumerate() {
+                    if foreign.iter().any(|range| range.contains(&index)) {
+                        continue;
+                    }
                     let paint = match cmd {
                         RenderCommand::Fill(f) => Some(&f.brush),
                         RenderCommand::Stroke(s) => Some(&s.brush),
@@ -2879,7 +2898,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(filter.clone()),
                         None,
                     ),
-                    FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
+                    FilterStep::Graph(graph) => graph.push_layer_with(scene, transform * user, &mut |s, node| self.handle_svg_error(s, node)),
                 }
             }
             scene.append_scene(group, Affine::IDENTITY);
@@ -2888,6 +2907,245 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             }
         }
         self.layer_manager.maybe_pop_layer(scene, pushed);
+    }
+
+    /// pyro: minimal Chrome-like constraint validation bubble anchored to `anchor_id`.
+    fn paint_validation_bubble(&self, scene: &mut impl PaintScene, anchor_id: NodeId, message: &str) {
+        let tree = self.dom.as_ref().tree();
+        let Some(mut node) = tree.get(anchor_id) else { return };
+        let scale = self.scale;
+        let (ax, ay, aw, ah) = if let Some(mut rects) = self.dom.as_ref().inline_fragment_rects(anchor_id)
+            && let Some(r) = rects.next()
+        {
+            (r.x * scale + self.initial_x, r.y * scale + self.initial_y, r.width * scale, r.height * scale)
+        } else {
+            let layout = *node.final_layout();
+            let mut abs_x = layout.location.x;
+            let mut abs_y = layout.location.y;
+            let mut fixed_to_viewport = false;
+            while let Some(parent_id) = node.containing_block() {
+                let child_is_fixed = node.taffy_position() == taffy::Position::Fixed;
+                node = &tree[parent_id];
+                fixed_to_viewport = child_is_fixed && node.is_root_element();
+                abs_x += node.final_layout().location.x;
+                abs_y += node.final_layout().location.y;
+                if !fixed_to_viewport {
+                    abs_x -= node.scroll_offset().x as f32;
+                    abs_y -= node.scroll_offset().y as f32;
+                }
+            }
+            if !fixed_to_viewport {
+                let vs = self.dom.as_ref().viewport_scroll();
+                abs_x -= vs.x as f32;
+                abs_y -= vs.y as f32;
+            }
+            (
+                f64::from(abs_x) * scale + self.initial_x,
+                f64::from(abs_y) * scale + self.initial_y,
+                f64::from(layout.size.width) * scale,
+                f64::from(layout.size.height) * scale,
+            )
+        };
+        let char_w = 7.0 * scale;
+        let msg_w = (message.chars().count().clamp(8, 36) as f64) * char_w;
+        let bw = (msg_w + 34.0 * scale).max(96.0 * scale);
+        let bh = 28.0 * scale;
+        let caret = 6.0 * scale;
+        let bx = (ax + (aw.min(24.0 * scale)) * 0.5).max(self.initial_x + 4.0 * scale);
+        let max_y = self.initial_y + f64::from(self.height) - bh - 4.0 * scale;
+        let by = if ay + ah + caret + bh <= self.initial_y + f64::from(self.height) {
+            ay + ah + caret
+        } else {
+            (ay - caret - bh).max(self.initial_y + 4.0 * scale).min(max_y)
+        };
+        let card = kurbo::RoundedRect::new(bx, by, bx + bw, by + bh, 4.0 * scale);
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &card,
+        );
+        scene.stroke(
+            &Stroke::new(1.0 * scale),
+            Affine::IDENTITY,
+            Color::from_rgba8(118, 118, 118, 255),
+            None,
+            &card,
+        );
+        // Pointer triangle toward the anchor control.
+        let mut tip = kurbo::BezPath::new();
+        let tx = (bx + 12.0 * scale).min(bx + bw - 8.0 * scale);
+        if by >= ay + ah {
+            tip.move_to((tx - 5.0 * scale, by));
+            tip.line_to((tx, by - caret));
+            tip.line_to((tx + 5.0 * scale, by));
+        } else {
+            tip.move_to((tx - 5.0 * scale, by + bh));
+            tip.line_to((tx, by + bh + caret));
+            tip.line_to((tx + 5.0 * scale, by + bh));
+        }
+        tip.close_path();
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &tip,
+        );
+        // Amber warning badge (`[!]`): rounded badge + exclamation mark.
+        let badge = kurbo::RoundedRect::new(
+            bx + 8.0 * scale,
+            by + 6.0 * scale,
+            bx + 24.0 * scale,
+            by + 22.0 * scale,
+            2.5 * scale,
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(245, 166, 35, 255),
+            None,
+            &badge,
+        );
+        let mark_bar = Rect::new(bx + 15.0 * scale, by + 9.0 * scale, bx + 17.0 * scale, by + 16.0 * scale);
+        let mark_dot = Rect::new(bx + 15.0 * scale, by + 17.5 * scale, bx + 17.0 * scale, by + 19.5 * scale);
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &mark_bar,
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &mark_dot,
+        );
+        let text_bar = Rect::new(
+            bx + 30.0 * scale,
+            by + 11.0 * scale,
+            bx + bw - 8.0 * scale,
+            by + 17.0 * scale,
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(48, 48, 48, 255),
+            None,
+            &text_bar,
+        );
+    }
+
+    /// pyro: the content of an inline `<svg>`'s `<foreignObject>` (a root laid out in a box of
+    /// its size, `BaseDocument::svg_foreign_objects`), in the place usvg draws its stand-in
+    /// image: its box `0..size` mapped onto the image's `0..fo.size`. usvg applied the element's
+    /// own transform, clip path, mask, filter and opacity to the image; its box is cut at its
+    /// edges unless its `overflow` is visible (the UA sheet's is hidden, as Chromium's).
+    #[cfg(feature = "svg")]
+    fn handle_svg_error<S: PaintScene>(&self, scene: &mut S, node: &anyrender_svg::usvg::Node) {
+        match anyrender_svg::foreign_object() {
+            Some(fo) => self.draw_foreign_object(scene, fo),
+            None => anyrender_svg::draw_error_box(scene, node),
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    fn handle_svg_error_recording(
+        &self,
+        scene: &mut Scene,
+        node: &anyrender_svg::usvg::Node,
+        foreign: &mut Vec<std::ops::Range<usize>>,
+    ) {
+        match anyrender_svg::foreign_object() {
+            Some(fo) => {
+                let start = scene.commands.len();
+                self.draw_foreign_object(scene, fo);
+                foreign.push(start..scene.commands.len());
+            }
+            None => anyrender_svg::draw_error_box(scene, node),
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    fn draw_foreign_object<S: PaintScene>(&self, scene: &mut S, fo: anyrender_svg::ForeignObject) {
+        let id = NodeId::from_u64(fo.id);
+        let Some(node) = self.dom.get_node(id) else { return };
+        let valid_fo = node.flags.is_in_document()
+            && node.element_data().is_some_and(|d| {
+                d.name.ns == blitz_dom::ns!(svg) && d.name.local == local_name!("foreignObject")
+            })
+            && node.layout_parent.get().and_then(|p| self.dom.get_node(p)).is_some_and(|p| {
+                p.flags.is_in_document()
+                    && p.element_data()
+                        .is_some_and(|d| d.name.ns == blitz_dom::ns!(svg) && d.name.local == local_name!("svg"))
+            });
+        if !valid_fo {
+            return;
+        }
+        let Some(style) = node.primary_styles() else { return };
+        let layout = *node.final_layout();
+        let (width, height) = (f64::from(layout.size.width), f64::from(layout.size.height));
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let scale = self.scale;
+        let transform = fo.transform * Affine::scale_non_uniform(fo.size.0 / (width * scale), fo.size.1 / (height * scale));
+        let cx = self.element_cx(node, layout, transform, None);
+        let overflow = style.get_box();
+        let clips = overflow.overflow_x != style::values::computed::Overflow::Visible
+            || overflow.overflow_y != style::values::computed::Overflow::Visible;
+        drop(style);
+        let clip_rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+        let pb = (layout.padding + layout.border).map(f64::from);
+        let content_position = Point { x: pb.left * scale, y: pb.top * scale };
+        // pyro: its `backdrop-filter`, over its box (the capture and the draw markers
+        // `render_element` pushes; anyrender_vello_cpu `backdrop`): WPT filter-effects
+        // `backdrop-filter-svg-foreignObject`.
+        let backdrop = convert_filters(
+            &cx.style.get_effects().backdrop_filter.0,
+            scale,
+            &cx.style.clone_color(),
+            self.dom,
+        )
+        .map(Arc::new);
+        if let Some(backdrop) = backdrop {
+            let border_box = Rect::new(0.0, 0.0, width * scale, height * scale).to_path(0.1);
+            scene.push_layer(Fill::NonZero, BlendMode::default(), 0.0, transform, &border_box, None, Some(backdrop.clone()));
+            scene.pop_layer();
+            scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &border_box, None, Some(backdrop));
+            scene.pop_layer();
+        }
+        // pyro: SVG 2 / Compositing 2: `<foreignObject>` establishes a stacking context (isolated
+        // compositing group), so descendants with `mix-blend-mode` do not blend with content outside it.
+        let layer_clip = if clips {
+            Rect::new(0.0, 0.0, width * scale, height * scale)
+        } else {
+            Rect::new(-1e6, -1e6, 1e6, 1e6)
+        };
+        scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &layer_clip, None, None);
+        if cx.style.get_inherited_box().visibility == StyloVisibility::Visible {
+            cx.draw_background(scene);
+            cx.draw_border(scene);
+        }
+        if node.flags.intersects(
+            blitz_dom::node::NodeFlags::HAS_FLOAT_PAINT_CHILDREN | blitz_dom::node::NodeFlags::FLOW_BOXES_OVERLAP,
+        ) {
+            cx.draw_children_in_phases(scene, transform, clip_rect, content_position);
+        } else {
+            cx.draw_neg_z_children(scene, transform, clip_rect);
+            cx.draw_inline_layout(scene, content_position);
+            cx.draw_children_above(scene, transform, clip_rect);
+            if !cx.has_positioned_level_children() {
+                cx.draw_inline_boxes_over_atomics(scene, content_position);
+            }
+        }
+        scene.pop_layer();
+        #[cfg(feature = "scrollbars")]
+        cx.draw_scrollbars(scene);
+        cx.draw_classic_scrollbars(scene);
     }
 
     /// pyro: whether a box in `node`'s subtree (`node` left out) has a `mix-blend-mode` other than
@@ -8894,81 +9152,6 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    /// pyro: the content of an inline `<svg>`'s `<foreignObject>` (a root laid out in a box of
-    /// its size, `BaseDocument::svg_foreign_objects`), in the place usvg draws its stand-in
-    /// image: its box `0..size` mapped onto the image's `0..fo.size`. usvg applied the element's
-    /// own transform, clip path, mask, filter and opacity to the image; its box is cut at its
-    /// edges unless its `overflow` is visible (the UA sheet's is hidden, as Chromium's).
-    #[cfg(feature = "svg")]
-    fn draw_foreign_object<S: PaintScene>(&self, scene: &mut S, fo: anyrender_svg::ForeignObject) {
-        let id = NodeId::from_u64(fo.id);
-        let Some(node) = self.context.dom.get_node(id) else { return };
-        if node.element_data().is_none() || node.layout_parent.get() != Some(self.node.id) {
-            return;
-        }
-        let Some(style) = node.primary_styles() else { return };
-        let layout = *node.final_layout();
-        let (width, height) = (f64::from(layout.size.width), f64::from(layout.size.height));
-        if width <= 0.0 || height <= 0.0 {
-            return;
-        }
-        let scale = self.scale;
-        let transform = fo.transform * Affine::scale_non_uniform(fo.size.0 / (width * scale), fo.size.1 / (height * scale));
-        let cx = self.context.element_cx(node, layout, transform, None);
-        let overflow = style.get_box();
-        let clips = overflow.overflow_x != style::values::computed::Overflow::Visible
-            || overflow.overflow_y != style::values::computed::Overflow::Visible;
-        drop(style);
-        let clip_rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
-        let pb = (layout.padding + layout.border).map(f64::from);
-        let content_position = Point { x: pb.left * scale, y: pb.top * scale };
-        // pyro: its `backdrop-filter`, over its box (the capture and the draw markers
-        // `render_element` pushes; anyrender_vello_cpu `backdrop`): WPT filter-effects
-        // `backdrop-filter-svg-foreignObject`.
-        let backdrop = convert_filters(
-            &cx.style.get_effects().backdrop_filter.0,
-            scale,
-            &cx.style.clone_color(),
-            self.context.dom,
-        )
-        .map(Arc::new);
-        if let Some(backdrop) = backdrop {
-            let border_box = Rect::new(0.0, 0.0, width * scale, height * scale).to_path(0.1);
-            scene.push_layer(Fill::NonZero, BlendMode::default(), 0.0, transform, &border_box, None, Some(backdrop.clone()));
-            scene.pop_layer();
-            scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &border_box, None, Some(backdrop));
-            scene.pop_layer();
-        }
-        // pyro: SVG 2 / Compositing 2: `<foreignObject>` establishes a stacking context (isolated
-        // compositing group), so descendants with `mix-blend-mode` do not blend with content outside it.
-        let layer_clip = if clips {
-            Rect::new(0.0, 0.0, width * scale, height * scale)
-        } else {
-            Rect::new(-1e6, -1e6, 1e6, 1e6)
-        };
-        scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &layer_clip, None, None);
-        if cx.style.get_inherited_box().visibility == StyloVisibility::Visible {
-            cx.draw_background(scene);
-            cx.draw_border(scene);
-        }
-        if node.flags.intersects(
-            blitz_dom::node::NodeFlags::HAS_FLOAT_PAINT_CHILDREN | blitz_dom::node::NodeFlags::FLOW_BOXES_OVERLAP,
-        ) {
-            cx.draw_children_in_phases(scene, transform, clip_rect, content_position);
-        } else {
-            cx.draw_neg_z_children(scene, transform, clip_rect);
-            cx.draw_inline_layout(scene, content_position);
-            cx.draw_children_above(scene, transform, clip_rect);
-            if !cx.has_positioned_level_children() {
-                cx.draw_inline_boxes_over_atomics(scene, content_position);
-            }
-        }
-        scene.pop_layer();
-        #[cfg(feature = "scrollbars")]
-        cx.draw_scrollbars(scene);
-        cx.draw_classic_scrollbars(scene);
-    }
-
     /// pyro: see [`Self::draw_svg`]; `false` when the image is drawn from its usvg tree.
     #[cfg(feature = "svg")]
     fn draw_svg_image_document_into<S: PaintScene>(&self, scene: &mut S) -> bool {
@@ -9354,13 +9537,8 @@ impl ElementCx<'_, '_> {
                     // index ranges) are not noted here.
                     let mut recording = anyrender::recording::Scene::new();
                     let mut foreign: Vec<std::ops::Range<usize>> = Vec::new();
-                    let mut handler = |scene: &mut anyrender::recording::Scene, node: &anyrender_svg::usvg::Node| match anyrender_svg::foreign_object() {
-                        Some(fo) => {
-                            let start = scene.commands.len();
-                            self.draw_foreign_object(scene, fo);
-                            foreign.push(start..scene.commands.len());
-                        }
-                        None => anyrender_svg::draw_error_box(scene, node),
+                    let mut handler = |scene: &mut anyrender::recording::Scene, node: &anyrender_svg::usvg::Node| {
+                        self.context.handle_svg_error_recording(scene, node, &mut foreign);
                     };
                     anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
                         match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
@@ -9390,9 +9568,8 @@ impl ElementCx<'_, '_> {
                     }
                     scene.append_scene(recording, Affine::IDENTITY);
                 } else {
-                let mut handler = |scene: &mut _, node: &anyrender_svg::usvg::Node| match anyrender_svg::foreign_object() {
-                    Some(fo) => self.draw_foreign_object(scene, fo),
-                    None => anyrender_svg::draw_error_box(scene, node),
+                let mut handler = |scene: &mut _, node: &anyrender_svg::usvg::Node| {
+                    self.context.handle_svg_error(scene, node);
                 };
                 anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
                     match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {

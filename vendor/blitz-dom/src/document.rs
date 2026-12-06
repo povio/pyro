@@ -930,6 +930,8 @@ pub struct BaseDocument {
     /// token. Maintained when that attribute is set or cleared; usually
     /// empty, and then painting costs one emptiness check per box.
     pub(crate) top_layer: crate::layout::paint_tree::TopLayer,
+    /// pyro: active validation bubble `(anchor_node_id, message)` set by `validation-bubble=` token.
+    pub(crate) validation_bubble: Option<(NodeId, String)>,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -1278,6 +1280,7 @@ impl BaseDocument {
             generated_alt_text: HashMap::new(),
             list_item_numbers: Default::default(),
             top_layer: Default::default(),
+            validation_bubble: None,
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
             net_provider,
@@ -1722,6 +1725,9 @@ impl BaseDocument {
         // pyro: a dropped element leaves the top layer.
         if !self.top_layer.is_empty() {
             self.top_layer.remove(node_id);
+        }
+        if self.validation_bubble.as_ref().is_some_and(|(id, _)| *id == node_id) {
+            self.validation_bubble = None;
         }
         // pyro: a freed box leaves the hoisted list of its containing block, and the boxes it
         // was the containing block of stop pointing at it: either id would be a stale key there.
@@ -4870,25 +4876,32 @@ impl BaseDocument {
                 }
             }
         }
-        // pyro: the ids a `<use>` names (`href="#id"` on a `<use>` start tag): its target may be any
-        // SVG element of the page (SVG 2 § 5.6: a `<symbol>` of a hidden `<svg>` of sprites, a `<g>`
-        // or shape), not a resource only.
+        // pyro: the ids a `<use>` or `<feImage>` names (`href="#id"` on `<use>` or `<feImage>`):
+        // its target may be any SVG element of the page (SVG 2 § 5.6: a `<symbol>` of a hidden
+        // `<svg>` of sprites, a `<g>` or shape), not a resource only.
         fn use_targets(text: &str, out: &mut Vec<String>) {
-            let mut rest = text;
-            while let Some(start) = rest.find("<use") {
-                let tag = &rest[start..];
-                let end = tag.find('>').unwrap_or(tag.len());
-                let mut attrs = &tag[..end];
-                while let Some(at) = attrs.find("href=\"#") {
-                    let after = &attrs[at + 7..];
-                    let Some(close) = after.find('"') else { break };
-                    let id = after[..close].trim();
-                    if !id.is_empty() && !out.iter().any(|known| known == id) {
-                        out.push(id.to_string());
+            for prefix in ["<use", "<feImage"] {
+                let mut rest = text;
+                while let Some(start) = rest.find(prefix) {
+                    let tag = &rest[start..];
+                    let after = tag.as_bytes().get(prefix.len()).copied();
+                    if after.is_some_and(|b| !b.is_ascii_whitespace() && b != b'>' && b != b'/') {
+                        rest = &tag[prefix.len()..];
+                        continue;
                     }
-                    attrs = &after[close..];
+                    let end = tag.find('>').unwrap_or(tag.len());
+                    let mut attrs = &tag[..end];
+                    while let Some(at) = attrs.find("href=\"#") {
+                        let after = &attrs[at + 7..];
+                        let Some(close) = after.find('"') else { break };
+                        let id = after[..close].trim();
+                        if !id.is_empty() && !out.iter().any(|known| known == id) {
+                            out.push(id.to_string());
+                        }
+                        attrs = &after[close..];
+                    }
+                    rest = &tag[end..];
                 }
-                rest = &tag[end..];
             }
         }
         let defined = |text: &str, id: &str| text.contains(&format!(" id=\"{id}\""));

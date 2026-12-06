@@ -3506,7 +3506,23 @@ impl<'a> Writer<'a> {
             && matches!(tag, "linearGradient" | "radialGradient")
             && !invalid_server
             && !self.gradient_has_effective_stops(node);
+        let cv_skipped = {
+            use style::values::specified::box_::{ContentVisibility, DisplayInside, DisplayOutside};
+            let hidden = node.flags.contains(crate::node::NodeFlags::CV_SKIPPED)
+                || (!node.flags.contains(crate::node::NodeFlags::CV_HIDDEN_FORCED)
+                    && node.primary_styles().is_some_and(|style| {
+                        style.get_box().slow_clone_content_visibility() == ContentVisibility::Hidden
+                    }));
+            hidden
+                && node.display_style().is_some_and(|display| {
+                    !display.is_contents()
+                        && !display.is_none()
+                        && ((is_svg && tag == "svg")
+                            || !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow))
+                })
+        };
         if (node.children.is_empty() && !empty_gradient)
+            || cv_skipped
             || foreign_object
             || unsized_foreign_object
             || disabled

@@ -1938,16 +1938,54 @@ impl TopLayer {
     }
 }
 
+fn validation_bubble_message(value: &str) -> Option<String> {
+    let encoded = value
+        .split_ascii_whitespace()
+        .find_map(|t| t.strip_prefix("validation-bubble="))?;
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 impl BaseDocument {
     /// pyro: element `id`'s state attribute is now `value` (`None`:
     /// removed). Keeps [`Self::top_layer_nodes`] in step: an element with a
     /// `top-layer=N` token is in the top layer at rank `N`.
     pub(crate) fn note_lp_state(&mut self, id: NodeId, value: Option<&str>) {
         let rank = value.and_then(top_layer_rank);
-        if self.top_layer.is_empty() && rank.is_none() {
-            return;
+        if !self.top_layer.is_empty() || rank.is_some() {
+            self.top_layer.set(id, rank);
         }
-        self.top_layer.set(id, rank);
+        if let Some(msg) = value.and_then(validation_bubble_message) {
+            self.validation_bubble = Some((id, msg));
+        } else if self.validation_bubble.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            self.validation_bubble = None;
+        }
+    }
+
+    /// pyro: the currently displayed form validation bubble anchor & message, if in document.
+    pub fn validation_bubble(&self) -> Option<(NodeId, &str)> {
+        let (id, msg) = self.validation_bubble.as_ref()?;
+        self.nodes
+            .get(*id)
+            .is_some_and(|n| n.flags.is_in_document())
+            .then_some((*id, msg.as_str()))
     }
 
     /// pyro: whether any element is in the top layer (one length

@@ -222,6 +222,15 @@ impl FilterGraph {
     }
 
     pub fn push_layer<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
+        self.push_layer_with(scene, transform, &mut crate::util::default_error_handler);
+    }
+
+    pub fn push_layer_with<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+        &self,
+        scene: &mut S,
+        transform: Affine,
+        error_handler: &mut F,
+    ) {
         #[cfg(feature = "image")]
         let _resources = crate::util::RasterScope::enter();
         scene.push_layer(
@@ -233,12 +242,21 @@ impl FilterGraph {
             Some(self.filter.clone()),
             None,
         );
-        self.push_images(scene, transform);
+        self.push_images_with(scene, transform, error_handler);
     }
 
     /// pyro: pushes the graph's `feImage` content sub-layers (`IMAGE_SOURCE`) inside an open
     /// filter or backdrop-filter layer.
     pub fn push_images<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
+        self.push_images_with(scene, transform, &mut crate::util::default_error_handler);
+    }
+
+    pub fn push_images_with<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+        &self,
+        scene: &mut S,
+        transform: Affine,
+        error_handler: &mut F,
+    ) {
         #[cfg(feature = "image")]
         let _resources = crate::util::RasterScope::enter();
         for (k, &index) in self.images.iter().enumerate() {
@@ -267,7 +285,7 @@ impl FilterGraph {
                 image.root(),
                 base,
                 transform,
-                &mut crate::util::default_error_handler,
+                error_handler,
                 &ctx,
             );
             scene.pop_layer();

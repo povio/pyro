@@ -135,14 +135,32 @@ fn check_one(page: &Rc<PageDom>, id: NodeId) -> Option<bool> {
     (!valid).then(|| !crate::input::fire_simple(page, id, "invalid", false, true))
 }
 
+/// Shows the validation bubble for invalid control/FACE `id`.
+fn report_invalid(page: &Rc<PageDom>, id: NodeId) {
+    crate::input::focus_element(page, id);
+    let msg = {
+        let dom = page.dom.borrow();
+        dom.face_validation_message(id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| message(page, id))
+    };
+    page.dom.borrow_mut().show_validation_bubble(id, msg);
+}
+
 /// `checkValidity()` / `reportValidity()`: fires `invalid` when invalid;
-/// reporting focuses the control unless the event was canceled.
+/// reporting focuses the control and shows a validation bubble unless the event
+/// was canceled.
 pub(crate) fn check(page: &Rc<PageDom>, id: NodeId, report: bool) -> bool {
     match check_one(page, id) {
-        None => true,
+        None => {
+            if report {
+                page.dom.borrow_mut().clear_validation_bubble();
+            }
+            true
+        }
         Some(handled) => {
             if report && !handled {
-                crate::input::focus_element(page, id);
+                report_invalid(page, id);
             }
             false
         }
@@ -151,7 +169,7 @@ pub(crate) fn check(page: &Rc<PageDom>, id: NodeId, report: bool) -> bool {
 
 /// Form-level check over its submittable controls; reporting (interactive
 /// validation) focuses the first invalid control whose `invalid` event was
-/// not canceled, as Chrome does.
+/// not canceled and shows its validation bubble, as Chrome does.
 pub(crate) fn check_form(page: &Rc<PageDom>, form: NodeId, report: bool) -> bool {
     let controls: Vec<NodeId> = {
         let dom = page.dom.borrow();
@@ -168,7 +186,9 @@ pub(crate) fn check_form(page: &Rc<PageDom>, form: NodeId, report: bool) -> bool
         }
     }
     if let Some(c) = first_unhandled.filter(|_| report) {
-        crate::input::focus_element(page, c);
+        report_invalid(page, c);
+    } else if ok && report {
+        page.dom.borrow_mut().clear_validation_bubble();
     }
     ok
 }

@@ -824,7 +824,7 @@ fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     backdrop_draw: Option<&(Affine, Rect, std::sync::Arc<anyrender::filters::Filter>, f32)>,
 ) {
     for graph in filters.iter().rev() {
-        graph.push_layer(scene, ts);
+        graph.push_layer_with(scene, ts, error_handler);
     }
     let clip = filters.first().filter(|graph| graph.bounded).map(|graph| graph.region).filter(|region| {
         let content = g.stroke_bounding_box();

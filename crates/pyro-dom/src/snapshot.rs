@@ -1556,6 +1556,15 @@ impl Dom {
             }
             out.push_str(if contained { "view-transition-scope view-transition-contain" } else { "view-transition-scope" });
         }
+        fn push_percent_encoded(out: &mut String, s: &str) {
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                    out.push(b as char);
+                } else {
+                    let _ = std::fmt::Write::write_fmt(out, format_args!("%{b:02X}"));
+                }
+            }
+        }
         if let Some(types) = vt_active {
             if !out.is_empty() {
                 out.push(' ');
@@ -1567,13 +1576,7 @@ impl Dom {
                 if k != 0 {
                     out.push(',');
                 }
-                for b in ty.bytes() {
-                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-                        out.push(b as char);
-                    } else {
-                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
-                    }
-                }
+                push_percent_encoded(&mut out, ty);
             }
         }
         // The top layer's paint order: renderers paint these elements above
@@ -1583,6 +1586,15 @@ impl Dom {
                 out.push(' ');
             }
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("top-layer={rank}"));
+        }
+        if let Some((_, anchor, msg)) = &self.validation_bubble {
+            if *anchor == self.id_of(n) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str("validation-bubble=");
+                push_percent_encoded(&mut out, msg);
+            }
         }
         (!out.is_empty()).then_some(out)
     }
