@@ -1715,9 +1715,15 @@ title {
     display: none;
 }
 
-/* pyro: `area` is `display: inline` (0x0 void element unless styled or given pseudo-elements;
- * WPT html/semantics/interestfor `interestfor-pseudo-element-appearance`). */
+/* pyro: as Chromium's UA sheet, `area` is hidden like the elements above, without
+ * `!important` (Gecko's), so a page can show it (`area { display: block }`).
+ * An `<area interestfor>` invoker stays inline so its pseudo-elements render
+ * (WPT html/semantics/interestfor `interestfor-pseudo-element-appearance`). */
 area {
+    display: none;
+}
+
+area[interestfor] {
     display: inline;
 }
 
