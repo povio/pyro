@@ -56,16 +56,6 @@ pub struct MirrorStats {
     pub pages: u32,
 }
 
-struct Entry {
-    id: NodeId,
-    /// Element name; `None` for text.
-    name: Option<QualName>,
-    parent: Option<u64>,
-    /// Whether this element currently has any engine-reserved / state attributes
-    /// stored outside `el.attrs.inner` (so diffing must consult `el.attrs.wire`).
-    has_reserved: bool,
-}
-
 /// Reusable scratch buffers kept on [`Mirror`] across `apply` diffs so
 /// incremental diffs do not allocate fresh hash maps and sets every frame.
 #[derive(Default)]
@@ -113,14 +103,16 @@ pub(crate) struct Mirror {
     pub(crate) viewport: crate::ViewportKey,
     pub(crate) sheets: HashMap<String, String>,
     tree: Option<Arc<Tree>>,
-    nodes: FxHashMap<u64, Entry>,
     /// The key of each mirrored Blitz node, by the node id's slot (with the
-    /// whole id, which a reused slot does not match): `nodes` reversed,
-    /// maintained wherever an entry is added or removed.
+    /// whole id, which a reused slot does not match), maintained wherever a
+    /// node is added or removed.
     keys: Vec<(NodeId, u64)>,
     /// Dense O(1) forward map for regular DOM keys (`(key >> 59) == 0`),
     /// indexed by `key as u32 as usize`, storing `(key_gen, blitz_node_id)`.
     dom_slots: Vec<(u32, NodeId)>,
+    /// Sparse fallback forward map ONLY for synthetic non-DOM keys (`(key >> 59) != 0`)
+    /// or keys whose slot index exceeds `MAX_DENSE_DOM_SLOT` (usually 0 entries).
+    extra_nodes: FxHashMap<u64, NodeId>,
     /// Per-page geometry caches (boxes, transforms, inline fragments), stored
     /// directly on the mirror so queries do one page lookup instead of two.
     pub(crate) geometry: crate::geometry::Geometry,
@@ -222,10 +214,12 @@ fn create(m: &mut DocumentMutator<'_>, kind: &TreeKind) -> NodeId {
     }
 }
 
-fn name_of(kind: &TreeKind) -> Option<QualName> {
+#[inline]
+fn same_kind(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool {
+    let Some(node) = doc.get_node(id) else { return false };
     match kind {
-        TreeKind::Element { name, .. } => Some(name.clone()),
-        TreeKind::Text(_) => None,
+        TreeKind::Text(_) => node.text_data().is_some(),
+        TreeKind::Element { name, .. } => node.element_data().is_some_and(|el| el.name == *name),
     }
 }
 
@@ -240,13 +234,6 @@ fn is_reserved_attr(nonce: &str, name: &QualName) -> bool {
             .strip_prefix(blitz_dom::PYRO_STATE_NS)
             .and_then(|rest| rest.strip_prefix(':'))
             == Some(nonce)
-    }
-}
-
-fn kind_has_reserved(nonce: &str, kind: &TreeKind) -> bool {
-    match kind {
-        TreeKind::Element { attrs, .. } => attrs.iter().any(|(a, _)| is_reserved_attr(nonce, a)),
-        TreeKind::Text(_) => false,
     }
 }
 
@@ -267,16 +254,21 @@ fn children_of_into(tree: &Tree, kids: &mut FxHashMap<u64, Vec<u64>>) -> Vec<u64
 }
 
 #[inline]
-fn lookup_dom_slot(dom_slots: &[(u32, NodeId)], nodes: &FxHashMap<u64, Entry>, key: u64) -> Option<NodeId> {
+fn lookup_node(dom_slots: &[(u32, NodeId)], extra_nodes: &FxHashMap<u64, NodeId>, key: u64) -> Option<NodeId> {
     if (key >> 59) == 0 {
         let idx = key as u32 as usize;
         if let Some(&(gen, id)) = dom_slots.get(idx) {
             if id != NodeId::default() && gen == (key >> 32) as u32 {
                 return Some(id);
             }
+            return None;
         }
+        if !extra_nodes.is_empty() {
+            return extra_nodes.get(&key).copied();
+        }
+        return None;
     }
-    nodes.get(&key).map(|e| e.id)
+    extra_nodes.get(&key).copied()
 }
 
 #[inline]
@@ -314,39 +306,25 @@ impl Mirror {
         }
         let root = doc.root_node().id;
         let top: Vec<u64> = tree.nodes.iter().filter(|n| n.parent == TOP).map(|n| n.key).collect();
-        let mut nodes: FxHashMap<u64, Entry> =
-            FxHashMap::with_capacity_and_hasher(tree.nodes.len(), Default::default());
         let mut keys = Vec::new();
         let mut dom_slots = Vec::new();
-        let nonce = doc.snapshot_nonce().to_owned();
+        let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
         {
             let mut m = doc.mutate();
             let mut ids = Vec::with_capacity(tree.nodes.len());
             let mut top_ids: Vec<NodeId> = Vec::new();
             let mut child_ids: Vec<Vec<NodeId>> = vec![Vec::new(); tree.nodes.len()];
             for n in &tree.nodes {
-                let id = create(&mut m, &n.kind);
-                ids.push(id);
-                let parent_key = match n.parent {
-                    TOP => {
-                        top_ids.push(id);
-                        None
-                    }
-                    p => {
-                        child_ids[p as usize].push(id);
-                        Some(tree.nodes[p as usize].key)
-                    }
-                };
-                let entry = Entry {
-                    id,
-                    name: name_of(&n.kind),
-                    parent: parent_key,
-                    has_reserved: kind_has_reserved(&nonce, &n.kind),
-                };
-                if nodes.insert(n.key, entry).is_some() {
+                if lookup_node(&dom_slots, &extra_nodes, n.key).is_some() {
                     return Err(Rebuild::Malformed);
                 }
-                set_key(&mut keys, &mut dom_slots, id, Some(n.key));
+                let id = create(&mut m, &n.kind);
+                ids.push(id);
+                match n.parent {
+                    TOP => top_ids.push(id),
+                    p => child_ids[p as usize].push(id),
+                }
+                set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(n.key));
             }
             if !top_ids.is_empty() {
                 m.append_children(root, &top_ids);
@@ -367,9 +345,9 @@ impl Mirror {
             viewport,
             sheets,
             tree: Some(tree),
-            nodes,
             keys,
             dom_slots,
+            extra_nodes,
             geometry: Default::default(),
             live_fb_meta: None,
             last_fast_style_only_safe: false,
@@ -410,30 +388,35 @@ impl Mirror {
             doc.set_incremental_layout(false);
         }
         let root = doc.root_node().id;
-        let mut nodes: FxHashMap<u64, Entry> = FxHashMap::default();
         let mut keys = Vec::new();
         let mut dom_slots = Vec::new();
+        let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
         let mut top = Vec::new();
-        let nonce = doc.snapshot_nonce().to_owned();
         let mut malformed = false;
         {
             let mut m = doc.mutate();
             let mut ids: Vec<NodeId> = Vec::new();
-            let mut node_keys: Vec<u64> = Vec::new();
             let mut top_ids: Vec<NodeId> = Vec::new();
             let mut child_ids: Vec<Vec<NodeId>> = Vec::new();
             let visited_sheets = visit_fn(&mut |vn| {
                 if malformed {
                     return;
                 }
-                let (key, parent, id, name, has_reserved) = match vn {
+                let (key, parent, id) = match vn {
                     VisitNode::Text { key, parent, text } => {
+                        if lookup_node(&dom_slots, &extra_nodes, key).is_some() {
+                            malformed = true;
+                            return;
+                        }
                         let id = m.create_text_node(text);
-                        (key, parent, id, None, false)
+                        (key, parent, id)
                     }
                     VisitNode::Element { key, parent, name, attrs } => {
+                        if lookup_node(&dom_slots, &extra_nodes, key).is_some() {
+                            malformed = true;
+                            return;
+                        }
                         note_sprite_parts(name, attrs.iter().map(|a| (&*a.name, &*a.value)));
-                        let has_reserved = attrs.iter().any(|a| is_reserved_attr(&nonce, &a.name));
                         let blitz_attrs = attrs
                             .iter()
                             .map(|a| Attribute {
@@ -442,30 +425,21 @@ impl Mirror {
                             })
                             .collect();
                         let id = m.create_element(name.clone(), blitz_attrs);
-                        (key, parent, id, Some(name.clone()), has_reserved)
+                        (key, parent, id)
                     }
                 };
                 ids.push(id);
-                node_keys.push(key);
                 child_ids.push(Vec::new());
-                let parent_key = match parent {
+                match parent {
                     TOP => {
                         top.push(key);
                         top_ids.push(id);
-                        None
                     }
                     p => {
-                        let pi = p as usize;
-                        child_ids[pi].push(id);
-                        Some(node_keys[pi])
+                        child_ids[p as usize].push(id);
                     }
-                };
-                let entry = Entry { id, name, parent: parent_key, has_reserved };
-                if nodes.insert(key, entry).is_some() {
-                    malformed = true;
-                    return;
                 }
-                set_key(&mut keys, &mut dom_slots, id, Some(key));
+                set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(key));
             });
             if malformed {
                 return Err(Rebuild::Malformed);
@@ -493,9 +467,9 @@ impl Mirror {
             viewport,
             sheets,
             tree: None,
-            nodes,
             keys,
             dom_slots,
+            extra_nodes,
             geometry: Default::default(),
             live_fb_meta: None,
             last_fast_style_only_safe: false,
@@ -710,7 +684,7 @@ impl Mirror {
 
     #[inline]
     pub(crate) fn node(&self, key: u64) -> Option<NodeId> {
-        if let Some(id) = lookup_dom_slot(&self.dom_slots, &self.nodes, key) {
+        if let Some(id) = lookup_node(&self.dom_slots, &self.extra_nodes, key) {
             return Some(id);
         }
         if (key >> 59) == 0 {
@@ -813,13 +787,20 @@ impl Mirror {
         }
     }
 
-    /// Checks `keys` against `nodes` (debug builds).
+    /// Checks `keys` against `dom_slots` / `extra_nodes` (debug builds).
     fn debug_check_keys(&self) {
         if cfg!(debug_assertions) {
             let mapped = self.keys.iter().filter(|(id, _)| *id != NodeId::default()).count();
-            debug_assert_eq!(mapped, self.nodes.len(), "every mirrored node has its key");
-            for (k, e) in &self.nodes {
-                debug_assert_eq!(self.key_of(e.id), Some(*k), "node {:?} maps to its key", e.id);
+            let dom_count = self.dom_slots.iter().filter(|&&(_, id)| id != NodeId::default()).count();
+            debug_assert_eq!(mapped, dom_count + self.extra_nodes.len(), "every mirrored node has its key");
+            for &(id, key) in &self.keys {
+                if id != NodeId::default() {
+                    debug_assert_eq!(
+                        lookup_node(&self.dom_slots, &self.extra_nodes, key),
+                        Some(id),
+                        "key {key:#x} maps to node {id:?}"
+                    );
+                }
             }
         }
     }
@@ -837,8 +818,7 @@ impl Mirror {
             return Ok(0);
         }
         let new = &tree.nodes;
-        let Mirror { doc, nodes, keys, dom_slots, top: old_top, scratch, .. } = self;
-        let nonce = doc.snapshot_nonce().to_owned();
+        let Mirror { doc, keys, dom_slots, extra_nodes, top: old_top, scratch, .. } = self;
 
         scratch.index.clear();
         scratch.index.reserve(new.len().saturating_sub(scratch.index.capacity()));
@@ -850,14 +830,19 @@ impl Mirror {
         let top = children_of_into(tree, &mut scratch.kids);
 
         // Gone, or now a node of another kind under the same key.
+        let mut old_len = 0usize;
         scratch.removed.clear();
-        for (key, e) in nodes.iter() {
-            let gone = match scratch.index.get(key) {
+        for &(id, key) in keys.iter() {
+            if id == NodeId::default() {
+                continue;
+            }
+            old_len += 1;
+            let gone = match scratch.index.get(&key) {
                 None => true,
-                Some(&i) => e.name != name_of(&new[i].kind),
+                Some(&i) => !same_kind(doc, id, &new[i].kind),
             };
             if gone {
-                scratch.removed.insert(*key);
+                scratch.removed.insert(key);
             }
         }
         // Elements blitz-dom sets up once, when it builds their box, are
@@ -869,12 +854,12 @@ impl Mirror {
         scratch.content_dirty.clear();
         scratch.content_dirty.resize(new.len(), false);
         for (i, n) in new.iter().enumerate() {
-            let (content_dirty, children_dirty) = match nodes.get(&n.key) {
+            let (content_dirty, children_dirty) = match lookup_node(dom_slots, extra_nodes, n.key) {
                 None => (true, true),
-                Some(e) => {
-                    let cd = differs(doc, e.id, &n.kind, e.has_reserved);
+                Some(id) => {
+                    let cd = differs(doc, id, &n.kind);
                     scratch.content_dirty[i] = cd;
-                    (cd, !children_match(doc, keys, e.id, scratch.kids.get(&n.key).unwrap_or(&empty)))
+                    (cd, !children_match(doc, keys, id, scratch.kids.get(&n.key).unwrap_or(&empty)))
                 }
             };
             if !(content_dirty || children_dirty) {
@@ -896,23 +881,27 @@ impl Mirror {
                 if name.local == blitz_dom::local_name!("input") {
                     let is_type = |a: &QualName| a.local == blitz_dom::local_name!("type");
                     let now = attrs.iter().find(|(a, _)| is_type(a)).map(|(_, v)| v.to_ascii_lowercase());
-                    let before = nodes.get(&n.key).and_then(|e| doc.get_node(e.id)).and_then(|node| {
-                        let el = node.element_data()?;
-                        el.attrs.iter().find(|a| is_type(&a.name)).map(|a| a.value.to_ascii_lowercase())
-                    });
+                    let before = lookup_node(dom_slots, extra_nodes, n.key)
+                        .and_then(|id| doc.get_node(id))
+                        .and_then(|node| {
+                            let el = node.element_data()?;
+                            el.attrs.iter().find(|a| is_type(&a.name)).map(|a| a.value.to_ascii_lowercase())
+                        });
                     if now != before {
                         outer = Some(n.key);
                     }
                 }
             }
-            if let Some(key) = outer.filter(|k| nodes.contains_key(k)) {
+            if let Some(key) = outer.filter(|&k| lookup_node(dom_slots, extra_nodes, k).is_some()) {
                 scratch.replace.insert(key);
             }
         }
         scratch.removed.extend(scratch.replace.iter().copied());
-        let created_count =
-            new.iter().filter(|n| !nodes.contains_key(&n.key) || scratch.removed.contains(&n.key)).count();
-        if (scratch.removed.len() + created_count) * 2 > new.len().max(nodes.len()) {
+        let created_count = new
+            .iter()
+            .filter(|n| lookup_node(dom_slots, extra_nodes, n.key).is_none() || scratch.removed.contains(&n.key))
+            .count();
+        if (scratch.removed.len() + created_count) * 2 > new.len().max(old_len) {
             return Err(Rebuild::Changes);
         }
 
@@ -922,13 +911,16 @@ impl Mirror {
         // 1. Drop removed subtrees, keeping the nodes in them that survive
         // (moved elsewhere): they are detached first and placed below.
         for key in &scratch.removed {
-            let parent_removed = nodes[key].parent.is_some_and(|p| scratch.removed.contains(&p));
+            let Some(id) = lookup_node(dom_slots, extra_nodes, *key) else { continue };
+            let Some(node) = m.doc.get_node(id) else { continue };
+            let parent_removed = node
+                .parent
+                .and_then(|pid| key_of_in(keys, pid))
+                .is_some_and(|p| scratch.removed.contains(&p));
             if parent_removed {
                 continue;
             }
-            let id = nodes[key].id;
-            let mut stack: Vec<NodeId> =
-                m.doc.get_node(id).map(|n| n.children.iter().copied().collect()).unwrap_or_default();
+            let mut stack: Vec<NodeId> = node.children.iter().copied().collect();
             while let Some(cid) = stack.pop() {
                 if let Some(ckey) = key_of_in(keys, cid) {
                     if scratch.removed.contains(&ckey) {
@@ -944,29 +936,24 @@ impl Mirror {
             mutations += 1;
         }
         for key in &scratch.removed {
-            if let Some(e) = nodes.remove(key) {
-                set_key(keys, dom_slots, e.id, None);
+            if let Some(id) = lookup_node(dom_slots, extra_nodes, *key) {
+                set_key(keys, dom_slots, extra_nodes, id, None);
             }
         }
 
         // 2. Create new nodes (detached; placed below), update changed ones.
         scratch.created.clear();
         for (i, n) in new.iter().enumerate() {
-            match nodes.get_mut(&n.key) {
+            match lookup_node(dom_slots, extra_nodes, n.key) {
                 None => {
                     scratch.created.insert(n.key);
                     let id = create(&mut m, &n.kind);
-                    let has_reserved = kind_has_reserved(&nonce, &n.kind);
-                    nodes.insert(
-                        n.key,
-                        Entry { id, name: name_of(&n.kind), parent: None, has_reserved },
-                    );
-                    set_key(keys, dom_slots, id, Some(n.key));
+                    set_key(keys, dom_slots, extra_nodes, id, Some(n.key));
                     mutations += 1;
                 }
-                Some(e) => {
+                Some(id) => {
                     if scratch.content_dirty[i] {
-                        update_known_dirty(&mut m, e.id, &n.kind, &mut e.has_reserved);
+                        update_known_dirty(&mut m, id, &n.kind);
                         mutations += 1;
                     }
                 }
@@ -979,19 +966,15 @@ impl Mirror {
         // A replaced node keeps its key: its parent's key list looks the same.
         let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
         if *old_top != top || renewed(&top) {
-            mutations += reorder(&mut m, root, &top, dom_slots, nodes);
+            mutations += reorder(&mut m, root, &top, dom_slots, extra_nodes);
             *old_top = top.clone();
         }
         for n in new {
             let want = scratch.kids.get(&n.key).unwrap_or(&empty);
-            let id = lookup_dom_slot(dom_slots, nodes, n.key).expect("entry");
+            let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
             if !children_match(m.doc, keys, id, want) || renewed(want) {
-                mutations += reorder(&mut m, id, want, dom_slots, nodes);
+                mutations += reorder(&mut m, id, want, dom_slots, extra_nodes);
             }
-        }
-        for n in new {
-            let parent = (n.parent != TOP).then(|| new[n.parent as usize].key);
-            nodes.get_mut(&n.key).expect("entry").parent = parent;
         }
 
         // 4. Linked sheets whose text changed: setting `href` again reloads
@@ -1011,7 +994,7 @@ impl Mirror {
                         let url = attrs.iter().find(|(a, _)| a.local == href.local).map(|(_, v)| v);
                         if let (Some(sheet), Some(url)) = (sheet, url) {
                             if changed_sheets.contains(sheet) {
-                                let id = lookup_dom_slot(dom_slots, nodes, n.key).expect("entry");
+                                let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
                                 m.set_attribute(id, href.clone(), url);
                                 mutations += 1;
                             }
@@ -1045,40 +1028,27 @@ impl Mirror {
         for change in changes {
             match *change {
                 FastDomChange::Text { key, .. } => {
-                    let id = self.node(key).ok_or(Rebuild::Changes)?;
+                    let id = lookup_node(&self.dom_slots, &self.extra_nodes, key).ok_or(Rebuild::Changes)?;
                     if !self.doc.get_node(id).is_some_and(|n| n.text_data().is_some()) {
                         return Err(Rebuild::Changes);
                     }
                 }
                 FastDomChange::PlainElementAttrs { key, attrs, .. } => {
-                    let id = self.node(key).ok_or(Rebuild::Changes)?;
-                    let e = self.nodes.get(&key).ok_or(Rebuild::Changes)?;
-                    if e.has_reserved {
+                    let id = lookup_node(&self.dom_slots, &self.extra_nodes, key).ok_or(Rebuild::Changes)?;
+                    let el = self.doc.get_node(id).and_then(|n| n.element_data()).ok_or(Rebuild::Changes)?;
+                    if !el.attrs.reserved_slice().is_empty() {
                         return Err(Rebuild::Changes);
                     }
                     let nonce = self.doc.snapshot_nonce();
                     if attrs.iter().any(|a| is_reserved_attr(nonce, &a.name)) {
                         return Err(Rebuild::Changes);
                     }
-                    if !self.doc.get_node(id).is_some_and(|n| n.element_data().is_some()) {
-                        return Err(Rebuild::Changes);
-                    }
                 }
             }
         }
         let mut mutations = 0u32;
-        let Mirror { doc, dom_slots, nodes, .. } = self;
-        let lookup = |key: u64| -> NodeId {
-            let idx = key as u32 as usize;
-            if (key >> 59) == 0 {
-                if let Some(&(gen, id)) = dom_slots.get(idx) {
-                    if id != NodeId::default() && gen == (key >> 32) as u32 {
-                        return id;
-                    }
-                }
-            }
-            nodes[&key].id
-        };
+        let Mirror { doc, dom_slots, extra_nodes, .. } = self;
+        let lookup = |key: u64| -> NodeId { lookup_node(dom_slots, extra_nodes, key).expect("validated node") };
         let mut m = doc.mutate();
         for change in changes {
             match *change {
@@ -1139,19 +1109,19 @@ impl Mirror {
         for op in ops {
             match op {
                 DeltaOp::Node { key, kind } => {
-                    let e = self.nodes.get(key).ok_or(Rebuild::Changes)?;
-                    if e.name != name_of(kind) || self.needs_replacing(e.id, kind) {
+                    let id = lookup_node(&self.dom_slots, &self.extra_nodes, *key).ok_or(Rebuild::Changes)?;
+                    if !same_kind(&self.doc, id, kind) || self.needs_replacing(id, kind) {
                         return Err(Rebuild::Changes);
                     }
                 }
                 DeltaOp::Children { parent, nodes, kids } => {
-                    if parent.is_some_and(|p| !self.nodes.contains_key(&p)) {
+                    if parent.is_some_and(|p| lookup_node(&self.dom_slots, &self.extra_nodes, p).is_none()) {
                         return Err(Rebuild::Changes);
                     }
                     // Every kid is a node already mirrored or created by
                     // this op or an earlier one.
                     created.extend(nodes.iter().map(|n| n.key));
-                    if kids.iter().any(|k| !self.nodes.contains_key(k) && !created.contains(k)) {
+                    if kids.iter().any(|k| lookup_node(&self.dom_slots, &self.extra_nodes, *k).is_none() && !created.contains(k)) {
                         if std::env::var_os("PYRO_MIRRORDBG").is_some() {
                             eprintln!(
                                 "mirror-profile unknown kid parent={parent:x?} kids={} new={}",
@@ -1162,8 +1132,8 @@ impl Mirror {
                         return Err(Rebuild::Changes);
                     }
                     for n in nodes {
-                        if let Some(e) = self.nodes.get(&n.key) {
-                            if e.name != name_of(&n.kind) || self.needs_replacing(e.id, &n.kind) {
+                        if let Some(id) = lookup_node(&self.dom_slots, &self.extra_nodes, n.key) {
+                            if !same_kind(&self.doc, id, &n.kind) || self.needs_replacing(id, &n.kind) {
                                 return Err(Rebuild::Changes);
                             }
                         }
@@ -1172,36 +1142,25 @@ impl Mirror {
             }
         }
         let mut mutations = 0u32;
-        let nonce = self.doc.snapshot_nonce().to_owned();
-        let Mirror { doc, nodes, keys, dom_slots, top, .. } = self;
+        let Mirror { doc, keys, dom_slots, extra_nodes, top, .. } = self;
         let mut m = doc.mutate();
         let mut dropped: Vec<(u64, Option<u64>)> = Vec::new();
         for op in ops {
             match op {
                 DeltaOp::Node { key, kind } => {
-                    let e = nodes.get_mut(key).expect("entry");
-                    mutations += update(&mut m, e.id, kind, &mut e.has_reserved) as u32;
+                    let id = lookup_node(dom_slots, extra_nodes, *key).expect("entry");
+                    mutations += update(&mut m, id, kind) as u32;
                 }
                 DeltaOp::Children { parent, kids, nodes: sub } => {
                     // The inserted subtrees: new nodes created, moved ones updated.
                     for n in sub {
-                        match nodes.get_mut(&n.key) {
+                        match lookup_node(dom_slots, extra_nodes, n.key) {
                             None => {
                                 let id = create(&mut m, &n.kind);
-                                let has_reserved = kind_has_reserved(&nonce, &n.kind);
-                                nodes.insert(
-                                    n.key,
-                                    Entry {
-                                        id,
-                                        name: name_of(&n.kind),
-                                        parent: None,
-                                        has_reserved,
-                                    },
-                                );
-                                set_key(keys, dom_slots, id, Some(n.key));
+                                set_key(keys, dom_slots, extra_nodes, id, Some(n.key));
                                 mutations += 1;
                             }
-                            Some(e) => mutations += update(&mut m, e.id, &n.kind, &mut e.has_reserved) as u32,
+                            Some(id) => mutations += update(&mut m, id, &n.kind) as u32,
                         }
                     }
                     let mut kids_of: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
@@ -1210,24 +1169,23 @@ impl Mirror {
                         if let Some(p) = p {
                             kids_of.entry(p).or_default().push(n.key);
                         }
-                        nodes.get_mut(&n.key).expect("entry").parent = p.or(*parent);
                     }
                     for n in sub {
                         let want = kids_of.remove(&n.key).unwrap_or_default();
-                        let id = lookup_dom_slot(dom_slots, nodes, n.key).expect("entry");
+                        let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
                         let old_kids: Vec<u64> =
                             m.child_ids(id).iter().filter_map(|&cid| key_of_in(keys, cid)).collect();
                         for old in missing_from(&old_kids, &want) {
                             dropped.push((old, Some(n.key)));
                         }
                         if old_kids != want || !want.is_empty() {
-                            mutations += reorder(&mut m, id, &want, dom_slots, nodes);
+                            mutations += reorder(&mut m, id, &want, dom_slots, extra_nodes);
                         }
                     }
                     // The parent's own list.
                     let pid = match parent {
                         Some(p) => {
-                            let pid = lookup_dom_slot(dom_slots, nodes, *p).expect("entry");
+                            let pid = lookup_node(dom_slots, extra_nodes, *p).expect("entry");
                             let old_kids: Vec<u64> =
                                 m.child_ids(pid).iter().filter_map(|&cid| key_of_in(keys, cid)).collect();
                             for k in missing_from(&old_kids, kids) {
@@ -1242,31 +1200,18 @@ impl Mirror {
                             m.doc.root_node().id
                         }
                     };
-                    mutations += reorder(&mut m, pid, kids, dom_slots, nodes);
+                    mutations += reorder(&mut m, pid, kids, dom_slots, extra_nodes);
                     if parent.is_none() {
                         top.clone_from(kids);
-                    }
-                    for k in kids {
-                        nodes.get_mut(k).expect("entry").parent = *parent;
                     }
                 }
             }
         }
         // Children dropped from a list and not placed in another: removed
         // with their subtrees.
-        for (key, from) in dropped {
-            let Some(e) = nodes.get(&key) else { continue };
-            if e.parent != from {
-                continue;
-            }
-            let e_id = e.id;
-            let on_list = |p: &Option<u64>| match p {
-                Some(p) => lookup_dom_slot(dom_slots, nodes, *p)
-                    .and_then(|pid| m.doc.get_node(pid))
-                    .is_some_and(|pn| pn.children.contains(&e_id)),
-                None => top.contains(&key),
-            };
-            if on_list(&e.parent) {
+        for (key, _from) in dropped {
+            let Some(e_id) = lookup_node(dom_slots, extra_nodes, key) else { continue };
+            if m.doc.get_node(e_id).is_some_and(|n| n.parent.is_some()) || top.contains(&key) {
                 continue;
             }
             // Collect the subtree to drop while the nodes are still in `m.doc`.
@@ -1277,11 +1222,11 @@ impl Mirror {
             while i < to_drop.len() {
                 let k = to_drop[i];
                 i += 1;
-                if let Some(e) = nodes.get(&k) {
-                    if let Some(node) = m.doc.get_node(e.id) {
+                if let Some(id) = lookup_node(dom_slots, extra_nodes, k) {
+                    if let Some(node) = m.doc.get_node(id) {
                         for &cid in &node.children {
                             if let Some(child_key) = key_of_in(keys, cid) {
-                                if nodes.get(&child_key).is_some_and(|entry| entry.parent == Some(k)) {
+                                if m.doc.get_node(cid).is_some_and(|cn| cn.parent == Some(id)) {
                                     to_drop.push(child_key);
                                 }
                             }
@@ -1292,8 +1237,8 @@ impl Mirror {
             m.remove_and_drop_node(e_id);
             mutations += 1;
             for k in to_drop {
-                if let Some(e) = nodes.remove(&k) {
-                    set_key(keys, dom_slots, e.id, None);
+                if let Some(id) = lookup_node(dom_slots, extra_nodes, k) {
+                    set_key(keys, dom_slots, extra_nodes, id, None);
                 }
             }
         }
@@ -1357,8 +1302,14 @@ fn missing_from(old: &[u64], new: &[u64]) -> Vec<u64> {
 /// Max `dom_slots` index for O(1) dense lookup (guards against arbitrary synthetic/test keys).
 const MAX_DENSE_DOM_SLOT: usize = 4_000_000;
 
-/// Records `key` (or none) as the key of Blitz node `id`, keeping `dom_slots` in sync.
-fn set_key(keys: &mut Vec<(NodeId, u64)>, dom_slots: &mut Vec<(u32, NodeId)>, id: NodeId, key: Option<u64>) {
+/// Records `key` (or none) as the key of Blitz node `id`, keeping `dom_slots` and `extra_nodes` in sync.
+fn set_key(
+    keys: &mut Vec<(NodeId, u64)>,
+    dom_slots: &mut Vec<(u32, NodeId)>,
+    extra_nodes: &mut FxHashMap<u64, NodeId>,
+    id: NodeId,
+    key: Option<u64>,
+) {
     let slot = id.as_u64() as u32 as usize;
     match key {
         Some(key) => {
@@ -1373,8 +1324,10 @@ fn set_key(keys: &mut Vec<(NodeId, u64)>, dom_slots: &mut Vec<(u32, NodeId)>, id
                         dom_slots.resize(idx + 1, (0, NodeId::default()));
                     }
                     dom_slots[idx] = ((key >> 32) as u32, id);
+                    return;
                 }
             }
+            extra_nodes.insert(key, id);
         }
         None => {
             if let Some(&(at, old_key)) = keys.get(slot) {
@@ -1382,12 +1335,16 @@ fn set_key(keys: &mut Vec<(NodeId, u64)>, dom_slots: &mut Vec<(u32, NodeId)>, id
                     keys[slot] = (NodeId::default(), 0);
                     if (old_key >> 59) == 0 {
                         let idx = old_key as u32 as usize;
-                        if let Some(entry) = dom_slots.get_mut(idx) {
-                            if entry.1 == id {
-                                *entry = (0, NodeId::default());
+                        if idx < MAX_DENSE_DOM_SLOT {
+                            if let Some(entry) = dom_slots.get_mut(idx) {
+                                if entry.1 == id {
+                                    *entry = (0, NodeId::default());
+                                }
                             }
+                            return;
                         }
                     }
+                    extra_nodes.remove(&old_key);
                 }
             }
         }
@@ -1397,7 +1354,7 @@ fn set_key(keys: &mut Vec<(NodeId, u64)>, dom_slots: &mut Vec<(u32, NodeId)>, id
 /// Whether Blitz node `id` differs from `kind`: its text, or its attributes
 /// (one not wanted, or a wanted name and value missing), as [`update`]
 /// brings them over. A node of the other kind differs.
-fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind, has_reserved: bool) -> bool {
+fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool {
     let Some(node) = doc.get_node(id) else { return true };
     match kind {
         TreeKind::Text(t) => node.text_data().is_none_or(|text| text.content != *t),
@@ -1405,6 +1362,7 @@ fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind, has_reserved: bool) 
             None => true,
             Some(el) => {
                 let nonce = doc.snapshot_nonce();
+                let has_reserved = !el.attrs.reserved_slice().is_empty();
                 if !has_reserved && !attrs.iter().any(|(n, _)| is_reserved_attr(nonce, n)) {
                     let have = el.attrs.as_slice();
                     // Fast path: identical length and order (99%+ of unchanged elements).
@@ -1428,17 +1386,17 @@ fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind, has_reserved: bool) 
 
 /// Brings an existing node to `kind` (same element name or both text),
 /// comparing against what Blitz holds now. Returns whether it changed it.
-fn update(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, has_reserved: &mut bool) -> bool {
-    if !differs(m.doc, id, kind, *has_reserved) {
+fn update(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind) -> bool {
+    if !differs(m.doc, id, kind) {
         return false;
     }
-    update_known_dirty(m, id, kind, has_reserved);
+    update_known_dirty(m, id, kind);
     true
 }
 
 /// Applies `kind` to an existing node that [`differs`] already determined has
 /// changed, without running `differs` a second time.
-fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, has_reserved: &mut bool) {
+fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind) {
     note_sprite(kind);
     match kind {
         TreeKind::Text(t) => m.set_node_text(id, t),
@@ -1446,8 +1404,9 @@ fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, 
             let nonce = m.doc.snapshot_nonce().to_owned();
             let incoming_reserved = attrs.iter().any(|(n, _)| is_reserved_attr(&nonce, n));
             let el = m.doc.get_node(id).and_then(|n| n.element_data());
+            let has_reserved = el.is_some_and(|e| !e.attrs.reserved_slice().is_empty());
             let has_checkbox = el.is_some_and(|e| e.checkbox_input_checked().is_some());
-            if !*has_reserved && !incoming_reserved {
+            if !has_reserved && !incoming_reserved {
                 // Zero-clone diff against `el.attrs.as_slice()`: only collect the
                 // attribute names to clear and indices of `attrs` to set.
                 let (to_clear, to_set): (Vec<QualName>, Vec<usize>) = match el {
@@ -1505,7 +1464,6 @@ fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, 
                         m.set_attribute(id, name.clone(), value);
                     }
                 }
-                *has_reserved = incoming_reserved;
             }
         }
     }
@@ -1525,9 +1483,9 @@ fn reorder(
     parent: NodeId,
     want: &[u64],
     dom_slots: &[(u32, NodeId)],
-    nodes: &FxHashMap<u64, Entry>,
+    extra_nodes: &FxHashMap<u64, NodeId>,
 ) -> u32 {
-    let want: Vec<NodeId> = want.iter().map(|&k| lookup_dom_slot(dom_slots, nodes, k).expect("entry")).collect();
+    let want: Vec<NodeId> = want.iter().map(|&k| lookup_node(dom_slots, extra_nodes, k).expect("entry")).collect();
     let have = m.child_ids(parent);
     if have == want {
         return 0;
@@ -1651,10 +1609,10 @@ mod reorder_tests {
             let mut m = doc.mutate();
             let parent = m.create_element(blitz_dom::qual_name!("div"), vec![]);
             m.append_children(root, &[parent]);
-            let mut nodes: FxHashMap<u64, Entry> = FxHashMap::default();
+            let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
             let mut entry = |m: &mut DocumentMutator<'_>, key: u64| {
                 let id = m.create_element(blitz_dom::qual_name!("span"), vec![]);
-                nodes.insert(key, Entry { id, name: None, parent: None, has_reserved: false });
+                extra_nodes.insert(key, id);
                 id
             };
             // Children 0..5 and 9 (dropped); 7 is new.
@@ -1663,8 +1621,8 @@ mod reorder_tests {
             entry(&mut m, 7);
             let mut want: Vec<u64> = perm.iter().map(|&k| k as u64).collect();
             want.insert(2, 7);
-            let ops = reorder(&mut m, parent, &want, &[], &nodes);
-            let ids: Vec<NodeId> = want.iter().map(|k| nodes[k].id).collect();
+            let ops = reorder(&mut m, parent, &want, &[], &extra_nodes);
+            let ids: Vec<NodeId> = want.iter().map(|k| extra_nodes[k]).collect();
             assert_eq!(m.child_ids(parent).to_vec(), ids, "{perm:?}");
             assert!(m.doc.get_node(old[5]).unwrap().parent.is_none(), "dropped child detached");
             let at: Vec<Option<usize>> = perm.iter().map(|&k| Some(k)).collect();
@@ -1686,11 +1644,11 @@ mod reorder_tests {
         let mut m = doc.mutate();
         let html = m.create_element(blitz_dom::qual_name!("html"), vec![]);
         m.append_children(root, &[html]);
-        let mut nodes: FxHashMap<u64, Entry> = FxHashMap::default();
+        let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
         let mut entry = |m: &mut DocumentMutator<'_>, key: u64, tag: &str| {
             let name = QualName::new(None, blitz_dom::ns!(html), tag.into());
             let id = m.create_element(name, vec![]);
-            nodes.insert(key, Entry { id, name: None, parent: None, has_reserved: false });
+            extra_nodes.insert(key, id);
             id
         };
         let parent = entry(&mut m, 0, "div");
@@ -1705,7 +1663,7 @@ mod reorder_tests {
         assert_eq!(doc.focused_node(), Some(moved));
 
         let mut m = doc.mutate();
-        reorder(&mut m, parent, &[2, 3], &[], &nodes);
+        reorder(&mut m, parent, &[2, 3], &[], &extra_nodes);
         assert_eq!(m.child_ids(parent).to_vec(), vec![moved, stays]);
         assert!(m.doc.get_node(leaving).unwrap().parent.is_none());
         drop(m);
