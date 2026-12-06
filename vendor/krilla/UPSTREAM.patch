@@ -1,6 +1,8 @@
---- /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/krilla-0.8.2/Cargo.toml	2006-07-24 03:21:28
-+++ /Users/xban1x/pyro-pdf-images/vendor/krilla/Cargo.toml	2026-12-06 21:33:38
-@@ -53,29 +53,13 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9895fed..1bdc12e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -53,29 +53,13 @@ simple-text = ["dep:rustybuzz"]
  name = "krilla"
  path = "src/lib.rs"
  
@@ -34,15 +36,16 @@
  [dependencies.bumpalo]
  version = "3.16.0"
  
-diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/krilla-0.8.2/src/chunk_container.rs /Users/xban1x/pyro-pdf-images/vendor/krilla/src/chunk_container.rs
---- /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/krilla-0.8.2/src/chunk_container.rs	2006-07-24 03:21:28
-+++ /Users/xban1x/pyro-pdf-images/vendor/krilla/src/chunk_container.rs	2026-12-06 21:26:27
+diff --git a/src/chunk_container.rs b/src/chunk_container.rs
+index 0530dd2..c5a5e85 100644
+--- a/src/chunk_container.rs
++++ b/src/chunk_container.rs
 @@ -1,3 +1,4 @@
 +use base64::Engine as _;
  use pdf_writer::{Chunk, Finish, Name, Pdf, Ref, Str, TextStr};
  use std::collections::HashMap;
  use std::sync::OnceLock;
-@@ -156,7 +157,8 @@
+@@ -156,7 +157,8 @@ impl ChunkContainer {
              );
          }
  
@@ -52,10 +55,11 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
  
          let document_id = if let Some(metadata) = &self.metadata {
              if let Some(document_id) = &metadata.document_id {
-diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/krilla-0.8.2/src/graphics/image.rs /Users/xban1x/pyro-pdf-images/vendor/krilla/src/graphics/image.rs
---- /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/krilla-0.8.2/src/graphics/image.rs	2006-07-24 03:21:28
-+++ /Users/xban1x/pyro-pdf-images/vendor/krilla/src/graphics/image.rs	2026-12-06 21:34:51
-@@ -98,6 +98,7 @@
+diff --git a/src/graphics/image.rs b/src/graphics/image.rs
+index 22a68ca..ee0d2a9 100644
+--- a/src/graphics/image.rs
++++ b/src/graphics/image.rs
+@@ -98,6 +98,7 @@ struct SampledRepr {
      color_channel: Vec<u8>,
      alpha_channel: Option<Vec<u8>>,
      bits_per_component: BitsPerComponent,
@@ -63,7 +67,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
  }
  
  struct JpegRepr {
-@@ -212,7 +213,7 @@
+@@ -212,7 +213,7 @@ impl Image {
  
      /// Create a new bitmap image from a `.jpg` file.
      pub fn from_jpeg(data: Data, interpolate: bool) -> Result<Image, String> {
@@ -72,7 +76,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
          let metadata = jpeg_metadata(data.as_ref())?;
  
          Ok(Self(Arc::new(ImageRepr {
-@@ -308,6 +309,7 @@
+@@ -308,6 +309,7 @@ impl Image {
                      color_channel: deflate_encode(color_channel),
                      alpha_channel: image.alpha_channel().map(deflate_encode),
                      bits_per_component: image.bits_per_component(),
@@ -80,7 +84,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
                  }))
              }),
              metadata,
-@@ -318,7 +320,7 @@
+@@ -318,7 +320,7 @@ impl Image {
  
      /// Create a new RGB image from raw RGBA pixels.
      pub fn from_rgba8(data: Vec<u8>, width: u32, height: u32) -> Self {
@@ -89,7 +93,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
          let metadata = ImageMetadata {
              has_alpha: true,
              size: (width, height),
-@@ -330,12 +332,13 @@
+@@ -330,12 +332,13 @@ impl Image {
          Self(Arc::new(ImageRepr {
              inner: Deferred::new(move || {
                  let (color_channel, alpha_channel, bits_per_component) =
@@ -104,7 +108,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
                  }))
              }),
              metadata,
-@@ -344,6 +347,11 @@
+@@ -344,6 +347,11 @@ impl Image {
          }))
      }
  
@@ -116,7 +120,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
      /// Return the size of the image.
      pub fn size(&self) -> (u32, u32) {
          self.0.size()
-@@ -448,6 +456,14 @@
+@@ -448,6 +456,14 @@ impl Image {
                          .finish(&serialize_settings);
                      let mut s_mask = chunk.image_xobject(soft_mask_id, mask_stream.encoded_data());
                      mask_stream.write_filters(s_mask.deref_mut().deref_mut());
@@ -131,7 +135,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
                      s_mask.width(self.size().0 as i32);
                      s_mask.height(self.size().1 as i32);
                      s_mask.pair(
-@@ -475,6 +491,16 @@
+@@ -475,6 +491,16 @@ impl Image {
  
              let mut image_x_object = chunk.image_xobject(root_ref, filter_stream.encoded_data());
              filter_stream.write_filters(image_x_object.deref_mut().deref_mut());
@@ -148,7 +152,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
              image_x_object.width(self.size().0 as i32);
              image_x_object.height(self.size().1 as i32);
  
-@@ -586,6 +612,7 @@
+@@ -586,6 +612,7 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
          color_channel,
          alpha_channel,
          bits_per_component,
@@ -156,7 +160,7 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
      }))
  }
  
-@@ -669,6 +696,7 @@
+@@ -669,6 +696,7 @@ fn decode_gif(data: Data) -> Result<Repr, String> {
          color_channel,
          alpha_channel,
          bits_per_component,
@@ -164,14 +168,14 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
      }))
  }
  
-@@ -725,7 +753,86 @@
+@@ -725,9 +753,88 @@ fn decode_webp(data: Data) -> Result<Repr, String> {
          color_channel,
          alpha_channel,
          bits_per_component,
 +        predictor_15: false,
      }))
-+}
-+
+ }
+ 
 +fn handle_rgba8_predictor15(
 +    data: &[u8],
 +    width: usize,
@@ -248,6 +252,8 @@ diff -ruN /Users/xban1x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kri
 +        prev_row = row;
 +    }
 +    out
- }
- 
++}
++
  fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, BitsPerComponent) {
+     let mut alphas = if cs.has_alpha() {
+         Vec::with_capacity(data.len() / cs.num_components())

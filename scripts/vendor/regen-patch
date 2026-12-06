@@ -96,6 +96,7 @@ const CRATES = {
   idna: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
   url: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
   html5ever: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  krilla: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
   'symphonia-codec-aac': { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
   // Blitz's two small packages, written as blitz-dom's (the same Blitz checkout). Cargo.toml has the workspace's
   // dependency versions written in.
