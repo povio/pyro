@@ -4508,6 +4508,9 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         // pyro: a top-layer element's containing block is always the initial containing block
         // (viewport), never a positioned ancestor (WPT `popover-open-overflow-display.tentative.html`).
         let container = dom_node_id(container);
+        if self.doc.try_root_element().is_some_and(|root| root.id == container) {
+            return false;
+        }
         let candidate_id = dom_node_id(candidate);
         if self.doc.is_in_top_layer(candidate_id) {
             return true;

@@ -408,6 +408,7 @@ pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId
         direction,
         claims,
         reversed,
+        false,
     );
     tree.set_oof_scrollable_size(node_id, None);
     // Always record the hoisted child list (even when empty) so that lists recorded by previous
@@ -464,6 +465,28 @@ pub fn compute_oof_layout_for_area(
         direction,
         claims,
         Point { x: direction.is_rtl(), y: false },
+        false,
+    )
+}
+
+/// Lay out out-of-flow candidates against the initial containing block (`geometry_owner`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_oof_layout_for_icb(
+    tree: &mut impl LayoutContainingBlock,
+    geometry_owner: NodeId,
+    candidates: &[OofCandidate],
+    area: OofPositioningArea,
+    direction: Direction,
+) -> OofLayoutResult {
+    compute_oof_layout_for_area_with_origin(
+        tree,
+        geometry_owner,
+        candidates,
+        area,
+        direction,
+        ContainingBlockClaims::ALL,
+        Point { x: direction.is_rtl(), y: false },
+        true,
     )
 }
 
@@ -477,6 +500,7 @@ fn compute_oof_layout_for_area_with_origin(
     direction: Direction,
     claims: ContainingBlockClaims,
     reversed: Point<bool>,
+    initial_containing_block: bool,
 ) -> OofLayoutResult {
     let overflow = tree.get_core_container_style(geometry_owner).overflow();
 
@@ -494,7 +518,7 @@ fn compute_oof_layout_for_area_with_origin(
         reversed,
         &mut hoisted,
         &mut unclaimed,
-        false,
+        initial_containing_block,
     );
 
     #[cfg(feature = "content_size")]
