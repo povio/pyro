@@ -1374,10 +1374,9 @@ impl EngineHost {
         Ok(())
     }
 
-    /// The `printToPDF` reply: the PDF (inline, or as an `IO` stream) and
-    /// pyro's report (`pyro`: pages, overflow, mapping stats, timings).
-    fn pdf_body(&mut self, o: pyro_render::PdfOutput, stream: bool, token: u64, snapshot_ms: f64, total: f64) -> Value {
-        let report = json!({
+    /// The `printToPDF` report (`pyro`: pages, overflow, mapping stats, timings).
+    fn pdf_report(o: &pyro_render::PdfOutput, snapshot_ms: f64, total: f64) -> Value {
+        json!({
             "pages": o.pages.iter().map(|p| json!({
                 "x": p.rect.x0, "y": p.rect.y0, "width": p.rect.width(), "height": p.rect.height(),
                 "overflowRight": p.overflow_right, "overflowBottom": p.overflow_bottom, "culprit": p.culprit,
@@ -1389,14 +1388,15 @@ impl EngineHost {
                 "snapshot": snapshot_ms, "fetch": ms(o.timings.fetch), "layout": ms(o.timings.layout),
                 "paint": ms(o.timings.scene), "pdf": ms(o.timings.raster), "total": total,
             },
-        });
-        if stream {
-            let handle = format!("pyro-pdf-{token}");
-            self.renders.streams.insert(handle.clone(), (o.bytes, 0));
-            json!({ "data": "", "stream": handle, "pyro": report })
-        } else {
-            json!({ "data": base64_encode(&o.bytes), "pyro": report })
-        }
+        })
+    }
+
+    /// The `printToPDF` reply as an `IO` stream handle.
+    fn pdf_stream_body(&mut self, o: pyro_render::PdfOutput, token: u64, snapshot_ms: f64, total: f64) -> Value {
+        let report = Self::pdf_report(&o, snapshot_ms, total);
+        let handle = format!("pyro-pdf-{token}");
+        self.renders.streams.insert(handle.clone(), (o.bytes, 0));
+        json!({ "data": "", "stream": handle, "pyro": report })
     }
 
     /// `IO.read` / `IO.close` on the streams `printToPDF` made.
@@ -1539,11 +1539,8 @@ impl EngineHost {
                         Ok(c) => {
                             let total = ms(wait.started.elapsed());
                             // `bytes`: the image's size, also when it went to the capture's file.
-                            let body = json!({
-                                "data": base64_encode(&c.bytes),
-                                "pyro": { "width": c.width, "height": c.height, "bytes": c.size, "sceneHash": format!("{:016x}", c.scene_hash), "ms": timings_json(&c.timings, wait.snapshot_ms, total) },
-                            });
-                            msg::result_frame(wait.id, &body, Some(&wait.session))
+                            let pyro = json!({ "width": c.width, "height": c.height, "bytes": c.size, "sceneHash": format!("{:016x}", c.scene_hash), "ms": timings_json(&c.timings, wait.snapshot_ms, total) });
+                            msg::binary_result_frame(wait.id, &c.bytes, &pyro, Some(&wait.session))
                         }
                         Err(e) => msg::error_frame(Some(wait.id), &CdpError::server(e), Some(&wait.session)),
                     };
@@ -1559,8 +1556,13 @@ impl EngineHost {
                     let frame = match result {
                         Ok(o) => {
                             let total = ms(wait.started.elapsed());
-                            let body = self.pdf_body(o, wait.stream, token, wait.snapshot_ms, total);
-                            msg::result_frame(wait.id, &body, Some(&wait.session))
+                            if wait.stream {
+                                let body = self.pdf_stream_body(o, token, wait.snapshot_ms, total);
+                                msg::result_frame(wait.id, &body, Some(&wait.session))
+                            } else {
+                                let report = Self::pdf_report(&o, wait.snapshot_ms, total);
+                                msg::binary_result_frame(wait.id, &o.bytes, &report, Some(&wait.session))
+                            }
                         }
                         Err(e) => msg::error_frame(Some(wait.id), &CdpError::server(e), Some(&wait.session)),
                     };

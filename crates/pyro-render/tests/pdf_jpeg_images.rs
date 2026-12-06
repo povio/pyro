@@ -216,3 +216,19 @@ fn oversized_transparent_png_downscales_preserving_alpha() {
     assert!(text.contains("/Height 150"), "{text}");
     assert!(text.contains("/SMask"), "expected alpha SMask to be preserved");
 }
+
+#[test]
+fn marginal_png_downscale_skips_blurring_to_avoid_bloat() {
+    let img = image::RgbaImage::from_fn(600, 600, |x, y| {
+        image::Rgba([(x % 255) as u8, (y % 255) as u8, 180, if (x + y) % 2 == 0 { 180 } else { 96 }])
+    });
+    let mut png_bytes = Cursor::new(Vec::new());
+    img.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+    // 600x600 in 150x150 CSS px (1.5625 in -> 384 DPI): 300 DPI target is 469x469 (< 2x area reduction).
+    let html = "<img src='a.png' style='width:150px;height:150px;display:block'>";
+    let out = print_with(html, &[("a.png", png_bytes.into_inner())], |o| o.image_dpi = Some(300.0));
+    assert_eq!(out.stats.images_downscaled, 0);
+    let text = inflated(&out.bytes);
+    assert!(text.contains("/Width 600"), "{text}");
+    assert!(text.contains("/Height 600"), "{text}");
+}

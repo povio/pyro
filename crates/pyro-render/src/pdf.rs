@@ -448,7 +448,19 @@ fn target_size(
     let target_h = ((image.height as f64) * scale_y_pt * max_dpi / 72.0).ceil() as u32;
     let dw = target_w.clamp(1, image.width);
     let dh = target_h.clamp(1, image.height);
-    (dw < image.width || dh < image.height).then_some((dw, dh))
+    if dw >= image.width && dh >= image.height {
+        return None;
+    }
+    // For lossless non-JPEG rasters, only downscale when pixel area shrinks by
+    // at least 2x so small resizes don't blur sharp edges and bloat FlateDecode.
+    if pyro_raster::jpeg_source(image.data.id()).is_none() {
+        let new_area = (dw as u64) * (dh as u64);
+        let old_area = (image.width as u64) * (image.height as u64);
+        if new_area * 2 > old_area {
+            return None;
+        }
+    }
+    Some((dw, dh))
 }
 
 fn effective_image_dpi(opt: Option<f64>) -> Option<f64> {
