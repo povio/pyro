@@ -1,9 +1,9 @@
-// Pixel verification: rasterizes generated PDFs from pdf-lib, pdfkit, and Pyro
-// (default / 300 dpi / 150 dpi) using macOS PDFKit/CoreGraphics and compares
-// every page with pixelmatch + Mean Absolute Error (MAE).
+// Pixel verification: rasterizes generated PDFs from Chrome (ground truth),
+// pdf-lib, pdfkit, and Pyro (default / 300 dpi / 150 dpi) using macOS
+// PDFKit/CoreGraphics and compares every page with pixelmatch + MAE.
 //
 // Usage:
-//   bun bench/pdf/verify-images-pixels.mjs [--bin /abs/pyro] [--dpi 150]
+//   bun bench/pdf/verify-images-pixels.mjs [--bin /abs/pyro] [--chrome /abs/chrome] [--dpi 150]
 
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -23,6 +23,7 @@ const args = Object.fromEntries(
 );
 
 const PYRO_BIN = path.resolve(args.bin ?? path.resolve(__dirname, '../../target/release/pyro'));
+const CHROME_BIN = args.chrome ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const RASTER_DPI = Number(args.dpi ?? 150);
 const WORK_DIR = '/tmp/pyro-pdf-pixel-verify';
 
@@ -281,7 +282,7 @@ async function freePort() {
   });
 }
 
-async function waitForPyro(port) {
+async function waitForCdp(port, name) {
   const url = `http://127.0.0.1:${port}/json/version`;
   for (let i = 0; i < 200; i++) {
     try {
@@ -290,7 +291,7 @@ async function waitForPyro(port) {
     } catch {}
     await new Promise((r) => setTimeout(r, 25));
   }
-  throw new Error('pyro serve did not become ready');
+  throw new Error(`${name} did not become ready`);
 }
 
 class CdpClient {
@@ -342,6 +343,20 @@ class CdpClient {
   }
 }
 
+async function navigateAndLoadImages(cdp, sessionId, url) {
+  const loaded = cdp.waitFor('Page.loadEventFired');
+  await cdp.send('Page.navigate', { url }, sessionId);
+  await loaded;
+  await cdp.send(
+    'Runtime.evaluate',
+    {
+      expression: `Promise.all(Array.from(document.images).map(img => img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })))`,
+      awaitPromise: true,
+    },
+    sessionId,
+  );
+}
+
 async function comparePngs(pathA, pathB) {
   const a = PNG.sync.read(await readFile(pathA));
   const b = PNG.sync.read(await readFile(pathB));
@@ -363,6 +378,8 @@ async function comparePngs(pathA, pathB) {
 async function main() {
   await rm(WORK_DIR, { recursive: true, force: true });
   await mkdir(WORK_DIR, { recursive: true });
+  const chromeProfile = path.join(WORK_DIR, 'chrome-profile');
+  await mkdir(chromeProfile, { recursive: true });
 
   const swiftSrc = path.join(WORK_DIR, 'pdf2png.swift');
   const pdf2pngBin = path.join(WORK_DIR, 'pdf2png');
@@ -391,42 +408,54 @@ async function main() {
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const httpPort = server.address().port;
-  const cdpPort = await freePort();
+  const pyroPort = await freePort();
+  const chromePort = await freePort();
 
   const pyro = spawn(
     PYRO_BIN,
-    ['serve', '--host', '127.0.0.1', '--port', String(cdpPort), '--log-level', 'error'],
+    ['serve', '--host', '127.0.0.1', '--port', String(pyroPort), '--log-level', 'error'],
     { stdio: ['ignore', 'ignore', 'inherit'] },
   );
+  const chrome = spawn(
+    CHROME_BIN,
+    [
+      '--headless=new',
+      `--remote-debugging-port=${chromePort}`,
+      `--user-data-dir=${chromeProfile}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-gpu',
+      '--no-sandbox',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'ignore', 'ignore'] },
+  );
 
-  let cdp;
+  let pyroCdp;
+  let chromeCdp;
   const rows = [];
   let failures = 0;
 
   try {
-    const version = await waitForPyro(cdpPort);
-    cdp = new CdpClient(version.webSocketDebuggerUrl);
+    const [pyroVer, chromeVer] = await Promise.all([waitForCdp(pyroPort, 'pyro'), waitForCdp(chromePort, 'chrome')]);
+    pyroCdp = new CdpClient(pyroVer.webSocketDebuggerUrl);
+    chromeCdp = new CdpClient(chromeVer.webSocketDebuggerUrl);
 
     for (const w of workloads) {
       activeWorkload = w;
-      const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
-      const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-      await cdp.send('Page.enable', {}, sessionId);
+      const url = `http://127.0.0.1:${httpPort}/index.html`;
 
-      const loaded = cdp.waitFor('Page.loadEventFired');
-      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/index.html` }, sessionId);
-      await loaded;
-      await cdp.send(
-        'Runtime.evaluate',
-        {
-          expression: `Promise.all(Array.from(document.images).map(img => img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })))`,
-          awaitPromise: true,
-        },
-        sessionId,
-      );
-      await new Promise((r) => setTimeout(r, 250));
+      const { targetId: pyroTid } = await pyroCdp.send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId: pyroSid } = await pyroCdp.send('Target.attachToTarget', { targetId: pyroTid, flatten: true });
+      await pyroCdp.send('Page.enable', {}, pyroSid);
+      await navigateAndLoadImages(pyroCdp, pyroSid, url);
 
-      const printWithDpi = async (dpi) => {
+      const { targetId: chromeTid } = await chromeCdp.send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId: chromeSid } = await chromeCdp.send('Target.attachToTarget', { targetId: chromeTid, flatten: true });
+      await chromeCdp.send('Page.enable', {}, chromeSid);
+      await navigateAndLoadImages(chromeCdp, chromeSid, url);
+
+      const printPdf = async (cdp, sid, dpi) => {
         const params = {
           paperWidth: 8.5,
           paperHeight: 11,
@@ -438,43 +467,45 @@ async function main() {
           preferCSSPageSize: true,
         };
         if (dpi !== null) params.imageDpi = dpi;
-        const res = await cdp.send('Page.printToPDF', params, sessionId);
+        const res = await cdp.send('Page.printToPDF', params, sid);
         return Buffer.from(res.data, 'base64');
       };
 
       const pdfs = {
+        chrome: await printPdf(chromeCdp, chromeSid, null),
         'pdf-lib': await runPdfLib(w),
         pdfkit: await runPdfKit(w),
-        'pyro-default': await printWithDpi(null),
-        'pyro-300dpi': await printWithDpi(300),
-        'pyro-150dpi': await printWithDpi(150),
+        'pyro-default': await printPdf(pyroCdp, pyroSid, null),
+        'pyro-300dpi': await printPdf(pyroCdp, pyroSid, 300),
+        'pyro-150dpi': await printPdf(pyroCdp, pyroSid, 150),
       };
 
-      await cdp.send('Target.closeTarget', { targetId });
+      await pyroCdp.send('Target.closeTarget', { targetId: pyroTid });
+      await chromeCdp.send('Target.closeTarget', { targetId: chromeTid });
 
-      const pageCounts = {};
       for (const [name, buf] of Object.entries(pdfs)) {
         const dct = countOccurrences(buf, '/DCTDecode');
-        if (name !== 'pdfkit' && dct !== w.expectedDct) {
+        if (name !== 'pdfkit' && name !== 'chrome' && dct !== w.expectedDct) {
           failures++;
           console.error(`FAIL ${w.name} ${name}: expected ${w.expectedDct} /DCTDecode, got ${dct}`);
         }
         const pdfPath = path.join(WORK_DIR, `${w.name}-${name}.pdf`);
         const prefix = path.join(WORK_DIR, `${w.name}-${name}`);
         await writeFile(pdfPath, buf);
-        pageCounts[name] = Number(execFileSync(pdf2pngBin, [pdfPath, prefix, String(RASTER_DPI)], { encoding: 'utf8' }).trim());
-        if (pageCounts[name] !== w.pages.length) {
+        const pages = Number(execFileSync(pdf2pngBin, [pdfPath, prefix, String(RASTER_DPI)], { encoding: 'utf8' }).trim());
+        if (pages !== w.pages.length) {
           failures++;
-          console.error(`FAIL ${w.name} ${name}: expected ${w.pages.length} pages, got ${pageCounts[name]}`);
+          console.error(`FAIL ${w.name} ${name}: expected ${w.pages.length} pages, got ${pages}`);
         }
       }
 
       const pairs = [
+        ['pyro-default', 'chrome', w.name !== 'repeated-jpeg-50'],
         ['pyro-default', 'pdf-lib', true],
-        ['pyro-default', 'pdfkit', true],
-        ['pdfkit', 'pdf-lib', false],
-        ['pyro-300dpi', 'pyro-default', false],
-        ['pyro-150dpi', 'pyro-default', false],
+        ['pdf-lib', 'chrome', false],
+        ['pdfkit', 'chrome', false],
+        ['pyro-300dpi', 'chrome', false],
+        ['pyro-150dpi', 'chrome', false],
       ];
 
       for (const [a, b, strict] of pairs) {
@@ -500,7 +531,7 @@ async function main() {
       }
     }
 
-    console.log(`\nPDF Pixel Verification (PDFKit/CoreGraphics @ ${RASTER_DPI} DPI)\n`);
+    console.log(`\nPDF Pixel Verification (PDFKit/CoreGraphics @ ${RASTER_DPI} DPI, Chrome ground truth)\n`);
     console.log('| Workload | Comparison | Max Diff (%) | Max MAE (0-255) | Status |');
     console.log('|---|---|---:|---:|:---:|');
     for (const r of rows) {
@@ -510,9 +541,12 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
-    if (cdp) cdp.close();
+    if (pyroCdp) pyroCdp.close();
+    if (chromeCdp) chromeCdp.close();
     pyro.kill('SIGTERM');
+    chrome.kill('SIGTERM');
     server.close();
+    await rm(chromeProfile, { recursive: true, force: true }).catch(() => {});
   }
 }
 

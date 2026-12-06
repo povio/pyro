@@ -1,8 +1,8 @@
-// Benchmark: PDF image embedding — Pyro (default / 300 dpi / 150 dpi) vs pdf-lib vs pdfkit.
+// Benchmark: PDF image embedding — Pyro (default / 300 dpi / 150 dpi) vs Chrome vs pdf-lib vs pdfkit.
 //
-// Measures Cold Engine PDF (`paint + pdf` with uncached PdfCache, apples-to-apples
-// with pdf-lib and pdfkit), Warm Engine PDF (repeat print), full CDP `Page.printToPDF`,
-// output PDF size, and /DCTDecode XObject count across six image-heavy workloads:
+// Measures Cold PDF (uncached/fresh print), Warm PDF (repeat print), full CDP
+// `Page.printToPDF`, output PDF size, and /DCTDecode XObject count across six
+// image-heavy workloads:
 //   1. photo-grid-20:     20 distinct 1600x1200 JPEGs in object-fit: cover cards
 //   2. oversized-hero-5:  5 distinct 3000x2000 JPEGs in 180x120px thumbnails
 //   3. png-opaque-10:     10 distinct 1200x900 opaque RGB PNGs
@@ -11,10 +11,10 @@
 //   6. repeated-jpeg-50:  1 JPEG (1600x1200) drawn 50 times (XObject deduplication)
 //
 // Usage:
-//   bun bench/pdf/bench-images-pdflib.mjs [--bin /abs/pyro] [--reps 5] [--warmup 1] [--out out.json]
+//   bun bench/pdf/bench-images-pdflib.mjs [--bin /abs/pyro] [--chrome /abs/chrome] [--reps 5] [--warmup 1] [--out out.json]
 
 import { spawn } from 'node:child_process';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -30,6 +30,7 @@ const args = Object.fromEntries(
 );
 
 const PYRO_BIN = path.resolve(args.bin ?? path.resolve(__dirname, '../../target/release/pyro'));
+const CHROME_BIN = args.chrome ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const REPS = Math.max(1, Number(args.reps ?? 5));
 const WARMUP = Math.max(0, Number(args.warmup ?? 1));
 const OUT_PATH = args.out ? path.resolve(args.out) : null;
@@ -101,27 +102,22 @@ function stats(values) {
 }
 
 function buildWorkloads() {
-  // 1. photo-grid-20: 20 distinct 1600x1200 JPEGs in 160x120 CSS px object-fit: cover cards
   const gridAssets = new Map();
   const gridItems = [];
   for (let i = 0; i < 20; i++) {
     const name = `grid-${i}.jpg`;
-    const bytes = makeJpeg(1600, 1200, i + 1);
-    gridAssets.set(name, { bytes, type: 'image/jpeg', kind: 'jpg', width: 1600, height: 1200 });
+    gridAssets.set(name, { bytes: makeJpeg(1600, 1200, i + 1), type: 'image/jpeg', kind: 'jpg', width: 1600, height: 1200 });
     gridItems.push({ name, x: (i % 4) * 180 + 40, y: Math.floor(i / 4) * 140 + 40, w: 160, h: 120, cover: true });
   }
 
-  // 2. oversized-hero-5: 5 distinct 3000x2000 JPEGs in 180x120 CSS px thumbnails
   const heroAssets = new Map();
   const heroItems = [];
   for (let i = 0; i < 5; i++) {
     const name = `hero-${i}.jpg`;
-    const bytes = makeJpeg(3000, 2000, i + 50);
-    heroAssets.set(name, { bytes, type: 'image/jpeg', kind: 'jpg', width: 3000, height: 2000 });
+    heroAssets.set(name, { bytes: makeJpeg(3000, 2000, i + 50), type: 'image/jpeg', kind: 'jpg', width: 3000, height: 2000 });
     heroItems.push({ name, x: 40, y: 40 + i * 150, w: 180, h: 120, cover: true });
   }
 
-  // 3. png-opaque-10: 10 distinct 1200x900 opaque RGB PNGs
   const pngOpaqueAssets = new Map();
   const pngOpaqueItems = [];
   for (let i = 0; i < 10; i++) {
@@ -130,7 +126,6 @@ function buildWorkloads() {
     pngOpaqueItems.push({ name, x: (i % 3) * 240 + 30, y: Math.floor(i / 3) * 180 + 30, w: 180, h: 135, cover: true });
   }
 
-  // 4. png-alpha-10: 10 distinct 600x600 transparent RGBA PNGs
   const pngAlphaAssets = new Map();
   const pngAlphaItems = [];
   for (let i = 0; i < 10; i++) {
@@ -139,7 +134,6 @@ function buildWorkloads() {
     pngAlphaItems.push({ name, x: (i % 3) * 240 + 30, y: Math.floor(i / 3) * 180 + 30, w: 150, h: 150, cover: false });
   }
 
-  // 5. mixed-jpeg-png: 10 JPEGs (1200x900) + 10 transparent PNGs (600x600) across 2 pages
   const mixedAssets = new Map();
   const mixedPages = [[], []];
   for (let i = 0; i < 10; i++) {
@@ -152,7 +146,6 @@ function buildWorkloads() {
     mixedPages[1].push({ name: pngName, x: (i % 3) * 240 + 30, y: Math.floor(i / 3) * 190 + 30, w: 150, h: 150, cover: false });
   }
 
-  // 6. repeated-jpeg-50: 1 JPEG (1600x1200) drawn 50 times
   const repAssets = new Map([
     ['rep.jpg', { bytes: makeJpeg(1600, 1200, 77), type: 'image/jpeg', kind: 'jpg', width: 1600, height: 1200 }],
   ]);
@@ -204,7 +197,7 @@ async function runPdfLib(workload) {
       const boxW = it.w * PX_TO_PT;
       const boxH = it.h * PX_TO_PT;
       const boxX = it.x * PX_TO_PT;
-      const boxY = pageH - (it.y * PX_TO_PT) - boxH;
+      const boxY = pageH - it.y * PX_TO_PT - boxH;
       const scale = it.cover ? Math.max(boxW / img.width, boxH / img.height) : Math.min(boxW / img.width, boxH / img.height);
       const drawW = img.width * scale;
       const drawH = img.height * scale;
@@ -264,7 +257,7 @@ async function freePort() {
   });
 }
 
-async function waitForPyro(port) {
+async function waitForCdp(port, name) {
   const url = `http://127.0.0.1:${port}/json/version`;
   for (let i = 0; i < 200; i++) {
     try {
@@ -273,7 +266,7 @@ async function waitForPyro(port) {
     } catch {}
     await new Promise((r) => setTimeout(r, 25));
   }
-  throw new Error('pyro serve did not become ready');
+  throw new Error(`${name} did not become ready`);
 }
 
 class CdpClient {
@@ -360,11 +353,14 @@ async function printOnce(cdp, sessionId, imageDpi) {
   const res = await cdp.send('Page.printToPDF', params, sessionId);
   const cdpMs = performance.now() - t0;
   const ms = res.pyro?.ms ?? {};
-  const engineMs = (ms.paint ?? 0) + (ms.pdf ?? 0);
+  const engineMs = ms.paint !== undefined ? (ms.paint ?? 0) + (ms.pdf ?? 0) : cdpMs;
   return { pdf: Buffer.from(res.data, 'base64'), engineMs, cdpMs };
 }
 
 async function main() {
+  const chromeProfile = `/tmp/pyro-bench-chrome-${process.pid}`;
+  await mkdir(chromeProfile, { recursive: true });
+
   const workloads = buildWorkloads();
   let activeWorkload = workloads[0];
 
@@ -388,21 +384,43 @@ async function main() {
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const httpPort = server.address().port;
-  const cdpPort = await freePort();
+  const pyroPort = await freePort();
+  const chromePort = await freePort();
 
   const pyro = spawn(
     PYRO_BIN,
-    ['serve', '--host', '127.0.0.1', '--port', String(cdpPort), '--log-level', 'error'],
+    ['serve', '--host', '127.0.0.1', '--port', String(pyroPort), '--log-level', 'error'],
     { stdio: ['ignore', 'ignore', 'inherit'] },
   );
+  const chrome = spawn(
+    CHROME_BIN,
+    [
+      '--headless=new',
+      `--remote-debugging-port=${chromePort}`,
+      `--user-data-dir=${chromeProfile}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-gpu',
+      '--no-sandbox',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'ignore', 'ignore'] },
+  );
 
-  let cdp;
+  let pyroCdp;
+  let chromeCdp;
   try {
-    const version = await waitForPyro(cdpPort);
-    cdp = new CdpClient(version.webSocketDebuggerUrl);
-    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
-    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    await cdp.send('Page.enable', {}, sessionId);
+    const [pyroVer, chromeVer] = await Promise.all([waitForCdp(pyroPort, 'pyro'), waitForCdp(chromePort, 'chrome')]);
+    pyroCdp = new CdpClient(pyroVer.webSocketDebuggerUrl);
+    chromeCdp = new CdpClient(chromeVer.webSocketDebuggerUrl);
+
+    const { targetId: pyroTid } = await pyroCdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId: pyroSid } = await pyroCdp.send('Target.attachToTarget', { targetId: pyroTid, flatten: true });
+    await pyroCdp.send('Page.enable', {}, pyroSid);
+
+    const { targetId: chromeTid } = await chromeCdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId: chromeSid } = await chromeCdp.send('Target.attachToTarget', { targetId: chromeTid, flatten: true });
+    await chromeCdp.send('Page.enable', {}, chromeSid);
 
     const pyroVariants = [
       { label: 'pyro (default)', dpi: null },
@@ -416,8 +434,11 @@ async function main() {
 
       const pdflibTimes = [];
       const pdfkitTimes = [];
+      const chromeColdTimes = [];
+      const chromeWarmTimes = [];
       let pdflibPdf = null;
       let pdfkitPdf = null;
+      let chromePdf = null;
       const pyroData = Object.fromEntries(
         pyroVariants.map((v) => [v.label, { coldTimes: [], warmTimes: [], cdpTimes: [], size: 0, dct: 0 }]),
       );
@@ -431,18 +452,26 @@ async function main() {
         const kitPdf = await runPdfKit(w);
         const kitMs = performance.now() - t1;
 
+        const chromeTag = `${w.name}-chrome-r${r}`;
+        await navigateFresh(chromeCdp, chromeSid, `http://127.0.0.1:${httpPort}/index.html?tag=${encodeURIComponent(chromeTag)}`);
+        const chromeCold = await printOnce(chromeCdp, chromeSid, null);
+        const chromeWarm = await printOnce(chromeCdp, chromeSid, null);
+
         if (r >= WARMUP) {
           pdflibTimes.push(libMs);
           pdfkitTimes.push(kitMs);
+          chromeColdTimes.push(chromeCold.cdpMs);
+          chromeWarmTimes.push(chromeWarm.cdpMs);
           pdflibPdf = libPdf;
           pdfkitPdf = kitPdf;
+          chromePdf = chromeCold.pdf;
         }
 
         for (const v of pyroVariants) {
           const tag = `${w.name}-${v.dpi ?? 'full'}-r${r}`;
-          await navigateFresh(cdp, sessionId, `http://127.0.0.1:${httpPort}/index.html?tag=${encodeURIComponent(tag)}`);
-          const cold = await printOnce(cdp, sessionId, v.dpi);
-          const warm = await printOnce(cdp, sessionId, v.dpi);
+          await navigateFresh(pyroCdp, pyroSid, `http://127.0.0.1:${httpPort}/index.html?tag=${encodeURIComponent(tag)}`);
+          const cold = await printOnce(pyroCdp, pyroSid, v.dpi);
+          const warm = await printOnce(pyroCdp, pyroSid, v.dpi);
           if (r >= WARMUP) {
             pyroData[v.label].coldTimes.push(cold.engineMs);
             pyroData[v.label].warmTimes.push(warm.engineMs);
@@ -455,8 +484,9 @@ async function main() {
 
       const pdflibStats = stats(pdflibTimes);
       const pdfkitStats = stats(pdfkitTimes);
+      const chromeColdStats = stats(chromeColdTimes);
+      const chromeWarmStats = stats(chromeWarmTimes);
       const pdflibSize = pdflibPdf.length;
-      const pdfkitSize = pdfkitPdf.length;
 
       const pushRow = (engine, coldMs, warmMs, cdpMs, sizeBytes, dctCount) => {
         results.push({
@@ -467,14 +497,16 @@ async function main() {
           cdpMs: Number(cdpMs.toFixed(2)),
           sizeKb: Number((sizeBytes / 1024).toFixed(1)),
           dctCount,
-          coldVsPdfLib: Number((pdflibStats.median / coldMs).toFixed(2)),
-          coldVsPdfKit: Number((pdfkitStats.median / coldMs).toFixed(2)),
+          vsChrome: Number((chromeColdStats.median / coldMs).toFixed(2)),
+          vsPdfLib: Number((pdflibStats.median / coldMs).toFixed(2)),
+          vsPdfKit: Number((pdfkitStats.median / coldMs).toFixed(2)),
           sizeVsPdfLib: Number((sizeBytes / pdflibSize).toFixed(2)),
         });
       };
 
+      pushRow('chrome', chromeColdStats.median, chromeWarmStats.median, chromeWarmStats.median, chromePdf.length, countOccurrences(chromePdf, '/DCTDecode'));
       pushRow('pdf-lib', pdflibStats.median, pdflibStats.median, pdflibStats.median, pdflibSize, countOccurrences(pdflibPdf, '/DCTDecode'));
-      pushRow('pdfkit', pdfkitStats.median, pdfkitStats.median, pdfkitStats.median, pdfkitSize, countOccurrences(pdfkitPdf, '/DCTDecode'));
+      pushRow('pdfkit', pdfkitStats.median, pdfkitStats.median, pdfkitStats.median, pdfkitPdf.length, countOccurrences(pdfkitPdf, '/DCTDecode'));
       for (const v of pyroVariants) {
         const d = pyroData[v.label];
         pushRow(v.label, stats(d.coldTimes).median, stats(d.warmTimes).median, stats(d.cdpTimes).median, d.size, d.dct);
@@ -482,11 +514,11 @@ async function main() {
     }
 
     console.log(`\nPDF Image Benchmark (reps=${REPS}, warmup=${WARMUP}, pyro=${PYRO_BIN})\n`);
-    console.log('| Workload | Engine | Cold PDF (ms) | Warm PDF (ms) | CDP Print (ms) | Size (KB) | /DCTDecode | Cold vs pdf-lib | Cold vs pdfkit | Size vs pdf-lib |');
-    console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|');
+    console.log('| Workload | Engine | Cold PDF (ms) | Warm PDF (ms) | CDP Print (ms) | Size (KB) | /DCTDecode | vs chrome | vs pdf-lib | vs pdfkit | Size vs pdf-lib |');
+    console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
     for (const row of results) {
       console.log(
-        `| ${row.workload} | ${row.engine} | ${row.coldMs.toFixed(2)} | ${row.warmMs.toFixed(2)} | ${row.cdpMs.toFixed(2)} | ${row.sizeKb.toFixed(1)} | ${row.dctCount} | ${row.coldVsPdfLib.toFixed(2)}x | ${row.coldVsPdfKit.toFixed(2)}x | ${row.sizeVsPdfLib.toFixed(2)}x |`,
+        `| ${row.workload} | ${row.engine} | ${row.coldMs.toFixed(2)} | ${row.warmMs.toFixed(2)} | ${row.cdpMs.toFixed(2)} | ${row.sizeKb.toFixed(1)} | ${row.dctCount} | ${row.vsChrome.toFixed(2)}x | ${row.vsPdfLib.toFixed(2)}x | ${row.vsPdfKit.toFixed(2)}x | ${row.sizeVsPdfLib.toFixed(2)}x |`,
       );
     }
 
@@ -494,9 +526,12 @@ async function main() {
       await writeFile(OUT_PATH, JSON.stringify({ reps: REPS, warmup: WARMUP, results }, null, 2));
     }
   } finally {
-    if (cdp) cdp.close();
+    if (pyroCdp) pyroCdp.close();
+    if (chromeCdp) chromeCdp.close();
     pyro.kill('SIGTERM');
+    chrome.kill('SIGTERM');
     server.close();
+    await rm(chromeProfile, { recursive: true, force: true }).catch(() => {});
   }
 }
 

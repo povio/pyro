@@ -4902,6 +4902,7 @@ impl Renderer {
         opts: &PdfOptions,
     ) -> Result<PdfPaint, RenderError> {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        m.bridge.drain_and_settle(&mut m.doc, Instant::now() + Duration::from_secs(2));
         let paint = paint_document(&mut m.doc, viewport, dpr.clamp(0.1, 16.0), opts, Timings::default())?;
         if paint.relaid {
             self.geometry.entry(page).or_default();

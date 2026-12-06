@@ -290,7 +290,7 @@ fn prepare_image(image: &peniko::ImageData, target: Option<(u32, u32)>) -> Optio
     }
     if let Some((dw, dh)) = target {
         if let Some(jpeg_src) = pyro_raster::jpeg_source(image.data.id()) {
-            if let Some(jpeg_bytes) = downscale_jpeg_dct(&jpeg_src, dw, dh, 85) {
+            if let Some(jpeg_bytes) = downscale_jpeg_dct(&jpeg_src, dw, dh, 90) {
                 if let Ok(jpeg) = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg_bytes), false) {
                     return Some(jpeg);
                 }
@@ -313,7 +313,7 @@ fn prepare_image(image: &peniko::ImageData, target: Option<(u32, u32)>) -> Optio
             image::imageops::resize(&img_buf, dw, dh, image::imageops::FilterType::Triangle)
         };
         if pyro_raster::jpeg_source(image.data.id()).is_some() {
-            if let Ok(jpeg_bytes) = encode_jpeg_rgba(resized.as_raw(), dw as usize, dh as usize, 85) {
+            if let Ok(jpeg_bytes) = encode_jpeg_rgba(resized.as_raw(), dw as usize, dh as usize, 90) {
                 if let Ok(jpeg) = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg_bytes), false) {
                     return Some(jpeg);
                 }
@@ -394,7 +394,7 @@ fn downscale_jpeg_dct(jpeg_bytes: &[u8], dw: u32, dh: u32, quality: i32) -> Opti
         rgb
     } else {
         let rgb_img = image::RgbImage::from_raw(sw as u32, sh as u32, rgb)?;
-        image::imageops::resize(&rgb_img, dw, dh, image::imageops::FilterType::Triangle).into_raw()
+        image::imageops::resize(&rgb_img, dw, dh, image::imageops::FilterType::CatmullRom).into_raw()
     };
 
     COMP.with(|slot| {
