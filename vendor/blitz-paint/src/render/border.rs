@@ -1548,18 +1548,24 @@ impl ElementCx<'_, '_> {
     /// further in than to the middle of the box.
     pub(super) fn outline_line(&self) -> Option<(BorderStyle, Color, f64, f64)> {
         let outline = self.style.get_outline();
-        // pyro: `outline-color: auto` is the accent colour of an `auto` outline when there is one,
-        // else currentcolor (CSS UI 4).
+        // pyro: `outline-color: auto` is the accent colour of an `auto` outline (defaulting to the
+        // UA focus-ring/accent colour when `accent-color` is `auto`, not `currentColor`), else
+        // `currentColor` (CSS UI 4).
         let current = self.style.clone_color();
         let color = match (&outline.outline_color.0, outline.outline_style) {
-            (ColorOrAuto::Color(color), _) => color.resolve_to_absolute(&current),
+            (ColorOrAuto::Color(color), _) => color.resolve_to_absolute(&current).as_srgb_color(),
             (ColorOrAuto::Auto, OutlineStyle::Auto) => match &self.style.get_inherited_ui().accent_color {
-                ColorOrAuto::Color(accent) => accent.resolve_to_absolute(&current),
-                ColorOrAuto::Auto => current,
+                ColorOrAuto::Color(accent) => accent.resolve_to_absolute(&current).as_srgb_color(),
+                ColorOrAuto::Auto => {
+                    if self.dark_color_scheme() {
+                        Color::from_rgba8(0x99, 0xc8, 0xff, 255)
+                    } else {
+                        Color::from_rgba8(0, 0x75, 0xff, 255)
+                    }
+                }
             },
-            (ColorOrAuto::Auto, _) => current,
-        }
-        .as_srgb_color();
+            (ColorOrAuto::Auto, _) => current.as_srgb_color(),
+        };
         let style = match outline.outline_style {
             // pyro: `auto` is Chromium's focus ring: a 2px solid line in the outline's colour
             // whatever its width, across the edge `outline-offset` from the border box (one pixel
