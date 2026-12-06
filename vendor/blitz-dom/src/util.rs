@@ -1284,10 +1284,14 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size, smil_time_s: f64)
             let w = node.attribute("width").and_then(|v| parse_svg_dim(v, root_size.width())).unwrap_or(root_size.width());
             let h = node.attribute("height").and_then(|v| parse_svg_dim(v, root_size.height())).unwrap_or(root_size.height());
             let size = usvg::Size::from_wh(w, h).unwrap_or(root_size);
+            let is_html_inline = node.tag_name().namespace().is_none();
             if let Ok(svg_str) = std::str::from_utf8(&decoded) {
                 let mut current = std::borrow::Cow::Borrowed(svg_str);
                 let (smil_rewritten, has_smil) = crate::node::svg::eval_smil_sets_at_time(&current, smil_time_s);
                 any_smil |= has_smil;
+                if is_html_inline && !has_smil {
+                    continue;
+                }
                 if let Some(rewritten) = smil_rewritten {
                     current = std::borrow::Cow::Owned(rewritten);
                 }
@@ -1301,16 +1305,16 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size, smil_time_s: f64)
                     && !node
                         .attribute("preserveAspectRatio")
                         .is_some_and(|v| v.trim_start().starts_with("defer"))
-                    && let Some(rewritten) = set_svg_preserve_aspect_ratio_none(
-                        &current,
-                        matches!(
-                            node.attribute("preserveAspectRatio").map(str::trim),
-                            None | Some("none")
-                        )
-                        .then_some((f64::from(size.width()), f64::from(size.height()))),
-                    )
                 {
-                    current = std::borrow::Cow::Owned(rewritten);
+                    let stretch_size = if is_html_inline {
+                        matches!(node.attribute("preserveAspectRatio").map(str::trim), Some("none"))
+                    } else {
+                        matches!(node.attribute("preserveAspectRatio").map(str::trim), None | Some("none"))
+                    }
+                    .then_some((f64::from(size.width()), f64::from(size.height())));
+                    if let Some(rewritten) = set_svg_preserve_aspect_ratio_none(&current, stretch_size) {
+                        current = std::borrow::Cow::Owned(rewritten);
+                    }
                 }
                 if let Some(wrapped) = wrap_non_scaling_stroke_elements(&current) {
                     current = std::borrow::Cow::Owned(wrapped);
@@ -1318,6 +1322,8 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size, smil_time_s: f64)
                 if let std::borrow::Cow::Owned(s) = current {
                     decoded = s.into_bytes();
                 }
+            } else if is_html_inline {
+                continue;
             }
             out.push_str(&text[pos..range.start]);
             use std::fmt::Write;
