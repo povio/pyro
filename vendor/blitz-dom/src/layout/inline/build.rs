@@ -438,8 +438,43 @@ fn has_block_edges(style: &style::properties::ComputedValues) -> bool {
         || padding(&p.padding_bottom)
 }
 
+/// pyro: whether `node_id`'s inline subtree contains any strong RTL character or bidi mark,
+/// so a span edge whose visual side may swap under bidi gets a paired 0-width edge (`boundary-shaping-009`).
+fn span_contains_rtl_char(nodes: &crate::NodeTree, node_id: NodeId) -> bool {
+    let mut stack = vec![node_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = nodes.get(id) else { continue };
+        match &node.data {
+            NodeData::Text(data) => {
+                if data.content.chars().any(|c| {
+                    matches!(
+                        c,
+                        '\u{0590}'..='\u{08FF}'
+                            | '\u{200F}'
+                            | '\u{202B}'
+                            | '\u{202E}'
+                            | '\u{2067}'
+                            | '\u{FB1D}'..='\u{FEFF}'
+                            | '\u{10800}'..='\u{10FFF}'
+                            | '\u{1E800}'..='\u{1EFFF}'
+                    )
+                }) {
+                    return true;
+                }
+            }
+            _ => {
+                for &child in node.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    false
+}
+
 fn open_span(
     builder: &mut TreeBuilder<TextBrush>,
+    nodes: &crate::NodeTree,
     node_id: NodeId,
     parent_id: Option<NodeId>,
     style: &style::properties::ComputedValues,
@@ -497,9 +532,8 @@ fn open_span(
         glue: false,
         clone,
     };
-    // pyro: a right-to-left span with one edge has the other too, empty (see
-    // `build_inline_layout_recursive`).
-    let both = (rtl || clone) && (start_edge.is_some() || end_edge.is_some());
+    let both = (start_edge.is_some() || end_edge.is_some())
+        && (rtl || clone || bidi || span_contains_rtl_char(nodes, node_id));
     if start_edge.is_some() || (both && (start || clone)) {
         builder.push_inline_box(edge(InlineBoxKind::SpanStart, start_edge.unwrap_or(0.0)));
     }
@@ -1304,7 +1338,7 @@ fn build_inline_layout_with(
     for &(id, _, _) in pieces.iter().rev() {
         let end = nodes[id]
             .primary_styles()
-            .map(|style| open_span(&mut builder, id, nodes[id].parent, &style, false, false, bidi, &mut bidi_scan, strut));
+            .map(|style| open_span(&mut builder, nodes, id, nodes[id].parent, &style, false, false, bidi, &mut bidi_scan, strut));
         piece_ends.push(end);
     }
     bidi_scan.split_pieces.extend(pieces.iter().copied());
@@ -1813,7 +1847,7 @@ fn build_inline_layout_with(
         if !tail && trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
             builder.discard_pending_whitespace();
         }
-        let end = open_span(builder, node_id, node.parent, &style, !tail, tail, bidi, bidi_scan, strut);
+        let end = open_span(builder, nodes, node_id, node.parent, &style, !tail, tail, bidi, bidi_scan, strut);
         drop(style);
         if !tail && trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
             builder.discard_next_whitespace();
@@ -2452,12 +2486,8 @@ fn build_inline_layout_with(
                                 glue: false,
                                 clone,
                             };
-                            // pyro: a right-to-left span's edges trade sides on the line (its end
-                            // edge goes left of its content): the line needs the span's content
-                            // as items of its own, which an edge at each end of it gives (text
-                            // is shaped across a span's boundary otherwise). With one edge it
-                            // has the other too, empty.
-                            let both = (rtl || clone) && (start_edge.is_some() || end_edge.is_some());
+                            let both = (start_edge.is_some() || end_edge.is_some())
+                                && (rtl || clone || bidi || span_contains_rtl_char(nodes, node_id));
                             if start_edge.is_some() || both {
                                 builder.push_inline_box(edge(InlineBoxKind::SpanStart, start_edge.unwrap_or(0.0)));
                             }

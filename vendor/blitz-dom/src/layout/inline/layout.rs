@@ -2071,7 +2071,6 @@ impl LayoutPassState<'_> {
                 width
             }
         };
-        #[cfg(feature = "floats")]
         let slack = max_advance - width;
         let mirror_slots = self.nodes[node_id].writing_mode().contains(stylo_taffy::WritingMode::WRITING_MODE_SIDEWAYS_LR);
 
@@ -3044,9 +3043,15 @@ impl LayoutPassState<'_> {
                 align_when_overflowing: false,
                 last_line_alignment,
             };
+            let trim_slack = slack > 0.0
+                && (group_left.is_some() || self.nodes[node_id].writing_mode().is_vertical());
+            let saved_max = trim_slack.then(|| inline_layout.layout.trim_max_coord_slack(slack));
             match group_left {
                 Some(left) => inline_layout.layout.align_in_group(alignment, options, left),
                 None => inline_layout.layout.align(alignment, options),
+            }
+            if let Some(saved) = saved_max {
+                inline_layout.layout.restore_max_coords(&saved);
             }
         }
         if self.multicol_strip_depth > 0 {

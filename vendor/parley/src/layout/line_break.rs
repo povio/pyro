@@ -3315,6 +3315,67 @@ fn commit_line<B: Brush>(
     };
 }
 
+/// pyro: returns the paragraph-level UAX #9 visual order of content items (`(kind, index, bidi_level, lca_style)`)
+/// when `layout.data.items` has mixed bidi levels; empty otherwise. Used to detect inline boxes
+/// separated by paragraph bidi reordering even when line breaking places fragments next to each other.
+fn paragraph_visual_order<B: Brush>(
+    layout: &Layout<B>,
+) -> SmallVec<[(LayoutItemKind, usize, u8, u16); 32]> {
+    let items = &layout.data.items;
+    if items.len() <= 1 {
+        return SmallVec::new();
+    }
+    let first_level = items[0].bidi_level;
+    if items.iter().all(|item| item.bidi_level == first_level) {
+        return SmallVec::new();
+    }
+    let styles = &layout.data.styles;
+    let mut out: SmallVec<[(LayoutItemKind, usize, u8, u16); 32]> = SmallVec::with_capacity(items.len());
+    let mut seg_start = 0;
+    for item in items {
+        match item.kind {
+            LayoutItemKind::InlineBox => {
+                let ibox = &layout.data.inline_boxes[item.index];
+                if ibox.inline_box.kind == InlineBoxKind::InFlow {
+                    let style = u16::try_from(ibox.parent_style_index).unwrap_or(0);
+                    out.push((item.kind, item.index, item.bidi_level.to_u8(), style));
+                }
+            }
+            LayoutItemKind::TextRun => {
+                let slice = layout.data.shaped_text.run_slice(item.index as u32);
+                let chars = slice.characters();
+                if chars.is_empty() {
+                    continue;
+                }
+                let has_newline = chars.iter().any(|c| c.whitespace == Whitespace::Newline);
+                let has_content = slice.atoms_start().any(|a| {
+                    a.shaped_clusters().iter().any(|c| c.glyph_len() != 0)
+                        && (a.advance() != 0.0 || a.characters()[0].whitespace != Whitespace::None)
+                });
+                if has_content {
+                    let mut run_lca = chars
+                        .iter()
+                        .find(|c| c.whitespace != Whitespace::Newline)
+                        .unwrap_or(&chars[0])
+                        .style_index;
+                    for c in chars {
+                        if c.whitespace != Whitespace::Newline {
+                            run_lca = crate::layout::spacing::lca_style(styles, run_lca, c.style_index);
+                        }
+                    }
+                    out.push((item.kind, item.index, item.bidi_level.to_u8(), run_lca));
+                }
+                if has_newline {
+                    reorder_bidi_levels(&mut out[seg_start..], |e| e.2);
+                    seg_start = out.len();
+                }
+            }
+        }
+    }
+    reorder_bidi_levels(&mut out[seg_start..], |e| e.2);
+    out
+}
+
 /// pyro: applies CSS `letter-spacing` between visually adjacent items on a line (using their
 /// lowest common ancestor style, never at the start or end of a line, and never between two
 /// atomic inline boxes) and trims the trailing `letter-spacing` of each text run's last atom.
@@ -3331,6 +3392,7 @@ fn apply_line_letter_spacing<B: Brush>(
     if fast_skip || line_items.is_empty() {
         return;
     }
+    let para_visual = paragraph_visual_order(layout);
 
     // Helper: first and last visual atom with glyphs in a `TextRun` item.
     let run_endpoints = |item: &LineItemData| -> Option<(u16, u16, bool, bool, f32, bool, bool)> {
@@ -3429,7 +3491,22 @@ fn apply_line_letter_spacing<B: Brush>(
         if (l_inflow && r_inflow) || l_bt || r_nl || l_cursive {
             continue;
         }
-        let lca = crate::layout::spacing::lca_style(styles, l_style, r_style);
+        let mut lca = crate::layout::spacing::lca_style(styles, l_style, r_style);
+        if !para_visual.is_empty() {
+            let l_item = &line_items[l_idx];
+            let r_item = &line_items[r_idx];
+            if let (Some(p_l), Some(p_r)) = (
+                para_visual.iter().position(|e| e.0 == l_item.kind && e.1 == l_item.index),
+                para_visual.iter().position(|e| e.0 == r_item.kind && e.1 == r_item.index),
+            ) {
+                let (lo, hi) = if p_l <= p_r { (p_l, p_r) } else { (p_r, p_l) };
+                if lo + 1 < hi {
+                    for &(_, _, _, m_lca) in &para_visual[lo + 1..hi] {
+                        lca = crate::layout::spacing::lca_style(styles, lca, m_lca);
+                    }
+                }
+            }
+        }
         let gap = styles[usize::from(lca)].letter_spacing;
         if gap == 0.0 {
             continue;
@@ -3888,44 +3965,47 @@ fn place_span_edges<B: Brush>(layout: &Layout<B>, items: &mut [LineItemData]) {
 }
 
 /// Reorder items within line according to the bidi levels of the items
-fn reorder_line_items(runs: &mut [LineItemData]) {
-    let run_count = runs.len();
+fn reorder_bidi_levels<T>(items: &mut [T], level_of: impl Fn(&T) -> u8) {
+    let count = items.len();
 
     // Find the max level and the min *odd* level
     let mut max_level = 0;
     let mut lowest_odd_level = 255;
-    for run in runs.iter() {
-        let level = run.bidi_level;
-        let is_odd = level.to_u8() & 1 != 0;
+    for item in items.iter() {
+        let level = level_of(item);
+        let is_odd = level & 1 != 0;
 
         // Update max level
-        if level.to_u8() > max_level {
-            max_level = level.to_u8();
+        if level > max_level {
+            max_level = level;
         }
 
         // Update min odd level
-        if is_odd && level.to_u8() < lowest_odd_level {
-            lowest_odd_level = level.to_u8();
+        if is_odd && level < lowest_odd_level {
+            lowest_odd_level = level;
         }
     }
 
     // Iterate over bidi levels
     for level in (lowest_odd_level..=max_level).rev() {
-        // Iterate over text runs
         let mut i = 0;
-        while i < run_count {
-            if runs[i].bidi_level.to_u8() >= level {
+        while i < count {
+            if level_of(&items[i]) >= level {
                 let mut end = i + 1;
-                while end < run_count && runs[end].bidi_level.to_u8() >= level {
+                while end < count && level_of(&items[end]) >= level {
                     end += 1;
                 }
 
-                runs[i..end].reverse();
+                items[i..end].reverse();
                 i = end;
             }
             i += 1;
         }
     }
+}
+
+fn reorder_line_items(runs: &mut [LineItemData]) {
+    reorder_bidi_levels(runs, |r| r.bidi_level.to_u8());
 }
 
 #[cfg(test)]

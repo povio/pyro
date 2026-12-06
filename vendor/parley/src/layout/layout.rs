@@ -402,6 +402,27 @@ impl<B: Brush> Layout<B> {
         align(&mut self.data, alignment, options);
     }
 
+    /// pyro: restores each line's `inline_max_coord` after breaking with ulp `slack` so alignment
+    /// uses the box's exact width, returning the previous coordinates for [`Self::restore_max_coords`].
+    pub fn trim_max_coord_slack(&mut self, slack: f32) -> alloc::vec::Vec<f32> {
+        let mut saved = alloc::vec::Vec::with_capacity(self.data.lines.len());
+        if slack <= 0.0 {
+            return saved;
+        }
+        for line in &mut self.data.lines {
+            saved.push(line.metrics.inline_max_coord);
+            line.metrics.inline_max_coord = (line.metrics.inline_max_coord - slack).max(line.metrics.inline_min_coord);
+        }
+        saved
+    }
+
+    /// pyro: restores `inline_max_coord` values saved by [`Self::trim_max_coord_slack`].
+    pub fn restore_max_coords(&mut self, saved: &[f32]) {
+        for (line, &max) in self.data.lines.iter_mut().zip(saved) {
+            line.metrics.inline_max_coord = max;
+        }
+    }
+
     /// pyro: CSS Text 4 `text-group-align`: aligns the lines (as [`Self::align`]) within a group
     /// as wide as the widest line's content, then places the group in each line box: `left` of
     /// the free space goes to the group's left (0 at the left edge, 1 at the right, 0.5 centred).
@@ -414,7 +435,7 @@ impl<B: Brush> Layout<B> {
             .fold(0.0f32, f32::max);
         // As wide as a box of the group's min-content width: whole layout units (1/64 CSS px).
         let scale = if self.data.scale > 0.0 { self.data.scale } else { 1.0 };
-        let group = (group / scale * 64.0).ceil() / 64.0 * scale;
+        let group = (group / scale * 64.0 - 0.01).ceil() / 64.0 * scale;
         let saved: alloc::vec::Vec<(f32, f32)> = self
             .data
             .lines

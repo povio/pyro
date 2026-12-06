@@ -83,10 +83,24 @@ pub(crate) fn shape_text<'a, B: Brush>(
 
     let mut fq = fcx.collection.query(&mut fcx.source_cache);
 
+    let visual_widths = span_visual_widths(text, analysis, inline_boxes);
+    let mut split_bytes: Vec<usize> = inline_boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            (b.inline_box.id != u64::MAX
+                && b.inline_box.kind.is_span_edge()
+                && visual_widths[i] == Some(0.0))
+                .then_some(b.inline_box.index)
+        })
+        .collect();
+    split_bytes.sort_unstable();
+    split_bytes.dedup();
+
     let mut inline_box_iter = inline_boxes
         .iter()
-        .map(|b| &b.inline_box)
-        .filter(|b| b.kind != InlineBoxKind::OutOfFlow)
+        .enumerate()
+        .filter(|(_, b)| b.inline_box.kind != InlineBoxKind::OutOfFlow)
         .peekable();
 
     // Merge font features with letter-spacing ligature suppression.
@@ -192,20 +206,25 @@ pub(crate) fn shape_text<'a, B: Brush>(
                 // We loop because there may be multiple boxes at this index.
                 let mut split = false;
                 let mut atomic = false;
-                while let Some(inline_box) = inline_box_iter.peek() {
+                while let Some(&(box_idx, layout_box)) = inline_box_iter.peek() {
+                    let inline_box = &layout_box.inline_box;
                     if inline_box.index < byte_index {
                         // Inline boxes *before* this index are popped (this occurs if the itemizer
                         // split a run and we were not called, such as at a bidi boundary).
                         inline_box_iter.next();
                     } else if inline_box.index == byte_index {
-                        // pyro: an atomic inline, or the edge of an inline box with a margin,
-                        // border or padding, breaks the shaping context: no joining across it
-                        // (CSS Text 3 § 7.3, WPT css-text `shaping-009`).
+                        // pyro: an atomic inline, or the edge of an inline box with a visual
+                        // margin, border or padding at this boundary, breaks the shaping context
+                        // (CSS Text 3 § 7.3, WPT css-text `boundary-shaping-009`). Span edges
+                        // whose visual width here is 0 keep shaping whole and split `ShapedRun` afterward.
+                        let defer_split = inline_box.id != u64::MAX
+                            && inline_box.kind.is_span_edge()
+                            && visual_widths[box_idx] == Some(0.0);
                         atomic |= inline_box.kind == InlineBoxKind::InFlow
                             || (matches!(inline_box.kind, InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd)
-                                && inline_box.width > 0.0);
+                                && visual_widths[box_idx].unwrap_or(inline_box.width) != 0.0);
                         inline_box_iter.next();
-                        split = true;
+                        split |= !defer_split;
                     } else {
                         break;
                     }
@@ -306,6 +325,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
         font_selector,
         layout.data.shaped_text_mut(),
     );
+    layout.data.shaped_text_mut().split_runs_at_bytes(&split_bytes);
 
     let box_levels = inline_box_levels(text, analysis, inline_boxes);
     let mut inline_box_iter = inline_boxes
@@ -408,6 +428,95 @@ fn spacing_trim<B: Brush>(style: &ResolvedStyle<B>) -> parley_engine::shape::Spa
         | TextSpacingTrim::TrimStart
         | TextSpacingTrim::TrimBoth => SpacingTrim::Adjacent,
     }
+}
+
+/// pyro: visual edge width at each `SpanStart`/`SpanEnd` boundary in `inline_boxes`. When a
+/// span's content runs opposite to its `rtl` direction in bidi reordering, its physical edges trade
+/// visual sides relative to its logical start and end bytes.
+fn span_visual_widths(
+    text: &str,
+    analysis: &Analysis,
+    inline_boxes: &[LayoutInlineBox],
+) -> Vec<Option<f32>> {
+    let mut widths: Vec<Option<f32>> = inline_boxes
+        .iter()
+        .map(|b| b.inline_box.kind.is_span_edge().then_some(b.inline_box.width))
+        .collect();
+    let mut stack: Vec<(usize, u64)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (idx, b) in inline_boxes.iter().enumerate() {
+        match b.inline_box.kind {
+            InlineBoxKind::SpanStart => stack.push((idx, b.inline_box.id)),
+            InlineBoxKind::SpanEnd => {
+                if let Some(pos) = stack.iter().rposition(|&(_, id)| id == b.inline_box.id) {
+                    let (start_idx, _) = stack.remove(pos);
+                    pairs.push((start_idx, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    if pairs.is_empty() {
+        return widths;
+    }
+    let char_levels = analysis.bidi_levels();
+    let para_rtl = analysis.paragraph_level().is_rtl();
+    let removed = |c: char| {
+        matches!(c, '\u{202A}'..='\u{202E}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
+    };
+    let char_offsets: Vec<usize> = if char_levels.is_empty() {
+        Vec::new()
+    } else {
+        text.char_indices().map(|(b, _)| b).collect()
+    };
+    for (start_idx, end_idx) in pairs {
+        let s_box = &inline_boxes[start_idx].inline_box;
+        let e_box = &inline_boxes[end_idx].inline_box;
+        let s_byte = s_box.index.min(text.len());
+        let e_byte = e_box.index.min(text.len());
+        if s_byte >= e_byte {
+            let w = s_box.width.max(e_box.width);
+            widths[start_idx] = Some(w);
+            widths[end_idx] = Some(w);
+            continue;
+        }
+        let mut saw_content = false;
+        let mut all_opposite = true;
+        if char_levels.is_empty() {
+            for c in text[s_byte..e_byte].chars() {
+                if !removed(c) {
+                    saw_content = true;
+                    if para_rtl == s_box.rtl {
+                        all_opposite = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let first_char = char_offsets.partition_point(|&b| b < s_byte);
+            for (offset, c) in text[s_byte..e_byte].chars().enumerate() {
+                if !removed(c) {
+                    saw_content = true;
+                    let level_rtl = char_levels
+                        .get(first_char + offset)
+                        .map_or(para_rtl, |l| l.is_rtl());
+                    if level_rtl == s_box.rtl {
+                        all_opposite = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !saw_content {
+            let w = s_box.width.max(e_box.width);
+            widths[start_idx] = Some(w);
+            widths[end_idx] = Some(w);
+        } else if all_opposite {
+            widths[start_idx] = Some(e_box.width);
+            widths[end_idx] = Some(s_box.width);
+        }
+    }
+    widths
 }
 
 /// pyro: the bidi level of each inline box. An atomic or out-of-flow box takes the level it

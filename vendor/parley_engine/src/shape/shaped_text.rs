@@ -425,6 +425,110 @@ impl ShapedText {
         }
     }
 
+    /// Splits any shaped run strictly spanning any sorted byte offset in `split_bytes` into
+    /// contiguous sub-runs at the first cluster starting at or after that byte offset, preserving
+    /// the original shaping across the boundary.
+    pub fn split_runs_at_bytes(&mut self, split_bytes: &[usize]) {
+        if split_bytes.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.runs.len() + split_bytes.len());
+        for run in self.runs.drain(..) {
+            let start_pos = split_bytes.partition_point(|&b| b <= run.range.byte_range.start);
+            let end_pos = split_bytes.partition_point(|&b| b < run.range.byte_range.end);
+            if start_pos >= end_pos {
+                out.push(run);
+                continue;
+            }
+            let mut cur_byte_start = run.range.byte_range.start;
+            let mut cur_char_start = run.characters_range.start;
+            let mut cur_cluster_start = run.shaped_clusters_range.start;
+            let make_sub_run = |byte_range: Range<usize>,
+                                char_range: Range<usize>,
+                                chars_range: Range<u32>,
+                                clusters_range: Range<u32>,
+                                glyphs: &[Glyph],
+                                shaped_clusters: &[ShapedCluster]| {
+                let advance: f32 = shaped_clusters[clusters_range.start as usize..clusters_range.end as usize]
+                    .iter()
+                    .map(|c| c.advance)
+                    .sum();
+                let mut glyph_min = usize::MAX;
+                let mut glyph_max = 0;
+                for c in &shaped_clusters[clusters_range.start as usize..clusters_range.end as usize] {
+                    if !c.has_inline_glyph() && c.glyph_len() > 0 {
+                        let gs = c.glyph_offset as usize;
+                        let ge = gs + usize::from(c.glyph_len());
+                        glyph_min = glyph_min.min(gs);
+                        glyph_max = glyph_max.max(ge);
+                    }
+                }
+                let glyphs_range = if glyph_min < glyph_max {
+                    glyph_min..glyph_max.min(glyphs.len())
+                } else {
+                    run.glyphs_range.start..run.glyphs_range.start
+                };
+                ShapedRun {
+                    segment_start: run.segment_start,
+                    range: TextRange {
+                        byte_range,
+                        char_range,
+                    },
+                    font_size: run.font_size,
+                    font_index: run.font_index,
+                    characters_range: chars_range,
+                    shaped_clusters_range: clusters_range,
+                    glyphs_range,
+                    normalized_coords_range: run.normalized_coords_range.clone(),
+                    bidi_level: run.bidi_level,
+                    advance,
+                    hyphen: run.hyphen,
+                    upright_advance: run.upright_advance,
+                    vertical_shaped: run.vertical_shaped,
+                    font_metrics: run.font_metrics,
+                }
+            };
+            let range_char_offset = |idx: u32| run.range.char_range.start + (idx - run.characters_range.start) as usize;
+            for &split_byte in &split_bytes[start_pos..end_pos] {
+                let split_cluster = (cur_cluster_start..run.shaped_clusters_range.end).find(|&c_idx| {
+                    let first_char = self.shaped_clusters[c_idx as usize].chars_range().start as usize;
+                    self.characters[first_char].text_byte_start as usize >= split_byte
+                });
+                let Some(split_cluster) = split_cluster else {
+                    break;
+                };
+                if split_cluster == cur_cluster_start || split_cluster >= run.shaped_clusters_range.end {
+                    continue;
+                }
+                let split_char_local = self.shaped_clusters[split_cluster as usize].chars_range().start;
+                let split_byte_actual = self.characters[split_char_local as usize].text_byte_start as usize;
+                let sub_char_start = range_char_offset(cur_char_start);
+                let sub_char_end = range_char_offset(split_char_local);
+                out.push(make_sub_run(
+                    cur_byte_start..split_byte_actual,
+                    sub_char_start..sub_char_end,
+                    cur_char_start..split_char_local,
+                    cur_cluster_start..split_cluster,
+                    &self.glyphs,
+                    &self.shaped_clusters,
+                ));
+                cur_byte_start = split_byte_actual;
+                cur_char_start = split_char_local;
+                cur_cluster_start = split_cluster;
+            }
+            let sub_char_start = range_char_offset(cur_char_start);
+            out.push(make_sub_run(
+                cur_byte_start..run.range.byte_range.end,
+                sub_char_start..run.range.char_range.end,
+                cur_char_start..run.characters_range.end,
+                cur_cluster_start..run.shaped_clusters_range.end,
+                &self.glyphs,
+                &self.shaped_clusters,
+            ));
+        }
+        self.runs = out;
+    }
+
     /// The shaped runs.
     ///
     /// Each run contains glyphs that can be rendered with a single font.
@@ -1051,8 +1155,15 @@ fn process_shaped_clusters<'a>(
             )
         };
 
+        // Also split when a zero-glyph joiner or format character following whitespace carries a soft
+        // wrap opportunity that HarfBuzz absorbed into the whitespace's cluster.
         let mut breaks = (cluster.characters_start..char_end.saturating_sub(1))
-            .filter(|&index| characters[index].flags.is_soft_hyphen())
+            .filter(|&index| {
+                characters[index].flags.is_soft_hyphen()
+                    || (first_character.whitespace != Whitespace::None
+                        && characters[index + 1].grapheme_start
+                        && characters[index + 1].flags.is_soft_wrap_opportunity())
+            })
             .map(|index| index + 1);
         let split = breaks.next();
         shaped_clusters.push(ShapedCluster {
@@ -1074,13 +1185,16 @@ fn process_shaped_clusters<'a>(
         while let Some(start) = next {
             next = breaks.next();
             let first = characters[start];
+            let mut flags = ShapedClusterFlags::new(0)
+                .with_grapheme_start(true)
+                .with_first_char(first.flags.is_soft_wrap_opportunity(), first.whitespace);
+            if characters[start - 1].flags.is_soft_hyphen() {
+                flags = flags.discretionary_continuation();
+            }
             shaped_clusters.push(ShapedCluster {
                 chars_range: (start as u32, next.unwrap_or(char_end) as u32),
                 style_index: first.style_index,
-                flags: ShapedClusterFlags::new(0)
-                    .discretionary_continuation()
-                    .with_grapheme_start(true)
-                    .with_first_char(first.flags.is_soft_wrap_opportunity(), first.whitespace),
+                flags,
                 glyph_offset: 0,
                 advance: 0.,
             });
