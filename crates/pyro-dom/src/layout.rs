@@ -393,7 +393,7 @@ pub struct Layout {
     /// changes.
     /// pyro: with the anchor selected in it and the suppression-trigger values of the anchor and
     /// its ancestors then (`anchor_fingerprint`).
-    scroll_anchors: FxHashMap<Option<NodeId>, (Rc<LayoutResult>, Option<(NodeId, String)>)>,
+    scroll_anchors: FxHashMap<Option<NodeId>, (Rc<LayoutResult>, Option<(NodeId, String)>, f64)>,
     /// pyro: the part of an anchoring adjustment each scroller (`None`: the viewport) has not
     /// applied yet, as scroll offsets are whole CSS px here (Chromium keeps them fractional: WPT
     /// `device-pixel-adjustment` adds 0.5px twice and reads 1px more). Dropped by a script's write.
@@ -5887,10 +5887,11 @@ impl Layout {
             return;
         }
         let result = self.layout_result(dom);
+        let vw = self.without_scrollbars(dom, self.window_size()).0;
         let anchor = self
-            .scroll_anchor(dom, &result, scroller, &|_| true)
+            .scroll_anchor(dom, &result, scroller, &|_| true, None)
             .map(|anchor| (anchor, self.anchor_fingerprint(dom, scroller, anchor)));
-        self.scroll_anchors.insert(scroller, (result, anchor));
+        self.scroll_anchors.insert(scroller, (result, anchor, vw));
     }
 
     /// pyro: the computed values of the properties whose change is a suppression trigger (CSS
@@ -5934,6 +5935,7 @@ impl Layout {
         flow: &LayoutResult,
         scroller: Option<NodeId>,
         keep: &dyn Fn(NodeId) -> bool,
+        vw_override: Option<f64>,
     ) -> Option<NodeId> {
         let Some(scroller) = scroller else {
             // pyro: the viewport (CSS Scroll Anchoring 1 § 2.2: the document scroller): the
@@ -5945,7 +5947,8 @@ impl Layout {
                 return None;
             }
             let (left, top) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
-            let (width, height) = self.without_scrollbars(dom, self.window_size());
+            let (cur_w, height) = self.without_scrollbars(dom, self.window_size());
+            let width = vw_override.unwrap_or(cur_w);
             // (An absolute box's containing block is inside the document: `positioned`.)
             let (pad_top, pad_bottom, pad_left, pad_right) = if self.block_scroll_is_horizontal(dom, None) {
                 let (pl, pr) = self.scroll_padding_horizontal(dom, root, width);
@@ -6168,7 +6171,7 @@ impl Layout {
             return false;
         }
         let flow = self.layout_result(dom);
-        self.scroll_anchors.values().any(|(old, _)| !Rc::ptr_eq(old, &flow))
+        self.scroll_anchors.values().any(|(old, _, _)| !Rc::ptr_eq(old, &flow))
     }
 
     /// `contain: paint` (also `strict`, `content`): the box clips its descendants' overflow.
@@ -6191,10 +6194,11 @@ impl Layout {
             return;
         }
         let flow = self.layout_result(dom);
-        let mut anchors: Vec<(Option<NodeId>, Rc<LayoutResult>, Option<(NodeId, String)>)> =
-            self.scroll_anchors.iter().map(|(&k, (v, a))| (k, v.clone(), a.clone())).collect();
-        anchors.sort_by_key(|(k, _, _)| k.map(|k| (k.idx, k.gen)));
-        for (scroller, old, captured) in anchors {
+        let new_vw = self.without_scrollbars(dom, self.window_size()).0;
+        let mut anchors: Vec<(Option<NodeId>, Rc<LayoutResult>, Option<(NodeId, String)>, f64)> =
+            self.scroll_anchors.iter().map(|(&k, (v, a, vw))| (k, v.clone(), a.clone(), *vw)).collect();
+        anchors.sort_by_key(|(k, _, _, _)| k.map(|k| (k.idx, k.gen)));
+        for (scroller, old, captured, old_vw) in anchors {
             if Rc::ptr_eq(&old, &flow) {
                 continue;
             }
@@ -6215,7 +6219,7 @@ impl Layout {
             }
             let el = scroller;
             let keep = |n: NodeId| flow.get(n).is_some();
-            let Some(anchor) = self.scroll_anchor(dom, &old, el, &keep) else { continue };
+            let Some(anchor) = self.scroll_anchor(dom, &old, el, &keep, Some(old_vw)) else { continue };
             // A suppression trigger on the anchor or an ancestor since: no adjustment.
             let suppressed = captured.as_ref().is_some_and(|(captured, fingerprint)| {
                 *captured == anchor && self.anchor_fingerprint(dom, el, anchor) != *fingerprint
@@ -6228,13 +6232,28 @@ impl Layout {
                 Some(el) => {
                     let (Some(sb), Some(osb)) = (flow.get(el), old.get(el)) else { continue };
                     if horiz {
-                        (ab.rect.x - sb.rect.x) - (oab.rect.x - osb.rect.x)
+                        if self.scroll_reversed(dom, el, Axis::Width) {
+                            (ab.rect.x + ab.rect.width - (sb.rect.x + sb.rect.width))
+                                - (oab.rect.x + oab.rect.width - (osb.rect.x + osb.rect.width))
+                        } else {
+                            (ab.rect.x - sb.rect.x) - (oab.rect.x - osb.rect.x)
+                        }
                     } else {
                         (ab.rect.y - sb.rect.y) - (oab.rect.y - osb.rect.y)
                     }
                 }
                 // The viewport has no box: document coordinates.
-                None => if horiz { ab.rect.x - oab.rect.x } else { ab.rect.y - oab.rect.y },
+                None => if horiz {
+                    let reversed = dom.document_element(self.document()).ok().flatten()
+                        .is_some_and(|r| self.scroll_reversed(dom, r, Axis::Width));
+                    if reversed {
+                        (ab.rect.x + ab.rect.width - new_vw) - (oab.rect.x + oab.rect.width - old_vw)
+                    } else {
+                        ab.rect.x - oab.rect.x
+                    }
+                } else {
+                    ab.rect.y - oab.rect.y
+                },
             };
             let total = cur as f64 + self.scroll_anchor_carry.get(&el).copied().unwrap_or(0.0) + delta;
             let (lo, hi) = if horiz {

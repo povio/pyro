@@ -4055,6 +4055,23 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         })
     }
 
+    fn anchor_center_scroll_offset(&self, candidate: NodeId, container: NodeId, trial: bool) -> taffy::Point<f32> {
+        if !trial {
+            if let Some(&(_, snap)) = self.anchor_area_snapshots.borrow().get(&dom_node_id(candidate)) {
+                use stylo_taffy::WritingModeExt;
+                return self.node_from_id(container).primary_styles().map_or(snap, |style| {
+                    let wm = style.writing_mode;
+                    let mut logical = wm.logical_point(snap);
+                    if wm.swaps_axes() && !wm.is_vertical_lr() {
+                        logical.y = -logical.y;
+                    }
+                    logical
+                });
+            }
+        }
+        self.position_try_scroll_offset_in_layout_axes(candidate, container)
+    }
+
     fn uses_calc_size(&self, id: NodeId) -> bool {
         self.node_from_id(id).primary_styles().is_some_and(|styles| has_calc_size(&styles))
     }
