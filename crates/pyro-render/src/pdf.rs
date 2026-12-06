@@ -585,7 +585,9 @@ pub fn write(
                 }
             }
         }
-        if jobs.len() >= 2 {
+        let heavy_work =
+            jobs.iter().any(|(key, data)| key.1.is_some() || pyro_raster::jpeg_source(data.data.id()).is_none());
+        if jobs.len() >= 2 && heavy_work {
             let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
             let next = std::sync::atomic::AtomicUsize::new(0);
             let results: Vec<std::sync::Mutex<Vec<((u64, Option<(u32, u32)>), Option<krilla::image::Image>)>>> =

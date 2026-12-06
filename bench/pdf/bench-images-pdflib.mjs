@@ -1,7 +1,8 @@
 // Benchmark: PDF image embedding — Pyro (default / 300 dpi / 150 dpi) vs pdf-lib.
 //
-// Measures wall-clock time (both PDF print-only and full navigate+print e2e),
-// output PDF size, and /DCTDecode XObject count across four image-heavy workloads:
+// Measures wall-clock time (both Pyro Engine PDF `paint + pdf` and full CDP
+// `Page.printToPDF`), output PDF size, and /DCTDecode XObject count across
+// four image-heavy workloads:
 //   1. photo-grid-20:     20 distinct 1600x1200 JPEGs in object-fit: cover cards
 //   2. oversized-hero-5:  5 distinct 3000x2000 JPEGs in 180x120px thumbnails
 //   3. mixed-jpeg-png:    10 JPEGs (1200x900) + 10 transparent PNGs (600x600)
@@ -252,8 +253,7 @@ class CdpClient {
   }
 }
 
-async function runPyroPrint(cdp, sessionId, url, imageDpi) {
-  const tNav0 = performance.now();
+async function navigateAndPrime(cdp, sessionId, url) {
   const loaded = cdp.waitFor('Page.loadEventFired');
   await cdp.send('Page.navigate', { url }, sessionId);
   await loaded;
@@ -265,8 +265,24 @@ async function runPyroPrint(cdp, sessionId, url, imageDpi) {
     },
     sessionId,
   );
-  const navMs = performance.now() - tNav0;
+  // Prime Blitz layout image fetches once so subsequent printToPDF calls measure PDF generation.
+  await cdp.send(
+    'Page.printToPDF',
+    {
+      paperWidth: 8.5,
+      paperHeight: 11,
+      marginTop: 0,
+      marginBottom: 0,
+      marginLeft: 0,
+      marginRight: 0,
+      printBackground: true,
+      preferCSSPageSize: true,
+    },
+    sessionId,
+  );
+}
 
+async function printOnce(cdp, sessionId, imageDpi) {
   const params = {
     paperWidth: 8.5,
     paperHeight: 11,
@@ -279,11 +295,12 @@ async function runPyroPrint(cdp, sessionId, url, imageDpi) {
   };
   if (imageDpi !== null) params.imageDpi = imageDpi;
 
-  const tPrint0 = performance.now();
+  const t0 = performance.now();
   const res = await cdp.send('Page.printToPDF', params, sessionId);
-  const printMs = performance.now() - tPrint0;
-
-  return { pdf: Buffer.from(res.data, 'base64'), printMs, e2eMs: navMs + printMs };
+  const cdpMs = performance.now() - t0;
+  const ms = res.pyro?.ms ?? {};
+  const engineMs = (ms.paint ?? 0) + (ms.pdf ?? 0);
+  return { pdf: Buffer.from(res.data, 'base64'), engineMs, cdpMs };
 }
 
 async function main() {
@@ -334,9 +351,16 @@ async function main() {
     const results = [];
     for (const w of workloads) {
       activeWorkload = w;
+
+      // Clear previous workload rasters before loading the next one.
+      const blankLoaded = cdp.waitFor('Page.loadEventFired');
+      await cdp.send('Page.navigate', { url: 'about:blank' }, sessionId);
+      await blankLoaded;
+      await navigateAndPrime(cdp, sessionId, `http://127.0.0.1:${httpPort}/index.html?w=${w.name}`);
+
       const pdflibTimes = [];
       let pdflibPdf = null;
-      const pyroData = Object.fromEntries(pyroVariants.map((v) => [v.label, { printTimes: [], e2eTimes: [], size: 0, dct: 0 }]));
+      const pyroData = Object.fromEntries(pyroVariants.map((v) => [v.label, { engineTimes: [], cdpTimes: [], size: 0, dct: 0 }]));
 
       for (let r = 0; r < WARMUP + REPS; r++) {
         const t0 = performance.now();
@@ -348,11 +372,10 @@ async function main() {
         }
 
         for (const v of pyroVariants) {
-          const url = `http://127.0.0.1:${httpPort}/index.html?w=${w.name}&d=${v.dpi ?? 'full'}&r=${r}`;
-          const out = await runPyroPrint(cdp, sessionId, url, v.dpi);
+          const out = await printOnce(cdp, sessionId, v.dpi);
           if (r >= WARMUP) {
-            pyroData[v.label].printTimes.push(out.printMs);
-            pyroData[v.label].e2eTimes.push(out.e2eMs);
+            pyroData[v.label].engineTimes.push(out.engineMs);
+            pyroData[v.label].cdpTimes.push(out.cdpMs);
             pyroData[v.label].size = out.pdf.length;
             pyroData[v.label].dct = countOccurrences(out.pdf, '/DCTDecode');
           }
@@ -365,39 +388,37 @@ async function main() {
       results.push({
         workload: w.name,
         engine: 'pdf-lib',
-        printMedianMs: Number(pdflibStats.median.toFixed(2)),
-        printP95Ms: Number(pdflibStats.p95.toFixed(2)),
-        e2eMedianMs: Number(pdflibStats.median.toFixed(2)),
+        engineMedianMs: Number(pdflibStats.median.toFixed(2)),
+        cdpMedianMs: Number(pdflibStats.median.toFixed(2)),
         sizeKb: Number((pdflibSize / 1024).toFixed(1)),
         dctCount: pdflibDct,
-        printSpeedVsPdfLib: 1.0,
+        engineSpeedVsPdfLib: 1.0,
         sizeVsPdfLib: 1.0,
       });
 
       for (const v of pyroVariants) {
         const d = pyroData[v.label];
-        const ps = stats(d.printTimes);
-        const es = stats(d.e2eTimes);
+        const es = stats(d.engineTimes);
+        const cs = stats(d.cdpTimes);
         results.push({
           workload: w.name,
           engine: v.label,
-          printMedianMs: Number(ps.median.toFixed(2)),
-          printP95Ms: Number(ps.p95.toFixed(2)),
-          e2eMedianMs: Number(es.median.toFixed(2)),
+          engineMedianMs: Number(es.median.toFixed(2)),
+          cdpMedianMs: Number(cs.median.toFixed(2)),
           sizeKb: Number((d.size / 1024).toFixed(1)),
           dctCount: d.dct,
-          printSpeedVsPdfLib: Number((pdflibStats.median / ps.median).toFixed(2)),
+          engineSpeedVsPdfLib: Number((pdflibStats.median / es.median).toFixed(2)),
           sizeVsPdfLib: Number((d.size / pdflibSize).toFixed(2)),
         });
       }
     }
 
     console.log(`\nPDF Image Benchmark (reps=${REPS}, warmup=${WARMUP}, pyro=${PYRO_BIN})\n`);
-    console.log('| Workload | Engine | Print Median (ms) | Print p95 (ms) | E2E Median (ms) | Size (KB) | /DCTDecode | Print Speed vs pdf-lib | Size vs pdf-lib |');
-    console.log('|---|---|---:|---:|---:|---:|---:|---:|---:|');
+    console.log('| Workload | Engine | Engine PDF (ms) | CDP Print (ms) | Size (KB) | /DCTDecode | Engine Speed vs pdf-lib | Size vs pdf-lib |');
+    console.log('|---|---|---:|---:|---:|---:|---:|---:|');
     for (const row of results) {
       console.log(
-        `| ${row.workload} | ${row.engine} | ${row.printMedianMs.toFixed(2)} | ${row.printP95Ms.toFixed(2)} | ${row.e2eMedianMs.toFixed(2)} | ${row.sizeKb.toFixed(1)} | ${row.dctCount} | ${row.printSpeedVsPdfLib.toFixed(2)}x | ${row.sizeVsPdfLib.toFixed(2)}x |`,
+        `| ${row.workload} | ${row.engine} | ${row.engineMedianMs.toFixed(2)} | ${row.cdpMedianMs.toFixed(2)} | ${row.sizeKb.toFixed(1)} | ${row.dctCount} | ${row.engineSpeedVsPdfLib.toFixed(2)}x | ${row.sizeVsPdfLib.toFixed(2)}x |`,
       );
     }
 

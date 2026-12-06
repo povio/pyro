@@ -802,27 +802,25 @@ impl Drop for BodyStore {
 /// Standard base64 with padding, as CDP carries binary bodies.
 pub fn base64_encode(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    // Bytes, not `String::push`: a printed PDF or a screenshot is megabytes of it.
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let out_len = input.len().div_ceil(3) * 4;
+    let mut out = vec![0u8; out_len];
     let whole = input.chunks_exact(3);
     let rest = whole.remainder();
-    for chunk in whole {
+    let whole_out = whole.len() * 4;
+    for (chunk, dst) in whole.zip(out[..whole_out].chunks_exact_mut(4)) {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.extend_from_slice(&[
-            ALPHABET[(n >> 18) as usize & 63],
-            ALPHABET[(n >> 12) as usize & 63],
-            ALPHABET[(n >> 6) as usize & 63],
-            ALPHABET[n as usize & 63],
-        ]);
+        dst[0] = ALPHABET[(n >> 18) as usize & 63];
+        dst[1] = ALPHABET[(n >> 12) as usize & 63];
+        dst[2] = ALPHABET[(n >> 6) as usize & 63];
+        dst[3] = ALPHABET[n as usize & 63];
     }
     if !rest.is_empty() {
         let n = (u32::from(rest[0]) << 16) | (u32::from(*rest.get(1).unwrap_or(&0)) << 8);
-        out.extend_from_slice(&[
-            ALPHABET[(n >> 18) as usize & 63],
-            ALPHABET[(n >> 12) as usize & 63],
-            if rest.len() > 1 { ALPHABET[(n >> 6) as usize & 63] } else { b'=' },
-            b'=',
-        ]);
+        let tail = &mut out[whole_out..];
+        tail[0] = ALPHABET[(n >> 18) as usize & 63];
+        tail[1] = ALPHABET[(n >> 12) as usize & 63];
+        tail[2] = if rest.len() > 1 { ALPHABET[(n >> 6) as usize & 63] } else { b'=' };
+        tail[3] = b'=';
     }
     String::from_utf8(out).expect("the base64 alphabet is ASCII")
 }
