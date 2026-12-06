@@ -93,6 +93,13 @@ pub(crate) struct LineTrim {
     pub over: bool,
 }
 
+/// The amount trimmed from one side of `line` in layout units for `trim`.
+pub(crate) fn line_trim(line: &parley::Line<'_, crate::node::TextBrush>, trim: LineTrim) -> f32 {
+    let edge = line.span_text_edge(line.root_style(), trim.edge, trim.over);
+    let m = line.metrics();
+    if trim.over { edge - m.block_min_coord } else { m.block_max_coord - edge }
+}
+
 /// The trims of the first line (block-start side) and of the last line (block-end side) of the
 /// inline root `root`: those of the nearest block container with `text-box-trim` whose first or
 /// last formatted line that line is.

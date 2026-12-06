@@ -642,12 +642,13 @@ impl crate::document::BaseDocument {
     /// `pseudoElement: '::backdrop'`, `ElementData::sampled_backdrop`) cascaded on it.
     pub fn backdrop_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
         let base = self.pseudo_element_style_in_tree(node_id, &style::selector_parser::PseudoElement::Backdrop, false, false)?;
-        let Some(block) = self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_backdrop.clone()) else {
+        let node = self.nodes.get(node_id)?;
+        let Some(block) = node.element_data().and_then(|e| e.sampled_backdrop.as_ref()) else {
             return Some(base);
         };
-        let read_guard = self.guard.read();
-        let guards = style::shared_lock::StylesheetGuards::same(&read_guard);
-        Some(self.stylist.compute_for_declarations::<&crate::Node>(&guards, &base, block))
+        let primary = node.primary_styles()?;
+        self.animated_pseudo_style(node, &style::selector_parser::PseudoElement::Backdrop, &primary, Some(&base), block)
+            .or(Some(base))
     }
 
     /// Returns the computed style of `pseudo` on `node_id` only if at least one CSS rule matches it.
@@ -684,33 +685,39 @@ impl crate::document::BaseDocument {
         if !generated_only && *pseudo == style::selector_parser::PseudoElement::Backdrop {
             return self.backdrop_style(node_id);
         }
+        let base = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)?;
+        let node = self.nodes.get(node_id)?;
+        if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
+            let (anim, trans) = node
+                .element_data()
+                .map(|e| (&e.sampled_picker.0, &e.sampled_picker.1))?;
+            if anim.is_none() && trans.is_none() {
+                return Some(base);
+            }
+            let Some(primary) = node.primary_styles() else {
+                return Some(base);
+            };
+            return self
+                .cascade_pseudo_effects(node, pseudo, &primary, Some(&base), anim.as_ref(), trans.as_ref())
+                .or(Some(base));
+        }
         let sampled = match pseudo {
             style::selector_parser::PseudoElement::Checkmark => {
-                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_checkmark.clone())
+                node.element_data().and_then(|e| e.sampled_checkmark.as_ref())
             }
             style::selector_parser::PseudoElement::PickerIcon => {
-                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_picker_icon.clone())
+                node.element_data().and_then(|e| e.sampled_picker_icon.as_ref())
             }
             _ => None,
         };
-        if let Some(block) = sampled {
-            let node = self.nodes.get(node_id)?;
-            let primary = node.primary_styles()?;
-            let read_guard = self.guard.read();
-            let guards = StylesheetGuards::same(&read_guard);
-            let _layout_thread_scope = LayoutThreadScope::enter();
-            return self.stylist.lazily_compute_pseudo_element_style_with_animations::<&crate::Node>(
-                &guards,
-                node,
-                pseudo,
-                RuleInclusion::All,
-                &primary,
-                false,
-                None,
-                Some(block),
-            );
-        }
-        self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)
+        let Some(block) = sampled else {
+            return Some(base);
+        };
+        let Some(primary) = node.primary_styles() else {
+            return Some(base);
+        };
+        self.animated_pseudo_style(node, pseudo, &primary, Some(&base), block)
+            .or(Some(base))
     }
 
     /// [`Self::pseudo_element_style`] of a pseudo-element of a pseudo-element tree that `only_child`
@@ -737,6 +744,24 @@ impl crate::document::BaseDocument {
                 if !primary.get_box().display.is_list_item() { return None; }
                 let _scope = LayoutThreadScope::enter();
                 return crate::layout::list::marker_pseudo_style(self, node_id, &primary);
+            }
+            if *pseudo == PseudoElement::PickerSelect {
+                let (primary, _) = stored?;
+                if !node.element_data().is_some_and(|e| e.name.local == local_name!("select") && e.name.ns == ns!(html)) {
+                    return None;
+                }
+                let _scope = LayoutThreadScope::enter();
+                let read_guard = self.guard.read();
+                let guards = StylesheetGuards::same(&read_guard);
+                return self.stylist.lazily_compute_pseudo_element_style::<&Node>(
+                    &guards,
+                    node,
+                    pseudo,
+                    RuleInclusion::All,
+                    &primary,
+                    false,
+                    None,
+                );
             }
             return stored.and_then(|(_, eager)| eager);
         }
@@ -1567,7 +1592,59 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
-            NonTSPseudoClass::Heading(_) => false,
+            NonTSPseudoClass::Heading(ref levels) => {
+                let mut cur: Option<&crate::Node> = Some(self);
+                let mut level = None;
+                if let Some(el) = self.element_data()
+                    && el.name.ns == markup5ever::ns!(html)
+                {
+                    let base: Option<i32> = match el.name.local.as_ref() {
+                        "h1" => Some(1),
+                        "h2" => Some(2),
+                        "h3" => Some(3),
+                        "h4" => Some(4),
+                        "h5" => Some(5),
+                        "h6" => Some(6),
+                        _ => None,
+                    };
+                    if let Some(base) = base {
+                        let mut offset: i32 = 0;
+                        while let Some(node) = cur {
+                            if let Some(attrs) = node.attrs() {
+                                if let Some(val) = attrs
+                                    .iter()
+                                    .find(|a| &*a.name.local == "headingoffset")
+                                    .map(|a| a.value.as_str())
+                                {
+                                    if let Ok(n) = val
+                                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                                        .parse::<i32>()
+                                        && n >= 0
+                                    {
+                                        offset = (offset + n.min(8)).min(8);
+                                    }
+                                }
+                                if attrs
+                                    .iter()
+                                    .any(|a| &*a.name.local == "headingreset")
+                                {
+                                    break;
+                                }
+                            }
+                            cur = selectors::Element::parent_element(&node)
+                                .or_else(|| selectors::Element::containing_shadow_host(&node));
+                        }
+                        level = Some((base + offset).min(9));
+                    }
+                }
+                let Some(level) = level else {
+                    return false;
+                };
+                match levels {
+                    None => true,
+                    Some(list) => list.contains(&level),
+                }
+            }
         }
     }
 
@@ -1751,6 +1828,10 @@ impl<'a> TElement for BlitzNode<'a> {
             Some(PseudoElement::PickerSelect)
         } else if parent.interest_button() == Some(self.id) {
             Some(PseudoElement::InterestButton)
+        } else if parent.slider_track() == Some(self.id) {
+            Some(PseudoElement::SliderTrack)
+        } else if parent.slider_fill() == Some(self.id) {
+            Some(PseudoElement::SliderFill)
         } else {
             None
         }
@@ -1771,9 +1852,18 @@ impl<'a> TElement for BlitzNode<'a> {
 
     // pyro: styles inherit through the flat tree (a slot's assigned nodes from the slot, a shadow
     // tree's first level from the host), which `parent_element` leaves for the node trees
-    // (`crate::shadow`).
+    // (`crate::shadow`). Non-invoker children of `<select>` with a `::picker(select)` inherit
+    // from the picker pseudo-element.
     fn inheritance_parent(&self) -> Option<Self> {
-        TElement::traversal_parent(self)
+        let parent = TElement::traversal_parent(self)?;
+        if self.is_element()
+            && let Some(picker_id) = parent.picker()
+            && self.id != picker_id
+            && crate::layout::construct::base_select_invoker_button_node(parent) != Some(self.id)
+        {
+            return Some(self.with(picker_id));
+        }
+        Some(parent)
     }
 
     fn implicit_scope_for_sheet_in_shadow_root(
@@ -1950,6 +2040,10 @@ impl<'a> TElement for BlitzNode<'a> {
 
     fn skip_item_display_fixup(&self) -> bool {
         false
+    }
+
+    fn is_rendered_legend(&self) -> bool {
+        self.is_rendered_legend_in_fieldset(true)
     }
 
     fn may_have_animations(&self) -> bool {
@@ -2396,6 +2490,25 @@ impl Node {
             0
         } else {
             1
+        })
+    }
+
+    /// pyro: HTML § 4.10.14 normalized meter value in `[0.0, 1.0]`.
+    pub(crate) fn meter_value_fraction(&self) -> Option<f32> {
+        let el = self.element_data()?;
+        if el.name.ns != ns!(html) || el.name.local != local_name!("meter") {
+            return None;
+        }
+        let num = |name: LocalName| -> Option<f64> {
+            el.attr(name).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+        };
+        let min = num(local_name!("min")).unwrap_or(0.0);
+        let max = num(local_name!("max")).unwrap_or(1.0).max(min);
+        let value = num(local_name!("value")).unwrap_or(0.0).clamp(min, max);
+        Some(if max > min {
+            ((value - min) / (max - min)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
         })
     }
 

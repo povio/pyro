@@ -497,21 +497,76 @@ impl ElementCx<'_, '_> {
         }
         // pyro: a fieldset's border is not drawn behind its rendered legend's border box (HTML
         // § 15.3.13; Chromium).
-        if let Some((x0, y0, x1, y1)) = self.context.fieldset_legend_gap(self.node.id).filter(|(x0, _, x1, _)| x1 > x0) {
+        if let Some((x0, y0, x1, y1)) = self.context.fieldset_legend_gap(self.node.id) {
+            use style::logical_geometry::PhysicalSide;
             let bb = self.frame.border_box;
-            let top = bb.y0;
-            let band = self.frame.border_width.y0.max(1.0);
-            let mut clip = kurbo::BezPath::new();
-            let whole = bb.inflate(bb.width().max(bb.height()) + 1.0, bb.width().max(bb.height()) + 1.0);
-            clip.extend(kurbo::Shape::path_elements(&whole, 0.1));
-            let gap_y0 = (top - 1.0).min(y0 as f64 * self.scale);
-            let gap_y1 = (top + band).max(y1 as f64 * self.scale);
-            let gap = kurbo::Rect::new(x0 as f64 * self.scale, gap_y0, x1 as f64 * self.scale, gap_y1);
-            clip.extend(kurbo::Shape::path_elements(&gap, 0.1));
-            scene.push_clip_layer(peniko::Fill::EvenOdd, self.transform, &clip);
-            self.draw_border_unclipped(scene);
-            scene.pop_layer();
-            return;
+            let gap = match self.style.writing_mode.block_start_physical_side() {
+                PhysicalSide::Top | PhysicalSide::Bottom if x1 > x0 => {
+                    let top = bb.y0;
+                    let band = self.frame.border_width.y0.max(1.0);
+                    let gap_y0 = (top - 1.0).min(y0 as f64 * self.scale);
+                    let gap_y1 = (top + band).max(y1 as f64 * self.scale);
+                    Some(kurbo::Rect::new(x0 as f64 * self.scale, gap_y0, x1 as f64 * self.scale, gap_y1))
+                }
+                PhysicalSide::Left if y1 > y0 => {
+                    let left = bb.x0;
+                    let band = self.frame.border_width.x0.max(1.0);
+                    let gap_x0 = (left - 1.0).min(x0 as f64 * self.scale);
+                    let gap_x1 = (left + band).max(x1 as f64 * self.scale);
+                    Some(kurbo::Rect::new(gap_x0, y0 as f64 * self.scale, gap_x1, y1 as f64 * self.scale))
+                }
+                PhysicalSide::Right if y1 > y0 => {
+                    let right = bb.x1;
+                    let band = self.frame.border_width.x1.max(1.0);
+                    let gap_x0 = (right - band).min(x0 as f64 * self.scale);
+                    let gap_x1 = (right + 1.0).max(x1 as f64 * self.scale);
+                    Some(kurbo::Rect::new(gap_x0, y0 as f64 * self.scale, gap_x1, y1 as f64 * self.scale))
+                }
+                _ => None,
+            };
+            if let Some(gap) = gap {
+                let mut clip = kurbo::BezPath::new();
+                let whole = bb.inflate(bb.width().max(bb.height()) + 1.0, bb.width().max(bb.height()) + 1.0);
+                clip.extend(kurbo::Shape::path_elements(&whole, 0.1));
+                clip.extend(kurbo::Shape::path_elements(&gap, 0.1));
+                scene.push_clip_layer(peniko::Fill::EvenOdd, self.transform, &clip);
+                self.draw_border_unclipped_column_local(scene);
+                scene.pop_layer();
+                return;
+            }
+        }
+        self.draw_border_unclipped_column_local(scene);
+    }
+
+    /// pyro: when painting a rounded border inside a later multicol fragment, shift `frame` into
+    /// column-local `f64` coordinates before building corner Bezier arcs so `-offset.y` isn't folded
+    /// only after `with_device_path` / `vello_cpu` `f32` conversion (WPT `css/css-break/borders-005`).
+    fn draw_border_unclipped_column_local(&self, scene: &mut impl PaintScene) {
+        if self.context.column_pass_container.get().is_some()
+            && self.frame.has_border_radius()
+            && self.transform.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0]
+        {
+            let col_offset_y = self.context.column_block_offset.get() * self.scale;
+            if col_offset_y != 0.0 {
+                let delta = Vec2::new(0.0, col_offset_y);
+                let cx = Self {
+                    context: self.context,
+                    frame: self.frame.translated(delta),
+                    style: self.style.clone(),
+                    scale: self.scale,
+                    node: self.node,
+                    element: self.element,
+                    transform: self.transform.pre_translate(-delta),
+                    #[cfg(feature = "svg")]
+                    svg: self.svg,
+                    text_input: self.text_input,
+                    list_item: self.list_item,
+                    devtools: self.devtools,
+                    custom_widget_scene: self.custom_widget_scene,
+                };
+                cx.draw_border_unclipped(scene);
+                return;
+            }
         }
         self.draw_border_unclipped(scene);
     }
@@ -610,7 +665,37 @@ impl ElementCx<'_, '_> {
                         && is_exact(radii.top_right)
                         && is_exact(radii.bottom_right)
                         && is_exact(radii.bottom_left);
-                    if stroke_is_exact {
+                    let is_broken_slice = border.box_decoration_break
+                        == style::values::computed::BoxDecorationBreak::Slice
+                        && self.context.column_pass_container.get().is_some_and(|container| {
+                            let dom = self.context.dom.as_ref();
+                            let tree = dom.tree();
+                            let Some(columns) = dom.column_fragments(container) else {
+                                return false;
+                            };
+                            let vertical = tree[container].vertical_column_fragments().is_some();
+                            let h = if vertical {
+                                self.node.unrounded_layout().size.height
+                            } else {
+                                self.node.final_layout().size.height
+                            };
+                            super::static_top_in_container(tree, container, self.node.id, vertical)
+                                .is_some_and(|top| {
+                                    columns
+                                        .fragments
+                                        .iter()
+                                        .filter(|f| {
+                                            !f.spanner && top + h > f.start + 0.5 && top < f.end - 0.5
+                                        })
+                                        .count()
+                                        > 1
+                                })
+                        });
+                    if stroke_is_exact
+                        && (!is_broken_slice
+                            || !self.frame.has_border_radius()
+                            || width < 2.0 * self.scale)
+                    {
                         let half_width = width / 2.0;
                         // Center-line rect, and corner radii shrunk to match.
                         let centerline_box = bb - Insets::uniform(half_width);
@@ -1314,8 +1399,17 @@ impl ElementCx<'_, '_> {
         let transposed = edges.is_transposed();
         let (_, _, far, _) = edges.grid_to_physical((0.0, 0.0, 0.0, 0.0), table_width);
         let block_reversed = transposed && far != 0.0;
+        let col_offsets = (!transposed)
+            .then(|| self.context.column_inline_offsets(self.node, self.node.final_layout().location.x, self.scale))
+            .flatten();
         let snap = |origin: f64, at: f64| (origin + at).round() - origin.round();
-        let snap_x = |x: f64, _w: f64| snap(if transposed { ay } else { ax }, x);
+        let snap_x = |x: f64, _w: f64| {
+            if let Some((origin, exact_x, painted_left, _)) = col_offsets {
+                ((f64::from(origin + exact_x) + x) * self.scale).round() / self.scale - painted_left / self.scale
+            } else {
+                snap(if transposed { ay } else { ax }, x)
+            }
+        };
         let snap_y = |y: f64, w: f64| {
             if block_reversed {
                 table_width - w - snap(ax, table_width - y - w)
@@ -1388,17 +1482,34 @@ impl ElementCx<'_, '_> {
                     .collect(),
             )
         };
+        let frag_bounds = (!transposed)
+            .then(|| self.context.transform_column_range.get())
+            .flatten()
+            .and_then(|(container, frag_start, frag_end)| {
+                super::static_top_in_container(self.context.dom.as_ref().tree(), container, self.node.id, false)
+                    .map(|sy| ((frag_start - sy) as f64, (frag_end - sy) as f64))
+            });
+        let at_frag_start = |y: f64| frag_bounds.is_some_and(|(lo, _)| lo.is_finite() && (y - lo).abs() < 0.5);
+        let at_frag_end = |y: f64| frag_bounds.is_some_and(|(_, hi)| hi.is_finite() && (y - hi).abs() < 0.5);
         for line in 0..=edges.rows {
             if row_group[line].0 != line {
                 continue;
             }
             let group = row_group[line];
+            let frag_start = at_frag_start(ys[line]);
+            let frag_end = at_frag_end(ys[line]);
             for (c, end, edge) in line_runs(group, false) {
                 if edge.width > 0.0 {
                     let width = edge.width as f64;
                     let across = |col: usize| {
-                        let up = group.0.checked_sub(1).and_then(|r| best_v(r, col_group[col])).map_or(0.0, |e| e.width);
-                        let down = (group.1 < edges.rows).then(|| best_v(group.1, col_group[col])).flatten().map_or(0.0, |e| e.width);
+                        let up = (!frag_start)
+                            .then(|| group.0.checked_sub(1).and_then(|r| best_v(r, col_group[col])))
+                            .flatten()
+                            .map_or(0.0, |e| e.width);
+                        let down = (!frag_end && group.1 < edges.rows)
+                            .then(|| best_v(group.1, col_group[col]))
+                            .flatten()
+                            .map_or(0.0, |e| e.width);
                         up.max(down) as f64
                     };
                     let (x0, x1) = span(&snap_x, xs[c], across(c), xs[end], across(end));
@@ -1453,6 +1564,8 @@ impl ElementCx<'_, '_> {
             }
             crossings.sort_unstable();
             crossings.dedup();
+            let frag_start = at_frag_start(ys[hl]);
+            let frag_end = at_frag_end(ys[hl]);
             for vl in crossings {
                 let vg = col_group[vl];
                 if vg.0 != vl {
@@ -1460,8 +1573,12 @@ impl ElementCx<'_, '_> {
                 }
                 let left = vg.0.checked_sub(1).and_then(|c| best_h(hg, c));
                 let right = (vg.1 < edges.columns).then(|| best_h(hg, vg.1)).flatten();
-                let above = hg.0.checked_sub(1).and_then(|r| best_v(r, vg));
-                let below = (hg.1 < edges.rows).then(|| best_v(hg.1, vg)).flatten();
+                let above = (!frag_start)
+                    .then(|| hg.0.checked_sub(1).and_then(|r| best_v(r, vg)))
+                    .flatten();
+                let below = (!frag_end && hg.1 < edges.rows)
+                    .then(|| best_v(hg.1, vg))
+                    .flatten();
                 let across = |a: Option<blitz_dom::CollapsedEdge>, b: Option<blitz_dom::CollapsedEdge>| {
                     a.map_or(0.0, |e| e.width).max(b.map_or(0.0, |e| e.width)) as f64
                 };
@@ -1469,7 +1586,12 @@ impl ElementCx<'_, '_> {
                 if h == 0.0 || v == 0.0 {
                     continue;
                 }
-                let meeting = [left, above, right, below].into_iter().flatten().filter(|edge| edge.width > 0.0);
+                let ordered = if frag_start || frag_end {
+                    [above, right, below, left]
+                } else {
+                    [left, above, right, below]
+                };
+                let meeting = ordered.into_iter().flatten().filter(|edge| edge.width > 0.0);
                 // (Rules of one colour leave nothing to paint again: the common case.)
                 let mut colors = meeting.clone().map(|edge| edge.color);
                 let first = colors.next();
@@ -1526,18 +1648,24 @@ impl ElementCx<'_, '_> {
     /// further in than to the middle of the box.
     pub(super) fn outline_line(&self) -> Option<(BorderStyle, Color, f64, f64)> {
         let outline = self.style.get_outline();
-        // pyro: `outline-color: auto` is the accent colour of an `auto` outline when there is one,
-        // else currentcolor (CSS UI 4).
+        // pyro: `outline-color: auto` is the accent colour of an `auto` outline (defaulting to the
+        // UA focus-ring/accent colour when `accent-color` is `auto`, not `currentColor`), else
+        // `currentColor` (CSS UI 4).
         let current = self.style.clone_color();
         let color = match (&outline.outline_color.0, outline.outline_style) {
-            (ColorOrAuto::Color(color), _) => color.resolve_to_absolute(&current),
+            (ColorOrAuto::Color(color), _) => color.resolve_to_absolute(&current).as_srgb_color(),
             (ColorOrAuto::Auto, OutlineStyle::Auto) => match &self.style.get_inherited_ui().accent_color {
-                ColorOrAuto::Color(accent) => accent.resolve_to_absolute(&current),
-                ColorOrAuto::Auto => current,
+                ColorOrAuto::Color(accent) => accent.resolve_to_absolute(&current).as_srgb_color(),
+                ColorOrAuto::Auto => {
+                    if self.dark_color_scheme() {
+                        Color::from_rgba8(0x99, 0xc8, 0xff, 255)
+                    } else {
+                        Color::from_rgba8(0, 0x75, 0xff, 255)
+                    }
+                }
             },
-            (ColorOrAuto::Auto, _) => current,
-        }
-        .as_srgb_color();
+            (ColorOrAuto::Auto, _) => current.as_srgb_color(),
+        };
         let style = match outline.outline_style {
             // pyro: `auto` is Chromium's focus ring: a 2px solid line in the outline's colour
             // whatever its width, across the edge `outline-offset` from the border box (one pixel

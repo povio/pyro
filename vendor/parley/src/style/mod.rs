@@ -665,6 +665,8 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
     /// pyro: the edges the span box's content area is trimmed to (CSS Inline 3 `text-box-trim` on
     /// an inline box): its backgrounds, borders and padding start there.
     pub text_box_trim: TextBoxTrim,
+    /// pyro: whether aligned line snapping keeps this span as its own item (e.g. an inside `::marker`).
+    pub separate_snap: bool,
 }
 
 /// pyro: a font metric a span's content area can end at (CSS Inline 3 `<text-edge>`).
@@ -762,6 +764,7 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
             spacing_scales: SpacingScales::default(),
             annotation_space: AnnotationSpace::default(),
             text_box_trim: TextBoxTrim::default(),
+            separate_snap: false,
         }
     }
 }

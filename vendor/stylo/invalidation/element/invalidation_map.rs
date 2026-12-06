@@ -715,6 +715,10 @@ fn on_pseudo_class<C: Collector>(pc: &NonTSPseudoClass, collector: &mut C) -> Re
             return add_attr_dependency(&local_name!("size"), collector);
         },
         NonTSPseudoClass::Lang(..) => local_name!("lang"),
+        NonTSPseudoClass::Heading(..) => {
+            add_attr_dependency(&LocalName::from("headingoffset"), collector)?;
+            return add_attr_dependency(&LocalName::from("headingreset"), collector);
+        },
         #[cfg(feature = "servo")]
         NonTSPseudoClass::LinkTo(..) => local_name!("href"),
         NonTSPseudoClass::CustomState(ref name) => {

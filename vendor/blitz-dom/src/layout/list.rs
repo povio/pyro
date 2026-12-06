@@ -247,10 +247,21 @@ fn node_list_item_child(
         let text = crate::layout::text_transform::TextTransformer::default().transform_alone(text, &transform);
         marker = Marker::String(text);
     }
-    // pyro: digits are tabular unless a `::marker` rule declares `font-variant-numeric`.
-    let tabular_nums = !rule_style
+    // pyro: ASCII digits are tabular unless a `::marker` rule declares `font-variant-numeric`;
+    // non-Latin digits (such as Devanagari in Kohinoor) have wider `tnum` glyphs than `<bdi>` text
+    // and strip UA `tnum` unless `font-variant-numeric: tabular-nums` is declared or inherited.
+    let declares_fvn = rule_style
         .as_ref()
         .is_some_and(|style| doc.style_declares(style, &[style::properties::LonghandId::FontVariantNumeric]));
+    let tabular_nums = if declares_fvn {
+        None
+    } else if matches!(&marker, Marker::String(text) if text.bytes().any(|b| b.is_ascii_digit())) {
+        Some(true)
+    } else if !styles.get_font().font_variant_numeric.contains(style::values::computed::font::FontVariantNumeric::TABULAR_NUMS) {
+        Some(false)
+    } else {
+        None
+    };
     let isolate = !rule_style.as_ref().is_some_and(|style| {
         style.clone_unicode_bidi() == style::computed_values::unicode_bidi::T::Normal
             && doc.style_declares(style, &[style::properties::LonghandId::UnicodeBidi])
@@ -283,10 +294,18 @@ fn node_list_item_child(
             // it never wraps.
             parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
             parley_style.text_wrap_mode = parley::TextWrapMode::NoWrap;
-            if tabular_nums {
-                parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
-                    stylo_to_parley::with_tabular_nums(&parley_style.font_features),
-                ));
+            match tabular_nums {
+                Some(true) => {
+                    parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
+                        stylo_to_parley::with_tabular_nums(&parley_style.font_features),
+                    ));
+                }
+                Some(false) => {
+                    parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
+                        stylo_to_parley::without_tabular_nums(&parley_style.font_features),
+                    ));
+                }
+                None => {}
             }
 
             // pyro: blitz-paint paints a disc, circle or square as a shape sized from the item's

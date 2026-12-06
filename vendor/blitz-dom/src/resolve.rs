@@ -550,8 +550,11 @@ impl BaseDocument {
                 if let Some((x, y)) = frame_scroll {
                     sub_doc.set_viewport_scroll(crate::Point { x, y });
                 }
+                let frame_worklets = entry.and_then(|frame| self.frame_layout_worklets.get(&frame.client).cloned());
                 sub_doc.frame_animations = frame_animations.clone();
                 sub_doc.sample_frame_animations(frame_effects.as_deref().map(|v| v.as_slice()));
+                sub_doc.frame_layout_worklets = self.frame_layout_worklets.clone();
+                sub_doc.install_frame_layout_worklets(frame_worklets.as_deref());
                 // pyro: its scroll timelines read the frame's scroll position as given (its viewport
                 // clamps it until laid out): its resolve places them at it, styling and laying out
                 // again within that one resolve (`resample_scroll_driven`), each frame resolved once.
@@ -1731,9 +1734,13 @@ impl BaseDocument {
                 self.nodes[node_id].set_transform(scale as f32, &containing.context);
             }
             let node = &self.nodes[node_id];
-            let location = layout.location.map(|v| v as f64 * scale);
+            let scroll = node.anchor_scroll_offset();
+            let location = (
+                (layout.location.x as f64 + scroll.x) * scale,
+                (layout.location.y as f64 + scroll.y) * scale,
+            );
             let overflow = self.overflow_contribution(node_id, *node.scrollable_overflow(), layout.size, scale);
-            return place_overflow(node, (location.x, location.y), scale, overflow);
+            return place_overflow(node, location, scale, overflow);
         }
 
         // pyro: the SVG shape an `offset-path: url()` names, for `set_transform`.
@@ -2122,8 +2129,9 @@ impl BaseDocument {
         self.nodes[node_id].flags.set(NodeFlags::HAS_INK_OVERFLOW, has_ink_overflow);
         *self.nodes[node_id].layout_children.get_mut() = layout_children;
 
-        let scaled_x = layout.location.x as f64 * scale;
-        let scaled_y = layout.location.y as f64 * scale;
+        let scroll = self.nodes[node_id].anchor_scroll_offset();
+        let scaled_x = (layout.location.x as f64 + scroll.x) * scale;
+        let scaled_y = (layout.location.y as f64 + scroll.y) * scale;
 
         let contribution = self.overflow_contribution(node_id, overflow, layout.size, scale);
         place_overflow(&self.nodes[node_id], (scaled_x, scaled_y), scale, contribution)
@@ -2443,6 +2451,11 @@ impl BaseDocument {
             .filter(|line| !line.text_range().is_empty())
             .map(|line| line.metrics().block_max_coord as f64)
             .fold(0.0, f64::max);
+        // pyro: `text-box-trim` trims the block-end side of the container's last formatted line
+        // (`layout::inline` reduces its height by that much): its line box reaches no further
+        // (WPT css-inline `text-box-trim-multicol-014`).
+        let end_trim = if clamp_line.is_none() { inline.map_or(0.0, |t| t.block_end_trim as f64) } else { 0.0 };
+        let height = (height - end_trim).max(0.0);
         let g = self.nodes[node_id].gutter_insets();
         let x0 = (l.border.left + l.padding.left + g.left) as f64 * scale;
         let y0 = (l.border.top + l.padding.top + g.top + block_offset) as f64 * scale;
@@ -2473,11 +2486,16 @@ impl BaseDocument {
         // pyro: a single-line `<input>` does not scroll in the block direction, so block-end
         // padding inflation must not cause block-axis overflow (WPT css-overflow
         // `scrollable-overflow-padding-input`, cssom-view `client-scroll-props-input`).
+        // A `<textarea>` lays text into its `padding-inline-end` without inflating inline-axis
+        // scrollable overflow past it (HTML § 15.5.14; WPT
+        // `textarea-padding-iend-overlaps-content-001.tentative`).
         let vertical = self.nodes[node_id].vertical_block_axis().is_some();
+        let no_end_x = (single_line_input && vertical) || (textarea.is_some() && !vertical);
+        let no_end_y = (single_line_input && !vertical) || (textarea.is_some() && vertical);
         let (end_x, end_y) = if scrolls {
             (
-                if single_line_input && vertical { 0.0 } else { l.padding.right as f64 * scale },
-                if single_line_input && !vertical { 0.0 } else { l.padding.bottom as f64 * scale },
+                if no_end_x { 0.0 } else { l.padding.right as f64 * scale },
+                if no_end_y { 0.0 } else { l.padding.bottom as f64 * scale },
             )
         } else {
             (0.0, 0.0)
@@ -2500,8 +2518,8 @@ impl BaseDocument {
                 // pyro: `sideways-lr` lines run up from the content box's bottom, their end padding
                 // (a scroll container's) the top one.
                 if stylo_taffy::WritingModeExt::line_left_is_bottom(self.nodes[node_id].layout_data().writing_mode) {
+                    let end_top = if scrolls && textarea.is_none() { l.padding.top as f64 * scale } else { 0.0 };
                     let bottom = (l.size.height - l.border.bottom - l.padding.bottom - g.bottom) as f64 * scale;
-                    let end_top = if scrolls { l.padding.top as f64 * scale } else { 0.0 };
                     return Some((Rect::new(b0, bottom - width - end_top, b1, bottom - start), width > 0.0 || height > 0.0));
                 }
                 Rect::new(b0, top + start, b1, top + width + end_y)
@@ -2862,14 +2880,15 @@ impl BaseDocument {
         // pyro: the boxes that left a container's list this pass and that no container
         // collected again are out of the layout tree, with what their subtrees built
         // (`BaseDocument::leave_layout_tree`).
-        resolve_layout_children_recursive(self, self.root_node().id);
+        Self::resolve_layout_children_recursive(self, self.root_node().id);
         for node_id in std::mem::take(&mut self.left_layout_lists) {
             if self.nodes.get(node_id).is_some_and(|node| node.layout_child_of.get().is_none()) {
                 self.leave_layout_tree(node_id);
             }
         }
+    }
 
-        fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
+    fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
             // Anonymous blocks and pseudo-elements can be removed from the slab
             // between render passes. Bail out rather than panicking on a stale key.
             if doc.nodes.get(node_id).is_none() {
@@ -2904,7 +2923,7 @@ impl BaseDocument {
                     if doc.nodes[child_id].is_clean_layout_child_of(node_id) {
                         continue;
                     }
-                    crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
+                    crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
                     doc.nodes[child_id].layout_parent.set(Some(node_id));
                     if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
                         data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -2953,7 +2972,7 @@ impl BaseDocument {
 
                 // Recurse into newly collected layout children
                 for child_id in layout_children.iter().copied() {
-                    crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
+                    crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
                     doc.nodes[child_id].layout_parent.set(Some(node_id));
                     doc.nodes[child_id].layout_child_of.set(Some(node_id));
                     if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
@@ -2993,7 +3012,7 @@ impl BaseDocument {
                         if child.is_clean_layout_child_of(node_id) {
                             continue;
                         }
-                        crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, child_id));
+                        crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
                         doc.nodes[child_id].layout_parent.set(Some(node_id));
                     }
 
@@ -3011,7 +3030,7 @@ impl BaseDocument {
                     if !doc.nodes.get(fo).is_some_and(crate::layout::construct::is_foreign_object) {
                         continue;
                     }
-                    crate::util::ensure_stack(|| resolve_layout_children_recursive(doc, fo));
+                    crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, fo));
                     doc.nodes[fo].layout_parent.set(Some(node_id));
                     if let Some(mut data) = doc.nodes[fo].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
                         data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -3019,7 +3038,37 @@ impl BaseDocument {
                 }
             }
 
+            Self::resolve_annotation_in_flow_children(doc, node_id);
+
             doc.nodes[node_id].set_damage(damage);
+    }
+
+    fn resolve_annotation_in_flow_children(doc: &mut BaseDocument, node_id: NodeId) {
+        let ann_boxes: Vec<NodeId> = doc.nodes[node_id]
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+            .filter(|il| !il.annotations.is_empty())
+            .map(|il| {
+                let mut ids = Vec::new();
+                for ann in &il.annotations {
+                    for ibox in ann.layout.inline_boxes() {
+                        if ibox.kind == parley::InlineBoxKind::InFlow {
+                            let cid = NodeId::from_u64(ibox.id);
+                            if !ids.contains(&cid) {
+                                ids.push(cid);
+                            }
+                        }
+                    }
+                }
+                ids
+            })
+            .unwrap_or_default();
+        for child_id in ann_boxes {
+            crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
+            doc.nodes[child_id].layout_parent.set(Some(node_id));
+            if let Some(mut data) = doc.nodes[child_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+                data.damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            }
         }
     }
 
@@ -3071,6 +3120,12 @@ impl BaseDocument {
     }
 
     pub fn resolve_deferred_tasks(&mut self) {
+        while !self.deferred_construction_nodes.is_empty() {
+            self.resolve_deferred_tasks_pass();
+        }
+    }
+
+    fn resolve_deferred_tasks_pass(&mut self) {
         let mut deferred_construction_nodes = std::mem::take(&mut self.deferred_construction_nodes);
 
         // Deduplicate deferred tasks by node_id to avoid redundant work
@@ -3213,11 +3268,10 @@ impl BaseDocument {
                 ConstructionTaskResultData::InlineLayout(layout) => {
                     self.nodes[result.node_id].clear_layout_cache();
                     self.nodes[result.node_id].element_data_mut().unwrap().inline_layout_data = Some(layout);
+                    Self::resolve_annotation_in_flow_children(self, result.node_id);
                 }
             }
         }
-
-        self.deferred_construction_nodes.clear();
     }
 
     /// pyro: the `<foreignObject>`s of the inline `<svg>`s in the document
@@ -3323,7 +3377,7 @@ impl BaseDocument {
         }
         let (full_available_space, full_initial_containing_block) = (available_space, initial_containing_block);
         let mut passes = 0;
-        let mut state = loop {
+        let (mut state, gutters) = loop {
             passes += 1;
             let gutters = self.viewport_scrollbars.gutters;
             let shrink = |space: taffy::Size<AvailableSpace>| taffy::Size {
@@ -3338,6 +3392,7 @@ impl BaseDocument {
             };
             let (available_space, initial_containing_block) =
                 (shrink(full_available_space), shrink(full_initial_containing_block));
+            let gutters = self.viewport_scrollbars.gutters;
             let mut state = LayoutPassState::new(self);
             #[cfg(feature = "writing-mode")]
             let (available_space, initial_containing_block) = {
@@ -3377,7 +3432,7 @@ impl BaseDocument {
             #[cfg(not(feature = "writing-mode"))]
             taffy::round_layout(&mut state, root_element_id);
             let _ = passes;
-            break state;
+            break (state, gutters);
         };
         // The foreign objects' fallback viewport, in the root's axes as before.
         #[cfg(feature = "writing-mode")]
@@ -3390,6 +3445,7 @@ impl BaseDocument {
         // pyro: each `<foreignObject>` is laid out as a root in a box of its `width` and
         // `height` (presentation attributes, `stylo.rs`), placed at its origin; blitz-paint draws
         // it in the `<svg>`'s user space (`draw_svg`).
+        let mut fo_escaped: Vec<taffy::NodeId> = Vec::new();
         let mut root_hoisted_from_fo = Vec::new();
         for fo in foreign_objects {
             let fo = crate::taffy_node_id(fo);
@@ -3398,11 +3454,43 @@ impl BaseDocument {
                 state.layout_wm = state.layout_wm_of(crate::dom_node_id(fo));
             }
             // pyro: its percentage `width`/`height` resolve against the nearest `<svg>` viewport (WPT
-            // css-transforms `view-box-mutation-003`).
+            // css-transforms `view-box-mutation-003`). Lay it out with `initial_containing_block = false`
+            // so top-layer descendants (and their escaping fixed descendants) surface as unclaimed
+            // `oof_candidates` against the document's ICB, while non-top-layer OOF descendants still
+            // stay contained by `<foreignObject>` (SVG 2 §15.2).
             let viewport = state.foreign_object_viewport(crate::dom_node_id(fo)).map_or(initial_containing_block, |(w, h)| {
                 taffy::Size { width: taffy::AvailableSpace::Definite(w), height: taffy::AvailableSpace::Definite(h) }
             });
-            taffy::compute_root_layout_in(&mut state, fo, viewport, viewport);
+            let fo_output = taffy::LayoutPartialTree::compute_child_layout(
+                &mut state,
+                fo,
+                taffy::LayoutInput {
+                    known_dimensions: taffy::Size::NONE,
+                    known_dimensions_are_definite: taffy::Size { width: false, height: false },
+                    parent_size: viewport.into_options(),
+                    available_space: viewport,
+                    sizing_mode: taffy::SizingMode::InherentSize,
+                    axis: taffy::RequestedAxis::Both,
+                    run_mode: taffy::RunMode::PerformLayout,
+                    vertical_margins_are_collapsible: taffy::Line::FALSE,
+                    extra_padding: taffy::Rect::ZERO,
+                },
+            );
+            let fo_layout = taffy::Layout {
+                order: 0,
+                location: taffy::Point::ZERO,
+                size: fo_output.size,
+                scrollable_overflow_rect: fo_output.scrollable_overflow_rect,
+                scrollbar_size: taffy::Size::ZERO,
+                padding: taffy::Rect::ZERO,
+                border: taffy::Rect::ZERO,
+                margin: taffy::Rect::ZERO,
+            };
+            taffy::LayoutPartialTree::set_unrounded_layout(&mut state, fo, &fo_layout);
+            for candidate in fo_output.oof_candidates.as_slice() {
+                state.clear_oof_hoisted(crate::dom_node_id(candidate.node));
+                fo_escaped.push(candidate.node);
+            }
             #[cfg(feature = "writing-mode")]
             state.physicalise_and_round_layout(fo);
             #[cfg(not(feature = "writing-mode"))]
@@ -3473,6 +3561,87 @@ impl BaseDocument {
                 state.physicalise_and_round_layout(hoisted_id);
                 #[cfg(not(feature = "writing-mode"))]
                 taffy::round_layout(&mut state, hoisted_id);
+            }
+        }
+        if !fo_escaped.is_empty() {
+            let root_dom = crate::dom_node_id(root_element_id);
+            #[cfg(feature = "writing-mode")]
+            {
+                state.layout_wm = state.layout_wm_of(root_dom);
+            }
+            let icb = taffy::Size {
+                width: match initial_containing_block.width {
+                    AvailableSpace::Definite(w) => AvailableSpace::Definite((w - gutters.left - gutters.right).max(0.0)),
+                    other => other,
+                },
+                height: match initial_containing_block.height {
+                    AvailableSpace::Definite(h) => AvailableSpace::Definite((h - gutters.top - gutters.bottom).max(0.0)),
+                    other => other,
+                },
+            };
+            let root_dir = state.nodes[root_dom]
+                .primary_styles()
+                .map_or(taffy::Direction::Ltr, |s| if s.writing_mode.is_bidi_ltr() { taffy::Direction::Ltr } else { taffy::Direction::Rtl });
+            let root_layout = state.nodes[root_dom].unrounded_layout();
+            let (area_w, area_x) = match icb.width.into_option() {
+                Some(w) => ((w - root_layout.scrollbar_size.width).max(0.0), -root_layout.location.x),
+                None => (
+                    (root_layout.size.width - root_layout.border.left - root_layout.border.right - root_layout.scrollbar_size.width).max(0.0),
+                    root_layout.border.left,
+                ),
+            };
+            let (area_h, area_y) = match icb.height.into_option() {
+                Some(h) => ((h - root_layout.scrollbar_size.height).max(0.0), -root_layout.location.y),
+                None => (
+                    (root_layout.size.height - root_layout.border.top - root_layout.border.bottom - root_layout.scrollbar_size.height).max(0.0),
+                    root_layout.border.top,
+                ),
+            };
+            let area = taffy::OofPositioningArea {
+                size: taffy::Size { width: area_w, height: area_h },
+                offset: taffy::Point { x: area_x, y: area_y },
+            };
+            let (start, edge) = if root_dir.is_rtl() {
+                (area_w, taffy::AxisStaticEdge::End)
+            } else {
+                (0.0, taffy::AxisStaticEdge::Start)
+            };
+            let candidates: Vec<taffy::OofCandidate> = fo_escaped
+                .iter()
+                .map(|&node| {
+                    let dom_id = crate::dom_node_id(node);
+                    let order = state.nodes[dom_id]
+                        .parent
+                        .and_then(|p| state.nodes[p].children.iter().position(|&c| c == dom_id))
+                        .unwrap_or(0) as u32;
+                    taffy::OofCandidate {
+                        node,
+                        order,
+                        position: state.nodes[dom_id].taffy_position(),
+                        static_position: taffy::Point {
+                            x: taffy::AxisStaticPosition::from_edge(start, edge),
+                            y: taffy::AxisStaticPosition::from_edge(0.0, taffy::AxisStaticEdge::Start),
+                        },
+                        containing_block: None,
+                    }
+                })
+                .collect();
+            state.resolving_top_layer_icb = true;
+            let result = taffy::compute_oof_layout_for_area(
+                &mut state,
+                root_element_id,
+                &candidates,
+                area,
+                root_dir,
+                taffy::ContainingBlockClaims::ALL,
+            );
+            state.resolving_top_layer_icb = false;
+            taffy::LayoutContainingBlock::add_hoisted_children(&mut state, root_element_id, &result.hoisted);
+            #[cfg(feature = "writing-mode")]
+            state.physicalise_and_round_hoisted(root_element_id, &result.hoisted);
+            #[cfg(not(feature = "writing-mode"))]
+            for h in result.hoisted {
+                taffy::round_layout(&mut state, h);
             }
         }
 

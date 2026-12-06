@@ -42,6 +42,10 @@ pub struct BlockFormattingContext {
     /// The float positioning context that handles positioning floats within this Block Formatting Context
     #[cfg(feature = "float_layout")]
     float_context: FloatContext,
+    /// pyro: `(content_top, fragmentainer_height)` when this BFC is the active multicol strip
+    /// under a definite fragmentainer height.
+    #[cfg(feature = "float_layout")]
+    fragmentainer: Option<(f32, f32)>,
 }
 
 impl Default for BlockFormattingContext {
@@ -49,6 +53,8 @@ impl Default for BlockFormattingContext {
         Self {
             #[cfg(feature = "float_layout")]
             float_context: FloatContext::new(),
+            #[cfg(feature = "float_layout")]
+            fragmentainer: None,
         }
     }
 }
@@ -438,8 +444,9 @@ impl BlockContext<'_> {
         direction: Direction,
         clear: Clear,
         after: Option<usize>,
+        clear_limit: Option<f32>,
     ) -> BfcSlot {
-        let mut slot = self.bfc.float_context.find_bfc_slot(
+        let mut slot = self.bfc.float_context.find_bfc_slot_with_limit(
             min_y + self.y_offset,
             min_height,
             self.content_box_insets,
@@ -447,10 +454,69 @@ impl BlockContext<'_> {
             direction,
             clear,
             after,
+            clear_limit,
         );
         slot.y -= self.y_offset;
         slot.x -= self.insets.left;
         slot
+    }
+
+    /// pyro: marks floats placed since `mark` whose top is at or past `min_y` as parallel-flow floats.
+    pub fn mark_parallel_floats_from(&mut self, mark: FloatMark, min_y: f32) {
+        self.bfc.float_context.mark_parallel_floats_from(mark.left, mark.right, min_y);
+    }
+
+    /// pyro: extra height skipped by a fragmentable BFC root across impassable subsequent-column floats.
+    pub fn parallel_float_skip_height(&self, start_y: f32, height: f32, min_width: f32, col_end: f32) -> f32 {
+        self.bfc.float_context.parallel_float_skip_height(start_y + self.y_offset, height, min_width, col_end)
+    }
+
+    /// pyro: parent-BFC float exclusions after `col_end`, in child border-box coordinates.
+    #[cfg(feature = "float_layout")]
+    pub fn parallel_exclusions(
+        &self,
+        start_x: f32,
+        start_y: f32,
+        width: f32,
+        definite_width: Option<f32>,
+        col_end: f32,
+    ) -> Vec<(f32, f32, f32, f32, bool)> {
+        self.bfc.float_context.parallel_exclusions(
+            start_x + self.insets.left,
+            start_y + self.y_offset,
+            width,
+            definite_width,
+            col_end,
+        )
+    }
+
+    /// pyro: end of the fragmentainer (in root BFC coordinates) containing local `y`, when laying
+    /// out a multicol strip under a definite fragmentainer height.
+    pub fn fragmentainer_end(&self, y: f32) -> Option<f32> {
+        let (top, height) = self.bfc.fragmentainer?;
+        if height <= 0.0 {
+            return None;
+        }
+        let rel = (y + self.y_offset - top).max(0.0);
+        Some(top + ((rel / height + 1e-4).floor() + 1.0) * height)
+    }
+
+    /// pyro: `(first_col_end_rel, col_height)` for a child starting at `y`, when laying out a
+    /// multicol strip under a definite fragmentainer height.
+    pub fn fragmentainer_band(&self, y: f32) -> Option<(f32, f32)> {
+        let (_, height) = self.bfc.fragmentainer?;
+        let col_end = self.fragmentainer_end(y)?;
+        Some((col_end - (y + self.y_offset), height))
+    }
+
+    /// pyro: lowest `bottom > y` among `WrapFlow::Clear` exclusions overlapping `[y, y + height)`.
+    pub fn next_clear_exclusion_end_y(&self, y: f32, height: f32) -> Option<f32> {
+        self.bfc.float_context.next_clear_exclusion_end_y(y + self.y_offset, height).map(|b| b - self.y_offset)
+    }
+
+    /// Get the bottom of lowest relevant float for the specific clear property before `before_y`
+    pub fn cleared_threshold_before(&self, clear: Clear, before_y: Option<f32>) -> Option<f32> {
+        self.bfc.float_context.cleared_threshold_before(clear, before_y).map(|threshold| threshold - self.y_offset)
     }
 
     /// Get the bottom of lowest relevant float for the specific clear property
@@ -858,6 +924,20 @@ fn compute_inner_in_new_bfc(
     height_follows_ratio: bool,
 ) -> LayoutOutput {
     let mut root_bfc = BlockFormattingContext::new();
+    #[cfg(feature = "float_layout")]
+    {
+        root_bfc.fragmentainer = tree.block_container_fragmentainer(node_id);
+        for (left, right, top, bottom, clear_full) in tree.take_parallel_exclusions(node_id) {
+            root_bfc.float_context.add_exclusion(super::float::ExclusionRect {
+                left,
+                right,
+                top,
+                bottom,
+                wrap_flow: if clear_full { crate::style::WrapFlow::Clear } else { crate::style::WrapFlow::Both },
+                is_rtl: false,
+            });
+        }
+    }
     let mut root_ctx = root_bfc.root_block_context();
     compute_inner(tree, node_id, inputs, height_follows_ratio, &mut root_ctx)
 }
@@ -1238,9 +1318,11 @@ fn compute_inner(
             (false, false) => 0.0,
             },
         };
+        let box_end = resolved_border.top.max(outer_height);
+        let ideal_y = (resolved_border.top - output.size.height) / 2.0;
         let location = Point {
             x: resolved_border.left + resolved_padding.left + margin_left + start_offset,
-            y: ((resolved_border.top - outer_height) / 2.0).max(0.0) + margin_top,
+            y: ideal_y.clamp(margin_top, box_end - output.size.height - margin_bottom),
         };
         legend.final_layout = Some(Layout {
             order: legend.order,
@@ -2715,6 +2797,21 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             #[cfg(feature = "float_layout")]
             let mut item_pushed_below_float = false;
 
+            // pyro: the narrowest border box the item can have in a slot: a table, a
+            // replaced element or a box of an intrinsic width is as wide as it is laid
+            // out in the slot (WPT `floats-wrap-bfc-004`), any other auto width shrinks
+            // to the slot, down to its padding and border, its `min-width` and what its
+            // negative margins prop it up to (CSS2 §10.3.3).
+            let plain_auto = !item.is_in_same_bfc
+                && item.size.width.is_none()
+                && item.size_style.width.is_auto()
+                && !item.is_table
+                && !item.is_compressible_replaced
+                && non_stretch_justify_self.is_none()
+                // pyro: an orthogonal box's width is its block size, set by its
+                // content: it is as wide as it is laid out in the slot.
+                && !tree.block_child_is_orthogonal(item.node_id);
+
             let (stretch_width, float_avoiding_position, float_avoiding_width) = if item.is_in_same_bfc {
                 let stretch_width = (container_inner_width - item_non_auto_x_margin_sum).max(0.0);
                 let position = Point { x: 0.0, y: 0.0 };
@@ -2758,20 +2855,12 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                             .or(item.min_size.height)
                             .unwrap_or(0.0)
                             .max(item.padding_border_sum.height);
-                        // pyro: the narrowest border box the item can have in a slot: a table, a
-                        // replaced element or a box of an intrinsic width is as wide as it is laid
-                        // out in the slot (WPT `floats-wrap-bfc-004`), any other auto width shrinks
-                        // to the slot, down to its padding and border, its `min-width` and what its
-                        // negative margins prop it up to (CSS2 §10.3.3). The layout is the one the
-                        // item gets below if the slot stands (the same inputs: cached).
-                        let plain_auto = item.size.width.is_none()
-                            && item.size_style.width.is_auto()
-                            && !item.is_table
-                            && !item.is_compressible_replaced
-                            && non_stretch_justify_self.is_none()
-                            // pyro: an orthogonal box's width is its block size, set by its
-                            // content: it is as wide as it is laid out in the slot.
-                            && !tree.block_child_is_orthogonal(item.node_id);
+                        let frag_end = block_ctx.fragmentainer_end(min_y);
+                        let frag_bfc_child = frag_end.is_some() && tree.block_child_is_fragmentable(item.node_id);
+                        if let Some(col_end) = frag_end.filter(|_| frag_bfc_child) {
+                            let bfc_min_y = min_y + block_ctx.y_offset;
+                            min_height = min_height.min((col_end - bfc_min_y).max(1.0));
+                        }
                         let mut slot_segment = None;
                         let mut height_retries = 0;
                         let slot = loop {
@@ -2782,6 +2871,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                                 direction,
                                 item.clear,
                                 slot_segment,
+                                frag_end,
                             );
                             let Some(segment_id) = slot.segment_id else { break slot };
                             let stretch_width = slot.stretch_width.max(min_auto_width).max(0.0);
@@ -2829,7 +2919,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                             // which it has once laid out in the slot: taller than the slot stays as
                             // wide, it is placed again beside the floats of its height (WPT
                             // `table-among-floats-001`, `floats-bfc-003`).
-                            if slot.height.is_finite() && height_retries < 8 {
+                            if slot.height.is_finite() && height_retries < 8 && !frag_bfc_child {
                                 let height = match laid_out {
                                     Some(size) => size.height,
                                     None => {
@@ -2875,7 +2965,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             let inputs = item_inputs(tree, stretch_width);
 
             #[cfg(feature = "float_layout")]
-            let clear_threshold = block_ctx.cleared_threshold(item.clear);
+            let clear_threshold = {
+                let clear_y = committed_y_offset
+                    + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
+                block_ctx.cleared_threshold_before(item.clear, block_ctx.fragmentainer_end(clear_y))
+            };
             // pyro: whether a float placed before the item adjoins the strut its top margin would
             // collapse into, read before the item's own floats join that strut: a cleared box's own
             // float forced clearance on it, moving it up to that float's bottom over the box before
@@ -2926,13 +3020,116 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
                 }
 
-                (output, Some((inputs, insets, child_y_offset, float_mark, float_snapshot)))
+                #[cfg(feature = "float_layout")]
+                let relayout = Some((inputs, insets, child_y_offset, float_mark, float_snapshot));
+                #[cfg(not(feature = "float_layout"))]
+                let relayout: Option<()> = None;
+                (output, relayout)
             } else {
-                (tree.compute_child_layout(item.node_id, inputs), None)
+                #[cfg(feature = "float_layout")]
+                let has_par_ex = inputs.run_mode == RunMode::PerformLayout
+                    && item_avoids_floats
+                    && tree.child_count(item.node_id) > 0
+                    && tree.block_child_is_fragmentable(item.node_id)
+                    && if let Some(col_end) = block_ctx.fragmentainer_end(float_avoiding_position.y) {
+                        let par_ex = block_ctx.parallel_exclusions(
+                            float_avoiding_position.x,
+                            float_avoiding_position.y,
+                            float_avoiding_width,
+                            item.size.width,
+                            col_end,
+                        );
+                        if !par_ex.is_empty() {
+                            tree.set_parallel_exclusions(item.node_id, par_ex);
+                            tree.set_parallel_fragmentainer(
+                                item.node_id,
+                                block_ctx.fragmentainer_band(float_avoiding_position.y),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                let output = tree.compute_child_layout(item.node_id, inputs);
+                #[cfg(feature = "float_layout")]
+                if has_par_ex {
+                    tree.clear_parallel_exclusions();
+                }
+                (output, None)
             };
-            let (mut item_layout, same_bfc_state) = item_layout;
+            let (mut item_layout, same_bfc_float_relayout) = item_layout;
+            #[cfg(feature = "float_layout")]
+            if item_avoids_floats && tree.block_child_is_fragmentable(item.node_id) {
+                let min_auto_width = -item_non_auto_x_margin_sum;
+                let min_req_width = if plain_auto {
+                    min_auto_width.maybe_clamp(item.min_size.width, item.max_size.width).max(item.padding_border_sum.width)
+                } else {
+                    item_layout.size.width.max(item.padding_border_sum.width)
+                };
+                if tree.child_count(item.node_id) == 0 || inputs.known_dimensions.height.is_some() {
+                    if let Some(col_end) = block_ctx.fragmentainer_end(float_avoiding_position.y) {
+                        let skip = block_ctx.parallel_float_skip_height(
+                            float_avoiding_position.y,
+                            item_layout.size.height,
+                            min_req_width,
+                            col_end,
+                        );
+                        if skip > 0.0 {
+                            item_layout.size.height += skip;
+                        }
+                    }
+                }
+                if inputs.run_mode == RunMode::PerformLayout && plain_auto {
+                    if let Some((first_col_end_rel, col_height)) = block_ctx.fragmentainer_band(float_avoiding_position.y) {
+                        if col_height > 0.0 && item_layout.size.height > first_col_end_rel + FIT_TOLERANCE {
+                            let x_margins = FloatInsets::new(item_non_auto_margin.left, item_non_auto_margin.right);
+                            let total_h = item_layout.size.height;
+                            let mut slice_rects = Vec::new();
+                            slice_rects.push((0.0, first_col_end_rel.min(total_h), 0.0, item_layout.size.width));
+                            let mut rel_start = first_col_end_rel;
+                            while rel_start < total_h - FIT_TOLERANCE {
+                                let rel_end = (rel_start + col_height).min(total_h);
+                                let slice_min_y = float_avoiding_position.y + rel_start;
+                                let mut slice_seg = None;
+                                let slice_slot = loop {
+                                    let s = block_ctx.find_bfc_slot(
+                                        slice_min_y,
+                                        (rel_end - rel_start).max(1.0),
+                                        x_margins,
+                                        direction,
+                                        Clear::None,
+                                        slice_seg,
+                                        None,
+                                    );
+                                    if let Some(seg_id) = s.segment_id {
+                                        if s.border_width.max(0.0) + FIT_TOLERANCE < min_req_width {
+                                            slice_seg = Some(seg_id);
+                                            continue;
+                                        }
+                                    }
+                                    break s;
+                                };
+                                let w = slice_slot.border_width.max(min_req_width).max(0.0);
+                                let dx = slice_slot.x - float_avoiding_position.x;
+                                let s0 = rel_start + (slice_slot.y - slice_min_y).max(0.0);
+                                if s0 < rel_end - FIT_TOLERANCE {
+                                    slice_rects.push((s0, rel_end, dx, w));
+                                }
+                                rel_start = rel_end;
+                            }
+                            if slice_rects.iter().any(|&(_, _, dx, w)| {
+                                dx.abs() > FIT_TOLERANCE || (w - item_layout.size.width).abs() > FIT_TOLERANCE
+                            }) {
+                                tree.set_parallel_bfc_inline_rects(item.node_id, slice_rects);
+                            }
+                        }
+                    }
+                }
+            }
             item.oof_candidates = item_layout.oof_candidates.take();
-            let final_size = item_layout.size;
+            let mut final_size = item_layout.size;
 
             // CSS Rhythm Level 1 § 2.1: round outer block-size up to a positive multiple of
             // `block-step-size` by adding extra margin equally to block-start and block-end.
@@ -2971,7 +3168,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             } else {
                 item_layout.top_margin.collapse_with_margin(item_margin.top.unwrap_or(0.0))
             };
-            let bottom_margin_set = if block_step_adjusted {
+            let mut bottom_margin_set = if block_step_adjusted {
                 CollapsibleMarginSet::from_margin(item_margin.bottom.unwrap_or(0.0))
             } else {
                 item_layout.bottom_margin.collapse_with_margin(item_margin.bottom.unwrap_or(0.0))
@@ -3012,7 +3209,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             if item.is_in_same_bfc
                 && (!is_collapsing_with_first_margin_set || !own_margins_collapse_with_children.start)
             {
-                y_margin_offset = active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve()
+                y_margin_offset = active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve();
+                #[cfg(feature = "float_layout")]
+                if block_ctx.has_exclusions() {
+                    if let Some(clear_end) = block_ctx.next_clear_exclusion_end_y(committed_y_offset + y_margin_offset, final_size.height) {
+                        y_margin_offset = y_margin_offset.max(clear_end - committed_y_offset);
+                    }
+                }
             };
 
             // Compute clearance (CSS2.2 9.5.2). Clearance is introduced if the hypothetical position of the
@@ -3050,6 +3253,37 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                             };
                         y_margin_offset = threshold - committed_y_offset - escaped_margin;
                     }
+                }
+
+                // If a same-BFC child placed floats relative to `estimated_y.max(clear_pos)` and its
+                // resolved border-top position (`committed_y_offset + y_margin_offset`) differs — e.g.
+                // because its own top margin collapsed with a child's positive margin — re-lay it out
+                // from the snapshot at the resolved position so FloatContext matches the child's box.
+                if let Some((relayout_inputs, insets, child_ctx_y, float_mark_before, float_snapshot)) = same_bfc_float_relayout {
+                    let actual_child_y = committed_y_offset + y_margin_offset;
+                    if (actual_child_y - child_ctx_y).abs() > 1e-4 && block_ctx.float_mark() != float_mark_before {
+                        block_ctx.restore_floats(&float_snapshot);
+                        let mut child_block_ctx = block_ctx.sub_context(actual_child_y, insets);
+                        item_layout = tree.compute_block_child_layout(item.node_id, relayout_inputs, Some(&mut child_block_ctx));
+                        item.oof_candidates = item_layout.oof_candidates.take();
+                        item.trim_relayout = (margin_trim.end && relayout_inputs.run_mode == RunMode::PerformLayout)
+                            .then_some((relayout_inputs, actual_child_y, insets));
+                        child_float_contribution = child_block_ctx.floated_content_height_contribution();
+                        let child_top_adjoining_floats = child_block_ctx.top_adjoining_floats();
+                        block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
+                        final_size = item_layout.size;
+                        if !block_step_adjusted {
+                            if trims_item_start_margin && item_layout.margins_can_collapse_through {
+                                item_layout.bottom_margin = CollapsibleMarginSet::ZERO;
+                            }
+                            bottom_margin_set = item_layout.bottom_margin.collapse_with_margin(item_margin.bottom.unwrap_or(0.0));
+                        }
+                    }
+                    let item_end_y = actual_child_y + final_size.height;
+                    if let Some(col_end) = block_ctx.fragmentainer_end(item_end_y) {
+                        block_ctx.mark_parallel_floats_from(float_mark_before, col_end);
+                    }
+                    block_ctx.add_child_floated_content_height_contribution(actual_child_y + child_float_contribution);
                 }
             }
 
@@ -3117,23 +3351,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 }
             };
 
-            // Floats within the child are positioned relative to the child's border-top, so the
-            // child's (margin-collapsed) position, rather than its relative offset, is added.
-            #[cfg(feature = "float_layout")]
-            if let Some((inputs, insets, child_y_offset, float_mark, float_snapshot)) = same_bfc_state {
-                let actual_y = location.y - inset_offset.y;
-                if (actual_y - child_y_offset).abs() > 0.01 && block_ctx.float_mark() != float_mark {
-                    block_ctx.restore_floats(&float_snapshot);
-                    let mut child_block_ctx = block_ctx.sub_context(actual_y, insets);
-                    item_layout = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
-                    item.trim_relayout =
-                        (margin_trim.end && inputs.run_mode == RunMode::PerformLayout).then_some((inputs, actual_y, insets));
-                    child_float_contribution = child_block_ctx.floated_content_height_contribution();
-                    let child_top_adjoining_floats = child_block_ctx.top_adjoining_floats();
-                    block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
-                }
-                block_ctx.add_child_floated_content_height_contribution(actual_y + child_float_contribution);
-            }
+            // Floats within the child are positioned relative to the child's border-top.
 
             // Apply alignment. `justify-self` aligns the item's margin box within its alignment
             // container and takes precedence over legacy `text-align`, but auto margins (which have

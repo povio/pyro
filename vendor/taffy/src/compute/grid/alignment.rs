@@ -527,7 +527,11 @@ pub(super) fn align_and_position_item(
     );
 
     // Resolve final size
-    let Size { width, height } = size.unwrap_or(layout_output.size).maybe_clamp(min_size, max_size);
+    let mut resolved = size.unwrap_or(layout_output.size).maybe_clamp(min_size, max_size);
+    if size_style.height.is_auto() && aspect_ratio.is_some() && layout_output.size.height > resolved.height {
+        resolved.height = layout_output.size.height;
+    }
+    let Size { width, height } = resolved;
 
     let (x, x_margin, _) = align_item_within_area(
         Line { start: grid_area.left, end: grid_area.right },

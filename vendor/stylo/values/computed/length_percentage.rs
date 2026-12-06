@@ -302,6 +302,17 @@ impl LengthPercentage {
         }))
     }
 
+    /// Returns the pixel length if this is an unsimplified single-length `calc(<px>)`.
+    #[inline]
+    pub fn calc_length(&self) -> Option<Length> {
+        if let Unpacked::Calc(c) = self.unpack() {
+            if let CalcNode::Leaf(ComputedLeaf::Length(l)) = c.node {
+                return Some(Length::new(c.clamping_mode.clamp(l.px())));
+            }
+        }
+        None
+    }
+
     #[inline]
     fn unpack_mut<'a>(&'a mut self) -> UnpackedMut<'a> {
         match self.0.unpack_mut() {

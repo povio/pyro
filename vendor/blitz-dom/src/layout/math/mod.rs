@@ -310,6 +310,7 @@ pub(crate) fn construct_math(doc: &mut BaseDocument, node_id: NodeId, children: 
         element.math_stretch = None;
         element.math_kind = None;
         element.math_italic_correction = 0.0;
+        element.math_ink = None;
     }
     let Some(kind) = math_kind(doc, node_id) else { return false };
     let built = match kind {
@@ -447,7 +448,10 @@ impl LayoutPassState<'_> {
         let ascent = margin.top + baseline;
         let descent = output.size.height + margin.top + margin.bottom - ascent;
         let element = self.nodes[child].element_data();
-        let (ink_ascent, ink_descent) = token_ink_extents(&self.nodes[child], &margin).unwrap_or((ascent, descent));
+        let (ink_ascent, ink_descent) = element
+            .and_then(|element| element.math_ink.map(|(a, d)| (margin.top + a, margin.bottom + d)))
+            .or_else(|| token_ink_extents(&self.nodes[child], &margin))
+            .unwrap_or((ascent, descent));
         let metrics = ChildMetrics {
             id: child,
             margin,
@@ -624,6 +628,7 @@ impl LayoutPassState<'_> {
         }
         if let Some(element) = self.nodes[dom_id].element_data_mut() {
             element.math_italic_correction = layout.italic_correction;
+            element.math_ink = layout.ink.map(|(a, d)| (inset.top + a, inset.bottom + d));
         }
         output
     }

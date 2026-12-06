@@ -956,13 +956,18 @@ impl Load {
         content_type: &str,
     ) -> Self {
         let encoding = choose_encoding(bytes, charset);
-        let (source, _, _) = encoding.decode(bytes);
+        let (source, _, had_errors) = encoding.decode(bytes);
         let _ = dom.set_document_kind(document, DocumentKind::Xml, content_type, encoding.name());
-        let (nodes, live) = match prepare_with(&source, true) {
-            Ok(nodes) => (nodes, false),
-            Err(message) => {
-                parser_error(dom, document, message);
-                (Vec::new(), true)
+        let (nodes, live) = if had_errors {
+            parser_error(dom, document, "invalid byte sequence in encoding");
+            (Vec::new(), true)
+        } else {
+            match prepare_with(&source, true) {
+                Ok(nodes) => (nodes, false),
+                Err(message) => {
+                    parser_error(dom, document, message);
+                    (Vec::new(), true)
+                }
             }
         };
         Load { document, nodes: nodes.into_iter().peekable(), attached: 0, open: Vec::new(), live }

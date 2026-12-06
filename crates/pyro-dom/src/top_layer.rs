@@ -91,6 +91,8 @@ pub(crate) struct TopLayer {
     /// The element that showed each showing popover (`popovertarget`,
     /// `commandfor`, `showPopover({source})`).
     invokers: FxHashMap<NodeId, NodeId>,
+    /// Popovers whose implicit anchor is their invoker's `::interest-button` pseudo-element.
+    interest_button_invokers: FxHashSet<NodeId>,
     /// Interest invokers that have interest, each with its target (`:interest-source`,
     /// `:interest-target`; [`Dom::set_interest`]).
     interest: FxHashMap<NodeId, NodeId>,
@@ -140,6 +142,7 @@ impl TopLayer {
         self.auto_stack.retain(|&e| e != el);
         self.hint_stack.retain(|&e| e != el);
         self.invokers.remove(&el);
+        self.interest_button_invokers.remove(&el);
     }
 
     fn stack(&mut self, which: PopoverStack) -> &mut Vec<NodeId> {
@@ -633,6 +636,7 @@ impl Dom {
 
     /// Records the element that showed a showing popover (its invoker).
     pub fn set_popover_invoker(&mut self, el: NodeId, invoker: Option<NodeId>) {
+        self.top_layer.interest_button_invokers.remove(&el);
         match invoker {
             Some(i) if self.top_layer.popovers.contains(&el) => {
                 self.top_layer.invokers.insert(el, i);
@@ -640,6 +644,17 @@ impl Dom {
             _ => {
                 self.top_layer.invokers.remove(&el);
             }
+        }
+    }
+
+    /// Marks whether a showing popover's implicit anchor is its invoker's `::interest-button`.
+    pub fn set_popover_interest_button_anchor(&mut self, el: NodeId, is_button: bool) {
+        if is_button && self.top_layer.popovers.contains(&el) && self.top_layer.invokers.contains_key(&el) {
+            if self.top_layer.interest_button_invokers.insert(el) {
+                self.bump();
+            }
+        } else if self.top_layer.interest_button_invokers.remove(&el) {
+            self.bump();
         }
     }
 
@@ -660,7 +675,18 @@ impl Dom {
 
     pub fn popover_anchor_keys(&self) -> Vec<(u64, u64)> {
         use crate::snapshot::render_key;
-        self.top_layer.invokers.iter().map(|(&popover, &source)| (render_key(popover), render_key(source))).collect()
+        self.top_layer
+            .invokers
+            .iter()
+            .map(|(&popover, &source)| {
+                let tag = if self.top_layer.interest_button_invokers.contains(&popover) {
+                    3u64 << 62
+                } else {
+                    0
+                };
+                (render_key(popover), render_key(source) | tag)
+            })
+            .collect()
     }
 
     /// Keeps `el` in the top layer when it next stops being modal or showing, until

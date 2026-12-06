@@ -1970,6 +1970,8 @@ impl JsClass for HtmlElement {
             },
         );
         reflect_bool!(def, "inert", "inert");
+        reflect_clamped_ulong!(def, "headingOffset", "headingoffset", 0, 0, 8);
+        reflect_bool!(def, "headingReset", "headingreset");
         def.accessor(
             "popover",
             |s, n| {

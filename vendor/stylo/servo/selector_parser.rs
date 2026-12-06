@@ -363,8 +363,8 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
                     | Self::Checkmark
                     | Self::PickerIcon
                     | Self::PickerSelect
-                    | Self::InterestButton
                     | Self::PermissionIcon
+                    | Self::InterestButton
                     | Self::ScrollMarkerGroup
                     | Self::ScrollMarker
             )

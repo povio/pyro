@@ -427,6 +427,8 @@ pub struct BaseDocument {
     /// Base url for resolving linked resources (stylesheets, images, fonts, etc)
     pub(crate) url: DocumentUrl,
     fragment_document: Option<DocumentUrl>,
+    /// pyro: visited URLs in this browsing context (from committed navigations), for `:visited`.
+    pub(crate) visited_urls: std::sync::Arc<style::FxHashSet<String>>,
     // Devtool settings. Currently used to render debug overlays
     pub(crate) devtool_settings: DevtoolSettings,
     // Viewport details such as the dimensions, HiDPI scale, and zoom factor,
@@ -534,6 +536,8 @@ pub struct BaseDocument {
     /// id: `@font-palette-values` rules name the fonts they apply to by family
     /// (`BaseDocument::font_face_families`).
     pub(crate) font_face_families: HashMap<u64, Vec<String>>,
+    /// pyro: ICC profile bytes fetched for `@color-profile` rules, keyed by resolved `src` URL.
+    pub(crate) color_profile_bytes: HashMap<String, Arc<Vec<u8>>>,
     /// pyro: whether a font (its family list, size and weight) has every glyph one em wide, as this
     /// document's fonts shaped it (the default width of a text field, `square_input_font`): a
     /// handful of entries, emptied when a font is registered (a family name then means another
@@ -656,6 +660,12 @@ pub struct BaseDocument {
     /// (handed down to nested frames).
     pub(crate) frame_animations:
         std::sync::Arc<HashMap<String, std::sync::Arc<Vec<(u64, crate::animation::ElementEffects)>>>>,
+    /// pyro: precomputed CSS Layout API snapshots of frame documents, by frame client
+    /// (`data-pyro-frame-client`): installed into those sub-documents at each resolve, their
+    /// elements by `data-pyro-key` (handed down to nested frames).
+    pub(crate) frame_layout_worklets: std::sync::Arc<
+        HashMap<String, Vec<(u64, crate::layout::custom_layout::CustomLayoutSnapshot)>>,
+    >,
     /// Load state (abort controller and in-flight request id) for each
     /// `<iframe>` element whose sub-document is loaded automatically
     pub(crate) iframe_loads: HashMap<NodeId, crate::iframe::IframeLoad>,
@@ -723,10 +733,10 @@ pub struct BaseDocument {
     /// natural size (`BaseDocument::update_svg_image_documents`), painted by blitz-paint in place of
     /// the image's usvg tree, which has no HTML content. Set once such an image loaded.
     pub svg_image_documents: HashMap<NodeId, SvgImageDocument>,
-    /// pyro: inline `<svg>`s serialized again at their laid-out size (`inline_svg_at_viewport`), by node:
-    /// the size and the parse.
+    /// pyro: inline `<svg>`s serialized again at their laid-out size (`inline_svg_at_viewport`)
+    /// or animated SMIL time (`inline_svg_at_time`), by node: `(size_x64, time_tenth_ms)` and parse.
     #[cfg(feature = "svg")]
-    pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
+    pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32, u64), Option<Arc<crate::node::SvgImageData>>)>>,
     /// pyro (SECURITY): the same for [`BaseDocument::inline_svg_unfiltered`].
     pub(crate) unfiltered_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
     pub(crate) has_svg_image_documents: bool,
@@ -928,6 +938,8 @@ pub struct BaseDocument {
     /// token. Maintained when that attribute is set or cleared; usually
     /// empty, and then painting costs one emptiness check per box.
     pub(crate) top_layer: crate::layout::paint_tree::TopLayer,
+    /// pyro: active validation bubble `(anchor_node_id, message)` set by `validation-bubble=` token.
+    pub(crate) validation_bubble: Option<(NodeId, String)>,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -1128,6 +1140,7 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             fragment_document,
+            visited_urls: Default::default(),
             nodes_to_stylesheet: BTreeMap::new(),
             shadow_sheet_hosts: HashMap::new(),
             linked_page_css: BTreeMap::new(),
@@ -1136,6 +1149,7 @@ impl BaseDocument {
             highlight_style_cache: RefCell::new(HashMap::new()),
             font_ctx,
             font_face_families: HashMap::new(),
+            color_profile_bytes: HashMap::new(),
             square_fonts: HashMap::new(),
             thread_font_contexts: ThreadLocal::new(),
             thread_layout_contexts: ThreadLocal::new(),
@@ -1172,6 +1186,7 @@ impl BaseDocument {
             cv_work: std::cell::Cell::new(0),
             ua_stylesheets: config.ua_stylesheets.clone(),
             frame_animations: Default::default(),
+            frame_layout_worklets: Default::default(),
             iframe_loads: HashMap::new(),
 
             #[cfg(feature = "custom-widget")]
@@ -1275,6 +1290,7 @@ impl BaseDocument {
             generated_alt_text: HashMap::new(),
             list_item_numbers: Default::default(),
             top_layer: Default::default(),
+            validation_bubble: None,
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
             net_provider,
@@ -1440,6 +1456,27 @@ impl BaseDocument {
         self.stylist
             .iter_extra_data_origins_rev()
             .flat_map(|(data, _)| data.font_palette_values.iter().map(|(rule, _)| rule))
+    }
+
+    /// pyro: whether the document has any active `@color-profile` rules.
+    pub fn has_color_profiles(&self) -> bool {
+        self.stylist
+            .iter_extra_data_origins_rev()
+            .any(|(data, _)| !data.color_profiles.is_empty())
+    }
+
+    /// pyro: the `@color-profile` rules in effect, in cascade order (later wins).
+    pub fn color_profile_rules(
+        &self,
+    ) -> impl Iterator<Item = &style::servo_arc::Arc<style::stylesheets::ColorProfileRule>> + '_ {
+        self.stylist
+            .iter_extra_data_origins_rev()
+            .flat_map(|(data, _)| data.color_profiles.iter().map(|(rule, _)| rule))
+    }
+
+    /// pyro: fetched ICC profile bytes for an `@color-profile` `src` URL, if loaded.
+    pub fn color_profile_bytes(&self, url: &str) -> Option<&Arc<Vec<u8>>> {
+        self.color_profile_bytes.get(url)
     }
 
     pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
@@ -1720,6 +1757,9 @@ impl BaseDocument {
         if !self.top_layer.is_empty() {
             self.top_layer.remove(node_id);
         }
+        if self.validation_bubble.as_ref().is_some_and(|(id, _)| *id == node_id) {
+            self.validation_bubble = None;
+        }
         // pyro: a freed box leaves the hoisted list of its containing block, and the boxes it
         // was the containing block of stop pointing at it: either id would be a stale key there.
         if let Some(node) = self.nodes.get(node_id) {
@@ -1876,6 +1916,27 @@ impl BaseDocument {
                 if let Some(block) = block.and_then(|id| self.nodes.get_mut(id)) { block.insert_damage(crate::layout::damage::ONLY_RELAYOUT); }
             }
         }
+    }
+
+    pub fn refresh_interest_popover_anchors(&mut self, pairs: &[(NodeId, NodeId)]) -> bool {
+        let mut changed = false;
+        for &(popover_id, base_source) in pairs {
+            let Some(source_id) = self.nodes.get(base_source).and_then(|n| n.interest_button()) else {
+                continue;
+            };
+            if self.popover_anchors.get(&popover_id) != Some(&source_id) {
+                self.popover_anchors.insert(popover_id, source_id);
+                if let Some(node) = self.nodes.get_mut(popover_id) {
+                    let block = node.containing_block();
+                    node.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
+                    if let Some(block) = block.and_then(|id| self.nodes.get_mut(id)) {
+                        block.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
+                    }
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn set_canvas_drawn_transforms(&mut self, transforms: HashMap<NodeId, (NodeId, [f64; 6])>) {
@@ -2526,6 +2587,11 @@ impl BaseDocument {
                 out.push((slot.url.as_str().to_owned(), slot.options.clone()));
             }
         }
+        for rule in self.color_profile_rules() {
+            if let Some(url) = rule.src.as_ref().and_then(|s| s.url()) {
+                out.push((url.as_str().to_owned(), Default::default()));
+            }
+        }
         out
     }
 
@@ -2608,6 +2674,39 @@ impl BaseDocument {
         let mut document = base.clone();
         document.set_fragment(None);
         (base, document)
+    }
+
+    /// pyro: updates the context's visited URL set and re-evaluates `:visited`/`:link` state on
+    /// existing links. Returns true when any link changed visitedness.
+    pub fn set_visited_urls(&mut self, urls: &[String]) -> bool {
+        let next: style::FxHashSet<String> = urls.iter().cloned().collect();
+        if *self.visited_urls == next {
+            return false;
+        }
+        self.visited_urls = std::sync::Arc::new(next);
+        let (base, document) = self.link_urls();
+        let visited = self.visited_urls.clone();
+        let mut dirty = Vec::new();
+        for (id, node) in self.nodes.iter_mut() {
+            if let Some(el) = node.element_data_mut() {
+                if el.is_link() {
+                    let before = el.element_state;
+                    el.flush_link_visited(&base, &document, &visited);
+                    if el.element_state != before {
+                        dirty.push(id);
+                    }
+                }
+            }
+        }
+        if dirty.is_empty() {
+            return false;
+        }
+        for id in dirty {
+            let node = &mut self.nodes[id];
+            node.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+            node.mark_ancestors_dirty();
+        }
+        true
     }
 
     /// Iterate over the author stylesheets (from `<style>` and `<link>` nodes)
@@ -3415,6 +3514,16 @@ impl BaseDocument {
                         }
                     }
                 }
+            }
+            Resource::ColorProfile(url, bytes) => {
+                self.color_profile_bytes.insert(url, Arc::new(bytes.to_vec()));
+                if let Some(root) = self.try_root_element() {
+                    let id = root.id;
+                    self.nodes[id].set_restyle_hint(RestyleHint::recascade_subtree());
+                }
+                self.mark_all_damaged();
+                #[cfg(feature = "svg")]
+                self.damage_inline_svgs();
             }
             Resource::None => {
                 // Do nothing
@@ -4547,7 +4656,18 @@ impl BaseDocument {
     /// changes); `None` when that fails.
     #[cfg(feature = "svg")]
     pub fn inline_svg_at_viewport(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
-        let key = ((width * 64.0).round() as u32, (height * 64.0).round() as u32);
+        self.inline_svg_at_viewport_and_time(node_id, width, height, None)
+    }
+
+    #[cfg(feature = "svg")]
+    pub fn inline_svg_at_time(&self, node_id: NodeId, width: f32, height: f32, time_ms: f64) -> Option<Arc<crate::node::SvgImageData>> {
+        self.inline_svg_at_viewport_and_time(node_id, width, height, Some(time_ms))
+    }
+
+    #[cfg(feature = "svg")]
+    fn inline_svg_at_viewport_and_time(&self, node_id: NodeId, width: f32, height: f32, time_ms: Option<f64>) -> Option<Arc<crate::node::SvgImageData>> {
+        let time_key = time_ms.map_or(0, |ms| (ms.max(0.0) * 10.0).round() as u64);
+        let key = ((width * 64.0).round() as u32, (height * 64.0).round() as u32, time_key);
         if let Some((size, svg)) = self.viewport_svgs.borrow().get(&node_id) {
             if *size == key {
                 return svg.clone();
@@ -4555,8 +4675,12 @@ impl BaseDocument {
         }
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
-        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
-        let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
+        let source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
+        let parsed = match time_ms {
+            Some(ms) => crate::util::parse_svg_resources_at_time(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget, (ms / 1000.0).max(0.0)),
+            None => crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget),
+        };
+        let svg = parsed.ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
                 svg.inline_source = crate::util::SvgSource::copy(&source, &self.raster_budget);
             }
@@ -4587,7 +4711,7 @@ impl BaseDocument {
         }
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)), Some(&self.stylist));
-        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
+        let source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
         let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
                 svg.inline_source = crate::util::SvgSource::copy(&source, &self.raster_budget);
@@ -4613,7 +4737,7 @@ impl BaseDocument {
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
-        let mut source = self.with_cross_svg_references(self.with_svg_sprites(source));
+        let mut source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
         // which makes the whole `filter` value invalid) — including filters referenced from
         // outside `node_id` (e.g. inside an external `<mask>`).
@@ -4761,6 +4885,21 @@ impl BaseDocument {
     /// the document's, and usvg reads each `<svg>` alone. What a copied element references is
     /// copied too. (A later change to the definitions does not rebuild the `<svg>`s that use
     /// them.)
+    /// pyro: if `node_id` is this document's root element and its URL fragment selects a `<view>`
+    /// or `#svgView(...)`, apply that view's overrides to `source`.
+    #[cfg(feature = "svg")]
+    pub(crate) fn with_root_svg_view(&self, node_id: NodeId, source: String) -> String {
+        let is_root = self.try_root_element().is_some_and(|r| r.id == node_id);
+        if is_root
+            && let Some(fragment) = self.url().fragment().filter(|f| !f.is_empty())
+            && let Some(applied) = crate::node::svg::apply_svg_fragment(&source, fragment)
+        {
+            return applied;
+        }
+        source
+    }
+
+    /// Searches the owning document when serializing a cross-SVG fragment (`with_cross_svg_references`).
     #[cfg(feature = "svg")]
     pub(crate) fn with_cross_svg_references(&self, mut svg: String) -> String {
         if !svg.contains("(#") && !svg.contains("href=\"#") {
@@ -4783,25 +4922,32 @@ impl BaseDocument {
                 }
             }
         }
-        // pyro: the ids a `<use>` names (`href="#id"` on a `<use>` start tag): its target may be any
-        // SVG element of the page (SVG 2 § 5.6: a `<symbol>` of a hidden `<svg>` of sprites, a `<g>`
-        // or shape), not a resource only.
+        // pyro: the ids a `<use>` or `<feImage>` names (`href="#id"` on `<use>` or `<feImage>`):
+        // its target may be any SVG element of the page (SVG 2 § 5.6: a `<symbol>` of a hidden
+        // `<svg>` of sprites, a `<g>` or shape), not a resource only.
         fn use_targets(text: &str, out: &mut Vec<String>) {
-            let mut rest = text;
-            while let Some(start) = rest.find("<use") {
-                let tag = &rest[start..];
-                let end = tag.find('>').unwrap_or(tag.len());
-                let mut attrs = &tag[..end];
-                while let Some(at) = attrs.find("href=\"#") {
-                    let after = &attrs[at + 7..];
-                    let Some(close) = after.find('"') else { break };
-                    let id = after[..close].trim();
-                    if !id.is_empty() && !out.iter().any(|known| known == id) {
-                        out.push(id.to_string());
+            for prefix in ["<use", "<feImage"] {
+                let mut rest = text;
+                while let Some(start) = rest.find(prefix) {
+                    let tag = &rest[start..];
+                    let after = tag.as_bytes().get(prefix.len()).copied();
+                    if after.is_some_and(|b| !b.is_ascii_whitespace() && b != b'>' && b != b'/') {
+                        rest = &tag[prefix.len()..];
+                        continue;
                     }
-                    attrs = &after[close..];
+                    let end = tag.find('>').unwrap_or(tag.len());
+                    let mut attrs = &tag[..end];
+                    while let Some(at) = attrs.find("href=\"#") {
+                        let after = &attrs[at + 7..];
+                        let Some(close) = after.find('"') else { break };
+                        let id = after[..close].trim();
+                        if !id.is_empty() && !out.iter().any(|known| known == id) {
+                            out.push(id.to_string());
+                        }
+                        attrs = &after[close..];
+                    }
+                    rest = &tag[end..];
                 }
-                rest = &tag[end..];
             }
         }
         let defined = |text: &str, id: &str| text.contains(&format!(" id=\"{id}\""));

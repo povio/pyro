@@ -93,6 +93,7 @@ where
             | CssRule::FontFeatureValues(_)
             | CssRule::Function(_)
             | CssRule::FontPaletteValues(_)
+            | CssRule::ColorProfile(_)
             | CssRule::NestedDeclarations(_)
             | CssRule::PositionTry(_)
             | CssRule::ViewTransition(_)

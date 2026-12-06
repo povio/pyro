@@ -1189,6 +1189,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // animations and send events"). Taken first, so that the animation update below, which
     // reads the timeline, cannot cache an earlier clock reading than the callbacks get.
     let now_ms = w.now_ms();
+    w.target.page.clear_pre_paint_snapshot();
     w.target.page.set_timeline_time(now_ms);
     // HTML "update the rendering": a document's first rendering update reveals it (`pagereveal`),
     // then autofocus candidates flush before the scroll steps.
@@ -1335,7 +1336,19 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         pyro_webapi::intersection_observer::after_task(frame);
     }
     // HTML-in-Canvas: the `paint` events of `<canvas content=drawable>` (none without one).
+    let captured_pre_paint = pyro_webapi::html_in_canvas::has_paint_work(&w.target.page);
+    if captured_pre_paint {
+        let frame_base = w
+            .frame_key()
+            .and_then(|key| browser.doc(key))
+            .map(|d| d.main_frame.base_url.clone())
+            .unwrap_or_default();
+        w.target.page.capture_pre_paint_snapshot(&frame_base);
+    }
     pyro_webapi::html_in_canvas::run_paint_step(&w.target.page);
+    if captured_pre_paint {
+        w.target.page.finish_pre_paint_snapshot();
+    }
     w.target.page.sync_frame_resources();
     // The performance-entry modules (`pyro_webapi::perf`): the end of the update is its
     // presentation. A presentation is later than its paint by at least one tick of the clock.

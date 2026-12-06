@@ -368,6 +368,10 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                         transitions: el.pseudos[i].transitions.iter().map(effect).collect(),
                         animations: el.pseudos[i].animations.iter().map(effect).collect(),
                     }),
+                    picker: b::PseudoEffects {
+                        transitions: el.picker.transitions.iter().map(effect).collect(),
+                        animations: el.picker.animations.iter().map(effect).collect(),
+                    },
                 },
             )
         })
@@ -532,6 +536,7 @@ impl BlitzGeometry {
             transition_frames: Vec::new(),
             paint_worklets: Vec::new(),
             layout_worklets: Vec::new(),
+            frame_layout_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
@@ -539,6 +544,8 @@ impl BlitzGeometry {
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
             vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
+            visited_urls: Vec::new(),
             focus_visible: dom.focus_visible(style.document()),
             content_language: dom.content_language(style.document()).map(str::to_owned),
             registered_properties: style
@@ -1280,7 +1287,7 @@ impl GeometrySource for BlitzGeometry {
         scale: f64,
         backdrop: Option<(u32, u32, &[u8], f64, f64)>,
     ) -> Option<pyro_dom::geometry::ElementImage> {
-        let (image, taints, (width, height), (offset_x, offset_y)) = RENDERER.with(|r| {
+        let (image, taints, (width, height), (offset_x, offset_y), scene) = RENDERER.with(|r| {
             r.try_borrow_mut()
                 .ok()?
                 .as_mut()?
@@ -1295,6 +1302,7 @@ impl GeometrySource for BlitzGeometry {
             pixel_height: image.height,
             rgba: image.data,
             taints,
+            scene,
         })
     }
 
@@ -1597,6 +1605,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.list_marker_owner_at(self.page, x, y))
     }
 
+    fn interest_button_owner_at(&self, x: f64, y: f64) -> Option<u64> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.interest_button_owner_at(self.page, x, y))
+    }
+
     fn uses_scroll_snap(&self) -> bool {
         RENDERER.with(|r| r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.uses_scroll_snap(self.page))))
     }
@@ -1683,6 +1695,10 @@ impl GeometrySource for BlitzGeometry {
 
     fn page_id(&self) -> Option<u64> {
         Some(self.page)
+    }
+
+    fn layout_worklet_keys(&self) -> Vec<u64> {
+        collect_layout_worklets(self.page).into_iter().map(|(k, _)| k).collect()
     }
 
     fn paint_worklet_requests(

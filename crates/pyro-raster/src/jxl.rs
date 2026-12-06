@@ -58,7 +58,7 @@ pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
     {
         return macos::geometry(bytes).or_else(|err| {
             if is_jxl(bytes) {
-                oxide::geometry(bytes)
+                jxl_rs::geometry(bytes)
             } else {
                 Err(err)
             }
@@ -67,7 +67,7 @@ pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
     #[cfg(not(target_os = "macos"))]
     {
         if is_jxl(bytes) {
-            return oxide::geometry(bytes);
+            return jxl_rs::geometry(bytes);
         }
         Err(unsupported())
     }
@@ -76,14 +76,14 @@ pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
 pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, bool, Vec<u8>)> {
     #[cfg(target_os = "macos")]
     {
-        if is_jxl(bytes) && oxide::prefer_oxide_on_macos(bytes) {
-            let (w, h, o, rgba) = oxide::decode_rgba(bytes, max_alloc)?;
+        if is_jxl(bytes) && jxl_rs::prefer_rust_on_macos(bytes) {
+            let (w, h, o, rgba) = jxl_rs::decode_rgba(bytes, max_alloc)?;
             return Ok((w, h, o, true, rgba));
         }
         return match macos::decode_rgba(bytes, max_alloc) {
             Ok((w, h, o, rgba)) => Ok((w, h, o, false, rgba)),
             Err(_err) if is_jxl(bytes) => {
-                let (w, h, o, rgba) = oxide::decode_rgba(bytes, max_alloc)?;
+                let (w, h, o, rgba) = jxl_rs::decode_rgba(bytes, max_alloc)?;
                 Ok((w, h, o, true, rgba))
             }
             Err(err) => Err(err),
@@ -92,7 +92,7 @@ pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u3
     #[cfg(not(target_os = "macos"))]
     {
         if is_jxl(bytes) {
-            let (w, h, o, rgba) = oxide::decode_rgba(bytes, max_alloc)?;
+            let (w, h, o, rgba) = jxl_rs::decode_rgba(bytes, max_alloc)?;
             return Ok((w, h, o, true, rgba));
         }
         let _ = max_alloc;
@@ -101,7 +101,7 @@ pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u3
 }
 
 pub(crate) fn is_animated_jxl(bytes: &[u8]) -> bool {
-    is_jxl(bytes) && oxide::is_animated(bytes)
+    is_jxl(bytes) && jxl_rs::is_animated(bytes)
 }
 
 pub(crate) fn is_animated_avif(bytes: &[u8]) -> bool {
@@ -123,7 +123,7 @@ pub(crate) fn decode_animated_jxl(
     if !is_jxl(bytes) {
         return Ok(None);
     }
-    oxide::decode_animated(bytes, charge_slot)
+    jxl_rs::decode_animated(bytes, charge_slot)
 }
 
 pub(crate) fn decode_animated_avif(
@@ -755,11 +755,15 @@ mod macos {
     }
 }
 
-mod oxide {
+mod jxl_rs {
     use std::sync::Arc;
 
     use image::{ImageError, ImageResult};
-    use jxl_oxide::{EnumColourEncoding, InitializeResult, JxlImage, Moxcms, Render, RenderingIntent};
+    use jxl::api::{
+        AlphaMode, Endianness, Event, ExtraChannel, JxlBasicInfo, JxlColorEncoding,
+        JxlColorProfile, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions,
+        JxlOutputBuffer, JxlPixelFormat, JxlPrimaries, JxlTransferFunction, JxlWhitePoint,
+    };
     use linebender_resource_handle::Blob;
 
     use crate::apng::{AnimatedFrame, AnimatedRaster};
@@ -774,39 +778,44 @@ mod oxide {
         ))
     }
 
-    fn open_jxl(bytes: &[u8]) -> ImageResult<JxlImage> {
-        let mut uninit = JxlImage::builder().build_uninit();
-        let mut rest = bytes;
-        let mut image = loop {
-            if !rest.is_empty() {
-                let consumed = uninit
-                    .feed_bytes(rest)
-                    .map_err(|e| decode_err(e.to_string()))?;
-                rest = &rest[consumed..];
-            }
-            match uninit.try_init().map_err(|e| decode_err(e.to_string()))? {
-                InitializeResult::NeedMoreData(next) => {
-                    if rest.is_empty() {
-                        return Err(decode_err("truncated JPEG XL header".into()));
-                    }
-                    uninit = next;
+    fn open_decoder<'a>(
+        bytes: &'a [u8],
+        adjust_orientation: bool,
+        scan_frames_only: bool,
+        sample_limit: Option<usize>,
+    ) -> ImageResult<(JxlDecoder, &'a [u8], JxlBasicInfo)> {
+        let mut opts = JxlDecoderOptions::default();
+        opts.adjust_orientation = adjust_orientation;
+        opts.alpha_mode = AlphaMode::Unpremultiplied;
+        opts.coalescing = true;
+        opts.skip_preview = true;
+        opts.scan_frames_only = scan_frames_only;
+        opts.sample_limit = sample_limit;
+
+        let mut dec = JxlDecoder::new(opts);
+        let mut input = bytes;
+        loop {
+            match dec.process(&mut input, None, None) {
+                Ok(Event::BasicInfo) => break,
+                Ok(Event::NeedMoreInput { .. }) => {
+                    return Err(decode_err("truncated JPEG XL header".into()));
                 }
-                InitializeResult::Initialized(img) => break img,
+                Ok(_) => {}
+                Err(e) => return Err(decode_err(e.to_string())),
             }
-        };
-        if !rest.is_empty() {
-            let _ = image.feed_bytes(rest);
         }
-        // Ignore unexpected EOF during finalize so truncated progressive streams can still render.
-        let _ = image.finalize();
-        // Leave CMYK images in their native CMYK(A) space because `jxl-oxide`'s built-in
-        // `request_color_encoding(srgb)` mis-handles multi-layer CMYK blending; convert via
-        // `moxcms` after compositing in `render_to_rgba`.
-        if !image.pixel_format().has_black() {
-            image.set_cms(Moxcms);
-            image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+        let info = dec
+            .basic_info()
+            .ok_or_else(|| decode_err("missing JPEG XL basic info".into()))?
+            .clone();
+        let (w, h) = info.size;
+        let w_u32 = u32::try_from(w).map_err(|_| limit())?;
+        let h_u32 = u32::try_from(h).map_err(|_| limit())?;
+        if w_u32 == 0 || h_u32 == 0 {
+            return Err(decode_err("JPEG XL image has zero dimensions".into()));
         }
-        Ok(image)
+        rgba_bytes(w_u32.into(), h_u32.into())?;
+        Ok((dec, input, info))
     }
 
     #[inline]
@@ -820,271 +829,530 @@ mod oxide {
         }
     }
 
-    fn alpha_associated(image: &JxlImage) -> bool {
-        image
-            .image_header()
-            .metadata
-            .ec_info
-            .iter()
-            .any(|ec| matches!(ec.ty, jxl_oxide::ExtraChannelType::Alpha { alpha_associated: true, .. }))
+    enum ColorPipeline {
+        DirectSrgbU8,
+        GrayAlphaF32 {
+            transform: Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>>,
+        },
+        RgbaF32 {
+            transform: Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>>,
+        },
+        CmykF32 {
+            has_alpha: bool,
+            transform: Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>>,
+        },
     }
 
-    fn render_to_rgba(image: &JxlImage, render: &Render, max_alloc: usize) -> ImageResult<(u32, u32, Vec<u8>)> {
-        let mut stream = render.stream();
-        let w = stream.width();
-        let h = stream.height();
-        let channels = stream.channels() as usize;
-        if w == 0 || h == 0 || channels == 0 {
-            return Err(decode_err("JPEG XL decoded zero dimensions".into()));
+    fn profile_is_srgb(profile: &JxlColorProfile) -> bool {
+        matches!(
+            profile,
+            JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+                white_point: JxlWhitePoint::D65,
+                primaries: JxlPrimaries::SRGB,
+                transfer_function: JxlTransferFunction::SRGB,
+                ..
+            })
+        )
+    }
+
+    fn profile_is_gray(profile: &JxlColorProfile) -> bool {
+        if matches!(
+            profile,
+            JxlColorProfile::Simple(JxlColorEncoding::GrayscaleColorSpace { .. })
+        ) {
+            return true;
         }
+        profile
+            .try_as_icc()
+            .is_some_and(|icc| icc.get(16..20) == Some(b"GRAY"))
+    }
+
+    fn moxcms_transform_f32(
+        icc: &[u8],
+        src_layout: moxcms::Layout,
+        dst_layout: moxcms::Layout,
+        intent: moxcms::RenderingIntent,
+    ) -> Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>> {
+        let from_p = moxcms::ColorProfile::new_from_slice(icc).ok()?;
+        let to_p = moxcms::ColorProfile::new_srgb();
+        let opts = moxcms::TransformOptions {
+            rendering_intent: intent,
+            ..Default::default()
+        };
+        from_p
+            .create_transform_f32(src_layout, &to_p, dst_layout, opts)
+            .ok()
+    }
+
+    fn configure_pipeline(dec: &mut JxlDecoder, info: &JxlBasicInfo) -> ImageResult<ColorPipeline> {
+        let is_cmyk = info
+            .extra_channels
+            .iter()
+            .any(|c| c.ec_type == ExtraChannel::Black);
+        let alpha_idx = info
+            .extra_channels
+            .iter()
+            .position(|c| c.ec_type == ExtraChannel::Alpha);
+
+        if is_cmyk {
+            let mut extra_fmt = vec![None; info.extra_channels.len()];
+            if let Some(idx) = alpha_idx {
+                extra_fmt[idx] = Some(JxlDataFormat::F32 {
+                    endianness: Endianness::native(),
+                });
+            }
+            dec.set_pixel_format(JxlPixelFormat {
+                color_type: JxlColorType::Cmyk,
+                color_data_format: Some(JxlDataFormat::F32 {
+                    endianness: Endianness::native(),
+                }),
+                extra_channel_format: extra_fmt,
+            })
+            .map_err(|e| decode_err(e.to_string()))?;
+
+            let transform = dec
+                .embedded_color_profile()
+                .and_then(|p| p.try_as_icc())
+                .and_then(|icc| {
+                    moxcms_transform_f32(
+                        &icc,
+                        moxcms::Layout::Rgba,
+                        moxcms::Layout::Rgb,
+                        moxcms::RenderingIntent::Perceptual,
+                    )
+                });
+            return Ok(ColorPipeline::CmykF32 {
+                has_alpha: alpha_idx.is_some(),
+                transform,
+            });
+        }
+
+        let extra_fmt = vec![None; info.extra_channels.len()];
+        let probe_fmt = JxlPixelFormat {
+            color_type: JxlColorType::Rgba,
+            color_data_format: Some(JxlDataFormat::U8 { bit_depth: 8 }),
+            extra_channel_format: extra_fmt.clone(),
+        };
+        dec.set_pixel_format(probe_fmt)
+            .map_err(|e| decode_err(e.to_string()))?;
+
+        let out_profile = dec.output_color_profile().cloned();
+        let is_direct_srgb = out_profile.as_ref().is_some_and(profile_is_srgb)
+            && info.bit_depth.bits_per_sample() <= 8;
+        if is_direct_srgb {
+            return Ok(ColorPipeline::DirectSrgbU8);
+        }
+
+        let is_gray = out_profile.as_ref().is_some_and(profile_is_gray);
+        dec.set_pixel_format(JxlPixelFormat {
+            color_type: if is_gray {
+                JxlColorType::GrayscaleAlpha
+            } else {
+                JxlColorType::Rgba
+            },
+            color_data_format: Some(JxlDataFormat::F32 {
+                endianness: Endianness::native(),
+            }),
+            extra_channel_format: extra_fmt,
+        })
+        .map_err(|e| decode_err(e.to_string()))?;
+
+        let icc = dec
+            .output_color_profile()
+            .and_then(|p| p.try_as_icc());
+        if is_gray {
+            let transform = icc.as_deref().and_then(|icc| {
+                moxcms_transform_f32(
+                    icc,
+                    moxcms::Layout::GrayAlpha,
+                    moxcms::Layout::Rgba,
+                    moxcms::RenderingIntent::Perceptual,
+                )
+            });
+            Ok(ColorPipeline::GrayAlphaF32 { transform })
+        } else {
+            let need_transform = dec
+                .output_color_profile()
+                .is_some_and(|p| !profile_is_srgb(p));
+            let transform = if need_transform {
+                icc.as_deref().and_then(|icc| {
+                    moxcms_transform_f32(
+                        icc,
+                        moxcms::Layout::Rgba,
+                        moxcms::Layout::Rgba,
+                        moxcms::RenderingIntent::Perceptual,
+                    )
+                })
+            } else {
+                None
+            };
+            Ok(ColorPipeline::RgbaF32 { transform })
+        }
+    }
+
+    struct FrameStaging {
+        u8_buf: Vec<u8>,
+        f32_buf: Vec<f32>,
+        alpha_f32_buf: Vec<f32>,
+        channels: usize,
+        w: usize,
+        h: usize,
+    }
+
+    impl FrameStaging {
+        fn new(w: usize, h: usize, pipeline: &ColorPipeline) -> ImageResult<Self> {
+            let pixels = w.checked_mul(h).ok_or_else(limit)?;
+            match pipeline {
+                ColorPipeline::DirectSrgbU8 => {
+                    let len = pixels.checked_mul(4).ok_or_else(limit)?;
+                    Ok(Self {
+                        u8_buf: vec![0u8; len],
+                        f32_buf: Vec::new(),
+                        alpha_f32_buf: Vec::new(),
+                        channels: 4,
+                        w,
+                        h,
+                    })
+                }
+                ColorPipeline::GrayAlphaF32 { .. } => {
+                    let len = pixels.checked_mul(2).ok_or_else(limit)?;
+                    Ok(Self {
+                        u8_buf: Vec::new(),
+                        f32_buf: vec![0.0f32; len],
+                        alpha_f32_buf: Vec::new(),
+                        channels: 2,
+                        w,
+                        h,
+                    })
+                }
+                ColorPipeline::RgbaF32 { .. } => {
+                    let len = pixels.checked_mul(4).ok_or_else(limit)?;
+                    Ok(Self {
+                        u8_buf: Vec::new(),
+                        f32_buf: vec![0.0f32; len],
+                        alpha_f32_buf: Vec::new(),
+                        channels: 4,
+                        w,
+                        h,
+                    })
+                }
+                ColorPipeline::CmykF32 { has_alpha, .. } => {
+                    let len = pixels.checked_mul(4).ok_or_else(limit)?;
+                    Ok(Self {
+                        u8_buf: Vec::new(),
+                        f32_buf: vec![0.0f32; len],
+                        alpha_f32_buf: if *has_alpha {
+                            vec![0.0f32; pixels]
+                        } else {
+                            Vec::new()
+                        },
+                        channels: 4,
+                        w,
+                        h,
+                    })
+                }
+            }
+        }
+
+        fn make_output_buffers(&mut self) -> Vec<JxlOutputBuffer<'_>> {
+            if !self.u8_buf.is_empty() {
+                return vec![JxlOutputBuffer::new(&mut self.u8_buf, self.h, self.w * 4)];
+            }
+            let color_stride = self.w * self.channels * 4;
+            let color_len_bytes = self.f32_buf.len() * 4;
+            // SAFETY: `self.f32_buf` is 4-byte aligned (`Vec<f32>`) and sized `len * 4` bytes.
+            let color_bytes = unsafe {
+                std::slice::from_raw_parts_mut(self.f32_buf.as_mut_ptr().cast(), color_len_bytes)
+            };
+            let mut bufs = vec![JxlOutputBuffer::new(color_bytes, self.h, color_stride)];
+            if !self.alpha_f32_buf.is_empty() {
+                let alpha_len_bytes = self.alpha_f32_buf.len() * 4;
+                // SAFETY: `self.alpha_f32_buf` is 4-byte aligned (`Vec<f32>`) and sized `len * 4` bytes.
+                let alpha_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.alpha_f32_buf.as_mut_ptr().cast(),
+                        alpha_len_bytes,
+                    )
+                };
+                bufs.push(JxlOutputBuffer::new(alpha_bytes, self.h, self.w * 4));
+            }
+            bufs
+        }
+
+        fn to_rgba_vec(&self, pipeline: &ColorPipeline) -> ImageResult<Vec<u8>> {
+            let pixel_count = self.w * self.h;
+            let expected_rgba = rgba_bytes(self.w as u64, self.h as u64)?;
+            match pipeline {
+                ColorPipeline::DirectSrgbU8 => Ok(self.u8_buf.clone()),
+                ColorPipeline::GrayAlphaF32 { transform } => {
+                    let mut rgba = Vec::with_capacity(expected_rgba);
+                    if let Some(tf) = transform {
+                        let mut dst = vec![0.0f32; pixel_count * 4];
+                        if tf.transform(&self.f32_buf, &mut dst).is_ok() {
+                            for (dst_px, src_px) in
+                                dst.chunks_exact(4).zip(self.f32_buf.chunks_exact(2))
+                            {
+                                rgba.push(f32_to_u8(dst_px[0]));
+                                rgba.push(f32_to_u8(dst_px[1]));
+                                rgba.push(f32_to_u8(dst_px[2]));
+                                rgba.push(f32_to_u8(src_px[1]));
+                            }
+                            return Ok(rgba);
+                        }
+                    }
+                    for px in self.f32_buf.chunks_exact(2) {
+                        let v = f32_to_u8(px[0]);
+                        rgba.extend_from_slice(&[v, v, v, f32_to_u8(px[1])]);
+                    }
+                    Ok(rgba)
+                }
+                ColorPipeline::RgbaF32 { transform } => {
+                    let mut rgba = Vec::with_capacity(expected_rgba);
+                    if let Some(tf) = transform {
+                        let mut dst = vec![0.0f32; pixel_count * 4];
+                        if tf.transform(&self.f32_buf, &mut dst).is_ok() {
+                            for (dst_px, src_px) in
+                                dst.chunks_exact(4).zip(self.f32_buf.chunks_exact(4))
+                            {
+                                rgba.push(f32_to_u8(dst_px[0]));
+                                rgba.push(f32_to_u8(dst_px[1]));
+                                rgba.push(f32_to_u8(dst_px[2]));
+                                rgba.push(f32_to_u8(src_px[3]));
+                            }
+                            return Ok(rgba);
+                        }
+                    }
+                    for px in self.f32_buf.chunks_exact(4) {
+                        rgba.push(f32_to_u8(px[0]));
+                        rgba.push(f32_to_u8(px[1]));
+                        rgba.push(f32_to_u8(px[2]));
+                        rgba.push(f32_to_u8(px[3]));
+                    }
+                    Ok(rgba)
+                }
+                ColorPipeline::CmykF32 {
+                    has_alpha,
+                    transform,
+                } => {
+                    let mut cmyk = Vec::with_capacity(pixel_count * 4);
+                    for px in self.f32_buf.chunks_exact(4) {
+                        // JXL encodes CMYK as `1.0 - ink`; `moxcms` expects ink in `[0, 1]`.
+                        cmyk.push(1.0 - px[0]);
+                        cmyk.push(1.0 - px[1]);
+                        cmyk.push(1.0 - px[2]);
+                        cmyk.push(1.0 - px[3]);
+                    }
+                    let mut rgb = vec![0.0f32; pixel_count * 3];
+                    let converted = transform
+                        .as_ref()
+                        .and_then(|tf| tf.transform(&cmyk, &mut rgb).ok())
+                        .is_some();
+                    if !converted {
+                        for (cmyk_px, rgb_px) in cmyk.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+                            let k = cmyk_px[3];
+                            rgb_px[0] = (1.0 - cmyk_px[0]) * (1.0 - k);
+                            rgb_px[1] = (1.0 - cmyk_px[1]) * (1.0 - k);
+                            rgb_px[2] = (1.0 - cmyk_px[2]) * (1.0 - k);
+                        }
+                    }
+                    let mut rgba = Vec::with_capacity(expected_rgba);
+                    for (idx, rgb_px) in rgb.chunks_exact(3).enumerate() {
+                        let a = if *has_alpha {
+                            f32_to_u8(self.alpha_f32_buf[idx])
+                        } else {
+                            255
+                        };
+                        rgba.push(f32_to_u8(rgb_px[0]));
+                        rgba.push(f32_to_u8(rgb_px[1]));
+                        rgba.push(f32_to_u8(rgb_px[2]));
+                        rgba.push(a);
+                    }
+                    Ok(rgba)
+                }
+            }
+        }
+    }
+
+    pub(super) fn geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
+        let (_dec, _input, info) = open_decoder(bytes, false, false, None)?;
+        let orientation = (info.orientation as u8).clamp(1, 8);
+        Ok((info.size.0 as u32, info.size.1 as u32, orientation))
+    }
+
+    pub(super) fn decode_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+        let sample_limit = max_alloc.checked_mul(2);
+        let (mut dec, mut input, info) = open_decoder(bytes, true, false, sample_limit)?;
+        let w = info.size.0 as u32;
+        let h = info.size.1 as u32;
         let expected_rgba = rgba_bytes(w.into(), h.into())?;
         if expected_rgba > max_alloc {
             return Err(limit());
         }
-        let sample_count = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(channels))
-            .ok_or_else(limit)?;
-        let mut fbuf = vec![0.0f32; sample_count];
-        stream.write_to_buffer(&mut fbuf);
+        let orientation = (info.orientation as u8).clamp(1, 8);
+        let pipeline = configure_pipeline(&mut dec, &info)?;
+        let mut staging = FrameStaging::new(info.size.0, info.size.1, &pipeline)?;
 
-        let premul = alpha_associated(image);
-        let mut rgba = Vec::with_capacity(expected_rgba);
-        if image.pixel_format().has_black() && channels >= 4 {
-            let has_alpha = channels >= 5;
-            let pixel_count = (w as usize) * (h as usize);
-            let mut cmyk = Vec::with_capacity(pixel_count * 4);
-            for px in fbuf.chunks_exact(channels) {
-                // JXL encodes CMYK as `1.0 - ink`; `moxcms` expects ink in `[0, 1]`.
-                cmyk.push(1.0 - px[0]);
-                cmyk.push(1.0 - px[1]);
-                cmyk.push(1.0 - px[2]);
-                cmyk.push(1.0 - px[3]);
-            }
-            let mut rgb = vec![0.0f32; pixel_count * 3];
-            let converted = image
-                .original_icc()
-                .and_then(|icc| moxcms::ColorProfile::new_from_slice(icc).ok())
-                .and_then(|from_p| {
-                    let to_p = moxcms::ColorProfile::new_srgb();
-                    let opts = moxcms::TransformOptions {
-                        rendering_intent: moxcms::RenderingIntent::Perceptual,
-                        ..Default::default()
-                    };
-                    let tf = from_p
-                        .create_transform_f32(moxcms::Layout::Rgba, &to_p, moxcms::Layout::Rgb, opts)
-                        .ok()?;
-                    tf.transform(&cmyk, &mut rgb).ok()
-                })
-                .is_some();
-            if !converted {
-                for (cmyk_px, rgb_px) in cmyk.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-                    let k = cmyk_px[3];
-                    rgb_px[0] = (1.0 - cmyk_px[0]) * (1.0 - k);
-                    rgb_px[1] = (1.0 - cmyk_px[1]) * (1.0 - k);
-                    rgb_px[2] = (1.0 - cmyk_px[2]) * (1.0 - k);
+        let mut frame_rendered = false;
+        loop {
+            let mut bufs = staging.make_output_buffers();
+            match dec.process(&mut input, Some(&mut bufs), None) {
+                Ok(Event::FrameComplete { .. }) => {
+                    frame_rendered = true;
+                    break;
                 }
-            }
-            for (px, rgb_px) in fbuf.chunks_exact(channels).zip(rgb.chunks_exact(3)) {
-                let a = if has_alpha { px[4] } else { 1.0 };
-                if has_alpha && premul && a > 0.0 && a < 1.0 {
-                    let inv = 1.0 / a;
-                    rgba.push(f32_to_u8(rgb_px[0] * inv));
-                    rgba.push(f32_to_u8(rgb_px[1] * inv));
-                    rgba.push(f32_to_u8(rgb_px[2] * inv));
-                    rgba.push(f32_to_u8(a));
-                } else if has_alpha && premul && a <= 0.0 {
-                    rgba.extend_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    rgba.push(f32_to_u8(rgb_px[0]));
-                    rgba.push(f32_to_u8(rgb_px[1]));
-                    rgba.push(f32_to_u8(rgb_px[2]));
-                    rgba.push(if has_alpha { f32_to_u8(a) } else { 255 });
-                }
-            }
-            return Ok((w, h, rgba));
-        }
-        for px in fbuf.chunks_exact(channels) {
-            match channels {
-                1 => {
-                    let v = f32_to_u8(px[0]);
-                    rgba.extend_from_slice(&[v, v, v, 255]);
-                }
-                2 => {
-                    let a = px[1];
-                    if premul && a > 0.0 && a < 1.0 {
-                        let inv = 1.0 / a;
-                        let v = f32_to_u8(px[0] * inv);
-                        rgba.extend_from_slice(&[v, v, v, f32_to_u8(a)]);
-                    } else if premul && a <= 0.0 {
-                        rgba.extend_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        let v = f32_to_u8(px[0]);
-                        rgba.extend_from_slice(&[v, v, v, f32_to_u8(a)]);
+                Ok(Event::Complete) => break,
+                Ok(Event::NeedMoreInput { .. }) => {
+                    // Truncated progressive streams render the partial passes received so far.
+                    if dec.flush_pixels(&mut bufs, None).unwrap_or(false) {
+                        frame_rendered = true;
                     }
+                    break;
                 }
-                3 => {
-                    rgba.push(f32_to_u8(px[0]));
-                    rgba.push(f32_to_u8(px[1]));
-                    rgba.push(f32_to_u8(px[2]));
-                    rgba.push(255);
-                }
-                _ => {
-                    let a = px[3];
-                    if premul && a > 0.0 && a < 1.0 {
-                        let inv = 1.0 / a;
-                        rgba.push(f32_to_u8(px[0] * inv));
-                        rgba.push(f32_to_u8(px[1] * inv));
-                        rgba.push(f32_to_u8(px[2] * inv));
-                        rgba.push(f32_to_u8(a));
-                    } else if premul && a <= 0.0 {
-                        rgba.extend_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        rgba.push(f32_to_u8(px[0]));
-                        rgba.push(f32_to_u8(px[1]));
-                        rgba.push(f32_to_u8(px[2]));
-                        rgba.push(f32_to_u8(a));
-                    }
-                }
+                Ok(_) => {}
+                Err(e) => return Err(decode_err(e.to_string())),
             }
         }
-        Ok((w, h, rgba))
-    }
-
-    pub(super) fn geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
-        let image = open_jxl(bytes)?;
-        let hdr = image.image_header();
-        let w = hdr.size.width;
-        let h = hdr.size.height;
-        if w == 0 || h == 0 {
-            return Err(decode_err("JPEG XL image has zero dimensions".into()));
+        if !frame_rendered {
+            return Err(decode_err("JPEG XL image has no decodable frame".into()));
         }
-        rgba_bytes(w.into(), h.into())?;
-        let orientation = (hdr.metadata.orientation as u8).clamp(1, 8);
-        Ok((w, h, orientation))
-    }
-
-    pub(super) fn decode_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
-        let mut image = open_jxl(bytes)?;
-        let orientation = (image.image_header().metadata.orientation as u8).clamp(1, 8);
-        let render = if image.num_loaded_keyframes() > 0 {
-            image
-                .render_frame(0)
-                .map_err(|e| decode_err(e.to_string()))?
-        } else {
-            image
-                .render_loading_frame()
-                .map_err(|e| decode_err(e.to_string()))?
-        };
-        let (w, h, rgba) = render_to_rgba(&image, &render, max_alloc)?;
         if !capture::surface(w.into(), h.into(), 5) {
             return Err(limit());
         }
+        let rgba = staging.to_rgba_vec(&pipeline)?;
         Ok((w, h, orientation, rgba))
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn prefer_oxide_on_macos(bytes: &[u8]) -> bool {
-        let mut uninit = JxlImage::builder().build_uninit();
-        let mut rest = bytes;
-        let mut image = loop {
-            if !rest.is_empty() {
-                let Ok(consumed) = uninit.feed_bytes(rest) else { return false };
-                rest = &rest[consumed..];
-            }
-            match uninit.try_init() {
-                Ok(InitializeResult::NeedMoreData(next)) => {
-                    if rest.is_empty() {
-                        return false;
-                    }
-                    uninit = next;
-                }
-                Ok(InitializeResult::Initialized(img)) => break img,
-                Err(_) => return false,
-            }
+    pub(super) fn prefer_rust_on_macos(bytes: &[u8]) -> bool {
+        let Ok((mut dec, mut input, info)) = open_decoder(bytes, true, false, None) else {
+            return false;
         };
-        if !rest.is_empty() {
-            let _ = image.feed_bytes(rest);
-        }
-        let _ = image.finalize();
-        if image.num_loaded_keyframes() == 0
-            || image.pixel_format().is_grayscale()
-            || image.pixel_format().has_black()
-        {
+        if info.extra_channels.iter().any(|c| c.ec_type == ExtraChannel::Black) {
             return true;
         }
-        if let Some(icc) = image.original_icc() {
-            if let Ok(prof) = moxcms::ColorProfile::new_from_slice(icc) {
-                if prof.color_space == moxcms::DataColorSpace::Gray
-                    || prof.lut_a_to_b_perceptual.is_some()
-                    || prof.lut_a_to_b_colorimetric.is_some()
-                    || prof.lut_a_to_b_saturation.is_some()
-                {
-                    return true;
-                }
-                // Uncommon ICC profiles (e.g. non-standard primaries/TRC not named ProPhoto/DisplayP3/AdobeRGB/Rec2020/sRGB):
-                let desc = prof.description.as_ref().map(|d| format!("{d:?}").to_lowercase()).unwrap_or_default();
-                let known = desc.contains("srgb")
-                    || desc.contains("display p3")
-                    || desc.contains("p3")
-                    || desc.contains("adobe")
-                    || desc.contains("prophoto")
-                    || desc.contains("romm")
-                    || desc.contains("rec.2020")
-                    || desc.contains("2020");
-                if !known {
-                    return true;
+        if let Some(prof) = dec.embedded_color_profile() {
+            if profile_is_gray(prof) {
+                return true;
+            }
+            if let JxlColorProfile::Icc(icc) = prof {
+                if let Ok(parsed) = moxcms::ColorProfile::new_from_slice(icc) {
+                    if parsed.color_space == moxcms::DataColorSpace::Gray
+                        || parsed.lut_a_to_b_perceptual.is_some()
+                        || parsed.lut_a_to_b_colorimetric.is_some()
+                        || parsed.lut_a_to_b_saturation.is_some()
+                    {
+                        return true;
+                    }
+                    let desc = parsed
+                        .description
+                        .as_ref()
+                        .map(|d| format!("{d:?}").to_lowercase())
+                        .unwrap_or_default();
+                    let known = desc.contains("srgb")
+                        || desc.contains("display p3")
+                        || desc.contains("p3")
+                        || desc.contains("adobe")
+                        || desc.contains("prophoto")
+                        || desc.contains("romm")
+                        || desc.contains("rec.2020")
+                        || desc.contains("2020");
+                    if !known {
+                        return true;
+                    }
                 }
             }
         }
-        false
+        // Truncated progressive streams (like WPT progressive-1/2/3) fail under ImageIO;
+        // detect NeedMoreInput before FrameComplete and handle them with `jxl::api`.
+        loop {
+            match dec.process(&mut input, None, None) {
+                Ok(Event::FrameComplete { .. } | Event::Complete) => return false,
+                Ok(Event::NeedMoreInput { .. }) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
     }
 
     pub(super) fn is_animated(bytes: &[u8]) -> bool {
-        let Ok(image) = open_jxl(bytes) else { return false };
-        image.image_header().metadata.animation.is_some() && image.num_loaded_keyframes() > 1
+        let Ok((mut dec, mut input, info)) = open_decoder(bytes, true, true, None) else {
+            return false;
+        };
+        if info.animation.is_none() {
+            return false;
+        }
+        loop {
+            match dec.process(&mut input, None, None) {
+                Ok(Event::Complete | Event::NeedMoreInput { .. }) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        dec.scanned_frames().len() > 1
     }
 
     pub(super) fn decode_animated(
         bytes: &[u8],
         charge_slot: &mut Option<Reservation>,
     ) -> ImageResult<Option<Raster>> {
-        let image = open_jxl(bytes)?;
-        let Some(anim) = &image.image_header().metadata.animation else {
+        let (mut dec, mut input, info) = open_decoder(bytes, true, false, None)?;
+        let Some(anim) = &info.animation else {
             return Ok(None);
         };
-        let count = image.num_loaded_keyframes().min(MAX_JXL_FRAMES);
-        if count < 2 {
-            return Ok(None);
-        }
-        let orientation = (image.image_header().metadata.orientation as u8).clamp(1, 8);
-        let w = image.width();
-        let h = image.height();
+        let w = info.size.0 as u32;
+        let h = info.size.1 as u32;
         let frame_bytes = rgba_bytes(w.into(), h.into())?;
-        let tps_num = anim.tps_numerator.max(1) as u64;
-        let tps_den = anim.tps_denominator.max(1) as u64;
+        let orientation = (info.orientation as u8).clamp(1, 8);
         let num_plays = anim.num_loops;
+        let pipeline = configure_pipeline(&mut dec, &info)?;
+        let mut staging = FrameStaging::new(info.size.0, info.size.1, &pipeline)?;
 
-        let mut frames = Vec::with_capacity(count);
-        let mut total_duration_ms = 0u64;
         let anchor_charge = charge_slot.take().ok_or_else(limit)?;
-        let mut raw_frames = Vec::with_capacity(count);
+        let mut raw_frames = Vec::new();
+        let mut current_dur_ms: Option<f64> = None;
 
-        for idx in 0..count {
-            let render = image
-                .render_frame(idx)
-                .map_err(|e| decode_err(e.to_string()))?;
-            let (fw, fh, rgba) = render_to_rgba(&image, &render, frame_bytes)?;
-            if fw != w || fh != h {
-                continue;
+        loop {
+            let mut bufs = staging.make_output_buffers();
+            match dec.process(&mut input, Some(&mut bufs), None) {
+                Ok(Event::FrameHeader) => {
+                    current_dur_ms = dec.frame_header().and_then(|fh| fh.duration);
+                }
+                Ok(Event::FrameComplete { has_more_frames }) => {
+                    let mut rgba = staging.to_rgba_vec(&pipeline)?;
+                    if rgba.len() > frame_bytes {
+                        rgba.truncate(frame_bytes);
+                    }
+                    let delay_ms = match current_dur_ms {
+                        Some(d) if d > 0.0 => (d.round() as u32).max(10),
+                        _ => 100,
+                    };
+                    raw_frames.push((rgba, delay_ms));
+                    current_dur_ms = None;
+                    if !has_more_frames || raw_frames.len() >= MAX_JXL_FRAMES {
+                        break;
+                    }
+                }
+                Ok(Event::Complete) => break,
+                Ok(Event::NeedMoreInput { .. }) => {
+                    if raw_frames.is_empty() && dec.flush_pixels(&mut bufs, None).unwrap_or(false) {
+                        let rgba = staging.to_rgba_vec(&pipeline)?;
+                        raw_frames.push((rgba, 100));
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if !raw_frames.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if raw_frames.len() >= 2 {
+                        break;
+                    }
+                    *charge_slot = Some(anchor_charge);
+                    return Err(decode_err(e.to_string()));
+                }
             }
-            let delay_ms = if render.duration() == 0 {
-                100
-            } else {
-                ((u64::from(render.duration()) * 1000 * tps_den) / tps_num).max(10) as u32
-            };
-            total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
-            raw_frames.push((rgba, delay_ms));
         }
 
         if raw_frames.len() < 2 {
@@ -1092,14 +1360,24 @@ mod oxide {
             return Ok(None);
         }
 
+        let mut total_duration_ms = 0u64;
+        for (_, delay_ms) in &raw_frames {
+            total_duration_ms = total_duration_ms.saturating_add(u64::from(*delay_ms));
+        }
+
         let mut extra_charges = Vec::with_capacity(raw_frames.len().saturating_sub(1));
         for (rgba, _) in raw_frames.iter().skip(1) {
             extra_charges.push(anchor_charge.reserve_more(rgba.capacity())?);
         }
+
+        let mut frames = Vec::with_capacity(raw_frames.len());
         let mut iter = raw_frames.into_iter();
         let (first_rgba, first_delay) = iter.next().unwrap();
         let first_blob = Blob::new(Arc::new(Pixels(first_rgba, anchor_charge, Default::default())));
-        frames.push(AnimatedFrame { blob: first_blob.clone(), delay_ms: first_delay });
+        frames.push(AnimatedFrame {
+            blob: first_blob.clone(),
+            delay_ms: first_delay,
+        });
         for ((rgba, delay_ms), extra) in iter.zip(extra_charges) {
             let blob = Blob::new(Arc::new(Pixels(rgba, extra, Default::default())));
             frames.push(AnimatedFrame { blob, delay_ms });

@@ -52,6 +52,7 @@ pub struct RenderSnapshot {
     /// pointer and the focused element, in every form.
     pub hovered: Option<u64>,
     pub focused: Option<u64>,
+    pub active: Option<u64>,
     pub focus_visible: bool,
     pub vertical_scroll_disabled: bool,
     /// Bitmaps of the canvases drawn on (`PageDom::canvas_bitmaps_for_render`), in
@@ -133,7 +134,14 @@ impl PageDom {
             .into_iter()
             .map(|(node, json)| (pyro_dom::snapshot::render_key(node), json))
             .collect();
-        if frame.elements.is_empty() && transitions.is_empty() && cues.is_empty() {
+        let layout_keys = if self.layout_worklet.borrow().is_some() {
+            let layout = self.layout();
+            let dom = self.dom.borrow();
+            layout.layout_worklet_keys(&dom)
+        } else {
+            Vec::new()
+        };
+        if frame.elements.is_empty() && transitions.is_empty() && cues.is_empty() && layout_keys.is_empty() {
             return (self.snapshot_as(base_url, None, Form::Html, &[]), None, cues);
         }
         let mut keys: Vec<u64> = frame.elements.iter().map(|e| e.key).collect();
@@ -142,11 +150,72 @@ impl PageDom {
             keys.extend(scope.new.iter().map(|item| item.key));
         }
         keys.extend(cues.iter().map(|&(k, _)| k));
+        keys.extend(layout_keys);
         (
             self.snapshot_as(base_url, None, Form::Html, &keys),
             (!frame.elements.is_empty()).then_some(frame),
             cues,
         )
+    }
+
+    /// Clears any presented snapshot retained across HTML-in-Canvas `onpaint`.
+    pub fn clear_pre_paint_snapshot(&self) {
+        *self.pre_paint_render.borrow_mut() = None;
+    }
+
+    /// Captures the pre-`onpaint` presented render tree before [`crate::html_in_canvas::run_paint_step`]
+    /// dispatches `paint` events.
+    pub fn capture_pre_paint_snapshot(&self, frame_base_url: &str) {
+        let base = self.render_base_url(frame_base_url);
+        let pre_stamp = self.render_stamp();
+        let snap = self.render_snapshot_tree(&base, None);
+        *self.pre_paint_render.borrow_mut() = Some((snap, pre_stamp, base));
+    }
+
+    /// Updates canvas pixel buffers and records the post-`onpaint` render stamp on the captured
+    /// pre-`onpaint` snapshot when `onpaint` actually invalidated the document or styles.
+    pub fn finish_pre_paint_snapshot(&self) {
+        let post_stamp = self.render_stamp();
+        let changed = self
+            .pre_paint_render
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, pre_stamp, _)| *pre_stamp != post_stamp);
+        if !changed {
+            *self.pre_paint_render.borrow_mut() = None;
+            return;
+        }
+        let (canvases, tainting_canvases) = self.snapshot_canvases();
+        let canvas_drawn_transforms = crate::html_in_canvas::drawn_transform_keys(self);
+        if let Some((snap, recorded_stamp, _)) = self.pre_paint_render.borrow_mut().as_mut() {
+            snap.canvases = canvases;
+            snap.tainting_canvases = tainting_canvases;
+            snap.canvas_drawn_transforms = canvas_drawn_transforms;
+            *recorded_stamp = post_stamp;
+        }
+    }
+
+    /// Returns the pre-`onpaint` presented snapshot if no post-`onpaint` DOM/sheet changes occurred.
+    pub fn pre_paint_snapshot(&self, stamp: &(u64, u64, u64), base_url: &str) -> Option<RenderSnapshot> {
+        let borrowed = self.pre_paint_render.borrow();
+        let (snap, recorded_stamp, base) = borrowed.as_ref()?;
+        if recorded_stamp == stamp && base == base_url {
+            Some(snap.clone())
+        } else {
+            None
+        }
+    }
+
+    fn snapshot_canvases(&self) -> (Vec<(NodeId, u32, u32, std::sync::Arc<Vec<u8>>, bool)>, Vec<NodeId>) {
+        let mut canvases = self.canvas_bitmaps_for_render();
+        let mut tainting_canvases = self.tainted_canvases();
+        for (bitmap, clean) in self.video_frames() {
+            if !clean {
+                tainting_canvases.push(bitmap.0);
+            }
+            canvases.push((bitmap.0, bitmap.1, bitmap.2, bitmap.3, false));
+        }
+        (canvases, tainting_canvases)
     }
 
     /// As [`PageDom::render_snapshot`], with the document as a keyed node
@@ -188,14 +257,7 @@ impl PageDom {
         if let (Ok(dom), Ok(mut layout)) = (self.dom.try_borrow(), self.layout.try_borrow_mut()) {
             layout.snap_initial_positions(&dom);
         }
-        let mut canvases = self.canvas_bitmaps_for_render();
-        let mut tainting_canvases = self.tainted_canvases();
-        for (bitmap, clean) in self.video_frames() {
-            if !clean {
-                tainting_canvases.push(bitmap.0);
-            }
-            canvases.push((bitmap.0, bitmap.1, bitmap.2, bitmap.3, false));
-        }
+        let (canvases, tainting_canvases) = self.snapshot_canvases();
         let selection = crate::editing::composed_selection_range(self);
         let dom = self.dom.borrow();
         let selected_replaced = selection.map_or_else(Vec::new, |range| replaced_in(&dom, self.document(), range));
@@ -403,6 +465,7 @@ fn snapshot_of(
             canvas_drawn_transforms: Vec::new(),
             hovered: dom.hovered(document).map(pyro_dom::snapshot::render_key),
             focused: dom.focused(document).ok().flatten().map(pyro_dom::snapshot::render_key),
+            active: dom.activated(document).map(pyro_dom::snapshot::render_key),
             focus_visible: dom.focus_visible(document),
             vertical_scroll_disabled: dom.vertical_scroll_disabled(document),
             canvases: Vec::new(),

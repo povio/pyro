@@ -851,6 +851,7 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
     let ancestor = topmost_popover_ancestor(&page.dom.borrow(), select, PopoverStack::Auto, None);
     hide_all_popovers_until(page, ancestor, false, true);
     let previous = focused(page);
+    crate::animation_events::style_flush(page, Some(select));
     if page.dom.borrow_mut().set_select_picker_open(select, true).is_err() {
         return;
     }
@@ -915,6 +916,8 @@ pub(crate) fn hide_select_picker(page: &Rc<PageDom>, select: NodeId, focus_selec
     if !page.dom.borrow().is_select_picker_open(select) {
         return;
     }
+    crate::animation_events::style_flush(page, Some(select));
+    crate::animation_events::drop_unrendered_overlay_transition(page, select);
     let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
     page.popover.select_picker_appearances.borrow_mut().remove(&select);
     remove_watcher(page, select);

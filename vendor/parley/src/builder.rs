@@ -23,7 +23,6 @@ pub(crate) struct BuilderOptions<'a> {
     scale: f32,
     quantize: bool,
     base_direction: BaseDirection,
-    plaintext_fallback_rtl: bool,
     line_break_override: Option<&'a LineBreakOverrideFn>,
 }
 
@@ -33,7 +32,6 @@ impl BuilderOptions<'_> {
             scale,
             quantize,
             base_direction: BaseDirection::Auto,
-            plaintext_fallback_rtl: false,
             line_break_override: None,
         }
     }
@@ -92,11 +90,6 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
         self.options.base_direction = base_direction;
     }
 
-    /// Sets the fallback direction for neutral-only first paragraphs when `base_direction` is
-    /// [`BaseDirection::Auto`] (`unicode-bidi: plaintext` with `direction: rtl`).
-    pub fn set_plaintext_fallback_rtl(&mut self, rtl: bool) {
-        self.options.plaintext_fallback_rtl = rtl;
-    }
 
     /// Set the callback which will be called as a first provider of line breaking decisions.
     ///
@@ -204,11 +197,6 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
         self.options.base_direction = base_direction;
     }
 
-    /// Sets the fallback direction for neutral-only first paragraphs when `base_direction` is
-    /// [`BaseDirection::Auto`] (`unicode-bidi: plaintext` with `direction: rtl`).
-    pub fn set_plaintext_fallback_rtl(&mut self, rtl: bool) {
-        self.options.plaintext_fallback_rtl = rtl;
-    }
 
     /// Set the callback which will be called as a first provider of line breaking decisions.
     ///
@@ -410,11 +398,6 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
         self.options.base_direction = base_direction;
     }
 
-    /// Sets the fallback direction for neutral-only first paragraphs when `base_direction` is
-    /// [`BaseDirection::Auto`] (`unicode-bidi: plaintext` with `direction: rtl`).
-    pub fn set_plaintext_fallback_rtl(&mut self, rtl: bool) {
-        self.options.plaintext_fallback_rtl = rtl;
-    }
 
     /// Set the callback which will be called as a first provider of line breaking decisions.
     ///
@@ -494,7 +477,7 @@ fn build_into_layout<B: Brush>(
     if only_span_edges && !lcx.inline_boxes.is_empty() {
         lcx.inline_boxes.sort_by_key(|b| b.inline_box.index);
     }
-    let cacheable_lbo = line_break_override.filter(|_| only_span_edges && !options.plaintext_fallback_rtl);
+    let cacheable_lbo = line_break_override.filter(|_| only_span_edges);
     if let Some(lbo) = cacheable_lbo
         && let Some(data) = lcx.build_cache.get_borrowed(
             &lcx.rcx,
@@ -523,7 +506,6 @@ fn build_into_layout<B: Brush>(
         lcx,
         text,
         options.base_direction,
-        options.plaintext_fallback_rtl,
         options.line_break_override,
     );
 

@@ -163,6 +163,9 @@ pub(crate) struct MathLayout {
     /// The box's italic correction (CSS px), kept for a parent that reads it from the child's
     /// `ChildMetrics`.
     pub(crate) italic_correction: f32,
+    /// Propagated glyph ink `(ascent, descent)` above/below the baseline for operator stretching
+    /// when tighter than the CSS line box metrics.
+    pub(crate) ink: Option<(f32, f32)>,
 }
 
 // The MATH table's glyph tables (OpenType § MATH): italic corrections, top accent attachments and

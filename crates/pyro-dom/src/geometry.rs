@@ -104,7 +104,7 @@ pub struct ExternalGeometry {
 
 /// Generated box identified by the renderer for an already selected DOM owner.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker }
+pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton }
 
 impl GeneratedHit {
     /// The common pseudo ancestor for a press and release on the same DOM owner.
@@ -123,6 +123,7 @@ impl GeneratedHit {
         match self {
             Before => ("::before", false), BeforeMarker => ("::before", true),
             After => ("::after", false), AfterMarker => ("::after", true), Marker => ("::marker", false),
+            InterestButton => ("::interest-button", false),
         }
     }
 }
@@ -762,8 +763,15 @@ pub struct TransitionFrame {
     pub job: Option<std::sync::Arc<TransitionJob>>,
 }
 
+/// Retained vector scene of a captured drawable element, re-rasterizable at higher scales.
+pub trait ElementScene: Send + Sync {
+    /// Rasterize the element at `scale` device pixels per CSS px, returning
+    /// `(pixel_width, pixel_height, premultiplied_rgba, offset_x_css, offset_y_css)`.
+    fn rasterize(&self, scale: f64) -> Option<(u32, u32, Vec<u8>, f64, f64)>;
+}
+
 /// HTML-in-Canvas `drawElementImage`: an element painted alone ([`GeometrySource::element_image`]).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ElementImage {
     /// Its border box in CSS px, as laid out (no transform).
     pub width: f64,
@@ -779,6 +787,25 @@ pub struct ElementImage {
     /// The paint may hold content a page must not read back (an image of unknown origin, a
     /// nested document).
     pub taints: bool,
+    /// Optional retained vector scene (when painted at `1.0x` with no backdrop) so an
+    /// `ElementImage` snapshot can be re-rasterized cleanly when scaled up.
+    pub scene: Option<std::sync::Arc<dyn ElementScene>>,
+}
+
+impl std::fmt::Debug for ElementImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElementImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("offset_x", &self.offset_x)
+            .field("offset_y", &self.offset_y)
+            .field("pixel_width", &self.pixel_width)
+            .field("pixel_height", &self.pixel_height)
+            .field("rgba_len", &self.rgba.len())
+            .field("taints", &self.taints)
+            .field("has_scene", &self.scene.is_some())
+            .finish()
+    }
 }
 
 /// pyro: which CSS image slot a `paint()` invocation belongs to.
@@ -1182,6 +1209,11 @@ pub trait GeometrySource {
     fn list_marker_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
         None
     }
+    /// pyro: the key of the originating element of an `::interest-button` at document point
+    /// `(x, y)`.
+    fn interest_button_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
+        None
+    }
     /// pyro: whether an element was ever styled with a `scroll-snap-type`, as of the last sync
     /// (no snapping to look for otherwise).
     fn uses_scroll_snap(&self) -> bool {
@@ -1330,6 +1362,10 @@ pub trait GeometrySource {
     /// pyro: layout renderer page id for collecting CSS Layout API snapshots.
     fn page_id(&self) -> Option<u64> {
         None
+    }
+    /// pyro: render keys of elements in this document using CSS Layout API (`display: layout(...)`).
+    fn layout_worklet_keys(&self) -> Vec<u64> {
+        Vec::new()
     }
     /// The elements running view transitions paint as pseudo-elements instead of themselves.
     fn transition_hidden_elements(&self) -> Vec<u64> {

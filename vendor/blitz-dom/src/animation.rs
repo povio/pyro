@@ -235,6 +235,8 @@ pub struct ElementEffects {
     /// pyro: the effects on the element's `::before` (`[0]`) and `::after` (`[1]`): resolved
     /// against the pseudo-element's own style and cascaded into it.
     pub pseudos: [PseudoEffects; 2],
+    /// pyro: the effects on a `<select>`'s `::picker(select)` popover pseudo-element.
+    pub picker: PseudoEffects,
 }
 
 /// pyro: the effects on one of an element's `::before`/`::after`, each list in composite order.
@@ -268,6 +270,7 @@ impl ElementEffects {
             && self.checkmark.is_empty()
             && self.picker_icon.is_empty()
             && self.pseudos.iter().all(PseudoEffects::is_empty)
+            && self.picker.is_empty()
     }
 
     /// pyro: every effect, in effect or only current.
@@ -302,6 +305,7 @@ impl SampledAnimations {
         for element in self.elements.values_mut() {
             element.base = None;
             element.pseudos = Default::default();
+            element.picker = Default::default();
         }
         self.pending |= !self.is_empty();
     }
@@ -322,6 +326,8 @@ struct ElementState {
     base: Option<BaseKey>,
     /// pyro: the same for the element's `::before` and `::after` (`ElementEffects::pseudos`).
     pseudos: [PseudoState; 2],
+    /// pyro: the same for a `<select>`'s `::picker(select)` (`ElementEffects::picker`).
+    picker: PseudoState,
     /// The values sampled into the element's cascade.
     sampled: Sampled,
 }
@@ -351,6 +357,8 @@ struct Sampled {
     picker_icon: Option<AnimationValueMap>,
     /// pyro: the values of the effects on `::before` and `::after` (animations, transitions).
     pseudos: [(Option<AnimationValueMap>, Option<AnimationValueMap>); 2],
+    /// pyro: the values of the effects on `::picker(select)` (animations, transitions).
+    picker: (Option<AnimationValueMap>, Option<AnimationValueMap>),
     /// pyro: an effect animates a property that makes a stacking context
     /// (`ElementData::animation_stacking_context`).
     stacking_context: bool,
@@ -504,17 +512,52 @@ impl BaseDocument {
         &self, node: &Node, primary: &ServoArc<ComputedValues>, base: Option<&ServoArc<ComputedValues>>,
     ) -> Option<ServoArc<ComputedValues>> {
         let block = node.element_data()?.sampled_marker.as_ref()?;
+        self.animated_pseudo_style(node, &style::selector_parser::PseudoElement::Marker, primary, base, block)
+    }
+
+    pub(crate) fn animated_pseudo_style(
+        &self,
+        node: &Node,
+        pseudo: &style::selector_parser::PseudoElement,
+        primary: &ServoArc<ComputedValues>,
+        base: Option<&ServoArc<ComputedValues>>,
+        block: &ServoArc<Locked<PropertyDeclarationBlock>>,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.cascade_pseudo_effects(node, pseudo, primary, base, Some(block), None)
+    }
+
+    pub(crate) fn cascade_pseudo_effects(
+        &self,
+        node: &Node,
+        pseudo: &style::selector_parser::PseudoElement,
+        primary: &ServoArc<ComputedValues>,
+        base: Option<&ServoArc<ComputedValues>>,
+        animations: Option<&ServoArc<Locked<PropertyDeclarationBlock>>>,
+        transitions: Option<&ServoArc<Locked<PropertyDeclarationBlock>>>,
+    ) -> Option<ServoArc<ComputedValues>> {
         let guard = self.guard.read();
         let guards = StylesheetGuards::same(&guard);
         let tree = self.stylist.rule_tree();
-        let path = base.map_or_else(|| tree.root(), |style| style.rules());
-        let rules = tree.update_rule_at_level(CascadeLevel::new(CascadeOrigin::Animations), LayerOrder::root(),
-            Some(block.borrow_arc()), path, &guards, &mut false)?;
+        let mut rules = base.map_or_else(|| tree.root().clone(), |style| tree.remove_animation_rules(style.rules()));
+        for (origin, block) in [(CascadeOrigin::Transitions, transitions), (CascadeOrigin::Animations, animations)] {
+            if let Some(block) = block {
+                if let Some(path) = tree.update_rule_at_level(
+                    CascadeLevel::new(origin),
+                    LayerOrder::root(),
+                    Some(block.borrow_arc()),
+                    &rules,
+                    &guards,
+                    &mut false,
+                ) {
+                    rules = path;
+                }
+            }
+        }
         let inputs = CascadeInputs {
             rules: Some(rules), flags: base.map_or_else(Default::default, |style| style.flags.for_cascade_inputs()),
             ..Default::default()
         };
-        Some(self.stylist.compute_pseudo_element_style_with_inputs(inputs, &style::selector_parser::PseudoElement::Marker,
+        Some(self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo,
             &guards, Some(primary), Some(node)))
     }
 
@@ -626,6 +669,7 @@ impl BaseDocument {
             for (state, effects) in element.pseudos.iter_mut().zip(&element.effects.pseudos) {
                 state.resolved.retain(|(k, _)| effects.all().any(|e| e.keyframes == *k));
             }
+            element.picker.resolved.retain(|(k, _)| element.effects.picker.all().any(|e| e.keyframes == *k));
             next.insert(id, element);
         }
         // Elements without effects any more lose their values.
@@ -640,7 +684,8 @@ impl BaseDocument {
                 && element.effects.all().all(|e| element.resolved.iter().any(|(k, _)| *k == e.keyframes))
                 && element.pseudos.iter().zip(&element.effects.pseudos).all(|(state, effects)| {
                     effects.is_empty() || state.resolved_all(effects)
-                });
+                })
+                && (element.effects.picker.is_empty() || element.picker.resolved_all(&element.effects.picker));
             if !resolved {
                 // Resolved against the style the next traversal computes.
                 state.pending = true;
@@ -875,6 +920,7 @@ impl BaseDocument {
                 for ps in &mut element.pseudos {
                     ps.resolved.retain(&mut still_current);
                 }
+                element.picker.resolved.retain(&mut still_current);
                 let base = element.base.clone().unwrap();
                 let effects: Vec<Keyframes> = element.effects.all().map(|e| e.keyframes.clone()).collect();
                 for keyframes in effects {
@@ -924,6 +970,43 @@ impl BaseDocument {
                         ps.resolved.push((keyframes, resolved));
                     }
                 }
+                if element.effects.picker.is_empty() {
+                    element.picker = PseudoState::default();
+                } else {
+                    let picker_pseudo = style::selector_parser::PseudoElement::PickerSelect;
+                    if let Some(pseudo_style) = shared.stylist.lazily_compute_pseudo_element_style::<&Node>(
+                        &shared.guards,
+                        node,
+                        &picker_pseudo,
+                        RuleInclusion::All,
+                        &style,
+                        false,
+                        None,
+                    ) {
+                        let rules = shared.stylist.rule_tree().remove_animation_rules(pseudo_style.rules());
+                        let parent = &*style as *const ComputedValues as usize;
+                        let ps = &mut element.picker;
+                        if !ps.base.as_ref().is_some_and(|b| b.rules == rules && b.parent == parent && b.siblings.is_current(node, &mut context.thread_local.tree_counting_caches)) {
+                            let base_style = if rules == *pseudo_style.rules() {
+                                pseudo_style.clone()
+                            } else {
+                                cascade_pseudo(node, &mut context, rules.clone(), &pseudo_style, &picker_pseudo, &style)
+                            };
+                            let siblings = SiblingDependency::capture(base_style.flags, node, &mut context.thread_local.tree_counting_caches);
+                            ps.base = Some(BaseKey { rules, parent, siblings, base_style, pseudo: Some((picker_pseudo.clone(), style.clone())) });
+                            ps.resolved.clear();
+                        }
+                        let base = ps.base.clone().unwrap();
+                        let effects: Vec<Keyframes> = element.effects.picker.all().map(|e| e.keyframes.clone()).collect();
+                        for keyframes in effects {
+                            if ps.resolved.iter().any(|(k, _)| *k == keyframes) {
+                                continue;
+                            }
+                            let resolved = resolve(self, node, &base, &keyframes, &mut context, &mut state.easings);
+                            ps.resolved.push((keyframes, resolved));
+                        }
+                    }
+                }
                 let sampled = sample(element, &mut state.easings);
                 if sampled != element.sampled {
                     element.sampled = sampled;
@@ -967,6 +1050,8 @@ impl BaseDocument {
         let picker_icon = block(sampled.picker_icon);
         let [(before_a, before_t), (after_a, after_t)] = sampled.pseudos;
         let pseudos = [(block(before_a), block(before_t)), (block(after_a), block(after_t))];
+        let (picker_a, picker_t) = sampled.picker;
+        let picker = (block(picker_a), block(picker_t));
         let Some(data) = node.element_data_mut() else {
             return;
         };
@@ -1032,6 +1117,20 @@ impl BaseDocument {
         let Some(data) = node.element_data_mut() else {
             return;
         };
+        let picker_had = data.sampled_picker.0.is_some() || data.sampled_picker.1.is_some();
+        let picker_has = picker.0.is_some() || picker.1.is_some();
+        if picker_had || picker_has {
+            data.sampled_picker = picker;
+            if picker_has {
+                data.may_have_animations.store(true, Ordering::Relaxed);
+            }
+            node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
+            node.mark_damaged();
+        }
+        let Some(data) = node.element_data_mut() else {
+            return;
+        };
         // pyro: the element becomes or stops being a stacking context: its paint lists change.
         let stacking_changed = data.animation_stacking_context != sampled.stacking_context;
         data.animation_stacking_context = sampled.stacking_context;
@@ -1077,7 +1176,8 @@ impl BaseDocument {
     fn drive(&self, id: NodeId, effects: &ElementEffects) -> ElementEffects {
         let driven = |e: &Effect| e.timeline.is_some();
         let any = effects.animations.iter().any(driven)
-            || effects.pseudos.iter().any(|p| p.animations.iter().any(driven));
+            || effects.pseudos.iter().any(|p| p.animations.iter().any(driven))
+            || effects.picker.animations.iter().any(driven);
         if !any {
             return effects.clone();
         }
@@ -1129,6 +1229,7 @@ impl BaseDocument {
         for (o, p) in out.pseudos.iter_mut().zip(&effects.pseudos) {
             o.animations = place(&p.animations);
         }
+        out.picker.animations = place(&effects.picker.animations);
         out
     }
 
@@ -1141,6 +1242,7 @@ impl BaseDocument {
         self.sampled_animations.elements.values().any(|e| {
             e.given.animations.iter().any(|x| x.timeline.is_some())
                 || e.given.pseudos.iter().any(|p| p.animations.iter().any(|x| x.timeline.is_some()))
+                || e.given.picker.animations.iter().any(|x| x.timeline.is_some())
         })
     }
 
@@ -1170,6 +1272,7 @@ impl BaseDocument {
             .filter(|(_, e)| {
                 e.given.animations.iter().any(|x| x.timeline.is_some())
                     || e.given.pseudos.iter().any(|p| p.animations.iter().any(|x| x.timeline.is_some()))
+                    || e.given.picker.animations.iter().any(|x| x.timeline.is_some())
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1186,7 +1289,8 @@ impl BaseDocument {
             element.effects = effects;
             let resolved = element.base.is_some()
                 && element.effects.all().all(|e| element.resolved.iter().any(|(k, _)| *k == e.keyframes))
-                && element.pseudos.iter().zip(&element.effects.pseudos).all(|(s, e)| e.is_empty() || s.resolved_all(e));
+                && element.pseudos.iter().zip(&element.effects.pseudos).all(|(s, e)| e.is_empty() || s.resolved_all(e))
+                && (element.effects.picker.is_empty() || element.picker.resolved_all(&element.effects.picker));
             changed = true;
             if !resolved {
                 state.pending = true;
@@ -1589,6 +1693,10 @@ fn sample(
         checkmark: level(&element.effects.checkmark, easings),
         picker_icon: level(&element.effects.picker_icon, easings),
         pseudos: [pseudo(0, easings), pseudo(1, easings)],
+        picker: (
+            level_of(&element.picker.resolved, &element.effects.picker.animations, easings),
+            level_of(&element.picker.resolved, &element.effects.picker.transitions, easings),
+        ),
         stacking_context,
     }
 }
@@ -1784,6 +1892,8 @@ pub(crate) fn has_sampled(node: &Node) -> bool {
         d.sampled_animations.is_some()
             || d.sampled_transitions.is_some()
             || d.sampled_pseudos.iter().any(|(a, t)| a.is_some() || t.is_some())
+            || d.sampled_picker.0.is_some()
+            || d.sampled_picker.1.is_some()
     })
 }
 

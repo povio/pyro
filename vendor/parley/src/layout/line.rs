@@ -160,9 +160,13 @@ impl<'a, B: Brush> Line<'a, B> {
         let layout_box = &self.layout.data.inline_boxes[index];
         let inline_box = &layout_box.inline_box;
         match inline_box.vertical_align.shift {
-            BaselineShift::Top => self.data.metrics.block_min_coord,
+            BaselineShift::Top => {
+                self.data.metrics.block_min_coord + self.data.metrics.line_relative_annotation[0]
+            }
             BaselineShift::Bottom => {
-                self.data.metrics.unquantized_block_min_coord + self.data.metrics.line_height - inline_box.height
+                self.data.metrics.unquantized_block_min_coord + self.data.metrics.line_height
+                    - inline_box.height
+                    - self.data.metrics.line_relative_annotation[1]
             }
             _ => {
                 let aligned_subtree_root = self
@@ -333,6 +337,9 @@ pub struct LineMetrics {
     ///
     /// [`BreakerState::set_annotation_space`]: crate::BreakerState::set_annotation_space
     pub annotation_shift: f32,
+
+    /// pyro: over/under annotation space reserved beyond `vertical-align: top | bottom` inline boxes.
+    pub(crate) line_relative_annotation: [f32; 2],
 }
 
 impl LineMetrics {

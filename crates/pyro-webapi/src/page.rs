@@ -438,6 +438,10 @@ pub struct PageDom {
     dispose_hooks: RefCell<Vec<Box<dyn FnOnce(&PageDom)>>>,
     /// HTML-in-Canvas: drawable canvases and the `paint` events they owe.
     pub(crate) html_in_canvas: crate::html_in_canvas::Shared,
+    /// Presented render snapshot captured immediately before HTML-in-Canvas `onpaint` (`run_paint_step`),
+    /// paired with the post-paint `(render_stamp, base_url)` so synchronous invalidations inside
+    /// `onpaint` (`elementsFromPoint`) do not affect the current presented frame.
+    pub(crate) pre_paint_render: RefCell<Option<(crate::render_snapshot::RenderSnapshot, (u64, u64, u64), String)>>,
     /// ARIA element reflection (`ariaLabelledByElements`, ...): per element and attribute, the
     /// elements set explicitly and the frozen array last returned (html.rs `AriaRefs`).
     pub(crate) aria_refs: RefCell<FxHashMap<(NodeId, &'static str), crate::html::AriaRefs>>,
@@ -1501,6 +1505,7 @@ impl PageDom {
             extensions: crate::extensions::ExtensionMap::new(),
             dispose_hooks: RefCell::new(Vec::new()),
             html_in_canvas: Default::default(),
+            pre_paint_render: RefCell::new(None),
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
             editing_target: Cell::new(None),
@@ -2149,6 +2154,7 @@ impl PageDom {
         // Highlights hold their ranges' nodes.
         drop(self.highlights.take());
         drop(self.target_text.take());
+        self.pre_paint_render.take();
         self.pending_fragment.take();
         self.sequential_start.take();
         self.opaque_storage.clear();
@@ -3311,6 +3317,11 @@ impl PageDom {
         self.resolve_inline_styles();
         crate::layout_worklet::install_active_host(self);
         self.layout.try_borrow().ok()
+    }
+
+    /// Returns whether this page has an active CSS Layout API worklet realm.
+    pub fn has_layout_worklet(&self) -> bool {
+        self.layout_worklet.borrow().is_some()
     }
 
     /// Re-reads a child frame's viewport (see [`PageDom::layout`]). A

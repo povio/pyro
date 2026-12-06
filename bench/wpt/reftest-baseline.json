@@ -13043,7 +13043,7 @@
   "css/css-lists/counter-004.html": {"status":"complete","ms":110,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-lists/counter-increment-inside-display-contents.html": {"status":"complete","ms":90,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-lists/counter-invalid.htm": {"status":"complete","ms":50,"n":1,"fail":[],"h":"0e440bf2"},
-  "css/css-lists/counter-list-item-2.html": {"status":"complete","ms":100,"n":1,"fail":[],"h":"0e440bf2"},
+  "css/css-lists/counter-list-item-2.html": {"status":"complete","ms":100,"n":1,"pass":[]},
   "css/css-lists/counter-list-item-3.html": {"status":"complete","ms":110,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-lists/counter-list-item-slot-order.html": {"status":"complete","ms":110,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-lists/counter-list-item.html": {"status":"complete","ms":110,"n":1,"fail":[],"h":"0e440bf2"},

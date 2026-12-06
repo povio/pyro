@@ -235,6 +235,7 @@ struct Stretched {
     descent: f32,
     /// The chosen glyph's advance width less the character's own: what the box grows by.
     width_delta: f32,
+    large: bool,
     paint: MathStretch,
 }
 
@@ -258,6 +259,10 @@ pub(crate) fn stretch(state: &mut LayoutPassState<'_>, natural: ChildMetrics) ->
     metrics.size.width = (natural.size.width + stretched.width_delta).max(0.0);
     metrics.ascent = natural.margin.top + extra_top + stretched.ascent;
     metrics.descent = stretched.descent + extra_bottom + natural.margin.bottom;
+    if stretched.large {
+        metrics.ink_ascent = metrics.ascent;
+        metrics.ink_descent = metrics.descent;
+    }
     metrics
 }
 
@@ -355,6 +360,7 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
             ascent,
             descent,
             width_delta: length - base_advance,
+            large: false,
             paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
         });
     }
@@ -438,6 +444,7 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
         ascent,
         descent,
         width_delta: width - base_advance,
+        large,
         paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
     })
 }
@@ -486,8 +493,8 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
     let mut descent = 0.0f32;
     for (index, child) in metrics.iter().enumerate() {
         if !stretchy.iter().any(|&(i, _)| i == index) {
-            ascent = ascent.max(child.ascent);
-            descent = descent.max(child.descent);
+            ascent = ascent.max(child.ink_ascent);
+            descent = descent.max(child.ink_descent);
         }
     }
     for &(index, core) in &stretchy {

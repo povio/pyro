@@ -79,6 +79,7 @@ pub enum PseudoElement {
     Before,
     After,
     Marker,
+    PickerSelect,
 }
 
 impl PseudoElement {
@@ -92,6 +93,8 @@ impl PseudoElement {
             Some(PseudoElement::After)
         } else if text.starts_with("::") && name.eq_ignore_ascii_case("marker") {
             Some(PseudoElement::Marker)
+        } else if text.starts_with("::") && name.eq_ignore_ascii_case("picker(select)") {
+            Some(PseudoElement::PickerSelect)
         } else {
             None
         }
@@ -1134,6 +1137,7 @@ impl StyleEngine {
             PseudoElement::Before => style::selector_parser::PseudoElement::Before,
             PseudoElement::After => style::selector_parser::PseudoElement::After,
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
+            PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
         });
         let sampled = self.external.borrow().as_ref()?.0.sampled_font_style(
             crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height, root_size,
@@ -1272,6 +1276,7 @@ impl StyleEngine {
                     1 => Some(PseudoElement::Before),
                     2 => Some(PseudoElement::After),
                     3 => Some(PseudoElement::Marker),
+                    4 => Some(PseudoElement::PickerSelect),
                     _ => None,
                 };
                 Some((el, pseudo, before, after))
@@ -1372,7 +1377,7 @@ impl StyleEngine {
         let which = match pseudo {
             PseudoElement::Before => 1,
             PseudoElement::After => 2,
-            PseudoElement::Marker => return None,
+            PseudoElement::Marker | PseudoElement::PickerSelect => return None,
         };
         self.owns(dom, el)?;
         self.engine_styled(dom)?;
@@ -1516,6 +1521,7 @@ impl StyleEngine {
             PseudoElement::Before => style::selector_parser::PseudoElement::Before,
             PseudoElement::After => style::selector_parser::PseudoElement::After,
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
+            PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
         };
         self.stylo_pseudo_style(dom, el, &pseudo, !synthesize)
     }

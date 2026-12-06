@@ -416,6 +416,8 @@ pub struct Dom {
     invoker_targets: rustc_hash::FxHashMap<(u32, InvokerTarget), NodeId>,
     /// Modal dialogs and showing popovers (`top_layer`).
     pub(crate) top_layer: crate::top_layer::TopLayer,
+    /// Active validation bubble `(reported_control, anchor_element, message)` shown by `reportValidity()`.
+    pub(crate) validation_bubble: Option<(NodeId, NodeId, String)>,
     /// pyro: the scopes of active element-scoped view transitions, and whether each keeps its
     /// size (`Dom::set_view_transition_scope`).
     pub(crate) view_transition_scopes: rustc_hash::FxHashMap<NodeId, bool>,
@@ -554,6 +556,7 @@ impl Dom {
             internals: Default::default(),
             invoker_targets: Default::default(),
             top_layer: Default::default(),
+            validation_bubble: None,
             view_transition_scopes: Default::default(),
             view_transition_actives: Default::default(),
             details: Default::default(),
@@ -3769,6 +3772,7 @@ impl Dom {
         self.picture_images_changed(parent, node);
         self.options_before_remove(node);
         self.top_layer_before_remove(node);
+        self.validation_bubble_before_remove(node);
         let disconnect = self.reactions.any_custom && self.is_connected_idx(parent);
         self.note_removal(node);
         self.add_transient_observers(parent, node);

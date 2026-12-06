@@ -200,10 +200,10 @@ impl DocumentMutator<'_> {
             data.sync_lp_attribute_state();
         }
         data.flush_style_attribute(self.doc.guard(), &self.doc.url.url_extra_data());
-        // pyro: a link to the document itself is visited.
+        // pyro: a link to the document itself or visited history is visited.
         if data.is_link() {
             let (base, document) = self.doc.link_urls();
-            data.flush_link_visited(&base, &document);
+            data.flush_link_visited(&base, &document, &self.doc.visited_urls);
         }
 
         let id = self.doc.create_node(NodeData::Element(Box::new(data)));
@@ -523,13 +523,22 @@ impl DocumentMutator<'_> {
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
-        let link_urls = (name.local == local_name!("href")).then(|| self.doc.link_urls());
+        let link_urls = (name.local == local_name!("href")).then(|| (self.doc.link_urls(), self.doc.visited_urls.clone()));
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
             self.restyle_for_attribute_change(node_id, &name.local);
             self.restyle_siblings_for_attribute_change(node_id, &name, Some(value));
+            let is_ol_or_li_attr = match &*name.local {
+                "start" | "reversed" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("ol")),
+                "value" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("li")),
+                _ => false,
+            };
             if &*name.local == "interestfor" {
                 self.doc.nodes[node_id].insert_damage(crate::layout::damage::ALL_DAMAGE);
                 self.doc.nodes[node_id].mark_damaged();
@@ -537,6 +546,16 @@ impl DocumentMutator<'_> {
                     self.doc.nodes[pid].insert_damage(crate::layout::damage::ALL_DAMAGE);
                     self.doc.nodes[pid].mark_damaged();
                 }
+            } else if is_ol_or_li_attr {
+                let target = self.doc.nodes[node_id]
+                    .element_data()
+                    .filter(|e| e.name.local == local_name!("li"))
+                    .and_then(|_| self.doc.nodes[node_id].parent)
+                    .unwrap_or(node_id);
+                self.doc.iter_subtree_mut(target, |id, doc| {
+                    doc.nodes[id].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                });
+                self.doc.nodes[target].mark_damaged();
             }
         }
 
@@ -615,8 +634,8 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("href") {
             element.flush_link_state();
-            if let Some((base, document)) = &link_urls {
-                element.flush_link_visited(base, document);
+            if let Some(((base, document), visited)) = &link_urls {
+                element.flush_link_visited(base, document, visited);
             }
         }
 
@@ -834,13 +853,22 @@ impl DocumentMutator<'_> {
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
-        let link_urls = (name.local == local_name!("href")).then(|| self.doc.link_urls());
+        let link_urls = (name.local == local_name!("href")).then(|| (self.doc.link_urls(), self.doc.visited_urls.clone()));
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
             self.restyle_for_attribute_change(node_id, &name.local);
             self.restyle_siblings_for_attribute_change(node_id, &name, None);
+            let is_ol_or_li_attr = match &*name.local {
+                "start" | "reversed" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("ol")),
+                "value" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("li")),
+                _ => false,
+            };
             if &*name.local == "interestfor" {
                 self.doc.nodes[node_id].insert_damage(crate::layout::damage::ALL_DAMAGE);
                 self.doc.nodes[node_id].mark_damaged();
@@ -848,6 +876,16 @@ impl DocumentMutator<'_> {
                     self.doc.nodes[pid].insert_damage(crate::layout::damage::ALL_DAMAGE);
                     self.doc.nodes[pid].mark_damaged();
                 }
+            } else if is_ol_or_li_attr {
+                let target = self.doc.nodes[node_id]
+                    .element_data()
+                    .filter(|e| e.name.local == local_name!("li"))
+                    .and_then(|_| self.doc.nodes[node_id].parent)
+                    .unwrap_or(node_id);
+                self.doc.iter_subtree_mut(target, |id, doc| {
+                    doc.nodes[id].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                });
+                self.doc.nodes[target].mark_damaged();
             }
         }
 
@@ -928,8 +966,8 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("href") {
             element.flush_link_state();
-            if let Some((base, document)) = &link_urls {
-                element.flush_link_visited(base, document);
+            if let Some(((base, document), visited)) = &link_urls {
+                element.flush_link_visited(base, document, visited);
             }
         }
 
@@ -1290,7 +1328,11 @@ impl DocumentMutator<'_> {
         let is_svg = node
             .element_data()
             .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
+        let is_meter = node
+            .element_data()
+            .is_some_and(|element| element.name.ns == markup5ever::ns!(html) && element.name.local == local_name!("meter"));
         let read_by_layout = is_svg
+            || (is_meter && matches!(&**attr, "min" | "max" | "low" | "high" | "optimum"))
             || matches!(
                 *attr,
                 local_name!("type")
@@ -1333,8 +1375,11 @@ impl DocumentMutator<'_> {
         // A table's `cellpadding` is a presentational hint on its cells, not on the table.
         let restyles_cells = *attr == local_name!("cellpadding")
             && node.data.is_element_with_tag_name(&local_name!("table"));
-        // pyro: `dir` decides the directionality of the element's descendants too (`:dir()`).
-        let restyles_cells = restyles_cells || *attr == local_name!("dir");
+        // pyro: `dir` decides the directionality of the element's descendants too (`:dir()`);
+        // `headingoffset` / `headingreset` affect descendant headings' `:heading()` levels.
+        let restyles_cells = restyles_cells
+            || *attr == local_name!("dir")
+            || matches!(&**attr, "headingoffset" | "headingreset");
         if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
             data.hint |= if is_style {
                 RestyleHint::RESTYLE_STYLE_ATTRIBUTE
@@ -1710,13 +1755,21 @@ impl DocumentMutator<'_> {
                 .store((index + offset) as u32, std::sync::atomic::Ordering::Relaxed);
             let child = &mut self.doc.nodes[child_id];
             // A moved or re-attached subtree keeps its styles, but everything above it changed.
-            // pyro: a move within the same parent changed no ancestor (see
-            // `same_parent_moves`).
-            if new_parent_is_in_document
-                && child.primary_styles().is_some()
-                && !same_parent_moves.contains(&child_id)
-            {
-                child.set_restyle_hint(RestyleHint::restyle_subtree());
+            // pyro: a move within the same parent changed no ancestor (see `same_parent_moves`),
+            // while a new wrapper parent (`primary_styles().is_none()`) may hold already-styled
+            // moved descendants whose ancestors changed too.
+            if new_parent_is_in_document && !same_parent_moves.contains(&child_id) {
+                if child.primary_styles().is_some() {
+                    child.set_restyle_hint(RestyleHint::restyle_subtree());
+                } else {
+                    self.doc.iter_subtree_mut(child_id, |id, doc| {
+                        let node = &mut doc.nodes[id];
+                        if node.primary_styles().is_some() {
+                            node.set_restyle_hint(RestyleHint::restyle_subtree());
+                            node.mark_ancestors_dirty();
+                        }
+                    });
+                }
             }
 
             if new_parent_is_in_document {

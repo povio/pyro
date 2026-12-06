@@ -31,6 +31,7 @@ struct SpanEdgeKey {
     index: usize,
     width_bits: u32,
     rtl: bool,
+    clone: bool,
     parent_style_index: u16,
 }
 
@@ -95,6 +96,7 @@ impl<B: Brush> BuildKey<B> {
                 index: b.inline_box.index,
                 width_bits: b.inline_box.width.to_bits(),
                 rtl: b.inline_box.rtl,
+                clone: b.inline_box.clone,
                 parent_style_index: b.parent_style_index,
             })
             .collect();
@@ -153,6 +155,7 @@ impl<B: Brush> BuildKey<B> {
                 index: b.inline_box.index,
                 width_bits: b.inline_box.width.to_bits(),
                 rtl: b.inline_box.rtl,
+                clone: b.inline_box.clone,
                 parent_style_index: b.parent_style_index,
             }
             .hash(&mut h);

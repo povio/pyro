@@ -37,6 +37,7 @@ use crate::style_helpers::{TaffyAuto, TaffyMaxContent, TaffyZero};
 use crate::{AlignItemsKeyword, BoxGenerationMode, GridContainerStyle, GridItemStyle, LayoutGridContainer, RequestedAxis};
 
 /// An in-flow item of a grid lanes container
+#[derive(Clone)]
 struct LaneItem {
     /// The item, its lines in the grid axis set once it is placed (and in the stacking axis, the single track)
     item: GridItem,
@@ -173,8 +174,12 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         .maybe_clamp(min_size, max_size)
         .maybe_max(padding_border_size)
         .maybe_sub(content_box_inset.sum_axes());
+    let has_aspect_ratio = style.aspect_ratio().is_some();
     let auto_repeat_fit_strategy = || match outer_node_size.or(max_size).get_abs(gaxis) {
         Some(_) => AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow,
+        None if gaxis == AbsoluteAxis::Vertical && has_aspect_ratio && min_size.height.is_some() => {
+            AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow
+        }
         None => AutoRepeatStrategy::MinRepetitionsThatDoOverflow,
     };
     drop(style);
@@ -398,7 +403,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     for lane_item in lane_items.iter_mut() {
         let subgrid_in_g = lane_item.item.subgrid.get_abs(gaxis);
         let subgrid_in_s = lane_item.item.subgrid.get_abs(saxis);
-        if !subgrid_in_g && !subgrid_in_s {
+        if !subgrid_in_g {
             tree.set_subgrid_context(lane_item.item.node, None);
         }
         if subgrid_in_g {
@@ -414,10 +419,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     AbsoluteAxis::Horizontal => InBothAbsAxis { horizontal: g_lines, vertical: stacking_line },
                     AbsoluteAxis::Vertical => InBothAbsAxis { horizontal: stacking_line, vertical: g_lines },
                 };
-                let mut context = subgrid::child_context(tree, lane_item.item.node, axes, area, &subgrid_parent, maps);
-                if subgrid_in_s {
-                    context.stacking_axis = Some(maps.get(saxis).own);
-                }
+                let context = subgrid::child_context(tree, lane_item.item.node, axes, area, &subgrid_parent, maps);
                 tree.set_subgrid_context(lane_item.item.node, Some(context.clone()));
                 subgrid::stretch_subgrid_item(&mut lane_item.item, axes);
                 subgrid::collect_virtual_items(
@@ -445,9 +447,6 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     for names in sub.line_names.iter_mut() {
                         names.clear();
                     }
-                }
-                if subgrid_in_s {
-                    context.stacking_axis = Some(maps.get(saxis).own);
                 }
                 tree.set_subgrid_context(lane_item.item.node, Some(context.clone()));
                 subgrid::stretch_subgrid_item(&mut lane_item.item, axes);
@@ -500,12 +499,6 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 sizing_items.push(vitem);
             }
             continue;
-        }
-        if subgrid_in_s {
-            let maps = subgrid::axis_maps(&tree.get_grid_child_style(lane_item.item.node));
-            let mut context = subgrid::SubgridContext::default();
-            context.stacking_axis = Some(maps.get(saxis).own);
-            tree.set_subgrid_context(lane_item.item.node, Some(context));
         }
         if lane_item.definite.is_some() {
             let mut item = lane_item.item.clone();
@@ -642,14 +635,27 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     // The container's size in the grid axis
     let resolved_style_size = known_dimensions.or(preferred_size);
     let grid_axis_inset = content_box_inset.grid_axis_sum(gaxis);
+    let default_grid_sum = if gaxis == AbsoluteAxis::Vertical && lane_items.is_empty() && g_auto_repetitions > 0 {
+        0.0
+    } else {
+        initial_grid_sum
+    };
     let grid_border_box = resolved_style_size
         .get_abs(gaxis)
-        .unwrap_or(initial_grid_sum + grid_axis_inset)
+        .unwrap_or(default_grid_sum + grid_axis_inset)
         .maybe_clamp(min_size.get_abs(gaxis), max_size.get_abs(gaxis))
         .max(padding_border_size.get_abs(gaxis));
     if run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal && gaxis == AbsoluteAxis::Horizontal {
         return LayoutOutput::from_outer_size(Size { width: grid_border_box, height: 0.0 });
     }
+    let definite_gaxis = resolved_style_size.get_abs(gaxis).is_some();
+    let explicit_stacking = if saxis == AbsoluteAxis::Vertical && height_from_ratio && known_dimensions.height.is_none() {
+        None
+    } else {
+        resolved_style_size.get_abs(saxis)
+    };
+    let unconstrain_intrinsic_gaxis =
+        saxis == AbsoluteAxis::Horizontal && explicit_stacking.is_none() && !definite_gaxis;
     let grid_content_size = f32_max(0.0, grid_border_box - grid_axis_inset);
     // Percentage tracks and fractional flex tracks (< 1fr total) against an indefinite size are sized again against the size they gave
     let fractional_flex = |tracks: &[GridTrack]| {
@@ -717,134 +723,115 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             Line { start: virtual_start, end: virtual_start + span }
         }
     };
-    let mut running: Vec<f32> = alloc_vec(track_count, 0.0);
-    let mut free_spaces: Vec<Vec<FreeSpace>> = (0..track_count).map(|_| Vec::new()).collect();
-    let mut cursor: usize = 0;
-    let mut track_items: Vec<Vec<usize>> = (0..track_count).map(|_| Vec::new()).collect();
-    for index in 0..lane_items.len() {
-        if track_count == 0 {
-            break;
-        }
-        let span = lane_items[index].span as usize;
-        let (tracks, auto_virtual_start) = match lane_items[index].definite {
-            Some(_) => (lane_items[index].tracks, None),
-            None => {
-                let mut candidates: Vec<(usize, f32)> = Vec::new();
-                for virtual_start in 0..=(track_count - span) {
-                    let tracks = real_tracks(virtual_start, span);
-                    if (tracks.start..tracks.end).any(|track| collapsed(&g_tracks, track)) {
-                        continue;
-                    }
-                    let max_pos = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
-                    candidates.push((virtual_start, max_pos));
-                }
-                if candidates.is_empty() {
-                    candidates.push((0, running[real_tracks(0, span).start..real_tracks(0, span).end].iter().copied().fold(0.0, f32::max)));
-                }
-                let highest = candidates.iter().map(|candidate| candidate.1).fold(f32::INFINITY, f32::min);
-                let possible = || candidates.iter().filter(|candidate| tie(candidate.1, highest));
-                let chosen = possible()
-                    .find(|candidate| candidate.0 >= cursor)
-                    .or_else(|| possible().next())
-                    .map(|candidate| candidate.0)
-                    .unwrap_or(0);
-                (real_tracks(chosen, span), Some(chosen))
+    let place_lanes = |tree: &mut Tree, lane_items: &mut [LaneItem], unconstrain_gaxis: bool| {
+        let mut running: Vec<f32> = alloc_vec(track_count, 0.0);
+        let mut free_spaces: Vec<Vec<FreeSpace>> = (0..track_count).map(|_| Vec::new()).collect();
+        let mut cursor: usize = 0;
+        let mut track_items: Vec<Vec<usize>> = (0..track_count).map(|_| Vec::new()).collect();
+        for index in 0..lane_items.len() {
+            if track_count == 0 {
+                break;
             }
-        };
-        let mut position = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
-        if saxis == AbsoluteAxis::Vertical && !lanes.fill_reverse {
-            if let Some(floor) = tree.child_min_top(lane_items[index].item.node) {
-                let m_top = lane_items[index]
-                    .item
-                    .margin
-                    .top
-                    .resolve_or_zero(outer_node_size.width, |v, b| tree.resolve_calc_value(v, b));
-                position = position.max((floor - content_box_inset.top - m_top).max(0.0));
-            }
-        }
-        let area = track_size(&g_tracks, tracks);
-        if lane_items[index].definite.is_none() && lane_items[index].item.subgrid.get_abs(gaxis) {
-            let start = OriginZeroLine((tracks.start as i32 + min_line) as i16);
-            let end = OriginZeroLine((tracks.end as i32 + min_line) as i16);
-            set_lines(&mut lane_items[index].item, Line { start, end });
-            resolve_item_track_indexes(core::slice::from_mut(&mut lane_items[index].item), col_counts, row_counts);
-            subgrid::update_subgrid_track_sizes(
-                tree,
-                core::slice::from_ref(&lane_items[index].item),
-                gaxis,
-                &g_tracks,
-                false,
-                &subgrid_parent,
-            );
-        }
-        let outer = measure_stacking_size(tree, &mut lane_items[index].item, gaxis, area, stacking_inner);
-        let advance = (outer + stacking_gap).max(0.0);
-
-        // `dense`: the highest earlier space it fits in, in tracks of the same total size
-        let mut dense_placement: Option<(Line<usize>, f32)> = None;
-        if lanes.dense {
-            let fits_in_tracks = |cand: Line<usize>, start: f32| {
-                // Must actually fill an earlier gap in at least one track (not just beat fit-tolerance on open tracks)
-                (cand.start..cand.end).any(|track| start + 0.01 < running[track])
-                    && (cand.start..cand.end).all(|track| {
-                        start + 0.01 >= running[track]
-                            || free_spaces[track]
-                                .iter()
-                                .any(|space| space.start <= start + 0.01 && start + advance <= space.end + 0.01)
-                    })
-            };
-            if lane_items[index].definite.is_some() {
-                let mut best: Option<f32> = None;
-                for track in tracks.start..tracks.end {
-                    for start in free_spaces[track].iter().map(|space| space.start).chain(core::iter::once(running[track])) {
-                        if start >= position - 0.01 {
+            let span = lane_items[index].span as usize;
+            let (tracks, auto_virtual_start) = match lane_items[index].definite {
+                Some(_) => (lane_items[index].tracks, None),
+                None => {
+                    let mut candidates: Vec<(usize, f32)> = Vec::new();
+                    for virtual_start in 0..=(track_count - span) {
+                        let tracks = real_tracks(virtual_start, span);
+                        if (tracks.start..tracks.end).any(|track| collapsed(&g_tracks, track)) {
                             continue;
                         }
-                        if fits_in_tracks(tracks, start) && best.map_or(true, |b| start < b) {
-                            best = Some(start);
-                        }
+                        let max_pos = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
+                        candidates.push((virtual_start, max_pos));
                     }
+                    if candidates.is_empty() {
+                        candidates.push((0, running[real_tracks(0, span).start..real_tracks(0, span).end].iter().copied().fold(0.0, f32::max)));
+                    }
+                    let highest = candidates.iter().map(|candidate| candidate.1).fold(f32::INFINITY, f32::min);
+                    let possible = || candidates.iter().filter(|candidate| tie(candidate.1, highest));
+                    let chosen = possible()
+                        .find(|candidate| candidate.0 >= cursor)
+                        .or_else(|| possible().next())
+                        .map(|candidate| candidate.0)
+                        .unwrap_or(0);
+                    (real_tracks(chosen, span), Some(chosen))
                 }
-                dense_placement = best.map(|start| (tracks, start));
-            } else {
-                let mut best: Option<(usize, Line<usize>, f32)> = None;
-                for virtual_start in 0..=(track_count - span) {
-                    let candidate = real_tracks(virtual_start, span);
-                    if (candidate.start..candidate.end).any(|track| collapsed(&g_tracks, track)) {
-                        continue;
-                    }
-                    if (track_size(&g_tracks, candidate) - area).abs() > 0.01 {
-                        continue;
-                    }
-                    // The starts of the spaces in these tracks (or a track's open running end) are where it could go
-                    let can_beat_auto = |virtual_start: usize, start: f32| {
-                        start < position - 0.01
-                            || (start <= position + 0.01 && auto_virtual_start.is_some_and(|auto_v| virtual_start < auto_v))
-                    };
-                    for track in candidate.start..candidate.end {
-                        for start in free_spaces[track].iter().map(|space| space.start).chain(core::iter::once(running[track])) {
-                            if !can_beat_auto(virtual_start, start) || !fits_in_tracks(candidate, start) {
+            };
+            let mut position = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
+            let mut min_start = 0.0f32;
+            if saxis == AbsoluteAxis::Vertical && !lanes.fill_reverse {
+                if let Some(floor) = tree.child_min_top(lane_items[index].item.node) {
+                    let m_top = lane_items[index]
+                        .item
+                        .margin
+                        .top
+                        .resolve_or_zero(outer_node_size.width, |v, b| tree.resolve_calc_value(v, b));
+                    min_start = (floor - content_box_inset.top - m_top).max(0.0);
+                    position = position.max(min_start);
+                }
+            }
+            let area = track_size(&g_tracks, tracks);
+            if !unconstrain_gaxis
+                && lane_items[index].definite.is_none()
+                && lane_items[index].item.subgrid.get_abs(gaxis)
+            {
+                let start = OriginZeroLine((tracks.start as i32 + min_line) as i16);
+                let end = OriginZeroLine((tracks.end as i32 + min_line) as i16);
+                set_lines(&mut lane_items[index].item, Line { start, end });
+                resolve_item_track_indexes(core::slice::from_mut(&mut lane_items[index].item), col_counts, row_counts);
+                subgrid::update_subgrid_track_sizes(
+                    tree,
+                    core::slice::from_ref(&lane_items[index].item),
+                    gaxis,
+                    &g_tracks,
+                    false,
+                    &subgrid_parent,
+                );
+            }
+            let outer = measure_stacking_size(
+                tree,
+                &mut lane_items[index].item,
+                gaxis,
+                area,
+                stacking_inner,
+                unconstrain_gaxis,
+            );
+            let advance = (outer + stacking_gap).max(0.0);
+
+            // `dense`: the highest earlier space it fits in, in tracks of the same total size
+            let mut dense_placement: Option<(Line<usize>, f32)> = None;
+            if lanes.dense {
+                let fits_in_tracks = |cand: Line<usize>, start: f32| {
+                    // Must actually fill an earlier gap in at least one track (not just beat fit-tolerance on open tracks)
+                    start + 0.01 >= min_start
+                        && (cand.start..cand.end).any(|track| start + 0.01 < running[track])
+                        && (cand.start..cand.end).all(|track| {
+                            start + 0.01 >= running[track]
+                                || free_spaces[track]
+                                    .iter()
+                                    .any(|space| space.start <= start + 0.01 && start + advance <= space.end + 0.01)
+                        })
+                };
+                if lane_items[index].definite.is_some() {
+                    let mut best: Option<f32> = None;
+                    for track in tracks.start..tracks.end {
+                        for start in free_spaces[track]
+                            .iter()
+                            .flat_map(|space| [space.start, space.start.max(min_start)])
+                            .chain(core::iter::once(running[track].max(min_start)))
+                        {
+                            if start >= position - 0.01 {
                                 continue;
                             }
-                            let better = match best {
-                                None => true,
-                                Some((best_virtual, _, best_start)) => {
-                                    if tie(best_start, start) && tie(start, best_start) {
-                                        virtual_start < best_virtual
-                                    } else {
-                                        start < best_start
-                                    }
-                                }
-                            };
-                            if better {
-                                best = Some((virtual_start, candidate, start));
+                            if fits_in_tracks(tracks, start) && best.map_or(true, |b| start < b) {
+                                best = Some(start);
                             }
                         }
                     }
-                }
-                // Ties within the threshold of the highest go to the start-most
-                if let Some((_, _, highest)) = best {
-                    let mut chosen: Option<(usize, Line<usize>, f32)> = None;
+                    dense_placement = best.map(|start| (tracks, start));
+                } else {
+                    let mut best: Option<(usize, Line<usize>, f32)> = None;
                     for virtual_start in 0..=(track_count - span) {
                         let candidate = real_tracks(virtual_start, span);
                         if (candidate.start..candidate.end).any(|track| collapsed(&g_tracks, track)) {
@@ -853,74 +840,131 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                         if (track_size(&g_tracks, candidate) - area).abs() > 0.01 {
                             continue;
                         }
+                        // The starts of the spaces in these tracks (or a track's open running end) are where it could go
                         let can_beat_auto = |virtual_start: usize, start: f32| {
                             start < position - 0.01
                                 || (start <= position + 0.01 && auto_virtual_start.is_some_and(|auto_v| virtual_start < auto_v))
                         };
                         for track in candidate.start..candidate.end {
                             for start in free_spaces[track].iter().map(|space| space.start).chain(core::iter::once(running[track])) {
-                                if !can_beat_auto(virtual_start, start) || !tie(start, highest) || !fits_in_tracks(candidate, start) {
+                                if !can_beat_auto(virtual_start, start) || !fits_in_tracks(candidate, start) {
                                     continue;
                                 }
-                                if chosen.map_or(true, |chosen: (usize, Line<usize>, f32)| virtual_start < chosen.0) {
-                                    chosen = Some((virtual_start, candidate, start));
+                                let better = match best {
+                                    None => true,
+                                    Some((best_virtual, _, best_start)) => {
+                                        if tie(best_start, start) && tie(start, best_start) {
+                                            virtual_start < best_virtual
+                                        } else {
+                                            start < best_start
+                                        }
+                                    }
+                                };
+                                if better {
+                                    best = Some((virtual_start, candidate, start));
                                 }
                             }
                         }
                     }
-                    dense_placement = chosen.map(|(_, tracks, start)| (tracks, start));
+                    // Ties within the threshold of the highest go to the start-most
+                    if let Some((_, _, highest)) = best {
+                        let mut chosen: Option<(usize, Line<usize>, f32)> = None;
+                        for virtual_start in 0..=(track_count - span) {
+                            let candidate = real_tracks(virtual_start, span);
+                            if (candidate.start..candidate.end).any(|track| collapsed(&g_tracks, track)) {
+                                continue;
+                            }
+                            if (track_size(&g_tracks, candidate) - area).abs() > 0.01 {
+                                continue;
+                            }
+                            let can_beat_auto = |virtual_start: usize, start: f32| {
+                                start < position - 0.01
+                                    || (start <= position + 0.01 && auto_virtual_start.is_some_and(|auto_v| virtual_start < auto_v))
+                            };
+                            for track in candidate.start..candidate.end {
+                                for start in free_spaces[track].iter().map(|space| space.start).chain(core::iter::once(running[track])) {
+                                    if !can_beat_auto(virtual_start, start) || !tie(start, highest) || !fits_in_tracks(candidate, start) {
+                                        continue;
+                                    }
+                                    if chosen.map_or(true, |chosen: (usize, Line<usize>, f32)| virtual_start < chosen.0) {
+                                        chosen = Some((virtual_start, candidate, start));
+                                    }
+                                }
+                            }
+                        }
+                        dense_placement = chosen.map(|(_, tracks, start)| (tracks, start));
+                    }
                 }
             }
-        }
 
-        let lane_item = &mut lane_items[index];
-        lane_item.outer = outer;
-        match dense_placement {
-            Some((dense_tracks, start)) => {
-                lane_item.tracks = dense_tracks;
-                lane_item.position = start;
-                let end = start + advance;
-                for track in dense_tracks.start..dense_tracks.end {
-                    if start + 0.01 >= running[track] {
-                        if start - running[track] > 0.01 {
-                            free_spaces[track].push(FreeSpace { start: running[track], end: start });
+            let lane_item = &mut lane_items[index];
+            lane_item.outer = outer;
+            match dense_placement {
+                Some((dense_tracks, start)) => {
+                    lane_item.tracks = dense_tracks;
+                    lane_item.position = start;
+                    let end = start + advance;
+                    for track in dense_tracks.start..dense_tracks.end {
+                        if start + 0.01 >= running[track] {
+                            if start - running[track] > 0.01 {
+                                free_spaces[track].push(FreeSpace { start: running[track], end: start });
+                            }
+                            running[track] = end;
+                            continue;
                         }
-                        running[track] = end;
-                        continue;
+                        let spaces = core::mem::take(&mut free_spaces[track]);
+                        for space in spaces {
+                            if space.start <= start + 0.01 && end <= space.end + 0.01 {
+                                if start - space.start > 0.01 {
+                                    free_spaces[track].push(FreeSpace { start: space.start, end: start });
+                                }
+                                if space.end - end > 0.01 {
+                                    free_spaces[track].push(FreeSpace { start: end, end: space.end });
+                                }
+                            } else {
+                                free_spaces[track].push(space);
+                            }
+                        }
                     }
-                    let spaces = core::mem::take(&mut free_spaces[track]);
-                    for space in spaces {
-                        if space.start <= start + 0.01 && end <= space.end + 0.01 {
-                            if start - space.start > 0.01 {
-                                free_spaces[track].push(FreeSpace { start: space.start, end: start });
-                            }
-                            if space.end - end > 0.01 {
-                                free_spaces[track].push(FreeSpace { start: end, end: space.end });
-                            }
-                        } else {
-                            free_spaces[track].push(space);
+                }
+                None => {
+                    lane_item.tracks = tracks;
+                    lane_item.position = position;
+                    for track in tracks.start..tracks.end {
+                        if position - running[track] > 0.01 {
+                            free_spaces[track].push(FreeSpace { start: running[track], end: position });
                         }
+                        running[track] = position + advance;
+                    }
+                    if let Some(virtual_start) = auto_virtual_start {
+                        cursor = virtual_start + span;
                     }
                 }
             }
-            None => {
-                lane_item.tracks = tracks;
-                lane_item.position = position;
-                for track in tracks.start..tracks.end {
-                    if position - running[track] > 0.01 {
-                        free_spaces[track].push(FreeSpace { start: running[track], end: position });
-                    }
-                    running[track] = position + advance;
-                }
-                if let Some(virtual_start) = auto_virtual_start {
-                    cursor = virtual_start + span;
-                }
+            for track in lane_item.tracks.start..lane_item.tracks.end {
+                track_items[track].push(index);
             }
         }
-        for track in lane_item.tracks.start..lane_item.tracks.end {
-            track_items[track].push(index);
+        track_items
+    };
+    let mut container_stacking_range: Option<f32> = None;
+    let mut track_items = if unconstrain_intrinsic_gaxis {
+        if run_mode == RunMode::ComputeSize {
+            place_lanes(tree, &mut lane_items, true)
+        } else {
+            let mut intrinsic_items = lane_items.to_vec();
+            let _ = place_lanes(tree, &mut intrinsic_items, true);
+            container_stacking_range = Some(
+                intrinsic_items
+                    .iter()
+                    .map(|lane_item| lane_item.position + lane_item.outer.max(0.0))
+                    .fold(0.0, f32::max),
+            );
+            place_lanes(tree, &mut lane_items, false)
         }
-    }
+    } else {
+        place_lanes(tree, &mut lane_items, false)
+    };
 
     // Collapse any `auto-fit` tracks that ended up empty after placement
     let has_auto_fit = g_auto_repetitions > 0
@@ -969,6 +1013,96 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         }
     }
 
+    // Stacking-axis content baseline alignment (css-align-3 §9 / css-grid-3): align first items in
+    // tracks that use `align-content: baseline` along the stacking axis.
+    let s_abstract = abstract_axis(saxis);
+    let mut stacking_content_baseline_padding: Vec<(usize, Rect<f32>)> = Vec::new();
+    if track_count > 0 && !lane_items.is_empty() {
+        let mut seen = vec![false; lane_items.len()];
+        let first_indices: Vec<usize> = track_items
+            .iter()
+            .filter_map(|items| items.first().copied())
+            .filter(|&idx| {
+                let first_time = !seen[idx];
+                seen[idx] = true;
+                first_time
+                    && lane_items[idx].position <= 0.01
+                    && lane_items[idx].item.participates_via_content_baseline(s_abstract)
+                    && lane_items[idx].item.align_content.keyword == AlignContentKeyword::Baseline
+            })
+            .collect();
+        if first_indices.len() >= 2 {
+            let mut resolved_items: Vec<GridItem> = first_indices
+                .iter()
+                .map(|&idx| {
+                    let lane_item = &lane_items[idx];
+                    let mut item = lane_item.item.clone();
+                    let start = OriginZeroLine((lane_item.tracks.start as i32 + min_line) as i16);
+                    let end = OriginZeroLine((lane_item.tracks.end as i32 + min_line) as i16);
+                    set_lines(&mut item, Line { start, end });
+                    item
+                })
+                .collect();
+            resolve_item_track_indexes(&mut resolved_items, col_counts, row_counts);
+            let (columns_ref, rows_ref) = match gaxis {
+                AbsoluteAxis::Horizontal => (Some(g_tracks.as_slice()), None),
+                AbsoluteAxis::Vertical => (None, Some(g_tracks.as_slice())),
+            };
+            super::baseline::resolve_baseline_shims(
+                tree,
+                s_abstract,
+                &mut resolved_items,
+                columns_ref,
+                rows_ref,
+                inner_node_size,
+                baseline_synthesis,
+                direction,
+                None,
+            );
+            let mut track_pushed_end: Vec<Option<f32>> = vec![None; track_count];
+            for (&idx, resolved) in first_indices.iter().zip(resolved_items.iter()) {
+                let pad = resolved.content_baseline_padding;
+                let added = pad.grid_axis_sum(saxis);
+                if added > 0.0 {
+                    stacking_content_baseline_padding.push((idx, pad));
+                    let lane_item = &mut lane_items[idx];
+                    lane_item.outer += added;
+                    let new_end = lane_item.position + lane_item.outer + stacking_gap;
+                    for track in lane_item.tracks.start..lane_item.tracks.end.min(track_count) {
+                        track_pushed_end[track] = Some(track_pushed_end[track].map_or(new_end, |e| e.max(new_end)));
+                    }
+                }
+            }
+            if !stacking_content_baseline_padding.is_empty() {
+                let mut order: Vec<usize> = (0..lane_items.len()).collect();
+                order.sort_by(|&a, &b| {
+                    lane_items[a].position.partial_cmp(&lane_items[b].position).unwrap_or(core::cmp::Ordering::Equal)
+                });
+                for idx in order {
+                    if lane_items[idx].position <= 0.01 {
+                        continue;
+                    }
+                    let tracks = lane_items[idx].tracks;
+                    let mut min_pos = lane_items[idx].position;
+                    let mut pushed = false;
+                    for track in tracks.start..tracks.end.min(track_count) {
+                        if let Some(end) = track_pushed_end[track] {
+                            min_pos = min_pos.max(end);
+                            pushed = true;
+                        }
+                    }
+                    if pushed && min_pos > lane_items[idx].position {
+                        lane_items[idx].position = min_pos;
+                        let end = lane_items[idx].position + lane_items[idx].outer + stacking_gap;
+                        for track in tracks.start..tracks.end.min(track_count) {
+                            track_pushed_end[track] = Some(track_pushed_end[track].map_or(end, |e| e.max(end)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The stacking range: from the start to the endmost outer edge of the last items of the tracks
     let stacking_range = lane_items
         .iter()
@@ -977,7 +1111,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
 
     // 7. The container's size
     let stacking_inset = content_box_inset.grid_axis_sum(saxis);
-    let content_stacking = stacking_range + stacking_inset;
+    let content_stacking = container_stacking_range.unwrap_or(stacking_range) + stacking_inset;
     let auto_stacking = match aspect_ratio {
         Some((ratio, adjustment, content_minimum)) => {
             let from_grid = match gaxis {
@@ -987,11 +1121,6 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             if content_minimum { from_grid.max(content_stacking) } else { from_grid }
         }
         None => content_stacking,
-    };
-    let explicit_stacking = if saxis == AbsoluteAxis::Vertical && height_from_ratio && known_dimensions.height.is_none() {
-        None
-    } else {
-        resolved_style_size.get_abs(saxis)
     };
     let stacking_border_box = explicit_stacking
         .unwrap_or(auto_stacking)
@@ -1164,6 +1293,19 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             lane_item.item.crosses_intrinsic_column = resolved.crosses_intrinsic_column;
             lane_item.item.crosses_flexible_row = resolved.crosses_flexible_row;
             lane_item.item.crosses_intrinsic_row = resolved.crosses_intrinsic_row;
+        }
+    }
+    for (idx, pad) in stacking_content_baseline_padding {
+        let dst = &mut lane_items[idx].item.content_baseline_padding;
+        match saxis {
+            AbsoluteAxis::Vertical => {
+                dst.top = pad.top;
+                dst.bottom = pad.bottom;
+            }
+            AbsoluteAxis::Horizontal => {
+                dst.left = pad.left;
+                dst.right = pad.right;
+            }
         }
     }
     let stacking_free = stacking_content - stacking_range;
@@ -1453,13 +1595,16 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     let item_baseline = |item: &GridItem| item.y_position + item.baseline.unwrap_or(item.height * synth);
     let item_last_baseline = |item: &GridItem| item.y_position + item.last_baseline.unwrap_or(item.height * synth);
     let baselines = if contain.suppresses_baseline() || lane_items.is_empty() || track_count == 0 {
-        (None, None)
+        (None, None, None, None)
     } else if saxis == AbsoluteAxis::Vertical {
         let pick = |first: bool| {
-            let find_real = |items: &[usize]| -> Option<f32> {
+            let find_real = |items: &[usize]| -> Option<(f32, Option<f32>)> {
                 let get_b = |index: usize| {
                     let item = &lane_items[index].item;
-                    if first { item.baseline } else { item.last_baseline }.map(|b| item.y_position + b)
+                    let b = if first { item.baseline } else { item.last_baseline }?;
+                    let dom = if first { item.dominant_baseline } else { item.dominant_last_baseline }
+                        .map(|d| item.y_position + d);
+                    Some((item.y_position + b, dom))
                 };
                 if first ^ lanes.fill_reverse {
                     items.iter().copied().find_map(get_b)
@@ -1467,13 +1612,14 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     items.iter().rev().copied().find_map(get_b)
                 }
             };
-            track_items.iter().filter_map(|items| find_real(items)).reduce(if first {
-                f32::min
-            } else {
-                f32::max
-            })
+            let track_best: Vec<(f32, Option<f32>)> = track_items.iter().filter_map(|items| find_real(items)).collect();
+            let b = track_best.iter().map(|&(b, _)| b).reduce(if first { f32::min } else { f32::max });
+            let dom = track_best.iter().filter_map(|&(_, d)| d).reduce(if first { f32::min } else { f32::max });
+            (b, dom)
         };
-        (pick(true), pick(false))
+        let (first, dom_first) = pick(true);
+        let (last, dom_last) = pick(false);
+        (first, last, dom_first, dom_last)
     } else {
         let first_row = track_items.iter().find(|items| !items.is_empty());
         let last_row = track_items.iter().rev().find(|items| !items.is_empty());
@@ -1482,9 +1628,17 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             let baseline_item = row.iter().find(|&&index| lane_items[index].item.participates_in_baseline_alignment());
             let index = baseline_item.or(row.first())?;
             let item = &lane_items[*index].item;
-            Some(if last { item_last_baseline(item) } else { item_baseline(item) })
+            let b = if last { item_last_baseline(item) } else { item_baseline(item) };
+            let dom = if last {
+                item.dominant_last_baseline.map(|d| item.y_position + d)
+            } else {
+                item.dominant_baseline.map(|d| item.y_position + d)
+            };
+            Some((b, dom))
         };
-        (pick(first_row, false), pick(last_row, true))
+        let (first, dom_first) = pick(first_row, false).map_or((None, None), |(b, d)| (Some(b), d));
+        let (last, dom_last) = pick(last_row, true).map_or((None, None), |(b, d)| (Some(b), d));
+        (first, last, dom_first, dom_last)
     };
 
     let areas =
@@ -1538,7 +1692,11 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     let mut output = LayoutOutput::from_sizes_and_baselines(
         container_border_box,
         scrollable_overflow_rect,
-        Baselines::new(baselines.0, baselines.1),
+        Baselines {
+            dominant_first: baselines.2,
+            dominant_last: baselines.3,
+            ..Baselines::new(baselines.0, baselines.1)
+        },
     );
     output.oof_candidates = oof_candidates;
     output.oof_positioning_area =
@@ -1561,22 +1719,35 @@ fn measure_stacking_size<Tree: LayoutGridContainer>(
     gaxis: AbsoluteAxis,
     area: f32,
     stacking_inner: Option<f32>,
+    unconstrain_gaxis: bool,
 ) -> f32 {
     let saxis = gaxis.other_axis();
-    let grid_area_size = with_abs(Size::NONE, gaxis, Some(area));
+    let constrain_gaxis = !unconstrain_gaxis || item.is_replaced || item.aspect_ratio.is_some();
+    let (area_opt, g_available) = if constrain_gaxis {
+        (Some(area), AvailableSpace::Definite(area))
+    } else {
+        (None, AvailableSpace::MaxContent)
+    };
+    let s_available = stacking_inner.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
+    let grid_area_size = with_abs(Size::NONE, gaxis, area_opt);
     let known = item.known_dimensions_in(tree, grid_area_size);
     // Margins resolve against the inline size of the containing block
-    let inline_basis = if gaxis == AbsoluteAxis::Horizontal { Some(area) } else { stacking_inner };
+    let inline_basis = if gaxis == AbsoluteAxis::Horizontal { area_opt } else { stacking_inner };
     let margin = item.margin.map(|margin| margin.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis)));
     let (grid_margins, stacking_margins) = (margin.grid_axis_sum(gaxis), margin.grid_axis_sum(saxis));
     if let Some(size) = known.get_abs(saxis) {
-        return size + stacking_margins;
+        let exp = if saxis == AbsoluteAxis::Vertical && item.size.height.is_auto() {
+            tree.child_column_expansion(item.node)
+        } else {
+            0.0
+        };
+        return size + exp + stacking_margins;
     }
-    let parent_size = with_abs(with_abs(Size::NONE, gaxis, Some(area)), saxis, stacking_inner);
+    let parent_size = with_abs(grid_area_size, saxis, stacking_inner);
     let available = with_abs(
-        with_abs(Size::MAX_CONTENT, gaxis, AvailableSpace::Definite((area - grid_margins).max(0.0))),
+        with_abs(Size::MAX_CONTENT, gaxis, g_available.map_definite_value(|size| (size - grid_margins).max(0.0))),
         saxis,
-        stacking_inner.map_or(AvailableSpace::MaxContent, |size| AvailableSpace::Definite((size - stacking_margins).max(0.0))),
+        s_available.map_definite_value(|size| (size - stacking_margins).max(0.0)),
     );
     let available = item.keyword_adjusted_available_space(
         with_abs(grid_area_size, saxis, stacking_inner),

@@ -119,7 +119,37 @@ impl LayoutPassState<'_> {
             .map(|block_size| block_size - padding.bottom - border.bottom);
         let content_top = padding.top + border.top;
         let root_width = output.size.width - padding.left - padding.right - border.left - border.right;
-        let found = self.find_clamp_line(root, spec.lines, limit, padding.bottom, content_top, root_width);
+        let mut found = self.find_clamp_line(root, spec.lines, limit, padding.bottom, content_top, root_width);
+        if spec.auto {
+            let ellipsis_text = self.clamp_ellipsis_text(root);
+            for _ in 0..4 {
+                let candidates = self.balanced_inline_roots_in_bfc(root, found.map(|(_, b)| b));
+                if candidates.is_empty() {
+                    break;
+                }
+                let mut changed = false;
+                for block in candidates {
+                    let (kept_lines, has_following) = self.nodes[block]
+                        .data
+                        .downcast_element()
+                        .and_then(|el| el.inline_layout_data.as_deref())
+                        .and_then(|t| t.clamp.as_ref().map(|c| (Some(c.lines as usize), true)))
+                        .unwrap_or((None, false));
+                    let block_width = if block == root {
+                        root_width
+                    } else {
+                        self.nodes[block].unrounded_layout().content_box_width()
+                    };
+                    if self.rebalance_for_auto_clamp(root, block, block_width, kept_lines, has_following, &ellipsis_text) {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                found = self.find_clamp_line(root, spec.lines, limit, padding.bottom, content_top, root_width);
+            }
+        }
         self.nodes[root].flags.set(NodeFlags::CLAMPS_LINES, found.is_some());
         let Some((bottom, block)) = found else { return };
         // pyro: the blocks the clamp line is in end after it (CSS Overflow 4 § 5.4: the content
@@ -185,6 +215,56 @@ impl LayoutPassState<'_> {
         }
         let height = (bottom + padding.bottom + border.bottom).maybe_clamp(min, max).max(inset);
         output.size.height = height;
+    }
+
+    /// Walks `root`'s block formatting context in tree order and collects all inline-root boxes up
+    /// to `stop` (`None`: all) that want `text-wrap: balance`.
+    fn balanced_inline_roots_in_bfc(&self, root: NodeId, stop: Option<NodeId>) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if self.nodes[id].flags.is_inline_root() {
+                let balanced = self.nodes[id].primary_styles().is_some_and(|s| {
+                    s.slow_clone_text_wrap_style() == style::values::computed::TextWrapStyle::Balance
+                });
+                if balanced {
+                    out.push(id);
+                }
+                if stop == Some(id) {
+                    break;
+                }
+                continue;
+            }
+            if stop == Some(id) {
+                break;
+            }
+            let children = self.nodes[id].layout_children.borrow();
+            let Some(children) = children.as_ref() else { continue };
+            let first = stack.len();
+            for &child_id in children.iter() {
+                let child = &self.nodes[child_id];
+                let anonymous = matches!(child.data, crate::node::NodeData::AnonymousBlock(_));
+                let in_context = anonymous
+                    || child.is_element()
+                        && child.taffy_display() == taffy::Display::Block
+                        && child.data.downcast_element().is_some_and(|el| el.name.local != local_name!("fieldset"))
+                        && self.line_clamp_of(child_id).is_none()
+                        && child.primary_styles().is_some_and(|style| {
+                            use style::values::computed::Overflow;
+                            let box_style = style.get_box();
+                            box_style.display.inside() != style::values::specified::box_::DisplayInside::FlowRoot
+                                && !box_style.float.is_floating()
+                                && !crate::node::style_is_out_of_flow(&style)
+                                && matches!(box_style.overflow_x, Overflow::Visible | Overflow::Clip)
+                                && matches!(box_style.overflow_y, Overflow::Visible | Overflow::Clip)
+                        });
+                if in_context {
+                    stack.push(child_id);
+                }
+            }
+            stack[first..].reverse();
+        }
+        out
     }
 
     /// Forgets the clamp a box that no longer clamps its lines left on them.
@@ -462,7 +542,27 @@ impl LayoutPassState<'_> {
                 text_layout.clamp = Some(LineClamp { lines: 0, ellipsis: Box::default(), hyphenated_ellipsis: Box::default(), relaid: false, at_soft_wraps: discards });
             }
         }
-        Some((bottom, id))
+        // pyro: match `inline/layout.rs` where under-ruby annotation overflow on the last kept line
+        // bleeds into that block's bottom padding without expanding its height (`line-clamp-028`).
+        let ruby_under = Some(kept)
+            .filter(|&k| k > 0 && !relaid_line)
+            .filter(|_| crate::layout::text_box::block_trim(self.doc, id).1.is_none())
+            .and_then(|k| {
+                let pad_b = if id == root {
+                    padding_bottom
+                } else {
+                    self.nodes[id].unrounded_layout().padding.bottom
+                };
+                if pad_b <= 0.0 {
+                    return None;
+                }
+                let scale = self.doc.viewport.scale();
+                let text_layout = self.nodes[id].data.downcast_element()?.inline_layout_data.as_deref()?;
+                let line = text_layout.layout.get(k as usize - 1)?;
+                Some((line.metrics().annotation_overflow[1] / scale).max(0.0).min(pad_b))
+            })
+            .unwrap_or(0.0);
+        Some((bottom - ruby_under, id))
     }
 
     /// pyro: ends the blocks from `block` (the one holding the clamp line, whose bottom is

@@ -1187,15 +1187,19 @@ fn distribute_item_space_to_base_size(
                 filter = (|_| true) as fn(&GridTrack) -> bool;
             }
 
-            // When distributing beyond limits, growth limits are ignored, but the argument
-            // to any fit-content() max track sizing function still caps growth.
+            // When distributing beyond limits, growth limits are ignored. For maximum contributions,
+            // the argument to any fit-content() max track sizing function still caps growth; for minimum
+            // contributions (`auto` min track sizing), base size can exceed fit-content().
             distribute_space_up_to_limits(
                 extra_space,
                 tracks,
                 |track| track_is_affected(track) && filter(track),
                 &track_distribution_proportion,
                 get_base_size,
-                |track| track.fit_content_limit(),
+                |track| match intrinsic_contribution_type {
+                    IntrinsicContributionType::Minimum => f32::INFINITY,
+                    IntrinsicContributionType::Maximum => track.fit_content_limit(),
+                },
             );
         }
 

@@ -669,7 +669,12 @@ impl StylesheetInvalidationSet {
                     // Do nothing, this animation can't affect the style of existing elements.
                 }
             },
-            CounterStyle(..) | Property(..) | Function(..) | FontFeatureValues(..) | FontPaletteValues(..) => {
+            CounterStyle(..)
+            | Property(..)
+            | Function(..)
+            | FontFeatureValues(..)
+            | FontPaletteValues(..)
+            | ColorProfile(..) => {
                 debug!(" > Found unsupported rule, marking the whole subtree invalid.");
                 self.invalidate_fully();
             },

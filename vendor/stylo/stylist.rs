@@ -66,7 +66,7 @@ use crate::stylesheets::scope_rule::{
 };
 use crate::stylesheets::{
     CounterStyleRule, CssRule, CssRuleRef, EffectiveRulesIterator, FontFaceRule,
-    FontFeatureValuesRule, FontPaletteValuesRule, Origin, OriginSet, PagePseudoClassFlags,
+    ColorProfileRule, FontFeatureValuesRule, FontPaletteValuesRule, Origin, OriginSet, PagePseudoClassFlags,
     PageRule, PerOrigin, PerOriginIter, PositionTryRule, StylesheetContents, StylesheetInDocument,
     ViewTransitionRule, LocationRule,
 };
@@ -1484,6 +1484,43 @@ impl Stylist {
         ))
     }
 
+    /// pyro: [`Self::lazily_compute_pseudo_element_style`] with an explicit flat-tree parent
+    /// style for inheritance (e.g. `meter::slider-fill` inheriting from `meter::slider-track` while
+    /// matching rules against the originating `<meter>` element).
+    pub fn lazily_compute_pseudo_element_style_with_parent<E>(
+        &self,
+        guards: &StylesheetGuards,
+        element: E,
+        pseudo: &PseudoElement,
+        rule_inclusion: RuleInclusion,
+        originating_element_style: &ComputedValues,
+        parent_style: &ComputedValues,
+        is_probe: bool,
+        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
+    ) -> Option<Arc<ComputedValues>>
+    where
+        E: TElement,
+    {
+        let cascade_inputs = self.lazy_pseudo_rules(
+            guards,
+            element,
+            originating_element_style,
+            pseudo,
+            is_probe,
+            rule_inclusion,
+            matching_fn,
+            false,
+        )?;
+
+        Some(self.compute_pseudo_element_style_with_inputs(
+            cascade_inputs,
+            pseudo,
+            guards,
+            Some(parent_style),
+            Some(element),
+        ))
+    }
+
     /// pyro: [`Self::lazily_compute_pseudo_element_style`] for a pseudo-element of a pseudo-element tree
     /// (`::view-transition-group(x)`...) that `only_child` says is its parent's only child (what
     /// `:only-child` after the pseudo-element matches).
@@ -2703,6 +2740,9 @@ pub struct ExtraStyleData {
     /// A list of effective font-palette-values rules.
     pub font_palette_values: LayerOrderedVec<Arc<FontPaletteValuesRule>>,
 
+    /// A list of effective color-profile rules.
+    pub color_profiles: LayerOrderedVec<Arc<ColorProfileRule>>,
+
     /// Effective custom functions by dashed name.
     pub functions: LayerOrderedMap<Arc<crate::stylesheets::FunctionRule>>,
 
@@ -2735,6 +2775,11 @@ impl ExtraStyleData {
     /// Add the given @font-palette-values rule.
     fn add_font_palette_values(&mut self, rule: &Arc<FontPaletteValuesRule>, layer: LayerId) {
         self.font_palette_values.push(rule.clone(), layer);
+    }
+
+    /// Add the given @color-profile rule.
+    fn add_color_profile(&mut self, rule: &Arc<ColorProfileRule>, layer: LayerId) {
+        self.color_profiles.push(rule.clone(), layer);
     }
 
     /// Add the given @counter-style rule.
@@ -2796,6 +2841,7 @@ impl ExtraStyleData {
         self.font_feature_values.sort(layers);
         self.functions.sort(layers);
         self.font_palette_values.sort(layers);
+        self.color_profiles.sort(layers);
         self.counter_styles.sort(layers);
         self.position_try_rules.sort(layers);
         self.view_transitions.sort(layers);
@@ -2807,6 +2853,7 @@ impl ExtraStyleData {
         self.font_feature_values.clear();
         self.functions.clear();
         self.font_palette_values.clear();
+        self.color_profiles.clear();
         self.counter_styles.clear();
         self.position_try_rules.clear();
         self.pages.clear();
@@ -2846,6 +2893,7 @@ impl MallocSizeOf for ExtraStyleData {
         n += self.font_feature_values.shallow_size_of(ops);
         n += self.functions.shallow_size_of(ops);
         n += self.font_palette_values.shallow_size_of(ops);
+        n += self.color_profiles.shallow_size_of(ops);
         n += self.counter_styles.shallow_size_of(ops);
         n += self.position_try_rules.shallow_size_of(ops);
         n += self.pages.shallow_size_of(ops);
@@ -3135,6 +3183,10 @@ impl<Map: Default + MallocSizeOf> GenericElementAndPseudoRules<Map> {
             current = current.pseudos_map.get(pseudo)?;
         }
         Some(&current.element_map)
+    }
+
+    fn has_any_rules(&self, empty: &impl Fn(&Map) -> bool) -> bool {
+        !empty(&self.element_map) || self.pseudos_map.iter().any(|sub| sub.has_any_rules(empty))
     }
 
     /// Measures heap usage.
@@ -4142,15 +4194,28 @@ impl CascadeData {
     }
 
     /// pyro: whether any rule here is for `pseudo`, in any of the maps the rule
-    /// collector reads for it.
+    /// collector reads for it (including chained pseudo-elements such as
+    /// `::picker(select)::highlight(...)`).
     pub fn has_rules_for_pseudo(&self, pseudo: &PseudoElement) -> bool {
-        let pseudos = std::slice::from_ref(pseudo);
-        self.normal_rules(pseudos).is_some_and(|m| !m.is_empty())
+        self.normal_rules
+            .pseudos_map
+            .get(pseudo)
+            .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
             || self
-                .featureless_host_rules(pseudos)
-                .is_some_and(|m| !m.is_empty())
-            || self.slotted_rules(pseudos).is_some_and(|m| !m.is_empty())
-            || self.part_rules(pseudos).is_some_and(|m| !m.is_empty())
+                .featureless_host_rules
+                .as_ref()
+                .and_then(|r| r.pseudos_map.get(pseudo))
+                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
+            || self
+                .slotted_rules
+                .as_ref()
+                .and_then(|r| r.pseudos_map.get(pseudo))
+                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
+            || self
+                .part_rules
+                .as_ref()
+                .and_then(|r| r.pseudos_map.get(pseudo))
+                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
     }
 
     /// Returns the featureless pseudo rule map for a given pseudo-element.
@@ -4760,6 +4825,10 @@ impl CascadeData {
                     self.extra_data
                         .add_font_palette_values(rule, containing_rule_state.layer_id);
                 },
+                CssRule::ColorProfile(ref rule) => {
+                    self.extra_data
+                        .add_color_profile(rule, containing_rule_state.layer_id);
+                },
                 CssRule::CounterStyle(ref rule) => {
                     self.extra_data.add_counter_style(
                         guard,
@@ -5222,6 +5291,7 @@ impl CascadeData {
                 | CssRule::LayerBlock(..)
                 | CssRule::LayerStatement(..)
                 | CssRule::FontPaletteValues(..)
+                | CssRule::ColorProfile(..)
                 | CssRule::FontFeatureValues(..)
                 | CssRule::Scope(..)
                 | CssRule::StartingStyle(..)

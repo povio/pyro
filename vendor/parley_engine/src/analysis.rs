@@ -630,9 +630,7 @@ pub(crate) fn analyze_text(
     }
 
     if text.is_empty() {
-        analyzer
-            .bidi
-            .resolve(core::iter::empty(), options.base_direction);
+        analyzer.bidi.resolve(core::iter::empty(), options.base_direction);
         analysis.paragraph_level = analyzer.bidi.base_level();
         return;
     }
@@ -885,6 +883,13 @@ pub(crate) fn analyze_text(
             opportunity
         };
 
+        // Join controls (ZWNJ/ZWJ) following white space still allow a soft wrap between the
+        // space and the join control without merging combining marks applied to a space.
+        let is_grapheme_start = is_grapheme_start
+            || (matches!(ch, '\u{200C}' | '\u{200D}')
+                && is_soft_wrap_opportunity
+                && prev_char.is_some_and(char::is_whitespace));
+
         prev_prev_char = prev_char;
         prev_char = Some(ch);
         prev_is_mandatory_linebreak = is_mandatory_linebreak;
@@ -982,17 +987,12 @@ pub(crate) fn analyze_text(
         analysis.object_levels.clear();
         analysis.paragraph_levels.clear();
         let mut start = 0;
-        let auto_fallback = BidiLevel::new(u8::from(options.plaintext_fallback_rtl));
         while start < stream.len() {
             let end = stream[start..]
                 .iter()
                 .position(|(_, (class, _))| *class == BidiClass::ParagraphSeparator)
                 .map_or(stream.len(), |at| start + at + 1);
-            analyzer.bidi.resolve_with_auto_fallback(
-                stream[start..end].iter().cloned(),
-                options.base_direction,
-                auto_fallback,
-            );
+            analyzer.bidi.resolve(stream[start..end].iter().cloned(), options.base_direction);
             if start == 0 {
                 analysis.paragraph_level = analyzer.bidi.base_level();
             } else {

@@ -194,6 +194,8 @@ pub struct ElementData {
     pub(crate) math_kind: Option<crate::layout::math::MathKind>,
     /// pyro: a MathML box's italic correction as its last layout set it, CSS px (`layout::math`).
     pub(crate) math_italic_correction: f32,
+    /// pyro: a MathML box's propagated ink `(ascent, descent)` from its last layout (`layout::math`).
+    pub(crate) math_ink: Option<(f32, f32)>,
 
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
@@ -247,6 +249,12 @@ pub struct ElementData {
     pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
     pub sampled_picker_icon: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations and transitions in effect on a `<select>`'s
+    /// `::picker(select)` (`(animations, transitions)`).
+    pub sampled_picker: (
+        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    ),
     /// pyro: the sampled values of the effects on the element's `::before` (`[0]`) and `::after`
     /// (`[1]`): at the animations level (`.0`) and the transitions level (`.1`) of the pseudo's
     /// cascade (`animation::cascade_sampled_pseudos`).
@@ -268,6 +276,10 @@ pub struct ElementData {
     pub select_label: Option<NodeId>,
     /// pyro: `option::checkmark` pseudo-element box for `appearance: base-select`.
     pub checkmark: Option<NodeId>,
+    /// pyro: `meter::slider-track` pseudo-element box for `appearance: base`.
+    pub slider_track: Option<NodeId>,
+    /// pyro: `meter::slider-fill` pseudo-element box inside `::slider-track`.
+    pub slider_fill: Option<NodeId>,
     /// pyro: the node holding this element's `::first-letter` style, the brush of its first
     /// letter in the inline layout that holds it (`layout::first_letter`). Not in the tree: no
     /// children, no damage, its parent is the letter's text's parent.
@@ -577,6 +589,7 @@ impl Clone for ElementData {
             math_stretch: None,
             math_kind: None,
             math_italic_correction: 0.0,
+            math_ink: None,
             reference_images: self.reference_images.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
             list_item_data: self.list_item_data.clone(),
@@ -597,6 +610,7 @@ impl Clone for ElementData {
             sampled_backdrop: None,
             sampled_checkmark: None,
             sampled_picker_icon: None,
+            sampled_picker: (None, None),
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,
@@ -609,6 +623,8 @@ impl Clone for ElementData {
             select_label: None,
             select_label_layout: None,
             checkmark: None,
+            slider_track: None,
+            slider_fill: None,
             first_letter: None,
             first_line: None,
             marker_style: None,
@@ -737,6 +753,7 @@ impl ElementData {
             math_stretch: None,
             math_kind: None,
             math_italic_correction: 0.0,
+            math_ink: None,
             reference_images: ThinVec::new(),
 
             stylo_element_data: Default::default(),
@@ -753,6 +770,7 @@ impl ElementData {
             sampled_backdrop: None,
             sampled_checkmark: None,
             sampled_picker_icon: None,
+            sampled_picker: (None, None),
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,
@@ -765,6 +783,8 @@ impl ElementData {
             select_label: None,
             select_label_layout: None,
             checkmark: None,
+            slider_track: None,
+            slider_fill: None,
             first_letter: None,
             first_line: None,
             marker_style: None,
@@ -868,20 +888,23 @@ impl ElementData {
         }
     }
 
-    /// pyro: a link whose `href` resolves (against `base`) to `document` itself is visited, as
-    /// the page a browser shows is in its history (WPT `css-color/currentcolor-004`, `href=""`):
-    /// `:visited` matches it instead of `:link`. Other links stay unvisited: there is no
-    /// history. Call after [`Self::flush_link_state`].
-    pub fn flush_link_visited(&mut self, base: &url::Url, document: &url::Url) {
-        if !self.element_state.contains(ElementState::UNVISITED) {
+    /// pyro: a link whose `href` resolves (against `base`) to `document` itself or a URL in the
+    /// context's visited history is visited (`:visited` matches it instead of `:link`). Call after
+    /// [`Self::flush_link_state`].
+    pub fn flush_link_visited(&mut self, base: &url::Url, document: &url::Url, visited: &style::FxHashSet<String>) {
+        if !self.is_link() {
             return;
         }
-        let Some(href) = self.attr(local_name!("href")) else {
-            return;
-        };
-        if base.join(href.trim()).is_ok_and(|url| url == *document) {
+        let is_visited = self.attr(local_name!("href")).is_some_and(|href| {
+            base.join(href.trim())
+                .is_ok_and(|url| url == *document || visited.contains(url.as_str()))
+        });
+        if is_visited {
             self.element_state.remove(ElementState::UNVISITED);
             self.element_state.insert(ElementState::VISITED);
+        } else {
+            self.element_state.remove(ElementState::VISITED);
+            self.element_state.insert(ElementState::UNVISITED);
         }
     }
 
@@ -1435,9 +1458,10 @@ pub struct ListItemLayout {
     /// rule styles the marker: its text is that node's (colour, font, shadows).
     pub style_node: Option<NodeId>,
     pub position: ListItemLayoutPosition,
-    /// pyro: the marker's digits are tabular (Blink's UA sheet: `::marker { font-variant-numeric:
-    /// tabular-nums }`), unless a `::marker` rule declares `font-variant-numeric`.
-    pub tabular_nums: bool,
+    /// pyro: `Some(true)` forces tabular digits (Blink's UA sheet on `::marker` for ASCII
+    /// digits), `Some(false)` strips UA `tnum` on non-Latin markers unless inherited or declared,
+    /// and `None` leaves any author `::marker` `font-variant-numeric` declaration intact.
+    pub tabular_nums: Option<bool>,
     /// pyro: a string marker inside the item is bidi-isolated in the item's paragraph (Blink's UA
     /// sheet: `::marker { unicode-bidi: isolate }`), unless a `::marker` rule declares
     /// `unicode-bidi: normal`.

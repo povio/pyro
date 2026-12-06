@@ -13,6 +13,11 @@ impl ElementCx<'_, '_> {
             return;
         }
         if matches!(&**self.node.local_name(), "progress" | "meter") {
+            if *self.node.local_name() == *"meter"
+                && *self.style.get_box().get_appearance() == style::computed_values::appearance::T::Base
+            {
+                return;
+            }
             self.draw_bar_widget(scene);
             return;
         }
@@ -399,6 +404,13 @@ impl ElementCx<'_, '_> {
         };
         let rect = self.frame.content_box;
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let b = self.style.get_box();
+        if matches!(b.overflow_x, style::values::computed::Overflow::Clip)
+            && matches!(b.overflow_y, style::values::computed::Overflow::Clip)
+        {
+            scene.fill(Fill::NonZero, self.transform, color, None, &rect);
             return;
         }
         let radii = self.frame.border_radii;

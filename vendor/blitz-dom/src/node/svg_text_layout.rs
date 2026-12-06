@@ -962,6 +962,97 @@ enum ShapeAlign {
     Justify,
 }
 
+fn break_first_shape_line(
+    font_ctx: &mut parley::FontContext,
+    root_parley: &parley::TextStyle<'static, 'static, TextBrush>,
+    rem: &str,
+    max_extent: f64,
+) -> Option<(usize, f64)> {
+    SVG_TEXT_LAYOUT_CTX.with(|ctx| {
+        let mut layout_ctx = ctx.borrow_mut();
+        let mut builder = layout_ctx.tree_builder(font_ctx, 1.0, true, root_parley);
+        builder.push_text(rem);
+        let (mut layout, _) = builder.build();
+        layout.break_all_lines(Some(max_extent as f32));
+        let line = layout.lines().next()?;
+        let m = line.metrics();
+        // Exclude trailing collapsible whitespace from the fit check so a line break
+        // whose hanging space extends past `max_extent` is still placed.
+        let adv = f64::from(m.advance - m.hanging_advance);
+        let r = line.text_range();
+        (r.end > r.start && adv <= max_extent + 0.5).then_some((r.end, adv))
+    })
+}
+
+fn emit_shape_line(
+    font_ctx: &mut parley::FontContext,
+    root_parley: &parley::TextStyle<'static, 'static, TextBrush>,
+    line_text: &str,
+    align: ShapeAlign,
+    is_last: bool,
+    is_vertical: bool,
+    inline_start: f64,
+    inline_end: f64,
+    block_pos: f64,
+    out: &mut String,
+) {
+    let extent = inline_end - inline_start;
+    if align == ShapeAlign::Justify && !is_last {
+        let words: Vec<&str> = line_text.split_ascii_whitespace().collect();
+        if words.len() > 1 {
+            let mut word_advs = Vec::with_capacity(words.len());
+            let mut total_w = 0.0;
+            SVG_TEXT_LAYOUT_CTX.with(|ctx| {
+                let mut layout_ctx = ctx.borrow_mut();
+                for w in &words {
+                    let mut builder = layout_ctx.tree_builder(font_ctx, 1.0, true, root_parley);
+                    builder.push_text(w);
+                    let (mut layout, _) = builder.build();
+                    layout.break_all_lines(None);
+                    let wa = layout
+                        .lines()
+                        .next()
+                        .map_or(0.0, |l| f64::from(l.metrics().advance));
+                    total_w += wa;
+                    word_advs.push(wa);
+                }
+            });
+            let gap = (extent - total_w) / ((words.len() - 1) as f64);
+            let mut cur = inline_start;
+            for (wi, (w, wa)) in words.iter().zip(word_advs.iter()).enumerate() {
+                if is_vertical {
+                    if wi == 0 {
+                        let _ = write!(out, "<tspan x=\"{}\" y=\"{}\">", fmt_num(block_pos), fmt_num(cur));
+                    } else {
+                        let _ = write!(out, "<tspan y=\"{}\">", fmt_num(cur));
+                    }
+                } else if wi == 0 {
+                    let _ = write!(out, "<tspan x=\"{}\" y=\"{}\">", fmt_num(cur), fmt_num(block_pos));
+                } else {
+                    let _ = write!(out, "<tspan x=\"{}\">", fmt_num(cur));
+                }
+                encode_text(w, out);
+                out.push_str("</tspan>");
+                cur += wa + gap;
+            }
+            return;
+        }
+    }
+    let inline_pos = match align {
+        ShapeAlign::Start | ShapeAlign::Justify => inline_start,
+        ShapeAlign::Middle => (inline_start + inline_end) * 0.5,
+        ShapeAlign::End => inline_end,
+    };
+    let (x, y) = if is_vertical {
+        (block_pos, inline_pos)
+    } else {
+        (inline_pos, block_pos)
+    };
+    let _ = write!(out, "<tspan x=\"{}\" y=\"{}\">", fmt_num(x), fmt_num(y));
+    encode_text(line_text, out);
+    out.push_str("</tspan>");
+}
+
 /// Rewrites `<text style="shape-inside: url(#...)">` into positioned `<tspan>` lines.
 /// Returns `(inner_markup, text_anchor_override)` if handled.
 pub(crate) fn rewrite_shape_inside_text(
@@ -1104,78 +1195,22 @@ pub(crate) fn rewrite_shape_inside_text(
                         cursor = flat_owned.len();
                         break;
                     }
-                    let mut broken: Option<(usize, f64)> = None;
-                    SVG_TEXT_LAYOUT_CTX.with(|ctx| {
-                        let mut layout_ctx = ctx.borrow_mut();
-                        let mut builder =
-                            layout_ctx.tree_builder(&mut font_ctx, 1.0, true, &root_parley);
-                        builder.push_text(rem);
-                        let (mut layout, _) = builder.build();
-                        layout.break_all_lines(Some(iw as f32));
-                        if let Some(line) = layout.lines().next() {
-                            let adv = f64::from(line.metrics().advance);
-                            let r = line.text_range();
-                            if r.end > r.start && adv <= iw + 0.5 {
-                                broken = Some((r.end, adv));
-                            }
-                        }
-                    });
-                    if let Some((len, _adv)) = broken {
+                    if let Some((len, _adv)) = break_first_shape_line(&mut font_ctx, &root_parley, rem, iw) {
                         let line_text = rem[..len].trim_end_matches(|c: char| c.is_ascii_whitespace());
                         let is_last = cursor + skip + len >= flat_owned.len();
                         let y = y_top + baseline_from_top;
-                        if align == ShapeAlign::Justify && !is_last {
-                            let words: Vec<&str> = line_text.split_ascii_whitespace().collect();
-                            if words.len() > 1 {
-                                let mut word_advs = Vec::with_capacity(words.len());
-                                let mut total_w = 0.0;
-                                SVG_TEXT_LAYOUT_CTX.with(|ctx| {
-                                    let mut layout_ctx = ctx.borrow_mut();
-                                    for w in &words {
-                                        let mut builder = layout_ctx.tree_builder(
-                                            &mut font_ctx,
-                                            1.0,
-                                            true,
-                                            &root_parley,
-                                        );
-                                        builder.push_text(w);
-                                        let (mut layout, _) = builder.build();
-                                        layout.break_all_lines(None);
-                                        let wa = layout
-                                            .lines()
-                                            .next()
-                                            .map_or(0.0, |l| f64::from(l.metrics().advance));
-                                        total_w += wa;
-                                        word_advs.push(wa);
-                                    }
-                                });
-                                let gap = (iw - total_w) / ((words.len() - 1) as f64);
-                                let mut wx = ix0;
-                                for (wi, (w, wa)) in words.iter().zip(word_advs.iter()).enumerate() {
-                                    let _ = write!(out, "<tspan x=\"{}\"", fmt_num(wx));
-                                    if wi == 0 {
-                                        let _ = write!(out, " y=\"{}\"", fmt_num(y));
-                                    }
-                                    out.push('>');
-                                    encode_text(w, &mut out);
-                                    out.push_str("</tspan>");
-                                    wx += wa + gap;
-                                }
-                            } else {
-                                let _ = write!(out, "<tspan x=\"{}\" y=\"{}\">", fmt_num(ix0), fmt_num(y));
-                                encode_text(line_text, &mut out);
-                                out.push_str("</tspan>");
-                            }
-                        } else {
-                            let x = match align {
-                                ShapeAlign::Start | ShapeAlign::Justify => ix0,
-                                ShapeAlign::Middle => (ix0 + ix1) * 0.5,
-                                ShapeAlign::End => ix1,
-                            };
-                            let _ = write!(out, "<tspan x=\"{}\" y=\"{}\">", fmt_num(x), fmt_num(y));
-                            encode_text(line_text, &mut out);
-                            out.push_str("</tspan>");
-                        }
+                        emit_shape_line(
+                            &mut font_ctx,
+                            &root_parley,
+                            line_text,
+                            align,
+                            is_last,
+                            false,
+                            ix0,
+                            ix1,
+                            y,
+                            &mut out,
+                        );
                         cursor += skip + len;
                         placed = true;
                         break;
@@ -1203,38 +1238,22 @@ pub(crate) fn rewrite_shape_inside_text(
                     cursor = flat_owned.len();
                     break;
                 }
-                let mut broken: Option<(usize, f64)> = None;
-                SVG_TEXT_LAYOUT_CTX.with(|ctx| {
-                    let mut layout_ctx = ctx.borrow_mut();
-                    let mut builder =
-                        layout_ctx.tree_builder(&mut font_ctx, 1.0, true, &root_parley);
-                    builder.push_text(rem);
-                    let (mut layout, _) = builder.build();
-                    layout.break_all_lines(Some(ih as f32));
-                    if let Some(line) = layout.lines().next() {
-                        let adv = f64::from(line.metrics().advance);
-                        let r = line.text_range();
-                        if r.end > r.start && adv <= ih + 0.5 {
-                            broken = Some((r.end, adv));
-                        }
-                    }
-                });
-                if let Some((len, _adv)) = broken {
+                if let Some((len, _adv)) = break_first_shape_line(&mut font_ctx, &root_parley, rem, ih) {
                     let line_text = rem[..len].trim_end_matches(|c: char| c.is_ascii_whitespace());
                     let is_last = cursor + skip + len >= flat_owned.len();
-                    let y = match align {
-                        ShapeAlign::Start | ShapeAlign::Justify => iy0,
-                        ShapeAlign::Middle => (iy0 + iy1) * 0.5,
-                        ShapeAlign::End => iy1,
-                    };
                     let x = x_right - line_height * 0.5;
-                    let _ = write!(out, "<tspan x=\"{}\" y=\"{}\"", fmt_num(x), fmt_num(y));
-                    if align == ShapeAlign::Justify && !is_last {
-                        let _ = write!(out, " textLength=\"{}\"", fmt_num(ih));
-                    }
-                    out.push('>');
-                    encode_text(line_text, &mut out);
-                    out.push_str("</tspan>");
+                    emit_shape_line(
+                        &mut font_ctx,
+                        &root_parley,
+                        line_text,
+                        align,
+                        is_last,
+                        true,
+                        iy0,
+                        iy1,
+                        x,
+                        &mut out,
+                    );
                     cursor += skip + len;
                     x_right -= line_height;
                 } else {

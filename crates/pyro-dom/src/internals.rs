@@ -341,8 +341,60 @@ impl Dom {
             let i = self.check(el)?;
             self.bump();
             self.note(Change::State(i));
+            if validity.valid() && self.validation_bubble.as_ref().is_some_and(|(ctrl, _, _)| *ctrl == el) {
+                self.clear_validation_bubble();
+            }
         }
         Ok(())
+    }
+
+    /// Shows a validation bubble for `id` (anchored at `face_validation_anchor(id)` when set).
+    pub fn show_validation_bubble(&mut self, id: NodeId, message: String) {
+        let Ok(i) = self.check(id) else { return };
+        if !self.is_connected_idx(i) {
+            return;
+        }
+        let anchor = self
+            .face_validation_anchor(id)
+            .filter(|&a| self.is_connected(a).unwrap_or(false))
+            .unwrap_or(id);
+        let Ok(anchor_idx) = self.check(anchor) else { return };
+        let msg = if message.is_empty() { "Invalid value".to_string() } else { message };
+        if let Some((_, old_anchor, _)) = self.validation_bubble.take() {
+            if old_anchor != anchor {
+                if let Ok(old_idx) = self.check(old_anchor) {
+                    self.note(Change::State(old_idx));
+                }
+            }
+        }
+        self.validation_bubble = Some((id, anchor, msg));
+        self.bump();
+        self.note(Change::State(anchor_idx));
+    }
+
+    /// Dismisses any active validation bubble on the document.
+    pub fn clear_validation_bubble(&mut self) {
+        if let Some((_, old_anchor, _)) = self.validation_bubble.take() {
+            self.bump();
+            if let Ok(old_idx) = self.check(old_anchor) {
+                self.note(Change::State(old_idx));
+            }
+        }
+    }
+
+    pub(crate) fn validation_bubble_before_remove(&mut self, node: u32) {
+        let Some((ctrl, anchor, _)) = &self.validation_bubble else {
+            return;
+        };
+        let clear = self
+            .check(*ctrl)
+            .is_ok_and(|c| self.is_host_including_inclusive_ancestor(node, c))
+            || self
+                .check(*anchor)
+                .is_ok_and(|a| self.is_host_including_inclusive_ancestor(node, a));
+        if clear {
+            self.clear_validation_bubble();
+        }
     }
 
     /// The validation message `setValidity` set.

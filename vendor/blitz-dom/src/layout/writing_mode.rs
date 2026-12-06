@@ -591,6 +591,27 @@ impl LayoutPassState<'_> {
         self.assert_rounding_is_current(root, root_wm, viewport, Point::ZERO);
     }
 
+    /// pyro: round newly appended hoisted children of `placer` when `placer` itself was already
+    /// rounded earlier in the pass (e.g. top-layer elements escaping an SVG `<foreignObject>`).
+    pub(crate) fn physicalise_and_round_hoisted(&mut self, placer: NodeId, hoisted: &[NodeId]) {
+        if hoisted.is_empty() {
+            return;
+        }
+        let viewport = self.stylist.device().au_viewport_size();
+        let viewport = Size {
+            width: viewport.width.to_f32_px(),
+            height: viewport.height.to_f32_px(),
+        };
+        let placer_wm = self.layout_wm_of(dom_node_id(placer));
+        let unrounded = physical_layout(self.get_unrounded_layout(placer), placer_wm, viewport, false);
+        let (_, frac) = rounded_layout(unrounded, Point::ZERO);
+        for &child in hoisted {
+            self.physicalise_and_round_inner(child, placer_wm, unrounded.size, frac);
+            #[cfg(debug_assertions)]
+            self.assert_rounding_is_current(child, placer_wm, unrounded.size, frac);
+        }
+    }
+
     /// `parent_frac` is the fractional part (in `[0, 1)`) of the parent's unrounded absolute
     /// position: all the rounding of a box and its subtree depends on besides their own layouts
     /// (see [`rounded_layout`]).
@@ -674,6 +695,33 @@ impl LayoutPassState<'_> {
             let child = self.get_hoisted_child_id(node_id, index);
             crate::util::ensure_stack(|| self.physicalise_and_round_inner(child, wm, size, frac));
         }
+        for child in self.annotation_in_flow_children(node_id) {
+            crate::util::ensure_stack(|| self.physicalise_and_round_inner(child, wm, size, Point::ZERO));
+        }
+    }
+
+    fn annotation_in_flow_children(&self, node_id: NodeId) -> Vec<NodeId> {
+        let Some(inline_layout) = self.doc.nodes[dom_node_id(node_id)]
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+        else {
+            return Vec::new();
+        };
+        if inline_layout.annotations.is_empty() {
+            return Vec::new();
+        }
+        let mut children = Vec::new();
+        for ann in &inline_layout.annotations {
+            for ibox in ann.layout.inline_boxes() {
+                if ibox.kind == parley::InlineBoxKind::InFlow {
+                    let cid = crate::taffy_node_id(crate::NodeId::from_u64(ibox.id));
+                    if !children.contains(&cid) {
+                        children.push(cid);
+                    }
+                }
+            }
+        }
+        children
     }
 
     /// Rounds the whole tree without the skip and without writing: what the skip left in place must
@@ -719,6 +767,9 @@ impl LayoutPassState<'_> {
         for index in 0..self.hoisted_child_count(node_id) {
             let child = self.get_hoisted_child_id(node_id, index);
             crate::util::ensure_stack(|| self.assert_rounding_is_current(child, wm, unrounded.size, frac));
+        }
+        for child in self.annotation_in_flow_children(node_id) {
+            crate::util::ensure_stack(|| self.assert_rounding_is_current(child, wm, unrounded.size, Point::ZERO));
         }
     }
 }
@@ -1038,17 +1089,33 @@ impl BaseDocument {
     ) -> (crate::util::Point<f32>, Layout) {
         // Without a vertical box on the containing-block chain there is nothing to physicalise.
         let mut pos = crate::util::Point { x: 0.0, y: 0.0 };
+        let mut rel_accum = crate::util::Point { x: 0.0f32, y: 0.0 };
         let mut has_vertical = false;
         let mut current = Some(node_id);
         while let Some(id) = current {
             let node = &self.nodes[id];
             pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
             pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
+            if let Some(cb_id) = node.containing_block()
+                && !node.is_out_of_flow()
+                && let Some(style) = node.primary_styles()
+                && style.get_box().position == style::computed_values::position::T::Relative
+            {
+                let cb_size = self.nodes[cb_id].unrounded_layout().size;
+                let rel = super::inline::relative::relative_offset(&style, cb_size, false);
+                rel_accum.x += rel.x;
+                rel_accum.y += rel.y;
+            }
             has_vertical |= node.layout_data().writing_mode.is_vertical();
             current = node.containing_block();
             // pyro: out of a multi-column container's strip into its columns (`layout::multicol`).
-            if let Some(containing) = current {
-                pos = self.nodes[containing].strip_to_columns(pos);
+            if let Some(containing) = current
+                && self.nodes[containing].column_fragments().is_some()
+            {
+                let strip = crate::util::Point { x: pos.x - rel_accum.x, y: pos.y - rel_accum.y };
+                let mapped = self.nodes[containing].strip_to_columns(strip);
+                pos = crate::util::Point { x: mapped.x + rel_accum.x, y: mapped.y + rel_accum.y };
+                rel_accum = crate::util::Point { x: 0.0, y: 0.0 };
             }
         }
         if !has_vertical {

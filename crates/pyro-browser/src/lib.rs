@@ -84,6 +84,8 @@ struct ContextState {
     /// Permissions and clipboard its pages share.
     services: Rc<pyro_webapi::ContextServices>,
     init_scripts: Vec<InitScript>,
+    /// URLs committed by frames in this context (for `:visited`).
+    visited_urls: std::collections::HashSet<String>,
 }
 
 /// pyro: the client id of `frame`'s current document (`SubresourceOptions::client`).
@@ -885,6 +887,21 @@ impl Page {
         update_frame_documents_of(&self.frames, self.main_frame.page_dom.as_ref(), None)
     }
 
+    /// Returns `(frame_client, page_dom)` for all child frames with an active layout worklet.
+    pub fn layout_worklet_frames(&self) -> Vec<(String, Rc<pyro_webapi::PageDom>)> {
+        self.frames
+            .keys()
+            .into_iter()
+            .filter(|k| k.child.is_some())
+            .filter_map(|k| {
+                self.frames.with_frame(k, |f| {
+                    let pd = f.page_dom.clone()?;
+                    pd.has_layout_worklet().then(|| (document_client(f), pd))
+                })?
+            })
+            .collect()
+    }
+
     /// Copies the page's own request options (extra headers, cache bypass)
     /// into `defaults`, e.g. those derived from a user agent override.
     fn apply_request_options(&self, defaults: &mut pyro_net::RequestDefaults) {
@@ -1534,6 +1551,7 @@ impl BrowserThread {
                 local_storage: Default::default(),
                 services: Default::default(),
                 init_scripts: Vec::new(),
+                visited_urls: std::collections::HashSet::new(),
             }],
             net_config: None,
             ignore_certificate_errors: false,
@@ -1763,6 +1781,7 @@ impl Browser {
             local_storage,
             services: Default::default(),
             init_scripts: Vec::new(),
+            visited_urls: std::collections::HashSet::new(),
         });
         if self.net_config.is_some() {
             self.attach_network_with(id, net)?;
@@ -2622,6 +2641,21 @@ impl Browser {
         self.contexts.iter().find(|c| c.id == context).map(|c| c.services.clone())
     }
 
+    /// URLs committed in `page`'s browsing context (sorted), for `:visited` link matching.
+    pub fn visited_urls(&self, page: PageId) -> Vec<String> {
+        let Some(ctx_id) = self.page(page).map(|p| p.context) else {
+            return Vec::new();
+        };
+        let mut urls: Vec<String> = self
+            .contexts
+            .iter()
+            .find(|c| c.id == ctx_id)
+            .map(|c| c.visited_urls.iter().cloned().collect())
+            .unwrap_or_default();
+        urls.sort_unstable();
+        urls
+    }
+
     /// `navigator.maxTouchPoints` of this page's current and future
     /// documents (0: no touch input). Returns false if there is no such page.
     pub fn set_max_touch_points(&mut self, page: PageId, points: u32) -> bool {
@@ -3400,6 +3434,18 @@ impl Browser {
             p.main_frame.loader_id = loader_id.clone();
             p.main_frame.unreachable = unreachable.clone();
             let entry_url = unreachable.as_ref().map_or(opts.url.as_str(), |u| u.url.as_str());
+            drop(p);
+            if unreachable.is_none() && !is_blank && !opts.url.starts_with("about:") {
+                let normalized = url::Url::parse(&opts.url)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| opts.url.clone());
+                if let Some(ctx_id) = self.page(page.page).map(|page_state| page_state.context) {
+                    if let Some(c) = self.contexts.iter_mut().find(|c| c.id == ctx_id) {
+                        c.visited_urls.insert(normalized);
+                    }
+                }
+            }
+            let p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
             // Navigation Timing: the unload event of the document this one replaces is exposed
             // when both are same-origin (and no real previous document: not the initial blank).
             p.nav.set_unload_span(

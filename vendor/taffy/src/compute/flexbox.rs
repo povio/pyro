@@ -105,6 +105,8 @@ struct FlexItem {
     inner_flex_basis: f32,
     /// The amount by which this item has deviated from its target size
     violation: f32,
+    /// Whether the item hit its minimum main size while shrinking under negative free space.
+    shrank_to_min: bool,
     /// Is the size of this item locked
     frozen: bool,
 
@@ -327,6 +329,10 @@ struct AlgoConstants {
     container_size: Size<f32>,
     /// The size of the internal container
     inner_container_size: Size<f32>,
+    /// pyro: parent-BFC float exclusions and fragmentainer `(first_col_end_rel, col_height)`
+    /// for a fragmentable column flex container (`clearance-parallel-flow-002`).
+    parallel_exclusions: Vec<(f32, f32, f32, f32, bool)>,
+    parallel_fragmentainer: Option<(f32, f32)>,
 }
 
 impl AlgoConstants {
@@ -429,7 +435,9 @@ pub fn compute_flexbox_layout(
     // pyro: a container whose width is not known yet (it shrinks to fit) resolves its items'
     // percentage padding and margins against zero while it finds its width, then lays them out
     // against that width (cyclic percentages, css-sizing-3 § 5.2.1; WPT css-flexbox
-    // `percentage-padding-002`): it is laid out again at its width.
+    // `percentage-padding-002`) — and likewise main/inline `stretch` sizing once its clamped
+    // width is known (e.g. `inline-flex` with `min-inline-size`; WPT css-forms
+    // `input-color-base-appearance-rendering`): it is laid out again at its width.
     if run_mode == RunMode::PerformLayout
         && styled_based_known_dimensions.width.is_none()
         && tree.child_ids(node).any(|child| {
@@ -442,7 +450,11 @@ pub fn compute_flexbox_layout(
                     .any(|p| p.into_raw().uses_percentage())
                     || [margin.left, margin.right, margin.top, margin.bottom]
                         .iter()
-                        .any(|m| m.into_raw().uses_percentage()))
+                        .any(|m| m.into_raw().uses_percentage())
+                    || style.size().width.is_stretch()
+                    || style.flex_basis().is_stretch()
+                    || style.min_size_keyword().width.is_stretch()
+                    || style.max_size_keyword().width.is_stretch())
         })
     {
         let width = compute_flexbox_layout(
@@ -595,10 +607,10 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
         let lines = if constants.is_balance {
             collect_balanced_flex_lines(&constants, available_space, &mut flex_items)
         } else {
-            collect_flex_lines(&constants, available_space, &mut flex_items)
+            collect_flex_lines(tree, &constants, available_space, &mut flex_items)
         };
         #[cfg(not(feature = "flexbox_balance"))]
-        let lines = collect_flex_lines(&constants, available_space, &mut flex_items);
+        let lines = collect_flex_lines(tree, &constants, available_space, &mut flex_items);
         if run_mode == RunMode::PerformLayout && !constants.is_row && constants.is_wrap {
             let lengths: Vec<usize> = lines.iter().map(|l| l.items.len()).collect();
             tree.store_flex_line_lengths(node, lengths);
@@ -697,6 +709,9 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
     // 16. Align all flex lines per align-content.
     debug_log!("align_flex_lines_per_align_content");
     align_flex_lines_per_align_content(&mut flex_lines, &constants, total_line_cross_size);
+
+    constants.parallel_exclusions = tree.take_flex_parallel_exclusions(node);
+    constants.parallel_fragmentainer = tree.take_parallel_fragmentainer(node);
 
     // Do a final layout pass and gather the resulting layouts
     debug_log!("final_layout_pass");
@@ -950,10 +965,10 @@ fn measure_collapsed_item_struts(
     let mut flex_lines = if constants.is_balance {
         collect_balanced_flex_lines(&constants, available_space, flex_items)
     } else {
-        collect_flex_lines(&constants, available_space, flex_items)
+        collect_flex_lines(tree, &constants, available_space, flex_items)
     };
     #[cfg(not(feature = "flexbox_balance"))]
-    let mut flex_lines = collect_flex_lines(&constants, available_space, flex_items);
+    let mut flex_lines = collect_flex_lines(tree, &constants, available_space, flex_items);
     size_container_main_axis(tree, node, available_space, &mut flex_lines, &mut constants);
     for line in &mut flex_lines {
         resolve_flexible_lengths(line, &constants);
@@ -1198,6 +1213,8 @@ fn compute_constants(
         cross_axis_available_space_is_definite,
         container_size,
         inner_container_size,
+        parallel_exclusions: Vec::new(),
+        parallel_fragmentainer: None,
     }
 }
 
@@ -1349,6 +1366,7 @@ fn generate_anonymous_flex_items(
                 flex_basis: 0.0,
                 inner_flex_basis: 0.0,
                 violation: 0.0,
+                shrank_to_min: false,
                 frozen: false,
 
                 resolved_minimum_main_size: 0.0,
@@ -1960,6 +1978,7 @@ fn resolve_size_keyword(
 ///       **Note that the "collect as many" line will collect zero-sized flex items onto the end of the previous line even if the last non-zero item exactly "filled up" the line**.
 #[inline]
 fn collect_flex_lines<'a>(
+    tree: &impl LayoutFlexboxContainer,
     constants: &AlgoConstants,
     available_space: Size<AvailableSpace>,
     flex_items: &'a mut Vec<FlexItem>,
@@ -2047,6 +2066,14 @@ fn collect_flex_lines<'a>(
                             // So first item in the line does not contribute a gap to the line length
                             let gap_contribution = if sized_items == 0 { 0.0 } else { main_axis_gap };
                             sized_items += 1;
+                            if constants.dir == FlexDirection::Column {
+                                if let Some(floor) = tree.child_min_top(child.node) {
+                                    let min_start = floor - constants.content_box_inset.top - child.margin.top;
+                                    if min_start > line_length + gap_contribution {
+                                        line_length = min_start - gap_contribution;
+                                    }
+                                }
+                            }
                             line_length += child.hypothetical_outer_size.main(constants.dir) + gap_contribution;
                             line_length > main_axis_available_space && idx != 0
                         })
@@ -2267,15 +2294,21 @@ fn determine_container_main_size(
                                     // min-content size) when it cannot shrink, at most that basis when it
                                     // cannot grow, and at least its minimum (WPT css-flexbox
                                     // `intrinsic-size/row-001`, `row-004`)
-                                    let min_content = tree.measure_child_size(
-                                        child.node,
-                                        Size::NONE,
-                                        Size::NONE,
-                                        Size::MIN_CONTENT,
-                                        SizingMode::ContentSize,
-                                        dir.main_axis(),
-                                        Line::FALSE,
-                                    );
+                                    let min_content = if child.is_scroll_container() {
+                                        child.flex_basis
+                                    } else if let Some(pref) = child.size.main(dir) {
+                                        pref.max(padding_border_sum)
+                                    } else {
+                                        tree.measure_child_size(
+                                            child.node,
+                                            Size::NONE,
+                                            Size::NONE,
+                                            Size::MIN_CONTENT,
+                                            SizingMode::ContentSize,
+                                            dir.main_axis(),
+                                            Line::FALSE,
+                                        )
+                                    };
                                     let basis = if child.flex_basis_is_definite { child.flex_basis } else { min_content.max(padding_border_sum) };
                                     let mut size = min_content;
                                     if child.flex_grow == 0.0 {
@@ -2285,10 +2318,10 @@ fn determine_container_main_size(
                                         size = size.max(basis);
                                     }
                                     let min = size.maybe_min(child.max_size.main(dir)).max(child.resolved_minimum_main_size);
-                                    (min + child.margin.main_axis_sum(constants.dir)).max(padding_border_sum)
+                                    min + child.margin.main_axis_sum(constants.dir)
                                 })
                                 .sum::<f32>();
-                            min_sizes + line_main_axis_gap
+                            (min_sizes + line_main_axis_gap).max(0.0)
                         })
                         .max_by(|a, b| a.total_cmp(b))
                         .unwrap_or(0.0)
@@ -2771,6 +2804,9 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
         //        Freeze all the items with max violations.
 
         for child in line.items.iter_mut().filter(|child| !child.frozen) {
+            if shrinking && child.violation > 0.0 {
+                child.shrank_to_min = true;
+            }
             match total_violation {
                 v if v > 0.0 => child.frozen = child.violation > 0.0,
                 v if v < 0.0 => child.frozen = child.violation < 0.0,
@@ -3588,6 +3624,7 @@ fn calculate_flex_item(
     total_offset_cross: f32,
     line_offset_cross: f32,
     max_cross_end: &mut f32,
+    min_cross_start: &mut f32,
     max_bottom: &mut f32,
     line_pushed: &mut bool,
     #[cfg(feature = "content_size")] total_overflow_rect: &mut Rect<f32>,
@@ -3600,9 +3637,56 @@ fn calculate_flex_item(
     let layout_direction = constants.layout_direction;
     let item_known_dimension_definiteness = item_known_dimension_definiteness(constants, item);
     let used_space = if direction.is_row() { tree.child_column_space_used(item.node) } else { 0.0 };
+    let col_expansion = if !direction.is_row()
+        && !constants.has_definite_main_size
+        && item.flex_basis_is_definite
+        && item.size_style.height.is_auto()
+        && !item.shrank_to_min
+    {
+        tree.child_column_expansion(item.node)
+    } else {
+        0.0
+    };
     let mut known_dims = item.target_size;
     if used_space > 0.0 {
         known_dims.height += used_space;
+    }
+    if col_expansion > 0.0 {
+        known_dims.height += col_expansion;
+    }
+    let mut par_shift_x = 0.0f32;
+    if !constants.parallel_exclusions.is_empty() && direction == FlexDirection::Column && !constants.is_wrap {
+        if let Some((first_end, frag_h)) = constants.parallel_fragmentainer.filter(|&(_, h)| h > 0.0) {
+            let item_y = *total_offset_main + item.offset_main + item.margin.top;
+            if item_y >= first_end - 0.01 {
+                let idx = crate::util::sys::floor(((item_y - first_end) / frag_h + 1e-4).max(0.0));
+                let band_start = first_end + idx * frag_h;
+                let band_end = band_start + frag_h;
+                let mut par_right_inset = 0.0f32;
+                for &(ex_left, ex_right, ex_top, ex_bot, clear_full) in &constants.parallel_exclusions {
+                    if !clear_full && ex_bot > band_start + 0.01 && ex_top < band_end - 0.01 {
+                        if ex_left <= 0.01 {
+                            par_shift_x = par_shift_x.max(ex_right);
+                        }
+                        if ex_right >= container_size.width - 0.01 {
+                            par_right_inset = par_right_inset.max(container_size.width - ex_left);
+                        }
+                    }
+                }
+                if (par_shift_x > 0.0 || par_right_inset > 0.0)
+                    && item.size_style.width.is_auto()
+                    && item.size.width.is_none()
+                {
+                    let avail = (container_size.width
+                        - constants.content_box_inset.horizontal_axis_sum()
+                        - item.margin.horizontal_axis_sum()
+                        - par_shift_x
+                        - par_right_inset)
+                        .max(0.0);
+                    known_dims.width = known_dims.width.min(avail);
+                }
+            }
+        }
     }
     let mut layout_output = tree.compute_child_layout(
         item.node,
@@ -3661,7 +3745,7 @@ fn calculate_flex_item(
     } else {
         base_cross
     };
-    let offset_cross = pushed_cross + cross_relative_inset;
+    let offset_cross = pushed_cross + cross_relative_inset + par_shift_x;
 
     let inner_baseline =
         child_first_baseline(layout_output.baselines.first, size.height, item.overflow.y).unwrap_or(size.height);
@@ -3671,6 +3755,7 @@ fn calculate_flex_item(
     if direction.is_row() {
         let baseline_offset_cross = pushed_cross;
         let item_cross_end = pushed_cross + size.height + item.margin.cross_end(direction);
+        *min_cross_start = (*min_cross_start).min(pushed_cross - item.margin.cross_start(direction));
         *max_cross_end = (*max_cross_end).max(item_cross_end);
         *max_bottom = (*max_bottom).max(item_cross_end);
         item.baseline = baseline_offset_cross + inner_baseline;
@@ -3795,6 +3880,7 @@ fn calculate_layout_line(
     let saved_offset_main = total_offset_main;
     let line_offset_cross = line.offset_cross;
     let mut max_cross_end = *total_offset_cross + line_offset_cross + line.cross_size;
+    let mut min_cross_start = f32::INFINITY;
     let mut line_pushed = false;
 
     let is_rtl_column = layout_direction.is_rtl() && direction.is_column();
@@ -3811,6 +3897,7 @@ fn calculate_layout_line(
                 *total_offset_cross,
                 line_offset_cross,
                 &mut max_cross_end,
+                &mut min_cross_start,
                 max_bottom,
                 &mut line_pushed,
                 #[cfg(feature = "content_size")]
@@ -3829,6 +3916,7 @@ fn calculate_layout_line(
                 *total_offset_cross,
                 line_offset_cross,
                 &mut max_cross_end,
+                &mut min_cross_start,
                 max_bottom,
                 &mut line_pushed,
                 #[cfg(feature = "content_size")]
@@ -3844,8 +3932,9 @@ fn calculate_layout_line(
         if direction.is_row() && !constants.is_wrap_reverse {
             let expanded_end = max_cross_end;
             let orig_end = *total_offset_cross + line_offset_cross + line.cross_size;
-            if line_pushed && expanded_end > orig_end + 1e-4 {
-                let new_line_cross = expanded_end - (*total_offset_cross + line_offset_cross);
+            let line_start = min_cross_start.max(*total_offset_cross + line_offset_cross);
+            if line_pushed && expanded_end > line_start + line.cross_size + 1e-4 && expanded_end > orig_end + 1e-4 {
+                let new_line_cross = expanded_end - line_start;
                 let mut restretched = false;
                 for item in line.items.iter_mut() {
                     if item.align_self.keyword == AlignItemsKeyword::Stretch
@@ -3863,6 +3952,7 @@ fn calculate_layout_line(
                 if restretched {
                     let mut main_cursor = saved_offset_main;
                     let mut dummy_ce = max_cross_end;
+                    let mut dummy_cs = min_cross_start;
                     let mut dummy_lp = false;
                     if direction.is_reverse() {
                         for item in line.items.iter_mut().rev() {
@@ -3873,6 +3963,7 @@ fn calculate_layout_line(
                                 *total_offset_cross,
                                 line_offset_cross,
                                 &mut dummy_ce,
+                                &mut dummy_cs,
                                 max_bottom,
                                 &mut dummy_lp,
                                 #[cfg(feature = "content_size")]
@@ -3891,6 +3982,7 @@ fn calculate_layout_line(
                                 *total_offset_cross,
                                 line_offset_cross,
                                 &mut dummy_ce,
+                                &mut dummy_cs,
                                 max_bottom,
                                 &mut dummy_lp,
                                 #[cfg(feature = "content_size")]

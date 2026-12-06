@@ -208,6 +208,32 @@ fn uniform_radius(radii: &NonUniformRoundedRectRadii) -> Option<f64> {
     .then_some(r)
 }
 
+/// pyro: for a `<fieldset>` whose rendered `<legend>` extends past its block-start border,
+/// returns a `CssBox` whose padding/content edge starts after the legend's outer box
+/// (the anonymous fieldset content box, HTML § 15.3.13).
+pub(super) fn fieldset_anonymous_clip_frame(
+    context: &super::BlitzDomPainter<'_, '_>,
+    node: &blitz_dom::Node,
+    frame: &CssBox,
+    style: &style::properties::ComputedValues,
+    scale: f64,
+) -> Option<CssBox> {
+    use style::logical_geometry::PhysicalSide;
+    let layout = node.final_layout();
+    let (side, extra) = context.fieldset_content_extra(node.id, layout, style.writing_mode)?;
+    let unshifted = super::create_css_rect(style, layout, scale);
+    let mut p = unshifted.padding_box;
+    let d = f64::from(extra) * scale;
+    match side {
+        PhysicalSide::Top | PhysicalSide::Bottom => p.y0 = (p.y0 + d).min(p.y1),
+        PhysicalSide::Left => p.x0 = (p.x0 + d).min(p.x1),
+        PhysicalSide::Right => p.x1 = (p.x1 - d).max(p.x0),
+    }
+    let bw = frame.border_width;
+    let border_box = Rect::new(p.x0 - bw.x0, p.y0 - bw.y0, p.x1 + bw.x1, p.y1 + bw.y1);
+    Some(CssBox::new(border_box, bw, frame.padding_width, frame.outline_width, frame.border_radii))
+}
+
 /// pyro: the inner radii of a box's padding edge: each border radius less the border widths
 /// beside it (CSS Backgrounds 3 §5.2).
 fn padding_radii(frame: &CssBox) -> NonUniformRoundedRectRadii {
@@ -234,12 +260,6 @@ impl ElementCx<'_, '_> {
     /// `border-shape`, the inner edge of its border.
     pub(super) fn overflow_clip_path(&self, style: &style::properties::ComputedValues) -> kurbo::BezPath {
         let mut path = self.overflow_clip_path_of_box(style);
-        // pyro: a fieldset's `overflow` clips its anonymous content box, not its rendered legend
-        // (HTML § 15.3.13; WPT the-fieldset-and-legend-elements `legend-position-relative-2`).
-        if let Some(legend) = self.context.fieldset_legend_rect(self.node.id) {
-            use kurbo::Shape as _;
-            path.extend(legend.scale_from_origin(self.scale).path_elements(0.1));
-        }
         // pyro: `overflow` on a table clips its grid box, not its captions (CSS Tables 3; WPT
         // css-tables `overflow-hidden-table`).
         if let blitz_dom::node::SpecialElementData::TableRoot(table) = &self.element.special_data
@@ -293,6 +313,8 @@ impl ElementCx<'_, '_> {
             let wrapper = super::create_css_rect(style, self.node.final_layout(), self.scale);
             return overflow_clip_path(&wrapper, style, self.scale);
         }
+        let anon_frame = fieldset_anonymous_clip_frame(self.context, self.node, &self.frame, style, self.scale);
+        let clip_frame = anon_frame.as_ref().unwrap_or(&self.frame);
         // pyro: classic scrollbars: a scroll container's content is cut to its scrollport, the
         // padding box less the scrollbar gutters (Chrome: WPT css-overflow
         // `overflow-scroll-resize-visibility-hidden`). A rounded padding box keeps its shape.
@@ -301,18 +323,18 @@ impl ElementCx<'_, '_> {
             use style::values::computed::Overflow;
             let b = style.get_box();
             let scrolls = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
-            let r = self.frame.border_radii;
+            let r = clip_frame.border_radii;
             let square = [r.top_left, r.top_right, r.bottom_right, r.bottom_left].iter().all(|v| v.x <= 0.0 && v.y <= 0.0);
             if square && scrolls(b.overflow_x) && scrolls(b.overflow_y) {
                 let (g, s) = (bars.gutters, self.scale);
-                let p = self.frame.padding_box;
+                let p = clip_frame.padding_box;
                 let x0 = p.x0 + g.left as f64 * s;
                 let y0 = p.y0 + g.top as f64 * s;
                 return kurbo::Rect::new(x0, y0, (p.x1 - g.right as f64 * s).max(x0), (p.y1 - g.bottom as f64 * s).max(y0))
                     .to_path(0.1);
             }
         }
-        overflow_clip_path(&self.frame, style, self.scale)
+        overflow_clip_path(clip_frame, style, self.scale)
     }
 
     /// pyro: a shadow of `path` (this element's space, device px) filled in `color`, moved by

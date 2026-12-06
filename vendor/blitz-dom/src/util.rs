@@ -1239,26 +1239,33 @@ fn wrap_non_scaling_stroke_elements(svg: &str) -> Option<String> {
 }
 
 #[cfg(feature = "svg")]
-fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String, String, Vec<(Arc<Vec<u8>>, usvg::Size)>)> {
+fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size, smil_time_s: f64) -> (Option<(String, String, Vec<(Arc<Vec<u8>>, usvg::Size)>)>, bool) {
     if !source.windows(18).any(|w| w.eq_ignore_ascii_case(b"data:image/svg+xml")) {
-        return None;
+        return (None, false);
     }
-    let text = std::str::from_utf8(source).ok()?;
-    let doc = usvg::roxmltree::Document::parse_with_options(
+    let Some(text) = std::str::from_utf8(source).ok() else {
+        return (None, false);
+    };
+    let Some(doc) = usvg::roxmltree::Document::parse_with_options(
         text,
         usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
     )
-    .ok()?;
+    .ok() else {
+        return (None, false);
+    };
     let root_size = svg_root_viewport_size(source).unwrap_or(fallback);
     let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).ok()?;
+    if getrandom::fill(&mut nonce).is_err() {
+        return (None, false);
+    }
     let prefix = format!("pyro-inline-svg-{:032x}:", u128::from_ne_bytes(nonce));
     let mut out = String::new();
     let mut pos = 0usize;
     let mut entries: Vec<(Arc<Vec<u8>>, usvg::Size)> = Vec::new();
+    let mut any_smil = false;
     for node in doc.descendants().filter(|n| {
         n.is_element()
-            && n.tag_name().namespace() == Some("http://www.w3.org/2000/svg")
+            && matches!(n.tag_name().namespace(), None | Some("http://www.w3.org/2000/svg"))
             && matches!(n.tag_name().name(), "image" | "feImage")
     }) {
         for href in node.attributes().filter(|a| {
@@ -1277,8 +1284,17 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String
             let w = node.attribute("width").and_then(|v| parse_svg_dim(v, root_size.width())).unwrap_or(root_size.width());
             let h = node.attribute("height").and_then(|v| parse_svg_dim(v, root_size.height())).unwrap_or(root_size.height());
             let size = usvg::Size::from_wh(w, h).unwrap_or(root_size);
+            let is_html_inline = node.tag_name().namespace().is_none();
             if let Ok(svg_str) = std::str::from_utf8(&decoded) {
                 let mut current = std::borrow::Cow::Borrowed(svg_str);
+                let (smil_rewritten, has_smil) = crate::node::svg::eval_smil_sets_at_time(&current, smil_time_s);
+                any_smil |= has_smil;
+                if is_html_inline && !has_smil {
+                    continue;
+                }
+                if let Some(rewritten) = smil_rewritten {
+                    current = std::borrow::Cow::Owned(rewritten);
+                }
                 if let Some(rewritten) = resolve_svg_viewport_units(&current, size.width(), size.height()) {
                     current = std::borrow::Cow::Owned(rewritten);
                 }
@@ -1289,16 +1305,16 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String
                     && !node
                         .attribute("preserveAspectRatio")
                         .is_some_and(|v| v.trim_start().starts_with("defer"))
-                    && let Some(rewritten) = set_svg_preserve_aspect_ratio_none(
-                        &current,
-                        matches!(
-                            node.attribute("preserveAspectRatio").map(str::trim),
-                            None | Some("none")
-                        )
-                        .then_some((f64::from(size.width()), f64::from(size.height()))),
-                    )
                 {
-                    current = std::borrow::Cow::Owned(rewritten);
+                    let stretch_size = if is_html_inline {
+                        matches!(node.attribute("preserveAspectRatio").map(str::trim), Some("none"))
+                    } else {
+                        matches!(node.attribute("preserveAspectRatio").map(str::trim), None | Some("none"))
+                    }
+                    .then_some((f64::from(size.width()), f64::from(size.height())));
+                    if let Some(rewritten) = set_svg_preserve_aspect_ratio_none(&current, stretch_size) {
+                        current = std::borrow::Cow::Owned(rewritten);
+                    }
                 }
                 if let Some(wrapped) = wrap_non_scaling_stroke_elements(&current) {
                     current = std::borrow::Cow::Owned(wrapped);
@@ -1306,6 +1322,8 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String
                 if let std::borrow::Cow::Owned(s) = current {
                     decoded = s.into_bytes();
                 }
+            } else if is_html_inline {
+                continue;
             }
             out.push_str(&text[pos..range.start]);
             use std::fmt::Write;
@@ -1315,10 +1333,10 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String
         }
     }
     if entries.is_empty() {
-        return None;
+        return (None, any_smil);
     }
     out.push_str(&text[pos..]);
-    Some((out, prefix, entries))
+    (Some((out, prefix, entries)), any_smil)
 }
 
 #[cfg(feature = "svg")]
@@ -1334,7 +1352,7 @@ fn svg_data_kind(mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options, page:
     let _scratch = page.reserve(source.len().checked_mul(3)?).ok()?;
     let inline = bind_inline_rasters(source, page).ok()?;
     let after_rasters = inline.as_ref().map_or(source, |entry| entry.0.as_bytes());
-    let inline_svgs = bind_inline_svg_images(after_rasters, options.default_size);
+    let (inline_svgs, _) = bind_inline_svg_images(after_rasters, options.default_size, 0.0);
     let nested_options = usvg::Options {
         fontdb: options.fontdb.clone(), dpi: options.dpi, font_family: options.font_family.clone(), font_size: options.font_size,
         languages: options.languages.clone(), shape_rendering: options.shape_rendering, text_rendering: options.text_rendering,
@@ -1772,10 +1790,18 @@ fn bind_param_svg_images(
 }
 
 pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page: &pyro_raster::PageRasters) -> Result<crate::node::SvgImageData, usvg::Error> {
-    parse_svg_resources_with_params(source, resources, page, &[])
+    parse_svg_resources_full(source, resources, page, &[], None)
+}
+
+pub fn parse_svg_resources_at_time(source: &[u8], resources: Option<&SvgResources>, page: &pyro_raster::PageRasters, time_s: f64) -> Result<crate::node::SvgImageData, usvg::Error> {
+    parse_svg_resources_full(source, resources, page, &[], Some(time_s))
 }
 
 pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgResources>, page: &pyro_raster::PageRasters, params: &[(&str, &str)]) -> Result<crate::node::SvgImageData, usvg::Error> {
+    parse_svg_resources_full(source, resources, page, params, None)
+}
+
+fn parse_svg_resources_full(source: &[u8], resources: Option<&SvgResources>, page: &pyro_raster::PageRasters, params: &[(&str, &str)], smil_time_s: Option<f64>) -> Result<crate::node::SvgImageData, usvg::Error> {
     let expanded;
     let source = if source.starts_with(&[0x1f, 0x8b]) {
         expanded = bounded_svgz(source, page)?;
@@ -1803,7 +1829,7 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
     let source = expanded_fonts.as_deref().unwrap_or(source);
     let fontdb = local_fontdb.clone().unwrap_or(base_fontdb);
     let resources = resources.filter(|map| !map.read().unwrap().is_empty());
-    let cacheable = params.is_empty() && local_fontdb.is_none() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);
+    let cacheable = smil_time_s.is_none() && params.is_empty() && local_fontdb.is_none() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);
     use sha2::Digest;
     let cache_key = cacheable.then(|| <[u8; 32]>::from(sha2::Sha256::digest(source)));
     if let Some(key) = &cache_key && let Some((tree, intrinsic_dimensions)) = PARSED.with(|parsed| {
@@ -1812,7 +1838,7 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
         let tree = tree.upgrade()?;
         (*at == generation && tree.page.same_page(page)).then_some((tree, *dimensions))
     }) {
-        return Ok(crate::node::SvgImageData { tree, intrinsic_dimensions, resources: None, inline_source: None, source: None, foreign_source: None, fragment_params: Vec::new(), viewport_dependent: false, density: 1.0 });
+        return Ok(crate::node::SvgImageData { tree, intrinsic_dimensions, resources: None, inline_source: None, source: None, foreign_source: None, fragment_params: Vec::new(), viewport_dependent: false, density: 1.0, has_smil_images: false });
     }
     let external_images = std::sync::Mutex::new(Vec::new());
     let embedded = std::sync::Mutex::new(Vec::new());
@@ -1843,7 +1869,7 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
         page,
     )?;
     let after_params = param_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes());
-    let inline_svgs = bind_inline_svg_images(after_params, default_size);
+    let (inline_svgs, has_smil_images) = bind_inline_svg_images(after_params, default_size, smil_time_s.unwrap_or(0.0));
     let options = usvg::Options {
         fontdb,
         default_size,
@@ -1951,7 +1977,8 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
     tree.embedded = embedded.into_inner().unwrap();
     tree.page = page.clone();
     svg.resources = resources.map(std::sync::Arc::downgrade);
-    let Some(key) = cache_key.filter(|_| svg.tree.embedded.is_empty()) else { return Ok(svg) };
+    svg.has_smil_images = has_smil_images;
+    let Some(key) = cache_key.filter(|_| !has_smil_images && svg.tree.embedded.is_empty()) else { return Ok(svg) };
     PARSED.with(|p| {
         let mut p = p.borrow_mut();
         if p.len() >= MAX_ENTRIES {

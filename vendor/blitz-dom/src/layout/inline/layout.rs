@@ -348,14 +348,162 @@ impl LayoutPassState<'_> {
                 }
             }
             if let Some(spec) = clamp_spec {
-                // (`line-clamp: auto` balances first and clamps after, as Chromium does: WPT
-                // css-overflow `line-clamp-balance-007`, `-010`.)
-                return (spec.lines != u32::MAX)
+                // (`line-clamp: auto` balances after clamping in `line_clamp.rs`: WPT
+                // css-overflow `line-clamp-balance-003`..`-010`.)
+                return (spec.lines != u32::MAX && !spec.auto)
                     .then(|| ((spec.lines as usize).saturating_sub(used), parent, has_following));
             }
             child = parent;
         }
         None
+    }
+
+    /// Whether `node_id` or a BFC ancestor has `line-clamp: auto` (`ClampSpec::auto`), which
+    /// balances kept lines after initial clamping rather than before.
+    fn has_auto_clamp_in_bfc(&self, node_id: NodeId) -> bool {
+        let stays_in_bfc = |id: NodeId| {
+            let node = &self.nodes[id];
+            node.is_anonymous()
+                || node.primary_styles().is_some_and(|s| {
+                    use style::values::computed::Overflow;
+                    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+                    let b = s.get_box();
+                    b.display.outside() == DisplayOutside::Block
+                        && b.display.inside() == DisplayInside::Flow
+                        && matches!(b.overflow_x, Overflow::Visible | Overflow::Clip)
+                        && matches!(b.overflow_y, Overflow::Visible | Overflow::Clip)
+                        && !crate::node::style_is_out_of_flow(&s)
+                        && !b.float.is_floating()
+                })
+        };
+        let mut cur = node_id;
+        for _ in 0..64 {
+            if self.line_clamp_of(cur).is_some_and(|s| s.auto) {
+                return true;
+            }
+            if !stays_in_bfc(cur) {
+                return false;
+            }
+            let Some(parent) = self.nodes[cur].layout_parent.get() else { return false };
+            cur = parent;
+        }
+        false
+    }
+
+    /// Re-balances `block` (width `block_width` CSS px) after `line-clamp: auto` clamped it to
+    /// `kept_lines` (`None` if all lines fit so far), returning whether line break ranges changed.
+    pub(crate) fn rebalance_for_auto_clamp(
+        &mut self,
+        clamp_root: NodeId,
+        block: NodeId,
+        block_width: f32,
+        kept_lines: Option<usize>,
+        has_following: bool,
+        ellipsis_text: &str,
+    ) -> bool {
+        let scale = self.doc.viewport.scale();
+        let max_advance = block_width * scale;
+        let wants = self.nodes[block].primary_styles().is_some_and(|s| {
+            let text = s.get_inherited_text();
+            text.text_wrap_mode != style::computed_values::text_wrap_mode::T::Nowrap
+                && s.slow_clone_text_wrap_style() == style::values::computed::TextWrapStyle::Balance
+        });
+        if !wants || !max_advance.is_finite() {
+            return false;
+        }
+        let ellipsis = if ellipsis_text.is_empty() {
+            Box::default()
+        } else {
+            self.shape_ellipsis(block, ellipsis_text)
+        };
+        let ellipsis_width = ellipsis
+            .lines()
+            .next()
+            .map_or(0.0, |l| (ellipsis.full_width().max(0.0) - l.metrics().hanging_advance).max(0.0));
+        let alignment_info = self.nodes[block]
+            .primary_styles()
+            .map(|s| {
+                let text_align = s.clone_text_align();
+                let alignment = stylo_to_parley::text_align(text_align);
+                let last_line_alignment = stylo_to_parley::text_align_last(s.clone_text_align_last()).or(
+                    (text_align == style::values::specified::TextAlignKeyword::JustifyAll)
+                        .then_some(parley::Alignment::Justify),
+                );
+                (alignment, last_line_alignment)
+            })
+            .unwrap_or((parley::layout::Alignment::Start, None));
+        let Some(inline_layout) = self.nodes[block]
+            .data
+            .downcast_element_mut()
+            .and_then(|el| el.inline_layout_data.as_deref_mut())
+        else {
+            return false;
+        };
+        if inline_layout.first_line_layout
+            || inline_layout.layout.inline_boxes().any(|b| b.kind != parley::InlineBoxKind::SpanStart && b.kind != parley::InlineBoxKind::SpanEnd)
+        {
+            return false;
+        }
+        if kept_lines.is_some_and(|target| !(2..=6).contains(&target)) {
+            return false;
+        }
+        let old_height = inline_layout.layout.height() / scale;
+        let old_ranges: Vec<std::ops::Range<usize>> =
+            inline_layout.layout.lines().map(|l| l.text_range()).collect();
+        inline_layout.layout.break_all_lines(Some(max_advance));
+        let has_forced_break = inline_layout
+            .layout
+            .lines()
+            .take(inline_layout.layout.len().saturating_sub(1))
+            .any(|l| l.break_reason() == BreakReason::Explicit);
+        if has_forced_break {
+            inline_layout.layout.break_all_lines(Some(max_advance));
+            return false;
+        }
+        let total_lines = inline_layout.layout.len();
+        let limit = if let Some(target) = kept_lines {
+            if total_lines < target || (total_lines == target && !has_following) {
+                None
+            } else {
+                let cut_end = clamped_cut_end(&inline_layout.layout, target, ellipsis_width, max_advance, scale);
+                balanced_wrap_limit_with_target(
+                    |width| break_clamped_counts(&mut inline_layout.layout, width, scale, target, cut_end, ellipsis_width),
+                    max_advance,
+                    scale,
+                    target,
+                    Some(target),
+                )
+            }
+        } else {
+            balanced_wrap_limit(
+                |width| break_counts(&mut inline_layout.layout, width, scale),
+                max_advance,
+                scale,
+                6,
+            )
+        };
+        let Some(limit) = limit else {
+            return false;
+        };
+        inline_layout.layout.break_all_lines(Some(limit));
+        // pyro: `text-wrap: balance` narrows the wrap limit to balance line breaks, not the
+        // container width used for alignment or `line-clamp` ellipsis fitting (e.g. when balancing
+        // moves a word onto a second line that is then clamped away: `line-clamp-balance-005`).
+        inline_layout.layout.set_unwrapped_max_advance(max_advance);
+        let new_ranges: Vec<std::ops::Range<usize>> =
+            inline_layout.layout.lines().map(|l| l.text_range()).collect();
+        let options = AlignmentOptions {
+            align_when_overflowing: false,
+            last_line_alignment: alignment_info.1,
+        };
+        inline_layout.layout.align(alignment_info.0, options);
+        inline_layout.counted_lines = inline_layout.layout.len() as u32;
+        let new_height = inline_layout.layout.height() / scale;
+        let delta_h = new_height - old_height;
+        if block != clamp_root && delta_h.abs() > 0.01 {
+            self.nodes[block].update_unrounded_layout(|l| l.size.height = (l.size.height + delta_h).max(0.0));
+        }
+        old_ranges != new_ranges
     }
 }
 
@@ -1432,7 +1580,10 @@ impl LayoutPassState<'_> {
             // pyro: a checkbox or a radio button has its baseline at its block-end border edge,
             // its margin below it (Chromium; WPT css-writing-modes
             // `forms/{checkbox,radio}-appearance-native-vertical-*-baseline` in sideways lines).
-            let toggle_border_end = self.nodes[NodeId::from_u64(ibox.id)]
+            let toggle_border_end = !matches!(
+                style.style.get_box().appearance,
+                style::values::specified::Appearance::Base
+            ) && self.nodes[NodeId::from_u64(ibox.id)]
                 .element_data()
                 .is_some_and(|element| {
                     element.name.local == markup5ever::local_name!("input")
@@ -1489,15 +1640,24 @@ impl LayoutPassState<'_> {
                 ibox.baseline = None;
             } else {
                 let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
+                let child_id = NodeId::from_u64(ibox.id);
                 let mut output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
-                // Flex size-only layout omits its baseline. Atomic inline flex
-                // boxes need the content baseline even during line measurement;
-                // synthesizing a bottom-edge baseline adds a spurious descent.
+                // Flex size-only layout omits its baseline, and Taffy's measure
+                // cache strips baselines on ComputeSize cache hits (e.g. during
+                // classic-scrollbar relayout passes). Recompute with PerformLayout
+                // so atomic inline flex and MathML boxes keep their baseline
+                // instead of synthesizing a bottom-edge baseline with strut descent.
                 if exports_baseline
                     && box_inputs.run_mode == RunMode::ComputeSize
                     && output.baselines.first.is_none()
                     && output.baselines.last.is_none()
-                    && matches!(self.nodes[NodeId::from_u64(ibox.id)].primary_styles().map(|s| s.clone_display().inside()), Some(DisplayInside::Flex))
+                    && (self.nodes[child_id]
+                        .flags
+                        .intersects(NodeFlags::IS_MATH_BOX | NodeFlags::IS_MATH_FRACTION)
+                        || matches!(
+                            self.nodes[child_id].primary_styles().map(|s| s.clone_display().inside()),
+                            Some(DisplayInside::Flex)
+                        ))
                 {
                     output = self.compute_child_layout(
                         taffy::NodeId::from(ibox.id),
@@ -1725,9 +1885,16 @@ impl LayoutPassState<'_> {
                         let mut left_band: f32 = 0.0;
                         let mut right_band: f32 = 0.0;
                         let mut width: f32 = 0.0;
+                        let mut br_idx: usize = 0;
+                        let br_offsets = &inline_layout.br_offsets;
                         for ibox in inline_layout.layout.inline_boxes_mut() {
                             if ibox.kind.is_span_edge() {
                                 continue;
+                            }
+                            while br_offsets.get(br_idx).is_some_and(|&(off, _)| off < ibox.index) {
+                                left_band = 0.0;
+                                right_band = 0.0;
+                                br_idx += 1;
                             }
                             let (float, clear, margin) = {
                                 let style =
@@ -1815,6 +1982,18 @@ impl LayoutPassState<'_> {
         #[cfg(feature = "floats")]
         if is_bfc_root {
             block_ctx.set_width((width + pbw) / scale);
+            if inputs.run_mode == taffy::RunMode::PerformLayout {
+                for (left, right, top, bottom, clear_full) in taffy::LayoutBlockContainer::take_parallel_exclusions(self, crate::taffy_node_id(node_id)) {
+                    block_ctx.add_exclusion(
+                        left,
+                        right,
+                        top,
+                        bottom,
+                        if clear_full { taffy::WrapFlow::Clear } else { taffy::WrapFlow::Both },
+                        false,
+                    );
+                }
+            }
         }
 
         // Create sub-context to account for the inline layout's padding/border
@@ -1892,7 +2071,6 @@ impl LayoutPassState<'_> {
                 width
             }
         };
-        #[cfg(feature = "floats")]
         let slack = max_advance - width;
         let mirror_slots = self.nodes[node_id].writing_mode().contains(stylo_taffy::WritingMode::WRITING_MODE_SIDEWAYS_LR);
 
@@ -2072,11 +2250,9 @@ impl LayoutPassState<'_> {
                 // six lines. Beside floats (whose lines differ in width) every line's room is
                 // narrowed by the most that keeps the count, as in Blink (see `FloatBalance`).
                 let balance_wanted = wraps
+                    && !self.has_auto_clamp_in_bfc(node_id)
                     && self.nodes[node_id].primary_styles().is_some_and(|s| {
                         s.slow_clone_text_wrap_style() == style::values::computed::TextWrapStyle::Balance
-                            // A block-size clamp (`max-height` with `line-clamp`) is not applied
-                            // yet: the lines it would cut stay as they are.
-                            && matches!(s.slow_clone_max_height(), style::values::computed::MaxSize::None)
                     });
                 // Lines that `line-clamp` would cut off are left as they are.
                 // pyro: and so are those an ancestor's line clamp cuts: only the lines it leaves
@@ -2091,6 +2267,22 @@ impl LayoutPassState<'_> {
                     (a, b) => a.or(b),
                 };
                 let balance_clamp = active_clamp.map_or(usize::MAX, |(lines, _, _)| lines.max(1));
+                let float_clamp_ellipsis = active_clamp
+                    .filter(|_| floats_involved)
+                    .map(|(lines_left, clamp_root, _)| {
+                        let ellipsis_text = self.clamp_ellipsis_text(clamp_root);
+                        let ellipsis_width = if ellipsis_text.is_empty() {
+                            0.0
+                        } else {
+                            let ellipsis = self.shape_ellipsis(node_id, &ellipsis_text);
+                            ellipsis
+                                .lines()
+                                .next()
+                                .map_or(0.0, |l| (ellipsis.full_width().max(0.0) - l.metrics().hanging_advance).max(0.0))
+                        };
+                        (lines_left, ellipsis_width)
+                    });
+                let text_end_trimmed = inline_layout.text.trim_end().len();
                 let mut group_balance_limits: Vec<Option<f32>> = Vec::new();
                 let balance_limit = if balance_wanted && !floats_involved {
                     let clamp = balance_clamp;
@@ -2351,8 +2543,16 @@ impl LayoutPassState<'_> {
                         match yield_data {
                             YieldData::LineBreak(line_break_data) => {
                                 if let Some(saved_state) = line_start_state.take()
-                                    && let Some(retry_slot) =
-                                        retry_line_slot(&block_ctx, &line_slot, &line_break_data, wraps, scale).or_else(|| {
+                                    && let Some(retry_slot) = {
+                                        let keep_on_clamp_line = float_clamp_ellipsis.is_some_and(|(lines_left, ew)| {
+                                            line_count_so_far + 1 == lines_left
+                                                && line_break_data.metrics.inline_max_coord > 0.0
+                                                && line_slot.width * scale >= ew - 0.01 * scale
+                                                && line_break_data.text_end < text_end_trimmed
+                                        });
+                                        retry_line_slot(&block_ctx, &line_slot, &line_break_data, wraps && !keep_on_clamp_line, scale)
+                                    }
+                                    .or_else(|| {
                                             let wider = (line_narrowed && !line_widened)
                                                 .then(|| wider_line_slot(&block_ctx, &line_slot, &line_break_data, scale))
                                                 .flatten();
@@ -2482,6 +2682,7 @@ impl LayoutPassState<'_> {
                                         Some(line_slot.x + line_slot.width + 0.01),
                                     );
                                     if next_on_row.segment_id.is_some()
+                                        && next_on_row.x >= line_slot.x + line_slot.width - 0.01
                                         && (next_on_row.y - line_y_start).abs() <= FIT_TOLERANCE
                                     {
                                         row_max_y_end = Some(
@@ -2842,9 +3043,15 @@ impl LayoutPassState<'_> {
                 align_when_overflowing: false,
                 last_line_alignment,
             };
+            let trim_slack = slack > 0.0
+                && (group_left.is_some() || self.nodes[node_id].writing_mode().is_vertical());
+            let saved_max = trim_slack.then(|| inline_layout.layout.trim_max_coord_slack(slack));
             match group_left {
                 Some(left) => inline_layout.layout.align_in_group(alignment, options, left),
                 None => inline_layout.layout.align(alignment, options),
+            }
+            if let Some(saved) = saved_max {
+                inline_layout.layout.restore_max_coords(&saved);
             }
         }
         if self.multicol_strip_depth > 0 {
@@ -2936,6 +3143,7 @@ impl LayoutPassState<'_> {
         // lines move up by what the first line loses over its edge, and the content is shorter
         // by that and by what the last line loses under its edge (`layout::text_box`).
         let mut text_box_shift = 0.0;
+        let mut text_box_end_trim = 0.0;
         let mut text_box_overflows = false;
         let mut text_box_float_shift = None;
         if has_inline_content {
@@ -2944,10 +3152,8 @@ impl LayoutPassState<'_> {
             if let Some(trim) = start
                 && let Some(line) = layout.get(0)
             {
-                let top = line.metrics().block_min_coord;
-                let edge = line.span_text_edge(line.root_style(), trim.edge, trim.over);
                 // An inverted line (`vertical-lr`) has its under side at the block start.
-                text_box_shift = if trim.over { edge - top } else { line.metrics().block_max_coord - edge };
+                text_box_shift = crate::layout::text_box::line_trim(&line, trim);
             }
             // pyro: the last formatted line: not a phantom line holding only floats or empty
             // boxes (CSS Inline 3 § 4.1), which the end trim passes over.
@@ -2962,11 +3168,22 @@ impl LayoutPassState<'_> {
             if let Some(trim) = end
                 && let Some(line) = last_formatted.and_then(|i| layout.get(i))
             {
-                let edge = line.span_text_edge(line.root_style(), trim.edge, trim.over);
-                end_trim = if trim.over { edge - line.metrics().block_min_coord } else { line.metrics().block_max_coord - edge };
+                end_trim = crate::layout::text_box::line_trim(&line, trim);
             }
+            // pyro: an under-ruby annotation on the last line that overflows its bare line box
+            // can bleed into the box's bottom padding without expanding its height (CSS Ruby 1
+            // § 4.4, matching `line_clamp.rs` for `line-clamp-auto-with-ruby-005.tentative`).
+            let ruby_under = if end.is_none()
+                && padding.bottom > 0.0
+                && let Some(line) = last_formatted.and_then(|i| layout.get(i))
+            {
+                line.metrics().annotation_overflow[1].max(0.0).min(padding.bottom * scale)
+            } else {
+                0.0
+            };
             // (Not above where a `<br>`'s clearance put the end of the content.)
-            height = (height - text_box_shift - end_trim).max((br_clear_floor - text_box_shift).min(height));
+            height = (height - text_box_shift - end_trim - ruby_under).max((br_clear_floor - text_box_shift).min(height));
+            text_box_end_trim = end_trim;
             text_box_overflows = text_box_shift > 0.0 || end_trim > 0.0;
             // pyro: the floats placed among the lines move with them; one placed after the last
             // line moves up by its trimmed end too, as that line box itself is shorter (Blink).
@@ -3097,6 +3314,7 @@ impl LayoutPassState<'_> {
         };
         let block_offset = block_offset - text_box_shift / scale;
         inline_layout.block_offset = block_offset;
+        inline_layout.block_end_trim = text_box_end_trim;
         let line_box_top = container_pb.top + block_offset;
         // pyro: for a line clamp (`layout::line_clamp`), which a later layout of the box that
         // clamps sets again.
@@ -3400,6 +3618,58 @@ impl LayoutPassState<'_> {
         // println!("Computed: w: {} h: {}", inline_layout.layout.width(), inline_layout.layout.height());
         // println!("known_dimensions: w: {:?} h: {:?}", inputs.known_dimensions.width, inputs.known_dimensions.height);
         // println!("\n");
+
+        // Lay out InFlow inline boxes inside ruby annotations (`<rt><div style="..."></div></rt>`)
+        // so they have unrounded layouts and Taffy child geometry for painting.
+        if inputs.run_mode == RunMode::PerformLayout && !inline_layout.annotations.is_empty() {
+            for ann in &mut inline_layout.annotations {
+                let mut changed = false;
+                for ibox in ann.layout.inline_boxes_mut() {
+                    if ibox.kind != parley::InlineBoxKind::InFlow {
+                        continue;
+                    }
+                    let child_dom_id = NodeId::from_u64(ibox.id);
+                    let style = self.child_layout_style(&self.nodes[child_dom_id]);
+                    if style.position().is_out_of_flow() {
+                        continue;
+                    }
+                    let padding = style
+                        .padding()
+                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                    let border = style
+                        .border()
+                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                    let margin = style
+                        .margin()
+                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                    let scrollbar_size = taffy::CoreStyle::scrollbar_gutter_size(&style);
+                    drop(style);
+                    let box_inputs = self.bounded_inline_inputs(child_dom_id, child_inputs, margin, stretch_height, quirks_percent_height);
+                    let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
+                    let size = output.size;
+                    let overflow = output.scrollable_overflow_rect;
+                    self.nodes[child_dom_id].update_unrounded_layout(|layout| {
+                        layout.size = size;
+                        layout.scrollbar_size = scrollbar_size;
+                        layout.scrollable_overflow_rect = overflow;
+                        layout.location = taffy::Point::ZERO;
+                        layout.padding = padding;
+                        layout.border = border;
+                        layout.margin = margin;
+                    });
+                    let w = (margin.left + margin.right + size.width).max(0.0) * scale;
+                    let h = (margin.top + margin.bottom + size.height).max(0.0) * scale;
+                    if ibox.width != w || ibox.height != h {
+                        ibox.width = w;
+                        ibox.height = h;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    ann.layout.break_all_lines(None);
+                }
+            }
+        }
 
         // pyro: an out-of-flow box whose containing block is an inline box (a positioned span)
         // is laid out against the padding box the span's fragments bound (CSS 2.1 § 10.1 4.1),
@@ -3823,35 +4093,42 @@ impl LayoutPassState<'_> {
 }
 
 impl crate::BaseDocument {
-    /// pyro: the split inline that is the containing block of the out-of-flow box `box_id`
-    /// (`position`), when it is a layout child of `parent`: the box's nearest containing-block
-    /// ancestor for `position`.
+    /// pyro: the split inline child of `parent` that holds the out-of-flow box `box_id`.
     pub(crate) fn split_inline_holding(
         &self,
         parent: NodeId,
         box_id: NodeId,
         position: taffy::Position,
     ) -> Option<NodeId> {
-        let mut current = self.nodes[box_id].parent;
-        while let Some(id) = current {
-            if id == parent {
-                return None;
-            }
-            let node = &self.nodes[id];
-            if let Some(style) = node.primary_styles() {
-                let claims = if node.is_split_inline() {
-                    stylo_taffy::convert::inline_containing_block_claims(&style)
-                } else {
-                    stylo_taffy::convert::containing_block_claims(&style)
-                };
-                if claims.for_position(position) {
-                    return (node.is_split_inline() && node.layout_parent.get() == Some(parent)).then_some(id);
-                }
-            }
-            current = node.parent;
-        }
-        None
+        split_inline_holding_in(&self.nodes, parent, box_id, position)
     }
+}
+
+pub(crate) fn split_inline_holding_in(
+    nodes: &crate::NodeTree,
+    parent: NodeId,
+    box_id: NodeId,
+    position: taffy::Position,
+) -> Option<NodeId> {
+    let mut current = nodes[box_id].parent;
+    while let Some(id) = current {
+        if id == parent {
+            return None;
+        }
+        let node = &nodes[id];
+        if let Some(style) = node.primary_styles() {
+            let claims = if node.is_split_inline() {
+                stylo_taffy::convert::inline_containing_block_claims(&style)
+            } else {
+                stylo_taffy::convert::containing_block_claims(&style)
+            };
+            if claims.for_position(position) {
+                return (node.is_split_inline() && node.layout_parent.get() == Some(parent)).then_some(id);
+            }
+        }
+        current = node.parent;
+    }
+    None
 }
 
 impl LayoutPassState<'_> {
@@ -3882,11 +4159,12 @@ impl LayoutPassState<'_> {
             height: parent_layout.size.height - parent_layout.border.top - parent_layout.border.bottom
                 - parent_layout.padding.top - parent_layout.padding.bottom,
         };
+        let parent_wm = self.nodes[parent].layout_data().writing_mode;
         let parent_rtl = self.nodes[parent]
             .primary_styles()
             .is_some_and(|style| style.clone_direction() == style::computed_values::direction::T::Rtl);
         let relative = if style.clone_position() == style::computed_values::position::T::Relative {
-            crate::layout::inline::relative::relative_offset(&style, cb_size, parent_rtl)
+            crate::layout::inline::relative::relative_offset_in_wm(&style, cb_size, parent_wm, parent_rtl)
         } else {
             taffy::Point::ZERO
         };
@@ -3919,14 +4197,15 @@ impl LayoutPassState<'_> {
             let (top, bottom) = (metrics.block_min_coord / scale, metrics.block_max_coord / scale);
             Some((origin.0 + x, origin.1 + top, origin.0 + x, origin.1 + bottom, false))
         };
+        let empty_x = if parent_rtl { own_x + own.size.width } else { own_x };
         let head = at
             .checked_sub(1)
             .and_then(|before| piece(children[before], true))
-            .unwrap_or((own_x, own_y, own_x, own_y, false));
+            .unwrap_or((empty_x, own_y, empty_x, own_y, false));
         let tail = children
             .get(at + 1)
             .and_then(|&after| piece(after, false))
-            .unwrap_or((own_x, own_y + own.size.height, own_x, own_y + own.size.height, false));
+            .unwrap_or((empty_x, own_y + own.size.height, empty_x, own_y + own.size.height, false));
         // The start edge and the top of the first fragment, the end edge and the bottom of the last
         // (CSS 2.1 § 10.1 4.1: left/top of the first box, right/bottom of the last, in `ltr`); the
         // tail's line can start left of the head's (WPT `position-absolute-in-inline-007b`).

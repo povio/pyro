@@ -116,7 +116,7 @@ fn path_els_bit_eq(a: &[PathEl], b: &[PathEl]) -> bool {
 
 /// pyro: invokes `f` with the device-space (or translated cached) path and transform for `path`
 /// without cloning `path` for straight-line paths or cloning cached flattened paths on `FLAT_CACHE` hits.
-fn with_device_path<R>(
+pub(crate) fn with_device_path<R>(
     path: &BezPath,
     transform: Affine,
     bounds: Rect,
@@ -562,7 +562,7 @@ pub(crate) enum Pushed {
 
 impl VelloCpuScenePainter {
     /// pyro: the raster's bounds, device px.
-    fn raster_bounds(&self) -> Rect {
+    pub(crate) fn raster_bounds(&self) -> Rect {
         Rect::new(0.0, 0.0, f64::from(self.render_ctx.width()), f64::from(self.render_ctx.height()))
     }
 }
@@ -697,12 +697,25 @@ impl PaintScene for VelloCpuScenePainter {
             x: glyph.x,
             y: glyph.y,
         });
-        let transform = match self.text_aliasing_threshold {
+        let threshold = match self.text_aliasing_threshold {
+            Some(t) => {
+                // Keep sub-3px aliased text (e.g. WPT infrastructure/assumptions/min-font-size.html:
+                // 1px vs 2px) distinguishable: 1px glyph coverage peaks below 64/255 while 2px clears it.
+                let coeffs = (transform * glyph_transform.unwrap_or_default()).as_coeffs();
+                let px_size = font_size * coeffs[2].hypot(coeffs[3]) as f32;
+                if px_size < 3.0 {
+                    Some(t.min(64))
+                } else {
+                    Some(t)
+                }
+            }
+            None => None,
+        };
+        let transform = match threshold {
             Some(_) => Affine::translate((1.0 / 512.0, 1.0 / 512.0)) * transform,
             None => transform,
         };
-        self.render_ctx
-            .set_aliasing_threshold(self.text_aliasing_threshold);
+        self.render_ctx.set_aliasing_threshold(threshold);
         self.render_ctx.set_transform(transform);
         let paint = self.convert_paint(paint.into());
         self.render_ctx.set_paint(paint);

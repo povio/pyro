@@ -362,8 +362,17 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                     crate::values::computed::Appearance::Listbox | crate::values::computed::Appearance::Menulist
                 );
             if !parent_is_base_select {
+                use crate::values::specified::box_::{DisplayInside, DisplayOutside};
                 let parent_display = *parent_box.get_display();
-                blockify_if!(parent_display.is_item_container());
+                // pyro: MathML Core § 2.1: HTML children of a MathML layout box (`display: math`,
+                // represented in the UA sheet by inline-flow MathML elements) are blockified, as
+                // Chromium's `LayoutNG` MathML box does (`first-line-first-letter-pseudo-elements-004`).
+                let in_math_layout = element.is_some_and(|e| {
+                    !e.is_mathml_element()
+                        && e.traversal_parent().is_some_and(|p| p.is_mathml_element())
+                }) && parent_display.outside() == DisplayOutside::Inline
+                    && parent_display.inside() == DisplayInside::Flow;
+                blockify_if!(parent_display.is_item_container() || parent_display.is_pyro_math() || in_math_layout);
             }
         }
 
@@ -412,6 +421,11 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             .get_parent_box()
             .get_display()
             .is_item_container()
+            || self
+                .style
+                .get_parent_box()
+                .get_display()
+                .is_pyro_math()
             || self
                 .style
                 .get_parent_flags()
@@ -897,7 +911,9 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         // This is actually not part of the spec. It is currently unspecified
         // how border and padding should be handled for ruby level container,
         // and suppressing them here make it easier for layout to handle.
-        if self_display.is_ruby_level_container() {
+        // pyro: a rendered `<legend>` inside `<fieldset>` is blockified at layout time (HTML § 15.3.13)
+        // and must preserve its border/padding (WPT `legend-display-rendering`).
+        if self_display.is_ruby_level_container() && !element.is_some_and(|e| e.is_rendered_legend()) {
             self.style.reset_border_struct();
             self.style.reset_padding_struct();
         }
@@ -1210,20 +1226,9 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         .min(3. * em)
         .max(min_px);
-        let min_w_bound = 6. * em;
-        let max_w_bound = 3. * min_w_bound;
-        let min_w = line(&position.min_width, 0.).max(min_w_bound).min(max_w_bound);
-        let max_w = match &position.max_width {
-            GenericMaxSize::LengthPercentage(lp) => lp.0.to_length().map_or(max_w_bound, |l| l.px()),
-            _ => max_w_bound,
-        }
-        .min(max_w_bound)
-        .max(min_w);
         let pos = self.style.mutate_position();
         pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(min_px))));
         pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(max_px))));
-        pos.set_min_width(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_w)))));
-        pos.set_max_width(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(max_w)))));
         // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
         let border = self.style.get_border();
         let bw = [

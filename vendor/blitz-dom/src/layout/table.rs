@@ -1806,6 +1806,8 @@ struct ColumnCursor {
     col: u16,
     /// The total number of columns seen so far
     num_columns: u16,
+    /// The rightmost column index + 1 where any cell actually starts (before `colspan`).
+    origin_columns: u16,
     /// For each column, the number of further rows it is occupied by a rowspan cell
     rowspans: Vec<u16>,
 }
@@ -1835,6 +1837,7 @@ impl ColumnCursor {
     }
 
     fn place(&mut self, colspan: u16, rowspan: u16) {
+        let origin_end = self.col.saturating_add(1).min(PLACEMENT_LINE_LIMIT);
         let end = self.col.saturating_add(colspan).min(PLACEMENT_LINE_LIMIT).max(self.col);
         if self.rowspans.len() < end as usize {
             self.rowspans.resize(end as usize, 0);
@@ -1848,6 +1851,7 @@ impl ColumnCursor {
             *remaining = (*remaining).max(rowspan);
         }
         self.col = end;
+        self.origin_columns = self.origin_columns.max(origin_end);
         self.num_columns = self.num_columns.max(end);
     }
 }
@@ -2183,12 +2187,16 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     } else {
         style_helpers::auto()
     };
-    // Trailing `<col>` columns which contain no cells and have no definite width
-    // (i.e. would be zero-width) are dropped, so they don't add border-spacing.
-    // pyro: not those with a length width: they are columns of the grid whether or not a
-    // cell is in them (css-tables-3 § 3.1 "table grid"; Chrome 157: `<col style="width:50px">` x2 and
-    // one cell is 175px wide with `border-spacing: 25px`; WPT css-tables `html5-table-formatting-2`).
-    while column_sizes.len() > cursor.num_columns as usize
+    // Trailing `<col>` columns and trailing span-only empty columns beyond the last column where any
+    // cell originates (unless a `<col>` gives them a positive definite width) are dropped in
+    // separated-borders tables so they don't add phantom `border-spacing` (Chromium's `NGTable`;
+    // e.g. `<th colspan="6">` over a 4-column table).
+    let used_columns = if border_collapse == BorderCollapse::Collapse || cursor.origin_columns == 0 {
+        cursor.num_columns
+    } else {
+        cursor.origin_columns
+    };
+    while column_sizes.len() > used_columns as usize
         && cursor.num_columns > 0
         // (A collapsed-borders table keeps the old rule: the grid is no wider than its cells, which
         // the chrome.json-verified reftest `table_grid_size_col_colspan` shows for Chrome 157; Chrome
@@ -2205,7 +2213,16 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         column_sizes.pop();
         columns.pop();
     }
-    let num_columns = cursor.num_columns.max(column_sizes.len() as u16);
+    let num_columns = used_columns.max(column_sizes.len() as u16);
+    if num_columns < cursor.num_columns {
+        for cell in &mut cells {
+            let max_span = num_columns.saturating_sub(cell.column).max(1);
+            if cell.colspan > max_span {
+                cell.colspan = max_span;
+                cell.style.grid_column.end = style_helpers::span(max_span);
+            }
+        }
+    }
     column_sizes.resize(num_columns as usize, remaining_column);
     // pyro: the collapsed borders, resolved before the columns get their widths: in the fixed
     // table layout algorithm a first-row cell's `width` gives its column a border box with half
@@ -5065,6 +5082,12 @@ impl BaseDocument {
             sum.y += own.y;
         }
         offset
+    }
+
+    pub(crate) fn table_cell_relative_offset_of(&self, cell_id: NodeId) -> taffy::Point<f32> {
+        let parts = self.table_cell_parts(cell_id);
+        let row = parts.and_then(|p| p[1].map(|r| (r, p[0])));
+        table_cell_relative_offset(self, cell_id, row).unwrap_or(taffy::Point::ZERO)
     }
 
     /// pyro: the row group and row (`[group, row]`) of table cell `cell_id`, from its table's

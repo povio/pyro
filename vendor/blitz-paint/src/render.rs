@@ -57,6 +57,25 @@ use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
 use style::computed_values::isolation::T as Isolation;
 use taffy::Layout;
 
+/// pyro: when a column breaks early before a repeated table footer (`pre_footer_end > end`),
+/// flow boxes inside a cut child still clip to `end`, while out-of-flow descendants reaching
+/// `(end, pre_footer_end)` clip to `pre_footer_end`.
+#[derive(Clone)]
+pub(crate) struct EarlyBreakClip {
+    pub(crate) transform: Affine,
+    pub(crate) end_range: Rect,
+    pub(crate) ancestors: HashSet<NodeId>,
+    pub(crate) oofs: HashSet<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+enum EarlyBreakAction {
+    None,
+    EnterAncestor,
+    UnclipOof,
+    ClipFlow(Affine, Rect),
+}
+
 /// An opacity just below 1.0, used to force the renderer to allocate an isolated
 /// buffer for mask and text-clip isolation layers. Renderers (e.g. vello_cpu) may optimize
 /// layers with `Mix::Normal`/`Compose::SrcOver` and an opacity of exactly 1.0 into
@@ -224,7 +243,11 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// pyro: deferred post-fragmentation column clip `(container, start, end, unclipped_top)` for
     /// subtrees containing `position: relative` or CSS `transform` (CSS Break 3 § 5.4: relative
     /// offsets and transforms apply after fragmentation).
-    pub(crate) post_frag_clip: std::cell::Cell<Option<(NodeId, f32, f32, bool)>>,
+    pub(crate) post_frag_clip: RefCell<Vec<(NodeId, f32, f32, bool, f64)>>,
+    /// pyro: when a column breaks early before a repeated table footer (`pre_footer_end > end`),
+    /// flow boxes inside it still clip to `end`, while out-of-flow descendants reaching into
+    /// `(end, pre_footer_end)` clip to `pre_footer_end`.
+    pub(crate) early_break_clip: RefCell<Option<EarlyBreakClip>>,
     /// pyro: `box-decoration-break: clone` boxes whose cloned fragment background & border were
     /// already painted by `draw_clone_fragment` for the current column, so `draw_paint_child`
     /// does not overwrite them with the uncloned slice.
@@ -232,6 +255,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// pyro: while painting a continuation fragment of a `box-decoration-break: clone` fieldset,
     /// suppress the legend's border shift and border gap (the legend only appears in fragment 1).
     pub(crate) suppress_fieldset_legend: std::cell::Cell<bool>,
+    /// pyro: fieldset node id whose rendered legend (and positioned descendants inside it) are
+    /// painted outside the fieldset's anonymous content clip/scroll, so `draw_paint_child` skips
+    /// them inside `content_layer`.
+    pub(crate) skip_fieldset_legend: std::cell::Cell<Option<NodeId>>,
     /// pyro: while a multi-column container paints a spanner's row: the container, whose boxes
     /// that carry the spanner do not paint their own box there (the row is no part of them).
     pub(crate) spanner_row_container: std::cell::Cell<Option<NodeId>>,
@@ -243,7 +270,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) spanner_row_except: std::cell::Cell<Option<NodeId>>,
     /// pyro: a box hoisted out of a multi-column container (a stacking context painted by an
     /// ancestor) is being painted in one of the container's columns (`draw_paint_child`).
-    pub(crate) hoisted_in_column: std::cell::Cell<bool>,
+    pub(crate) hoisted_in_column: std::cell::Cell<Option<NodeId>>,
     /// pyro: while a multi-column inline root paints its lines in a column: the column's strip
     /// range (CSS px), for the positioned boxes left to their paint-tree entries.
     pub(crate) inline_column_range: std::cell::Cell<Option<(NodeId, f32, f32)>>,
@@ -426,13 +453,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             column_block_offset: std::cell::Cell::new(0.0),
             column_block_rounding_error: std::cell::Cell::new(0.0),
             column_range: std::cell::Cell::new(None),
-            post_frag_clip: std::cell::Cell::new(None),
+            post_frag_clip: RefCell::new(Vec::new()),
+            early_break_clip: RefCell::new(None),
             cloned_box_painted: RefCell::new(Vec::new()),
             suppress_fieldset_legend: std::cell::Cell::new(false),
+            skip_fieldset_legend: std::cell::Cell::new(None),
             spanner_row_container: std::cell::Cell::new(None),
             spanner_row_spanner: std::cell::Cell::new(None),
             spanner_row_except: std::cell::Cell::new(None),
-            hoisted_in_column: std::cell::Cell::new(false),
+            hoisted_in_column: std::cell::Cell::new(None),
             inline_column_range: std::cell::Cell::new(None),
             transform_column_range: std::cell::Cell::new(None),
             paint_clip: std::cell::Cell::new(Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)),
@@ -454,6 +483,32 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             custom_widget_scenes,
             is_vtt_overlay: false,
             root_svg_viewport: None,
+        }
+    }
+
+    fn early_break_own_clip(&self, node_id: NodeId) -> Option<(Affine, Rect)> {
+        let borrow = self.early_break_clip.borrow();
+        let eb = borrow.as_ref()?;
+        eb.ancestors.contains(&node_id).then_some((eb.transform, eb.end_range))
+    }
+
+    fn push_eb_clip(&self, clip: Option<(Affine, Rect)>, scene: &mut impl PaintScene) -> bool {
+        clip.is_some_and(|(t, r)| {
+            self.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, t, &r, None, None)
+        })
+    }
+
+    fn early_break_action(&self, child_id: NodeId) -> EarlyBreakAction {
+        let borrow = self.early_break_clip.borrow();
+        let Some(eb) = borrow.as_ref() else {
+            return EarlyBreakAction::None;
+        };
+        if eb.oofs.contains(&child_id) {
+            EarlyBreakAction::UnclipOof
+        } else if eb.ancestors.contains(&child_id) {
+            EarlyBreakAction::EnterAncestor
+        } else {
+            EarlyBreakAction::ClipFlow(eb.transform, eb.end_range)
         }
     }
 
@@ -511,7 +566,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // pyro: classic scrollbars: the document is cut to the viewport's scrollport, the
         // viewport less its scrollbar gutters; the canvas background goes under the gutters.
-        let viewport_bars = self.dom.as_ref().viewport_scrollbars;
+        // An SVG subdocument painted into `root_svg_viewport` never draws viewport scrollbars.
+        let viewport_bars = if self.root_svg_viewport.is_some() {
+            Default::default()
+        } else {
+            self.dom.as_ref().viewport_scrollbars
+        };
         let scrollport = viewport_bars.any().then(|| {
             let port = viewport_bars.scrollport(self.width as f32 / self.scale as f32, self.height as f32 / self.scale as f32);
             port.scale_from_origin(self.scale) + Vec2::new(self.initial_x, self.initial_y)
@@ -558,6 +618,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if let Some(port) = scrollport {
             scene.pop_layer();
             self.paint_viewport_scrollbars(scene, port, viewport_bars, viewport_scroll);
+        }
+
+        if let Some((anchor_id, message)) = self.dom.validation_bubble() {
+            self.paint_validation_bubble(scene, anchor_id, message);
         }
 
         // Render debug overlay
@@ -941,33 +1005,24 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             Vec2::ZERO
         } else {
             // From the box's unrounded place, so that a box laid out at 10.5 (painted at 11) and
-            // held 9.5 further is painted at 20. In vertical writing modes `unrounded_layout` is
-            // still in the placer's logical axes, so use the physical `location` there.
-            let placer = if node.is_out_of_flow() {
-                node.containing_block()
-            } else {
-                node.layout_parent.get()
-            };
-            let vertical_placer = placer
-                .and_then(|id| self.dom.tree().get(id))
-                .is_some_and(|p| p.layout_data().writing_mode.is_vertical());
-            let unrounded = if vertical_placer {
-                location
-            } else {
-                node.unrounded_layout().location
-            };
+            // held 9.5 further is painted at 20. (Physical, as `location` and `sticky` are.)
+            let unrounded = self.dom.physical_unrounded_layout(node.id).location;
             let snap = |offset: f64, unrounded: f32, rounded: f32| {
                 ((unrounded as f64 + offset) * self.scale).round() - rounded as f64 * self.scale
             };
             Vec2::new(snap(sticky.x, unrounded.x, location.x), snap(sticky.y, unrounded.y, location.y))
         };
+        let inline_dx = self
+            .fragment_inline_rect(node.id)
+            .filter(|_| !flex_items_shifted_for_parallel_floats(node))
+            .map_or(0.0, |(dx, _)| f64::from(dx) * self.scale);
         let css_transform = self
             .fragment_node_transform(node)
             .or_else(|| node.transform().as_deref().copied())
             .unwrap_or_default();
         parent
             * self.table_part_transform(node)
-            * Affine::translate(Vec2::new(location.x as f64, location.y as f64) * self.scale + sticky)
+            * Affine::translate(Vec2::new(location.x as f64 * self.scale + inline_dx, location.y as f64 * self.scale) + sticky)
             * css_transform
             * self.combined_text_compression(node)
     }
@@ -1024,6 +1079,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         start: f32,
         end: f32,
         unclipped_top: bool,
+        clip_block_offset: f64,
     ) -> Option<Rect> {
         const CLIP_EXTENT: f64 = 1e4;
         let tree = self.dom.tree();
@@ -1039,7 +1095,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             };
             return Some(Rect::new(x0, -CLIP_EXTENT, x1, CLIP_EXTENT));
         }
-        let sy = static_top_in_container(tree, container, id, false)?;
+        let sy = static_top_in_container(tree, container, id, false)?
+            + (self.column_block_offset.get() - clip_block_offset) as f32;
         let y0 = if unclipped_top || !start.is_finite() {
             -CLIP_EXTENT
         } else {
@@ -1463,6 +1520,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(Color::BLACK),
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -1595,10 +1653,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
             return;
         }
-        // pyro: HTML § 4.8.6: an `<embed>` element with neither `src` nor `type` represents
-        // nothing (WPT `embed-represent-nothing-01`, `embed-represent-nothing-02`).
+        // pyro: HTML § 4.8.6: an `<embed>` element with neither `src` nor `type` (and no loaded
+        // subdocument/image) represents nothing (WPT `embed-represent-nothing-01`, `-02`).
+        // The render snapshot strips `src` when the embed hosts a frame document, keeping
+        // `FRAME_ATTRIBUTE` / `SubDocument`.
         if node.local_name() == "embed"
-            && node.element_data().is_some_and(|el| el.name.ns == blitz_dom::ns!(html))
+            && node.element_data().is_some_and(|el| {
+                el.name.ns == blitz_dom::ns!(html)
+                    && el.reserved_attr(blitz_dom::FRAME_ATTRIBUTE).is_none()
+                    && matches!(el.special_data, blitz_dom::node::SpecialElementData::None)
+            })
             && node.attr(local_name!("src")).is_none()
             && node.attr(local_name!("type")).is_none()
         {
@@ -1641,19 +1705,42 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         }
 
-        let should_clip = self.should_clip_node(node, &styles);
+        let mut should_clip = self.should_clip_node(node, &styles);
+        // pyro: an `overflow: clip` box inside a multi-column container has no fragment in
+        // earlier columns before its block start (`top >= col_end`), so its block clip does not
+        // cut an out-of-flow descendant reaching into those columns (CSS Break 3 § 5; WPT
+        // css-break `out-of-flow-in-multicolumn-114`, `-115`).
+        if should_clip
+            && let Some((mc_container, _col_start, col_end)) = self.transform_column_range.get()
+            && node.id != mc_container
+        {
+            let tree = self.dom.as_ref().tree();
+            let vertical = tree[mc_container].vertical_column_fragments().is_some();
+            let box_style = styles.get_box();
+            let block_clip = if vertical { box_style.overflow_x } else { box_style.overflow_y };
+            if matches!(block_clip, Overflow::Clip)
+                && let Some(top) = static_top_in_container(tree, mc_container, node.id, vertical)
+                && top >= col_end - 0.01
+            {
+                should_clip = false;
+            }
+        }
         let is_text_input = node
             .element_data()
             .and_then(|el| el.text_input_data())
             .is_some_and(|t| !t.is_multiline);
 
         // Apply padding/border offset to inline root
+        let mut node_layout = *node.final_layout();
+        if let Some((_, w)) = self.fragment_inline_rect(node_id) {
+            node_layout.size.width = w;
+        }
         let taffy::Layout {
             size,
             border,
             padding,
             ..
-        } = *node.final_layout();
+        } = node_layout;
         let box_size = Size::new(
             size.width as f64 * self.scale,
             size.height as f64 * self.scale,
@@ -1762,7 +1849,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     false,
                     node.vertical_column_fragments().map(|(_, rtl)| rtl),
                 ))
-            && self.post_frag_clip.get().is_none()
+            && self.post_frag_clip.borrow().is_empty()
         {
             return;
         }
@@ -1812,7 +1899,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // Apply CSS transform property (where transforms are 2d)
 
-        let mut cx = self.element_cx(node, *node.final_layout(), transform, custom_widget_scene);
+        let mut cx = self.element_cx(node, node_layout, transform, custom_widget_scene);
 
         // If this element clips its overflow it establishes a scrollport: narrow the clip
         // rectangle passed to descendants to the visible (clipped) region so that content
@@ -2021,9 +2108,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 if let Some(privacy) = self.privacy.as_ref() {
                     use anyrender::recording::RenderCommand;
                     let mut recorded = Scene::new();
-                    graph.push_images(&mut recorded, cx.transform * *space);
+                    let mut foreign: Vec<std::ops::Range<usize>> = Vec::new();
+                    let mut handler = |scene: &mut Scene, node: &anyrender_svg::usvg::Node| {
+                        self.handle_svg_error_recording(scene, node, &mut foreign);
+                    };
+                    graph.push_images_with(&mut recorded, cx.transform * *space, &mut handler);
                     let mut allowed = privacy.allowed.borrow_mut();
-                    for cmd in &recorded.commands {
+                    for (index, cmd) in recorded.commands.iter().enumerate() {
+                        if foreign.iter().any(|range| range.contains(&index)) {
+                            continue;
+                        }
                         match cmd {
                             RenderCommand::Fill(f) => {
                                 if let anyrender::Paint::Image(brush) = &f.brush {
@@ -2040,7 +2134,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                     scene.append_scene(recorded, Affine::IDENTITY);
                 } else {
-                    graph.push_images(scene, cx.transform * *space);
+                    graph.push_images_with(scene, cx.transform * *space, &mut |s, node| self.handle_svg_error(s, node));
                 }
             }
             scene.pop_layer();
@@ -2129,9 +2223,24 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 b.abs() > 1e-9 || c.abs() > 1e-9
             }) && self.has_blending_descendant(node)
         };
+        let will_change_translate = styles
+            .get_box()
+            .will_change
+            .bits
+            .contains(style::values::specified::box_::WillChangeBits::TRANSFORM)
+            && cx.frame.border_width != kurbo::Insets::ZERO
+            && node.transform().as_deref().is_some_and(|t| {
+                let [a, b, c, d, tx, ty] = t.as_coeffs();
+                a == 1.0
+                    && b == 0.0
+                    && c == 0.0
+                    && d == 1.0
+                    && (tx.fract().abs() > 1e-4 || ty.fract().abs() > 1e-4)
+            });
         let local_raster_pushed = self.composite_3d
-            && (node.flags.contains(blitz_dom::node::NodeFlags::FLATTENS_3D) || turned_blending())
-            && node.children.iter().any(|&child| self.dom.get_node(child).is_some_and(|child| child.is_element()))
+            && (((node.flags.contains(blitz_dom::node::NodeFlags::FLATTENS_3D) || turned_blending())
+                && node.children.iter().any(|&child| self.dom.get_node(child).is_some_and(|child| child.is_element())))
+                || will_change_translate)
             // pyro (lane H2): a plane drawn through a perspective is rasterized in its plane already.
             && !(self.three_d.depth.get() > 0 && node.plane_3d().is_some_and(|plane| plane.is_projective()));
         if local_raster_pushed {
@@ -2266,7 +2375,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
 
         let wrapper_clip = self.column_range.get().filter(|(container, _, _, _, _)| {
-            self.dom.get_node(*container).and_then(|node| node.columns_with_axes()).is_some_and(|(columns, _)| columns.run_wrappers.contains(&node.id))
+            let tree = self.dom.as_ref().tree();
+            let vertical_rtl = tree[*container].vertical_column_fragments().map(|(_, rtl)| rtl);
+            tree[*container]
+                .columns_with_axes()
+                .is_some_and(|(columns, _)| is_column_range_wrapper(tree, columns, node.id, vertical_rtl))
         });
         if let Some((_, _, _, transform, rect)) = wrapper_clip {
             scene.push_clip_layer(Fill::NonZero, transform, &rect);
@@ -2274,16 +2387,51 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // pyro: when `post_frag_clip` is deferred to a descendant with a relative offset or
         // transform, this ancestor's own box decorations (background, border, shadows) still
         // clip to the column strip in this ancestor's own space.
-        let post_frag_own_clip = self.post_frag_clip.get().and_then(|(container, start, end, unclipped_top)| {
-            self.post_frag_local_clip(container, node.id, start, end, unclipped_top)
-        });
-        if let Some(rect) = post_frag_own_clip {
-            scene.push_clip_layer(Fill::NonZero, cx.transform, &rect);
+        let post_frag_own_clips: Vec<Rect> = self
+            .post_frag_clip
+            .borrow()
+            .iter()
+            .filter_map(|&(container, start, end, unclipped_top, block_offset)| {
+                self.post_frag_local_clip(container, node.id, start, end, unclipped_top, block_offset)
+            })
+            .collect();
+        let is_root = self.root_element_id == Some(node.id);
+        let shared_own_bg = paints_own_box
+            && !is_root
+            && self.canvas_background != Some(node.id)
+            && cx.context.backgrounds
+            && should_clip
+            && handed.is_none()
+            && wrapper_clip.is_none()
+            && !is_text_input
+            && cx.background_inside_overflow(&own_clip);
+        let can_clip_own_bg_directly = !post_frag_own_clips.is_empty()
+            && paints_own_box
+            && !is_root
+            && self.canvas_background != Some(node.id)
+            && !shared_own_bg
+            && cx.context.backgrounds
+            && !cx.devtools.show_layout
+            && !node.data.is_element_with_tag_name(&local_name!("fieldset"))
+            && !matches!(&cx.element.special_data, blitz_dom::node::SpecialElementData::TableRoot(_))
+            && cx.context.dom.table_cell_positioned_parts(node.id).iter().all(Option::is_none);
+        let mut own_bg_drawn_directly = false;
+        if can_clip_own_bg_directly
+            && let Some(combined_clip) = post_frag_own_clips.iter().copied().reduce(|a, b| a.intersect(b))
+        {
+            own_bg_drawn_directly = cx.draw_plain_solid_background_clipped(scene, combined_clip);
         }
-        if paints_own_box {
+        let pushed_post_frag_own_clips = if own_bg_drawn_directly { 0 } else { post_frag_own_clips.len() };
+        if !own_bg_drawn_directly {
+            for rect in &post_frag_own_clips {
+                scene.push_clip_layer(Fill::NonZero, cx.transform, rect);
+            }
+        }
+        let own_eb_clip = self.early_break_own_clip(node.id);
+        let eb_own_1 = self.push_eb_clip(own_eb_clip, scene);
+        if paints_own_box && !own_bg_drawn_directly {
             // pyro: the root element paints the canvas background, under its own shadow, in
             // place of its background; the body whose background that is paints none.
-            let is_root = self.root_element_id == Some(node.id);
             if is_root
                 && cx.context.backgrounds
                 && let Some(source) = self.canvas_background
@@ -2313,8 +2461,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 if !shared_background { cx.draw_background(scene); }
             }
             cx.draw_inset_box_shadow(scene);
+        } else if shared_own_bg {
+            shared_background = true;
         }
-        if cx.context.backgrounds && !hidden {
+        if cx.context.backgrounds && !hidden && !own_bg_drawn_directly {
             cx.draw_table_row_backgrounds(scene);
         }
         // pyro: a collapsed table whose cells hold half of the borders around them draws the
@@ -2325,16 +2475,48 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let borders_in_phases = cx.table_borders_in_phases();
         let borders_after_cells = !borders_in_phases && matches!(&cx.element.special_data,
             blitz_dom::node::SpecialElementData::TableRoot(table) if table.collapsed_edges.is_some());
-        if !borders_after_cells && !borders_in_phases && !hidden {
+        if !borders_after_cells && !borders_in_phases && !hidden && !own_bg_drawn_directly {
             cx.draw_table_borders(scene);
         }
-        if paints_own_box {
+        if paints_own_box && !own_bg_drawn_directly {
             cx.draw_border(scene);
         }
-        if !hidden {
+        if !hidden && !own_bg_drawn_directly {
             cx.stroke_devtools(scene);
         }
-        if post_frag_own_clip.is_some() { scene.pop_layer(); }
+        self.layer_manager.maybe_pop_layer(scene, eb_own_1);
+        let (legend_pre, legend_post) = if !own_bg_drawn_directly
+            && node.data.is_element_with_tag_name(&local_name!("fieldset"))
+            && (should_clip || *node.scroll_offset() != blitz_dom::Point::ZERO)
+            && self.dom.fieldset_rendered_legend(node.id).is_some()
+        {
+            let mut pre = Vec::new();
+            let mut post = Vec::new();
+            let tree = self.dom.tree();
+            if let Some(children) = &*node.paint_children.borrow() {
+                for &cid in children {
+                    if self.is_in_fieldset_rendered_legend(node.id, cid)
+                        && !cx.skips_positioned(cid)
+                        && !cx.multicol_skips(cid)
+                        && !self.dom.is_in_top_layer(cid)
+                    {
+                        if cx.paint_level(&tree[cid]) == 0 {
+                            pre.push(cid);
+                        } else {
+                            post.push(cid);
+                        }
+                    }
+                }
+            }
+            (pre, post)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_external_legend = !legend_pre.is_empty() || !legend_post.is_empty();
+        for &cid in &legend_pre {
+            cx.draw_paint_child(scene, cid, cx.transform, clip_rect);
+        }
+        for _ in 0..pushed_post_frag_own_clips { scene.pop_layer(); }
         if wrapper_clip.is_some() { scene.pop_layer(); }
         if handed.is_some() {
             scene.pop_layer();
@@ -2411,6 +2593,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
             None,
         );
+        let outer_skip_legend = self
+            .skip_fieldset_legend
+            .replace(has_external_legend.then_some(node.id));
         // pyro: a clipping box (`overflow: clip`) of a container's run of columns, painted whole in
         // each column it is in, clips its content to that column's range too: what lies above
         // the column's start belongs to the box's earlier fragment and is not shown (css-break-3
@@ -2420,6 +2605,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if let Some((_, _, _, transform, rect)) = wrapper_content_clip {
             scene.push_clip_layer(Fill::NonZero, transform, &rect);
         }
+        let eb_own_2 = self.push_eb_clip(own_eb_clip, scene);
         if shared_background {
             if content_layer {
                 cx.draw_background_inside_overflow(scene, &own_clip);
@@ -2585,6 +2771,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.draw_gap_rules(scene, child_clip_rect);
                     }
                 }
+                self.layer_manager.maybe_pop_layer(scene, eb_own_2);
                 if !cx.draw_columns(scene, content_position, child_clip_rect) {
                     // pyro: floats among the paint children: in the phases of CSS 2.1 Appendix E.
                     // pyro: and so are in-flow boxes that overlap (`FLOW_BOXES_OVERLAP`).
@@ -2611,16 +2798,32 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                     // pyro: HTML-in-Canvas: a canvas with content=drawable whose children are all
                     // inline is an inline root; that content is laid out, not painted in place.
-                    if !hidden && !drawable_canvas {
-                        cx.draw_inline_backplate(scene, content_position);
-                        cx.draw_marker(scene, content_position);
-                    }
                     if !drawable_canvas {
+                        for rect in &post_frag_own_clips {
+                            scene.push_clip_layer(Fill::NonZero, unscrolled_transform, rect);
+                        }
+                        let eb_inline_pushed = self.push_eb_clip(own_eb_clip, scene);
+                        if !hidden {
+                            cx.draw_inline_backplate(scene, content_position);
+                            cx.draw_marker(scene, content_position);
+                        }
                         cx.draw_inline_layout(scene, content_position);
+                        self.layer_manager.maybe_pop_layer(scene, eb_inline_pushed);
+                        for _ in &post_frag_own_clips {
+                            scene.pop_layer();
+                        }
                         cx.draw_children_above(scene, cx.transform, child_clip_rect);
                     }
                     if !cx.has_positioned_level_children() && !drawable_canvas {
+                        for rect in &post_frag_own_clips {
+                            scene.push_clip_layer(Fill::NonZero, unscrolled_transform, rect);
+                        }
+                        let eb_over = self.push_eb_clip(own_eb_clip, scene);
                         cx.draw_inline_boxes_over_atomics(scene, content_position);
+                        self.layer_manager.maybe_pop_layer(scene, eb_over);
+                        for _ in &post_frag_own_clips {
+                            scene.pop_layer();
+                        }
                     }
                 }
         }
@@ -2632,6 +2835,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene.pop_layer();
         }
         self.layer_manager.maybe_pop_layer(scene, content_layer);
+        self.skip_fieldset_legend.set(outer_skip_legend);
         self.clip_escapes_of.set(outer_escapes);
         self.positioned_after_outline_of.set(outer_defers);
         self.neg_z_outside_clip_of.set(outer_neg);
@@ -2640,10 +2844,34 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if let Some(outer) = outer_handed_clips {
             *self.handed_clips.borrow_mut() = outer;
         }
+        if !legend_post.is_empty() {
+            if let Some((_, device_clip)) = &handed {
+                let pushed = self.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    BlendMode::default(),
+                    1.0,
+                    Affine::IDENTITY,
+                    device_clip,
+                    None,
+                    None,
+                );
+                for &cid in &legend_post {
+                    cx.draw_paint_child(scene, cid, cx.transform, clip_rect);
+                }
+                self.layer_manager.maybe_pop_layer(scene, pushed);
+            } else {
+                for &cid in &legend_post {
+                    cx.draw_paint_child(scene, cid, cx.transform, clip_rect);
+                }
+            }
+        }
         // pyro: the borders of a collapsed table with positioned parts, after its last positioned
         // cell (`table_borders_deferred`).
+        let eb_post = self.push_eb_clip(own_eb_clip, scene);
         cx.draw_deferred_table_borders(scene);
         if hidden {
+            self.layer_manager.maybe_pop_layer(scene, eb_post);
             self.escape_owner.set(outer_escape_owner);
             return;
         }
@@ -2664,6 +2892,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // in a phase of its own after the foreground): one with a negative
         // `outline-offset` lies inside the box, over its background.
         cx.draw_outline(scene);
+        self.layer_manager.maybe_pop_layer(scene, eb_post);
         if defers {
             let transform = self.scrolled_transform(node, cx.transform);
             cx.draw_positioned_after_outline(scene, transform, should_clip, clip, clip_rect, child_clip_rect);
@@ -2822,6 +3051,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             // brushes emitted by `graph.push_layer` as allowed so `subtree_may_taint` does not
             // falsely taint the canvas.
             let mut filtered = Scene::new();
+            let mut foreign: Vec<std::ops::Range<usize>> = Vec::new();
             for step in steps.iter().rev() {
                 match step {
                     FilterStep::Chain(filter) => filtered.push_layer(
@@ -2833,13 +3063,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(filter.clone()),
                         None,
                     ),
-                    FilterStep::Graph(graph) => graph.push_layer(&mut filtered, transform * user),
+                    FilterStep::Graph(graph) => graph.push_layer_with(
+                        &mut filtered,
+                        transform * user,
+                        &mut |scene, node| self.handle_svg_error_recording(scene, node, &mut foreign),
+                    ),
                 }
             }
             {
                 use anyrender::recording::RenderCommand;
                 let mut allowed = privacy.allowed.borrow_mut();
-                for cmd in &filtered.commands {
+                for (index, cmd) in filtered.commands.iter().enumerate() {
+                    if foreign.iter().any(|range| range.contains(&index)) {
+                        continue;
+                    }
                     let paint = match cmd {
                         RenderCommand::Fill(f) => Some(&f.brush),
                         RenderCommand::Stroke(s) => Some(&s.brush),
@@ -2868,7 +3105,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(filter.clone()),
                         None,
                     ),
-                    FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
+                    FilterStep::Graph(graph) => graph.push_layer_with(scene, transform * user, &mut |s, node| self.handle_svg_error(s, node)),
                 }
             }
             scene.append_scene(group, Affine::IDENTITY);
@@ -2877,6 +3114,245 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             }
         }
         self.layer_manager.maybe_pop_layer(scene, pushed);
+    }
+
+    /// pyro: minimal Chrome-like constraint validation bubble anchored to `anchor_id`.
+    fn paint_validation_bubble(&self, scene: &mut impl PaintScene, anchor_id: NodeId, message: &str) {
+        let tree = self.dom.as_ref().tree();
+        let Some(mut node) = tree.get(anchor_id) else { return };
+        let scale = self.scale;
+        let (ax, ay, aw, ah) = if let Some(mut rects) = self.dom.as_ref().inline_fragment_rects(anchor_id)
+            && let Some(r) = rects.next()
+        {
+            (r.x * scale + self.initial_x, r.y * scale + self.initial_y, r.width * scale, r.height * scale)
+        } else {
+            let layout = *node.final_layout();
+            let mut abs_x = layout.location.x;
+            let mut abs_y = layout.location.y;
+            let mut fixed_to_viewport = false;
+            while let Some(parent_id) = node.containing_block() {
+                let child_is_fixed = node.taffy_position() == taffy::Position::Fixed;
+                node = &tree[parent_id];
+                fixed_to_viewport = child_is_fixed && node.is_root_element();
+                abs_x += node.final_layout().location.x;
+                abs_y += node.final_layout().location.y;
+                if !fixed_to_viewport {
+                    abs_x -= node.scroll_offset().x as f32;
+                    abs_y -= node.scroll_offset().y as f32;
+                }
+            }
+            if !fixed_to_viewport {
+                let vs = self.dom.as_ref().viewport_scroll();
+                abs_x -= vs.x as f32;
+                abs_y -= vs.y as f32;
+            }
+            (
+                f64::from(abs_x) * scale + self.initial_x,
+                f64::from(abs_y) * scale + self.initial_y,
+                f64::from(layout.size.width) * scale,
+                f64::from(layout.size.height) * scale,
+            )
+        };
+        let char_w = 7.0 * scale;
+        let msg_w = (message.chars().count().clamp(8, 36) as f64) * char_w;
+        let bw = (msg_w + 34.0 * scale).max(96.0 * scale);
+        let bh = 28.0 * scale;
+        let caret = 6.0 * scale;
+        let bx = (ax + (aw.min(24.0 * scale)) * 0.5).max(self.initial_x + 4.0 * scale);
+        let max_y = self.initial_y + f64::from(self.height) - bh - 4.0 * scale;
+        let by = if ay + ah + caret + bh <= self.initial_y + f64::from(self.height) {
+            ay + ah + caret
+        } else {
+            (ay - caret - bh).max(self.initial_y + 4.0 * scale).min(max_y)
+        };
+        let card = kurbo::RoundedRect::new(bx, by, bx + bw, by + bh, 4.0 * scale);
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &card,
+        );
+        scene.stroke(
+            &Stroke::new(1.0 * scale),
+            Affine::IDENTITY,
+            Color::from_rgba8(118, 118, 118, 255),
+            None,
+            &card,
+        );
+        // Pointer triangle toward the anchor control.
+        let mut tip = kurbo::BezPath::new();
+        let tx = (bx + 12.0 * scale).min(bx + bw - 8.0 * scale);
+        if by >= ay + ah {
+            tip.move_to((tx - 5.0 * scale, by));
+            tip.line_to((tx, by - caret));
+            tip.line_to((tx + 5.0 * scale, by));
+        } else {
+            tip.move_to((tx - 5.0 * scale, by + bh));
+            tip.line_to((tx, by + bh + caret));
+            tip.line_to((tx + 5.0 * scale, by + bh));
+        }
+        tip.close_path();
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &tip,
+        );
+        // Amber warning badge (`[!]`): rounded badge + exclamation mark.
+        let badge = kurbo::RoundedRect::new(
+            bx + 8.0 * scale,
+            by + 6.0 * scale,
+            bx + 24.0 * scale,
+            by + 22.0 * scale,
+            2.5 * scale,
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(245, 166, 35, 255),
+            None,
+            &badge,
+        );
+        let mark_bar = Rect::new(bx + 15.0 * scale, by + 9.0 * scale, bx + 17.0 * scale, by + 16.0 * scale);
+        let mark_dot = Rect::new(bx + 15.0 * scale, by + 17.5 * scale, bx + 17.0 * scale, by + 19.5 * scale);
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &mark_bar,
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 255),
+            None,
+            &mark_dot,
+        );
+        let text_bar = Rect::new(
+            bx + 30.0 * scale,
+            by + 11.0 * scale,
+            bx + bw - 8.0 * scale,
+            by + 17.0 * scale,
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(48, 48, 48, 255),
+            None,
+            &text_bar,
+        );
+    }
+
+    /// pyro: the content of an inline `<svg>`'s `<foreignObject>` (a root laid out in a box of
+    /// its size, `BaseDocument::svg_foreign_objects`), in the place usvg draws its stand-in
+    /// image: its box `0..size` mapped onto the image's `0..fo.size`. usvg applied the element's
+    /// own transform, clip path, mask, filter and opacity to the image; its box is cut at its
+    /// edges unless its `overflow` is visible (the UA sheet's is hidden, as Chromium's).
+    #[cfg(feature = "svg")]
+    fn handle_svg_error<S: PaintScene>(&self, scene: &mut S, node: &anyrender_svg::usvg::Node) {
+        match anyrender_svg::foreign_object() {
+            Some(fo) => self.draw_foreign_object(scene, fo),
+            None => anyrender_svg::draw_error_box(scene, node),
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    fn handle_svg_error_recording(
+        &self,
+        scene: &mut Scene,
+        node: &anyrender_svg::usvg::Node,
+        foreign: &mut Vec<std::ops::Range<usize>>,
+    ) {
+        match anyrender_svg::foreign_object() {
+            Some(fo) => {
+                let start = scene.commands.len();
+                self.draw_foreign_object(scene, fo);
+                foreign.push(start..scene.commands.len());
+            }
+            None => anyrender_svg::draw_error_box(scene, node),
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    fn draw_foreign_object<S: PaintScene>(&self, scene: &mut S, fo: anyrender_svg::ForeignObject) {
+        let id = NodeId::from_u64(fo.id);
+        let Some(node) = self.dom.get_node(id) else { return };
+        let valid_fo = node.flags.is_in_document()
+            && node.element_data().is_some_and(|d| {
+                d.name.ns == blitz_dom::ns!(svg) && d.name.local == local_name!("foreignObject")
+            })
+            && node.layout_parent.get().and_then(|p| self.dom.get_node(p)).is_some_and(|p| {
+                p.flags.is_in_document()
+                    && p.element_data()
+                        .is_some_and(|d| d.name.ns == blitz_dom::ns!(svg) && d.name.local == local_name!("svg"))
+            });
+        if !valid_fo {
+            return;
+        }
+        let Some(style) = node.primary_styles() else { return };
+        let layout = *node.final_layout();
+        let (width, height) = (f64::from(layout.size.width), f64::from(layout.size.height));
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let scale = self.scale;
+        let transform = fo.transform * Affine::scale_non_uniform(fo.size.0 / (width * scale), fo.size.1 / (height * scale));
+        let cx = self.element_cx(node, layout, transform, None);
+        let overflow = style.get_box();
+        let clips = overflow.overflow_x != style::values::computed::Overflow::Visible
+            || overflow.overflow_y != style::values::computed::Overflow::Visible;
+        drop(style);
+        let clip_rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+        let pb = (layout.padding + layout.border).map(f64::from);
+        let content_position = Point { x: pb.left * scale, y: pb.top * scale };
+        // pyro: its `backdrop-filter`, over its box (the capture and the draw markers
+        // `render_element` pushes; anyrender_vello_cpu `backdrop`): WPT filter-effects
+        // `backdrop-filter-svg-foreignObject`.
+        let backdrop = convert_filters(
+            &cx.style.get_effects().backdrop_filter.0,
+            scale,
+            &cx.style.clone_color(),
+            self.dom,
+        )
+        .map(Arc::new);
+        if let Some(backdrop) = backdrop {
+            let border_box = Rect::new(0.0, 0.0, width * scale, height * scale).to_path(0.1);
+            scene.push_layer(Fill::NonZero, BlendMode::default(), 0.0, transform, &border_box, None, Some(backdrop.clone()));
+            scene.pop_layer();
+            scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &border_box, None, Some(backdrop));
+            scene.pop_layer();
+        }
+        // pyro: SVG 2 / Compositing 2: `<foreignObject>` establishes a stacking context (isolated
+        // compositing group), so descendants with `mix-blend-mode` do not blend with content outside it.
+        let layer_clip = if clips {
+            Rect::new(0.0, 0.0, width * scale, height * scale)
+        } else {
+            Rect::new(-1e6, -1e6, 1e6, 1e6)
+        };
+        scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &layer_clip, None, None);
+        if cx.style.get_inherited_box().visibility == StyloVisibility::Visible {
+            cx.draw_background(scene);
+            cx.draw_border(scene);
+        }
+        if node.flags.intersects(
+            blitz_dom::node::NodeFlags::HAS_FLOAT_PAINT_CHILDREN | blitz_dom::node::NodeFlags::FLOW_BOXES_OVERLAP,
+        ) {
+            cx.draw_children_in_phases(scene, transform, clip_rect, content_position);
+        } else {
+            cx.draw_neg_z_children(scene, transform, clip_rect);
+            cx.draw_inline_layout(scene, content_position);
+            cx.draw_children_above(scene, transform, clip_rect);
+            if !cx.has_positioned_level_children() {
+                cx.draw_inline_boxes_over_atomics(scene, content_position);
+            }
+        }
+        scene.pop_layer();
+        #[cfg(feature = "scrollbars")]
+        cx.draw_scrollbars(scene);
+        cx.draw_classic_scrollbars(scene);
     }
 
     /// pyro: whether a box in `node`'s subtree (`node` left out) has a `mix-blend-mode` other than
@@ -3003,8 +3479,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// out-of-flow boxes it keeps not (they are placed in the columns themselves: WPT css-break
     /// `out-of-flow-in-multicolumn-089`).
     fn draw_inline_pass_entry_in<S: PaintScene>(&self, scene: &mut S, span_id: NodeId, root_id: NodeId, transform: Affine, pos: Point, column: Option<Rect>) {
+        let shifted_column = column.map(|range| {
+            let (rel_dx, rel_dy) = self.dom.inline_span_relative_offset(span_id, root_id);
+            Rect::new(
+                range.x0 + rel_dx as f64 * self.scale,
+                range.y0 + rel_dy as f64 * self.scale,
+                range.x1 + rel_dx as f64 * self.scale,
+                range.y1 + rel_dy as f64 * self.scale,
+            )
+        });
         let push_column = |scene: &mut _| {
-            column.map(|range| self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &range, None, None))
+            shifted_column.map(|range| self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &range, None, None))
         };
         let pop_column = |scene: &mut _, pushed: Option<_>| {
             if let Some(pushed) = pushed {
@@ -3066,16 +3551,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             pop_column(scene, pushed);
             if line_filter != Some(false) && !owned.is_empty() {
                 let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-                let (rel_dx, rel_dy) = self.dom.inline_span_relative_offset(span_id, root_id);
-                let pushed = column.map(|range| {
-                    let shifted = Rect::new(
-                        range.x0 + rel_dx as f64 * self.scale,
-                        range.y0 + rel_dy as f64 * self.scale,
-                        range.x1 + rel_dx as f64 * self.scale,
-                        range.y1 + rel_dy as f64 * self.scale,
-                    );
-                    self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &shifted, None, None)
-                });
+                let pushed = push_column(scene);
                 cx.with_inline_clip_path(scene, span_id, |scene| {
                     cx.draw_hoisted_children(scene, owned.iter(), transform, everything);
                 });
@@ -3156,32 +3632,86 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .then_some(span)
     }
 
-    /// pyro: how far below a fieldset's border box top its block-start border is drawn: centred on
-    /// its rendered legend's border box, clamped to `[0, extra]` where `extra` is how far the
-    /// legend's margin box extends past the border (HTML § 15.3.13).
-    fn fieldset_border_shift(&self, fieldset: NodeId, layout: &Layout) -> Option<f32> {
+    /// pyro: block-start physical side, border shift, and extra anonymous-content inset past the
+    /// block-start border for a fieldset's rendered legend (HTML § 15.3.13; Chromium).
+    pub(crate) fn fieldset_legend_metrics(
+        &self,
+        fieldset: NodeId,
+        layout: &Layout,
+        wm: style::logical_geometry::WritingMode,
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32, f32)> {
+        use style::logical_geometry::PhysicalSide;
+        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
+        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
+        let side = wm.block_start_physical_side();
+        let (outer, border_start, ideal) = match side {
+            PhysicalSide::Top | PhysicalSide::Bottom => {
+                let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
+                let ideal = legend.location.y + (legend.size.height - layout.border.top) / 2.0;
+                (outer, layout.border.top, ideal)
+            }
+            PhysicalSide::Left => {
+                let outer = legend.size.width + legend.margin.left + legend.margin.right;
+                let ideal = legend.location.x + (legend.size.width - layout.border.left) / 2.0;
+                (outer, layout.border.left, ideal)
+            }
+            PhysicalSide::Right => {
+                let outer = legend.size.width + legend.margin.left + legend.margin.right;
+                let ideal = (layout.size.width - (legend.location.x + legend.size.width))
+                    + (legend.size.width - layout.border.right) / 2.0;
+                (outer, layout.border.right, ideal)
+            }
+        };
+        let extra = (outer - border_start).max(0.0);
+        let shift = ideal.clamp(0.0, extra).round();
+        Some((side, shift, extra))
+    }
+
+    /// pyro: how far inward from a fieldset's block-start edge its border is drawn: centred on its
+    /// rendered legend's border box, clamped to `[0, extra]` (HTML § 15.3.13).
+    fn fieldset_border_shift(
+        &self,
+        fieldset: NodeId,
+        layout: &Layout,
+        wm: style::logical_geometry::WritingMode,
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32)> {
         if self.suppress_fieldset_legend.get() {
             return None;
         }
-        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
-        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
-        let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
-        let extra = (outer - layout.border.top).max(0.0);
-        let ideal = legend.location.y + (legend.size.height - layout.border.top) / 2.0;
-        Some(ideal.clamp(0.0, extra).round())
+        let (side, shift, _) = self.fieldset_legend_metrics(fieldset, layout, wm)?;
+        Some((side, shift))
     }
 
-    /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),
-    /// which the fieldset's overflow clip does not cut.
-    pub(crate) fn fieldset_legend_rect(&self, fieldset: NodeId) -> Option<kurbo::Rect> {
-        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
-        let layout = self.dom.as_ref().get_node(legend)?.final_layout();
-        Some(kurbo::Rect::new(
-            layout.location.x as f64,
-            layout.location.y as f64,
-            (layout.location.x + layout.size.width) as f64,
-            (layout.location.y + layout.size.height) as f64,
-        ))
+    /// pyro: how far a fieldset's rendered legend pushes its anonymous content box inward past its
+    /// block-start border (HTML § 15.3.13).
+    pub(crate) fn fieldset_content_extra(
+        &self,
+        fieldset: NodeId,
+        layout: &Layout,
+        wm: style::logical_geometry::WritingMode,
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32)> {
+        let (side, _, extra) = self.fieldset_legend_metrics(fieldset, layout, wm)?;
+        (extra > 0.0).then_some((side, extra))
+    }
+
+    /// pyro: whether `target` is `fieldset`'s rendered legend or a descendant inside it (by layout
+    /// parent), so `fieldset`'s overflow clip leaves it unclipped.
+    pub(crate) fn is_in_fieldset_rendered_legend(&self, fieldset: NodeId, target: NodeId) -> bool {
+        let Some(legend_id) = self.dom.as_ref().fieldset_rendered_legend(fieldset) else {
+            return false;
+        };
+        let tree = self.dom.as_ref().tree();
+        let mut cur = Some(target);
+        while let Some(id) = cur {
+            if id == legend_id {
+                return true;
+            }
+            if id == fieldset {
+                return false;
+            }
+            cur = tree.get(id).and_then(|n| n.layout_parent.get());
+        }
+        false
     }
 
     /// pyro: the part of a fieldset's block-start border its rendered legend leaves out, its
@@ -3204,6 +3734,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// Returns `(origin, exact_x, painted_left, direct_child_width)` when `node` paints inside a
     /// horizontal multi-column pass with fractional column widths (`column_inline_origin`),
     /// provided its containing-block chain stays inside `container`.
+    /// pyro: per-fragment `(dx, width)` inline override when a fragmented auto-width BFC's
+    /// inline slot varies beside floats (`ColumnFragments::fragment_inline_rect`).
+    fn fragment_inline_rect(&self, node_id: NodeId) -> Option<(f32, f32)> {
+        let (container, start, end) = self.transform_column_range.get()?;
+        if node_id == container {
+            return None;
+        }
+        self.dom
+            .column_fragments(container)?
+            .fragment_inline_rect(node_id, start, end)
+    }
+
     pub(crate) fn column_inline_offsets(
         &self,
         node: &Node,
@@ -3222,7 +3764,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             match cur {
                 Some(p) if p == container => {
                     if !tree[prev].is_out_of_flow() {
-                        direct_child_width = Some(tree[prev].unrounded_layout().size.width);
+                        let l = tree[prev].unrounded_layout();
+                        direct_child_width = Some(l.location.x + l.size.width);
                     }
                     break;
                 }
@@ -3285,7 +3828,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 + layout.padding.top
                 + layout.padding.bottom;
         }
-        if let Some((origin, exact_x, painted_left, col_w)) =
+        let flex_parallel_shifted = flex_items_shifted_for_parallel_floats(node);
+        let inline_rect = self.fragment_inline_rect(node.id);
+        if let Some((dx, w)) = inline_rect {
+            layout.size.width = if let Some((origin, exact_x, painted_left, col_w)) =
+                self.column_inline_offsets(node, layout.location.x, scale)
+                && ((exact_x + dx + w) - col_w).abs() < 0.5
+            {
+                let right = f64::from(origin + exact_x + dx + w) * scale;
+                let left = painted_left + f64::from(dx) * scale;
+                ((right.round() - left) / scale).max(0.0) as f32
+            } else {
+                w
+            };
+        } else if let Some((origin, exact_x, painted_left, col_w)) =
             self.column_inline_offsets(node, layout.location.x, scale)
         {
             // Direct in-flow children of the multicol container, and descendants whose right edge
@@ -3341,14 +3897,30 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             },
             // pyro: a fieldset paints its box from its block-start border, which is centred on its
             // rendered legend when that is taller (HTML § 15.3.13, as Chromium).
-            _ => match self.fieldset_border_shift(node.id, &layout) {
-                Some(shift) if shift > 0.0 => {
+            _ => match self.fieldset_border_shift(node.id, &layout, style.writing_mode) {
+                Some((side, shift)) if shift > 0.0 => {
+                    use style::logical_geometry::PhysicalSide;
                     let mut shifted = layout;
-                    let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
-                    shifted.size.height = (layout.size.height - shift).max(min_h);
+                    let delta = match side {
+                        PhysicalSide::Top | PhysicalSide::Bottom => {
+                            let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
+                            shifted.size.height = (layout.size.height - shift).max(min_h);
+                            Vec2::new(0.0, shift as f64 * scale)
+                        }
+                        PhysicalSide::Left => {
+                            let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
+                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            Vec2::new(shift as f64 * scale, 0.0)
+                        }
+                        PhysicalSide::Right => {
+                            let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
+                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            Vec2::ZERO
+                        }
+                    };
                     let frame = create_css_rect(&style, &shifted, scale);
                     CssBox::new(
-                        frame.border_box + Vec2::new(0.0, shift as f64 * scale),
+                        frame.border_box + delta,
                         frame.border_width,
                         frame.padding_width,
                         frame.outline_width,
@@ -3366,6 +3938,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                 }
             },
+        };
+        let frame = match inline_rect.filter(|_| flex_parallel_shifted) {
+            Some((dx, _)) if dx.abs() > 0.0 => CssBox::new(
+                frame.border_box + Vec2::new(f64::from(dx) * scale, 0.0),
+                frame.border_width,
+                frame.padding_width,
+                frame.outline_width,
+                frame.border_radii,
+            ),
+            _ => frame,
         };
 
         ElementCx {
@@ -4119,9 +4701,9 @@ fn truncate_line_at_soft_wrap(
     let hyphenated_fit_width = hyphenated.lines().next().map_or(hyphenated_width, |l| (hyphenated_width - l.metrics().hanging_advance).max(0.0));
     let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled;
     // The line's atoms: (logical key, x0, x1, whether it is white space, the byte offset a soft
-    // wrap opportunity before it breaks at). A cluster's key is its text offset; an atomic
-    // inline's, that of the cluster before it in the line's direction (it has no text).
-    let mut atoms: Vec<(f64, f32, f32, bool, Option<usize>)> = Vec::new();
+    // wrap opportunity before it breaks at, byte range end). A cluster's key is its text offset; an
+    // atomic inline's, that of the cluster before it in the line's direction (it has no text).
+    let mut atoms: Vec<(f64, f32, f32, bool, Option<usize>, usize)> = Vec::new();
     for item in line.items() {
         match item {
             parley::PositionedLayoutItem::GlyphRun(run) => {
@@ -4140,13 +4722,13 @@ fn truncate_line_at_soft_wrap(
                     let opportunity = (cluster.is_soft_wrap_opportunity()
                         && (wraps_here || text.get(..start).is_some_and(|before| before.ends_with('\u{200B}'))))
                     .then_some(start);
-                    atoms.push((cluster.text_range().start as f64, x, x + advance, space, opportunity));
+                    atoms.push((start as f64, x, x + advance, space, opportunity, cluster.text_range().end));
                     x += advance;
                 }
             }
             parley::PositionedLayoutItem::InlineBox(ibox) => {
                 if ibox.kind == parley::InlineBoxKind::InFlow {
-                    atoms.push((f64::NAN, ibox.x, ibox.x + ibox.width, false, None));
+                    atoms.push((f64::NAN, ibox.x, ibox.x + ibox.width, false, None, line.text_range().start));
                 }
             }
         }
@@ -4170,33 +4752,81 @@ fn truncate_line_at_soft_wrap(
     // `line-clamp/block-ellipsis-041`.)
     let line_start = if rtl { metrics.inline_min_coord + metrics.offset + metrics.advance } else { metrics.inline_min_coord + metrics.offset };
     let mut far = line_start;
+    let mut logical_far = line_start;
+    let mut non_space_far = line_start;
+    let mut non_space_atom_end = 0usize;
+    let mut non_space_byte_end = line.text_range().start;
+    let mut has_bidi_reorder = false;
     let fits_with = |far: f32, w: f32| if rtl { far - w >= -epsilon } else { far + w <= width + epsilon };
     let fits = |far: f32| fits_with(far, ellipsis_fit_width);
     // (A break at a soft hyphen shows a hyphen too.)
     let after_hyphen = |offset: usize| text.get(..offset).is_some_and(|before| before.ends_with('\u{AD}'));
-    // The last break that fits: its byte offset, where the content before it ends, and whether
-    // it is at a soft hyphen.
-    let mut best: Option<(usize, f32, bool)> = None;
-    for (index, &(_, x0, x1, space, opportunity)) in atoms.iter().enumerate() {
+    // The last break that fits: atom index, byte offset, where the content before it ends, and
+    // whether it is at a soft hyphen.
+    let mut best: Option<(usize, usize, f32, bool)> = None;
+    for (index, &(_, x0, x1, space, opportunity, range_end)) in atoms.iter().enumerate() {
+        let effective_far = if has_bidi_reorder { non_space_far } else { far };
         if index > 0
             && let Some(offset) = opportunity
         {
             let hyphen = after_hyphen(offset);
-            if fits_with(far, if hyphen { hyphenated_fit_width } else { ellipsis_fit_width }) {
-                best = Some((offset, far, hyphen));
+            if fits_with(effective_far, if hyphen { hyphenated_fit_width } else { ellipsis_fit_width }) {
+                let (idx, split_at) = if has_bidi_reorder {
+                    (non_space_atom_end, non_space_byte_end)
+                } else {
+                    (index, offset)
+                };
+                best = Some((idx, split_at, effective_far, hyphen));
             }
+        }
+        let adv = (x1 - x0).max(0.0);
+        if rtl {
+            if x1 > logical_far + 0.5 || x0 < logical_far - adv - 0.5 {
+                has_bidi_reorder = true;
+            }
+            logical_far -= adv;
+        } else {
+            if x0 < logical_far - 0.5 || x1 > logical_far + adv + 0.5 {
+                has_bidi_reorder = true;
+            }
+            logical_far += adv;
         }
         if !space {
             far = if rtl { far.min(x0) } else { far.max(x1) };
+            non_space_far = logical_far;
+            non_space_atom_end = index + 1;
+            non_space_byte_end = range_end;
         }
     }
+    let total_far = if has_bidi_reorder { non_space_far } else { far };
     // (The whole line fits beside it once its trailing spaces and break hang.)
-    if fits(far) {
+    if fits(total_far) {
         return None;
     }
-    let (split, end, hyphen) = best.unwrap_or((line.text_range().start, line_start, false));
+    let (best_idx, split, end, hyphen) = best.unwrap_or((0, line.text_range().start, line_start, false));
+    let bidi_shift = if has_bidi_reorder && best_idx > 0 {
+        let kept_edge = atoms[..best_idx]
+            .iter()
+            .filter(|&&(_, x0, x1, _, _, _)| if rtl { x0 < end - 0.5 } else { x1 > end + 0.5 })
+            .map(|&(_, x0, x1, _, _, _)| if rtl { x1 } else { x0 })
+            .fold(if rtl { f32::NEG_INFINITY } else { f32::INFINITY }, |acc, v| {
+                if rtl { acc.max(v) } else { acc.min(v) }
+            });
+        let discarded_before: f32 = if kept_edge.is_finite() {
+            atoms[best_idx..]
+                .iter()
+                .filter(|&&(_, x0, x1, _, _, _)| if rtl { x0 >= kept_edge - 0.5 } else { x1 <= kept_edge + 0.5 })
+                .map(|&(_, x0, x1, _, _, _)| (x1 - x0).max(0.0))
+                .sum()
+        } else {
+            0.0
+        };
+        if rtl { discarded_before } else { -discarded_before }
+    } else {
+        0.0
+    };
     let x = if rtl { end - if hyphen { hyphenated_width } else { ellipsis_width } } else { end };
-    Some((crate::text::TextCut { edge: end, keep_left: true, split: Some(split) }, x, hyphen))
+    Some((crate::text::TextCut { edge: end, keep_left: true, split: Some(split), shift: bidi_shift }, x, hyphen))
 }
 
 /// pyro: `text-overflow: ellipsis` on one line, as Chromium applies it: a line whose content
@@ -4230,11 +4860,11 @@ fn truncate_line(
         let line_start = metrics.inline_min_coord + metrics.offset;
         let (start, end) = (line_start, line_start + metrics.advance + line.justification_advance());
         if !rtl && end - metrics.hanging_advance + ellipsis_fit_width <= width + epsilon {
-            let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None };
+            let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None, shift: 0.0 };
             return Some((cut, end - metrics.hanging_advance));
         }
         if rtl && start + metrics.hanging_advance - ellipsis_fit_width >= -epsilon {
-            let cut = crate::text::TextCut { edge: f32::NEG_INFINITY, keep_left: false, split: None };
+            let cut = crate::text::TextCut { edge: f32::NEG_INFINITY, keep_left: false, split: None, shift: 0.0 };
             return Some((cut, start + metrics.hanging_advance - ellipsis_width));
         }
     }
@@ -4248,7 +4878,7 @@ fn truncate_line(
         if !forced && metrics.offset + metrics.advance - metrics.hanging_advance <= width + epsilon {
             return None;
         }
-        let cut = crate::text::TextCut { edge: width - ellipsis_width, keep_left: true, split: None };
+        let cut = crate::text::TextCut { edge: width - ellipsis_width, keep_left: true, split: None, shift: 0.0 };
         let mut end = runs().filter_map(|run| cut.kept(&run).1).map(|(_, x1)| x1).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))));
         let first_box = line
             .items()
@@ -4297,7 +4927,7 @@ fn truncate_line(
                 }
             }
             if let Some(content_end) = content_end.filter(|&e| e < end) {
-                return Some((crate::text::TextCut { edge: content_end, keep_left: true, split: None }, content_end));
+                return Some((crate::text::TextCut { edge: content_end, keep_left: true, split: None, shift: 0.0 }, content_end));
             }
         }
         if let Some(end) = end {
@@ -4320,17 +4950,17 @@ fn truncate_line(
                 return None;
             }
             let edge = ibox.x + ibox.width;
-            return Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge));
+            return Some((crate::text::TextCut { edge, keep_left: true, split: None, shift: 0.0 }, edge));
         }
         let Some(edge) = first_run.and_then(|run| crate::text::TextCut::end_atom(&run, false)).map(|(_, x1)| x1) else {
             return Some((cut, metrics.offset));
         };
-        Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge))
+        Some((crate::text::TextCut { edge, keep_left: true, split: None, shift: 0.0 }, edge))
     } else {
         if !forced && metrics.offset + metrics.hanging_advance >= start - epsilon {
             return None;
         }
-        let cut = crate::text::TextCut { edge: start + ellipsis_width, keep_left: false, split: None };
+        let cut = crate::text::TextCut { edge: start + ellipsis_width, keep_left: false, split: None, shift: 0.0 };
         let start = runs().filter_map(|run| cut.kept(&run).1).map(|(x0, _)| x0).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.min(x))));
         if let Some(start) = start {
             return Some((cut, start - ellipsis_width));
@@ -4339,7 +4969,7 @@ fn truncate_line(
         let Some(edge) = last.and_then(|run| crate::text::TextCut::end_atom(&run, true)).map(|(x0, _)| x0) else {
             return Some((cut, metrics.offset + metrics.advance - ellipsis_width));
         };
-        Some((crate::text::TextCut { edge, keep_left: false, split: None }, edge - ellipsis_width))
+        Some((crate::text::TextCut { edge, keep_left: false, split: None, shift: 0.0 }, edge - ellipsis_width))
     }
 }
 
@@ -4385,12 +5015,24 @@ impl ElementCx<'_, '_> {
         let s = self.scale;
         let g = bars.gutters;
         let (b, size) = (layout.border, layout.size);
-        // The padding box, CSS px from the border box origin.
-        let (px0, py0) = (b.left as f64, b.top as f64);
-        let (px1, py1) = ((size.width - b.right) as f64, (size.height - b.bottom) as f64);
+        let (extra_left, extra_right, extra_top) = {
+            use style::logical_geometry::PhysicalSide;
+            match self
+                .context
+                .fieldset_content_extra(self.node.id, layout, self.style.writing_mode)
+            {
+                Some((PhysicalSide::Top, extra)) => (0.0f32, 0.0f32, extra),
+                Some((PhysicalSide::Left, extra)) => (extra, 0.0, 0.0),
+                Some((PhysicalSide::Right, extra)) => (0.0, extra, 0.0),
+                _ => (0.0, 0.0, 0.0),
+            }
+        };
+        // The padding box (or anonymous fieldset content scrollport), CSS px from border box origin.
+        let (px0, py0) = ((b.left + extra_left) as f64, (b.top + extra_top) as f64);
+        let (px1, py1) = ((size.width - b.right - extra_right) as f64, (size.height - b.bottom) as f64);
         let client = (
-            (self.node.client_width() as f64).max(0.0),
-            (self.node.client_height() as f64).max(0.0),
+            ((self.node.client_width() - extra_left - extra_right) as f64).max(0.0),
+            ((self.node.client_height() - extra_top) as f64).max(0.0),
         );
         // The content's extent as the DOM reports it (`scrollWidth`/`scrollHeight`): the resolved
         // scrollable overflow from the scrollport's start (non-reversed axes).
@@ -5062,21 +5704,37 @@ impl ElementCx<'_, '_> {
             // under the line.
             if let Some(turned) = turned {
                 drop(style);
-                let border = taffy::Rect {
-                    top: side(!left, whole_border.top),
-                    bottom: side(!right, whole_border.bottom),
-                    ..whole_border
-                };
-                let padding = taffy::Rect {
-                    top: side(!left, whole_padding.top),
-                    bottom: side(!right, whole_padding.bottom),
-                    ..whole_padding
+                let counterclockwise = self.node.layout_data().writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
+                let (border, padding, over_in, under_in) = if counterclockwise {
+                    let border = taffy::Rect {
+                        bottom: side(!left, whole_border.bottom),
+                        top: side(!right, whole_border.top),
+                        ..whole_border
+                    };
+                    let padding = taffy::Rect {
+                        bottom: side(!left, whole_padding.bottom),
+                        top: side(!right, whole_padding.top),
+                        ..whole_padding
+                    };
+                    (border, padding, border.left + padding.left, border.right + padding.right)
+                } else {
+                    let border = taffy::Rect {
+                        top: side(!left, whole_border.top),
+                        bottom: side(!right, whole_border.bottom),
+                        ..whole_border
+                    };
+                    let padding = taffy::Rect {
+                        top: side(!left, whole_padding.top),
+                        bottom: side(!right, whole_padding.bottom),
+                        ..whole_padding
+                    };
+                    (border, padding, border.right + padding.right, border.left + padding.left)
                 };
                 let rect = Rect::new(
                     fragment.x0 as f64,
-                    (fragment.top - (border.right + padding.right) * scale) as f64,
+                    (fragment.top - over_in * scale) as f64,
                     fragment.x1 as f64,
-                    (fragment.bottom + (border.left + padding.left) * scale) as f64,
+                    (fragment.bottom + under_in * scale) as f64,
                 );
                 let line_transform = turned(fragment.line);
                 let [a, b, c, d, tx, ty] = self.transform.as_coeffs();
@@ -5107,6 +5765,7 @@ impl ElementCx<'_, '_> {
                     x0: fragment.x0,
                     style: fragment.style.clone(),
                     turned: true,
+                    counterclockwise,
                 });
                 continue;
             }
@@ -5177,6 +5836,7 @@ impl ElementCx<'_, '_> {
                 x0: fragment.x0,
                 style: fragment.style.clone(),
                 turned: false,
+                counterclockwise: false,
             });
         }
         painted_fragments
@@ -5231,7 +5891,15 @@ impl ElementCx<'_, '_> {
         // pyro: the open sides' corners are square, left out before overlapping radii are scaled
         // down (a turned (vertical) fragment's open sides are its top and bottom).
         if !(left && right) {
-            let keep = if fragment.turned { [left, left, right, right] } else { [left, right, right, left] };
+            let keep = if fragment.turned {
+                if fragment.counterclockwise {
+                    [right, right, left, left]
+                } else {
+                    [left, left, right, right]
+                }
+            } else {
+                [left, right, right, left]
+            };
             let layout = Layout {
                 size: taffy::Size {
                     width: (size.width / self.scale) as f32,
@@ -5274,7 +5942,11 @@ impl ElementCx<'_, '_> {
         let piece = Rect::from_origin_size(Point::ZERO, size);
         let far = 1e6;
         let outside = if fragment.turned {
-            Rect::new(-far, if left { -far } else { 0.0 }, far, if right { far } else { size.height })
+            if fragment.counterclockwise {
+                Rect::new(-far, if right { -far } else { 0.0 }, far, if left { far } else { size.height })
+            } else {
+                Rect::new(-far, if left { -far } else { 0.0 }, far, if right { far } else { size.height })
+            }
         } else {
             Rect::new(if left { -far } else { 0.0 }, -far, if right { far } else { size.width }, far)
         };
@@ -5504,8 +6176,8 @@ impl ElementCx<'_, '_> {
                     let passes: &[Option<crate::text::TextCut>] = match edge {
                         Some(edge) => {
                             cuts = [
-                                Some(crate::text::TextCut { edge, keep_left: true, split }),
-                                Some(crate::text::TextCut { edge, keep_left: false, split }),
+                                Some(crate::text::TextCut { edge, keep_left: true, split, shift: 0.0 }),
+                                Some(crate::text::TextCut { edge, keep_left: false, split, shift: 0.0 }),
                             ];
                             &cuts
                         }
@@ -5702,9 +6374,14 @@ impl ElementCx<'_, '_> {
                 draw_text_context.positioned_pass = None;
             }
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            let recording = draw_text_context.runs.is_some();
+            draw_text_context.text_shift = 0.0;
+            draw_text_context.line_tops = None;
+            draw_text_context.first_line = None;
+            drop(draw_text_context);
             // pyro: ruby annotations and emphasis marks, over the text of each line.
             if !text_layout.annotations.is_empty() {
-                let recording = draw_text_context.runs.is_some();
+                let everything = Rect::new(-1e7, -1e7, 1e7, 1e7);
                 for (index, line) in text_layout.layout.lines().enumerate() {
                     if text_layout.clamp.as_ref().is_some_and(|clamp| index >= clamp.lines as usize) {
                         break;
@@ -5728,13 +6405,10 @@ impl ElementCx<'_, '_> {
                         None,
                         cut,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
             }
-            draw_text_context.text_shift = 0.0;
-            draw_text_context.line_tops = None;
-            draw_text_context.first_line = None;
-            drop(draw_text_context);
             // pyro: the caret in this text (`caret`).
             if let Some(caret) = self.context.caret.as_ref().filter(|caret| caret.node == self.node.id && !caret.empty) {
                 let layout = self.node.final_layout();
@@ -6018,7 +6692,7 @@ impl ElementCx<'_, '_> {
         let counterclockwise = used_wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         let vertical = |line: &parley::Line<'_, blitz_dom::node::TextBrush>| {
             Some(
-                crate::text::VerticalLine::new(line, sideways, all_upright)
+                crate::text::VerticalLine::new(line, sideways, all_upright, Some(&text_layout.text))
                     .counterclockwise(counterclockwise),
             )
         };
@@ -6066,26 +6740,10 @@ impl ElementCx<'_, '_> {
         };
         let main_pass = (!passes.is_empty()).then_some(None);
 
-        // pyro: the boxes of inline elements, as on horizontal lines (`inline_box_fragments`), but
-        // for `sideways-lr`, whose lines turn the other way (it keeps their background colours).
-        if !wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR) {
-            for fragment in self.inline_box_fragments(text_layout, Affine::IDENTITY, None, Some(&line_transform)) {
-                if self.fragment_in_pass(fragment.node, main_pass) {
-                    self.paint_inline_box_fragment(scene, &fragment, line_transform(fragment.line), None);
-                }
-            }
-        } else if self.context.backgrounds {
-            for (index, line) in text_layout.layout.lines().enumerate() {
-                let vertical = vertical(&line);
-                crate::text::draw_inline_backgrounds(
-                    scene,
-                    std::iter::once(line),
-                    self.context.dom,
-                    line_transform(index),
-                    self.node.id,
-                    vertical,
-                    self.scale,
-                );
+        // pyro: the boxes of inline elements, as on horizontal lines (`inline_box_fragments`).
+        for fragment in self.inline_box_fragments(text_layout, Affine::IDENTITY, None, Some(&line_transform)) {
+            if self.fragment_in_pass(fragment.node, main_pass) {
+                self.paint_inline_box_fragment(scene, &fragment, line_transform(fragment.line), None);
             }
         }
         // pyro: highlighted as on horizontal lines (`highlight`: the `::selection` style, the
@@ -6165,7 +6823,7 @@ impl ElementCx<'_, '_> {
                 let offset = (x as f64, (line.metrics().baseline - baseline) as f64);
                 for ellipsis_line in ellipsis.lines() {
                     let ellipsis_vertical = vertical.map(|_| {
-                        crate::text::VerticalLine::new(&ellipsis_line, sideways, all_upright)
+                        crate::text::VerticalLine::new(&ellipsis_line, sideways, all_upright, Some(text))
                             .counterclockwise(counterclockwise)
                     });
                     crate::text::stroke_text(
@@ -6190,8 +6848,12 @@ impl ElementCx<'_, '_> {
             // pyro: ruby annotations and emphasis marks, turned with their line.
             if !text_layout.annotations.is_empty() {
                 let recording = draw_text_context.runs.is_some();
+                let saved_pass = draw_text_context.positioned_pass;
+                draw_text_context.positioned_pass = None;
+                drop(draw_text_context);
                 let line = text_layout.layout.get(index);
                 if let Some(line) = line {
+                    let everything = Rect::new(-1e7, -1e7, 1e7, 1e7);
                     crate::text::draw_text_annotations(
                         scene,
                         &line,
@@ -6205,8 +6867,11 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
+                draw_text_context = self.context.draw_text_context.borrow_mut();
+                draw_text_context.positioned_pass = saved_pass;
             }
         }
         draw_text_context.positioned_pass = None;
@@ -6690,6 +7355,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -6899,6 +7565,7 @@ impl ElementCx<'_, '_> {
                         transform,
                         self.scale,
                         recording,
+                        None,
                         None,
                         None,
                         None,
@@ -7331,9 +7998,6 @@ impl ElementCx<'_, '_> {
             }
         };
         if let Some(block_lr) = self.node.vertical_block_axis() {
-            if self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR) {
-                return;
-            }
             let line_transform = self.vertical_line_transform(text_layout, pos, block_lr);
             let fragments = self.inline_box_fragments(text_layout, Affine::IDENTITY, None, Some(&line_transform));
             paint(scene, fragments, &line_transform, None, true);
@@ -7481,16 +8145,20 @@ impl ElementCx<'_, '_> {
             .unwrap_or_default();
         let layers = &self.context.layer_manager;
         for id in positioned {
-            let clipped = should_clip && !self.escapes_own_clip(id);
+            let is_legend = self.context.dom.as_ref().fieldset_rendered_legend(self.node.id) == Some(id);
+            let clipped = should_clip && !(is_legend && self.clip_owner() == self.node.id) && !self.escapes_own_clip(id);
+            let child_transform = if is_legend { self.transform } else { transform };
             layers.maybe_with_layer(scene, clipped, BlendMode::default(), 1.0, self.transform, clip, None, None, |scene| {
-                self.draw_paint_child(scene, id, transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
+                self.draw_paint_child(scene, id, child_transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
             });
         }
         if let Some(sc) = &self.node.stacking_context {
             for child in sc.pos_z_hoisted_children() {
-                let clipped = should_clip && !self.escapes_own_clip(child.node_id);
+                let is_legend = self.context.is_in_fieldset_rendered_legend(self.node.id, child.node_id);
+                let clipped = should_clip && !(is_legend && self.clip_owner() == self.node.id) && !self.escapes_own_clip(child.node_id);
+                let child_transform = if is_legend { self.transform } else { transform };
                 layers.maybe_with_layer(scene, clipped, BlendMode::default(), 1.0, self.transform, clip, None, None, |scene| {
-                    self.draw_hoisted_children(scene, std::iter::once(child), transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
+                    self.draw_hoisted_children(scene, std::iter::once(child), child_transform, child_clip_rect_for(clipped, outer_clip_rect, clip_rect));
                 });
             }
         }
@@ -7501,7 +8169,12 @@ impl ElementCx<'_, '_> {
     /// from this element's (CSS px), and the child's border box range in its strip (its overflow
     /// below included).
     fn multicol_between(&self, child_id: NodeId) -> Option<(NodeId, Vec2, f32, f32)> {
-        let (container, origin, top, bottom) = self.node.multicol_between(child_id)?;
+        let (container, origin, mut top, mut bottom) = self.node.multicol_between(child_id)?;
+        let tree = self.node.tree();
+        if let Some((oof_min, oof_max)) = oof_subtree_strip_bounds(tree, container, child_id, false) {
+            top = top.min(oof_min);
+            bottom = bottom.max(oof_max);
+        }
         Some((container, Vec2::new(origin.x as f64, origin.y as f64), top, bottom))
     }
 
@@ -7641,45 +8314,9 @@ impl ElementCx<'_, '_> {
         // (`abspos-in-opacity-003`, `transform-009`) must be painted (and clipped to `[start, end]`)
         // in every column it reaches.
         let mut oof_min_top = top;
-        let mut stack: Vec<NodeId> = child.paint_children.borrow().as_deref().unwrap_or(&[]).to_vec();
-        let mut visited = 0usize;
-        while let Some(gc_id) = stack.pop() {
-            visited += 1;
-            if visited > 512 {
-                break;
-            }
-            let gc = &tree[gc_id];
-            if gc.is_out_of_flow()
-                && let Some(cb) = gc.containing_block()
-                && {
-                    let mut cur = Some(cb);
-                    let mut in_subtree = false;
-                    while let Some(n) = cur {
-                        if n == child_id {
-                            in_subtree = true;
-                            break;
-                        }
-                        if n == container {
-                            break;
-                        }
-                        cur = tree[n].parent;
-                    }
-                    in_subtree
-                }
-                && let Some(gc_top) = static_top_in_container(tree, container, gc_id, vertical)
-            {
-                let gc_l = layout(gc_id);
-                let gc_bottom = gc_top + gc_l.size.height.max(gc_l.scrollable_overflow_rect.bottom().abs());
-                if gc_top < oof_min_top {
-                    oof_min_top = gc_top;
-                }
-                if gc_bottom > bottom {
-                    bottom = gc_bottom;
-                }
-            }
-            if let Some(kids) = gc.paint_children.borrow().as_deref() {
-                stack.extend_from_slice(kids);
-            }
+        if let Some((oof_min, oof_max)) = oof_subtree_strip_bounds(tree, container, child_id, vertical) {
+            oof_min_top = oof_min_top.min(oof_min);
+            bottom = bottom.max(oof_max);
         }
         const EPS: f32 = 0.01;
         let is_zero_height_monolithic = size.height <= EPS
@@ -7763,6 +8400,46 @@ impl ElementCx<'_, '_> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
+        if self.context.skip_fieldset_legend.get() == Some(self.node.id)
+            && self.context.is_in_fieldset_rendered_legend(self.node.id, child_id)
+        {
+            return;
+        }
+        match self.context.early_break_action(child_id) {
+            EarlyBreakAction::None | EarlyBreakAction::EnterAncestor => {
+                self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
+            }
+            EarlyBreakAction::UnclipOof => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
+            EarlyBreakAction::ClipFlow(t, r) => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                let pushed = self.context.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    BlendMode::default(),
+                    1.0,
+                    t,
+                    &r,
+                    None,
+                    None,
+                );
+                self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
+                self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
+        }
+    }
+
+    fn draw_paint_child_eb(
+        &self,
+        scene: &mut impl PaintScene,
+        child_id: NodeId,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+    ) {
         // pyro: this element clips its children each (`BlitzDomPainter::handed_clips`): the child
         // that takes its clip over gets it, the others are drawn in it.
         let per_child = self
@@ -7812,13 +8489,16 @@ impl ElementCx<'_, '_> {
         // stacking context hoisted here, past the container's columns) is painted in each column
         // it is in, moved and clipped as the column's own content (Chromium; WPT css-multicol
         // `ancestor-toggle-spanner-002`).
-        if !self.context.hoisted_in_column.get()
+        if self.context.hoisted_in_column.get().is_none()
             && let Some((container, origin, child_top, child_bottom)) = self.multicol_between(child_id)
+            && !self.context.dom.as_ref().is_column_spanner_of(container, child_id)
             && let Some(columns) = self.context.dom.as_ref().column_fragments(container)
             && columns.fragments.len() > 1
         {
             let scale = self.scale;
-            self.context.hoisted_in_column.set(true);
+            let use_post_frag = subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true, None);
+            let outer_transform_range = self.context.transform_column_range.get();
+            self.context.hoisted_in_column.set(Some(container));
             // (The columns its range reaches, not spanners' rows: `ColumnFragments::hoisted_columns`.)
             for fragment in columns.hoisted_columns(child_top, child_bottom) {
                 let range = Rect::new(
@@ -7829,20 +8509,40 @@ impl ElementCx<'_, '_> {
                 );
                 let offset = Vec2::new(fragment.offset.x as f64 * scale, fragment.offset.y as f64 * scale);
                 let moved = parent_style_transform.pre_translate(offset);
-                let pushed = self.context.layer_manager.maybe_push_layer(
-                    scene,
-                    true,
-                    peniko::BlendMode::default(),
-                    1.0,
-                    moved,
-                    &range,
-                    None,
-                    None,
-                );
+                let unclipped_top = fragment.start.is_infinite() || child_top >= fragment.start - 0.01;
+                self.context
+                    .transform_column_range
+                    .set(Some((container, fragment.start, fragment.end)));
+                let pushed = if use_post_frag {
+                    self.context.post_frag_clip.borrow_mut().push((
+                        container,
+                        fragment.start,
+                        fragment.end,
+                        unclipped_top,
+                        self.context.column_block_offset.get(),
+                    ));
+                    false
+                } else {
+                    self.context.layer_manager.maybe_push_layer(
+                        scene,
+                        true,
+                        peniko::BlendMode::default(),
+                        1.0,
+                        moved,
+                        &range,
+                        None,
+                        None,
+                    )
+                };
                 self.draw_paint_child(scene, child_id, moved, clip_rect);
-                self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                if use_post_frag {
+                    self.context.post_frag_clip.borrow_mut().pop();
+                } else {
+                    self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                }
             }
-            self.context.hoisted_in_column.set(false);
+            self.context.transform_column_range.set(outer_transform_range);
+            self.context.hoisted_in_column.set(None);
             return;
         }
         // pyro: in a column painted without a block-axis clip (`PaintContext::column_range`), a
@@ -7852,8 +8552,12 @@ impl ElementCx<'_, '_> {
         // in another column is left to it.
         if let Some((container, start, end, transform, outer_range)) = self.context.column_range.get()
             && let Some((columns, axes)) = self.context.dom.get_node(container).and_then(|host| host.columns_with_axes())
-            && (container == self.node.id || columns.run_wrappers.contains(&self.node.id))
-            && !columns.run_wrappers.contains(&child_id)
+            && {
+                let tree = self.context.dom.as_ref().tree();
+                let vertical_rtl = tree[container].vertical_column_fragments().map(|(_, rtl)| rtl);
+                (container == self.node.id || is_column_range_wrapper(tree, columns, self.node.id, vertical_rtl))
+                    && !is_column_range_wrapper(tree, columns, child_id, vertical_rtl)
+            }
         {
             // (A positioned inline box listed in the paint tree paints its lines from the entries
             // its root recorded, each clipped to its column (`inline_pass_entries`): once, not
@@ -7902,17 +8606,26 @@ impl ElementCx<'_, '_> {
                         .vertical_column_fragments()
                         .map(|(_, rtl)| rtl);
                     let vertical = vertical_rtl.is_some();
+                    let frag_start = if !vertical && start.is_finite() && matches!(share, ColumnShare::Cut) {
+                        let tree = self.context.dom.as_ref().tree();
+                        static_top_in_container(tree, container, child_id, false)
+                            .and_then(|child_top| bfc_float_resume_start(tree, container, child_id, child_top, start, end))
+                            .unwrap_or(start)
+                    } else {
+                        start
+                    };
                     if subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true, vertical_rtl) {
-                        let outer_post = self.context.post_frag_clip.replace(Some((
+                        self.context.post_frag_clip.borrow_mut().push((
                             container,
-                            start,
+                            frag_start,
                             end,
                             matches!(share, ColumnShare::Inside),
-                        )));
+                            self.context.column_block_offset.get(),
+                        ));
                         self.context.column_range.set(None);
                         self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
                         self.context.column_range.set(Some((container, start, end, transform, outer_range)));
-                        self.context.post_frag_clip.set(outer_post);
+                        self.context.post_frag_clip.borrow_mut().pop();
                         self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                         self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
                         return;
@@ -7923,6 +8636,11 @@ impl ElementCx<'_, '_> {
                             let mut logical = device_axes.inverse().transform_rect_bbox(range);
                             logical.y0 = -1e9;
                             device_axes.transform_rect_bbox(logical)
+                        }
+                        ColumnShare::Cut if frag_start > start + 0.5 => {
+                            let mut r = range;
+                            r.y0 = r.y0.max(frag_start as f64 * self.scale);
+                            r
                         }
                         _ => range,
                     };
@@ -7955,15 +8673,23 @@ impl ElementCx<'_, '_> {
                                     .map(|f| f.height)
                                     .fold(frag.height, f32::max)
                             };
+                            let is_monolithic = tree[child_id].primary_styles().is_some_and(|s| {
+                                s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
+                            });
                             if !vertical
                                 && start.is_finite()
                                 && (child_border_end - start).abs() <= 0.5
-                                && let Some(prev) = columns.fragments.iter().find(|f| !f.spanner && (f.end - start).abs() < 0.01)
                             {
-                                let prev_col_bottom = prev.top + row_height_of(prev) - prev.offset.y;
-                                if prev_col_bottom > start + 0.5 && child_overflow_end <= prev_col_bottom + 0.01 {
+                                if is_monolithic {
                                     self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                                     return;
+                                }
+                                if let Some(prev) = columns.fragments.iter().find(|f| !f.spanner && (f.end - start).abs() < 0.01) {
+                                    let prev_col_bottom = prev.top + row_height_of(prev) - prev.offset.y;
+                                    if prev_col_bottom > start + 0.5 && child_overflow_end <= prev_col_bottom + 0.01 {
+                                        self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
+                                        return;
+                                    }
                                 }
                             }
                             if !vertical
@@ -7981,9 +8707,6 @@ impl ElementCx<'_, '_> {
                                 && (child_border_end - end).abs() <= 0.5
                                 && child_overflow_end > end + 0.01
                             {
-                                let is_monolithic = tree[child_id].primary_styles().is_some_and(|s| {
-                                    s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
-                                });
                                 if is_monolithic {
                                     extend_block_end(&mut range, 1e9);
                                 } else if !vertical
@@ -7997,21 +8720,68 @@ impl ElementCx<'_, '_> {
                             }
                         }
                     }
+                    let early_break = if !vertical && end.is_finite() {
+                        let tree = self.context.dom.as_ref().tree();
+                        static_top_in_container(tree, container, child_id, false)
+                            .filter(|&child_top| child_top + tree[child_id].final_layout().size.height > end + 0.5)
+                            .and_then(|_| columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end))
+                            .and_then(|frag| {
+                                early_break_pre_footer_end(columns, frag).and_then(|pre_footer_end| {
+                                    collect_early_break_oofs(tree, container, child_id, end, pre_footer_end)
+                                        .map(|(ancestors, oofs)| (pre_footer_end, ancestors, oofs))
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    let clip_outer_range = if let Some((pre_footer_end, _, _)) = &early_break {
+                        let mut r = range;
+                        r.y1 = r.y1.max(*pre_footer_end as f64 * self.scale);
+                        r
+                    } else {
+                        range
+                    };
                     let pushed = self.context.layer_manager.maybe_push_layer(
                         scene,
                         true,
                         peniko::BlendMode::default(),
                         1.0,
                         transform,
-                        &range,
+                        &clip_outer_range,
                         None,
                         None,
                     );
+                    let saved_eb = early_break.map(|(_, ancestors, oofs)| {
+                        self.context.early_break_clip.borrow_mut().replace(EarlyBreakClip {
+                            transform,
+                            end_range: range,
+                            ancestors,
+                            oofs,
+                        })
+                    });
                     // (Its own descendants are not sorted again.)
                     self.context.column_range.set(None);
                     self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
                     self.context.column_range.set(Some((container, start, end, transform, outer_range)));
+                    if let Some(prev) = saved_eb {
+                        *self.context.early_break_clip.borrow_mut() = prev;
+                    }
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                    if !vertical
+                        && let Some(child_node) = self.context.dom.get_node(child_id)
+                        && child_node.paints_gap_rules()
+                        && let Some(style) = child_node.primary_styles()
+                        && matches!(
+                            style.clone_display().inside(),
+                            style::values::specified::box_::DisplayInside::Flex
+                                | style::values::specified::box_::DisplayInside::Grid
+                                | style::values::specified::box_::DisplayInside::GridLanes
+                        )
+                    {
+                        let box_transform = self.context.node_transform(child_node, parent_style_transform);
+                        let cx = self.context.element_cx(child_node, *child_node.final_layout(), box_transform, None);
+                        cx.draw_gap_rules_cap_overflow(scene, clip_rect);
+                    }
                     self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                     // (Repeated borders inside the slice go over its own painting.)
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
@@ -8026,6 +8796,8 @@ impl ElementCx<'_, '_> {
         // backdrop root (its own fragments paint with its inline root's content).
         if let Some(child) = self.context.dom.get_node(child_id)
             && !child.flags.contains(blitz_dom::node::NodeFlags::INLINE_PASS_ENTRY)
+            && !child.is_split_inline()
+            && !child.is_inline_with_only_block_children()
             && child.primary_styles().is_some_and(|style| style.clone_display().is_inline_flow())
             && clip_path::owns_hoisted(self.context.dom.as_ref(), child_id)
         {
@@ -8058,15 +8830,34 @@ impl ElementCx<'_, '_> {
             }
             return;
         }
-        if let Some((container, start, end, unclipped_top)) = self.context.post_frag_clip.get()
+        if !self.context.post_frag_clip.borrow().is_empty()
             && self.context.column_range.get().is_none()
         {
             let tree = self.context.dom.as_ref().tree();
-            let vertical_rtl = tree[container].vertical_column_fragments().map(|(_, rtl)| rtl);
-            if !subtree_has_post_frag_offset(tree, child_id, false, vertical_rtl) {
-                if let Some(local_clip) = self.context.post_frag_local_clip(container, child_id, start, end, unclipped_top) {
-                    let child_transform = self.context.node_transform(&tree[child_id], parent_style_transform);
-                    let pushed = self.context.layer_manager.maybe_push_layer(
+            let entries = std::mem::take(&mut *self.context.post_frag_clip.borrow_mut());
+            let mut deferred = Vec::new();
+            let mut applied = Vec::new();
+            let flow_all = self.context.flow_phase.get() == FlowPhase::All;
+            for entry in entries {
+                let (container, start, end, unclipped_top, block_offset) = entry;
+                let vertical_rtl = tree[container].vertical_column_fragments().map(|(_, rtl)| rtl);
+                let defer_own_offset = flow_all
+                    && !tree[child_id].flags.is_inline_root()
+                    && node_has_post_frag_offset(tree, child_id, vertical_rtl);
+                if !(defer_own_offset || subtree_has_post_frag_offset(tree, child_id, false, vertical_rtl))
+                    && let Some(local_clip) = self.context.post_frag_local_clip(container, child_id, start, end, unclipped_top, block_offset)
+                {
+                    applied.push((entry, local_clip));
+                } else {
+                    deferred.push(entry);
+                }
+            }
+            if !applied.is_empty() && !(flow_all && is_plain_solid_bg_leaf(self.context.dom.as_ref(), child_id)) {
+                let lifted_parent = self.paint_child_parent_transform(child_id, parent_style_transform);
+                let child_transform = self.context.node_transform(&tree[child_id], lifted_parent);
+                let mut pushed = 0usize;
+                for &(_, local_clip) in &applied {
+                    if self.context.layer_manager.maybe_push_layer(
                         scene,
                         true,
                         peniko::BlendMode::default(),
@@ -8075,14 +8866,23 @@ impl ElementCx<'_, '_> {
                         &local_clip,
                         None,
                         None,
-                    );
-                    self.context.post_frag_clip.set(None);
-                    self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
-                    self.context.post_frag_clip.set(Some((container, start, end, unclipped_top)));
-                    self.context.layer_manager.maybe_pop_layer(scene, pushed);
-                    return;
+                    ) {
+                        pushed += 1;
+                    }
                 }
+                *self.context.post_frag_clip.borrow_mut() = deferred.clone();
+                self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
+                let mut restored: Vec<_> = applied.into_iter().map(|(e, _)| e).collect();
+                restored.extend(deferred);
+                *self.context.post_frag_clip.borrow_mut() = restored;
+                for _ in 0..pushed {
+                    self.context.layer_manager.maybe_pop_layer(scene, true);
+                }
+                return;
             }
+            let mut restored: Vec<_> = applied.into_iter().map(|(e, _)| e).collect();
+            restored.extend(deferred);
+            *self.context.post_frag_clip.borrow_mut() = restored;
         }
         // pyro: a spanner's row paints that spanner alone, whole (`spanner_row_spanner`), and the
         // boxes it is in (their own boxes left out: `spanner_row_container`).
@@ -8129,6 +8929,16 @@ impl ElementCx<'_, '_> {
         }) {
             return;
         }
+        let child_transform = self.paint_child_parent_transform(child_id, parent_style_transform);
+        let prev_hoisted = self.context.hoisted_in_column.replace(None);
+        self.render_node(scene, child_id, child_transform, clip_rect);
+        self.context.hoisted_in_column.set(prev_hoisted);
+    }
+
+    /// pyro: parent transform for `child_id` including inline sticky CB and lifted/hoisted paint offsets.
+    fn paint_child_parent_transform(&self, child_id: NodeId, parent_style_transform: Affine) -> Affine {
+        let tree = self.context.dom.as_ref().tree();
+        let child = &tree[child_id];
         // pyro: moved with a sticky inline containing block (`inline_sticky_containing_block_offset`).
         let sticky = child.inline_sticky_containing_block_offset();
         let parent_style_transform = if sticky.x == 0.0 && sticky.y == 0.0 {
@@ -8136,9 +8946,68 @@ impl ElementCx<'_, '_> {
         } else {
             parent_style_transform.pre_translate(kurbo::Vec2 { x: sticky.x as f64 * self.scale, y: sticky.y as f64 * self.scale })
         };
-        let lifted = child.lifted_paint_offset(self.node.id);
+        // pyro: when `self.node.id` is a clipping/layer owner *below* `child`'s containing block
+        // (`restore_out_of_flow_stacking_owners`), compute the offset directly up to `cb` so a
+        // multi-column container *above* `cb` is never re-entered (`columns.shift_at` is already
+        // in `parent_style_transform`; WPT css-break `out-of-flow-in-multicolumn-111`).
+        let ancestor_cb_lifted = child.is_out_of_flow().then(|| child.containing_block()).flatten().and_then(|cb| {
+            if cb == self.node.id {
+                return None;
+            }
+            let root_fixed_cb = |id: NodeId| {
+                tree.get(id).is_some_and(|n| n.is_root_element() && !n.root_contains_fixed())
+            };
+            let mut offset = taffy::Point::ZERO;
+            if child.taffy_position() == taffy::Position::Fixed && root_fixed_cb(cb) {
+                let root = &tree[cb];
+                let root_scroll = *root.scroll_offset();
+                let viewport_scroll = tree.viewport_scroll();
+                offset.x += root_scroll.x as f32 + viewport_scroll.x as f32;
+                offset.y += root_scroll.y as f32 + viewport_scroll.y as f32;
+            }
+            let mut ancestor = Some(self.node.id);
+            let mut steps = 0usize;
+            while let Some(id) = ancestor {
+                if id == cb {
+                    return Some(offset);
+                }
+                steps += 1;
+                if steps > 64 {
+                    return None;
+                }
+                let node = tree.get(id)?;
+                let location = node.final_layout().location;
+                let scroll = node.scroll_offset();
+                let sticky = node.sticky_offset();
+                offset.x -= location.x + sticky.x as f32 - scroll.x as f32;
+                offset.y -= location.y + sticky.y as f32 - scroll.y as f32;
+                let next_cb = node.containing_block();
+                if node.taffy_position() == taffy::Position::Fixed
+                    && next_cb.is_some_and(root_fixed_cb)
+                {
+                    let root = &tree[next_cb.unwrap()];
+                    let root_scroll = *root.scroll_offset();
+                    let viewport_scroll = tree.viewport_scroll();
+                    offset.x -= root_scroll.x as f32 + viewport_scroll.x as f32;
+                    offset.y -= root_scroll.y as f32 + viewport_scroll.y as f32;
+                }
+                ancestor = next_cb;
+            }
+            None
+        });
+        let lifted = ancestor_cb_lifted.or_else(|| match self.context.hoisted_in_column.get() {
+            Some(container) if child.containing_block().is_some_and(|cb| cb != self.node.id) => Some(
+                blitz_dom::hoisted_child_strip_position(
+                    tree,
+                    self.node.id,
+                    child_id,
+                    container,
+                ),
+            ),
+            _ => child.lifted_paint_offset(self.node.id),
+        });
         // (pyro: not when the root is the fixed box's containing block itself: `root_contains_fixed`.)
-        let child_transform = if child.taffy_position() == taffy::Position::Fixed
+        if child.taffy_position() == taffy::Position::Fixed
             && Some(self.node.id) == self.context.root_element_id
             && lifted.is_none()
             && !self.node.root_contains_fixed()
@@ -8155,8 +9024,7 @@ impl ElementCx<'_, '_> {
             })
         } else {
             parent_style_transform
-        };
-        self.render_node(scene, child_id, child_transform, clip_rect);
+        }
     }
 
     /// pyro: the paint level of `child`, one of this node's `paint_children` (as
@@ -8223,6 +9091,7 @@ impl ElementCx<'_, '_> {
     /// all in-flow boxes (a float or positioned box needs its layer).
     fn scroller_in_phases(&self, child: &Node) -> bool {
         child.scroller_paints_in_ancestor_phases()
+            && self.context.dom.as_ref().fieldset_rendered_legend(child.id).is_none()
             && child.paint_children.borrow().as_ref().is_some_and(|children| {
                 let tree = self.context.dom.as_ref().tree();
                 children.iter().all(|&id| self.paint_level(&tree[id]) == 0)
@@ -8323,6 +9192,8 @@ impl ElementCx<'_, '_> {
         // pyro: a collapsed table's borders, over the backgrounds of the blocks in its cells
         // (Blink paints them after its descendants' block backgrounds), under their floats and
         // inline content.
+        let eb_own = self.context.early_break_own_clip(self.node.id);
+        let eb_borders = self.context.push_eb_clip(eb_own, scene);
         if self.table_borders_in_phases()
             && !self.table_borders_deferred()
             && self.style.get_inherited_box().visibility == StyloVisibility::Visible
@@ -8342,6 +9213,7 @@ impl ElementCx<'_, '_> {
             scene.push_clip_layer(Fill::NonZero, self.transform, rect);
         }
         self.draw_inline_backplate(scene, content_position);
+        self.context.layer_manager.maybe_pop_layer(scene, eb_borders);
         if let Some(children) = &*self.node.paint_children.borrow() {
             let tree = self.context.dom.as_ref().tree();
             for &child_id in children {
@@ -8353,8 +9225,10 @@ impl ElementCx<'_, '_> {
         if clamp_clip.is_some() {
             scene.pop_layer();
         }
+        let eb_inline = self.context.push_eb_clip(eb_own, scene);
         self.draw_marker(scene, content_position);
         self.draw_inline_layout(scene, content_position);
+        self.context.layer_manager.maybe_pop_layer(scene, eb_inline);
     }
 
     fn draw_after_flow_foreground(&self, scene: &mut impl PaintScene, parent_style_transform: Affine, clip_rect: Rect, content_position: Point, outer_outlines: bool) {
@@ -8362,7 +9236,13 @@ impl ElementCx<'_, '_> {
             let clamp = &self.style.get_box().line_clamp;
             (!clamp.webkit_legacy && !clamp.max_lines.is_none()).then(|| Rect::new(-1e7, -1e7, 1e7, self.frame.content_box.y1))
         };
-        self.draw_inline_boxes_over_atomics(scene, content_position);
+        if let Some((t, r)) = self.context.early_break_own_clip(self.node.id) {
+            let pushed = self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, t, &r, None, None);
+            self.draw_inline_boxes_over_atomics(scene, content_position);
+            self.context.layer_manager.maybe_pop_layer(scene, pushed);
+        } else {
+            self.draw_inline_boxes_over_atomics(scene, content_position);
+        }
         if self.context.deferred_outlines.get() {
             self.draw_flow_children(scene, parent_style_transform, clip_rect, FlowPhase::Outline);
         }
@@ -8483,22 +9363,19 @@ impl ElementCx<'_, '_> {
             between.1 += location.y - scroll.y as f32;
             if let Some(styles) = node.primary_styles().filter(|_| node.element_data().is_some())
                 && self.context.should_clip_node(node, &styles)
+                && !self.context.is_in_fieldset_rendered_legend(id, hoisted_child.node_id)
             {
                 let origin = Vec2::new(
                     f64::from(position.x - between.0 + location.x) * self.scale,
                     f64::from(position.y - between.1 + location.y) * self.scale,
                 );
                 let frame = create_css_rect(&styles, node.final_layout(), self.scale);
-                let mut clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some_and(|t| !t.is_multiline)) {
+                let clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some_and(|t| !t.is_multiline)) {
                     frame.text_input_clip_path()
                 } else {
-                    box_shadow::overflow_clip_path(&frame, &styles, self.scale)
+                    let clip_frame = box_shadow::fieldset_anonymous_clip_frame(self.context, node, &frame, &styles, self.scale);
+                    box_shadow::overflow_clip_path(clip_frame.as_ref().unwrap_or(&frame), &styles, self.scale)
                 };
-                // pyro: a fieldset's clip leaves its rendered legend out (`overflow_clip_path`).
-                if let Some(legend) = self.context.fieldset_legend_rect(id) {
-                    use kurbo::Shape as _;
-                    clip.extend(legend.scale_from_origin(self.scale).path_elements(0.1));
-                }
                 clips.push((id, parent_style_transform.pre_translate(origin), clip));
             }
             current = node.containing_block().or_else(|| node.layout_parent.get());
@@ -8563,8 +9440,10 @@ impl ElementCx<'_, '_> {
             // pyro: a stacking context hoisted here out of a multi-column container below this
             // element is painted in each column it is in, moved and clipped as the column's own
             // content (Chromium; WPT css-multicol `ancestor-toggle-spanner-002`).
-            if clips.is_empty()
+            if self.context.hoisted_in_column.get().is_none()
+                && clips.is_empty()
                 && let Some((container, origin, child_top, child_bottom)) = self.multicol_between(hoisted_child.node_id)
+                && !self.context.dom.as_ref().is_column_spanner_of(container, hoisted_child.node_id)
                 && let Some(columns) = self.context.dom.as_ref().column_fragments(container)
                 && columns.fragments.len() > 1
             {
@@ -8577,13 +9456,36 @@ impl ElementCx<'_, '_> {
                 let strip = blitz_dom::hoisted_child_strip_position(self.node.tree(), self.node.id, hoisted_child.node_id, container);
                 let child_node = &self.node.tree()[hoisted_child.node_id];
                 let pos = kurbo::Vec2 { x: (strip.x + sticky.x) as f64 * self.scale, y: (strip.y + sticky.y) as f64 * self.scale };
-                // (The columns its range reaches, not spanners' rows: as hit testing finds it.)
-                for fragment in columns.hoisted_columns(child_top, child_bottom) {
+                let use_post_frag = subtree_has_post_frag_offset(self.node.tree(), hoisted_child.node_id, true, None);
+                let direct_post_frag = use_post_frag
+                    && !subtree_has_post_frag_offset(self.node.tree(), hoisted_child.node_id, false, None);
+                let outer_transform_range = self.context.transform_column_range.get();
+                // (The columns its range reaches, not spanners' rows: as hit testing finds it.
+                // Also include an early-broken non-spanner column when the OOF's containing block
+                // continues past `fragment.end` and the column retains empty pre-footer space
+                // before any repeated footer: WPT css-break `forced-break-before-repeated-footer-001`.)
+                let tree = self.node.tree();
+                let cb_end = child_node
+                    .containing_block()
+                    .filter(|&cb| cb != container)
+                    .and_then(|cb| {
+                        static_top_in_container(tree, container, cb, false)
+                            .map(|top| top + tree[cb].final_layout().size.height)
+                    });
+                for fragment in columns.fragments.iter().filter(|f| !f.spanner) {
+                    let effective_end = if cb_end.is_some_and(|end| end > fragment.end + 0.5) {
+                        early_break_pre_footer_end(columns, fragment).unwrap_or(fragment.end)
+                    } else {
+                        fragment.end
+                    };
+                    if !(child_top < effective_end && child_bottom > fragment.start) {
+                        continue;
+                    }
                     let range = Rect::new(
                         -1e7,
                         ((origin.y + fragment.start as f64) * scale).max(-1e7),
                         1e7,
-                        ((origin.y + fragment.end as f64) * scale).min(1e7),
+                        ((origin.y + effective_end as f64) * scale).min(1e7),
                     );
                     // (Its border box where Chromium snaps it: the column's exact edge plus its own
                     // unrounded place, rounded; not the rounded column edge plus its rounded place,
@@ -8596,8 +9498,15 @@ impl ElementCx<'_, '_> {
                     let x = (((fragment.offset.x + exact) as f64 + along + unrounded) * scale).round() - (along + rounded) * scale;
                     let offset = Vec2::new(x, fragment.offset.y as f64 * scale);
                     let moved = parent_style_transform.pre_translate(offset);
-                    let pushed =
-                        self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, moved, &range, None, None);
+                    let unclipped_top = fragment.start.is_infinite() || child_top >= fragment.start - 0.01;
+                    self.context
+                        .transform_column_range
+                        .set(Some((container, fragment.start, effective_end)));
+                    let pushed = if use_post_frag {
+                        false
+                    } else {
+                        self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, moved, &range, None, None)
+                    };
                     // pyro: inside the clips of the boxes between it and the container, moved with
                     // the column as they are (an `overflow: clip` box broken across the columns:
                     // painted unclipped, it showed where hit testing, as Chromium, finds nothing).
@@ -8609,12 +9518,54 @@ impl ElementCx<'_, '_> {
                             self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, *clip_transform, clip, None, None)
                         })
                         .collect();
-                    self.render_node(scene, hoisted_child.node_id, moved.pre_translate(pos), clip_rect);
+                    let child_parent = moved.pre_translate(pos);
+                    let direct_clip_pushed = if direct_post_frag {
+                        self.context
+                            .post_frag_local_clip(
+                                container,
+                                hoisted_child.node_id,
+                                fragment.start,
+                                effective_end,
+                                unclipped_top,
+                                self.context.column_block_offset.get(),
+                            )
+                            .is_some_and(|local_clip| {
+                                let child_t = self.context.node_transform(child_node, child_parent);
+                                self.context.layer_manager.maybe_push_layer(
+                                    scene,
+                                    true,
+                                    BlendMode::default(),
+                                    1.0,
+                                    child_t,
+                                    &local_clip,
+                                    None,
+                                    None,
+                                )
+                            })
+                    } else {
+                        if use_post_frag {
+                            self.context.post_frag_clip.borrow_mut().push((
+                                container,
+                                fragment.start,
+                                effective_end,
+                                unclipped_top,
+                                self.context.column_block_offset.get(),
+                            ));
+                        }
+                        false
+                    };
+                    self.render_node(scene, hoisted_child.node_id, child_parent, clip_rect);
+                    if direct_clip_pushed {
+                        self.context.layer_manager.maybe_pop_layer(scene, true);
+                    } else if use_post_frag {
+                        self.context.post_frag_clip.borrow_mut().pop();
+                    }
                     for pushed in clip_layers.into_iter().rev() {
                         self.context.layer_manager.maybe_pop_layer(scene, pushed);
                     }
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
                 }
+                self.context.transform_column_range.set(outer_transform_range);
                 continue;
             }
             let mut recorded = None;
@@ -8623,9 +9574,9 @@ impl ElementCx<'_, '_> {
                 let mut child = Scene::new();
                 if let Some(budget) = self.capture_budget {
                     if !budget.take(1) { return; }
-                    self.render_node(&mut crate::capture::Recording(&mut child, budget), hoisted_child.node_id, transform, child_clip_rect);
+                    self.render_node_eb(&mut crate::capture::Recording(&mut child, budget), hoisted_child.node_id, transform, child_clip_rect);
                     if budget.exhausted.get() { return; }
-                } else { self.render_node(&mut child, hoisted_child.node_id, transform, child_clip_rect); }
+                } else { self.render_node_eb(&mut child, hoisted_child.node_id, transform, child_clip_rect); }
                 if !child.commands.iter().any(reads_backdrop) {
                     match crate::bounds::scene_bounds(&child.commands) {
                         // All of them, or none: a box one clip cuts is painted in all of its clips, as
@@ -8668,11 +9619,31 @@ impl ElementCx<'_, '_> {
             }
             match recorded {
                 Some(child) => scene.append_scene(child, Affine::IDENTITY),
-                None => self.render_node(scene, hoisted_child.node_id, transform, child_clip_rect),
+                None => self.render_node_eb(scene, hoisted_child.node_id, transform, child_clip_rect),
             }
         }
         for &(_, _, pushed) in open.iter().rev() {
             self.context.layer_manager.maybe_pop_layer(scene, pushed);
+        }
+    }
+
+    fn render_node_eb(&self, scene: &mut impl PaintScene, node_id: NodeId, transform: Affine, clip_rect: Rect) {
+        match self.context.early_break_action(node_id) {
+            EarlyBreakAction::None | EarlyBreakAction::EnterAncestor => {
+                self.render_node(scene, node_id, transform, clip_rect);
+            }
+            EarlyBreakAction::UnclipOof => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                self.render_node(scene, node_id, transform, clip_rect);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
+            EarlyBreakAction::ClipFlow(t, r) => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                let pushed = self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, t, &r, None, None);
+                self.render_node(scene, node_id, transform, clip_rect);
+                self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
         }
     }
 
@@ -8738,81 +9709,6 @@ impl ElementCx<'_, '_> {
         if let Some(hoisted) = &self.node.stacking_context {
             self.draw_hoisted_children(scene, hoisted.pos_z_hoisted_children(), parent_style_transform, clip_rect);
         }
-    }
-
-    /// pyro: the content of an inline `<svg>`'s `<foreignObject>` (a root laid out in a box of
-    /// its size, `BaseDocument::svg_foreign_objects`), in the place usvg draws its stand-in
-    /// image: its box `0..size` mapped onto the image's `0..fo.size`. usvg applied the element's
-    /// own transform, clip path, mask, filter and opacity to the image; its box is cut at its
-    /// edges unless its `overflow` is visible (the UA sheet's is hidden, as Chromium's).
-    #[cfg(feature = "svg")]
-    fn draw_foreign_object<S: PaintScene>(&self, scene: &mut S, fo: anyrender_svg::ForeignObject) {
-        let id = NodeId::from_u64(fo.id);
-        let Some(node) = self.context.dom.get_node(id) else { return };
-        if node.element_data().is_none() || node.layout_parent.get() != Some(self.node.id) {
-            return;
-        }
-        let Some(style) = node.primary_styles() else { return };
-        let layout = *node.final_layout();
-        let (width, height) = (f64::from(layout.size.width), f64::from(layout.size.height));
-        if width <= 0.0 || height <= 0.0 {
-            return;
-        }
-        let scale = self.scale;
-        let transform = fo.transform * Affine::scale_non_uniform(fo.size.0 / (width * scale), fo.size.1 / (height * scale));
-        let cx = self.context.element_cx(node, layout, transform, None);
-        let overflow = style.get_box();
-        let clips = overflow.overflow_x != style::values::computed::Overflow::Visible
-            || overflow.overflow_y != style::values::computed::Overflow::Visible;
-        drop(style);
-        let clip_rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
-        let pb = (layout.padding + layout.border).map(f64::from);
-        let content_position = Point { x: pb.left * scale, y: pb.top * scale };
-        // pyro: its `backdrop-filter`, over its box (the capture and the draw markers
-        // `render_element` pushes; anyrender_vello_cpu `backdrop`): WPT filter-effects
-        // `backdrop-filter-svg-foreignObject`.
-        let backdrop = convert_filters(
-            &cx.style.get_effects().backdrop_filter.0,
-            scale,
-            &cx.style.clone_color(),
-            self.context.dom,
-        )
-        .map(Arc::new);
-        if let Some(backdrop) = backdrop {
-            let border_box = Rect::new(0.0, 0.0, width * scale, height * scale).to_path(0.1);
-            scene.push_layer(Fill::NonZero, BlendMode::default(), 0.0, transform, &border_box, None, Some(backdrop.clone()));
-            scene.pop_layer();
-            scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &border_box, None, Some(backdrop));
-            scene.pop_layer();
-        }
-        // pyro: SVG 2 / Compositing 2: `<foreignObject>` establishes a stacking context (isolated
-        // compositing group), so descendants with `mix-blend-mode` do not blend with content outside it.
-        let layer_clip = if clips {
-            Rect::new(0.0, 0.0, width * scale, height * scale)
-        } else {
-            Rect::new(-1e6, -1e6, 1e6, 1e6)
-        };
-        scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &layer_clip, None, None);
-        if cx.style.get_inherited_box().visibility == StyloVisibility::Visible {
-            cx.draw_background(scene);
-            cx.draw_border(scene);
-        }
-        if node.flags.intersects(
-            blitz_dom::node::NodeFlags::HAS_FLOAT_PAINT_CHILDREN | blitz_dom::node::NodeFlags::FLOW_BOXES_OVERLAP,
-        ) {
-            cx.draw_children_in_phases(scene, transform, clip_rect, content_position);
-        } else {
-            cx.draw_neg_z_children(scene, transform, clip_rect);
-            cx.draw_inline_layout(scene, content_position);
-            cx.draw_children_above(scene, transform, clip_rect);
-            if !cx.has_positioned_level_children() {
-                cx.draw_inline_boxes_over_atomics(scene, content_position);
-            }
-        }
-        scene.pop_layer();
-        #[cfg(feature = "scrollbars")]
-        cx.draw_scrollbars(scene);
-        cx.draw_classic_scrollbars(scene);
     }
 
     /// pyro: see [`Self::draw_svg`]; `false` when the image is drawn from its usvg tree.
@@ -8955,6 +9851,8 @@ impl ElementCx<'_, '_> {
             unfiltered
         } else if with_selection.is_some() {
             with_selection
+        } else if svg.has_smil_images {
+            self.context.dom.as_ref().inline_svg_at_time(self.node.id, width / units, height / units, self.image_time_ms())
         } else if svg.viewport_dependent {
             self.context.dom.as_ref().inline_svg_at_viewport(self.node.id, width / units, height / units)
         } else {
@@ -8968,7 +9866,11 @@ impl ElementCx<'_, '_> {
         if self.element.name.local != local_name!("svg") && svg.intrinsic_dimensions.degenerate_view_box {
             return;
         }
-        let sized = svg.sized(width / units, height / units);
+        let sized = svg.sized_at_time(
+            width / units,
+            height / units,
+            svg.has_smil_images.then(|| self.image_time_ms()),
+        );
         let svg = sized.as_ref().unwrap_or(svg);
         let svg_size = svg.tree.size();
 
@@ -9194,13 +10096,8 @@ impl ElementCx<'_, '_> {
                     // index ranges) are not noted here.
                     let mut recording = anyrender::recording::Scene::new();
                     let mut foreign: Vec<std::ops::Range<usize>> = Vec::new();
-                    let mut handler = |scene: &mut anyrender::recording::Scene, node: &anyrender_svg::usvg::Node| match anyrender_svg::foreign_object() {
-                        Some(fo) => {
-                            let start = scene.commands.len();
-                            self.draw_foreign_object(scene, fo);
-                            foreign.push(start..scene.commands.len());
-                        }
-                        None => anyrender_svg::draw_error_box(scene, node),
+                    let mut handler = |scene: &mut anyrender::recording::Scene, node: &anyrender_svg::usvg::Node| {
+                        self.context.handle_svg_error_recording(scene, node, &mut foreign);
                     };
                     anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
                         match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
@@ -9230,9 +10127,8 @@ impl ElementCx<'_, '_> {
                     }
                     scene.append_scene(recording, Affine::IDENTITY);
                 } else {
-                let mut handler = |scene: &mut _, node: &anyrender_svg::usvg::Node| match anyrender_svg::foreign_object() {
-                    Some(fo) => self.draw_foreign_object(scene, fo),
-                    None => anyrender_svg::draw_error_box(scene, node),
+                let mut handler = |scene: &mut _, node: &anyrender_svg::usvg::Node| {
+                    self.context.handle_svg_error(scene, node);
                 };
                 anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
                     match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
@@ -9488,7 +10384,9 @@ impl ElementCx<'_, '_> {
         if icon_style.get_box().display.is_none() {
             return;
         }
-        use style::values::computed::{FillRule, Margin, MaxSize, Size};
+        use style::values::computed::length::MaxSize;
+        use style::values::computed::{Margin, Size};
+        use style::values::generics::basic_shape::FillRule;
         use style::values::generics::svg::{SVGLength, SVGPaintKind};
 
         let em = self.style.get_font().font_size.computed_size().px();
@@ -9497,6 +10395,11 @@ impl ElementCx<'_, '_> {
             Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()).unwrap_or(em),
             _ => em,
         };
+        if let MaxSize::LengthPercentage(lp) = &pos.max_height
+            && let Some(max_h) = lp.0.to_length().map(|l| l.px())
+        {
+            h = h.min(max_h);
+        }
         if let Size::LengthPercentage(lp) = &pos.min_height
             && let Some(mh) = lp.0.to_length().map(|l| l.px())
         {
@@ -9507,13 +10410,13 @@ impl ElementCx<'_, '_> {
         {
             h = h.min(mh);
         }
-        let h = h.clamp(em, 1.5 * em);
+        let h = h.clamp(1.0, (1.5 * em).max(1.0));
 
         let margin_end = match &icon_style.get_margin().margin_right {
             Margin::LengthPercentage(lp) => lp.to_length().map(|l| l.px()).unwrap_or(0.0),
             _ => 0.0,
         }
-        .clamp(0.0, 3.0 * em);
+        .clamp(0.0, (3.0 * em).max(0.0));
 
         let current_color = self.style.clone_color();
         let svg = icon_style.get_inherited_svg();
@@ -9552,7 +10455,20 @@ impl ElementCx<'_, '_> {
             let ring_stroke = Stroke::new((r * 0.25).max(1.0));
             if let Some(fc) = fill_color {
                 scene.stroke(&ring_stroke, self.transform, fc, None, &circle);
-                scene.fill(Fill::NonZero, self.transform, fc, None, &kurbo::Circle::new((cx, cy), r * 0.4));
+                scene.fill(fill_rule, self.transform, fc, None, &kurbo::Circle::new((cx, cy), r * 0.4));
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
+            }
+        } else if tag == "microphone" {
+            // Concentric subpaths with matching winding so `fill-rule: evenodd` vs `nonzero` renders distinctly.
+            if let Some(fc) = fill_color {
+                use kurbo::Shape as _;
+                let mut mic_path = circle.into_path(0.1);
+                mic_path.extend(kurbo::Circle::new((cx, cy), r * 0.45).into_path(0.1));
+                scene.fill(fill_rule, self.transform, fc, None, &mic_path);
             }
             if let Some(sc) = stroke_color
                 && stroke_width > 0.0
@@ -10020,7 +10936,14 @@ impl ElementCx<'_, '_> {
 
             let overflow_visible = is_svg_subdoc && replaced_overflow_is_visible(self.element, &self.style);
             let box_rect = Rect::new(0.0, 0.0, content.width(), content.height());
-            if let Some(pr) = paint_rect
+            if !overflow_visible
+                && let Some(vp) = root_svg_viewport
+            {
+                let full_rect = Rect::from_origin_size((svg_offset.x, svg_offset.y), vp);
+                if box_rect.intersect(full_rect).is_zero_area() {
+                    return;
+                }
+            } else if let Some(pr) = paint_rect
                 && !overflow_visible
                 && box_rect.intersect(pr).is_zero_area()
             {
@@ -10070,24 +10993,19 @@ impl ElementCx<'_, '_> {
                     scene.append_scene(recording, transform * Affine::translate(svg_offset));
                 }
             } else if is_svg_subdoc {
-                let mut clips_pushed = 0;
+                // pyro: clip to the host `<object>`/`<embed>`'s content edge; do not push a second
+                // `paint_rect` clip here: `draw_svg` inside `recording` already clips the SVG to its
+                // viewport (`svg_viewport`) when needed, and a duplicate clip at fractional
+                // `object-position` offsets causes double antialiasing (`object-position-svg-*`),
+                // while `object-view-box` draws the whole SVG around the view box wherever the
+                // content box has room (`object-view-box-fit-*-svg-object`).
                 if self.content_edge_is_rounded() {
                     scene.push_clip_layer(Fill::NonZero, self.transform, &self.frame.content_box_path());
-                    clips_pushed += 1;
                 } else {
                     scene.push_clip_layer(Fill::NonZero, transform, &box_rect);
-                    clips_pushed += 1;
-                }
-                if let Some(pr) = paint_rect
-                    && !(pr.x0 <= 0.0 && pr.y0 <= 0.0 && pr.x1 >= content.width() && pr.y1 >= content.height())
-                {
-                    scene.push_clip_layer(Fill::NonZero, transform, &pr);
-                    clips_pushed += 1;
                 }
                 scene.append_scene(recording, transform * Affine::translate(svg_offset));
-                for _ in 0..clips_pushed {
-                    scene.pop_layer();
-                }
+                scene.pop_layer();
             } else {
                 let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
                 scene.push_clip_layer(Fill::NonZero, transform, &clip);
@@ -10358,8 +11276,9 @@ struct InlineBoxFragment {
     /// pyro: its element's style on the first line, in place of its own (`::first-line`).
     style: Option<style::servo_arc::Arc<ComputedValues>>,
     /// pyro: a fragment of a vertical writing mode's turned line: `left` and `right` are its top
-    /// and bottom sides.
+    /// and bottom sides (or bottom and top when `counterclockwise` for `sideways-lr`).
     turned: bool,
+    counterclockwise: bool,
 }
 
 /// pyro: the last cell (in tree order, which is the order positioned boxes paint in) of a collapsed
@@ -10581,9 +11500,11 @@ fn has_visible_outline(style: &ComputedValues) -> bool {
 }
 
 /// pyro: vertical relative positioning offset of `id` in CSS px (CSS 2.1 § 9.4.3).
-fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
-    let node = &tree[id];
-    let Some(style) = node.primary_styles() else { return 0.0 };
+fn relative_offset_block_against(
+    style: &ComputedValues,
+    cb_size: taffy::Size<f32>,
+    vertical_rtl: Option<bool>,
+) -> f32 {
     if style.get_box().position != style::computed_values::position::T::Relative {
         return 0.0;
     }
@@ -10593,14 +11514,12 @@ fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: O
         _ => None,
     };
     match vertical_rtl {
-        None => {
-            let cb_h = node.layout_parent.get().map_or(0.0, |p| tree[p].final_layout().size.height);
-            resolve(&pos.top, cb_h).or_else(|| resolve(&pos.bottom, cb_h).map(|b| -b)).unwrap_or(0.0)
-        }
+        None => resolve(&pos.top, cb_size.height)
+            .or_else(|| resolve(&pos.bottom, cb_size.height).map(|b| -b))
+            .unwrap_or(0.0),
         Some(rtl) => {
-            let cb_w = node.layout_parent.get().map_or(0.0, |p| tree[p].final_layout().size.width);
-            let left = resolve(&pos.left, cb_w);
-            let right = resolve(&pos.right, cb_w);
+            let left = resolve(&pos.left, cb_size.width);
+            let right = resolve(&pos.right, cb_size.width);
             if rtl {
                 right.or_else(|| left.map(|l| -l)).unwrap_or(0.0)
             } else {
@@ -10608,6 +11527,48 @@ fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: O
             }
         }
     }
+}
+
+/// pyro: vertical relative positioning offset of `id` in CSS px (CSS 2.1 § 9.4.3).
+fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
+    let node = &tree[id];
+    let Some(style) = node.primary_styles() else { return 0.0 };
+    let cb_size = node.layout_parent.get().map_or(taffy::Size::ZERO, |p| tree[p].final_layout().size);
+    relative_offset_block_against(&style, cb_size, vertical_rtl)
+}
+
+/// pyro: relative block offset inherited by an in-flow float/atomic child from enclosing relative
+/// inline flow spans up to its inline root `layout_parent`.
+fn inline_ancestor_relative_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
+    let node = &tree[id];
+    if node.is_out_of_flow() {
+        return 0.0;
+    }
+    let Some(root) = node.layout_parent.get() else {
+        return 0.0;
+    };
+    if !tree[root].flags.is_inline_root() {
+        return 0.0;
+    }
+    let cb_size = tree[root].final_layout().size;
+    let mut total = 0.0f32;
+    let mut cur = node.parent;
+    let mut steps = 0;
+    while let Some(anc) = cur.filter(|&a| a != root) {
+        steps += 1;
+        if steps > 64 {
+            break;
+        }
+        let anc_node = &tree[anc];
+        if let Some(style) = anc_node.primary_styles() {
+            if !style.clone_display().is_inline_flow() {
+                break;
+            }
+            total += relative_offset_block_against(&style, cb_size, vertical_rtl);
+        }
+        cur = anc_node.parent;
+    }
+    total
 }
 
 /// pyro: relative block offset baked into an OOF box by a `split_inline` containing block.
@@ -10648,6 +11609,73 @@ fn split_inline_cb_relative_block(tree: &blitz_dom::NodeTree, id: NodeId, vertic
     0.0
 }
 
+/// pyro: whether `id` is a leaf element whose painting consists only of a plain unrounded
+/// `border-box` solid background color (no children, inline layout, borders, shadows, outlines,
+/// clipping, or effects), so `post_frag_clip` can clip its background rect directly without
+/// pushing a `push_clip_layer`.
+fn is_plain_solid_bg_leaf(dom: &BaseDocument, id: NodeId) -> bool {
+    let Some(node) = dom.get_node(id) else {
+        return false;
+    };
+    if node.paint_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
+        || node.flags.is_inline_root()
+        || node.flags.contains(blitz_dom::node::NodeFlags::INLINE_PASS_ENTRY)
+        || node.is_split_inline()
+        || node.is_inline_with_only_block_children()
+        || node.is_root_element()
+        || node.data.is_element_with_tag_name(&local_name!("fieldset"))
+        || node.layout_data().table_cell_index != u32::MAX
+        || !dom.table_cell_positioned_parts(id).iter().all(Option::is_none)
+    {
+        return false;
+    }
+    let Some(el) = node.element_data() else {
+        return false;
+    };
+    if !matches!(el.special_data, blitz_dom::node::SpecialElementData::None) {
+        return false;
+    }
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    let box_style = style.get_box();
+    let effects = style.get_effects();
+    let border = style.get_border();
+    let outline = style.get_outline();
+    let zero_lp_pct = |lp: &style::values::computed::NonNegativeLengthPercentage| {
+        lp.0.resolve(style::values::computed::CSSPixelLength::new(0.0)).px() == 0.0
+            && lp.0.resolve(style::values::computed::CSSPixelLength::new(100.0)).px() == 0.0
+    };
+    !box_style.display.is_inline_flow()
+        && matches!(box_style.overflow_x, style::values::computed::Overflow::Visible)
+        && matches!(box_style.overflow_y, style::values::computed::Overflow::Visible)
+        && !box_style.used_containment().contains(style::values::specified::box_::Contain::PAINT)
+        && effects.opacity >= 1.0
+        && effects.filter.0.is_empty()
+        && effects.backdrop_filter.0.is_empty()
+        && effects.box_shadow.0.is_empty()
+        && matches!(effects.mix_blend_mode, style::computed_values::mix_blend_mode::T::Normal)
+        && outline.outline_style.none_or_hidden()
+        && border.border_top_style.none_or_hidden()
+        && border.border_right_style.none_or_hidden()
+        && border.border_bottom_style.none_or_hidden()
+        && border.border_left_style.none_or_hidden()
+        && zero_lp_pct(&border.border_top_left_radius.0.width)
+        && zero_lp_pct(&border.border_top_left_radius.0.height)
+        && zero_lp_pct(&border.border_top_right_radius.0.width)
+        && zero_lp_pct(&border.border_top_right_radius.0.height)
+        && zero_lp_pct(&border.border_bottom_right_radius.0.width)
+        && zero_lp_pct(&border.border_bottom_right_radius.0.height)
+        && zero_lp_pct(&border.border_bottom_left_radius.0.width)
+        && zero_lp_pct(&border.border_bottom_left_radius.0.height)
+        && dom.transition_paint.as_deref().is_none_or(|state| !state.roots.contains_key(&id))
+        && !node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)
+        && matches!(style.get_clip_path(), style::values::computed::basic_shape::ClipPath::None)
+        && matches!(effects.clip, style::values::generics::ClipRectOrAuto::Auto)
+        && style.get_svg().mask_image.0.iter().all(|img| matches!(img, style::values::generics::image::GenericImage::None))
+        && matches!(border.border_image_source, style::values::generics::image::GenericImage::None)
+}
+
 /// pyro: whether `id` has a post-fragmentation offset (`position: relative` or CSS `transform`).
 fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> bool {
     let node = &tree[id];
@@ -10656,6 +11684,7 @@ fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rt
     }
     relative_offset_block(tree, id, vertical_rtl).abs() > 0.01
         || split_inline_cb_relative_block(tree, id, vertical_rtl).abs() > 0.01
+        || inline_ancestor_relative_block(tree, id, vertical_rtl).abs() > 0.01
 }
 
 /// pyro: whether `root` (if `include_root`) or any paint descendant has a post-fragmentation offset.
@@ -10688,14 +11717,305 @@ pub(super) fn subtree_has_post_frag_offset(
     false
 }
 
+/// pyro: whether `id` is a column-range wrapper (`run_wrappers` or a non-clipping
+/// `is_split_inline` wrapper without post-fragmentation offsets) whose children are filtered
+/// individually by `column_share`.
+fn is_column_range_wrapper(
+    tree: &blitz_dom::NodeTree,
+    columns: &blitz_dom::ColumnFragments,
+    id: NodeId,
+    vertical_rtl: Option<bool>,
+) -> bool {
+    if columns.run_wrappers.contains(&id) {
+        return true;
+    }
+    let node = &tree[id];
+    if !node.is_split_inline() {
+        return false;
+    }
+    let visible_box = node.primary_styles().is_some_and(|s| {
+        let b = s.get_box();
+        matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+            && matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+            && !b.used_containment().contains(style::values::specified::box_::Contain::PAINT)
+    });
+    visible_box && !subtree_has_post_frag_offset(tree, id, true, vertical_rtl)
+}
+
+/// pyro: when a fragmented in-flow BFC (`flow-root` or clipping box) has no in-flow child
+/// covering `start` and resumes after a sibling float occupying `[start..resume_y]` in the
+/// column `[start, end]`, its fragment in this column starts at `resume_y` (CSS Break 3).
+fn bfc_float_resume_start(
+    tree: &blitz_dom::NodeTree,
+    container: NodeId,
+    child_id: NodeId,
+    child_top: f32,
+    start: f32,
+    end: f32,
+) -> Option<f32> {
+    let child = &tree[child_id];
+    if child.is_out_of_flow() || child_top >= start - 0.5 {
+        return None;
+    }
+    let is_bfc = child.primary_styles().is_some_and(|s| {
+        let d = s.clone_display();
+        let b = s.get_box();
+        matches!(d.inside(), style::values::specified::box_::DisplayInside::FlowRoot)
+            || !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+            || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+            || b.used_containment().intersects(
+                style::values::specified::box_::Contain::LAYOUT | style::values::specified::box_::Contain::PAINT,
+            )
+    });
+    if !is_bfc {
+        return None;
+    }
+    let kids = child.layout_children.borrow();
+    let kids = kids.as_deref()?;
+    let mut resume_y: Option<f32> = None;
+    for &kid_id in kids {
+        let kid = &tree[kid_id];
+        if kid.is_out_of_flow() {
+            continue;
+        }
+        let kl = kid.final_layout();
+        let k_top = child_top + kl.location.y;
+        let k_bot = k_top + kl.size.height;
+        if k_top < start - 0.5 && k_bot > start + 0.5 {
+            return None;
+        }
+        if k_top >= start - 0.5 && k_bot > start + 0.5 {
+            resume_y = Some(resume_y.map_or(k_top, |r| r.min(k_top)));
+        }
+    }
+    let resume_y = resume_y.filter(|&r| r > start + 0.5 && r < end)?;
+    let c_left = child.final_layout().location.x;
+    let c_right = c_left + child.final_layout().size.width;
+    let has_blocking_float = tree[container].paint_children.borrow().as_deref().is_some_and(|siblings| {
+        siblings.iter().any(|&sid| {
+            let s = &tree[sid];
+            if sid == child_id
+                || s.is_out_of_flow()
+                || s.primary_styles().is_none_or(|st| st.clone_float() == style::computed_values::float::T::None)
+            {
+                return false;
+            }
+            let Some(f_top) = static_top_in_container(tree, container, sid, false) else {
+                return false;
+            };
+            let sl = s.final_layout();
+            let f_bot = f_top + sl.size.height;
+            let f_left = sl.location.x;
+            let f_right = f_left + sl.size.width;
+            f_left < c_right - 0.5
+                && f_right > c_left + 0.5
+                && f_top >= start - 0.5
+                && f_top < resume_y - 0.5
+                && f_bot >= resume_y - 0.5
+        })
+    });
+    has_blocking_float.then_some(resume_y)
+}
+
+/// pyro: end of pre-footer column space (CSS px in container strip) when `fragment` broke
+/// early before a repeated table footer (`footer_h > 0`), leaving space between `fragment.end`
+/// and the repeated footer.
+fn early_break_pre_footer_end(
+    columns: &blitz_dom::ColumnFragments,
+    fragment: &blitz_dom::ColumnFragment,
+) -> Option<f32> {
+    if fragment.spanner || !fragment.end.is_finite() {
+        return None;
+    }
+    let row_h = columns
+        .fragments
+        .iter()
+        .filter(|f| !f.spanner && (f.top - fragment.top).abs() < 0.5)
+        .map(|f| f.height - f.extended)
+        .fold(fragment.height - fragment.extended, f32::max);
+    let footer_h: f32 = columns
+        .repeated
+        .iter()
+        .filter(|r| {
+            (r.x - fragment.x).abs() < 0.5
+                && r.top >= fragment.top + row_h * 0.5 - 0.5
+                && r.top + r.height <= fragment.top + row_h + 0.5
+        })
+        .map(|r| r.height)
+        .sum();
+    if footer_h <= 0.0 {
+        return None;
+    }
+    let pre_footer_end = fragment.top + row_h - footer_h - fragment.offset.y;
+    (pre_footer_end > fragment.end + 0.5).then_some(pre_footer_end)
+}
+
+/// pyro: collects out-of-flow descendants of `root` whose containing block continues past `end`
+/// and whose strip bounds overlap `(end, pre_footer_end)`, along with all paint-tree ancestors
+/// between `root` and those out-of-flow nodes.
+fn collect_early_break_oofs(
+    tree: &blitz_dom::NodeTree,
+    container: NodeId,
+    root: NodeId,
+    end: f32,
+    pre_footer_end: f32,
+) -> Option<(HashSet<NodeId>, HashSet<NodeId>)> {
+    let mut ancestors = HashSet::new();
+    let mut oofs = HashSet::new();
+    let mut path: Vec<NodeId> = Vec::new();
+    let mut stack: Vec<(NodeId, bool)> = vec![(root, true)];
+    let mut visited = 0usize;
+    while let Some((id, enter)) = stack.pop() {
+        if !enter {
+            path.pop();
+            continue;
+        }
+        visited += 1;
+        if visited > 512 {
+            break;
+        }
+        if id != root && tree[id].is_out_of_flow() {
+            if let Some(cb) = tree[id].containing_block()
+                && {
+                    let cb_end = if cb == container {
+                        f32::INFINITY
+                    } else {
+                        static_top_in_container(tree, container, cb, false)
+                            .map_or(0.0, |top| top + tree[cb].final_layout().size.height)
+                    };
+                    cb_end > end + 0.5
+                }
+                && let Some(oof_top) = static_top_in_container(tree, container, id, false)
+            {
+                let l = tree[id].final_layout();
+                let oof_bottom = oof_top + l.size.height.max(l.scrollable_overflow_rect.bottom().abs());
+                if oof_top < pre_footer_end - 0.01 && oof_bottom > end + 0.01 {
+                    oofs.insert(id);
+                    ancestors.extend(path.iter().copied());
+                }
+            }
+            continue;
+        }
+        stack.push((id, false));
+        path.push(id);
+        let node = &tree[id];
+        if let Some(kids) = node.paint_children.borrow().as_deref() {
+            for &kid in kids.iter().rev() {
+                stack.push((kid, true));
+            }
+        }
+        if let Some(sc) = node.stacking_context.as_deref() {
+            for h in sc.children.iter().rev() {
+                stack.push((h.node_id, true));
+            }
+            for h in sc.positioned_level() {
+                stack.push((h.node_id, true));
+            }
+        }
+    }
+    (!oofs.is_empty()).then_some((ancestors, oofs))
+}
+
+/// pyro: whether `node` is a non-wrapping column flex container whose items already received
+/// per-fragmentainer parallel-float inline shifts in `taffy::compute::flexbox`.
+pub(super) fn flex_items_shifted_for_parallel_floats(node: &Node) -> bool {
+    node.primary_styles().is_some_and(|s| {
+        s.clone_display().inside() == style::values::specified::box_::DisplayInside::Flex
+            && matches!(taffy::FlexboxContainerStyle::flex_direction(&node.layout_style()), taffy::FlexDirection::Column)
+            && matches!(taffy::FlexboxContainerStyle::flex_wrap(&node.layout_style()), taffy::FlexWrap::NoWrap)
+    })
+}
+
+/// pyro: static strip block-axis `(min_top, max_bottom)` of out-of-flow descendants in
+/// `root`'s paint subtree or hoisted stacking contexts whose containing block lies inside `root`
+/// (before `container`).
+fn oof_subtree_strip_bounds(
+    tree: &blitz_dom::NodeTree,
+    container: NodeId,
+    root: NodeId,
+    vertical: bool,
+) -> Option<(f32, f32)> {
+    let layout = |id: NodeId| if vertical { tree[id].unrounded_layout() } else { tree[id].final_layout() };
+    let mut stack: Vec<NodeId> = Vec::new();
+    let push_kids = |id: NodeId, stack: &mut Vec<NodeId>| {
+        let n = &tree[id];
+        if let Some(kids) = n.paint_children.borrow().as_deref() {
+            stack.extend_from_slice(kids);
+        }
+        if let Some(sc) = n.stacking_context.as_deref() {
+            stack.extend(sc.children.iter().map(|h| h.node_id));
+            stack.extend(sc.positioned_level().map(|h| h.node_id));
+        }
+    };
+    push_kids(root, &mut stack);
+    let mut bounds: Option<(f32, f32)> = None;
+    let mut visited = 0usize;
+    while let Some(gc_id) = stack.pop() {
+        visited += 1;
+        if visited > 512 {
+            break;
+        }
+        let gc = &tree[gc_id];
+        if gc.is_out_of_flow()
+            && let Some(cb) = gc.containing_block()
+            && {
+                let mut cur = Some(cb);
+                let mut in_subtree = false;
+                while let Some(n) = cur {
+                    if n == root {
+                        in_subtree = true;
+                        break;
+                    }
+                    if n == container {
+                        break;
+                    }
+                    cur = tree[n].parent;
+                }
+                if !in_subtree && cb == container {
+                    let mut p = gc.parent;
+                    while let Some(n) = p {
+                        if n == root {
+                            in_subtree = true;
+                            break;
+                        }
+                        if n == container {
+                            break;
+                        }
+                        p = tree[n].parent;
+                    }
+                }
+                in_subtree
+            }
+            && let Some(gc_top) = static_top_in_container(tree, container, gc_id, vertical)
+        {
+            let gc_l = layout(gc_id);
+            let gc_bottom = gc_top + gc_l.size.height.max(gc_l.scrollable_overflow_rect.bottom().abs());
+            bounds = Some(match bounds {
+                Some((min_t, max_b)) => (min_t.min(gc_top), max_b.max(gc_bottom)),
+                None => (gc_top, gc_bottom),
+            });
+        }
+        push_kids(gc_id, &mut stack);
+    }
+    bounds
+}
+
 /// pyro: static (pre-relative-offset) block position of `id` relative to `container`.
-fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
+pub(super) fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
     let vertical_rtl = vertical.then(|| tree[container].vertical_column_fragments().is_some_and(|(_, rtl)| rtl));
     let layout = |nid: NodeId| if vertical { tree[nid].unrounded_layout() } else { tree[nid].final_layout() };
+    let step_parent = |nid: NodeId| {
+        if tree[nid].is_out_of_flow() {
+            tree[nid].containing_block()
+        } else {
+            tree[nid].layout_parent.get()
+        }
+    };
     let mut top = layout(id).location.y
         - relative_offset_block(tree, id, vertical_rtl)
-        - split_inline_cb_relative_block(tree, id, vertical_rtl);
-    let mut at = tree[id].layout_parent.get();
+        - split_inline_cb_relative_block(tree, id, vertical_rtl)
+        - inline_ancestor_relative_block(tree, id, vertical_rtl);
+    let mut at = step_parent(id);
     let mut steps = 0;
     while let Some(parent) = at.filter(|&p| p != container) {
         steps += 1;
@@ -10703,7 +12023,7 @@ fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: No
             return None;
         }
         top += layout(parent).location.y - relative_offset_block(tree, parent, vertical_rtl);
-        at = tree[parent].layout_parent.get();
+        at = step_parent(parent);
     }
     at.map(|_| top)
 }
@@ -10922,5 +12242,81 @@ mod svg_subdoc_tests {
         assert!((off.x - 0.0).abs() < 1e-3 && (off.y - 0.0).abs() < 1e-3);
         assert!((vp.width - 320.0).abs() < 1e-3 && (vp.height - 160.0).abs() < 1e-3);
         approx_rect(rects[0], Rect::new(0.0, 0.0, 320.0, 160.0));
+    }
+
+    #[test]
+    fn early_break_repeated_footer_unclips_oof_in_prefooter_space() {
+        use blitz_dom::{BaseDocument, DocumentConfig, QualName, local_name, ns};
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let attr = |name: &str, value: &str| blitz_dom::Attribute {
+            name: QualName::new(None, ns!(), blitz_dom::LocalName::from(name)),
+            value: value.to_string(),
+        };
+        {
+            let mut m = doc.mutate();
+            let html = m.create_element(QualName::new(None, ns!(html), local_name!("html")), vec![]);
+            m.set_style_property(html, "display", "block");
+            let body = m.create_element(QualName::new(None, ns!(html), local_name!("body")), vec![]);
+            m.set_style_property(body, "display", "block");
+            let mc = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "columns:4; gap:0; column-fill:auto; width:100px; height:100px;")]);
+            let tbl = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "position:relative; display:table; width:100%;")]);
+            let oof = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "position:absolute; top:50px; width:25px; height:30px; background:lime;")]);
+            let r1 = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "break-after:column; height:50px; background:green;")]);
+            let r2 = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "height:240px; background:blue;")]);
+            let ft = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "display:table-footer-group; break-inside:avoid;")]);
+            let fti = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "height:20px; background:green;")]);
+            let p = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "height:42px;")]);
+            m.append_children(ft, &[fti]);
+            m.append_children(tbl, &[oof, r1, r2, ft]);
+            m.append_children(mc, &[tbl]);
+            m.append_children(body, &[p, mc]);
+            m.append_children(html, &[body]);
+            m.append_children(root_id, &[html]);
+        }
+        doc.resolve(0.0);
+        let mut scene = anyrender::recording::Scene::new();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 800, 600, 0, 0);
+        let mut clips: Vec<Rect> = Vec::new();
+        let mut saw_oof_col1 = false;
+        let mut saw_r2_leaked_col1 = false;
+        for cmd in &scene.commands {
+            match cmd {
+                RenderCommand::PushLayer(l) => clips.push(l.transform.transform_rect_bbox(l.clip.bounding_box())),
+                RenderCommand::PushClipLayer(l) => clips.push(l.transform.transform_rect_bbox(l.clip.bounding_box())),
+                RenderCommand::PopLayer => {
+                    clips.pop();
+                }
+                RenderCommand::Fill(f) => {
+                    let rect = f.transform.transform_rect_bbox(f.shape.bounding_box());
+                    let clipped_y1 = clips.iter().map(|c| c.y1).fold(f64::INFINITY, f64::min);
+                    if let anyrender::Paint::Solid(c) = f.brush {
+                        if (rect.x0 - 8.0).abs() < 0.1
+                            && (rect.y0 - 100.0).abs() < 0.1
+                            && (rect.y1 - 130.0).abs() < 0.1
+                            && c.components[1] > 0.9
+                            && c.components[2] < 0.1
+                        {
+                            assert!(clipped_y1 >= 129.9, "OOF clipped too early at {clipped_y1}");
+                            saw_oof_col1 = true;
+                        }
+                        if (rect.x0 - 8.0).abs() < 0.1
+                            && (rect.y0 - 100.0).abs() < 0.1
+                            && (rect.y1 - 340.0).abs() < 0.1
+                            && c.components[2] > 0.9
+                            && clipped_y1 > 100.5
+                        {
+                            saw_r2_leaked_col1 = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_oof_col1, "expected OOF rect in column 1 pre-footer gap");
+        assert!(!saw_r2_leaked_col1, "post-break table row leaked past column break");
     }
 }

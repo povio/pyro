@@ -255,6 +255,7 @@ impl ResolveContext {
             spacing_scales: raw_style.spacing_scales,
             annotation_space: raw_style.annotation_space.scale(scale),
             text_box_trim: raw_style.text_box_trim,
+            separate_snap: raw_style.separate_snap,
         }
     }
 
@@ -587,6 +588,8 @@ pub(crate) struct ResolvedStyle<B: Brush> {
     pub(crate) annotation_space: AnnotationSpace,
     /// pyro: the edges the content area is trimmed to ([`TextStyle::text_box_trim`]).
     pub(crate) text_box_trim: TextBoxTrim,
+    /// pyro: whether aligned line snapping keeps this span separate (`TextStyle::separate_snap`).
+    pub(crate) separate_snap: bool,
 }
 
 impl<B: Brush> ResolvedStyle<B> {
@@ -719,6 +722,7 @@ impl<B: Brush> ResolvedStyle<B> {
             upright: self.upright,
             letter_spacing: self.letter_spacing,
             locale: self.locale,
+            separate_snap: self.separate_snap,
         }
     }
 }

@@ -702,7 +702,16 @@ impl EngineHost {
                 l.style().invalidations(),
             )
         };
-        let (s, live, delta) = {
+        let pre_paint = if mark.is_none() {
+            dom.pre_paint_snapshot(&stamp, &base_url)
+        } else {
+            None
+        };
+        let (s, live, delta) = if let Some(mut s) = pre_paint {
+            self.renders.live.remove(&pid);
+            let tree = Arc::new(convert(s.tree.take().unwrap_or_default()));
+            (s, tree, None)
+        } else {
             let same_doc = self.renders.live.get(&pid).is_some_and(|l| {
                 l.stamp.0 == stamp.0
                     && l.base_url == base_url
@@ -824,6 +833,20 @@ impl EngineHost {
                 .map(pyro_layout::collect_layout_worklets)
                 .unwrap_or_default()
         };
+        let frame_layout_worklets: Vec<(String, Vec<(u64, pyro_render::CustomLayoutSnapshot)>)> = page
+            .layout_worklet_frames()
+            .into_iter()
+            .filter_map(|(client, frame_dom)| {
+                let worklets = {
+                    let d = frame_dom.dom.borrow();
+                    let l = frame_dom.layout();
+                    l.synced_page_id(&d)
+                        .map(pyro_layout::collect_layout_worklets)
+                        .unwrap_or_default()
+                };
+                (!worklets.is_empty()).then_some((client, worklets))
+            })
+            .collect();
         let raster_budget = dom.dom.borrow().document_data(dom.document())
             .map_err(|_| CdpError::server("page has no document"))?.raster_budget.clone();
         Ok(Snapshot {
@@ -831,6 +854,7 @@ impl EngineHost {
             transition_frames,
             paint_worklets,
             layout_worklets,
+            frame_layout_worklets,
             html: String::new(),
             frames,
             document_url,
@@ -860,6 +884,8 @@ impl EngineHost {
                 interaction: Some((s.hovered, s.focused)),
             }),
             focus_visible: s.focus_visible,
+            active: s.active,
+            visited_urls: self.thread.browser.visited_urls(pid),
             vertical_scroll_disabled: s.vertical_scroll_disabled,
             background: self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override),
             canvases: s

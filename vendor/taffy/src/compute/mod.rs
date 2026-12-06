@@ -137,6 +137,7 @@ pub fn compute_root_layout_in(
             direction,
             // The initial containing block is not a scroll container
             Point { x: Overflow::Visible, y: Overflow::Visible },
+            Point { x: false, y: false },
             #[cfg(feature = "grid")]
             None,
             |tree, inputs| root_is_cached = tree.cache_get(root, inputs).is_some(),
@@ -152,7 +153,8 @@ pub fn compute_root_layout_in(
     if !candidates.is_empty() {
         // CSS Overflow 3 § 3.2: on the viewport (ICB), `overflow: visible` behaves as `auto`
         // (scrollable) for default overflow alignment (`css-align-3 § auto-safety-position`).
-        let overflow = tree.get_core_container_style(root).overflow().map(|o| match o {
+        let raw_overflow = tree.get_core_container_style(root).overflow();
+        let overflow = raw_overflow.map(|o| match o {
             Overflow::Visible => Overflow::Scroll,
             other => other,
         });
@@ -179,6 +181,27 @@ pub fn compute_root_layout_in(
         };
         let area_size = Size { width: area_width, height: area_height };
         let area_offset = Point { x: area_x, y: area_y };
+        let viewport_scrollable = {
+            #[cfg(feature = "content_size")]
+            {
+                let scroll_rect = layout.scrollable_overflow_rect.rect();
+                let axis = |raw: Overflow, box_size: f32, scroll_min: f32, scroll_max: f32, area: f32| match raw {
+                    Overflow::Scroll | Overflow::Hidden => true,
+                    Overflow::Visible => {
+                        box_size > area + 0.5 || (scroll_max - scroll_min) > area + 0.5
+                    }
+                    Overflow::Clip => false,
+                };
+                Point {
+                    x: axis(raw_overflow.x, layout.size.width, scroll_rect.left, scroll_rect.right, area_size.width),
+                    y: axis(raw_overflow.y, layout.size.height, scroll_rect.top, scroll_rect.bottom, area_size.height),
+                }
+            }
+            #[cfg(not(feature = "content_size"))]
+            {
+                raw_overflow.map(|o| o == Overflow::Scroll)
+            }
+        };
 
         let mut hoisted: Vec<NodeId> = Vec::new();
         let mut unclaimed = OofCandidates::new();
@@ -196,6 +219,7 @@ pub fn compute_root_layout_in(
             // The root is the initial containing block and claims all remaining candidates
             ContainingBlockClaims::ALL,
             overflow,
+            viewport_scrollable,
             Point { x: direction.is_rtl(), y: false },
             &mut hoisted,
             &mut unclaimed,

@@ -187,6 +187,17 @@ pub(crate) fn with_tabular_nums(features: &parley::FontFeatures<'_>) -> Vec<parl
     out
 }
 
+#[inline]
+/// pyro: `features` without `tnum`, used to suppress UA `::marker { font-variant-numeric:
+/// tabular-nums }` on non-ASCII-digit markers (e.g. Devanagari in Kohinoor).
+pub(crate) fn without_tabular_nums(features: &parley::FontFeatures<'_>) -> Vec<parley::FontFeature> {
+    let tnum = parley::Tag::from_bytes(*b"tnum");
+    match features {
+        parley::FontFeatures::List(list) => list.iter().copied().filter(|f| f.tag != tnum).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn feature(tag: &[u8; 4], value: u16) -> parley::FontFeature {
     parley::FontFeature {
         tag: parley::Tag::from_bytes(*tag),
@@ -1023,6 +1034,7 @@ pub(crate) fn style(
         annotation_space: Default::default(),
         // pyro: set by the inline build for inline boxes (`layout::text_box`).
         text_box_trim: Default::default(),
+        separate_snap: false,
     }
 }
 

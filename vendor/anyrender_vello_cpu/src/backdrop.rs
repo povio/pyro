@@ -260,7 +260,8 @@ impl VelloCpuScenePainter {
         // drawn inside it (a clip path rounded what it clipped a level apart from a plain fill).
         let rect = crate::scene::pixel_rect(&layer.clip, transform * layer.transform).filter(|_| !replace || opaque);
         let bounds = rect.map_or(self.bounds(), |rect| rect.intersect(self.bounds()));
-        self.render_ctx.set_transform(transform * layer.transform);
+        let layer_transform = transform * layer.transform;
+        let raster_bounds = self.raster_bounds();
         self.render_ctx.set_fill_rule(layer.fill);
         if let Some(color) = solid
             && !replace
@@ -271,7 +272,7 @@ impl VelloCpuScenePainter {
             let image_transform = self.frame_to_ctx * *placement;
             let size = Rect::new(0.0, 0.0, f64::from(pixels.width()), f64::from(pixels.height()));
             let area = PixelRect::around(image_transform.transform_rect_bbox(size)).intersect(bounds);
-            let clip_box = PixelRect::around((transform * layer.transform).transform_rect_bbox(layer.clip.bounding_box()))
+            let clip_box = PixelRect::around(layer_transform.transform_rect_bbox(layer.clip.bounding_box()))
                 .intersect(bounds);
             if !area.is_empty()
                 && area.x0 <= clip_box.x0
@@ -280,15 +281,24 @@ impl VelloCpuScenePainter {
                 && area.y1 >= clip_box.y1
             {
                 self.render_ctx.set_paint(PaintType::Solid(color));
-                self.render_ctx.fill_path(&layer.clip);
+                crate::scene::with_device_path(&layer.clip, layer_transform, raster_bounds, |path, path_transform| {
+                    self.render_ctx.set_transform(path_transform);
+                    self.render_ctx.fill_path(path);
+                });
                 return;
             }
         }
         if replace {
             let copy = BlendMode::new(peniko::Mix::Normal, peniko::Compose::Copy);
-            self.render_ctx.push_layer(Some(&layer.clip), Some(copy), None, None, None);
+            crate::scene::with_device_path(&layer.clip, layer_transform, raster_bounds, |path, path_transform| {
+                self.render_ctx.set_transform(path_transform);
+                self.render_ctx.push_layer(Some(path), Some(copy), None, None, None);
+            });
         } else if rect.is_none() {
-            self.render_ctx.push_clip_path(&layer.clip);
+            crate::scene::with_device_path(&layer.clip, layer_transform, raster_bounds, |path, path_transform| {
+                self.render_ctx.set_transform(path_transform);
+                self.render_ctx.push_clip_path(path);
+            });
         }
         if alpha < 1.0 {
             self.render_ctx.push_layer(None, None, Some(alpha), None, None);

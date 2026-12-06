@@ -88,6 +88,21 @@ fn a_drop_shadow_function_reaches_past_half_the_elements_box() {
 }
 
 #[test]
+fn css_drop_shadow_function_matches_unclipped_fedropshadow() {
+    let svg_img = render(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140" color-interpolation-filters="sRGB">
+          <rect x="10" y="10" width="80" height="80" fill="crimson" filter="drop-shadow(9px 12px 3px purple)"/></svg>"##,
+    );
+    let fe_img = render(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140" color-interpolation-filters="sRGB">
+          <defs><filter id="f" x="-100%" y="-100%" width="300%" height="300%" color-interpolation-filters="sRGB">
+            <feDropShadow dx="9" dy="12" stdDeviation="3" flood-color="purple"/></filter></defs>
+          <rect x="10" y="10" width="80" height="80" fill="crimson" filter="url(#f)"/></svg>"##,
+    );
+    assert_eq!(max_difference(&svg_img, &fe_img, (0, 0, 140, 140)), 0);
+}
+
+#[test]
 fn the_pages_drop_shadow_with_a_colour_function_reaches_usvg() {
     // Written in the `style` attribute, `drop-shadow(rgb(0, 0, 255) 30px 0px 0px)` was cut at
     // its first `)` by usvg's tokenizer and the element drawn unfiltered; `color-mix()` and
@@ -474,4 +489,17 @@ fn external_use_symbol_with_transform_scale_covers_full_height() {
     assert_eq!(px(&img, 75, 25), GREEN, "top right");
     assert_eq!(px(&img, 25, 75), GREEN, "bottom left");
     assert_eq!(px(&img, 75, 75), GREEN, "bottom right");
+}
+
+#[test]
+fn shape_inside_vertical_renders_lines_when_trailing_space_hangs() {
+    let img = render(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" style="font-family:sans-serif">
+          <defs><rect id="r" x="20" y="10" width="60" height="195"/></defs>
+          <g style="font-size:16px;writing-mode:tb-rl">
+            <text style="shape-inside:url(#r);fill:black">Lorem ipsum dolor sit amet, consectetur adipisicing elit,</text>
+          </g></svg>"##,
+    );
+    let dark = img.data.chunks_exact(4).filter(|p| p[0] < 50 && p[1] < 50 && p[2] < 50).count();
+    assert!(dark > 200, "vertical shape-inside should render wrapped lines even when trailing space hangs past height (dark={dark})");
 }

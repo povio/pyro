@@ -35,6 +35,10 @@ const MAX_HOSTS: usize = 4096;
 /// is a valid (non-cyclic) reference.
 fn referenced(page: &PageDom, host: NodeId) -> Option<NodeId> {
     let dom = page.dom.borrow();
+    referenced_in(&dom, host)
+}
+
+fn referenced_in(dom: &pyro_dom::Dom, host: NodeId) -> Option<NodeId> {
     if !dom.is_connected(host).unwrap_or(false) {
         return None;
     }
@@ -72,6 +76,50 @@ fn referenced(page: &PageDom, host: NodeId) -> Option<NodeId> {
         }
     }
     Some(target)
+}
+
+fn collect_shadow_pairs(
+    dom: &pyro_dom::Dom,
+    src: NodeId,
+    dst: NodeId,
+    out: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+) {
+    let Ok(pyro_dom::NodeType::Element) = dom.node_type(src) else { return };
+    let Ok(pyro_dom::NodeType::Element) = dom.node_type(dst) else { return };
+    let (Ok(se), Ok(de)) = (dom.element(src), dom.element(dst)) else { return };
+    if se.name != de.name {
+        return;
+    }
+    out.entry(src).or_default().push(dst);
+    let (Ok(sc), Ok(dc)) = (dom.children(src), dom.children(dst)) else { return };
+    for (s, d) in sc.zip(dc) {
+        collect_shadow_pairs(dom, s, d, out);
+    }
+}
+
+/// Maps each light-DOM element inside any active `<svg:use>` target subtree to its
+/// corresponding live shadow-tree instance elements (SVG 2 § 5.6).
+pub(crate) fn shadow_instances(page: &PageDom) -> rustc_hash::FxHashMap<NodeId, Vec<NodeId>> {
+    let mut out: rustc_hash::FxHashMap<NodeId, Vec<NodeId>> = Default::default();
+    let hosts: Vec<NodeId> = {
+        let Ok(list) = page.use_hosts.try_borrow() else { return out };
+        if list.is_empty() {
+            return out;
+        }
+        list.iter().map(|(h, _)| *h).collect()
+    };
+    let Ok(dom) = page.dom.try_borrow() else { return out };
+    for host in hosts {
+        let Some(target) = referenced_in(&dom, host) else { continue };
+        let Ok(Some(root)) = dom.shadow_root(host) else { continue };
+        let Ok(mut children) = dom.children(root) else { continue };
+        let Some(only) = children.next() else { continue };
+        if children.next().is_some() {
+            continue;
+        }
+        collect_shadow_pairs(&dom, target, only, &mut out);
+    }
+    out
 }
 
 /// A fingerprint of `target`'s subtree as markup: what an instance mirrors.

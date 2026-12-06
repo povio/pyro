@@ -86,6 +86,9 @@ pub(crate) fn saturating_u16<T: Ord + From<u16> + TryInto<i32>>(input: T) -> u16
 pub fn length_percentage(val: &stylo::LengthPercentage) -> taffy::LengthPercentage {
     match val.unpack() {
         stylo::UnpackedLengthPercentage::Calc(calc_ptr) => {
+            if let Some(len) = val.calc_length() {
+                return length(len.px());
+            }
             let val =
                 CompactLength::calc(calc_ptr as *const stylo::CalcLengthPercentage as *const ());
             // SAFETY: calc is a valid value for LengthPercentage

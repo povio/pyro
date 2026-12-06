@@ -635,6 +635,20 @@ fn filter_layers(g: &usvg::Group, ts: Affine) -> Vec<crate::filter::FilterGraph>
             tainted = graph.tainted;
             graph.region = region;
             graph.bounded = bounded;
+            // CSS filter functions have no filter region (`bounded == false`): expose single-primitive
+            // functions as unbounded chains (`inputs.primary = None`) so `anyrender_vello_cpu` does
+            // not clip their source region to the output bounds.
+            if !bounded
+                && let [node] = graph.filter.nodes()
+                && node.inputs.primary
+                    == Some(anyrender::filters::FilterInput::Source(
+                        anyrender::filters::FilterSource::SourceGraphic,
+                    ))
+                && node.inputs.secondary.is_none()
+                && matches!(node.effect, anyrender::filters::FilterEffect::DropShadow(_))
+            {
+                graph.filter = std::sync::Arc::new(anyrender::Filter::single(node.effect.clone()));
+            }
             Some(graph)
         })
         .collect::<Option<Vec<_>>>()
@@ -824,7 +838,7 @@ fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     backdrop_draw: Option<&(Affine, Rect, std::sync::Arc<anyrender::filters::Filter>, f32)>,
 ) {
     for graph in filters.iter().rev() {
-        graph.push_layer(scene, ts);
+        graph.push_layer_with(scene, ts, error_handler);
     }
     let clip = filters.first().filter(|graph| graph.bounded).map(|graph| graph.region).filter(|region| {
         let content = g.stroke_bounding_box();
@@ -1531,12 +1545,24 @@ fn pattern_brush(
             *c = ((*c as f32) * alpha).round().clamp(0.0, 255.0) as u8;
         }
     }
-    let image = premultiplied_image(pixels, width, height)
-        .with_extend(peniko::Extend::Repeat)
-        .with_quality(peniko::ImageQuality::Medium);
     let brush_ts = pattern_ts
         * Affine::translate((rect.x() as f64, rect.y() as f64))
         * Affine::scale_non_uniform(tile_w / width as f64, tile_h / height as f64);
+    let [ta, tb, tc, td, te, tf] = (ts * brush_ts).as_coeffs();
+    let pixel_aligned = (ta - 1.0).abs() < 1e-4
+        && tb.abs() < 1e-4
+        && tc.abs() < 1e-4
+        && (td - 1.0).abs() < 1e-4
+        && (te - te.round()).abs() < 1e-4
+        && (tf - tf.round()).abs() < 1e-4;
+    let quality = if pixel_aligned {
+        peniko::ImageQuality::Low
+    } else {
+        peniko::ImageQuality::Medium
+    };
+    let image = premultiplied_image(pixels, width, height)
+        .with_extend(peniko::Extend::Repeat)
+        .with_quality(quality);
     Some((image, brush_ts))
 }
 

@@ -739,6 +739,20 @@ fn delete_range_with_merging(
             }
         }
     } else {
+        // Compute nodes strictly between start and end while end is still connected.
+        let between: Vec<NodeId> = dom
+            .descendants(host)
+            .map(|d| d.collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&n| {
+                n != host
+                    && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
+                    && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
+                    && !dom.contains(n, start.0).unwrap_or(false)
+                    && !dom.contains(n, end.0).unwrap_or(false)
+            })
+            .collect();
         if is_text(dom, start.0) {
             let _ = dom.replace_data(start.0, start.1, u32::MAX, "");
         }
@@ -762,19 +776,6 @@ fn delete_range_with_merging(
             }
         }
         // Remove everything strictly between the two points.
-        let between: Vec<NodeId> = dom
-            .descendants(host)
-            .map(|d| d.collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|&n| {
-                n != host
-                    && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
-                    && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
-                    && !dom.contains(n, start.0).unwrap_or(false)
-                    && !dom.contains(n, end.0).unwrap_or(false)
-            })
-            .collect();
         for n in between {
             if let Ok(Some(p)) = dom.parent(n) {
                 if dom.is_connected(n).unwrap_or(false) {
@@ -1374,17 +1375,34 @@ fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, start: Point, f
     if let Some(caret) = placeholder_if_empty(dom, block) {
         return caret;
     }
-    if dom.char_data(from.0).is_ok_and(|t| t.ends_with('\n'))
-        && dom.parent(from.0).ok().flatten() == Some(block)
-        && dom.next_sibling(from.0).ok().flatten().is_none()
-        && matches!(
-            page.layout().computed_style_value(dom, block, "white-space").as_str(),
-            "pre" | "pre-wrap" | "break-spaces"
-        )
+    // Deleting the last character on the final line of a preserved-newline block leaves a
+    // trailing `\n` that collapses in layout without a placeholder `<br>`.
+    if from.1 == len(dom, from.0)
+        && dom.char_data(from.0).is_ok_and(|t| t.ends_with('\n'))
+        && crate::edit_commands::newlines_significant_in(page, dom, from.0)
     {
-        if let (Ok(doc),) = (dom.node_document(block),) {
-            if let Ok(br) = dom.create_element(doc, "br") {
-                let _ = dom.append_child(block, br);
+        let mut at = from.0;
+        let mut at_block_end = true;
+        while at != block {
+            if let Ok(Some(next)) = dom.next_sibling(at) {
+                if is_block(dom, next) {
+                    break;
+                }
+                at_block_end = false;
+                break;
+            }
+            let Ok(Some(p)) = dom.parent(at) else {
+                at_block_end = false;
+                break;
+            };
+            at = p;
+        }
+        if at_block_end {
+            if let (Ok(Some(parent)), Ok(doc), Ok(idx)) = (dom.parent(from.0), dom.node_document(from.0), dom.index_in_parent(from.0)) {
+                if let Ok(br) = dom.create_element(doc, "br") {
+                    let before = dom.child_at(parent, idx + 1).ok().flatten();
+                    let _ = dom.insert_before(parent, br, before);
+                }
             }
         }
     }

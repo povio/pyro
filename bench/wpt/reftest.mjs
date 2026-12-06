@@ -77,18 +77,23 @@ function settle(ms) {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve({ done: false, wait: !!document.documentElement?.classList.contains('reftest-wait') }), ms);
     let observer = null;
+    let docObserver = null;
     const ready = () => {
       const root = document.documentElement;
       if (root && root.classList.contains('reftest-wait')) {
         if (!observer) {
           observer = new MutationObserver(paints);
           observer.observe(root, { attributes: true });
-          observer.observe(document, { childList: true });
+          docObserver = new MutationObserver(() => {
+            if (!document.documentElement) paints();
+          });
+          docObserver.observe(document, { childList: true });
           root.dispatchEvent(new Event('TestRendered', { bubbles: true }));
         }
         return;
       }
       observer?.disconnect();
+      docObserver?.disconnect();
       clearTimeout(timer);
       resolve({ done: true });
     };

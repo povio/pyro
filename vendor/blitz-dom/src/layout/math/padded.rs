@@ -65,7 +65,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, _kind: Ma
             block_offset: placement.block_offset + (height - inner.ascent) - voffset,
         })
         .collect();
-    MathLayout { content_width: width, ascent: height, descent: depth, children: placements, italic_correction: 0.0 }
+    MathLayout { content_width: width, ascent: height, descent: depth, children: placements, italic_correction: 0.0, ..Default::default() }
 }
 
 #[cfg(test)]

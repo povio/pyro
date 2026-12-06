@@ -301,6 +301,29 @@ enum Found {
     Stop,
 }
 
+pub(super) fn box_children(doc: &BaseDocument, id: NodeId) -> Vec<NodeId> {
+    use style::dom::TElement;
+    let node = &doc.nodes[id];
+    if !node.children.is_empty() {
+        return node.children.iter().copied().collect();
+    }
+    if node.implemented_pseudo_element() == Some(PseudoElement::PickerSelect) {
+        if let Some(children) = node.layout_children.borrow().as_ref() {
+            return children.iter().copied().collect();
+        }
+        if let Some(select_id) = node.parent {
+            let invoker = super::construct::base_select_invoker_button(doc, select_id);
+            return doc.nodes[select_id]
+                .children
+                .iter()
+                .copied()
+                .filter(|&c| Some(c) != invoker && c != id)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 /// The text node and bytes of the first letter in the inline content of `root`, walked in the
 /// order `inline::build` pushes it.
 fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, std::ops::Range<usize>)> {
@@ -381,7 +404,7 @@ fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, std::ops::Ra
     let found = root_node
         .before()
         .into_iter()
-        .chain(root_node.children.iter().copied())
+        .chain(box_children(doc, root))
         .chain(root_node.after())
         .find_map(|child| walk(doc, child))?;
     match found {
@@ -399,13 +422,13 @@ pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<Nod
     // pyro: on a line that `::first-line` styles, the letter inherits from the first-line box
     // (CSS Pseudo 4 § 2.4; WPT css-inline `initial-letter-with-first-line`).
     let first_line_parent = first_line.and_then(|first_line| {
-        if text_parent == root || text_parent == doc.first_line_parent(root) {
+        if text_parent == root || text_parent == doc.first_line_parent(root) || doc.nodes[text_parent].picker() == Some(root) {
             doc.nodes.get(first_line)?.primary_styles().map(|style| (*style).clone())
         } else {
             doc.first_line_style(root, first_line, text_parent, &mut Vec::new())
         }
     });
-    let style = if text_parent == origin_id && first_line_parent.is_none() {
+    let style = if (text_parent == origin_id || doc.nodes[text_parent].picker() == Some(origin_id)) && first_line_parent.is_none() {
         eager
     } else {
         // Inherit from the element holding the letter: the rules the cascade matched for the
@@ -696,7 +719,7 @@ pub(crate) fn style_changed(doc: &mut BaseDocument, origin_id: NodeId) {
 pub(super) fn first_line_block(doc: &BaseDocument, block: NodeId) -> NodeId {
     let mut current = block;
     'down: loop {
-        for &child_id in doc.nodes[current].children.iter() {
+        for child_id in box_children(doc, current) {
             let child = &doc.nodes[child_id];
             match &child.data {
                 NodeData::Text(_) if child.is_collapsible_whitespace_node() => continue,

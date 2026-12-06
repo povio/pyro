@@ -2826,6 +2826,11 @@ impl Dom {
     pub fn set_custom_validity(&mut self, id: NodeId, message: &str) -> DomResult<()> {
         let c = self.control_state_mut(id)?;
         c.custom_validity = (!message.is_empty()).then(|| message.to_owned());
+        if self.validation_bubble.as_ref().is_some_and(|(ctrl, _, _)| *ctrl == id)
+            && self.validity(id).is_ok_and(|v| v.valid())
+        {
+            self.clear_validation_bubble();
+        }
         Ok(())
     }
     pub fn custom_validity(&self, id: NodeId) -> DomResult<Option<&str>> {

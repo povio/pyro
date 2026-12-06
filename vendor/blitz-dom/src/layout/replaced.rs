@@ -154,8 +154,62 @@ pub(crate) fn has_natural_ratio(element: &ElementData) -> bool {
             }
             ImageData::None => false,
         },
+        SpecialElementData::SubDocument(sub_doc)
+            if matches!(&*element.name.local, "embed" | "object") =>
+        {
+            subdoc_svg_ratio(sub_doc.as_ref()).is_some()
+        }
         _ => element.name.local == local_name!("canvas"),
     }
+}
+
+#[cfg(feature = "svg")]
+pub(crate) fn subdoc_svg_intrinsic_sizes(sub_doc: &dyn crate::Document) -> Option<super::IntrinsicSizes> {
+    let inner = sub_doc.inner();
+    let root = inner.root_element();
+    let svg_el = root.element_data().filter(|e| e.name.local == local_name!("svg"))?;
+    let parse_len = |name: LocalName| -> Option<f32> {
+        let raw = svg_el.attr(name)?.trim();
+        let num = raw.strip_suffix("px").unwrap_or(raw).trim();
+        let val = num.parse::<f32>().ok()?;
+        (val.is_finite() && val >= 0.0).then_some(val)
+    };
+    let width = parse_len(local_name!("width"));
+    let height = parse_len(local_name!("height"));
+    let ratio = match (width, height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => {
+            let frag_override = inner.url().fragment().filter(|f| !f.is_empty()).and_then(|frag| {
+                if crate::node::svg::is_svg_view_fragment(frag) {
+                    crate::node::svg::svg_view_aspect_ratio(frag)
+                } else {
+                    inner.nodes.iter().find_map(|(_, n)| {
+                        let el = n.element_data()?;
+                        (el.name.local == local_name!("view") && el.attr(local_name!("id")) == Some(frag))
+                            .then(|| el.attr(local_name!("viewBox")).and_then(crate::node::svg::view_box_aspect_ratio))
+                            .flatten()
+                    })
+                }
+            });
+            match frag_override {
+                Some(r) => r,
+                None => svg_el
+                    .attr(local_name!("viewBox"))
+                    .and_then(crate::node::svg::view_box_aspect_ratio)
+                    .flatten(),
+            }
+        }
+    };
+    Some(super::IntrinsicSizes { width, height, ratio })
+}
+
+#[cfg(not(feature = "svg"))]
+pub(crate) fn subdoc_svg_intrinsic_sizes(_sub_doc: &dyn crate::Document) -> Option<super::IntrinsicSizes> {
+    None
+}
+
+fn subdoc_svg_ratio(sub_doc: &dyn crate::Document) -> Option<f32> {
+    subdoc_svg_intrinsic_sizes(sub_doc).and_then(|s| s.ratio)
 }
 
 /// pyro: the natural aspect ratio of a replaced element that has one (see [`has_natural_ratio`];
@@ -180,6 +234,11 @@ pub(crate) fn natural_ratio(element: &ElementData) -> Option<f32> {
             },
             ImageData::None => None,
         },
+        SpecialElementData::SubDocument(sub_doc)
+            if matches!(&*element.name.local, "embed" | "object") =>
+        {
+            subdoc_svg_ratio(sub_doc.as_ref()).and_then(usable)
+        }
         _ if element.name.local == local_name!("canvas") => {
             let attr = |name| element.attr(name).and_then(|value| value.trim().parse::<f32>().ok());
             usable(attr(local_name!("width")).unwrap_or(300.0) / attr(local_name!("height")).unwrap_or(150.0))

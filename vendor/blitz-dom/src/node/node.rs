@@ -1520,6 +1520,14 @@ impl Node {
         self.element_data().and_then(|el| el.checkmark)
     }
 
+    pub fn slider_track(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.slider_track)
+    }
+
+    pub fn slider_fill(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.slider_fill)
+    }
+
     pub fn set_pe_by_index(&mut self, index: usize, value: Option<NodeId>) {
         let Some(data) = self.element_data_mut() else {
             return;
@@ -2526,9 +2534,6 @@ impl Node {
             if el.name.ns == markup5ever::ns!(svg) && &*el.name.local == "foreignObject" {
                 flags |= stylo_taffy::StyleFlags::SPAN_ABSOLUTE_CB | stylo_taffy::StyleFlags::SPAN_FIXED_CB;
             }
-            if let Some(inline_layout) = el.inline_layout_data.as_deref() {
-                flags |= inline_layout.span_cb_flags;
-            }
         }
         if self.flags.contains(NodeFlags::IS_SPLIT_INLINE) {
             flags |= stylo_taffy::StyleFlags::IS_SPLIT_INLINE;
@@ -2682,6 +2687,10 @@ impl Node {
     /// the first non-floating, non-OOF, non-`none`/non-`contents` `<legend>` child of a
     /// `<fieldset>` (looking through `display: contents` ancestors).
     pub(crate) fn is_rendered_legend_candidate(&self) -> bool {
+        self.is_rendered_legend_in_fieldset(false)
+    }
+
+    pub(crate) fn is_rendered_legend_in_fieldset(&self, assume_self_eligible: bool) -> bool {
         if !self.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend")) {
             return false;
         }
@@ -2693,7 +2702,7 @@ impl Node {
                     && !style_is_out_of_flow(&s)
             })
         };
-        if !is_eligible(self) {
+        if !assume_self_eligible && !is_eligible(self) {
             return false;
         }
         let tree = self.tree();
@@ -2716,12 +2725,14 @@ impl Node {
         let mut stack: Vec<NodeId> = fs.children.iter().rev().copied().collect();
         while let Some(cid) = stack.pop() {
             let child = &tree[cid];
-            if child.primary_styles().is_some_and(|s| s.clone_display().inside() == DisplayInside::Contents) {
+            if cid != self.id
+                && child.primary_styles().is_some_and(|s| s.clone_display().inside() == DisplayInside::Contents)
+            {
                 stack.extend(child.children.iter().rev().copied());
                 continue;
             }
             if child.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend"))
-                && is_eligible(child)
+                && ((cid == self.id && assume_self_eligible) || is_eligible(child))
             {
                 return cid == self.id;
             }
@@ -3758,6 +3769,16 @@ impl Node {
                             y0 + inline_box.height,
                         );
                     }
+                }
+            }
+
+            if use_span_box && !layout.is_rtl() && line_metrics.collapsed_advance > 0.0 {
+                let content_end = line_metrics.offset + line_metrics.advance - line_metrics.collapsed_advance;
+                if let Some(ref mut rect) = line_rect
+                    && rect.right > content_end
+                    && rect.right - content_end <= line_metrics.collapsed_advance + 0.01
+                {
+                    rect.right = content_end.max(rect.left);
                 }
             }
 

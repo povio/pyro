@@ -131,26 +131,65 @@ pub(crate) fn align<B: Brush>(
             if line.item_range.len() <= 1 || line.metrics.hanging_advance != 0.0 || line.text_fit.is_some() {
                 return free_space - excess(advance);
             }
-            let mut owner = None;
+            let same_shaping_style = |(a_style, a_run): (u16, usize), (b_style, b_run): (u16, usize)| -> bool {
+                if a_style == b_style {
+                    return true;
+                }
+                let (Some(sa), Some(sb)) = (layout.styles.get(a_style as usize), layout.styles.get(b_style as usize)) else {
+                    return false;
+                };
+                let (ra, rb) = (&layout.runs[a_run], &layout.runs[b_run]);
+                let runs = layout.shaped_text.runs();
+                !sa.separate_snap
+                    && !sb.separate_snap
+                    && sa.line_height == sb.line_height
+                    && sa.vertical_align == sb.vertical_align
+                    && sa.text_spacing_trim == sb.text_spacing_trim
+                    && sa.upright == sb.upright
+                    && sa.letter_spacing == sb.letter_spacing
+                    && sa.locale == sb.locale
+                    && ra.font_attrs == rb.font_attrs
+                    && ra.spacing == rb.spacing
+                    && runs[a_run].font_size == runs[b_run].font_size
+            };
+            let mut owner: Option<(u16, usize)> = None;
             let mut item_width = 0.0;
             let mut rounding = 0.0;
+            let mut push = |style: Option<(u16, usize)>, width: f32| {
+                if style.is_some() && width == 0.0 {
+                    return;
+                }
+                let same = matches!((owner, style), (Some(a), Some(b)) if same_shaping_style(a, b));
+                if !same {
+                    rounding += excess(item_width);
+                    item_width = 0.0;
+                    owner = style;
+                }
+                item_width += width;
+            };
             for item in &layout.line_items[line.item_range.clone()] {
                 if item.kind == super::data::LayoutItemKind::TextRun {
                     let slice = layout.shaped_text.run_slice(item.index as u32).narrow(item.shaped_cluster_range.clone());
                     let spacing = super::spacing::EffectiveSpacing::new(layout.runs[item.index].spacing, super::spacing::Justification::NONE);
-                    let Some(first) = slice.characters().first() else { continue };
-                    let shaping_item = (first.style_index, layout.shaped_text.runs()[item.index].segment_start);
-                    if owner != Some(shaping_item) {
-                        rounding += excess(item_width);
-                        item_width = 0.0;
-                        owner = Some(shaping_item);
+                    let chars = slice.characters();
+                    let Some(first) = chars.first() else { continue };
+                    if chars.iter().all(|c| c.style_index == first.style_index) {
+                        push(Some((first.style_index, item.index)), spacing.slice_advance(slice));
+                    } else {
+                        let (mut fwd, mut rev);
+                        let atoms: &mut dyn Iterator<Item = _> = if item.bidi_level.is_rtl() {
+                            rev = slice.atoms_end().rev();
+                            &mut rev
+                        } else {
+                            fwd = slice.atoms_start();
+                            &mut fwd
+                        };
+                        for atom in atoms {
+                            push(Some((atom.characters()[0].style_index, item.index)), spacing.atom_advance(&atom));
+                        }
                     }
-                    let width = spacing.slice_advance(slice);
-                    item_width += width;
                 } else {
-                    rounding += excess(item_width);
-                    item_width = 0.0;
-                    owner = None;
+                    push(None, 0.0);
                 }
             }
             free_space - rounding - excess(item_width)

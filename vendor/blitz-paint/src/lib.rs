@@ -154,6 +154,7 @@ pub fn record_transition_boxes(
         .map(|(&id, _)| id)
         .collect();
     let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
+    painter.fractional_text_x = true;
     painter.transition_children = Some(&named);
     let non_backdrop: Vec<NodeId> = named.iter().copied().collect();
     painter.draw_text_context.borrow_mut().transition_exclude = Some(non_backdrop);
@@ -251,6 +252,7 @@ pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> 
     let height = ((size.height.max(0.0) as f64 * scale).ceil() as u32).max(vp_h);
     let widgets = HashMap::new();
     let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
+    painter.fractional_text_x = true;
     painter.privacy = Some(render::Privacy::default());
     // pyro: a visited link (around the element or in it) is painted as unvisited: what shows
     // whether it was visited is not read back (CSS Selectors 4 § 7.2, HTML-in-Canvas privacy).

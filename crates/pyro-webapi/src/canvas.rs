@@ -2865,6 +2865,23 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
     Ok(s.undefined())
 }
 
+fn draw_element_target_scale(args: &[f64], element_w: f64, element_h: f64) -> f64 {
+    let scale = match args.len() {
+        4 => {
+            let sx = if element_w > 0.0 { args[2].abs() / element_w } else { 1.0 };
+            let sy = if element_h > 0.0 { args[3].abs() / element_h } else { 1.0 };
+            sx.max(sy)
+        }
+        n if n >= 8 => {
+            let sx = if args[2].abs() > 0.0 { args[6].abs() / args[2].abs() } else { 1.0 };
+            let sy = if args[3].abs() > 0.0 { args[7].abs() / args[3].abs() } else { 1.0 };
+            sx.max(sy)
+        }
+        _ => 1.0,
+    };
+    if scale.is_finite() && scale > 1.0 { scale.clamp(1.0, 4.0) } else { 1.0 }
+}
+
 /// HTML-in-Canvas `drawElementImage(element, dx, dy)`, `(element, dx, dy, dw, dh)`,
 /// `(element, sx, sy, sw, sh, dx, dy)` (the destination as large as the source) and
 /// `(element, sx, sy, sw, sh, dx, dy, dw, dh)`, each with a trailing options dictionary: draws a drawable element of this context's
@@ -2893,13 +2910,14 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     let snapshot_element = s.unwrap::<crate::html_in_canvas::ElementImageClass>(a.get(0)).map(|image| image.element);
     let snapshot = s.unwrap::<crate::html_in_canvas::ElementImageClass>(a.get(0)).map(|image| {
         crate::html_in_canvas::ElementImage {
-            width: image.width,
-            height: image.height,
+            width: image.paint_width,
+            height: image.paint_height,
             offset_x: image.offset_x,
             offset_y: image.offset_y,
             pixels: image.pixels.as_ref().map(|(w, h, data)| (*w, *h, (**data).clone())),
             taints: image.taints,
             blend_mode: image.blend_mode.clone(),
+            scene: image.scene.clone(),
         }
     });
     let element = match snapshot {
@@ -2936,31 +2954,29 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
     let mut paint_scale = 1.0;
     let image = match (snapshot, element, canvas) {
-        (Some(image), _, _) => image,
+        (Some(mut image), _, _) => {
+            if let (Some(ref args), Some(ref scene)) = (&v, &image.scene) {
+                let target_scale = draw_element_target_scale(args, image.width, image.height);
+                if target_scale > 1.0 {
+                    if let Some((pw, ph, rgba, ox, oy)) = scene.rasterize(target_scale) {
+                        paint_scale = target_scale;
+                        image.offset_x = ox;
+                        image.offset_y = oy;
+                        image.pixels = Some((pw, ph, rgba));
+                    }
+                }
+            }
+            image
+        }
         (None, Some(element), Some(canvas)) => {
             if let Some(ref args) = v {
-                let target_scale = match args.len() {
-                    4 => {
-                        let (pw, ph) = {
-                            let layout = c.page.layout();
-                            let dom = c.page.dom.borrow();
-                            let r = layout.bounding_client_rect(&dom, element);
-                            (r.width, r.height)
-                        };
-                        let sx = if pw > 0.0 { args[2].abs() / pw } else { 1.0 };
-                        let sy = if ph > 0.0 { args[3].abs() / ph } else { 1.0 };
-                        sx.max(sy)
-                    }
-                    n if n >= 8 => {
-                        let sx = if args[2].abs() > 0.0 { args[6].abs() / args[2].abs() } else { 1.0 };
-                        let sy = if args[3].abs() > 0.0 { args[7].abs() / args[3].abs() } else { 1.0 };
-                        sx.max(sy)
-                    }
-                    _ => 1.0,
+                let (pw, ph) = {
+                    let layout = c.page.layout();
+                    let dom = c.page.dom.borrow();
+                    let r = layout.bounding_client_rect(&dom, element);
+                    (r.width, r.height)
                 };
-                if target_scale.is_finite() && target_scale > 1.0 {
-                    paint_scale = target_scale.clamp(1.0, 4.0);
-                }
+                paint_scale = draw_element_target_scale(args, pw, ph);
             }
             let needs_backdrop = v.as_ref().is_some() && {
                 let layout = c.page.layout();
@@ -4360,11 +4376,14 @@ pub(crate) enum CanvasObject {
     ElementImage {
         width: f64,
         height: f64,
+        paint_width: f64,
+        paint_height: f64,
         offset_x: f64,
         offset_y: f64,
         pixels: Option<(u32, u32, Arc<Vec<u8>>)>,
         taints: bool,
         blend_mode: Option<String>,
+        scene: Option<Arc<dyn pyro_dom::geometry::ElementScene>>,
         owner: (usize, NodeId),
         element: NodeId,
     },
@@ -4389,11 +4408,14 @@ pub(crate) fn canvas_object_of(s: &Scope<'_>, value: Value<'_>, transfer: bool) 
         return Ok(Some(CanvasObject::ElementImage {
             width: image.width,
             height: image.height,
+            paint_width: image.paint_width,
+            paint_height: image.paint_height,
             offset_x: image.offset_x,
             offset_y: image.offset_y,
             pixels: image.pixels.clone(),
             taints: image.taints,
             blend_mode: image.blend_mode.clone(),
+            scene: image.scene.clone(),
             owner: image.owner,
             element: image.element,
         }));
@@ -4461,15 +4483,18 @@ pub(crate) fn make_canvas_object<'s>(s: &Scope<'s>, object: &CanvasObject) -> Js
             };
             MODULE.helper(s, &page, "offscreenOf", &[s.number(*width), s.number(*height), handle, s.string(lang), s.boolean(*rtl)])
         }
-        CanvasObject::ElementImage { width, height, offset_x, offset_y, pixels, taints, blend_mode, owner, element } => {
+        CanvasObject::ElementImage { width, height, paint_width, paint_height, offset_x, offset_y, pixels, taints, blend_mode, scene, owner, element } => {
             let snapshot = crate::html_in_canvas::ElementSnapshot {
                 width: *width,
                 height: *height,
+                paint_width: *paint_width,
+                paint_height: *paint_height,
                 offset_x: *offset_x,
                 offset_y: *offset_y,
                 pixels: pixels.clone(),
                 taints: *taints,
                 blend_mode: blend_mode.clone(),
+                scene: scene.clone(),
                 closed: Cell::new(false),
                 owner: *owner,
                 element: *element,

@@ -223,6 +223,8 @@ pub(crate) fn resolve_calc_value(calc_ptr: *const (), parent_size: f32) -> f32 {
 /// the Taffy tree trait implementations. Derefs to [`BaseDocument`].
 pub(crate) struct LayoutPassState<'doc> {
     doc: &'doc mut BaseDocument,
+    /// True while resolving top-layer OOFs that escaped `<foreignObject>` against the root ICB.
+    pub(crate) resolving_top_layer_icb: bool,
     /// The writing mode of the box whose layout algorithm is currently running (see
     /// `layout::writing_mode`). Child styles read during that algorithm are expressed in its axes.
     #[cfg(feature = "writing-mode")]
@@ -272,11 +274,22 @@ pub(crate) struct LayoutPassState<'doc> {
     spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
     column_space_used: std::collections::HashMap<crate::NodeId, f32>,
     column_expansion: std::collections::HashMap<crate::NodeId, f32>,
+    column_flex_expansion: std::collections::HashMap<crate::NodeId, f32>,
     parallel_monolithic_trims: std::collections::HashMap<crate::NodeId, f32>,
+    pub(crate) parallel_bfc_inline_rects: std::collections::HashMap<crate::NodeId, Vec<(f32, f32, f32, f32)>>,
     pub(crate) line_shifts: std::collections::HashMap<crate::NodeId, Vec<f32>>,
     flex_line_lengths: std::collections::HashMap<crate::NodeId, Vec<usize>>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
     pub(crate) multicol_strip_depth: u32,
+    /// pyro: `(dom_id, content_top, fragmentainer_height)` of the active multicol strip when
+    /// `fragmentainer` is definite (`block_container_fragmentainer`).
+    pub(crate) active_multicol_fragmentainer: Option<(crate::NodeId, f32, f32)>,
+    /// pyro: pending parent-BFC float exclusions in child border-box coordinates for a
+    /// fragmentable BFC child (`set_parallel_exclusions` / `take_parallel_exclusions`).
+    pub(crate) active_parallel_owner: Option<NodeId>,
+    pub(crate) active_parallel_exclusions: Vec<(f32, f32, f32, f32, bool)>,
+    /// pyro: `(first_col_end_rel, col_height)` of the active parallel exclusions.
+    pub(crate) active_parallel_fragmentainer: Option<(f32, f32)>,
     /// pyro: see `multicol::COLUMN_FRAGMENT_BUDGET`.
     pub(crate) column_fragment_budget: usize,
     /// pyro: see `multicol::MEASURE_FRAGMENT_BUDGET`.
@@ -338,6 +351,7 @@ impl<'doc> LayoutPassState<'doc> {
                 doc.root_layout_wm(id)
             }),
             doc,
+            resolving_top_layer_icb: false,
             #[cfg(feature = "writing-mode")]
             root_id,
             #[cfg(feature = "writing-mode")]
@@ -362,10 +376,16 @@ impl<'doc> LayoutPassState<'doc> {
             spanner_border_heights: std::collections::HashMap::new(),
             column_space_used: std::collections::HashMap::new(),
             column_expansion: std::collections::HashMap::new(),
+            column_flex_expansion: std::collections::HashMap::new(),
             parallel_monolithic_trims: std::collections::HashMap::new(),
+            parallel_bfc_inline_rects: std::collections::HashMap::new(),
             line_shifts: std::collections::HashMap::new(),
             flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
+            active_multicol_fragmentainer: None,
+            active_parallel_owner: None,
+            active_parallel_exclusions: Vec::new(),
+            active_parallel_fragmentainer: None,
             column_fragment_budget: multicol::COLUMN_FRAGMENT_BUDGET,
             column_measure_budget: multicol::MEASURE_FRAGMENT_BUDGET,
             nested_pass_budget: multicol::NESTED_PASS_BUDGET,
@@ -508,10 +528,17 @@ impl LayoutPassState<'_> {
             output.size.height = (output.size.height - used).max(0.0);
         }
         if self.multicol_strip_depth > 0
-            && inputs.known_dimensions.height.is_none()
-            && let Some(exp) = self.column_expansion.get(&dom_node_id(node_id))
+            && let Some(&exp) = self.column_expansion.get(&dom_node_id(node_id))
         {
-            output.size.height += exp;
+            if inputs.known_dimensions.height.is_none() {
+                output.size.height += exp;
+            } else if self.nodes[dom_node_id(node_id)]
+                .primary_styles()
+                .is_some_and(|s| s.get_position().height.is_auto())
+            {
+                let target = output.size.height + exp;
+                output.size.height = output.size.height.max(output.scrollable_overflow_rect.bottom().min(target));
+            }
         }
         match line_clamp {
             Some(max_lines) => self.clamp_lines(dom_node_id(node_id), max_lines, inputs, &mut output),
@@ -1060,6 +1087,7 @@ impl LayoutPassState<'_> {
             }
         }
         let has_split_inline = !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id);
+        let mut any_split_inline = false;
         if has_split_inline {
             for index in 0..output.oof_candidates.as_mut_slice().len() {
                 let candidate = output.oof_candidates.as_mut_slice()[index];
@@ -1069,6 +1097,7 @@ impl LayoutPassState<'_> {
                 let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position) else { continue };
                 if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
                     output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
+                    any_split_inline = true;
                 }
             }
         }
@@ -1087,6 +1116,7 @@ impl LayoutPassState<'_> {
                     if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
                         output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
                         any = true;
+                        any_split_inline = true;
                     }
                 }
                 if !any {
@@ -1106,6 +1136,9 @@ impl LayoutPassState<'_> {
                 self.add_hoisted_children(node_id, &result.hoisted);
                 output.oof_candidates = result.unclaimed;
             }
+        }
+        if any_split_inline && self.nodes[dom_id].column_fragments().is_some() {
+            self.extend_multicol_for_split_inline_oofs(dom_id);
         }
     }
 
@@ -1167,6 +1200,7 @@ impl LayoutPassState<'_> {
         let style = node.primary_styles()?;
         if style.writing_mode.is_vertical()
             || stylo_taffy::convert::dimension(&style.slow_clone_height()).into_option().is_some()
+            || construct::is_base_select_dropdown(node)
         {
             return None;
         }
@@ -1291,12 +1325,12 @@ impl LayoutPassState<'_> {
                 }
                 output
             }
-            ChildLayout::Block => compute_block_layout(self, node_id, inputs, block_ctx),
+            ChildLayout::Block => self.block_or_empty_editing_layout(node_id, inputs, block_ctx, false),
             ChildLayout::FlowRoot => {
                 if self.is_permission_element(dom_node_id(node_id)) {
                     self.permission_element_layout(node_id, inputs, false)
                 } else {
-                    compute_block_layout(self, node_id, inputs, None)
+                    self.block_or_empty_editing_layout(node_id, inputs, None, true)
                 }
             }
             ChildLayout::Inline => {
@@ -1687,9 +1721,11 @@ impl LayoutPassState<'_> {
                 (_, false, false) if rtl => free,
                 (_, false, false) => 0.0,
             };
+            let box_end = border.top.max(legend_outer_h);
+            let ideal_y = (border.top - legend_out.size.height) / 2.0;
             let location = taffy::Point {
                 x: border.left + padding.left + ml + start_offset,
-                y: ((border.top - legend_outer_h) / 2.0).max(0.0) + mt,
+                y: ideal_y.clamp(mt, box_end - legend_out.size.height - mb),
             };
             self.set_unrounded_layout(
                 legend_taffy_id,
@@ -1724,7 +1760,7 @@ impl LayoutPassState<'_> {
     ) -> taffy::tree::LayoutOutput {
         let fill = if inputs.sizing_mode == taffy::SizingMode::InherentSize && inputs.known_dimensions.height.is_none() {
             let quirky = self.quirky_fill_height(dom_node_id(node_id), inputs.parent_size);
-            let line = self.editable_empty_line_height(dom_node_id(node_id), inputs.parent_size.width);
+            let line = self.doc.editable_empty_line_height(dom_node_id(node_id), inputs.parent_size.width);
             match (quirky, line) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
@@ -1798,6 +1834,67 @@ impl LayoutPassState<'_> {
             })
         };
         Some(max.map_or(line + edges, |max| (line + edges).min(max)))
+    }
+
+    /// Line height used when an editing host is empty (Blink's `HasLineIfEmpty`): normal uses
+    /// the font's normal line height (`ascent + descent + gap`), matching `<div><br></div>`.
+    fn empty_editing_host_line_height(&self, dom_id: crate::NodeId) -> Option<f32> {
+        use style::device::servo::FontMetricsProvider as _;
+        use style::values::computed::font::LineHeight;
+        let style = self.nodes[dom_id].primary_styles()?;
+        let computed = style.slow_clone_font_size().used_size();
+        let font_size = computed.px();
+        Some(match style.clone_line_height() {
+            LineHeight::Normal => {
+                let provider = crate::font_metrics::BlitzFontMetricsProvider {
+                    font_ctx: self.font_ctx.clone(),
+                };
+                provider
+                    .normal_line_height(style.get_font(), computed)
+                    .map_or(font_size * 1.2, |l| l.px())
+            }
+            LineHeight::Number(num) => font_size * num.0,
+            LineHeight::Length(value) => value.0.px(),
+        })
+    }
+
+    /// Runs block layout and, for an auto-height empty editing host (e.g. one with only
+    /// out-of-flow children), enforces at least one line of content height.
+    fn block_or_empty_editing_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+        flow_root: bool,
+    ) -> taffy::tree::LayoutOutput {
+        let mut output = compute_block_layout(self, node_id, inputs, if flow_root { None } else { block_ctx });
+        let dom_id = dom_node_id(node_id);
+        if inputs.known_dimensions.height.is_none() && empty_editing_host(&self.nodes, dom_id) {
+            let layout_style = self.nodes[dom_id].layout_style();
+            if taffy::CoreStyle::size(&layout_style).height.is_auto() {
+                let parent_width = inputs.parent_size.width;
+                let pb = layout_style.padding().resolve_or_zero(parent_width, resolve_calc_value)
+                    + layout_style.border().resolve_or_zero(parent_width, resolve_calc_value);
+                let edges = pb.vertical_axis_sum();
+                if output.size.height <= edges {
+                    if let Some(line) = self.empty_editing_host_line_height(dom_id) {
+                        use taffy::MaybeResolve as _;
+                        let target = match taffy::CoreStyle::max_size(&layout_style)
+                            .height
+                            .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+                        {
+                            Some(max) => match taffy::CoreStyle::box_sizing(&layout_style) {
+                                taffy::BoxSizing::ContentBox => (line + edges).min(max + edges),
+                                taffy::BoxSizing::BorderBox => (line + edges).min(max.max(edges)),
+                            },
+                            None => line + edges,
+                        };
+                        output.size.height = output.size.height.max(target);
+                    }
+                }
+            }
+        }
+        output
     }
 
     /// The layout of a leaf box (text, form controls, replaced elements, hidden boxes), or the
@@ -2035,8 +2132,14 @@ impl LayoutPassState<'_> {
         // pyro: an editing host with no content keeps one line (Chromium's `HasLineIfEmpty`):
         // the caret's, using Parley's strut height so it matches `<div><br></div>`.
         let empty_editing_host = empty_editing_host(&self.nodes, dom_node_id(node_id));
-        let empty_editing_host_line_height = empty_editing_host
-            .then(|| editing_host_strut_height(self.doc, dom_node_id(node_id), scale))
+        let empty_leaf_editing_host = empty_editing_host && {
+            let n = &self.nodes[dom_node_id(node_id)];
+            n.before().is_none()
+                && n.after().is_none()
+                && n.children.iter().all(|&c| self.nodes[c].element_data().is_none())
+        };
+        let empty_host_line_height = empty_leaf_editing_host
+            .then(|| self.empty_editing_host_line_height(dom_node_id(node_id)))
             .flatten();
         // pyro: the nonce engine attributes are checked against (`crate::engine_marked`).
         let frames = self.frames.clone();
@@ -2271,7 +2374,7 @@ impl LayoutPassState<'_> {
                         let scale = doc.viewport.scale();
                         let node = &mut doc.nodes[dom_node_id(node_id)];
                         let style = node.primary_styles().map(|style| style::servo_arc::Arc::clone(&*style));
-                        let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
+                        let _is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
                         if let Some(input) = node
                             .data
                             .downcast_element_mut()
@@ -2470,10 +2573,6 @@ impl LayoutPassState<'_> {
                         // pyro: a range is 129x16 by nature (Blink's slider theme size), as its
                         // border box (blitz-paint `draw_bar_widget` paints it).
                         kind @ Some("checkbox" | "radio" | "range") => {
-                            let style = node.layout_style();
-                            let parent = inputs.parent_size.width;
-                            let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
-                            let border = style.border().resolve_or_zero(parent, resolve_calc_value);
                             // `appearance: none` leaves a checkbox or radio no natural size (Chrome: 0x0).
                             let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
                             let none = appearance == Some(style::computed_values::appearance::T::None);
@@ -2484,8 +2583,25 @@ impl LayoutPassState<'_> {
                                 && kind != Some("range")
                                 && node.layout_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
                             {
-                                return ChildLayout::Block;
+                                use style::values::specified::box_::DisplayInside;
+                                return match node.primary_styles().map(|s| s.clone_display().inside()) {
+                                    Some(DisplayInside::Flex) => {
+                                        let is_col = node.is_column_flex_container();
+                                        #[cfg(feature = "writing-mode")]
+                                        {
+                                            self.current_align_axis_is_inline = is_col;
+                                        }
+                                        let _ = is_col;
+                                        ChildLayout::Flex
+                                    }
+                                    Some(DisplayInside::Grid) => ChildLayout::Grid,
+                                    _ => ChildLayout::Block,
+                                };
                             }
+                            let style = node.layout_style();
+                            let parent = inputs.parent_size.width;
+                            let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
+                            let border = style.border().resolve_or_zero(parent, resolve_calc_value);
                             let is_switch = kind == Some("checkbox") && is_switch_attr;
                             let (w, h): (f32, f32) = match kind {
                                 Some("range") => (129.0, 16.0),
@@ -2636,11 +2752,11 @@ impl LayoutPassState<'_> {
                             // `line-height` smaller than `normal` behaves as `normal`, matching
                             // `resolved_line_height` for `LineHeight::Normal`; WPT `input-line-height.html`).
                             let line_height = if node.primary_styles().is_some_and(|s| {
-                                *s.get_box().get_appearance() == style::computed_values::appearance::T::Base
-                                    && matches!(
-                                        s.clone_line_height(),
-                                        style::values::computed::font::LineHeight::Normal
-                                    )
+                                matches!(
+                                    *s.get_box().get_appearance(),
+                                    style::computed_values::appearance::T::Base
+                                        | style::computed_values::appearance::T::None
+                                ) && construct::input_line_is_normal(&s)
                             }) {
                                 line.map(|m| m.line_height / scale).or(resolved_line_height)
                             } else if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
@@ -2775,34 +2891,8 @@ impl LayoutPassState<'_> {
                         SpecialElementData::SubDocument(sub_doc)
                             if matches!(&*element_data.name.local, "embed" | "object") =>
                         {
-                            let inner = sub_doc.as_ref().inner();
-                            let root = inner.root_element();
-                            let svg_root = root
-                                .element_data()
-                                .filter(|e| e.name.local == local_name!("svg"));
-                            if let Some(svg) = svg_root {
-                                let parse_len = |name: markup5ever::LocalName| -> Option<f32> {
-                                    let raw = svg.attr(name)?.trim();
-                                    let num = raw.strip_suffix("px").unwrap_or(raw).trim();
-                                    let val = num.parse::<f32>().ok()?;
-                                    (val.is_finite() && val >= 0.0).then_some(val)
-                                };
-                                let width = parse_len(local_name!("width"));
-                                let height = parse_len(local_name!("height"));
-                                let ratio = match (width, height) {
-                                    (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
-                                    _ => svg.attr(local_name!("viewBox")).and_then(|vb| {
-                                        let mut parts = vb
-                                            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                                            .filter(|s| !s.is_empty());
-                                        let _x: f32 = parts.next()?.parse().ok()?;
-                                        let _y: f32 = parts.next()?.parse().ok()?;
-                                        let w: f32 = parts.next()?.parse().ok()?;
-                                        let h: f32 = parts.next()?.parse().ok()?;
-                                        (w > 0.0 && h > 0.0).then_some(w / h)
-                                    }),
-                                };
-                                (IntrinsicSizes { width, height, ratio }, DEFAULT_OBJECT_SIZE)
+                            if let Some(sizes) = replaced::subdoc_svg_intrinsic_sizes(sub_doc.as_ref()) {
+                                (sizes, DEFAULT_OBJECT_SIZE)
                             } else {
                                 tag_intrinsic_sizes(element_data, attr_size)
                             }
@@ -3122,10 +3212,8 @@ impl LayoutPassState<'_> {
                     Display::Block | Display::FlowRoot if multicol::is_multicol_node(node) => {
                         ChildLayout::Multicol { inline_root: false }
                     }
-                    Display::Block | Display::FlowRoot if empty_editing_host => {
-                        let line_height = empty_editing_host_line_height
-                            .or(resolved_line_height)
-                            .unwrap_or(16.0);
+                    Display::Block | Display::FlowRoot if empty_leaf_editing_host => {
+                        let line_height = empty_host_line_height.unwrap_or(16.0);
                         ChildLayout::Done(compute_leaf_layout(
                             inputs,
                             &node.layout_style(),
@@ -3396,17 +3484,20 @@ impl LayoutPassState<'_> {
             }
         }
 
-        // HACK: Cap scrollable overflow at node size to prevent scrolling
-        let overflow = output.scrollable_overflow_rect;
-        output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
-            taffy::Rect {
-                left: 0.0,
-                top: 0.0,
-                right: overflow.right().min(output.size.width),
-                bottom: overflow.bottom().min(output.size.height),
-            },
-            output.scrollable_overflow_rect.is_reversed(),
-        );
+        // HACK: Cap scrollable overflow at node size to prevent scrolling (except inside multicol,
+        // where cell overflow determines which later columns paint the table's continuations).
+        if self.multicol_strip_depth == 0 {
+            let overflow = output.scrollable_overflow_rect;
+            output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+                taffy::Rect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: overflow.right().min(output.size.width),
+                    bottom: overflow.bottom().min(output.size.height),
+                },
+                output.scrollable_overflow_rect.is_reversed(),
+            );
+        }
 
         output
     }
@@ -3879,6 +3970,29 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             return 0.0;
         }
         self.column_space_used.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
+    }
+
+    fn child_column_expansion(&self, child_node_id: NodeId) -> f32 {
+        if self.multicol_strip_depth == 0 || self.column_flex_expansion.is_empty() {
+            return 0.0;
+        }
+        self.column_flex_expansion.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
+    }
+
+    fn take_flex_parallel_exclusions(&mut self, node_id: NodeId) -> Vec<(f32, f32, f32, f32, bool)> {
+        if self.active_parallel_owner == Some(node_id) {
+            std::mem::take(&mut self.active_parallel_exclusions)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn take_parallel_fragmentainer(&mut self, node_id: NodeId) -> Option<(f32, f32)> {
+        if self.active_parallel_owner == Some(node_id) {
+            self.active_parallel_fragmentainer.take()
+        } else {
+            None
+        }
     }
 
     fn stored_flex_line_lengths(&self, node_id: NodeId) -> Option<Vec<usize>> {
@@ -4418,11 +4532,22 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let axes = (tracks.0 != PositionAreaTrack::SpanAll, tracks.1 != PositionAreaTrack::SpanAll);
         node.anchor_scroll_axes.set((axes.0.then_some(anchor), axes.1.then_some(anchor)));
         let live = || self.position_try_scroll_offset(taffy_node_id(node.id), taffy_node_id(container.id));
+        let cb_scroll = self.timeline_scroll.as_ref().map_or_else(
+            || {
+                let point = container.scroll_offset();
+                taffy::Point { x: point.x as f32, y: point.y as f32 }
+            },
+            |(map, _)| {
+                let (x, y) = map.get(&container.id).copied().unwrap_or_default();
+                taffy::Point { x: x as f32, y: y as f32 }
+            },
+        );
         let reverse = wm.swaps_axes() && !wm.is_vertical_lr();
         let size = wm.logical_size(size);
         let mut offset = wm.logical_point(offset);
         let mirror = if reverse { self.anchor_physical_size(container).width } else { 0.0 };
         if reverse { offset.x = mirror - offset.x - size.width; }
+        let (cb_low_x, cb_low_y) = (offset.x - cb_scroll.x, offset.y - cb_scroll.y);
         let shift = if trial { live() } else {
             let key = (anchor, container.id, area, self.anchor_flush_choices.get(&node.id).copied().flatten());
             let live_shift = live();
@@ -4430,13 +4555,13 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
                 let prev = node.final_layout();
                 let vx = prev.location.x - if axes.0 { live_shift.x } else { 0.0 };
                 let vy = prev.location.y - if axes.1 { live_shift.y } else { 0.0 };
-                let (lx, rx, _) = anchor::area_axis(tracks.0, point.x - live_shift.x, point.x - live_shift.x + extent.width, offset.x, offset.x + size.width);
-                let (ty, by, _) = anchor::area_axis(tracks.1, point.y - live_shift.y, point.y - live_shift.y + extent.height, offset.y, offset.y + size.height);
+                let (lx, rx, _) = anchor::area_axis(tracks.0, point.x - live_shift.x, point.x - live_shift.x + extent.width, cb_low_x, cb_low_x + size.width);
+                let (ty, by, _) = anchor::area_axis(tracks.1, point.y - live_shift.y, point.y - live_shift.y + extent.height, cb_low_y, cb_low_y + size.height);
                 let eps = 0.5;
-                vx >= lx.max(offset.x) - eps
-                    && vy >= ty.max(offset.y) - eps
-                    && vx + prev.size.width <= rx.min(offset.x + size.width) + eps
-                    && vy + prev.size.height <= by.min(offset.y + size.height) + eps
+                vx >= lx.max(cb_low_x) - eps
+                    && vy >= ty.max(cb_low_y) - eps
+                    && vx + prev.size.width <= rx.min(cb_low_x + size.width) + eps
+                    && vy + prev.size.height <= by.min(cb_low_y + size.height) + eps
             };
             let mut snapshots = self.anchor_area_snapshots.borrow_mut();
             let entry = snapshots.entry(node.id).or_insert_with(|| (key, live_shift));
@@ -4447,11 +4572,15 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         };
         point.x -= shift.x;
         point.y -= shift.y;
-        let (left,right,horizontal) = anchor::area_axis(area.first.track()?, point.x, point.x + extent.width, offset.x, offset.x + size.width);
-        let (top,bottom,vertical) = anchor::area_axis(area.second.track()?, point.y, point.y + extent.height, offset.y, offset.y + size.height);
+        let (left,right,horizontal) = anchor::area_axis(area.first.track()?, point.x, point.x + extent.width, cb_low_x, cb_low_x + size.width);
+        let (top,bottom,vertical) = anchor::area_axis(area.second.track()?, point.y, point.y + extent.height, cb_low_y, cb_low_y + size.height);
         let horizontal = if reverse { match horizontal { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other } } else { horizontal };
-        let dx = if !trial && axes.0 { shift.x } else { 0.0 };
-        let dy = if !trial && axes.1 { shift.y } else { 0.0 };
+        let (dx, dy) = if trial {
+            (0.0, 0.0)
+        } else {
+            (if axes.0 { shift.x } else { cb_scroll.x }, if axes.1 { shift.y } else { cb_scroll.y })
+        };
+        let (sx, sy) = (dx - cb_scroll.x, dy - cb_scroll.y);
         // The alignments above are physical (start = left/top). Taffy resolves them against the container's inline
         // axis, which runs the other way along `x` when the container's Taffy direction is `rtl` (`direction: rtl`,
         // or `sideways-lr` with `ltr`): flip that axis, or a box with the default alignment in a one-track area lands
@@ -4464,7 +4593,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             wm.logical_size(taffy::Size { width: right - left, height: bottom - top }),
             wm.logical_point(taffy::Point { x: if reverse { mirror - right - dx } else { left + dx }, y: top + dy }),
             alignment,
-            wm.logical_point(taffy::Point { x: if reverse { -dx } else { dx }, y: dy }),
+            wm.logical_point(taffy::Point { x: if reverse { -sx } else { sx }, y: sy }),
         ))
     }
 
@@ -4552,6 +4681,9 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     /// pyro: an element in the top layer (a modal dialog, a showing popover) has the initial
     /// containing block as its static-position rectangle.
     fn containing_block_passes_over(&self, container: NodeId, candidate: NodeId) -> bool {
+        if self.resolving_top_layer_icb {
+            return false;
+        }
         // pyro: a top-layer element's containing block is always the initial containing block
         // (viewport), never a positioned ancestor (WPT `popover-open-overflow-display.tentative.html`).
         let container = dom_node_id(container);
@@ -4592,7 +4724,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 
     fn static_position_is_containing_block(&self, node_id: NodeId) -> bool {
-        self.doc.is_in_top_layer(dom_node_id(node_id))
+        !self.resolving_top_layer_icb && self.doc.is_in_top_layer(dom_node_id(node_id))
     }
 
     fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
@@ -4632,6 +4764,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 }
 
 impl LayoutPassState<'_> {
+    pub(crate) fn clear_oof_hoisted(&mut self, id: crate::NodeId) {
+        self.nodes[id].oof_containing_block.set(None);
+        self.doc.oof_hoisted.remove(&id);
+    }
+
     /// pyro: Quirks Mode §3.6 and §3.7: in quirks mode the root `html` element, and a `body` that is its
     /// child, each in flow with an `auto` height, fill their containing block: the html element the
     /// viewport less its margins, the body the html element's content box less its own margins. The
@@ -4888,6 +5025,12 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
                 .and_then(|parent| self.nodes.get(parent))
                 .and_then(|parent| parent.element_data())
                 .is_some_and(|parent| parent.is_drawable_canvas())
+            // pyro: CSS Layout API: children of a registered `layout()` box establish
+            // independent formatting contexts (also when falling back to block layout).
+            || self
+                .node_from_id(child_node_id)
+                .parent
+                .is_some_and(|p| self.is_custom_layout_registered(p))
     }
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
@@ -4899,6 +5042,58 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
             return 0.0;
         }
         self.parallel_monolithic_trims.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
+    }
+
+    fn block_container_fragmentainer(&self, node_id: NodeId) -> Option<(f32, f32)> {
+        let (active_id, content_top, height) = self.active_multicol_fragmentainer?;
+        (dom_node_id(node_id) == active_id).then_some((content_top, height))
+    }
+
+    fn block_child_is_fragmentable(&self, child_node_id: NodeId) -> bool {
+        let node = &self.nodes[dom_node_id(child_node_id)];
+        node.primary_styles().is_some_and(|style| {
+            (multicol::fragmentable(node, &style) || multicol::fragmentable_flex_or_grid(node, &style))
+                && !multicol::avoids_column_break_inside(&style)
+        })
+    }
+
+    fn set_parallel_exclusions(&mut self, child_node_id: NodeId, exclusions: Vec<(f32, f32, f32, f32, bool)>) {
+        if !exclusions.is_empty() {
+            use taffy::CacheTree as _;
+            self.cache_clear(child_node_id);
+        }
+        self.active_parallel_owner = Some(child_node_id);
+        self.active_parallel_exclusions = exclusions;
+    }
+
+    fn set_parallel_fragmentainer(&mut self, child_node_id: NodeId, fragmentainer: Option<(f32, f32)>) {
+        self.active_parallel_owner = Some(child_node_id);
+        self.active_parallel_fragmentainer = fragmentainer;
+    }
+
+    fn take_parallel_exclusions(&mut self, node_id: NodeId) -> Vec<(f32, f32, f32, f32, bool)> {
+        if self.active_parallel_owner == Some(node_id) {
+            self.active_parallel_fragmentainer = None;
+            self.active_parallel_owner = None;
+            std::mem::take(&mut self.active_parallel_exclusions)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn clear_parallel_exclusions(&mut self) {
+        self.active_parallel_owner = None;
+        self.active_parallel_exclusions.clear();
+        self.active_parallel_fragmentainer = None;
+    }
+
+    fn set_parallel_bfc_inline_rects(&mut self, child_node_id: NodeId, rects: Vec<(f32, f32, f32, f32)>) {
+        let id = dom_node_id(child_node_id);
+        if rects.is_empty() {
+            self.parallel_bfc_inline_rects.remove(&id);
+        } else {
+            self.parallel_bfc_inline_rects.insert(id, rects);
+        }
     }
 
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {
@@ -5700,6 +5895,63 @@ impl LayoutPassState<'_> {
     }
 }
 
+impl crate::BaseDocument {
+    /// pyro: an editable flex or grid container without in-flow children "has a line if empty"
+    /// (as Blink): its border box is at least one line (its `line-height`) tall in its block axis,
+    /// which is the height of its own algorithm (WPT css-flexbox
+    /// `flex-container-line-if-empty-vertical-writing-mode`).
+    pub(super) fn editable_empty_line_height(&self, dom_id: crate::NodeId, parent_width: Option<f32>) -> Option<f32> {
+        use style::values::computed::font::LineHeight;
+        let node = &self.nodes[dom_id];
+        let editable = node
+            .element_data()?
+            .attr(local_name!("contenteditable"))
+            .is_some_and(|value| !value.eq_ignore_ascii_case("false"));
+        if !editable {
+            return None;
+        }
+        let in_flow = |id: &crate::NodeId| {
+            let child = &self.nodes[*id];
+            if child.is_text_node() {
+                return !child.is_whitespace_node();
+            }
+            child.primary_styles().is_some_and(|style| {
+                style.clone_display() != style::values::specified::box_::Display::None
+                    && !style.get_box().position.is_absolutely_positioned()
+            })
+        };
+        if node.children.iter().any(in_flow) {
+            return None;
+        }
+        let style = node.primary_styles()?;
+        let font_size = style.slow_clone_font_size().used_size().px();
+        let line = match style.clone_line_height() {
+            LineHeight::Normal => font_size * 1.2,
+            LineHeight::Number(num) => font_size * num.0,
+            LineHeight::Length(value) => value.0.px(),
+        };
+        drop(style);
+        let layout_style = node.layout_style();
+        // Only an `auto` height grows to the line (its `height` is the box's otherwise), and no
+        // higher than its `max-height`.
+        if !taffy::CoreStyle::size(&layout_style).height.is_auto() {
+            return None;
+        }
+        let edges = layout_style.padding().resolve_or_zero(parent_width, resolve_calc_value).vertical_axis_sum()
+            + layout_style.border().resolve_or_zero(parent_width, resolve_calc_value).vertical_axis_sum();
+        let max = {
+            use taffy::MaybeResolve as _;
+            taffy::CoreStyle::max_size(&layout_style).height.maybe_resolve(None, resolve_calc_value).map(|max| {
+                match taffy::CoreStyle::box_sizing(&layout_style) {
+                    taffy::BoxSizing::ContentBox => max + edges,
+                    taffy::BoxSizing::BorderBox => max.max(edges),
+                }
+            })
+        };
+        Some(max.map_or(line + edges, |max| (line + edges).min(max)))
+    }
+}
+
 /// pyro: one line of an editing host's font (`HasLineIfEmpty`), using Parley's strut metrics
 /// so it matches `<div><br></div>`.
 pub(crate) fn editing_host_strut_height(
@@ -5750,9 +6002,9 @@ fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::N
     nodes[node_id].children.iter().all(|&child| match &nodes[child].data {
         crate::NodeData::Comment { .. } => true,
         crate::NodeData::Text(text) => text.content.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')),
-        _ => nodes[child].primary_styles().is_some_and(|style| {
-            style.clone_display() == style::values::specified::box_::Display::None
-                || style.get_box().position.is_absolutely_positioned()
+        _ => nodes[child].primary_styles().is_some_and(|s| {
+            s.clone_display() == style::values::specified::box_::Display::None
+                || crate::node::style_is_out_of_flow(&s)
         }),
     })
 }

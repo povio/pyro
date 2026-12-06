@@ -258,20 +258,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let LayoutInput { known_dimensions, run_mode, .. } = inputs;
 
     let table_rows = tree.grid_rows_are_table_rows(node);
-    // pyro: a grid lanes container (css-grid-3) has its own layout (`masonry`), as does a grid subgrid
-    // whose subgridded axis is its parent's stacking axis (§3.2).
+    // pyro: a grid lanes container (css-grid-3) has its own layout (`masonry`). A `display: grid`
+    // subgrid whose subgridded axis is a `grid-lanes` parent's stacking axis falls back to regular
+    // grid layout with that axis treated as `none`.
     if !table_rows {
-        let lanes = tree.get_grid_container_style(node).grid_lanes().or_else(|| {
-            tree.subgrid_context(node).and_then(|context| context.stacking_axis).map(|stacking_axis| {
-                crate::style::GridLanes {
-                    stacking_axis,
-                    tolerance: Some(crate::style::LengthPercentage::length(16.0)),
-                    dense: false,
-                    fill_reverse: false,
-                    track_reverse: false,
-                }
-            })
-        });
+        let lanes = tree.get_grid_container_style(node).grid_lanes();
         if let Some(lanes) = lanes {
             return masonry::compute_grid_lanes_layout(tree, node, inputs, lanes);
         }

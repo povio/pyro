@@ -308,6 +308,9 @@ impl BaseDocument {
             for fo in self.foreign_object_roots() {
                 self.build_paint_tree_impl(fo, None);
             }
+            for ann_box in self.annotation_in_flow_roots() {
+                self.build_paint_tree_impl(ann_box, None);
+            }
             debug_assert!(
                 self.paint_tree_matches_fresh_build(),
                 "the incrementally built paint tree differs from a fresh build"
@@ -323,6 +326,36 @@ impl BaseDocument {
                 sub_doc.ensure_paint_tree();
             }
         }
+    }
+
+    /// `InFlow` atomic inline boxes inside ruby annotations (`<rt>`), which are laid out
+    /// inside `inline_layout_data.annotations` rather than their inline root's `layout_children`.
+    fn annotation_in_flow_roots(&self) -> Vec<NodeId> {
+        let mut roots = Vec::new();
+        for (_, node) in self.nodes.iter() {
+            if !node.flags.is_in_document() || !node.flags.is_inline_root() {
+                continue;
+            }
+            let Some(il) = node.element_data().and_then(|el| el.inline_layout_data.as_ref()) else {
+                continue;
+            };
+            if il.annotations.is_empty() {
+                continue;
+            }
+            for ann in &il.annotations {
+                for ibox in ann.layout.inline_boxes() {
+                    if ibox.kind == parley::InlineBoxKind::InFlow {
+                        let id = NodeId::from_u64(ibox.id);
+                        if self.nodes.get(id).is_some_and(|n| n.flags.is_in_document()) {
+                            roots.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        roots.sort_unstable_by_key(|id| id.as_u64());
+        roots.dedup();
+        roots
     }
 
     /// Whether the paint tree equals one built from scratch: snapshots every
@@ -550,6 +583,40 @@ impl BaseDocument {
                 }
                 return Some((id, owner));
             }
+            // pyro: a non-clipping positioned layer root (e.g. `position: relative; z-index: auto`)
+            // outside any multi-column container already paints its positioned children in
+            // `paint_children`: let escaping `z-index: auto` descendants join them in tree order
+            // instead of painting after the whole ancestor (`acid2`).
+            if node.z_index() == 0 && clip_owner_of(self, box_parent).is_none() {
+                let mut has_multicol = false;
+                let mut scan = box_parent;
+                while let Some(n) = scan {
+                    if self.nodes[n].column_fragments().is_some()
+                        || self.nodes[n].vertical_column_fragments().is_some()
+                    {
+                        has_multicol = true;
+                        break;
+                    }
+                    scan = crate::layout::scroll_markers::box_parent(&self.nodes, n);
+                }
+                if !has_multicol {
+                    let mut cur = box_parent;
+                    while let Some(owner) = cur {
+                        if self.nodes[owner].stacking_context.is_some() || contains(self, owner, Some(cb)) {
+                            break;
+                        }
+                        if self.nodes[owner].is_paint_layer_root()
+                            && self.nodes[owner]
+                                .primary_styles()
+                                .is_some_and(|s| s.clone_position() != Position::Static)
+                            && holds_positioned(self, owner)
+                        {
+                            return Some((id, owner));
+                        }
+                        cur = crate::layout::scroll_markers::box_parent(&self.nodes, owner);
+                    }
+                }
+            }
             let target = context_of(self, box_parent);
             (target != context_of(self, Some(cb))).then_some((id, target))
         }).collect();
@@ -685,6 +752,12 @@ impl BaseDocument {
             if let Some(after) = node.after() {
                 stack.push(after);
             }
+            if let Some(slider_fill) = node.slider_fill() {
+                stack.push(slider_fill);
+            }
+            if let Some(slider_track) = node.slider_track() {
+                stack.push(slider_track);
+            }
             stack.extend(node.children.iter().rev().copied());
             if let Some(select_label) = node.select_label() {
                 stack.push(select_label);
@@ -739,6 +812,11 @@ impl BaseDocument {
         let mc_sc = sc_of(Some(mc));
         let mut stack = vec![mc];
         let mut seen = 0usize;
+        let mut has_clip = false;
+        let mut has_sc = false;
+        let mut has_positioned = false;
+        let mut has_nested_mc = false;
+        let mut escaping_oof = false;
         while let Some(id) = stack.pop() {
             seen += 1;
             if seen > 256 {
@@ -746,6 +824,24 @@ impl BaseDocument {
             }
             if id != mc {
                 let node = &self.nodes[id];
+                if node.column_fragments().is_some() || node.vertical_column_fragments().is_some() {
+                    has_nested_mc = true;
+                }
+                if node.primary_styles().is_some_and(|s| {
+                    let b = s.get_box();
+                    !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+                        || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+                        || b.used_containment().contains(style::values::specified::box_::Contain::PAINT)
+                }) {
+                    has_clip = true;
+                }
+                let is_zero_sc = is_sc(id) && node.z_index() == 0;
+                if node.z_index() == 0
+                    && (node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static)
+                        || is_zero_sc)
+                {
+                    has_positioned = true;
+                }
                 if node.is_out_of_flow()
                     && node.z_index() == 0
                     && let Some(cb) = node.oof_containing_block.get()
@@ -764,16 +860,65 @@ impl BaseDocument {
                         at = crate::layout::scroll_markers::box_parent(&self.nodes, cur);
                     }
                     if !inside_mc && sc_of(Some(cb)) == mc_sc {
-                        return true;
+                        escaping_oof = true;
                     }
                 }
-                if is_sc(id) || node.is_paint_layer_root() {
+                if is_sc(id) {
+                    if !is_zero_sc {
+                        has_sc = true;
+                    }
                     continue;
                 }
             }
             let lc = self.nodes[id].layout_children.borrow();
             let children = lc.as_deref().unwrap_or(&self.nodes[id].children);
             stack.extend(children.iter().copied());
+        }
+        if has_clip || has_sc || has_nested_mc {
+            return false;
+        }
+        if escaping_oof {
+            return true;
+        }
+        if !has_positioned {
+            return false;
+        }
+        let Some(sc) = mc_sc else { return false };
+        let mut at = crate::layout::scroll_markers::box_parent(&self.nodes, mc);
+        for _ in 0..64 {
+            let Some(cur) = at else { break };
+            if self.nodes[cur].column_fragments().is_some() || self.nodes[cur].vertical_column_fragments().is_some() {
+                return false;
+            }
+            if cur == sc {
+                break;
+            }
+            at = crate::layout::scroll_markers::box_parent(&self.nodes, cur);
+        }
+        let mut peer_stack = vec![sc];
+        let mut peer_seen = 0usize;
+        while let Some(id) = peer_stack.pop() {
+            if id == mc {
+                continue;
+            }
+            peer_seen += 1;
+            if peer_seen > 256 {
+                return false;
+            }
+            if id != sc {
+                let node = &self.nodes[id];
+                if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static)
+                    || is_sc(id)
+                {
+                    return true;
+                }
+                if node.is_paint_layer_root() {
+                    continue;
+                }
+            }
+            let lc = self.nodes[id].layout_children.borrow();
+            let children = lc.as_deref().unwrap_or(&self.nodes[id].children);
+            peer_stack.extend(children.iter().copied());
         }
         false
     }
@@ -1794,6 +1939,8 @@ fn tree_order_children(node: &Node) -> Vec<NodeId> {
         .into_iter()
         .chain(node.before())
         .chain(node.select_label())
+        .chain(node.slider_track())
+        .chain(node.slider_fill())
         .chain(node.children.iter().copied())
         .chain(node.after())
         .chain(node.picker_icon())
@@ -1901,16 +2048,54 @@ impl TopLayer {
     }
 }
 
+fn validation_bubble_message(value: &str) -> Option<String> {
+    let encoded = value
+        .split_ascii_whitespace()
+        .find_map(|t| t.strip_prefix("validation-bubble="))?;
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 impl BaseDocument {
     /// pyro: element `id`'s state attribute is now `value` (`None`:
     /// removed). Keeps [`Self::top_layer_nodes`] in step: an element with a
     /// `top-layer=N` token is in the top layer at rank `N`.
     pub(crate) fn note_lp_state(&mut self, id: NodeId, value: Option<&str>) {
         let rank = value.and_then(top_layer_rank);
-        if self.top_layer.is_empty() && rank.is_none() {
-            return;
+        if !self.top_layer.is_empty() || rank.is_some() {
+            self.top_layer.set(id, rank);
         }
-        self.top_layer.set(id, rank);
+        if let Some(msg) = value.and_then(validation_bubble_message) {
+            self.validation_bubble = Some((id, msg));
+        } else if self.validation_bubble.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            self.validation_bubble = None;
+        }
+    }
+
+    /// pyro: the currently displayed form validation bubble anchor & message, if in document.
+    pub fn validation_bubble(&self) -> Option<(NodeId, &str)> {
+        let (id, msg) = self.validation_bubble.as_ref()?;
+        self.nodes
+            .get(*id)
+            .is_some_and(|n| n.flags.is_in_document())
+            .then_some((*id, msg.as_str()))
     }
 
     /// pyro: whether any element is in the top layer (one length

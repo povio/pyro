@@ -124,6 +124,8 @@ pub struct SvgImageData {
     pub density: f32,
     /// pyro: link parameters from the URL fragment directive (`#:~:param(...)`).
     pub fragment_params: Vec<(String, String)>,
+    /// pyro: whether this SVG or an embedded SVG `<image>` contains SMIL `<set>` elements.
+    pub has_smil_images: bool,
 }
 
 /// pyro: an SVG image's source with its root `<svg>`'s CSS background colour (the last `background`
@@ -277,6 +279,7 @@ impl SvgImageData {
             viewport_dependent: false,
             density: 1.0,
             fragment_params: Vec::new(),
+            has_smil_images: false,
         })
     }
 
@@ -381,12 +384,31 @@ impl SvgImageData {
     /// 100x100 and then shrinks the tree to its content's bounds, which drew
     /// sprite icons too large. `None` for other images, or an empty box.
     pub fn sized(&self, width: f32, height: f32) -> Option<SvgImageData> {
+        self.sized_at_time(width, height, None)
+    }
+
+    pub fn sized_at_time(&self, width: f32, height: f32, time_ms: Option<f64>) -> Option<SvgImageData> {
         let source = self.inline_source.as_deref()?;
         if !(width > 0.0 && height > 0.0) {
             return None;
         }
         let source = with_root_size(source, width, height)?;
-        crate::util::parse_svg_resources(source.as_bytes(), self.resources.as_ref().and_then(|map| map.upgrade()).as_ref(), &self.tree.page).ok()
+        let resources = self.resources.as_ref().and_then(|map| map.upgrade());
+        match time_ms {
+            Some(ms) => crate::util::parse_svg_resources_at_time(
+                source.as_bytes(),
+                resources.as_ref(),
+                &self.tree.page,
+                (ms / 1000.0).max(0.0),
+            )
+            .ok(),
+            None => crate::util::parse_svg_resources(
+                source.as_bytes(),
+                resources.as_ref(),
+                &self.tree.page,
+            )
+            .ok(),
+        }
     }
 
     /// The intrinsic width in CSS px, present only when the root `<svg>`
@@ -565,7 +587,7 @@ impl crate::BaseDocument {
             next = node.parent;
         }
         let root = root?;
-        let source = self.with_svg_sprites(root.svg_source(Some(&self.stylist)));
+        let source = self.with_cross_svg_references(self.with_svg_sprites(root.svg_source(Some(&self.stylist))));
         let source = with_root_attrs(&source, &[("width", "100%".to_string()), ("height", "100%".to_string())])
             .unwrap_or(source);
         // pyro: `content` in a group anyrender_svg knows a box's reference by (its masks of
@@ -638,6 +660,11 @@ impl SvgImageData {
         // as that id selector.
         let targeted = fragment.and_then(|fragment| with_target(text, fragment));
         let text = targeted.as_deref().unwrap_or(text);
+        let timed = (svg_view.is_none())
+            .then(|| element_fragment.and_then(parse_temporal_media_fragment))
+            .flatten()
+            .and_then(|t_s| eval_smil_sets_at_time(text, t_s).0);
+        let text = timed.as_deref().unwrap_or(text);
         let viewed = fragment
             .and_then(|fragment| with_view(text, fragment))
             .or_else(|| svg_view.and_then(|fragment| with_svg_view(text, fragment)));
@@ -645,7 +672,7 @@ impl SvgImageData {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let (mut svg, text) = match viewed.as_deref().or(targeted.as_deref()) {
+        let (mut svg, text) = match viewed.as_deref().or(timed.as_deref()).or(targeted.as_deref()) {
             Some(viewed) => match crate::util::parse_svg_resources_with_params(viewed.as_bytes(), None, &self.tree.page, &param_refs) {
                 Ok(svg) => (svg, viewed),
                 Err(_) => (self, text),
@@ -657,7 +684,7 @@ impl SvgImageData {
             None => (self, text),
         };
         svg.fragment_params = fragment_params;
-        if targeted.is_some() || viewed.is_some() {
+        if targeted.is_some() || timed.is_some() || viewed.is_some() {
             const MAX_KEPT_SOURCE: usize = 256 << 10;
             if text.len() <= MAX_KEPT_SOURCE {
                 svg.source = crate::util::SvgSource::copy(text.as_bytes(), &svg.tree.page);
@@ -749,6 +776,186 @@ struct MediaFragmentRect {
     h: f32,
 }
 
+/// Parses a SMIL clock value (e.g. `0.2s`, `200ms`, `3min`, `1h`, `00:00:03`, `0.5`) into seconds.
+fn parse_smil_clock(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("indefinite") {
+        return None;
+    }
+    if let Some(v) = s.strip_suffix("ms") {
+        let n = v.trim().parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(n / 1000.0);
+    }
+    if let Some(v) = s.strip_suffix('s') {
+        let n = v.trim().parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(n);
+    }
+    if let Some(v) = s.strip_suffix("min") {
+        let n = v.trim().parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(n * 60.0);
+    }
+    if let Some(v) = s.strip_suffix('h') {
+        let n = v.trim().parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(n * 3600.0);
+    }
+    if s.contains(':') {
+        let mut parts = s.split(':').map(|p| p.trim().parse::<f64>().ok());
+        let first = parts.next()??;
+        let second = parts.next()??;
+        return match (parts.next(), parts.next()) {
+            (None, None) => (first >= 0.0 && second >= 0.0).then_some(first * 60.0 + second),
+            (Some(Some(third)), None) => {
+                (first >= 0.0 && second >= 0.0 && third >= 0.0).then_some(first * 3600.0 + second * 60.0 + third)
+            }
+            _ => None,
+        };
+    }
+    let n = s.parse::<f64>().ok()?;
+    (n.is_finite() && n >= 0.0).then_some(n)
+}
+
+/// Parses the start time (in seconds) of the last `t=[npt:]start[,end]` temporal media fragment
+/// (W3C Media Fragments URI 1.0 §4.2.1).
+fn parse_temporal_media_fragment(fragment: &str) -> Option<f64> {
+    let mut last = None;
+    for part in fragment.split('&') {
+        let Some(rest) = part.strip_prefix("t=") else {
+            continue;
+        };
+        let rest = rest.strip_prefix("npt:").unwrap_or(rest);
+        let start_str = rest.split(',').next().unwrap_or("");
+        let t = if start_str.is_empty() {
+            0.0
+        } else {
+            parse_smil_clock(start_str)?
+        };
+        last = Some(t);
+    }
+    last
+}
+
+/// Evaluates SMIL `<set>` elements in `source` at `time_s` (seconds), rewriting target element
+/// attributes for active or frozen intervals. Returns `(rewritten, has_any_set)`.
+pub(crate) fn eval_smil_sets_at_time(source: &str, time_s: f64) -> (Option<String>, bool) {
+    if !source.contains("<set") {
+        return (None, false);
+    }
+    let Ok(doc) = roxmltree::Document::parse_with_options(
+        source,
+        roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    ) else {
+        return (None, false);
+    };
+    let mut has_set = false;
+    // Target element index + attribute name -> replacement value (later <set> wins).
+    let mut overrides: Vec<(roxmltree::NodeId, &str, &str)> = Vec::new();
+    for node in doc.descendants().filter(|n| {
+        n.is_element()
+            && n.tag_name().name() == "set"
+            && matches!(n.tag_name().namespace(), None | Some("http://www.w3.org/2000/svg"))
+    }) {
+        has_set = true;
+        let Some(attr_name) = node.attribute("attributeName").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(to) = node.attribute("to") else {
+            continue;
+        };
+        let href = node
+            .attribute("href")
+            .or_else(|| node.attribute(("http://www.w3.org/1999/xlink", "href")));
+        let target = if let Some(h) = href {
+            let Some(id) = h.trim().strip_prefix('#') else { continue };
+            doc.descendants().find(|n| n.is_element() && n.attribute("id") == Some(id))
+        } else {
+            node.parent_element()
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        let begins: Vec<f64> = match node.attribute("begin") {
+            Some(list) => list.split(';').filter_map(parse_smil_clock).collect(),
+            None => vec![0.0],
+        };
+        let Some(begin) = begins.into_iter().filter(|&b| b <= time_s).reduce(f64::max) else {
+            continue;
+        };
+        let dur_end = node
+            .attribute("dur")
+            .and_then(parse_smil_clock)
+            .filter(|&d| d > 0.0)
+            .map(|d| begin + d);
+        let attr_end = node
+            .attribute("end")
+            .and_then(|list| list.split(';').filter_map(parse_smil_clock).filter(|&e| e >= begin).reduce(f64::min));
+        let end = match (dur_end, attr_end) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let active = end.is_none_or(|e| time_s < e);
+        let freeze = node.attribute("fill").is_some_and(|f| f.trim().eq_ignore_ascii_case("freeze"));
+        let frozen = !active && freeze && end.is_some_and(|e| time_s >= e && e > begin);
+        if !active && !frozen {
+            continue;
+        }
+        if let Some(existing) = overrides.iter_mut().find(|(tid, name, _)| *tid == target.id() && *name == attr_name) {
+            existing.2 = to;
+        } else {
+            overrides.push((target.id(), attr_name, to));
+        }
+    }
+    if overrides.is_empty() {
+        return (None, has_set);
+    }
+    let escape_xml = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+    };
+    // Build sorted non-overlapping byte edits on `source`.
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    for (tid, attr_name, to) in overrides {
+        let Some(el) = doc.get_node(tid) else { continue };
+        let escaped = escape_xml(to);
+        if let Some(existing) = el.attributes().find(|a| a.name() == attr_name && a.namespace().is_none()) {
+            let r = existing.range_value();
+            edits.push((r.start, r.end, escaped));
+        } else {
+            let range = el.range();
+            let slice = &source[range.start..range.end];
+            // Find end of opening tag outside quotes.
+            let mut quote = None;
+            if let Some(gt) = slice.char_indices().find_map(|(i, c)| match (quote, c) {
+                (None, '"' | '\'') => { quote = Some(c); None }
+                (Some(q), c) if c == q => { quote = None; None }
+                (None, '>') => Some(range.start + i),
+                _ => None,
+            }) {
+                let insert_at = if gt > range.start && source.as_bytes()[gt - 1] == b'/' {
+                    gt - 1
+                } else {
+                    gt
+                };
+                if let Some(entry) = inserts.iter_mut().find(|(pos, _)| *pos == insert_at) {
+                    entry.1.push_str(&format!(" {attr_name}=\"{escaped}\""));
+                } else {
+                    inserts.push((insert_at, format!(" {attr_name}=\"{escaped}\"")));
+                }
+            }
+        }
+    }
+    for (pos, text) in inserts {
+        edits.push((pos, pos, text));
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = source.to_owned();
+    for (start, end, rep) in edits {
+        out.replace_range(start..end, &rep);
+    }
+    (Some(out), has_set)
+}
+
 /// Parses the last valid `xywh=[pixel:|percent:]x,y,w,h` spatial dimension from a URL fragment
 /// per W3C Media Fragments URI 1.0 §4.2.1 & §5.1.
 fn parse_spatial_media_fragment(fragment: &str) -> Option<MediaFragmentRect> {
@@ -793,11 +1000,154 @@ fn parse_spatial_media_fragment(fragment: &str) -> Option<MediaFragmentRect> {
 }
 
 /// pyro: `source` with its style sheets' `:target` written as `#fragment`, when `fragment` is a
-/// plain identifier; `None` when nothing changes.
+/// plain identifier; `None` when nothing changes. `simplecss` (used by `usvg`) does not support
+/// `:not(...)`, so `:not(:target)` is rewritten to an attribute selector on all elements whose
+/// `id` is not `fragment`.
 fn with_target(source: &str, fragment: &str) -> Option<String> {
     let plain = fragment.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !fragment.starts_with(|c: char| c.is_ascii_digit());
-    (plain && source.contains(":target")).then(|| source.replace(":target", &format!("#{fragment}")))
+    if !plain || !source.contains(":target") {
+        return None;
+    }
+    let mut out = if source.contains(":not(:target)") {
+        let tagged = tag_non_target_svg_elements(source, fragment);
+        tagged.replace(":not(:target)", "[data-pyro-not-target=\"1\"]")
+    } else {
+        source.to_string()
+    };
+    if out.contains(":target") {
+        out = out.replace(":target", &format!("#{fragment}"));
+    }
+    Some(out)
+}
+
+/// Inserts ` data-pyro-not-target="1"` on every XML opening tag in `source` whose `id` attribute
+/// is not `fragment`, skipping comments, PIs, CDATA, closing tags, and `<style>`/`<script>` text.
+fn tag_non_target_svg_elements(source: &str, fragment: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 128);
+    let mut i = 0;
+    let mut last = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let end = source[i + 4..].find("-->").map_or(bytes.len(), |p| i + 4 + p + 3);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            let end = source[i + 9..].find("]]>").map_or(bytes.len(), |p| i + 9 + p + 3);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let end = source[i + 2..].find("?>").map_or(bytes.len(), |p| i + 2 + p + 2);
+            i = end;
+            continue;
+        }
+        if bytes.get(i + 1).is_some_and(|&b| b == b'/' || b == b'!') {
+            let end = source[i + 1..].find('>').map_or(bytes.len(), |p| i + 1 + p + 1);
+            i = end;
+            continue;
+        }
+        // Opening element tag `<name ...>`
+        let name_start = i + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len() && !bytes[name_end].is_ascii_whitespace() && !matches!(bytes[name_end], b'>' | b'/') {
+            name_end += 1;
+        }
+        if name_end == name_start {
+            i += 1;
+            continue;
+        }
+        // Scan to closing `>` respecting attribute quotes.
+        let mut j = name_end;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let attrs = &source[name_end..j];
+        if tag_id_attr(attrs) != Some(fragment) {
+            out.push_str(&source[last..name_end]);
+            out.push_str(" data-pyro-not-target=\"1\"");
+            last = name_end;
+        }
+        let tag_name = &source[name_start..name_end];
+        i = j + 1;
+        if (tag_name.eq_ignore_ascii_case("style") || tag_name.eq_ignore_ascii_case("script"))
+            && !attrs.trim_end().ends_with('/')
+        {
+            let close_pat = format!("</{tag_name}");
+            if let Some(rel) = source[i..].find(&close_pat) {
+                i += rel;
+            }
+        }
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+fn tag_id_attr(attrs: &str) -> Option<&str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'/' | b'>') {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &attrs[vs..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                &attrs[vs..i]
+            };
+            if name == "id" || name.ends_with(":id") {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 /// Whether a URL fragment is an SVG view specification (`svgView(...)`, spaces allowed inside).
@@ -819,7 +1169,8 @@ fn decoded_fragment(fragment: &str) -> String {
 /// negative size too; one of no size disables rendering, as it does on an element), an unknown
 /// attribute, or anything after the `)` but a time segment (`&t=...`), makes the whole fragment
 /// invalid: `None`, the document as it is, like Chromium.
-pub(crate) fn with_svg_view(source: &str, fragment: &str) -> Option<String> {
+/// Parses `#svgView(...)` attributes into `(name, value)` pairs, or `None` if invalid.
+fn parse_svg_view_attrs(fragment: &str) -> Option<Vec<(&'static str, String)>> {
     let fragment = decoded_fragment(fragment);
     let rest = fragment.trim_start().strip_prefix("svgView(")?;
     // The `)` that closes `svgView(`: parentheses of the attributes nest inside it.
@@ -851,7 +1202,7 @@ pub(crate) fn with_svg_view(source: &str, fragment: &str) -> Option<String> {
         }
     }
     items.push(&body[start..]);
-    let mut attrs: Vec<(&str, String)> = Vec::new();
+    let mut attrs: Vec<(&'static str, String)> = Vec::new();
     let mut set = |name: &'static str, value: String| {
         attrs.retain(|(existing, _)| *existing != name);
         attrs.push((name, value));
@@ -879,12 +1230,15 @@ pub(crate) fn with_svg_view(source: &str, fragment: &str) -> Option<String> {
             _ => return None,
         }
     }
+    Some(attrs)
+}
+
+pub(crate) fn with_svg_view(source: &str, fragment: &str) -> Option<String> {
+    let attrs = parse_svg_view_attrs(fragment)?;
     with_root_attrs(source, &attrs)
 }
 
-/// A view's `viewBox` value as the root's attribute: four numbers, not of a negative size (one of
-/// no size is valid: it disables rendering). Anything else is as if not specified.
-fn valid_view_box(value: &str) -> Option<String> {
+fn parse_view_box_rect(value: &str) -> Option<[f64; 4]> {
     let numbers: Vec<f64> = value
         .split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter(|n| !n.is_empty())
@@ -893,7 +1247,30 @@ fn valid_view_box(value: &str) -> Option<String> {
     let [x, y, w, h] = numbers[..] else {
         return None;
     };
-    (w >= 0.0 && h >= 0.0).then(|| format!("{x} {y} {w} {h}"))
+    (w >= 0.0 && h >= 0.0).then_some([x, y, w, h])
+}
+
+/// A view's `viewBox` value as the root's attribute: four numbers, not of a negative size (one of
+/// no size is valid: it disables rendering). Anything else is as if not specified.
+fn valid_view_box(value: &str) -> Option<String> {
+    let [x, y, w, h] = parse_view_box_rect(value)?;
+    Some(format!("{x} {y} {w} {h}"))
+}
+
+/// pyro: returns `Some(Some(w / h))` for a positive `viewBox`, `Some(None)` for a valid degenerate
+/// (`w == 0 || h == 0`) `viewBox`, and `None` when `value` is invalid.
+pub(crate) fn view_box_aspect_ratio(value: &str) -> Option<Option<f32>> {
+    let [_, _, w, h] = parse_view_box_rect(value)?;
+    Some((w > 0.0 && h > 0.0).then(|| (w / h) as f32))
+}
+
+/// pyro: aspect ratio from an `#svgView(viewBox(...))` fragment, if valid.
+pub(crate) fn svg_view_aspect_ratio(fragment: &str) -> Option<Option<f32>> {
+    let attrs = parse_svg_view_attrs(fragment)?;
+    attrs
+        .iter()
+        .find(|(name, _)| *name == "viewBox")
+        .and_then(|(_, value)| view_box_aspect_ratio(value))
 }
 
 /// pyro: applies a `#view` or `#svgView(...)` fragment to an SVG document string.

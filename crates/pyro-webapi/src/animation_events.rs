@@ -245,6 +245,8 @@ pub(crate) struct State {
     /// Last computed `::marker` style of `display: list-item` elements (since `::marker` is not an
     /// eager pseudo in Stylo, we diff it here when the host element's style changes).
     marker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
+    /// Last computed `::picker(select)` style of `<select>` elements matching animation/transition rules.
+    picker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
 }
 
 /// A CSS animation or transition `getAnimations()` lists.
@@ -368,6 +370,7 @@ impl State {
         self.hidden_roots.borrow_mut().clear();
         self.hidden_content.borrow_mut().clear();
         self.marker_before.borrow_mut().clear();
+        self.picker_before.borrow_mut().clear();
         self.scripted.borrow_mut().clear();
         self.smil.clear();
         self.bump();
@@ -682,9 +685,14 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         for el in rules.animation_candidates(&dom, page.document()) {
             if dom.is_connected(el).unwrap_or(false) && !animation_display_suppressed(&dom, style, el, &may_sample_display) {
                 wanted.extend(rules.element(&dom, el, &style_of).animations.into_iter().map(|a| (el, None, a)));
-                // Its `::before`/`::after`, while it generates a box.
+                // Its `::before`/`::after`/`::marker`/`::picker(select)`, while it generates a box.
                 if pseudo_rules {
-                    for pseudo in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
+                    for pseudo in [
+                        PseudoElement::Before,
+                        PseudoElement::After,
+                        PseudoElement::Marker,
+                        PseudoElement::PickerSelect,
+                    ] {
                         let timing = rules.element_for(&dom, el, Some(pseudo), &style_of);
                         if !timing.animations.is_empty() && style.pseudo_style(&dom, el, pseudo, false).is_some() {
                             wanted.extend(timing.animations.into_iter().map(|a| (el, Some(pseudo), a)));
@@ -1266,7 +1274,7 @@ pub(crate) fn drop_unrendered_overlay_transition(page: &Rc<PageDom>, el: NodeId)
     let count = transitions.len();
     transitions.retain(|t| {
         let unrendered = t.el == el
-            && t.pseudo.is_none()
+            && matches!(t.pseudo, None | Some(PseudoElement::PickerSelect))
             && t.name == "overlay"
             && t.live.get()
             && !t.ended.get()
@@ -1389,7 +1397,8 @@ fn transitions_from_changes(
         style.take_anchor_evals(dom).into_iter().map(|(el, before, after)| (el, (before, after))).collect();
     let rules = state.rules(dom, style);
     let has_marker_rules = rules.has_marker_rules();
-    if changes.is_empty() && evals.is_empty() && !has_marker_rules {
+    let has_picker_rules = rules.has_picker_rules();
+    if changes.is_empty() && evals.is_empty() && !has_marker_rules && !has_picker_rules {
         return;
     }
     let mut starting = Starting::default();
@@ -1498,6 +1507,44 @@ fn transitions_from_changes(
             }
         }
     }
+    if has_picker_rules {
+        let generates = pyro_dom::timing::generates_pseudo_box_for;
+        let mut seen = FxHashSet::default();
+        let tracked: Vec<NodeId> = state.picker_before.borrow().keys().copied().collect();
+        for el in rules.picker_candidates(dom, style.document()).into_iter().chain(tracked) {
+            if !seen.insert(el) {
+                continue;
+            }
+            if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
+                state.picker_before.borrow_mut().remove(&el);
+                continue;
+            }
+            let Some(p_now) = style.pseudo_style(dom, el, PseudoElement::PickerSelect, false) else {
+                state.picker_before.borrow_mut().remove(&el);
+                continue;
+            };
+            let prev = state.picker_before.borrow_mut().insert(el, p_now.clone());
+            if let Some(p_before) = prev {
+                if generates(PseudoElement::PickerSelect, &p_before)
+                    && (generates(PseudoElement::PickerSelect, &p_now)
+                        || transitions_display_for(dom, style, &rules, el, Some(PseudoElement::PickerSelect), &p_now))
+                {
+                    start_transitions_of(
+                        state,
+                        dom,
+                        style,
+                        &rules,
+                        el,
+                        Some(PseudoElement::PickerSelect),
+                        &p_before,
+                        &p_now,
+                        now_ms,
+                        &mut starting,
+                    );
+                }
+            }
+        }
+    }
     starting.commit(state, planned);
     if !hidden.is_empty() {
         let mut running = state.transitions.borrow_mut();
@@ -1597,6 +1644,16 @@ fn cancel_orphaned_transitions(
     if removed.is_none() && !has_pseudo {
         return;
     }
+    let active_picker_display: FxHashSet<NodeId> = running
+        .iter()
+        .filter(|t| {
+            t.pseudo == Some(PseudoElement::PickerSelect)
+                && t.name == "display"
+                && t.live.get()
+                && !t.ended.get()
+        })
+        .map(|t| t.el)
+        .collect();
     let previous = running.len();
     running.retain(|transition| {
         let gone = match &removed {
@@ -1608,6 +1665,17 @@ fn cancel_orphaned_transitions(
             && transition.live.get()
             && !transition.ended.get()
             && transition.pseudo.is_some_and(|pseudo| {
+                if pseudo == PseudoElement::PickerSelect {
+                    if !dom.is_alive(transition.el)
+                        || !dom.is_connected(transition.el).unwrap_or(false)
+                        || displays_none_or_hidden(dom, style, transition.el)
+                    {
+                        return true;
+                    }
+                    if active_picker_display.contains(&transition.el) {
+                        return false;
+                    }
+                }
                 dom.is_alive(transition.el)
                     && style
                         .pseudo_style(dom, transition.el, pseudo, false)
@@ -1624,7 +1692,7 @@ fn cancel_orphaned_transitions(
     }
 }
 
-/// Whether `el` (after-change style `now`) runs a discrete transition of `display` (or `all`).
+/// Whether `el` (or its `pseudo`, after-change style `now`) runs a discrete transition of `display` (or `all`).
 fn transitions_display(
     dom: &pyro_dom::Dom,
     style: &pyro_dom::style::StyleEngine,
@@ -1632,9 +1700,20 @@ fn transitions_display(
     el: NodeId,
     now: &StyleSnapshot,
 ) -> bool {
-    let style_of = |e: NodeId| if e == el { Some(now.clone()) } else { style.stylo_style(dom, e) };
+    transitions_display_for(dom, style, rules, el, None, now)
+}
+
+fn transitions_display_for(
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
+    rules: &TimingRules,
+    el: NodeId,
+    pseudo: Option<PseudoElement>,
+    now: &StyleSnapshot,
+) -> bool {
+    let style_of = |e: NodeId| if e == el && pseudo.is_none() { Some(now.clone()) } else { style.stylo_style(dom, e) };
     rules
-        .element(dom, el, &style_of)
+        .element_for(dom, el, pseudo, &style_of)
         .transitions
         .iter()
         .any(|t| t.allow_discrete && matches!(t.property.as_str(), "display" | "all"))
@@ -2323,6 +2402,7 @@ fn pseudo_name(pseudo: Option<PseudoElement>) -> &'static str {
         Some(PseudoElement::Before) => "::before",
         Some(PseudoElement::After) => "::after",
         Some(PseudoElement::Marker) => "::marker",
+        Some(PseudoElement::PickerSelect) => "::picker(select)",
     }
 }
 

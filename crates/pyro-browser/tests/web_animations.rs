@@ -1684,3 +1684,31 @@ fn a_color_extrapolated_to_a_huge_progress_clips_to_the_end_color() {
     assert_eq!(eval(&root, "getComputedStyle(t).color"), "rgb(0, 255, 0)");
     assert_eq!(eval(&root, "getComputedStyle(t).filter"), "drop-shadow(rgb(0, 255, 0) 20px 10px 0px)");
 }
+
+#[test]
+fn svg_use_shadow_instance_inherits_target_element_web_animation() {
+    let mut t = crate::browser_thread().unwrap();
+    let page = t.browser.create_page().unwrap();
+    let root = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+    eval(
+        &root,
+        "document.head.appendChild(document.createElement('style')).textContent =
+           'use { font-size: 40px; } g { font-size: 120px; }';
+         document.body.innerHTML =
+           '<svg><use id=u href=\"#tmpl\"></use><g><text id=tmpl x=10 y=100>Hello!</text></g></svg>';
+         tmpl.animate([{}, { fontSize: '80px' }], { duration: 100000, easing: 'steps(2, start)' });
+         0",
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_millis(200)));
+    let dom = t.browser.page(page).unwrap().main_frame.page_dom.clone().unwrap();
+    let frame = dom.animation_frame();
+    let d = dom.dom.borrow();
+    let doc = dom.document();
+    let tmpl = d.get_element_by_id(doc, "tmpl").unwrap().unwrap();
+    let u = d.get_element_by_id(doc, "u").unwrap().unwrap();
+    let sr = d.shadow_root(u).unwrap().expect("use should have a UA shadow root");
+    let clone = d.children(sr).unwrap().next().expect("shadow clone of tmpl");
+    let has = |id| frame.elements.iter().any(|e| e.key == pyro_dom::snapshot::render_key(id) && !e.animations.is_empty());
+    assert!(has(tmpl), "target element #tmpl should carry its Web Animation");
+    assert!(has(clone), "SVG <use> shadow clone should independently sample #tmpl's Web Animation");
+}

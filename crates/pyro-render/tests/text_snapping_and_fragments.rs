@@ -93,6 +93,22 @@ fn right_aligned_text_matches_a_right_float() {
     assert_eq!(differing(&float, &aligned), 0, "float against aligned text");
 }
 
+/// Bidi and fallback-font runs within the same source style snap as one item on aligned lines, so
+/// an RTL line with a bidi-isolated span aligns like its LRO control (WPT html/dom
+/// `dir-isolation-002a`).
+#[test]
+fn rtl_isolated_span_matches_lro_line_snapping() {
+    if !has_times() {
+        return;
+    }
+    let style = "<style>body{font:24px Times}</style>";
+    let iso = render(&format!(
+        "{style}<div dir='rtl'><span dir='ltr'>&gt; &#x5d0; &gt;</span> &gt; 3 &gt;</div>"
+    ));
+    let lro = render(&format!("{style}<div dir='rtl'>&#x202d;&lt; 3 &lt; &gt; &#x5d0; &gt;&#x202c;</div>"));
+    assert_eq!(differing(&iso, &lro), 0, "isolated span against LRO reference");
+}
+
 /// The corners on an inline box's open sides are left out before overlapping radii are scaled
 /// down, so each fragment keeps its full radii (WPT css-backgrounds `border-radius-012`).
 #[test]
