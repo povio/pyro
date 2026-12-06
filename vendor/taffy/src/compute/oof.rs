@@ -651,11 +651,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         (area_size, area_offset, Point::ZERO),
         |(size, offset, _, shift)| (size, offset, shift),
     );
-    let container_scroll = anchor_container.map_or(Point::ZERO, |c| tree.oof_container_scroll(c));
-    let original_offset = Point {
-        x: original_offset.x + area_shift.x - container_scroll.x,
-        y: original_offset.y + area_shift.y - container_scroll.y,
-    };
+    let original_offset = Point { x: original_offset.x + area_shift.x, y: original_offset.y + area_shift.y };
     let overflow_limit = |original_offset: f32, original_size: f32, cell_offset: f32| {
         let start = original_offset - cell_offset;
         Line { start, end: start + original_size }
@@ -1233,10 +1229,9 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         clamped + shift
     };
     if let Some(center) = anchor_center {
-        let shift = anchor_container.map_or(Point::ZERO, |container| tree.anchor_center_scroll_offset(candidate.node, container, trial));
-        let delta = Point { x: shift.x - area_shift.x, y: shift.y - area_shift.y };
-        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin,delta.x); }
-        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin,delta.y); }
+        let shift = anchor_container.map_or(Point::ZERO, |container| tree.position_try_scroll_offset_in_layout_axes(candidate.node, container));
+        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin,shift.x); }
+        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin,shift.y); }
     }
 
     // Note: axis intentionally switched here as scrollbars take up space in the opposite axis

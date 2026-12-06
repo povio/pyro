@@ -1850,14 +1850,6 @@ impl LayoutPassState<'_> {
                     if top < content_top - EPSILON || (!push_if_tall && height > EPSILON && bottom - top > eff_height + EPSILON) {
                         continue;
                     }
-                    let ci = run.columns.partition_point(|&(_, end)| end <= top + EPSILON);
-                    if let Some(&(s, e)) = run.columns.get(ci)
-                        && ci > 0
-                        && top > s + EPSILON
-                        && bottom <= e.max(s + height) + EPSILON
-                    {
-                        continue;
-                    }
                     let (col_start, col_end) = col_of(top, false);
                     let col_held_whole = height <= EPSILON && breaks.whole.iter().any(|&(a, b)| a <= col_start + EPSILON && b >= col_end - EPSILON);
                     let limit_end = col_end.min(col_start + eff_height);
@@ -3455,26 +3447,7 @@ impl LayoutPassState<'_> {
                 })
                 .collect()
         };
-        let has_descendant_floor = |doc: &Self, id: crate::NodeId| -> bool {
-            let mut stack = vec![id];
-            while let Some(cur) = stack.pop() {
-                if doc.spanner_floors.contains_key(&cur) {
-                    return true;
-                }
-                if let Some(ch) = doc.nodes[cur].layout_children.borrow().as_deref() {
-                    stack.extend_from_slice(ch);
-                }
-            }
-            false
-        };
-        if child_ids.is_empty()
-            || !child_ids.iter().any(|&cid| {
-                self.spanner_floors.contains_key(&cid)
-                    || (inputs.known_dimensions.height.is_none()
-                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
-                        && has_descendant_floor(self, cid))
-            })
-        {
+        if child_ids.is_empty() || !child_ids.iter().any(|cid| self.spanner_floors.contains_key(cid)) {
             return;
         }
 
@@ -3517,26 +3490,12 @@ impl LayoutPassState<'_> {
                     if new_y > shifted_y + EPSILON {
                         shift += new_y - shifted_y;
                     }
-                    let mut item_h = old_bottom - old_y;
-                    let mut grew = false;
-                    if inputs.known_dimensions.height.is_none()
-                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
-                        && has_descendant_floor(self, cid)
-                    {
-                        let overflow_h = self.nodes[cid].unrounded_layout().scrollable_overflow_rect.bottom();
-                        if overflow_h > item_h + EPSILON {
-                            shift += overflow_h - item_h;
-                            item_h = overflow_h;
-                            grew = true;
-                        }
-                    }
-                    if (new_y - old_y).abs() > EPSILON || grew {
+                    if (new_y - old_y).abs() > EPSILON {
                         let mut l = *self.nodes[cid].unrounded_layout();
                         l.location.y = new_y;
-                        l.size.height = item_h;
                         self.set_unrounded_layout(crate::taffy_node_id(cid), &l);
                     }
-                    new_max_bottom = new_max_bottom.max(new_y + item_h);
+                    new_max_bottom = new_max_bottom.max(new_y + (old_bottom - old_y));
                 }
             }
         } else {
@@ -5896,10 +5855,7 @@ impl BaseDocument {
                 found.forced_after.len(),
             ));
             let previous_constrained = found.constrained_end;
-            if !item_style.get_position().height.is_auto()
-                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
-                && item_layout.size.height > EPSILON
-            {
+            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
                 found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
             }
             crate::util::ensure_stack(|| self.collect_breaks(item_id, item_top, found, None, trims));
@@ -5927,10 +5883,7 @@ impl BaseDocument {
                 found.forced_after.len(),
             ));
             let previous_constrained = found.constrained_end;
-            if !item_style.get_position().height.is_auto()
-                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
-                && item_layout.size.height > EPSILON
-            {
+            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
                 found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
             }
             if item_style.clone_display().inside() == DisplayInside::Flex {
@@ -6524,20 +6477,6 @@ impl BaseDocument {
                         avoid || (!fragmentable(c, &s) && !fragmentable_flex_or_grid(c, &s) && !c.flags.is_table_root())
                     })
                 });
-                if row_items.len() > 1
-                    && !row_all_unbreakable
-                    && row_top > top + flex_layout.border.top + flex_layout.padding.top + EPSILON
-                {
-                    let row_first_bottom = row_items
-                        .iter()
-                        .map(|&i| self.first_unit_bottom(items[i].id, items[i].top))
-                        .fold(row_top, f32::max);
-                    if row_first_bottom > row_top + EPSILON {
-                        for &idx in row_items {
-                            found.parallel_items.push((items[idx].id, top, row_top, row_first_bottom, false));
-                        }
-                    }
-                }
                 for &idx in row_items {
                     let it = &items[idx];
                     if row_items.len() > 1 {
