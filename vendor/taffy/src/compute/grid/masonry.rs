@@ -403,7 +403,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     for lane_item in lane_items.iter_mut() {
         let subgrid_in_g = lane_item.item.subgrid.get_abs(gaxis);
         let subgrid_in_s = lane_item.item.subgrid.get_abs(saxis);
-        if !subgrid_in_g && !subgrid_in_s {
+        if !subgrid_in_g {
             tree.set_subgrid_context(lane_item.item.node, None);
         }
         if subgrid_in_g {
@@ -419,10 +419,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     AbsoluteAxis::Horizontal => InBothAbsAxis { horizontal: g_lines, vertical: stacking_line },
                     AbsoluteAxis::Vertical => InBothAbsAxis { horizontal: stacking_line, vertical: g_lines },
                 };
-                let mut context = subgrid::child_context(tree, lane_item.item.node, axes, area, &subgrid_parent, maps);
-                if subgrid_in_s {
-                    context.stacking_axis = Some(maps.get(saxis).own);
-                }
+                let context = subgrid::child_context(tree, lane_item.item.node, axes, area, &subgrid_parent, maps);
                 tree.set_subgrid_context(lane_item.item.node, Some(context.clone()));
                 subgrid::stretch_subgrid_item(&mut lane_item.item, axes);
                 subgrid::collect_virtual_items(
@@ -450,9 +447,6 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     for names in sub.line_names.iter_mut() {
                         names.clear();
                     }
-                }
-                if subgrid_in_s {
-                    context.stacking_axis = Some(maps.get(saxis).own);
                 }
                 tree.set_subgrid_context(lane_item.item.node, Some(context.clone()));
                 subgrid::stretch_subgrid_item(&mut lane_item.item, axes);
@@ -505,12 +499,6 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 sizing_items.push(vitem);
             }
             continue;
-        }
-        if subgrid_in_s {
-            let maps = subgrid::axis_maps(&tree.get_grid_child_style(lane_item.item.node));
-            let mut context = subgrid::SubgridContext::default();
-            context.stacking_axis = Some(maps.get(saxis).own);
-            tree.set_subgrid_context(lane_item.item.node, Some(context));
         }
         if lane_item.definite.is_some() {
             let mut item = lane_item.item.clone();
@@ -1025,6 +1013,96 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         }
     }
 
+    // Stacking-axis content baseline alignment (css-align-3 §9 / css-grid-3): align first items in
+    // tracks that use `align-content: baseline` along the stacking axis.
+    let s_abstract = abstract_axis(saxis);
+    let mut stacking_content_baseline_padding: Vec<(usize, Rect<f32>)> = Vec::new();
+    if track_count > 0 && !lane_items.is_empty() {
+        let mut seen = vec![false; lane_items.len()];
+        let first_indices: Vec<usize> = track_items
+            .iter()
+            .filter_map(|items| items.first().copied())
+            .filter(|&idx| {
+                let first_time = !seen[idx];
+                seen[idx] = true;
+                first_time
+                    && lane_items[idx].position <= 0.01
+                    && lane_items[idx].item.participates_via_content_baseline(s_abstract)
+                    && lane_items[idx].item.align_content.keyword == AlignContentKeyword::Baseline
+            })
+            .collect();
+        if first_indices.len() >= 2 {
+            let mut resolved_items: Vec<GridItem> = first_indices
+                .iter()
+                .map(|&idx| {
+                    let lane_item = &lane_items[idx];
+                    let mut item = lane_item.item.clone();
+                    let start = OriginZeroLine((lane_item.tracks.start as i32 + min_line) as i16);
+                    let end = OriginZeroLine((lane_item.tracks.end as i32 + min_line) as i16);
+                    set_lines(&mut item, Line { start, end });
+                    item
+                })
+                .collect();
+            resolve_item_track_indexes(&mut resolved_items, col_counts, row_counts);
+            let (columns_ref, rows_ref) = match gaxis {
+                AbsoluteAxis::Horizontal => (Some(g_tracks.as_slice()), None),
+                AbsoluteAxis::Vertical => (None, Some(g_tracks.as_slice())),
+            };
+            super::baseline::resolve_baseline_shims(
+                tree,
+                s_abstract,
+                &mut resolved_items,
+                columns_ref,
+                rows_ref,
+                inner_node_size,
+                baseline_synthesis,
+                direction,
+                None,
+            );
+            let mut track_pushed_end: Vec<Option<f32>> = vec![None; track_count];
+            for (&idx, resolved) in first_indices.iter().zip(resolved_items.iter()) {
+                let pad = resolved.content_baseline_padding;
+                let added = pad.grid_axis_sum(saxis);
+                if added > 0.0 {
+                    stacking_content_baseline_padding.push((idx, pad));
+                    let lane_item = &mut lane_items[idx];
+                    lane_item.outer += added;
+                    let new_end = lane_item.position + lane_item.outer + stacking_gap;
+                    for track in lane_item.tracks.start..lane_item.tracks.end.min(track_count) {
+                        track_pushed_end[track] = Some(track_pushed_end[track].map_or(new_end, |e| e.max(new_end)));
+                    }
+                }
+            }
+            if !stacking_content_baseline_padding.is_empty() {
+                let mut order: Vec<usize> = (0..lane_items.len()).collect();
+                order.sort_by(|&a, &b| {
+                    lane_items[a].position.partial_cmp(&lane_items[b].position).unwrap_or(core::cmp::Ordering::Equal)
+                });
+                for idx in order {
+                    if lane_items[idx].position <= 0.01 {
+                        continue;
+                    }
+                    let tracks = lane_items[idx].tracks;
+                    let mut min_pos = lane_items[idx].position;
+                    let mut pushed = false;
+                    for track in tracks.start..tracks.end.min(track_count) {
+                        if let Some(end) = track_pushed_end[track] {
+                            min_pos = min_pos.max(end);
+                            pushed = true;
+                        }
+                    }
+                    if pushed && min_pos > lane_items[idx].position {
+                        lane_items[idx].position = min_pos;
+                        let end = lane_items[idx].position + lane_items[idx].outer + stacking_gap;
+                        for track in tracks.start..tracks.end.min(track_count) {
+                            track_pushed_end[track] = Some(track_pushed_end[track].map_or(end, |e| e.max(end)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The stacking range: from the start to the endmost outer edge of the last items of the tracks
     let stacking_range = lane_items
         .iter()
@@ -1215,6 +1293,19 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             lane_item.item.crosses_intrinsic_column = resolved.crosses_intrinsic_column;
             lane_item.item.crosses_flexible_row = resolved.crosses_flexible_row;
             lane_item.item.crosses_intrinsic_row = resolved.crosses_intrinsic_row;
+        }
+    }
+    for (idx, pad) in stacking_content_baseline_padding {
+        let dst = &mut lane_items[idx].item.content_baseline_padding;
+        match saxis {
+            AbsoluteAxis::Vertical => {
+                dst.top = pad.top;
+                dst.bottom = pad.bottom;
+            }
+            AbsoluteAxis::Horizontal => {
+                dst.left = pad.left;
+                dst.right = pad.right;
+            }
         }
     }
     let stacking_free = stacking_content - stacking_range;
