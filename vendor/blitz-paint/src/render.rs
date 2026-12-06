@@ -57,6 +57,25 @@ use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
 use style::computed_values::isolation::T as Isolation;
 use taffy::Layout;
 
+/// pyro: when a column breaks early before a repeated table footer (`pre_footer_end > end`),
+/// flow boxes inside a cut child still clip to `end`, while out-of-flow descendants reaching
+/// `(end, pre_footer_end)` clip to `pre_footer_end`.
+#[derive(Clone)]
+pub(crate) struct EarlyBreakClip {
+    pub(crate) transform: Affine,
+    pub(crate) end_range: Rect,
+    pub(crate) ancestors: HashSet<NodeId>,
+    pub(crate) oofs: HashSet<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+enum EarlyBreakAction {
+    None,
+    EnterAncestor,
+    UnclipOof,
+    ClipFlow(Affine, Rect),
+}
+
 /// An opacity just below 1.0, used to force the renderer to allocate an isolated
 /// buffer for mask and text-clip isolation layers. Renderers (e.g. vello_cpu) may optimize
 /// layers with `Mix::Normal`/`Compose::SrcOver` and an opacity of exactly 1.0 into
@@ -225,6 +244,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// subtrees containing `position: relative` or CSS `transform` (CSS Break 3 § 5.4: relative
     /// offsets and transforms apply after fragmentation).
     pub(crate) post_frag_clip: RefCell<Vec<(NodeId, f32, f32, bool, f64)>>,
+    /// pyro: when a column breaks early before a repeated table footer (`pre_footer_end > end`),
+    /// flow boxes inside it still clip to `end`, while out-of-flow descendants reaching into
+    /// `(end, pre_footer_end)` clip to `pre_footer_end`.
+    pub(crate) early_break_clip: RefCell<Option<EarlyBreakClip>>,
     /// pyro: `box-decoration-break: clone` boxes whose cloned fragment background & border were
     /// already painted by `draw_clone_fragment` for the current column, so `draw_paint_child`
     /// does not overwrite them with the uncloned slice.
@@ -431,6 +454,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             column_block_rounding_error: std::cell::Cell::new(0.0),
             column_range: std::cell::Cell::new(None),
             post_frag_clip: RefCell::new(Vec::new()),
+            early_break_clip: RefCell::new(None),
             cloned_box_painted: RefCell::new(Vec::new()),
             suppress_fieldset_legend: std::cell::Cell::new(false),
             skip_fieldset_legend: std::cell::Cell::new(None),
@@ -459,6 +483,32 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             custom_widget_scenes,
             is_vtt_overlay: false,
             root_svg_viewport: None,
+        }
+    }
+
+    fn early_break_own_clip(&self, node_id: NodeId) -> Option<(Affine, Rect)> {
+        let borrow = self.early_break_clip.borrow();
+        let eb = borrow.as_ref()?;
+        eb.ancestors.contains(&node_id).then_some((eb.transform, eb.end_range))
+    }
+
+    fn push_eb_clip(&self, clip: Option<(Affine, Rect)>, scene: &mut impl PaintScene) -> bool {
+        clip.is_some_and(|(t, r)| {
+            self.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, t, &r, None, None)
+        })
+    }
+
+    fn early_break_action(&self, child_id: NodeId) -> EarlyBreakAction {
+        let borrow = self.early_break_clip.borrow();
+        let Some(eb) = borrow.as_ref() else {
+            return EarlyBreakAction::None;
+        };
+        if eb.oofs.contains(&child_id) {
+            EarlyBreakAction::UnclipOof
+        } else if eb.ancestors.contains(&child_id) {
+            EarlyBreakAction::EnterAncestor
+        } else {
+            EarlyBreakAction::ClipFlow(eb.transform, eb.end_range)
         }
     }
 
@@ -2369,6 +2419,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 scene.push_clip_layer(Fill::NonZero, cx.transform, rect);
             }
         }
+        let own_eb_clip = self.early_break_own_clip(node.id);
+        let eb_own_1 = self.push_eb_clip(own_eb_clip, scene);
         if paints_own_box && !own_bg_drawn_directly {
             // pyro: the root element paints the canvas background, under its own shadow, in
             // place of its background; the body whose background that is paints none.
@@ -2424,6 +2476,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if !hidden && !own_bg_drawn_directly {
             cx.stroke_devtools(scene);
         }
+        self.layer_manager.maybe_pop_layer(scene, eb_own_1);
         let (legend_pre, legend_post) = if !own_bg_drawn_directly
             && node.data.is_element_with_tag_name(&local_name!("fieldset"))
             && (should_clip || *node.scroll_offset() != blitz_dom::Point::ZERO)
@@ -2544,6 +2597,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if let Some((_, _, _, transform, rect)) = wrapper_content_clip {
             scene.push_clip_layer(Fill::NonZero, transform, &rect);
         }
+        let eb_own_2 = self.push_eb_clip(own_eb_clip, scene);
         if shared_background {
             if content_layer {
                 cx.draw_background_inside_overflow(scene, &own_clip);
@@ -2709,6 +2763,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.draw_gap_rules(scene, child_clip_rect);
                     }
                 }
+                self.layer_manager.maybe_pop_layer(scene, eb_own_2);
                 if !cx.draw_columns(scene, content_position, child_clip_rect) {
                     // pyro: floats among the paint children: in the phases of CSS 2.1 Appendix E.
                     // pyro: and so are in-flow boxes that overlap (`FLOW_BOXES_OVERLAP`).
@@ -2735,16 +2790,23 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                     // pyro: HTML-in-Canvas: a canvas with content=drawable whose children are all
                     // inline is an inline root; that content is laid out, not painted in place.
+                    let eb_inline = (!hidden && !drawable_canvas) || !drawable_canvas;
+                    let eb_inline_pushed = eb_inline && self.push_eb_clip(own_eb_clip, scene);
                     if !hidden && !drawable_canvas {
                         cx.draw_inline_backplate(scene, content_position);
                         cx.draw_marker(scene, content_position);
                     }
                     if !drawable_canvas {
                         cx.draw_inline_layout(scene, content_position);
+                    }
+                    self.layer_manager.maybe_pop_layer(scene, eb_inline_pushed);
+                    if !drawable_canvas {
                         cx.draw_children_above(scene, cx.transform, child_clip_rect);
                     }
                     if !cx.has_positioned_level_children() && !drawable_canvas {
+                        let eb_over = self.push_eb_clip(own_eb_clip, scene);
                         cx.draw_inline_boxes_over_atomics(scene, content_position);
+                        self.layer_manager.maybe_pop_layer(scene, eb_over);
                     }
                 }
         }
@@ -2789,8 +2851,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
         // pyro: the borders of a collapsed table with positioned parts, after its last positioned
         // cell (`table_borders_deferred`).
+        let eb_post = self.push_eb_clip(own_eb_clip, scene);
         cx.draw_deferred_table_borders(scene);
         if hidden {
+            self.layer_manager.maybe_pop_layer(scene, eb_post);
             self.escape_owner.set(outer_escape_owner);
             return;
         }
@@ -2811,6 +2875,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // in a phase of its own after the foreground): one with a negative
         // `outline-offset` lies inside the box, over its background.
         cx.draw_outline(scene);
+        self.layer_manager.maybe_pop_layer(scene, eb_post);
         if defers {
             let transform = self.scrolled_transform(node, cx.transform);
             cx.draw_positioned_after_outline(scene, transform, should_clip, clip, clip_rect, child_clip_rect);
@@ -8288,6 +8353,41 @@ impl ElementCx<'_, '_> {
         {
             return;
         }
+        match self.context.early_break_action(child_id) {
+            EarlyBreakAction::None | EarlyBreakAction::EnterAncestor => {
+                self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
+            }
+            EarlyBreakAction::UnclipOof => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
+            EarlyBreakAction::ClipFlow(t, r) => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                let pushed = self.context.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    BlendMode::default(),
+                    1.0,
+                    t,
+                    &r,
+                    None,
+                    None,
+                );
+                self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
+                self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
+        }
+    }
+
+    fn draw_paint_child_eb(
+        &self,
+        scene: &mut impl PaintScene,
+        child_id: NodeId,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+    ) {
         // pyro: this element clips its children each (`BlitzDomPainter::handed_clips`): the child
         // that takes its clip over gets it, the others are drawn in it.
         let per_child = self
@@ -8568,20 +8668,52 @@ impl ElementCx<'_, '_> {
                             }
                         }
                     }
+                    let early_break = if !vertical && end.is_finite() {
+                        let tree = self.context.dom.as_ref().tree();
+                        static_top_in_container(tree, container, child_id, false)
+                            .filter(|&child_top| child_top + tree[child_id].final_layout().size.height > end + 0.5)
+                            .and_then(|_| columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end))
+                            .and_then(|frag| {
+                                early_break_pre_footer_end(columns, frag).and_then(|pre_footer_end| {
+                                    collect_early_break_oofs(tree, container, child_id, end, pre_footer_end)
+                                        .map(|(ancestors, oofs)| (pre_footer_end, ancestors, oofs))
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    let clip_outer_range = if let Some((pre_footer_end, _, _)) = &early_break {
+                        let mut r = range;
+                        r.y1 = r.y1.max(*pre_footer_end as f64 * self.scale);
+                        r
+                    } else {
+                        range
+                    };
                     let pushed = self.context.layer_manager.maybe_push_layer(
                         scene,
                         true,
                         peniko::BlendMode::default(),
                         1.0,
                         transform,
-                        &range,
+                        &clip_outer_range,
                         None,
                         None,
                     );
+                    let saved_eb = early_break.map(|(_, ancestors, oofs)| {
+                        self.context.early_break_clip.borrow_mut().replace(EarlyBreakClip {
+                            transform,
+                            end_range: range,
+                            ancestors,
+                            oofs,
+                        })
+                    });
                     // (Its own descendants are not sorted again.)
                     self.context.column_range.set(None);
                     self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
                     self.context.column_range.set(Some((container, start, end, transform, outer_range)));
+                    if let Some(prev) = saved_eb {
+                        *self.context.early_break_clip.borrow_mut() = prev;
+                    }
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
                     if !vertical
                         && let Some(child_node) = self.context.dom.get_node(child_id)
@@ -9005,6 +9137,8 @@ impl ElementCx<'_, '_> {
         // pyro: a collapsed table's borders, over the backgrounds of the blocks in its cells
         // (Blink paints them after its descendants' block backgrounds), under their floats and
         // inline content.
+        let eb_own = self.context.early_break_own_clip(self.node.id);
+        let eb_borders = self.context.push_eb_clip(eb_own, scene);
         if self.table_borders_in_phases()
             && !self.table_borders_deferred()
             && self.style.get_inherited_box().visibility == StyloVisibility::Visible
@@ -9024,6 +9158,7 @@ impl ElementCx<'_, '_> {
             scene.push_clip_layer(Fill::NonZero, self.transform, rect);
         }
         self.draw_inline_backplate(scene, content_position);
+        self.context.layer_manager.maybe_pop_layer(scene, eb_borders);
         if let Some(children) = &*self.node.paint_children.borrow() {
             let tree = self.context.dom.as_ref().tree();
             for &child_id in children {
@@ -9035,8 +9170,10 @@ impl ElementCx<'_, '_> {
         if clamp_clip.is_some() {
             scene.pop_layer();
         }
+        let eb_inline = self.context.push_eb_clip(eb_own, scene);
         self.draw_marker(scene, content_position);
         self.draw_inline_layout(scene, content_position);
+        self.context.layer_manager.maybe_pop_layer(scene, eb_inline);
     }
 
     fn draw_after_flow_foreground(&self, scene: &mut impl PaintScene, parent_style_transform: Affine, clip_rect: Rect, content_position: Point, outer_outlines: bool) {
@@ -9044,7 +9181,13 @@ impl ElementCx<'_, '_> {
             let clamp = &self.style.get_box().line_clamp;
             (!clamp.webkit_legacy && !clamp.max_lines.is_none()).then(|| Rect::new(-1e7, -1e7, 1e7, self.frame.content_box.y1))
         };
-        self.draw_inline_boxes_over_atomics(scene, content_position);
+        if let Some((t, r)) = self.context.early_break_own_clip(self.node.id) {
+            let pushed = self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, t, &r, None, None);
+            self.draw_inline_boxes_over_atomics(scene, content_position);
+            self.context.layer_manager.maybe_pop_layer(scene, pushed);
+        } else {
+            self.draw_inline_boxes_over_atomics(scene, content_position);
+        }
         if self.context.deferred_outlines.get() {
             self.draw_flow_children(scene, parent_style_transform, clip_rect, FlowPhase::Outline);
         }
@@ -9262,13 +9405,32 @@ impl ElementCx<'_, '_> {
                 let direct_post_frag = use_post_frag
                     && !subtree_has_post_frag_offset(self.node.tree(), hoisted_child.node_id, false, None);
                 let outer_transform_range = self.context.transform_column_range.get();
-                // (The columns its range reaches, not spanners' rows: as hit testing finds it.)
-                for fragment in columns.hoisted_columns(child_top, child_bottom) {
+                // (The columns its range reaches, not spanners' rows: as hit testing finds it.
+                // Also include an early-broken non-spanner column when the OOF's containing block
+                // continues past `fragment.end` and the column retains empty pre-footer space
+                // before any repeated footer: WPT css-break `forced-break-before-repeated-footer-001`.)
+                let tree = self.node.tree();
+                let cb_end = child_node
+                    .containing_block()
+                    .filter(|&cb| cb != container)
+                    .and_then(|cb| {
+                        static_top_in_container(tree, container, cb, false)
+                            .map(|top| top + tree[cb].final_layout().size.height)
+                    });
+                for fragment in columns.fragments.iter().filter(|f| !f.spanner) {
+                    let effective_end = if cb_end.is_some_and(|end| end > fragment.end + 0.5) {
+                        early_break_pre_footer_end(columns, fragment).unwrap_or(fragment.end)
+                    } else {
+                        fragment.end
+                    };
+                    if !(child_top < effective_end && child_bottom > fragment.start) {
+                        continue;
+                    }
                     let range = Rect::new(
                         -1e7,
                         ((origin.y + fragment.start as f64) * scale).max(-1e7),
                         1e7,
-                        ((origin.y + fragment.end as f64) * scale).min(1e7),
+                        ((origin.y + effective_end as f64) * scale).min(1e7),
                     );
                     // (Its border box where Chromium snaps it: the column's exact edge plus its own
                     // unrounded place, rounded; not the rounded column edge plus its rounded place,
@@ -9284,7 +9446,7 @@ impl ElementCx<'_, '_> {
                     let unclipped_top = fragment.start.is_infinite() || child_top >= fragment.start - 0.01;
                     self.context
                         .transform_column_range
-                        .set(Some((container, fragment.start, fragment.end)));
+                        .set(Some((container, fragment.start, effective_end)));
                     let pushed = if use_post_frag {
                         false
                     } else {
@@ -9308,7 +9470,7 @@ impl ElementCx<'_, '_> {
                                 container,
                                 hoisted_child.node_id,
                                 fragment.start,
-                                fragment.end,
+                                effective_end,
                                 unclipped_top,
                                 self.context.column_block_offset.get(),
                             )
@@ -9330,7 +9492,7 @@ impl ElementCx<'_, '_> {
                             self.context.post_frag_clip.borrow_mut().push((
                                 container,
                                 fragment.start,
-                                fragment.end,
+                                effective_end,
                                 unclipped_top,
                                 self.context.column_block_offset.get(),
                             ));
@@ -9357,9 +9519,9 @@ impl ElementCx<'_, '_> {
                 let mut child = Scene::new();
                 if let Some(budget) = self.capture_budget {
                     if !budget.take(1) { return; }
-                    self.render_node(&mut crate::capture::Recording(&mut child, budget), hoisted_child.node_id, transform, child_clip_rect);
+                    self.render_node_eb(&mut crate::capture::Recording(&mut child, budget), hoisted_child.node_id, transform, child_clip_rect);
                     if budget.exhausted.get() { return; }
-                } else { self.render_node(&mut child, hoisted_child.node_id, transform, child_clip_rect); }
+                } else { self.render_node_eb(&mut child, hoisted_child.node_id, transform, child_clip_rect); }
                 if !child.commands.iter().any(reads_backdrop) {
                     match crate::bounds::scene_bounds(&child.commands) {
                         // All of them, or none: a box one clip cuts is painted in all of its clips, as
@@ -9402,11 +9564,31 @@ impl ElementCx<'_, '_> {
             }
             match recorded {
                 Some(child) => scene.append_scene(child, Affine::IDENTITY),
-                None => self.render_node(scene, hoisted_child.node_id, transform, child_clip_rect),
+                None => self.render_node_eb(scene, hoisted_child.node_id, transform, child_clip_rect),
             }
         }
         for &(_, _, pushed) in open.iter().rev() {
             self.context.layer_manager.maybe_pop_layer(scene, pushed);
+        }
+    }
+
+    fn render_node_eb(&self, scene: &mut impl PaintScene, node_id: NodeId, transform: Affine, clip_rect: Rect) {
+        match self.context.early_break_action(node_id) {
+            EarlyBreakAction::None | EarlyBreakAction::EnterAncestor => {
+                self.render_node(scene, node_id, transform, clip_rect);
+            }
+            EarlyBreakAction::UnclipOof => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                self.render_node(scene, node_id, transform, clip_rect);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
+            EarlyBreakAction::ClipFlow(t, r) => {
+                let saved = self.context.early_break_clip.borrow_mut().take();
+                let pushed = self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, t, &r, None, None);
+                self.render_node(scene, node_id, transform, clip_rect);
+                self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                *self.context.early_break_clip.borrow_mut() = saved;
+            }
         }
     }
 
@@ -11580,6 +11762,105 @@ fn bfc_float_resume_start(
     has_blocking_float.then_some(resume_y)
 }
 
+/// pyro: end of pre-footer column space (CSS px in container strip) when `fragment` broke
+/// early before a repeated table footer (`footer_h > 0`), leaving space between `fragment.end`
+/// and the repeated footer.
+fn early_break_pre_footer_end(
+    columns: &blitz_dom::ColumnFragments,
+    fragment: &blitz_dom::ColumnFragment,
+) -> Option<f32> {
+    if fragment.spanner || !fragment.end.is_finite() {
+        return None;
+    }
+    let row_h = columns
+        .fragments
+        .iter()
+        .filter(|f| !f.spanner && (f.top - fragment.top).abs() < 0.5)
+        .map(|f| f.height - f.extended)
+        .fold(fragment.height - fragment.extended, f32::max);
+    let footer_h: f32 = columns
+        .repeated
+        .iter()
+        .filter(|r| {
+            (r.x - fragment.x).abs() < 0.5
+                && r.top >= fragment.top + row_h * 0.5 - 0.5
+                && r.top + r.height <= fragment.top + row_h + 0.5
+        })
+        .map(|r| r.height)
+        .sum();
+    if footer_h <= 0.0 {
+        return None;
+    }
+    let pre_footer_end = fragment.top + row_h - footer_h - fragment.offset.y;
+    (pre_footer_end > fragment.end + 0.5).then_some(pre_footer_end)
+}
+
+/// pyro: collects out-of-flow descendants of `root` whose containing block continues past `end`
+/// and whose strip bounds overlap `(end, pre_footer_end)`, along with all paint-tree ancestors
+/// between `root` and those out-of-flow nodes.
+fn collect_early_break_oofs(
+    tree: &blitz_dom::NodeTree,
+    container: NodeId,
+    root: NodeId,
+    end: f32,
+    pre_footer_end: f32,
+) -> Option<(HashSet<NodeId>, HashSet<NodeId>)> {
+    let mut ancestors = HashSet::new();
+    let mut oofs = HashSet::new();
+    let mut path: Vec<NodeId> = Vec::new();
+    let mut stack: Vec<(NodeId, bool)> = vec![(root, true)];
+    let mut visited = 0usize;
+    while let Some((id, enter)) = stack.pop() {
+        if !enter {
+            path.pop();
+            continue;
+        }
+        visited += 1;
+        if visited > 512 {
+            break;
+        }
+        if id != root && tree[id].is_out_of_flow() {
+            if let Some(cb) = tree[id].containing_block()
+                && {
+                    let cb_end = if cb == container {
+                        f32::INFINITY
+                    } else {
+                        static_top_in_container(tree, container, cb, false)
+                            .map_or(0.0, |top| top + tree[cb].final_layout().size.height)
+                    };
+                    cb_end > end + 0.5
+                }
+                && let Some(oof_top) = static_top_in_container(tree, container, id, false)
+            {
+                let l = tree[id].final_layout();
+                let oof_bottom = oof_top + l.size.height.max(l.scrollable_overflow_rect.bottom().abs());
+                if oof_top < pre_footer_end - 0.01 && oof_bottom > end + 0.01 {
+                    oofs.insert(id);
+                    ancestors.extend(path.iter().copied());
+                }
+            }
+            continue;
+        }
+        stack.push((id, false));
+        path.push(id);
+        let node = &tree[id];
+        if let Some(kids) = node.paint_children.borrow().as_deref() {
+            for &kid in kids.iter().rev() {
+                stack.push((kid, true));
+            }
+        }
+        if let Some(sc) = node.stacking_context.as_deref() {
+            for h in sc.children.iter().rev() {
+                stack.push((h.node_id, true));
+            }
+            for h in sc.positioned_level() {
+                stack.push((h.node_id, true));
+            }
+        }
+    }
+    (!oofs.is_empty()).then_some((ancestors, oofs))
+}
+
 /// pyro: static strip block-axis `(min_top, max_bottom)` of out-of-flow descendants in
 /// `root`'s paint subtree or hoisted stacking contexts whose containing block lies inside `root`
 /// (before `container`).
@@ -11896,5 +12177,81 @@ mod svg_subdoc_tests {
         assert!((off.x - 0.0).abs() < 1e-3 && (off.y - 0.0).abs() < 1e-3);
         assert!((vp.width - 320.0).abs() < 1e-3 && (vp.height - 160.0).abs() < 1e-3);
         approx_rect(rects[0], Rect::new(0.0, 0.0, 320.0, 160.0));
+    }
+
+    #[test]
+    fn early_break_repeated_footer_unclips_oof_in_prefooter_space() {
+        use blitz_dom::{BaseDocument, DocumentConfig, QualName, local_name, ns};
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let attr = |name: &str, value: &str| blitz_dom::Attribute {
+            name: QualName::new(None, ns!(), blitz_dom::LocalName::from(name)),
+            value: value.to_string(),
+        };
+        {
+            let mut m = doc.mutate();
+            let html = m.create_element(QualName::new(None, ns!(html), local_name!("html")), vec![]);
+            m.set_style_property(html, "display", "block");
+            let body = m.create_element(QualName::new(None, ns!(html), local_name!("body")), vec![]);
+            m.set_style_property(body, "display", "block");
+            let mc = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "columns:4; gap:0; column-fill:auto; width:100px; height:100px;")]);
+            let tbl = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "position:relative; display:table; width:100%;")]);
+            let oof = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "position:absolute; top:50px; width:25px; height:30px; background:lime;")]);
+            let r1 = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "break-after:column; height:50px; background:green;")]);
+            let r2 = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "height:240px; background:blue;")]);
+            let ft = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "display:table-footer-group; break-inside:avoid;")]);
+            let fti = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "height:20px; background:green;")]);
+            let p = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![attr("style", "height:42px;")]);
+            m.append_children(ft, &[fti]);
+            m.append_children(tbl, &[oof, r1, r2, ft]);
+            m.append_children(mc, &[tbl]);
+            m.append_children(body, &[p, mc]);
+            m.append_children(html, &[body]);
+            m.append_children(root_id, &[html]);
+        }
+        doc.resolve(0.0);
+        let mut scene = anyrender::recording::Scene::new();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 800, 600, 0, 0);
+        let mut clips: Vec<Rect> = Vec::new();
+        let mut saw_oof_col1 = false;
+        let mut saw_r2_leaked_col1 = false;
+        for cmd in &scene.commands {
+            match cmd {
+                RenderCommand::PushLayer(l) => clips.push(l.transform.transform_rect_bbox(l.clip.bounding_box())),
+                RenderCommand::PushClipLayer(l) => clips.push(l.transform.transform_rect_bbox(l.clip.bounding_box())),
+                RenderCommand::PopLayer => {
+                    clips.pop();
+                }
+                RenderCommand::Fill(f) => {
+                    let rect = f.transform.transform_rect_bbox(f.shape.bounding_box());
+                    let clipped_y1 = clips.iter().map(|c| c.y1).fold(f64::INFINITY, f64::min);
+                    if let anyrender::Paint::Solid(c) = f.brush {
+                        if (rect.x0 - 8.0).abs() < 0.1
+                            && (rect.y0 - 100.0).abs() < 0.1
+                            && (rect.y1 - 130.0).abs() < 0.1
+                            && c.components[1] > 0.9
+                            && c.components[2] < 0.1
+                        {
+                            assert!(clipped_y1 >= 129.9, "OOF clipped too early at {clipped_y1}");
+                            saw_oof_col1 = true;
+                        }
+                        if (rect.x0 - 8.0).abs() < 0.1
+                            && (rect.y0 - 100.0).abs() < 0.1
+                            && (rect.y1 - 340.0).abs() < 0.1
+                            && c.components[2] > 0.9
+                            && clipped_y1 > 100.5
+                        {
+                            saw_r2_leaked_col1 = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_oof_col1, "expected OOF rect in column 1 pre-footer gap");
+        assert!(!saw_r2_leaked_col1, "post-break table row leaked past column break");
     }
 }
