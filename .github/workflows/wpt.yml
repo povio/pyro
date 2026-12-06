@@ -244,25 +244,23 @@ jobs:
         with:
           cache-key: wpt-registry-macos-arm64
           save-cache: 'false'
+          forge: 'true'
+          sccache: 'false'
       # The `build` job's wptiter profile, against the system framework.
       - name: Build the browser against the system JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
-        env:
-          RUSTC_WRAPPER: sccache
-        run: cargo build --locked --profile wptiter --package pyro
+        run: forge build --locked --profile wptiter --package pyro
       # What the frame-window fix guarantees on this engine, which has no kept-window stand-in: the tests of
       # crates/pyro-browser/tests/frame_window_identity.rs that are compiled for PYRO_JSC=system (the ones that need
       # the stand-in report as ignored). With the browser build above, so only when the browser key changed.
       - name: Frame-window tests against the system JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
         timeout-minutes: 15
-        env:
-          RUSTC_WRAPPER: sccache
-        run: cargo test --locked --profile wptiter --package pyro-browser --test integration frame_window_identity
-      - name: Compiler-cache stats and shutdown
+        run: forge test --locked --profile wptiter --package pyro-browser --test integration frame_window_identity
+      - name: Forge store status
         if: always() && steps.rust.outcome == 'success'
-        run: bash scripts/ci/sccache-stop.sh
+        run: forge store status || true
       - name: Stage and check the browser
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -436,16 +434,15 @@ jobs:
         with:
           cache-key: wpt-registry-linux-x64
           save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
+          forge: 'true'
+          sccache: 'false'
       - name: Build the browser (profile wptiter)
-        env:
-          SCCACHE_GHA_ENABLED: 'true'
-          RUSTC_WRAPPER: sccache
         run: |
           export PYRO_JSC_DIR="$HOME/.cache/pyro/jsc/$JSC_DIR"
           # As the released browser is linked (linux-build.yml): fontconfig inside it.
           eval "$(scripts/linux/static-fontconfig.sh "$RUNNER_TEMP/fontconfig-static")"
-          cargo build --locked --profile wptiter --package pyro
-          sccache --show-stats || true
+          forge build --locked --profile wptiter --package pyro
+          forge store status || true
       - name: Stage and check the browser
         run: |
           mkdir browser
@@ -689,24 +686,23 @@ jobs:
         with:
           cache-key: wpt-registry-macos-arm64
           save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
+          forge: 'true'
+          sccache: 'false'
       - name: Build the browser against the patched JavaScriptCore
         if: needs.prepare.outputs.browser-cached != 'true'
         timeout-minutes: 12
-        env:
-          RUSTC_WRAPPER: sccache
         run: |
           export PYRO_JSC_DIR="$GITHUB_WORKSPACE/jsc/$JSC_DIR"
           # Artifact consumers use their workspace: multiple runner registrations can share one Mac's home.
           if [ -d patched-jsc ]; then export PYRO_JSC_DIR="$GITHUB_WORKSPACE/patched-jsc"; fi
-          if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
-            export CARGO_TARGET_DIR="$HOME/Library/Caches/pyro-ci/target"
-          fi
-          cargo build --locked --profile wptiter --package pyro
+          # Keep target/ per workspace: Forge's APFS-cloned store ($FORGE_HOME/store) shares compiled units
+          # across registrations without .cargo-lock contention or colliding with local-cache.sh pruning.
+          forge build --locked --profile wptiter --package pyro
           mkdir -p browser
-          cp "${CARGO_TARGET_DIR:-target}/wptiter/pyro" browser/pyro
-      - name: Compiler-cache stats and shutdown
+          cp target/wptiter/pyro browser/pyro
+      - name: Forge store status
         if: ${{ always() && needs.prepare.outputs.browser-cached != 'true' && steps.rust.outcome == 'success' }}
-        run: bash scripts/ci/sccache-stop.sh
+        run: forge store status || true
       - name: Stage and check the browser
         if: needs.prepare.outputs.browser-cached != 'true'
         run: |
