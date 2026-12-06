@@ -1133,8 +1133,37 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, target: &'static str) {
 
     while !node_list.is_empty() {
         let mut sublist = vec![node_list.remove(0)];
-        while !node_list.is_empty() && dom.next_sibling(*sublist.last().unwrap()).ok().flatten() == Some(node_list[0]) {
-            sublist.push(node_list.remove(0));
+        while !node_list.is_empty() {
+            let last = *sublist.last().unwrap();
+            let next_target = node_list[0];
+            if dom.next_sibling(last).ok().flatten() == Some(next_target) {
+                sublist.push(node_list.remove(0));
+                continue;
+            }
+            if dom.parent(last).ok().flatten() == dom.parent(next_target).ok().flatten()
+                && is_inline_node_spec(page, &dom, last)
+            {
+                let mut bridge = Vec::new();
+                let mut cur = dom.next_sibling(last).ok().flatten();
+                let mut ok = false;
+                while let Some(mid) = cur {
+                    if mid == next_target {
+                        ok = true;
+                        break;
+                    }
+                    if !is_inline_node_spec(page, &dom, mid) || !is_allowed_div_child(&dom, mid) {
+                        break;
+                    }
+                    bridge.push(mid);
+                    cur = dom.next_sibling(mid).ok().flatten();
+                }
+                if ok {
+                    sublist.extend(bridge);
+                    sublist.push(node_list.remove(0));
+                    continue;
+                }
+            }
+            break;
         }
         wrap_for_justify(page, &mut dom, host, sublist, target, &mut points);
     }

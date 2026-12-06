@@ -317,6 +317,7 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
     };
     if block_of(dom, edge.0, host) != block_of(dom, p.0, host) {
         let edge = if backward
+            && super::is_user_input()
             && !is_text(dom, edge.0)
             && edge.1 > 0
             && !super::placeholder_block(dom, block_of(dom, edge.0, host))

@@ -589,6 +589,10 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     SCRIPT_COMMANDS.with(|c| c.get() != 0).then_some("editing::SCRIPT_COMMANDS")
 }
 
+pub(super) fn is_user_input() -> bool {
+    SCRIPT_COMMANDS.with(|c| c.get() == 0)
+}
+
 fn before_edit(
     page: &Rc<PageDom>,
     host: NodeId,
