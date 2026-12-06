@@ -276,6 +276,7 @@ pub(crate) struct LayoutPassState<'doc> {
     column_expansion: std::collections::HashMap<crate::NodeId, f32>,
     column_flex_expansion: std::collections::HashMap<crate::NodeId, f32>,
     parallel_monolithic_trims: std::collections::HashMap<crate::NodeId, f32>,
+    pub(crate) parallel_bfc_inline_rects: std::collections::HashMap<crate::NodeId, Vec<(f32, f32, f32, f32)>>,
     pub(crate) line_shifts: std::collections::HashMap<crate::NodeId, Vec<f32>>,
     flex_line_lengths: std::collections::HashMap<crate::NodeId, Vec<usize>>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
@@ -377,6 +378,7 @@ impl<'doc> LayoutPassState<'doc> {
             column_expansion: std::collections::HashMap::new(),
             column_flex_expansion: std::collections::HashMap::new(),
             parallel_monolithic_trims: std::collections::HashMap::new(),
+            parallel_bfc_inline_rects: std::collections::HashMap::new(),
             line_shifts: std::collections::HashMap::new(),
             flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
@@ -5056,6 +5058,15 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         self.active_parallel_owner = None;
         self.active_parallel_exclusions.clear();
         self.active_parallel_fragmentainer = None;
+    }
+
+    fn set_parallel_bfc_inline_rects(&mut self, child_node_id: NodeId, rects: Vec<(f32, f32, f32, f32)>) {
+        let id = dom_node_id(child_node_id);
+        if rects.is_empty() {
+            self.parallel_bfc_inline_rects.remove(&id);
+        } else {
+            self.parallel_bfc_inline_rects.insert(id, rects);
+        }
     }
 
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {

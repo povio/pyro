@@ -202,6 +202,7 @@ pub struct ColumnFragments {
     pub wrapper_initial_consumption: std::collections::HashMap<crate::NodeId, f32>,
     continuation_ends: std::collections::HashMap<crate::NodeId, f32>,
     consumed_by_owner: std::collections::HashMap<crate::NodeId, f32>,
+    fragment_inline_rects: std::collections::HashMap<crate::NodeId, Vec<(f32, f32, f32, f32)>>,
 }
 
 /// One column of a multi-column container, or a column spanner (`column-span: all`) between
@@ -246,6 +247,19 @@ impl ColumnFragments {
 
     pub fn continuation_end(&self, owner: crate::NodeId) -> Option<f32> {
         self.continuation_ends.get(&owner).copied()
+    }
+    /// pyro: `(dx, width)` border-box inline rect for `child` in the fragment `start..end`, if its
+    /// auto width varies per fragmentainer beside parent-BFC floats.
+    pub fn fragment_inline_rect(&self, child: crate::NodeId, start: f32, end: f32) -> Option<(f32, f32)> {
+        let slices = self.fragment_inline_rects.get(&child)?;
+        let best = slices
+            .iter()
+            .filter_map(|&(y0, y1, dx, w)| {
+                let overlap = y1.min(end) - y0.max(start);
+                (overlap > EPSILON).then_some((overlap, dx, w))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some((best.1, best.2))
     }
     pub fn child_start(&self, child: crate::NodeId, start: f32) -> Option<f32> {
         let Some(first) = self.first_after_spanner.get(&child).map(|&index| &self.fragments[index]) else { return Some(start) };
@@ -356,7 +370,14 @@ impl ColumnFragments {
             if y1 < y0 || (!empty && y1 <= y0) || (empty && out.is_some()) {
                 continue;
             }
-            let piece = kurbo::Rect::new(rect.x0, y0, rect.x1, y1)
+            let (x0, x1) = match child.and_then(|id| self.fragment_inline_rect(id, f.start, f.end)) {
+                Some((dx, w)) => {
+                    let x0 = rect.x0 + dx as f64 * scale;
+                    (x0, x0 + w as f64 * scale)
+                }
+                None => (rect.x0, rect.x1),
+            };
+            let piece = kurbo::Rect::new(x0, y0, x1, y1)
                 + kurbo::Vec2::new(f.offset.x as f64 * scale, f.offset.y as f64 * scale);
             out = Some(out.map_or(piece, |o| o.union(piece)));
         }
@@ -3372,7 +3393,29 @@ impl LayoutPassState<'_> {
                 *earliest = earliest.min(start);
             }
         }
-        let columns = ColumnFragments { fragments, repeated, first_after_spanner, run_wrappers, wrapper_initial_consumption, continuation_ends, consumed_by_owner, nested: nested_ctx.or(nested_rows_ctx).or(nested_span_ctx), pushed, strip_end: breaks.end };
+        let mut fragment_inline_rects = std::collections::HashMap::new();
+        if !self.parallel_bfc_inline_rects.is_empty() {
+            for (&cid, rel_rects) in &self.parallel_bfc_inline_rects {
+                let mut strip_y = 0.0f32;
+                let mut cur = Some(cid);
+                let mut inside = false;
+                while let Some(id) = cur {
+                    if id == dom_id {
+                        inside = true;
+                        break;
+                    }
+                    strip_y += self.nodes[id].unrounded_layout().location.y;
+                    cur = self.nodes[id].layout_parent.get();
+                }
+                if inside {
+                    fragment_inline_rects.insert(
+                        cid,
+                        rel_rects.iter().map(|&(y0, y1, dx, w)| (strip_y + y0, strip_y + y1, dx, w)).collect(),
+                    );
+                }
+            }
+        }
+        let columns = ColumnFragments { fragments, repeated, first_after_spanner, run_wrappers, wrapper_initial_consumption, continuation_ends, consumed_by_owner, fragment_inline_rects, nested: nested_ctx.or(nested_rows_ctx).or(nested_span_ctx), pushed, strip_end: breaks.end };
         if columns.fragments.len() > 1 && !vertical {
             let has_split_inline_cb = self.has_positioned_split_inline_child(dom_id);
             for candidate in oof_candidates.as_mut_slice() {
@@ -8547,6 +8590,7 @@ mod tests {
         let columns = ColumnFragments {
             consumed_by_owner: Default::default(),
             continuation_ends: Default::default(),
+            fragment_inline_rects: Default::default(),
             run_wrappers: Default::default(),
             wrapper_initial_consumption: Default::default(),
             first_after_spanner: Default::default(),
@@ -8577,6 +8621,7 @@ mod tests {
         let columns = ColumnFragments {
             consumed_by_owner: Default::default(),
             continuation_ends: Default::default(),
+            fragment_inline_rects: Default::default(),
             run_wrappers: Default::default(),
             wrapper_initial_consumption: Default::default(),
             first_after_spanner: Default::default(),
@@ -8618,6 +8663,7 @@ mod tests {
         let columns = ColumnFragments {
             continuation_ends: Default::default(),
             consumed_by_owner: Default::default(),
+            fragment_inline_rects: Default::default(),
             run_wrappers: Default::default(),
             wrapper_initial_consumption: Default::default(),
             first_after_spanner: Default::default(),

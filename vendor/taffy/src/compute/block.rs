@@ -2795,6 +2795,21 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             #[cfg(feature = "float_layout")]
             let mut item_pushed_below_float = false;
 
+            // pyro: the narrowest border box the item can have in a slot: a table, a
+            // replaced element or a box of an intrinsic width is as wide as it is laid
+            // out in the slot (WPT `floats-wrap-bfc-004`), any other auto width shrinks
+            // to the slot, down to its padding and border, its `min-width` and what its
+            // negative margins prop it up to (CSS2 §10.3.3).
+            let plain_auto = !item.is_in_same_bfc
+                && item.size.width.is_none()
+                && item.size_style.width.is_auto()
+                && !item.is_table
+                && !item.is_compressible_replaced
+                && non_stretch_justify_self.is_none()
+                // pyro: an orthogonal box's width is its block size, set by its
+                // content: it is as wide as it is laid out in the slot.
+                && !tree.block_child_is_orthogonal(item.node_id);
+
             let (stretch_width, float_avoiding_position, float_avoiding_width) = if item.is_in_same_bfc {
                 let stretch_width = (container_inner_width - item_non_auto_x_margin_sum).max(0.0);
                 let position = Point { x: 0.0, y: 0.0 };
@@ -2844,20 +2859,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                             let bfc_min_y = min_y + block_ctx.y_offset;
                             min_height = min_height.min((col_end - bfc_min_y).max(1.0));
                         }
-                        // pyro: the narrowest border box the item can have in a slot: a table, a
-                        // replaced element or a box of an intrinsic width is as wide as it is laid
-                        // out in the slot (WPT `floats-wrap-bfc-004`), any other auto width shrinks
-                        // to the slot, down to its padding and border, its `min-width` and what its
-                        // negative margins prop it up to (CSS2 §10.3.3). The layout is the one the
-                        // item gets below if the slot stands (the same inputs: cached).
-                        let plain_auto = item.size.width.is_none()
-                            && item.size_style.width.is_auto()
-                            && !item.is_table
-                            && !item.is_compressible_replaced
-                            && non_stretch_justify_self.is_none()
-                            // pyro: an orthogonal box's width is its block size, set by its
-                            // content: it is as wide as it is laid out in the slot.
-                            && !tree.block_child_is_orthogonal(item.node_id);
                         let mut slot_segment = None;
                         let mut height_retries = 0;
                         let slot = loop {
@@ -3058,17 +3059,69 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             };
             let (mut item_layout, same_bfc_float_relayout) = item_layout;
             #[cfg(feature = "float_layout")]
-            if item_avoids_floats && (tree.child_count(item.node_id) == 0 || inputs.known_dimensions.height.is_some()) {
-                if let Some(col_end) = block_ctx.fragmentainer_end(float_avoiding_position.y) {
-                    if tree.block_child_is_fragmentable(item.node_id) {
+            if item_avoids_floats && tree.block_child_is_fragmentable(item.node_id) {
+                let min_auto_width = -item_non_auto_x_margin_sum;
+                let min_req_width = if plain_auto {
+                    min_auto_width.maybe_clamp(item.min_size.width, item.max_size.width).max(item.padding_border_sum.width)
+                } else {
+                    item_layout.size.width.max(item.padding_border_sum.width)
+                };
+                if tree.child_count(item.node_id) == 0 || inputs.known_dimensions.height.is_some() {
+                    if let Some(col_end) = block_ctx.fragmentainer_end(float_avoiding_position.y) {
                         let skip = block_ctx.parallel_float_skip_height(
                             float_avoiding_position.y,
                             item_layout.size.height,
-                            item_layout.size.width.max(item.padding_border_sum.width),
+                            min_req_width,
                             col_end,
                         );
                         if skip > 0.0 {
                             item_layout.size.height += skip;
+                        }
+                    }
+                }
+                if inputs.run_mode == RunMode::PerformLayout && plain_auto {
+                    if let Some((first_col_end_rel, col_height)) = block_ctx.fragmentainer_band(float_avoiding_position.y) {
+                        if col_height > 0.0 && item_layout.size.height > first_col_end_rel + FIT_TOLERANCE {
+                            let x_margins = FloatInsets::new(item_non_auto_margin.left, item_non_auto_margin.right);
+                            let total_h = item_layout.size.height;
+                            let mut slice_rects = Vec::new();
+                            slice_rects.push((0.0, first_col_end_rel.min(total_h), 0.0, item_layout.size.width));
+                            let mut rel_start = first_col_end_rel;
+                            while rel_start < total_h - FIT_TOLERANCE {
+                                let rel_end = (rel_start + col_height).min(total_h);
+                                let slice_min_y = float_avoiding_position.y + rel_start;
+                                let mut slice_seg = None;
+                                let slice_slot = loop {
+                                    let s = block_ctx.find_bfc_slot(
+                                        slice_min_y,
+                                        (rel_end - rel_start).max(1.0),
+                                        x_margins,
+                                        direction,
+                                        Clear::None,
+                                        slice_seg,
+                                        None,
+                                    );
+                                    if let Some(seg_id) = s.segment_id {
+                                        if s.border_width.max(0.0) + FIT_TOLERANCE < min_req_width {
+                                            slice_seg = Some(seg_id);
+                                            continue;
+                                        }
+                                    }
+                                    break s;
+                                };
+                                let w = slice_slot.border_width.max(min_req_width).max(0.0);
+                                let dx = slice_slot.x - float_avoiding_position.x;
+                                let s0 = rel_start + (slice_slot.y - slice_min_y).max(0.0);
+                                if s0 < rel_end - FIT_TOLERANCE {
+                                    slice_rects.push((s0, rel_end, dx, w));
+                                }
+                                rel_start = rel_end;
+                            }
+                            if slice_rects.iter().any(|&(_, _, dx, w)| {
+                                dx.abs() > FIT_TOLERANCE || (w - item_layout.size.width).abs() > FIT_TOLERANCE
+                            }) {
+                                tree.set_parallel_bfc_inline_rects(item.node_id, slice_rects);
+                            }
                         }
                     }
                 }

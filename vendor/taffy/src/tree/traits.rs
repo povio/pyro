@@ -701,6 +701,12 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         let _ = (child_node_id, fragmentainer);
     }
 
+    /// pyro: record per-fragmentainer `(rel_y0, rel_y1, dx, width)` border-box inline rects for
+    /// a fragmentable auto-width BFC child placed beside floats.
+    fn set_parallel_bfc_inline_rects(&mut self, child_node_id: NodeId, rects: Vec<(f32, f32, f32, f32)>) {
+        let _ = (child_node_id, rects);
+    }
+
     /// pyro: take any pending parent-BFC float exclusions for the active BFC child.
     fn take_parallel_exclusions(&mut self, node_id: NodeId) -> Vec<(f32, f32, f32, f32, bool)> {
         let _ = node_id;
