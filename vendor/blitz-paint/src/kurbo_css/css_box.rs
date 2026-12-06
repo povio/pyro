@@ -58,6 +58,22 @@ pub struct CssBox {
     pub contour_origin: Option<(Rect, NonUniformRoundedRectRadii)>,
 }
 
+impl CssBox {
+    /// pyro: translates every box rect (and `contour_origin`) by `delta`, keeping all widths and
+    /// radii unchanged.
+    pub fn translated(&self, delta: Vec2) -> Self {
+        let shift = |r: Rect| Rect::new(r.x0 + delta.x, r.y0 + delta.y, r.x1 + delta.x, r.y1 + delta.y);
+        Self {
+            border_box: shift(self.border_box),
+            padding_box: shift(self.padding_box),
+            content_box: shift(self.content_box),
+            outline_box: shift(self.outline_box),
+            contour_origin: self.contour_origin.as_ref().map(|(r, radii)| (shift(*r), *radii)),
+            ..self.clone()
+        }
+    }
+}
+
 /// pyro: the scale an inner box's radii need to fit it, as Blink fits them
 /// (`FloatRoundedRect::AdjustRadii` when the rect is not renderable): CSS Backgrounds 3 §5.5 has
 /// the padding edge's radii the border radii less the border widths, which overflow a box with

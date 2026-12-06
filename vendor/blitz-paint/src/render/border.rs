@@ -530,8 +530,41 @@ impl ElementCx<'_, '_> {
                 clip.extend(kurbo::Shape::path_elements(&whole, 0.1));
                 clip.extend(kurbo::Shape::path_elements(&gap, 0.1));
                 scene.push_clip_layer(peniko::Fill::EvenOdd, self.transform, &clip);
-                self.draw_border_unclipped(scene);
+                self.draw_border_unclipped_column_local(scene);
                 scene.pop_layer();
+                return;
+            }
+        }
+        self.draw_border_unclipped_column_local(scene);
+    }
+
+    /// pyro: when painting a rounded border inside a later multicol fragment, shift `frame` into
+    /// column-local `f64` coordinates before building corner Bezier arcs so `-offset.y` isn't folded
+    /// only after `with_device_path` / `vello_cpu` `f32` conversion (WPT `css/css-break/borders-005`).
+    fn draw_border_unclipped_column_local(&self, scene: &mut impl PaintScene) {
+        if self.context.column_pass_container.get().is_some()
+            && self.frame.has_border_radius()
+            && self.transform.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0]
+        {
+            let col_offset_y = self.context.column_block_offset.get() * self.scale;
+            if col_offset_y != 0.0 {
+                let delta = Vec2::new(0.0, col_offset_y);
+                let cx = Self {
+                    context: self.context,
+                    frame: self.frame.translated(delta),
+                    style: self.style.clone(),
+                    scale: self.scale,
+                    node: self.node,
+                    element: self.element,
+                    transform: self.transform.pre_translate(-delta),
+                    #[cfg(feature = "svg")]
+                    svg: self.svg,
+                    text_input: self.text_input,
+                    list_item: self.list_item,
+                    devtools: self.devtools,
+                    custom_widget_scene: self.custom_widget_scene,
+                };
+                cx.draw_border_unclipped(scene);
                 return;
             }
         }
