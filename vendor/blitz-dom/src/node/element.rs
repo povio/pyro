@@ -265,6 +265,10 @@ pub struct ElementData {
     pub select_label: Option<NodeId>,
     /// pyro: `option::checkmark` pseudo-element box for `appearance: base-select`.
     pub checkmark: Option<NodeId>,
+    /// pyro: `meter::slider-track` pseudo-element box for `appearance: base`.
+    pub slider_track: Option<NodeId>,
+    /// pyro: `meter::slider-fill` pseudo-element box inside `::slider-track`.
+    pub slider_fill: Option<NodeId>,
     /// pyro: the node holding this element's `::first-letter` style, the brush of its first
     /// letter in the inline layout that holds it (`layout::first_letter`). Not in the tree: no
     /// children, no damage, its parent is the letter's text's parent.
@@ -607,6 +611,8 @@ impl Clone for ElementData {
             picker: None,
             select_label: None,
             checkmark: None,
+            slider_track: None,
+            slider_fill: None,
             first_letter: None,
             first_line: None,
             marker_style: None,
@@ -764,6 +770,8 @@ impl ElementData {
             picker: None,
             select_label: None,
             checkmark: None,
+            slider_track: None,
+            slider_fill: None,
             first_letter: None,
             first_line: None,
             marker_style: None,

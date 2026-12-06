@@ -752,6 +752,12 @@ impl BaseDocument {
             if let Some(after) = node.after() {
                 stack.push(after);
             }
+            if let Some(slider_fill) = node.slider_fill() {
+                stack.push(slider_fill);
+            }
+            if let Some(slider_track) = node.slider_track() {
+                stack.push(slider_track);
+            }
             stack.extend(node.children.iter().rev().copied());
             if let Some(select_label) = node.select_label() {
                 stack.push(select_label);
@@ -1933,6 +1939,8 @@ fn tree_order_children(node: &Node) -> Vec<NodeId> {
         .into_iter()
         .chain(node.before())
         .chain(node.select_label())
+        .chain(node.slider_track())
+        .chain(node.slider_fill())
         .chain(node.children.iter().copied())
         .chain(node.after())
         .chain(node.picker_icon())

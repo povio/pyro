@@ -1318,7 +1318,11 @@ impl DocumentMutator<'_> {
         let is_svg = node
             .element_data()
             .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
+        let is_meter = node
+            .element_data()
+            .is_some_and(|element| element.name.ns == markup5ever::ns!(html) && element.name.local == local_name!("meter"));
         let read_by_layout = is_svg
+            || (is_meter && matches!(&**attr, "min" | "max" | "low" | "high" | "optimum"))
             || matches!(
                 *attr,
                 local_name!("type")

@@ -31,6 +31,8 @@ macro_rules! iter_children_and_pseudos {
         let after = node.after();
         let picker_icon = node.picker_icon();
         let picker = node.picker();
+        let slider_track = node.slider_track();
+        let slider_fill = node.slider_fill();
         let children = core::mem::take(&mut node.children);
 
         if let Some(checkmark) = checkmark {
@@ -41,6 +43,12 @@ macro_rules! iter_children_and_pseudos {
         }
         if let Some(select_label) = select_label {
             $cb(select_label)
+        }
+        if let Some(slider_track) = slider_track {
+            $cb(slider_track)
+        }
+        if let Some(slider_fill) = slider_fill {
+            $cb(slider_fill)
         }
         for child_id in children.iter().copied() {
             $cb(child_id)
@@ -229,6 +237,12 @@ impl BaseDocument {
             .filter(|_| self.nodes[node_id].element_data().is_some_and(|el| el.name.local == markup5ever::local_name!("option")))
         {
             cb(label_id, self);
+        } else if crate::layout::construct::is_base_meter(&self.nodes[node_id]) {
+            if let Some(track_id) = self.nodes[node_id].slider_track() {
+                cb(track_id, self);
+            }
+        } else if let Some(fill_id) = self.nodes[node_id].slider_fill() {
+            cb(fill_id, self);
         } else {
             self.iter_children_mut(node_id, &mut cb);
         }

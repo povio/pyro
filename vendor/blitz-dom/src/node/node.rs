@@ -1520,6 +1520,14 @@ impl Node {
         self.element_data().and_then(|el| el.checkmark)
     }
 
+    pub fn slider_track(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.slider_track)
+    }
+
+    pub fn slider_fill(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.slider_fill)
+    }
+
     pub fn set_pe_by_index(&mut self, index: usize, value: Option<NodeId>) {
         let Some(data) = self.element_data_mut() else {
             return;

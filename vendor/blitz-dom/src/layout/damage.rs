@@ -222,6 +222,8 @@ impl BaseDocument {
             self.nodes[node_id].checkmark(),
             self.nodes[node_id].before(),
             self.nodes[node_id].select_label(),
+            self.nodes[node_id].slider_track(),
+            self.nodes[node_id].slider_fill(),
             self.nodes[node_id].after(),
             self.nodes[node_id].picker_icon(),
             self.nodes[node_id].picker(),
@@ -638,10 +640,12 @@ impl BaseDocument {
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let children = std::mem::take(&mut node.children);
-        let (checkmark, before, select_label, after, picker_icon, picker) = (
+        let (checkmark, before, select_label, slider_track, slider_fill, after, picker_icon, picker) = (
             node.checkmark(),
             node.before(),
             node.select_label(),
+            node.slider_track(),
+            node.slider_fill(),
             node.after(),
             node.picker_icon(),
             node.picker(),
@@ -665,7 +669,7 @@ impl BaseDocument {
                 crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(*child));
             }
         }
-        for pseudo_id in [checkmark, before, select_label, after, picker_icon, picker].into_iter().flatten() {
+        for pseudo_id in [checkmark, before, select_label, slider_track, slider_fill, after, picker_icon, picker].into_iter().flatten() {
             crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(pseudo_id));
             // pyro: a pseudo-element's children are what its content generates (text, the box
             // of a `content: url()` image), which no other walk reaches: an image's flags are

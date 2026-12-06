@@ -1484,6 +1484,43 @@ impl Stylist {
         ))
     }
 
+    /// pyro: [`Self::lazily_compute_pseudo_element_style`] with an explicit flat-tree parent
+    /// style for inheritance (e.g. `meter::slider-fill` inheriting from `meter::slider-track` while
+    /// matching rules against the originating `<meter>` element).
+    pub fn lazily_compute_pseudo_element_style_with_parent<E>(
+        &self,
+        guards: &StylesheetGuards,
+        element: E,
+        pseudo: &PseudoElement,
+        rule_inclusion: RuleInclusion,
+        originating_element_style: &ComputedValues,
+        parent_style: &ComputedValues,
+        is_probe: bool,
+        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
+    ) -> Option<Arc<ComputedValues>>
+    where
+        E: TElement,
+    {
+        let cascade_inputs = self.lazy_pseudo_rules(
+            guards,
+            element,
+            originating_element_style,
+            pseudo,
+            is_probe,
+            rule_inclusion,
+            matching_fn,
+            false,
+        )?;
+
+        Some(self.compute_pseudo_element_style_with_inputs(
+            cascade_inputs,
+            pseudo,
+            guards,
+            Some(parent_style),
+            Some(element),
+        ))
+    }
+
     /// pyro: [`Self::lazily_compute_pseudo_element_style`] for a pseudo-element of a pseudo-element tree
     /// (`::view-transition-group(x)`...) that `only_child` says is its parent's only child (what
     /// `:only-child` after the pseudo-element matches).

@@ -1822,6 +1822,10 @@ impl<'a> TElement for BlitzNode<'a> {
             Some(PseudoElement::PickerSelect)
         } else if parent.interest_button() == Some(self.id) {
             Some(PseudoElement::InterestButton)
+        } else if parent.slider_track() == Some(self.id) {
+            Some(PseudoElement::SliderTrack)
+        } else if parent.slider_fill() == Some(self.id) {
+            Some(PseudoElement::SliderFill)
         } else {
             None
         }
@@ -2480,6 +2484,25 @@ impl Node {
             0
         } else {
             1
+        })
+    }
+
+    /// pyro: HTML § 4.10.14 normalized meter value in `[0.0, 1.0]`.
+    pub(crate) fn meter_value_fraction(&self) -> Option<f32> {
+        let el = self.element_data()?;
+        if el.name.ns != ns!(html) || el.name.local != local_name!("meter") {
+            return None;
+        }
+        let num = |name: LocalName| -> Option<f64> {
+            el.attr(name).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+        };
+        let min = num(local_name!("min")).unwrap_or(0.0);
+        let max = num(local_name!("max")).unwrap_or(1.0).max(min);
+        let value = num(local_name!("value")).unwrap_or(0.0).clamp(min, max);
+        Some(if max > min {
+            ((value - min) / (max - min)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
         })
     }
 

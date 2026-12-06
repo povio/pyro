@@ -266,6 +266,12 @@ fn push_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node)
         .filter(|_| node.element_data().is_some_and(|el| el.name.local == local_name!("option")))
     {
         layout_children.push(label);
+    } else if is_base_meter(node) {
+        if let Some(track) = node.slider_track() {
+            layout_children.push(track);
+        }
+    } else if let Some(fill) = node.slider_fill() {
+        layout_children.push(fill);
     } else {
         // pyro: with the scroll pseudo-element boxes around each child (`scroll_markers`).
         let children = node.children.iter().copied().filter(|child_id| {
@@ -420,6 +426,12 @@ fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId
         .filter(|_| node.element_data().is_some_and(|el| el.name.local == local_name!("option")))
     {
         layout_children.push(label);
+    } else if is_base_meter(node) {
+        if let Some(track) = node.slider_track() {
+            layout_children.push(track);
+        }
+    } else if let Some(fill) = node.slider_fill() {
+        layout_children.push(fill);
     } else {
         // pyro: with the scroll pseudo-element boxes around each child (`scroll_markers`).
         let children = node.children.iter().copied().filter(|child_id| {
@@ -503,6 +515,8 @@ fn classify_flow_children(
     // inline or block box in that formatting context.
     let pseudo_ids = node.before().into_iter().chain(node.after());
     let picker_children: Vec<NodeId>;
+    let track_child: [NodeId; 1];
+    let fill_child: [NodeId; 1];
     let (child_slice, child_count) = if is_base_select_picker(node) {
         if let Some(select_id) = node.parent {
             let select_node = &doc.nodes[select_id];
@@ -517,6 +531,16 @@ fn classify_flow_children(
         } else {
             (&[][..], 0)
         }
+    } else if is_base_meter(node) {
+        if let Some(track_id) = node.slider_track() {
+            track_child = [track_id];
+            (&track_child[..], 1)
+        } else {
+            (&[][..], 0)
+        }
+    } else if let Some(fill_id) = node.slider_fill() {
+        fill_child = [fill_id];
+        (&fill_child[..], 1)
     } else {
         (node.children.as_slice(), node.children.len())
     };
@@ -1140,6 +1164,15 @@ fn collect_layout_children_with_wrap(
         }
     }
 
+    if is_base_meter(&doc.nodes[container_node_id]) {
+        let children: Vec<NodeId> = doc.nodes[container_node_id].children.iter().copied().collect();
+        for child in children {
+            doc.iter_subtree_mut(child, |id: NodeId, doc: &mut BaseDocument| {
+                doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+            });
+        }
+    }
+
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
@@ -1377,6 +1410,8 @@ fn collect_layout_children_with_wrap(
         if node.children.is_empty()
             && node.before().is_none()
             && node.after().is_none()
+            && node.slider_track().is_none()
+            && node.slider_fill().is_none()
             && !is_base_select_picker(node)
             && !inside_marker
             && !option_label
@@ -1432,6 +1467,21 @@ fn collect_layout_children_with_wrap(
                     .iter()
                     .copied()
                     .filter(|&c| Some(c) != invoker)
+                    .chain(container.before())
+                    .chain(container.after())
+                    .map(|child_id| &doc.nodes[child_id])
+                    .any(|child| {
+                        let display = child.display_style().unwrap_or(Display::inline());
+                        let node_kind = child.data.kind();
+                        display.inside() == DisplayInside::Contents
+                            || node_kind == NodeKind::Text
+                            || child.is_line_break()
+                    })
+            } else if is_base_meter(container) || container.slider_fill().is_some() {
+                container
+                    .slider_track()
+                    .into_iter()
+                    .chain(container.slider_fill())
                     .chain(container.before())
                     .chain(container.after())
                     .map(|child_id| &doc.nodes[child_id])
@@ -2032,6 +2082,7 @@ pub(crate) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
         }
     }
     sync_base_select_pseudos(doc, node_id);
+    sync_meter_pseudos(doc, node_id);
     sync_interest_button(doc, node_id);
 }
 
@@ -2626,6 +2677,116 @@ fn select_ancestor(doc: &BaseDocument, mut node_id: NodeId) -> Option<NodeId> {
         node_id = parent;
     }
     None
+}
+
+/// pyro: whether `node` is an HTML `<meter>` with `appearance: base`.
+pub(crate) fn is_base_meter(node: &Node) -> bool {
+    node.element_data()
+        .is_some_and(|el| el.name.ns == ns!(html) && el.name.local == local_name!("meter"))
+        && node
+            .primary_styles()
+            .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::Base)
+}
+
+/// pyro: syncs `meter::slider-track` and its child `meter::slider-fill` for `appearance: base`.
+fn sync_meter_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
+    use style::selector_parser::PseudoElement;
+    use style::servo_arc::Arc as ServoArc;
+    use style::stylist::RuleInclusion;
+    use style::values::computed::{LengthPercentage, Percentage, Size};
+    use style::values::generics::NonNegative;
+    use style::values::generics::transform::{GenericTransform, GenericTransformOperation as Op};
+
+    let existing_track = doc.nodes[node_id].slider_track();
+    if !is_base_meter(&doc.nodes[node_id]) {
+        if let Some(track_id) = existing_track {
+            let existing_fill = doc.nodes[track_id].slider_fill();
+            sync_extra_pseudo(doc, track_id, existing_fill, None, |el, v| el.slider_fill = v);
+            sync_extra_pseudo(doc, node_id, Some(track_id), None, |el, v| el.slider_track = v);
+        }
+        return;
+    }
+
+    let (track_spec, fill_spec) = {
+        let node = &doc.nodes[node_id];
+        let Some(ps) = node.primary_styles() else {
+            return;
+        };
+        let read_guard = doc.guard.read();
+        let guards = StylesheetGuards::same(&read_guard);
+        let track_style = doc
+            .stylist
+            .lazily_compute_pseudo_element_style::<&Node>(
+                &guards,
+                node,
+                &PseudoElement::SliderTrack,
+                RuleInclusion::All,
+                &ps,
+                false,
+                None,
+            )
+            .filter(|s| !s.get_box().display.is_none());
+        let fill_style = track_style.as_ref().and_then(|ts| {
+            let mut fs = doc
+                .stylist
+                .lazily_compute_pseudo_element_style_with_parent::<&Node>(
+                    &guards,
+                    node,
+                    &PseudoElement::SliderFill,
+                    RuleInclusion::All,
+                    &ps,
+                    ts,
+                    false,
+                    None,
+                )
+                .filter(|s| !s.get_box().display.is_none())?;
+            let ratio = node.meter_value_fraction().unwrap_or(0.0).clamp(0.0, 1.0);
+            let wm = ps.writing_mode;
+            let inline_is_auto = if wm.is_vertical() {
+                matches!(fs.get_position().height, Size::Auto)
+            } else {
+                matches!(fs.get_position().width, Size::Auto)
+            };
+            if inline_is_auto {
+                let pct = Size::LengthPercentage(NonNegative(LengthPercentage::new_percent(Percentage(ratio))));
+                let pos = ServoArc::make_mut(&mut fs).mutate_position();
+                if wm.is_vertical() {
+                    pos.set_height(pct);
+                } else {
+                    pos.set_width(pct);
+                }
+            } else {
+                let remaining = (1.0 - ratio).clamp(0.0, 1.0);
+                let op = if wm.is_vertical() {
+                    let delta = if wm.is_inline_tb() { -remaining } else { remaining };
+                    Op::TranslateY(LengthPercentage::new_percent(Percentage(delta)))
+                } else {
+                    let delta = if wm.is_bidi_ltr() { -remaining } else { remaining };
+                    Op::TranslateX(LengthPercentage::new_percent(Percentage(delta)))
+                };
+                ServoArc::make_mut(&mut fs)
+                    .mutate_box()
+                    .set_transform(GenericTransform(vec![op].into()));
+            }
+            Some(fs)
+        });
+        (
+            track_style.map(|s| (s, Vec::new())),
+            fill_style.map(|s| (s, Vec::new())),
+        )
+    };
+
+    if track_spec.is_none()
+        && let Some(track_id) = existing_track
+    {
+        let existing_fill = doc.nodes[track_id].slider_fill();
+        sync_extra_pseudo(doc, track_id, existing_fill, None, |el, v| el.slider_fill = v);
+    }
+    sync_extra_pseudo(doc, node_id, existing_track, track_spec, |el, v| el.slider_track = v);
+    if let Some(track_id) = doc.nodes[node_id].slider_track() {
+        let existing_fill = doc.nodes[track_id].slider_fill();
+        sync_extra_pseudo(doc, track_id, existing_fill, fill_spec, |el, v| el.slider_fill = v);
+    }
 }
 
 fn has_select_ancestor(doc: &BaseDocument, node_id: NodeId) -> bool {

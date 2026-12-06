@@ -554,13 +554,20 @@ input[type="file" i]::file-selector-button {
     input,
     textarea,
     button,
-    progress,
-    meter {
+    progress {
         box-sizing: border-box;
         background-color: transparent;
         color: inherit;
         font: inherit;
         border: 1px solid currentColor;
+    }
+
+    meter {
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: none;
     }
 
     input,
@@ -669,6 +676,32 @@ input[type="file" i]::file-selector-button {
 
     progress {
         block-size: calc(1em + 2px);
+    }
+
+    meter::slider-track {
+        display: block;
+        background-color: transparent;
+        border: 1px solid currentColor;
+        block-size: calc(100% - 2px);
+        overflow: hidden;
+    }
+
+    meter::slider-fill {
+        display: block;
+        box-sizing: border-box;
+        block-size: 100%;
+    }
+
+    meter:optimum::slider-fill {
+        background-color: green;
+    }
+
+    meter:suboptimum::slider-fill {
+        background-color: orange;
+    }
+
+    meter:even-less-good::slider-fill {
+        background-color: red;
     }
 }
 

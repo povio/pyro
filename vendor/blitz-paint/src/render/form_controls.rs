@@ -13,6 +13,11 @@ impl ElementCx<'_, '_> {
             return;
         }
         if matches!(&**self.node.local_name(), "progress" | "meter") {
+            if *self.node.local_name() == *"meter"
+                && *self.style.get_box().get_appearance() == style::computed_values::appearance::T::Base
+            {
+                return;
+            }
             self.draw_bar_widget(scene);
             return;
         }
