@@ -6257,11 +6257,15 @@ impl BaseDocument {
                     found.deferred_whole.push((item_id, item_top, item_bottom, held_whole(item, item_style)));
                 }
             }
+            let overflowing_parallel_mono = found.in_parallel_breaking_flex_row
+                && held_whole(item, item_style)
+                && !avoids_column_break_inside(item_style)
+                && found.fragmentainer_height.is_some_and(|h| h > EPSILON && item_bottom - item_top > h + EPSILON);
             if (!found.parallel || held_whole(item, item_style)) && !handled_parallel {
                 found.strict.push((item_top, item_bottom));
                 found.loose.push((item_top, item_bottom));
             }
-            if held_whole(item, item_style) && !handled_parallel {
+            if held_whole(item, item_style) && !overflowing_parallel_mono && !handled_parallel {
                 if found.suppress_whole {
                     if !found.parallel {
                         found.parallel_monolithic_overflows.push((item_id, item_top, item_bottom));
@@ -6899,11 +6903,28 @@ impl BaseDocument {
                         }
                         let layout = child.unrounded_layout();
                         let prev_flex_row = found.in_parallel_flex_row;
+                        let prev_breaking_flex_row = found.in_parallel_breaking_flex_row;
                         if row_non_empty > 1 && !row_all_unbreakable {
                             found.in_parallel_flex_row = true;
                         }
+                        if found.fragmentainer_height.is_some_and(|fh| {
+                            fh > EPSILON
+                                && row_items.iter().any(|&j| {
+                                    j != idx
+                                        && items[j].bottom - row_top > fh + EPSILON
+                                        && self.nodes[items[j].id].primary_styles().is_some_and(|sj| {
+                                            !avoids_column_break_inside(&sj)
+                                                && (fragmentable(&self.nodes[items[j].id], &sj)
+                                                    || fragmentable_flex_or_grid(&self.nodes[items[j].id], &sj)
+                                                    || self.nodes[items[j].id].flags.is_table_root())
+                                        })
+                                })
+                        }) {
+                            found.in_parallel_breaking_flex_row = true;
+                        }
                         self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
                         found.in_parallel_flex_row = prev_flex_row;
+                        found.in_parallel_breaking_flex_row = prev_breaking_flex_row;
                     }
                 }
             }
@@ -7903,6 +7924,7 @@ struct Found {
     nested_in_multicol: bool,
     in_oof: bool,
     in_parallel_flex_row: bool,
+    in_parallel_breaking_flex_row: bool,
     in_parallel_table_cell: bool,
     parallel: bool,
     /// Zero-height overflowing tail with no following parallel sibling (`overflow_parents`).
