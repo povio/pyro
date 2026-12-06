@@ -2967,23 +2967,42 @@ pub fn matrix_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<[f64; 6]> {
     Ok(matrix.get())
 }
 
-/// `createSVGTransformFromMatrix`'s `optional DOMMatrix2DInit`: an `SVGMatrix` (or any object with
-/// the members `a` .. `f`, the identity's by default; `undefined` is the identity).
+/// `createSVGTransformFromMatrix`, `SVGTransform.setMatrix`, `SVGMatrix.multiply`'s `optional DOMMatrix2DInit`:
+/// an `SVGMatrix` (or any object with `a`..`f` / `m11`..`m42`, identity by default; null/undefined is identity).
 pub fn matrix_init_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<[f64; 6]> {
     if let Some(matrix) = s.unwrap::<SvgMatrix>(value) {
         return Ok(matrix.get());
     }
-    if value.is_undefined() {
+    if value.is_nullish() {
         return Ok(IDENTITY_MATRIX);
     }
     let Some(init) = value.as_object() else {
         return Err(JsError::Type("The provided value is not of type 'DOMMatrix2DInit'.".into()));
     };
-    let mut matrix = IDENTITY_MATRIX;
-    for (slot, name) in matrix.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
+    let pairs = [("a", "m11"), ("b", "m12"), ("c", "m21"), ("d", "m22"), ("e", "m41"), ("f", "m42")];
+    let mut short = [None; 6];
+    let mut long = [None; 6];
+    for (slot, (name, _)) in short.iter_mut().zip(&pairs) {
         let member = init.get_atom(name)?;
         if !member.is_undefined() {
-            *slot = transform_number(member)?;
+            *slot = Some(transform_number(member)?);
+        }
+    }
+    for (slot, (_, name)) in long.iter_mut().zip(&pairs) {
+        let member = init.get_atom(name)?;
+        if !member.is_undefined() {
+            *slot = Some(transform_number(member)?);
+        }
+    }
+    let mut matrix = IDENTITY_MATRIX;
+    for (i, ((sv, lv), (sname, lname))) in short.into_iter().zip(long).zip(&pairs).enumerate() {
+        if let (Some(a), Some(b)) = (sv, lv) {
+            if !(a == b || (a.is_nan() && b.is_nan())) {
+                return Err(JsError::Type(format!("The '{sname}' property should equal the '{lname}' property.").into()));
+            }
+        }
+        if let Some(v) = lv.or(sv) {
+            matrix[i] = v;
         }
     }
     Ok(matrix)
@@ -3091,9 +3110,8 @@ impl JsClass for SvgMatrix {
         def.accessor("d", |s, m| Ok(s.number(m.get()[3])), |_s, m, v| set_matrix_component(m, 3, v));
         def.accessor("e", |s, m| Ok(s.number(m.get()[4])), |_s, m, v| set_matrix_component(m, 4, v));
         def.accessor("f", |s, m| Ok(s.number(m.get()[5])), |_s, m, v| set_matrix_component(m, 5, v));
-        def.method("multiply", 1, |s, m, a| {
-            a.require(1, "SVGMatrix.multiply")?;
-            let other = matrix_argument(s, a.get(0))?;
+        def.method("multiply", 0, |s, m, a| {
+            let other = matrix_init_argument(s, a.get(0))?;
             matrix_then(s, m, other)
         });
         def.method("inverse", 0, |s, m, _a| {

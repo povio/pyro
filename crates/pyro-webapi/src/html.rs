@@ -2364,6 +2364,49 @@ pub(crate) fn hyperlink_url(dom: &Dom, n: &NodeData, svg: bool) -> JsResult<Opti
     Ok(href.and_then(|h| pyro_net::Url::parse(&resolve_url(dom, n.id, h)).ok()))
 }
 
+fn define_hyperlink_parts<C: JsClass<Data = NodeData>, const SVG: bool>(def: &mut ClassDef<C>) {
+    def.getter("origin", |s, n| {
+        let url = hyperlink_url(&n.page().dom.borrow(), n, SVG)?;
+        Ok(s.string(&url.map(|u| quirks::origin(&u)).unwrap_or_default()))
+    });
+    // A null URL reads as ":" for protocol and "" otherwise, and ignores writes.
+    macro_rules! part {
+        ($prop:literal, $get:ident, $set:ident, $null:literal) => {
+            def.accessor(
+                $prop,
+                |s, n| {
+                    let url = hyperlink_url(&n.page().dom.borrow(), n, SVG)?;
+                    Ok(s.string(url.as_ref().map_or($null, |u| quirks::$get(u))))
+                },
+                |_s, n, v| {
+                    let value = dom_string(v)?;
+                    let mut dom = n.page().dom.borrow_mut();
+                    let Some(mut url) = hyperlink_url(&dom, n, SVG)? else { return Ok(()) };
+                    let _ = quirks::$set(&mut url, &value);
+                    // SVG 2 priority: write standard `href` unless only `xlink:href` is present.
+                    if SVG
+                        && dom.get_attribute_ns(n.id, None, "href").js()?.is_none()
+                        && dom.get_attribute_ns(n.id, Some("http://www.w3.org/1999/xlink"), "href").js()?.is_some()
+                    {
+                        dom.set_attribute_ns(n.id, Some("http://www.w3.org/1999/xlink"), "href", url.as_str()).js()
+                    } else {
+                        dom.set_attribute(n.id, "href", url.as_str()).js()
+                    }
+                },
+            );
+        };
+    }
+    part!("protocol", protocol, set_protocol, ":");
+    part!("host", host, set_host, "");
+    part!("hostname", hostname, set_hostname, "");
+    part!("port", port, set_port, "");
+    part!("pathname", pathname, set_pathname, "");
+    part!("search", search, set_search, "");
+    part!("hash", hash, set_hash, "");
+    part!("username", username, set_username, "");
+    part!("password", password, set_password, "");
+}
+
 fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     reflect_url!(def, "href", "href");
     reflect_str!(def, "target", "target");
@@ -2378,38 +2421,7 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         let dom = n.page().dom.borrow();
         Ok(s.string(&dom.get_attribute(n.id, "href").js()?.map(|h| resolve_url(&dom, n.id, h)).unwrap_or_default()))
     });
-    def.getter("origin", |s, n| {
-        let url = hyperlink_url(&n.page().dom.borrow(), n, false)?;
-        Ok(s.string(&url.map(|u| quirks::origin(&u)).unwrap_or_default()))
-    });
-    // A null URL reads as ":" for protocol and "" otherwise, and ignores writes.
-    macro_rules! part {
-        ($prop:literal, $get:ident, $set:ident, $null:literal) => {
-            def.accessor(
-                $prop,
-                |s, n| {
-                    let url = hyperlink_url(&n.page().dom.borrow(), n, false)?;
-                    Ok(s.string(url.as_ref().map_or($null, |u| quirks::$get(u))))
-                },
-                |_s, n, v| {
-                    let value = dom_string(v)?;
-                    let mut dom = n.page().dom.borrow_mut();
-                    let Some(mut url) = hyperlink_url(&dom, n, false)? else { return Ok(()) };
-                    let _ = quirks::$set(&mut url, &value);
-                    dom.set_attribute(n.id, "href", url.as_str()).js()
-                },
-            );
-        };
-    }
-    part!("protocol", protocol, set_protocol, ":");
-    part!("host", host, set_host, "");
-    part!("hostname", hostname, set_hostname, "");
-    part!("port", port, set_port, "");
-    part!("pathname", pathname, set_pathname, "");
-    part!("search", search, set_search, "");
-    part!("hash", hash, set_hash, "");
-    part!("username", username, set_username, "");
-    part!("password", password, set_password, "");
+    define_hyperlink_parts::<C, false>(def);
 }
 
 fn define_interest_invoker<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
@@ -4634,23 +4646,46 @@ simple_class!(SvgGraphicsElement, "SVGGraphicsElement", SvgElement, |def| {
     def.getter("transform", |s, n| Ok(collections::animated_transform_list(s, n.page(), n.id, "transform")?.value()));
     // No rasterizer, but geometry is attribute-defined: the user-space box
     // of shapes, paths, text and containers (pyro_dom::svg_geometry).
-    def.method("getBBox", 0, |s, n, _a| {
+    def.method("getBBox", 0, |s, n, a| {
+        let mut opts = pyro_dom::svg_geometry::BBoxOptions::default();
+        if let Some(v) = Some(a.get(0)).filter(|v| !v.is_nullish()) {
+            let Some(obj) = v.as_object() else {
+                return Err(JsError::Type("The provided value is not of type 'SVGBoundingBoxOptions'.".into()));
+            };
+            let flag = |name: &'static str, default: bool| -> JsResult<bool> {
+                let m = obj.get_atom(name)?;
+                Ok(if m.is_undefined() { default } else { m.to_bool() })
+            };
+            opts.fill = flag("fill", true)?;
+            opts.stroke = flag("stroke", false)?;
+            opts.markers = flag("markers", false)?;
+            opts.clipped = flag("clipped", false)?;
+        }
+        if !opts.fill && !opts.stroke && !opts.markers {
+            return crate::canvas::svg_rect_value(s, n.page(), pyro_dom::layout::Rect::default());
+        }
         let page = n.page();
         // (What SMIL animation changes, sampled before the layout is borrowed.)
         let animated = collections::SmilGeometry::new(page);
         let dom = page.dom.borrow();
         let layout = page.layout();
+        if layout.style().has_display_none(&dom, n.id) {
+            return crate::canvas::svg_rect_value(s, page, pyro_dom::layout::Rect::default());
+        }
         // A `text` or `tspan` is the union of its characters' glyph cells from the text layout
         // (`svg_text`: the shaped advances, `x`/`dx`/`text-anchor`/`textLength`), the same
         // numbers `getExtentOfChar` reports.
         if dom.element(n.id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && matches!(&*e.name.local, "text" | "tspan")) {
             let text = crate::svg_text::layout_of(page, &dom, &layout, n.id);
             let (from, to) = text.range(n.id);
-            if let Some(rect) = text.bbox(from, to) {
+            if let Some(mut rect) = text.bbox(from, to) {
+                if opts.clipped {
+                    rect = pyro_dom::svg_geometry::clip_rect_for_bbox(&dom, layout.style(), n.id, rect);
+                }
                 return crate::canvas::svg_rect_value(s, page, rect);
             }
         }
-        crate::canvas::svg_rect_value(s, page, pyro_dom::svg_geometry::bbox_animated(&dom, layout.style(), n.id, &animated))
+        crate::canvas::svg_rect_value(s, page, pyro_dom::svg_geometry::bbox_with_options(&dom, &layout, n.id, &animated, opts))
     });
     // The matrices to the outermost viewport and to the screen (client) space.
     def.method("getCTM", 0, |s, n, _a| {
@@ -5411,7 +5446,7 @@ static FE_COLOR_MATRIX_TYPE: collections::SvgEnum =
 static FE_TRANSFER_TYPE: collections::SvgEnum =
     collections::SvgEnum { attr: "type", keywords: &["identity", "table", "discrete", "linear", "gamma"], initial: 1, slot: 42 };
 static FE_COMPOSITE_OPERATOR: collections::SvgEnum =
-    collections::SvgEnum { attr: "operator", keywords: &["over", "in", "out", "atop", "xor", "arithmetic"], initial: 1, slot: 43 };
+    collections::SvgEnum { attr: "operator", keywords: &["over", "in", "out", "atop", "xor", "arithmetic", "lighter"], initial: 1, slot: 43 };
 static FE_CONVOLVE_EDGE_MODE: collections::SvgEnum =
     collections::SvgEnum { attr: "edgeMode", keywords: &["duplicate", "wrap", "none"], initial: 1, slot: 44 };
 static FE_BLUR_EDGE_MODE: collections::SvgEnum =
@@ -5558,6 +5593,7 @@ simple_class!(SvgFeCompositeElement, "SVGFECompositeElement", SvgElement, |def| 
     def.constant("SVG_FECOMPOSITE_OPERATOR_ATOP", 4.0);
     def.constant("SVG_FECOMPOSITE_OPERATOR_XOR", 5.0);
     def.constant("SVG_FECOMPOSITE_OPERATOR_ARITHMETIC", 6.0);
+    def.constant("SVG_FECOMPOSITE_OPERATOR_LIGHTER", 7.0);
     def.getter("in1", |s, n| Ok(collections::animated_attr::<collections::SvgAnimatedString>(s, n.page(), n.id, &FE_ATTR_100)?.value()));
     def.getter("in2", |s, n| Ok(collections::animated_attr::<collections::SvgAnimatedString>(s, n.page(), n.id, &FE_ATTR_101)?.value()));
     svg_enum!(def, "operator", FE_COMPOSITE_OPERATOR);
@@ -5789,6 +5825,7 @@ simple_class!(SvgAElement, "SVGAElement", SvgGraphicsElement, |def| {
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
+    define_hyperlink_parts::<Self, true>(def);
 });
 
 // ----- document helpers ---------------------------------------------------------------

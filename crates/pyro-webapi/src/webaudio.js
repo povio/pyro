@@ -2086,11 +2086,49 @@
 
 
   // ---- MediaStreamAudioDestinationNode / MediaStreamAudioSourceNode -------------------------------
-  // The destination keeps what reaches it, one block per render quantum, in a bounded queue that its
-  // stream's audio track reads through the track source protocol (media_stream.js `pullAudio`). It is
-  // pulled by the render only while the context runs and its track is live (`stop()` below, called
-  // when the last track using the source has ended, drops it).
+  // The destination keeps its recent render quanta in a monotonic ring buffer so multiple downstream
+  // readers (including cloned tracks and different sample-rate AudioContexts) each read via their
+  // own cursor without stealing samples from one another.
   const MediaStreamC = typeof MediaStream === 'function' ? MediaStream : undefined;
+  function resampleAudioBus(bus, targetLen) {
+    if (!bus || !bus.length || bus[0].length === targetLen) return bus;
+    return bus.map((ch) => {
+      const out = new F32(targetLen);
+      const srcLen = ch.length;
+      if (srcLen === 0) return out;
+      if (srcLen === 1) { out.fill(ch[0]); return out; }
+      const step = (srcLen - 1) / max(1, targetLen - 1);
+      for (let i = 0; i < targetLen; i++) {
+        const at = i * step;
+        const j = floor(at);
+        const f = at - j;
+        out[i] = ch[j] * (1 - f) + ch[min(j + 1, srcLen - 1)] * f;
+      }
+      return out;
+    });
+  }
+  function makeStreamSourceProcess(n, context, track) {
+    const source = streamTrackSource(track);
+    const cursor = typeof source.cursor === 'function' ? source.cursor() : undefined;
+    const dstRate = ctxOf(context).rate;
+    let frac = 0;
+    return () => {
+      if (track.readyState !== 'live' || !track.enabled || typeof source.pullAudio !== 'function') {
+        frac = 0;
+        return silentBus(n.blockSize);
+      }
+      const srcRate = source.sampleRate || dstRate;
+      let need = n.blockSize;
+      if (srcRate !== dstRate) {
+        const exact = n.blockSize * srcRate / dstRate + frac;
+        need = max(1, floor(exact));
+        frac = exact - need;
+      }
+      const data = source.pullAudio(need, cursor);
+      if (!data || !data.length) return silentBus(n.blockSize);
+      return resampleAudioBus(data, n.blockSize);
+    };
+  }
   class MediaStreamAudioDestinationNode extends AudioNode {
     constructor(context, options = {}) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamAudioDestinationNode': 1 argument required, but only 0 present.");
@@ -2100,42 +2138,68 @@
       const n = nodeOf(this);
       applyNodeOptions(this, readNodeOptions(options, 'MediaStreamAudioDestinationNode'));
       const c = ctxOf(context);
-      const queue = [];
+      const chunks = [];
       const maxBlocks = max(8, ceil(c.rate / n.blockSize));
+      let head = 0;
+      let queued = 0;
       n.process = (f0, q) => {
         const bus = input(n, q, f0);
         const out = [];
         for (let ch = 0; ch < n.channelCount; ch++) out.push(new F32(n.blockSize));
         if (bus) mix(bus, out, n.interp);
-        queue.push(out.map(ch => ch.slice()));
-        if (queue.length > maxBlocks) queue.shift();
+        const block = out.map(ch => ch.slice());
+        chunks.push(block);
+        head += block[0].length;
+        queued += block[0].length;
+        while (chunks.length > maxBlocks) {
+          const dropped = chunks.shift();
+          queued -= dropped[0].length;
+        }
         return silentBus(n.blockSize);
       };
+      const defaultCursor = { pos: 0 };
       const source = {
         kind: 'audio', label: 'MediaStreamAudioDestinationNode', tracks: new Set(),
+        sampleRate: c.rate,
         capabilities: () => ({}),
         settings: () => ({ sampleRate: c.rate, channelCount: n.channelCount }),
-        // The next `count` samples of every channel (the destination's quanta are consumed whole; a
-        // short queue pads with silence), or null when nothing was produced since the last read.
-        pullAudio(count) {
-          if (!queue.length) return null;
+        cursor: () => ({ pos: head }),
+        pullAudio(count, cursor = defaultCursor) {
+          if (c.state !== 'running') return null;
+          if (c.catchUp) {
+            const target = c.currentFrames();
+            if (c.rendered <= target) c.catchUp(target, 16, 2 * c.rate);
+            if (head - cursor.pos < count && c.rendered <= target + c.quantum) {
+              c.catchUp(target + c.quantum, 2, 2 * c.rate);
+            }
+          }
+          if (!chunks.length) return null;
+          const oldest = head - queued;
+          if (cursor.pos < oldest) cursor.pos = oldest;
+          const have = min(count, head - cursor.pos);
+          if (have <= 0) return null;
           const channels = n.channelCount;
           const out = [];
-          for (let ch = 0; ch < channels; ch++) out.push(new F32(count));
-          let at = 0;
-          while (at < count && queue.length) {
-            const block = queue[0];
-            const take = min(count - at, block[0].length - (queue.offset || 0));
-            for (let ch = 0; ch < channels; ch++) out[ch].set((block[ch] || block[0]).subarray(queue.offset || 0, (queue.offset || 0) + take), at);
-            at += take;
-            queue.offset = (queue.offset || 0) + take;
-            if (queue.offset >= block[0].length) { queue.shift(); queue.offset = 0; }
+          for (let ch = 0; ch < channels; ch++) out.push(new F32(have));
+          let at = oldest;
+          for (const block of chunks) {
+            const len = block[0].length;
+            const from = max(cursor.pos, at);
+            const to = min(cursor.pos + have, at + len);
+            if (to > from) {
+              for (let ch = 0; ch < channels; ch++) {
+                out[ch].set((block[ch] || block[0]).subarray(from - at, to - at), from - cursor.pos);
+              }
+            }
+            at += len;
           }
+          cursor.pos += have;
           return out;
         },
         stop() {
           if (c.pulled) c.pulled.delete(n);
-          queue.length = 0;
+          chunks.length = 0;
+          queued = 0;
           if (c.syncPump) c.syncPump();
         },
       };
@@ -2167,13 +2231,7 @@
       const n = nodeOf(this);
       n.stream = stream;
       applyNodeOptions(this, readNodeOptions(options, 'MediaStreamAudioSourceNode'));
-      const source = streamTrackSource(track);
-      n.process = () => {
-        // A track that ended or is disabled outputs silence.
-        if (track.readyState !== 'live' || !track.enabled || typeof source.pullAudio !== 'function') return silentBus(n.blockSize);
-        const data = source.pullAudio(n.blockSize);
-        return data && data.length ? data : silentBus(n.blockSize);
-      };
+      n.process = makeStreamSourceProcess(n, context, track);
     }
     get mediaStream() { return nodeOf(this).stream; }
   }
@@ -2195,12 +2253,7 @@
       super(secret, context, { numberOfInputs: 0, channelCount: 2, mode: 'max' });
       const n = nodeOf(this);
       applyNodeOptions(this, readNodeOptions(options, 'MediaStreamTrackAudioSourceNode'));
-      const source = streamTrackSource(track);
-      n.process = () => {
-        if (track.readyState !== 'live' || !track.enabled || typeof source.pullAudio !== 'function') return silentBus(n.blockSize);
-        const data = source.pullAudio(n.blockSize);
-        return data && data.length ? data : silentBus(n.blockSize);
-      };
+      n.process = makeStreamSourceProcess(n, context, track);
     }
   }
   webidl(MediaStreamTrackAudioSourceNode, 'MediaStreamTrackAudioSourceNode');

@@ -412,9 +412,8 @@ enum Source {
 /// SVG natural size from numeric (px or unitless) root width/height.
 /// An SVG image's natural dimensions as `naturalWidth`/`naturalHeight` report them (CSS Images 3
 /// "natural dimensions", with HTML's density correction of the image's own dimensions): a missing
-/// one comes from the other through the `viewBox` ratio, or is the default object size's (300 x
-/// 150); without either, the ratio fitted into the default object size, or that size.
-fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
+/// Parse an SVG image's intrinsic `(width, height, viewBox aspect ratio)` parts.
+fn svg_intrinsic_parts(body: &[u8]) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
     let text = std::str::from_utf8(body.get(..body.len().min(4096))?).ok()?;
     let start = text.find("<svg")?;
     let tag = &text[start..start + text[start..].find('>')?];
@@ -424,14 +423,26 @@ fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
         let rest = &tag[i + 1..];
         Some(rest[..rest.find(quote)?].trim().to_owned())
     };
-    // An absolute length (px or unitless); percentages and negative values are none.
     let length = |name: &str| raw(name)?.trim_end_matches("px").parse::<f64>().ok().filter(|v| *v >= 0.0);
-    let ratio = raw("viewBox").and_then(|v| {
+    let vb_ratio = raw("viewBox").and_then(|v| {
         let n: Vec<f64> = v.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
         (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| n[2] / n[3])
     });
-    let d = if density > 0.0 { density } else { 1.0 };
     let (width, height) = (length("width"), length("height"));
+    let ratio = match (width, height, vb_ratio) {
+        (Some(w), Some(h), _) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => vb_ratio,
+    };
+    Some((width, height, ratio))
+}
+
+/// Reported natural size (CSS Images 3) of an SVG image: its own width and height when specified;
+/// one comes from the other through the `viewBox` ratio, or is the default object size's (300 x
+/// 150); without either, the ratio fitted into the default object size, or that size.
+fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
+    let (width, height, vb_ratio) = svg_intrinsic_parts(body)?;
+    let ratio = vb_ratio;
+    let d = if density > 0.0 { density } else { 1.0 };
     let intrinsic = width.is_some() || height.is_some();
     Some((match (width, height, ratio) {
         (Some(w), Some(h), _) => (w / d, h / d),
@@ -1971,13 +1982,17 @@ impl Browser {
             bindings.set_svg_image_broken(node, (!decoded).then_some(url.as_str()));
             if let Some(r) = result.as_ref().ok().filter(|r| (200..300).contains(&r.status) && r.body.len() <= MAX_IMAGE_BYTES) {
                 let raster_dims = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
-                let natural = raster_dims.or_else(|| {
-                    (r.mime == "image/svg+xml" || r.body.trim_ascii_start().starts_with(b"<svg"))
-                        .then(|| svg_size(&r.body))
-                        .flatten()
-                });
-                if natural.is_some() {
-                    bindings.dom.borrow_mut().set_natural_size(node, natural);
+                let is_svg = r.mime == "image/svg+xml" || r.body.trim_ascii_start().starts_with(b"<svg");
+                let natural = raster_dims.or_else(|| is_svg.then(|| svg_size(&r.body)).flatten());
+                let svg_parts = (raster_dims.is_none() && is_svg).then(|| svg_intrinsic_parts(&r.body)).flatten();
+                if natural.is_some() || svg_parts.is_some() {
+                    let mut dom = bindings.dom.borrow_mut();
+                    if natural.is_some() {
+                        dom.set_natural_size(node, natural);
+                    }
+                    if svg_parts.is_some() {
+                        dom.set_svg_intrinsic_size(node, svg_parts);
+                    }
                 }
                 if let Some((w, h)) = raster_dims {
                     let clean = cors != 0 || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url));
