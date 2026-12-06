@@ -204,12 +204,14 @@
   const KEMS = cat(MLKEM, ['MLKEM768-P256', 'MLKEM768-X25519', 'MLKEM1024-P384']);
   const isKem = (name) => has(KEMS, name);
   const isAkp = (name) => isKem(name) || isMlDsa(name);
-  const ASYMMETRIC = cat(RSA, ['ECDSA', 'ECDH', 'Ed25519', 'X25519'], MLDSA, KEMS);
+  const ASYMMETRIC = cat(RSA, ['ECDSA', 'ECDH', 'Ed25519', 'Ed448', 'X25519', 'X448'], MLDSA, KEMS);
   const SHA = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
+    const ARGON2 = ['Argon2d', 'Argon2i', 'Argon2id'];
+  const isArgon2 = (name) => has(ARGON2, name);
   const KMAC = ['KMAC128', 'KMAC256'];
   const isKmac = (name) => name === 'KMAC128' || name === 'KMAC256';
   // Algorithms whose secret keys use "raw-secret" (not "raw") as their raw format.
-  const rawSecretOnly = (name) => name === CHACHA || name === 'AES-OCB' || isKmac(name);
+  const rawSecretOnly = (name) => name === CHACHA || name === 'AES-OCB' || isKmac(name) || isArgon2(name);
   // The Keccak digests of the Modern Algorithms spec; their parameters are dictionaries.
   const XOF = { 'SHA3-256': '', 'SHA3-384': '', 'SHA3-512': '', cSHAKE128: 'CShakeParams', cSHAKE256: 'CShakeParams',
     TurboSHAKE128: 'TurboShakeParams', TurboSHAKE256: 'TurboShakeParams', KT128: 'KangarooTwelveParams', KT256: 'KangarooTwelveParams' };
@@ -219,7 +221,7 @@
     return out;
   };
   const cipher = { [CHACHA]: 'AeadParams', 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams', 'AES-OCB': 'AeadParams' };
-  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', ...map(MLDSA, 'ContextParams'), HMAC: '', ...map(KMAC, 'KmacParams') };
+  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', Ed448: 'Ed448Params', ...map(MLDSA, 'ContextParams'), HMAC: '', ...map(KMAC, 'KmacParams') };
   const REGISTRY = {
     encrypt: cipher,
     decrypt: cipher,
@@ -227,20 +229,20 @@
     verify: signer,
     digest: { ...map(SHA, ''), ...XOF },
     generateKey: {
-      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '', ...map(MLDSA, ''), ...map(KEMS, ''),
+      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', Ed448: '', X25519: '', X448: '', ...map(MLDSA, ''), ...map(KEMS, ''),
       [CHACHA]: '', ...map(AES, 'AesKeyGenParams'), HMAC: 'HmacKeyGenParams', ...map(KMAC, 'KmacKeyGenParams'),
     },
-    deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
+    deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', X448: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params', ...map(ARGON2, 'Argon2Params') },
     importKey: {
-      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '', ...map(MLDSA, ''), ...map(KEMS, ''),
-      [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(KMAC, 'KmacImportParams'),
+      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', Ed448: '', X25519: '', X448: '', ...map(MLDSA, ''), ...map(KEMS, ''),
+      [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(KMAC, 'KmacImportParams'), ...map(ARGON2, ''),
     },
     exportKey: map(cat(ASYMMETRIC, AES, [CHACHA, 'HMAC'], KMAC), ''),
     wrapKey: { 'AES-KW': '' },
     unwrapKey: { 'AES-KW': '' },
     encapsulate: map(KEMS, ''),
     decapsulate: map(KEMS, ''),
-    'get key length': { [CHACHA]: '', ...map(AES, 'AesDerivedKeyParams'), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '' },
+    'get key length': { [CHACHA]: '', ...map(AES, 'AesDerivedKeyParams'), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(ARGON2, '') },
   };
   const BS = 1, BS_OPT = 2, HASH = 3, ULONG = 4, ULONG_OPT = 5, USHORT = 6, OCTET = 7, OCTET_OPT = 8, STRING = 9, BIGINT = 10, KEY = 11;
   // Members of each dictionary, inherited ones first, then in lexicographic order.
@@ -269,7 +271,12 @@
     KmacKeyGenParams: [['length', ULONG_OPT]],
     KmacImportParams: [['length', ULONG_OPT]],
     KmacParams: [['customization', BS_OPT], ['outputLength', ULONG]],
+    Argon2Params: [
+      ['associatedData', BS_OPT], ['memory', ULONG], ['nonce', BS], ['parallelism', ULONG],
+      ['passes', ULONG], ['secretValue', BS_OPT], ['version', OCTET_OPT],
+    ],
     ContextParams: [['context', BS_OPT]],
+    Ed448Params: [['context', BS_OPT]],
   };
   const algorithmName = (alg) => {
     if (!isObject(alg)) throw new TypeErrorC('Algorithm: the provided value is not an object');
@@ -422,7 +429,7 @@
 
   const asymKind = (name) => {
     if (name === 'ECDSA' || name === 'ECDH') return 'EC';
-    if (name === 'Ed25519' || name === 'X25519') return name;
+    if (name === 'Ed25519' || name === 'Ed448' || name === 'X25519' || name === 'X448') return name;
     if (isMlDsa(name)) return 'ML-DSA';
     if (isKem(name)) return 'KEM';
     return 'RSA';
@@ -436,7 +443,7 @@
   const pairUsages = (name) => {
     if (isKem(name)) return KEM_KEY;
     if (name === 'RSA-OAEP') return CRYPT_KEY;
-    if (name === 'ECDH' || name === 'X25519') return DERIVE_KEY;
+    if (name === 'ECDH' || name === 'X25519' || name === 'X448') return DERIVE_KEY;
     return SIGN_KEY;
   };
   const SECRET_USAGES = {
@@ -451,6 +458,9 @@
     KMAC256: ['sign', 'verify'],
     HKDF: ['deriveKey', 'deriveBits'],
     PBKDF2: ['deriveKey', 'deriveBits'],
+    Argon2d: ['deriveKey', 'deriveBits'],
+    Argon2i: ['deriveKey', 'deriveBits'],
+    Argon2id: ['deriveKey', 'deriveBits'],
   };
   const CURVES = ['P-256', 'P-384', 'P-521'];
   const hmacBlockBits = (hash) => (hash === 'SHA-384' || hash === 'SHA-512' ? 1024 : 512);
@@ -476,8 +486,9 @@
   function importSecret(format, keyData, normalized, extractable, usages) {
     const name = normalized.name;
     if ((name === 'HKDF' || name === 'PBKDF2') && format !== 'raw') throw notSupported(`${name} keys can only be imported as 'raw'`);
+    if (isArgon2(name) && format !== 'raw-secret') throw notSupported(`${name} keys can only be imported as 'raw-secret'`);
     checkUsages(usages, SECRET_USAGES[name]);
-    if (name === 'HKDF' || name === 'PBKDF2') {
+    if (name === 'HKDF' || name === 'PBKDF2' || isArgon2(name)) {
       if (extractable) throw syntax(`${name} keys cannot be extractable`);
       return makeKey('secret', false, { name }, usages, secretInput(keyData));
     }
@@ -562,8 +573,8 @@
     }
     if (jwk.kty !== 'OKP') throw data("The JWK 'kty' member must be 'OKP'");
     if (jwk.crv !== name) throw data(`The JWK 'crv' member must be '${name}'`);
-    if (name === 'Ed25519' && jwk.alg !== undefined && jwk.alg !== 'Ed25519' && jwk.alg !== 'EdDSA') throw data("The JWK 'alg' member must be 'Ed25519' or 'EdDSA'");
-    jwkCommon(jwk, usages, extractable, name === 'Ed25519' ? 'sig' : 'enc');
+    if ((name === 'Ed25519' || name === 'Ed448') && jwk.alg !== undefined && jwk.alg !== name && jwk.alg !== 'EdDSA') throw data(`The JWK 'alg' member must be '${name}' or 'EdDSA'`);
+    jwkCommon(jwk, usages, extractable, (name === 'Ed25519' || name === 'Ed448') ? 'sig' : 'enc');
     return [jwk.d, jwk.x];
   }
 
@@ -594,7 +605,7 @@
   }
 
   // A CryptoKey's algorithm name, and the byte length of an AKP (ML-KEM, hybrid KEM, ML-DSA) key's material.
-  const KNOWN_KEYS = cat(ASYMMETRIC, AES, [CHACHA, 'HMAC', 'HKDF', 'PBKDF2'], KMAC);
+  const KNOWN_KEYS = cat(ASYMMETRIC, AES, [CHACHA, 'HMAC', 'HKDF', 'PBKDF2'], KMAC, ARGON2);
   const AKP_MATERIAL = {
     'ML-DSA-44': { private: [32], public: [1312] }, 'ML-DSA-65': { private: [32], public: [1952] },
     'ML-DSA-87': { private: [32], public: [2592] },
@@ -657,7 +668,7 @@
 
   function exportKeyStep(format, k) {
     const name = k.alg.name;
-    if (name === 'HKDF' || name === 'PBKDF2') throw notSupported(`${name} keys cannot be exported`);
+    if (name === 'HKDF' || name === 'PBKDF2' || isArgon2(name)) throw notSupported(`${name} keys cannot be exported`);
     if (!k.extractable) throw access('The key is not extractable');
     format = resolveKeyFormat(format, name);
     if (k.type === 'secret') {
@@ -691,7 +702,7 @@
       }
       return assign(jwk, { e: out[1], ext: k.extractable, key_ops: ops, kty: 'RSA', n: out[0] });
     }
-    const jwk = name === 'Ed25519' ? { alg: 'Ed25519', crv: name } : { crv: name };
+    const jwk = (name === 'Ed25519' || name === 'Ed448') ? { alg: name, crv: name } : { crv: name };
     if (k.type === 'private') jwk.d = out[0];
     return assign(jwk, { ext: k.extractable, key_ops: ops, kty: 'OKP', x: out[k.type === 'private' ? 1 : 0] });
   }
@@ -845,6 +856,14 @@
 
   const digestBytes = {'SHA-1': 20, 'SHA-256': 32, 'SHA-384': 48, 'SHA-512': 64};
   function validateKdf(n, length) {
+    if (isArgon2(n.name)) {
+      if (length === null || length % 8 !== 0 || length < 32) throw operation('The Argon2 length must be a multiple of 8 and at least 32 bits');
+      if (n.passes === 0) throw operation('The Argon2 passes must not be zero');
+      if (n.parallelism === 0 || n.parallelism > 0xffffff) throw operation('The Argon2 parallelism is out of range');
+      if (n.memory < 8 * n.parallelism) throw operation('The Argon2 memory must be at least 8 * parallelism');
+      if (n.version !== undefined && n.version !== 0x13) throw operation('Unsupported Argon2 version');
+      return;
+    }
     if (length === null || length % 8 !== 0) throw operation('The length must be a multiple of 8');
     if (n.name === 'HKDF' && length / 8 > 255 * digestBytes[n.hash.name]) throw operation('The HKDF length is too large for the hash');
     if (n.name === 'PBKDF2' && n.iterations === 0) throw operation('The PBKDF2 iterations must not be zero');
@@ -852,10 +871,12 @@
   // The bits of a derivation: an ArrayBuffer, or with `keep` (deriveKey) native key material.
   function deriveBitsStep(normalized, k, length, keep) {
     const name = normalized.name;
-    if (name === 'HKDF' || name === 'PBKDF2') {
+    if (name === 'HKDF' || name === 'PBKDF2' || isArgon2(name)) {
       validateKdf(normalized, length);
       if (name === 'HKDF') return N.hkdf(normalized.hash.name, k.material, normalized.salt, normalized.info, length / 8, keep);
-      return N.pbkdf2(normalized.hash.name, k.material, normalized.salt, normalized.iterations, length / 8, keep);
+      if (name === 'PBKDF2') return N.pbkdf2(normalized.hash.name, k.material, normalized.salt, normalized.iterations, length / 8, keep);
+      return N.argon2(name, k.material, normalized.nonce, normalized.parallelism, normalized.memory, normalized.passes,
+        normalized.version === undefined ? 0x13 : normalized.version, normalized.secretValue || NONE, normalized.associatedData || NONE, length / 8, keep);
     }
     const peer = slotsOf(normalized.public);
     if (peer.type !== 'public') throw access('The public member must be a public key');
@@ -868,7 +889,7 @@
   function keyLength(normalized) {
     const name = normalized.name;
     if (name === CHACHA) return 256;
-    if (name === 'HKDF' || name === 'PBKDF2') return null;
+    if (name === 'HKDF' || name === 'PBKDF2' || isArgon2(name)) return null;
     if (name === 'HMAC') {
       if (normalized.length === undefined) return hmacBlockBits(normalized.hash.name);
       if (normalized.length === 0) throw new TypeErrorC('The HMAC length must not be zero');
@@ -913,11 +934,11 @@
       if ((name === 'HMAC' || isKmac(name)) && n.length === 0) return false;
     }
     if (op === 'deriveBits') {
-      if (name === 'HKDF' || name === 'PBKDF2') validateKdf(n, length);
+      if (name === 'HKDF' || name === 'PBKDF2' || isArgon2(name)) validateKdf(n, length);
       else {
         const peer = slotsOf(n.public);
         if (peer.type !== 'public' || peer.alg.name !== name) return false;
-        const bits = name === 'X25519' ? 256 : {'P-256': 256, 'P-384': 384, 'P-521': 528}[peer.alg.namedCurve];
+        const bits = name === 'X25519' ? 256 : name === 'X448' ? 448 : {'P-256': 256, 'P-384': 384, 'P-521': 528}[peer.alg.namedCurve];
         return length === null || length <= bits;
       }
     }
