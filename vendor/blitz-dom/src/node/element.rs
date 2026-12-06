@@ -52,6 +52,13 @@ pub type SampledBlocks = (
     Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
 );
 
+/// pyro: laid-out text of a native drop-down `<select>`'s selected option label
+/// (`layout/mod.rs`), painted by `blitz-paint`.
+pub struct SelectLabelLayout {
+    pub text: String,
+    pub layout: parley::Layout<TextBrush>,
+}
+
 /// pyro: what a MathML radical (`msqrt`, `mroot`) paints beside its content, as its last layout
 /// placed it (`layout::math::radical`; drawn by blitz-paint). Lengths are CSS px; the horizontal
 /// ones from the content box's start edge (its end edge when `rtl`), the vertical ones from the
@@ -192,6 +199,10 @@ pub struct ElementData {
 
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
+
+    /// pyro: laid-out text of a native drop-down `<select>`'s selected option label
+    /// (`layout/mod.rs`), painted by `blitz-paint`.
+    pub select_label_layout: Option<Box<SelectLabelLayout>>,
 
     /// Data associated with display: list-item. Note that this display mode
     /// does not exclude inline_layout_data
@@ -610,6 +621,7 @@ impl Clone for ElementData {
             interest_button: None,
             picker: None,
             select_label: None,
+            select_label_layout: None,
             checkmark: None,
             slider_track: None,
             slider_fill: None,
@@ -769,6 +781,7 @@ impl ElementData {
             interest_button: None,
             picker: None,
             select_label: None,
+            select_label_layout: None,
             checkmark: None,
             slider_track: None,
             slider_fill: None,

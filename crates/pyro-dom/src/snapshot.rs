@@ -958,6 +958,19 @@ impl Dom {
                             });
                         }
                     }
+                    if html
+                        && local == "select"
+                        && selected_options
+                            .entry(n)
+                            .or_insert_with(|| self.selected_options_idx(n).into_iter().collect())
+                            .is_empty()
+                    {
+                        attrs.push(RAttr {
+                            name: Cow::Owned(QualName::new(None, STATE_NS.into(), "no-selection".into())),
+                            value: Cow::Borrowed(""),
+                            valueless: true,
+                        });
+                    }
                     if html && local == "option" && self.option_selected_cached(n, &mut selected_options) {
                         attrs.push(RAttr { name: plain("selected"), value: Cow::Borrowed(""), valueless: true });
                     }

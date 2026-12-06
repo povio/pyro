@@ -1141,6 +1141,9 @@ fn collect_layout_children_with_wrap(
     }) || (is_base_select_dropdown(&doc.nodes[container_node_id])
         && doc.nodes[container_node_id].picker().is_some());
     if listbox_select {
+        if let Some(el) = doc.nodes[container_node_id].element_data_mut() {
+            el.select_label_layout = None;
+        }
         doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
             if id != container_node_id {
                 doc.nodes[id].insert_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
@@ -1149,6 +1152,9 @@ fn collect_layout_children_with_wrap(
     }
 
     if is_base_select_dropdown(&doc.nodes[container_node_id]) && doc.nodes[container_node_id].picker().is_none() {
+        if let Some(el) = doc.nodes[container_node_id].element_data_mut() {
+            el.select_label_layout = None;
+        }
         // pyro: a closed `base-select` drop-down lays out its button box through the normal
         // CSS display path below (`Flex`/`Grid`/`Flow`), using only its invoker button
         // (or `select_label`) and `::picker-icon` / `::before` / `::after`. Clear construction

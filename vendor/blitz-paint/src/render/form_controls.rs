@@ -26,6 +26,7 @@ impl ElementCx<'_, '_> {
             return;
         }
         if self.node.local_name() == "select" {
+            self.draw_select_text(scene);
             self.draw_select_arrow(scene);
             return;
         }
@@ -175,6 +176,156 @@ fn draw_radio_button(
 }
 
 impl ElementCx<'_, '_> {
+    /// pyro: paints the selected option's label text inside a native drop-down `<select>`
+    /// (laid out by `blitz-dom` in `ElementData::select_label_layout`), clipped away from the
+    /// drop-down arrow when native appearance draws one, and vertically centred to match the
+    /// baseline `layout/mod.rs` reports.
+    fn draw_select_text(&self, scene: &mut impl PaintScene) {
+        let Some(label) = self.element.select_label_layout.as_deref() else {
+            return;
+        };
+        if blitz_dom::select_is_listbox(self.element)
+            || matches!(
+                *self.style.get_box().get_appearance(),
+                style::computed_values::appearance::T::BaseSelect
+                    | style::computed_values::appearance::T::Base
+            )
+        {
+            return;
+        }
+        let s = self.scale;
+        let has_arrow = !self.native_appearance_none();
+        let content = self.frame.content_box;
+        let padding = self.frame.padding_box;
+        let wm = self.style.writing_mode;
+        let options = crate::text::TextPaintOptions {
+            scale: s,
+            brush_override: None,
+            shadows: true,
+        };
+
+        if wm.is_vertical() {
+            let end_is_top = !wm.is_inline_tb();
+            let y0 = if has_arrow {
+                content.y0.max(padding.y0 + if end_is_top { 17.0 * s } else { 4.0 * s })
+            } else {
+                content.y0
+            };
+            let y1 = if has_arrow {
+                content.y1.min(padding.y1 - if end_is_top { 4.0 * s } else { 17.0 * s })
+            } else {
+                content.y1
+            };
+            let x0 = content.x0;
+            let x1 = content.x1;
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            let clip = kurbo::Rect::new(x0, y0, x1, y1);
+            scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
+            let block_offset = (((x1 - x0) / s - label.layout.height() as f64 / s) / 2.0).floor().max(0.0) * s;
+            let sideways_lr = self
+                .node
+                .layout_data()
+                .writing_mode
+                .contains(style::logical_geometry::WritingMode::WRITING_MODE_SIDEWAYS_LR);
+            let block_lr = wm.is_vertical_lr();
+            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            for line in label.layout.lines() {
+                let base = if sideways_lr {
+                    Affine::new([0.0, -1.0, 1.0, 0.0, x0 + block_offset, y1])
+                } else if block_lr {
+                    let flip = (line.metrics().block_min_coord + line.metrics().block_max_coord) as f64;
+                    Affine::new([0.0, 1.0, -1.0, 0.0, x0 + block_offset + flip, y0])
+                } else {
+                    Affine::new([0.0, 1.0, -1.0, 0.0, x1 - block_offset, y0])
+                };
+                crate::text::stroke_text(
+                    scene,
+                    std::iter::once(line.clone()),
+                    self.context.dom,
+                    self.transform * base,
+                    options,
+                    self.node.id,
+                    Some(&label.text),
+                    &mut draw_text_context,
+                    None,
+                    None,
+                );
+            }
+            scene.pop_layer();
+            return;
+        }
+
+        let rtl = !wm.is_bidi_ltr();
+        let x0 = if has_arrow {
+            content.x0.max(padding.x0 + if rtl { 17.0 * s } else { 4.0 * s })
+        } else {
+            content.x0
+        };
+        let x1 = if has_arrow {
+            content.x1.min(padding.x1 - if rtl { 4.0 * s } else { 17.0 * s })
+        } else {
+            content.x1
+        };
+        let y0 = content.y0;
+        let y1 = content.y1;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        use style::computed_values::text_align::T as TextAlign;
+        let avail_w = x1 - x0;
+        let text_w = label.layout.width() as f64;
+        let tx = match self.style.clone_text_align() {
+            TextAlign::Left | TextAlign::MozLeft => x0,
+            TextAlign::Right | TextAlign::MozRight => x1 - text_w,
+            TextAlign::Center | TextAlign::MozCenter => x0 + ((avail_w - text_w) / 2.0).max(0.0),
+            TextAlign::End => {
+                if rtl {
+                    x0
+                } else {
+                    x1 - text_w
+                }
+            }
+            _ => {
+                if rtl {
+                    x1 - text_w
+                } else {
+                    x0
+                }
+            }
+        };
+        let line_h = label
+            .layout
+            .lines()
+            .next()
+            .map_or(label.layout.height(), |l| l.metrics().line_height) as f64;
+        let content_h = y1 - y0;
+        let ty = if content_h >= line_h {
+            y0 + ((content_h / s - line_h / s) / 2.0).floor() * s
+        } else {
+            y0 + (content_h - line_h) / 2.0
+        };
+
+        let clip = kurbo::Rect::new(x0, y0, x1, y1);
+        scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
+        let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+        crate::text::stroke_text(
+            scene,
+            label.layout.lines(),
+            self.context.dom,
+            self.transform * Affine::translate((tx, ty)),
+            options,
+            self.node.id,
+            Some(&label.text),
+            &mut draw_text_context,
+            None,
+            None,
+        );
+        scene.pop_layer();
+    }
+
     /// pyro: the drop-down arrow of a native drop-down `<select>` (a menu list; a list box,
     /// `multiple` or `size` above 1, has none), a chevron in the room its intrinsic size keeps for it
     /// at the inline end (`layout/mod.rs`), centred in the block axis. `appearance: none` has none
