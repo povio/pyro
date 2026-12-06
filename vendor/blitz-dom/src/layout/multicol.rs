@@ -6116,6 +6116,16 @@ impl BaseDocument {
                 }
             }
             let single_col = columns.len() == 1;
+            let is_aligned_col = !flex_style.get_position().height.is_auto()
+                && matches!(
+                    flex_style.get_position().justify_content.primary(),
+                    style::values::specified::align::AlignFlags::SPACE_BETWEEN
+                        | style::values::specified::align::AlignFlags::SPACE_AROUND
+                        | style::values::specified::align::AlignFlags::SPACE_EVENLY
+                        | style::values::specified::align::AlignFlags::CENTER
+                        | style::values::specified::align::AlignFlags::END
+                        | style::values::specified::align::AlignFlags::FLEX_END
+                );
             if !single_col {
                 let prev_parallel = found.parallel;
                 let prev_parallel_lanes = found.parallel_lanes;
@@ -6149,16 +6159,21 @@ impl BaseDocument {
                         if let Some((_, _, prev_bottom, _, _, prev_margin_bottom)) = prev {
                             let gap_start = prev_bottom + prev_margin_bottom.max(0.0);
                             let gap_end = it.top - it.margin_top.max(0.0);
-                            if gap_end > gap_start + EPSILON
-                                && items
+                            if gap_end > gap_start + EPSILON {
+                                if items
                                     .iter()
                                     .any(|other| other.top < gap_end - EPSILON && other.bottom > gap_start + EPSILON)
-                            {
-                                found.parallel_lane_gaps.push((
-                                    col[pos..].iter().map(|&i| items[i].id).collect(),
-                                    gap_start,
-                                    gap_end,
-                                ));
+                                {
+                                    found.parallel_lane_gaps.push((
+                                        col[pos..].iter().map(|&i| items[i].id).collect(),
+                                        gap_start,
+                                        gap_end,
+                                    ));
+                                } else if is_aligned_col {
+                                    found.alignment_gaps.push((gap_start, gap_end));
+                                } else {
+                                    found.interior_gaps.push((gap_start, gap_end));
+                                }
                             }
                         }
                         if let Some(style) = self.nodes[it.id].primary_styles()
@@ -6267,16 +6282,6 @@ impl BaseDocument {
                         // Only suppress the flex row-gap, never flex item margins or alignment space (CSS Flexbox 1 § 12).
                         let gap_start = prev_bottom + prev_margin_bottom.max(0.0);
                         let gap_end = it.top - it.margin_top.max(0.0);
-                        let is_aligned_col = !flex_style.get_position().height.is_auto()
-                            && matches!(
-                                flex_style.get_position().justify_content.primary(),
-                                style::values::specified::align::AlignFlags::SPACE_BETWEEN
-                                    | style::values::specified::align::AlignFlags::SPACE_AROUND
-                                    | style::values::specified::align::AlignFlags::SPACE_EVENLY
-                                    | style::values::specified::align::AlignFlags::CENTER
-                                    | style::values::specified::align::AlignFlags::END
-                                    | style::values::specified::align::AlignFlags::FLEX_END
-                            );
                         if gap_end > gap_start + EPSILON
                             && (single_col
                                 || !items
