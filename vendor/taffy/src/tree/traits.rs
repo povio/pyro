@@ -320,6 +320,14 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     fn oof_is_viewport(&self, _container: NodeId) -> bool {
         false
     }
+    /// Whether the viewport (when `container` is the viewport) is scrollable on each axis.
+    fn oof_viewport_scrollable(&self, _container: NodeId) -> crate::Point<bool> {
+        crate::Point { x: false, y: false }
+    }
+    /// The scroll offset of `container` in its own layout axes.
+    fn oof_container_scroll(&self, _container: NodeId) -> crate::Point<f32> {
+        crate::Point::ZERO
+    }
 
     /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.
     ///

@@ -1447,6 +1447,43 @@ impl Stylist {
         )
     }
 
+    /// pyro: [`Self::lazily_compute_pseudo_element_style`] with web-animation declarations
+    /// cascaded at animation priority on top of the pseudo-element's rules.
+    pub fn lazily_compute_pseudo_element_style_with_animations<E>(
+        &self,
+        guards: &StylesheetGuards,
+        element: E,
+        pseudo: &PseudoElement,
+        rule_inclusion: RuleInclusion,
+        originating_element_style: &ComputedValues,
+        is_probe: bool,
+        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
+        animations: Option<Arc<Locked<PropertyDeclarationBlock>>>,
+    ) -> Option<Arc<ComputedValues>>
+    where
+        E: TElement,
+    {
+        let cascade_inputs = self.lazy_pseudo_rules_with_animations(
+            guards,
+            element,
+            originating_element_style,
+            pseudo,
+            is_probe,
+            rule_inclusion,
+            matching_fn,
+            false,
+            animations,
+        )?;
+
+        Some(self.compute_pseudo_element_style_with_inputs(
+            cascade_inputs,
+            pseudo,
+            guards,
+            Some(originating_element_style),
+            Some(element),
+        ))
+    }
+
     /// pyro: [`Self::lazily_compute_pseudo_element_style`] for a pseudo-element of a pseudo-element tree
     /// (`::view-transition-group(x)`...) that `only_child` says is its parent's only child (what
     /// `:only-child` after the pseudo-element matches).
@@ -1760,6 +1797,34 @@ impl Stylist {
     where
         E: TElement,
     {
+        self.lazy_pseudo_rules_with_animations(
+            guards,
+            element,
+            originating_element_style,
+            pseudo,
+            is_probe,
+            rule_inclusion,
+            matching_fn,
+            only_child,
+            None,
+        )
+    }
+
+    fn lazy_pseudo_rules_with_animations<E>(
+        &self,
+        guards: &StylesheetGuards,
+        element: E,
+        originating_element_style: &ComputedValues,
+        pseudo: &PseudoElement,
+        is_probe: bool,
+        rule_inclusion: RuleInclusion,
+        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
+        only_child: bool,
+        animations: Option<Arc<Locked<PropertyDeclarationBlock>>>,
+    ) -> Option<CascadeInputs>
+    where
+        E: TElement,
+    {
         debug_assert!(pseudo.is_lazy() || matches!(pseudo, PseudoElement::Selection));
 
         let mut selector_caches = SelectorCaches::default();
@@ -1771,7 +1836,10 @@ impl Stylist {
             NeedsSelectorFlags::Yes
         };
 
-        let animation_declarations = AnimationDeclarations::default();
+        let animation_declarations = AnimationDeclarations {
+            animations,
+            transitions: None,
+        };
         let mut declarations = ApplicableDeclarationList::new();
         let mut matching_context = MatchingContext::<'_, E::Impl>::new(
             MatchingMode::ForStatelessPseudoElement,

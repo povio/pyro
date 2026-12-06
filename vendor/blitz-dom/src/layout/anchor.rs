@@ -535,6 +535,7 @@ impl BaseDocument {
         let mut cursor = id;
         let mut point = taffy::Point::ZERO;
         let mut extent = self.anchor_physical_size(anchor);
+        let mut fragment_rects: Option<Vec<taffy::Rect<f32>>> = None;
         if anchor.is_split_inline() {
             let parent = anchor.layout_parent.get()?;
             let parent_node = &self.nodes[parent];
@@ -576,7 +577,8 @@ impl BaseDocument {
             let inline_root = anchor.inline_root_ancestor()?;
             let root_phys = self.anchor_physical_size(inline_root);
             if let Some(fragments) = anchor.inline_anchor_fragment_boxes(root_phys) {
-                let Some(rect) = fragments.reduce(|a, b| taffy::Rect {
+                let collected: Vec<taffy::Rect<f32>> = fragments.collect();
+                let Some(rect) = collected.iter().copied().reduce(|a, b| taffy::Rect {
                     left: a.left.min(b.left),
                     right: a.right.max(b.right),
                     top: a.top.min(b.top),
@@ -584,6 +586,9 @@ impl BaseDocument {
                 }) else {
                     return None;
                 };
+                if collected.len() > 1 {
+                    fragment_rects = Some(collected);
+                }
                 point = taffy::Point { x: rect.left, y: rect.top };
                 extent = taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top };
                 cursor = inline_root.id;
@@ -653,34 +658,65 @@ impl BaseDocument {
             strip.x += layout.location.x;
             strip.y += layout.location.y;
             if let Some(columns) = self.nodes[parent].column_fragments() {
-                let bottom = strip.y + extent.height;
-                let pieces = columns.hoisted_columns(strip.y, bottom).filter_map(|fragment| {
-                    let start = strip.y.max(fragment.start);
-                    let end = bottom.min(fragment.end);
-                    let frag_h = (end - start).max(0.0);
-                    let frag_matrix = if let Some(acc) = own_anchor_transform
-                        && (start > strip.y + 0.01 || end < bottom - 0.01)
-                        && let Some(style) = self.nodes[id].primary_styles()
-                        && let Some(t) = crate::stylo_to_kurbo::resolve_2d_transform_for_size(style.get_box(), extent.width, frag_h)
-                    {
-                        let shift = (start - strip.y) as f64;
-                        let moved = kurbo::Affine::translate((acc.x as f64, acc.y as f64 + shift))
-                            * t
-                            * kurbo::Affine::translate((0.0, -shift));
-                        let [a, b, c, d, e, f] = moved.as_coeffs();
-                        Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e, f, 0., 1.)
-                    } else {
-                        matrix
-                    };
-                    let rect = projected_bounds(&frag_matrix, taffy::Point { x: point.x, y: point.y + (start - strip.y) }, taffy::Size { width: extent.width, height: frag_h })?;
-                    Some(taffy::Rect { left: rect.left + fragment.offset.x, right: rect.right + fragment.offset.x, top: rect.top + fragment.offset.y, bottom: rect.bottom + fragment.offset.y })
-                });
-                if let Some(rect) = pieces.reduce(|a, b| taffy::Rect {
-                    left: a.left.min(b.left),
-                    right: a.right.max(b.right),
-                    top: a.top.min(b.top),
-                    bottom: a.bottom.max(b.bottom),
-                }) {
+                let union = if let Some(frags) = fragment_rects.take() {
+                    frags
+                        .into_iter()
+                        .flat_map(|frag| {
+                            let frag_top = strip.y + (frag.top - point.y);
+                            let frag_bottom = strip.y + (frag.bottom - point.y);
+                            columns.hoisted_columns(frag_top, frag_bottom).filter_map(move |fragment| {
+                                let start = frag_top.max(fragment.start);
+                                let end = frag_bottom.min(fragment.end);
+                                let frag_h = (end - start).max(0.0);
+                                let rect = projected_bounds(
+                                    &matrix,
+                                    taffy::Point { x: frag.left, y: frag.top + (start - frag_top) },
+                                    taffy::Size { width: frag.right - frag.left, height: frag_h },
+                                )?;
+                                Some(taffy::Rect {
+                                    left: rect.left + fragment.offset.x,
+                                    right: rect.right + fragment.offset.x,
+                                    top: rect.top + fragment.offset.y,
+                                    bottom: rect.bottom + fragment.offset.y,
+                                })
+                            })
+                        })
+                        .reduce(|a, b| taffy::Rect {
+                            left: a.left.min(b.left),
+                            right: a.right.max(b.right),
+                            top: a.top.min(b.top),
+                            bottom: a.bottom.max(b.bottom),
+                        })
+                } else {
+                    let bottom = strip.y + extent.height;
+                    columns.hoisted_columns(strip.y, bottom).filter_map(|fragment| {
+                        let start = strip.y.max(fragment.start);
+                        let end = bottom.min(fragment.end);
+                        let frag_h = (end - start).max(0.0);
+                        let frag_matrix = if let Some(acc) = own_anchor_transform
+                            && (start > strip.y + 0.01 || end < bottom - 0.01)
+                            && let Some(style) = self.nodes[id].primary_styles()
+                            && let Some(t) = crate::stylo_to_kurbo::resolve_2d_transform_for_size(style.get_box(), extent.width, frag_h)
+                        {
+                            let shift = (start - strip.y) as f64;
+                            let moved = kurbo::Affine::translate((acc.x as f64, acc.y as f64 + shift))
+                                * t
+                                * kurbo::Affine::translate((0.0, -shift));
+                            let [a, b, c, d, e, f] = moved.as_coeffs();
+                            Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e, f, 0., 1.)
+                        } else {
+                            matrix
+                        };
+                        let rect = projected_bounds(&frag_matrix, taffy::Point { x: point.x, y: point.y + (start - strip.y) }, taffy::Size { width: extent.width, height: frag_h })?;
+                        Some(taffy::Rect { left: rect.left + fragment.offset.x, right: rect.right + fragment.offset.x, top: rect.top + fragment.offset.y, bottom: rect.bottom + fragment.offset.y })
+                    }).reduce(|a, b| taffy::Rect {
+                        left: a.left.min(b.left),
+                        right: a.right.max(b.right),
+                        top: a.top.min(b.top),
+                        bottom: a.bottom.max(b.bottom),
+                    })
+                };
+                if let Some(rect) = union {
                     point = taffy::Point { x: rect.left, y: rect.top };
                     extent = taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top };
                     strip = point;

@@ -941,8 +941,21 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             Vec2::ZERO
         } else {
             // From the box's unrounded place, so that a box laid out at 10.5 (painted at 11) and
-            // held 9.5 further is painted at 20.
-            let unrounded = node.unrounded_layout().location;
+            // held 9.5 further is painted at 20. In vertical writing modes `unrounded_layout` is
+            // still in the placer's logical axes, so use the physical `location` there.
+            let placer = if node.is_out_of_flow() {
+                node.containing_block()
+            } else {
+                node.layout_parent.get()
+            };
+            let vertical_placer = placer
+                .and_then(|id| self.dom.tree().get(id))
+                .is_some_and(|p| p.layout_data().writing_mode.is_vertical());
+            let unrounded = if vertical_placer {
+                location
+            } else {
+                node.unrounded_layout().location
+            };
             let snap = |offset: f64, unrounded: f32, rounded: f32| {
                 ((unrounded as f64 + offset) * self.scale).round() - rounded as f64 * self.scale
             };
@@ -2490,11 +2503,24 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                     let y_offset = object_position.vertical.resolve(
                                         CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
                                     ) * self.scale as f32;
-                                    let x_scale = paint_size.width as f64 / object_size.width as f64;
-                                    let y_scale = paint_size.height as f64 / object_size.height as f64;
+                                    let mut x_scale = paint_size.width as f64 / object_size.width as f64;
+                                    let mut y_scale = paint_size.height as f64 / object_size.height as f64;
                                     let (view_x, view_y) = view.map_or((0.0, 0.0), |(vx, vy, _, _)| (vx as f64 * self.scale, vy as f64 * self.scale));
-                                    let tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
-                                    let ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
+                                    let mut tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
+                                    let mut ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
+                                    if view.is_some() {
+                                        let [a, b, c, d, ox, oy] = cx.transform.as_coeffs();
+                                        if (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6 {
+                                            let sx0 = (ox + tx).round() - ox;
+                                            let sy0 = (oy + ty).round() - oy;
+                                            let sx1 = (ox + tx + image.size.0 * x_scale).round() - ox;
+                                            let sy1 = (oy + ty + image.size.1 * y_scale).round() - oy;
+                                            tx = sx0;
+                                            ty = sy0;
+                                            x_scale = (sx1 - sx0) / image.size.0;
+                                            y_scale = (sy1 - sy0) / image.size.1;
+                                        }
+                                    }
                                     let mut brush = peniko::ImageBrush::new(ImageData {
                                         data: peniko::Blob::new(image.pixels.clone()),
                                         format: peniko::ImageFormat::Rgba8,
@@ -9462,7 +9488,7 @@ impl ElementCx<'_, '_> {
         if icon_style.get_box().display.is_none() {
             return;
         }
-        use style::values::computed::{Margin, Size};
+        use style::values::computed::{FillRule, Margin, MaxSize, Size};
         use style::values::generics::svg::{SVGLength, SVGPaintKind};
 
         let em = self.style.get_font().font_size.computed_size().px();
@@ -9476,15 +9502,25 @@ impl ElementCx<'_, '_> {
         {
             h = h.max(mh);
         }
-        let h = h.clamp(1.0, 200.0);
+        if let MaxSize::LengthPercentage(lp) = &pos.max_height
+            && let Some(mh) = lp.0.to_length().map(|l| l.px())
+        {
+            h = h.min(mh);
+        }
+        let h = h.clamp(em, 1.5 * em);
 
         let margin_end = match &icon_style.get_margin().margin_right {
             Margin::LengthPercentage(lp) => lp.to_length().map(|l| l.px()).unwrap_or(0.0),
             _ => 0.0,
-        };
+        }
+        .clamp(0.0, 3.0 * em);
 
         let current_color = self.style.clone_color();
         let svg = icon_style.get_inherited_svg();
+        let fill_rule = match svg.fill_rule {
+            FillRule::Evenodd => Fill::EvenOdd,
+            FillRule::Nonzero => Fill::NonZero,
+        };
         let fill_color = match &svg.fill.kind {
             SVGPaintKind::None => None,
             SVGPaintKind::Color(c) => Some(c.resolve_to_absolute(&current_color).as_srgb_color()),
@@ -9523,9 +9559,23 @@ impl ElementCx<'_, '_> {
             {
                 scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
             }
+        } else if tag == "microphone" {
+            // Concentric rings with identical winding so `evenodd` (default) leaves a hollow
+            // center while `nonzero` fills it.
+            use kurbo::Shape as _;
+            let mut path = circle.to_path(0.1);
+            path.extend(kurbo::Circle::new((cx, cy), r * 0.45).to_path(0.1));
+            if let Some(fc) = fill_color {
+                scene.fill(fill_rule, self.transform, fc, None, &path);
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
+            }
         } else {
             if let Some(fc) = fill_color {
-                scene.fill(Fill::NonZero, self.transform, fc, None, &circle);
+                scene.fill(fill_rule, self.transform, fc, None, &circle);
             }
             if let Some(sc) = stroke_color
                 && stroke_width > 0.0
