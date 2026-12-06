@@ -211,7 +211,9 @@ impl ElementCx<'_, '_> {
                     if clip_rect.overlaps(shown) {
                         let pushed =
                             self.context.layer_manager.maybe_push_layer(scene, true, BlendMode::default(), 1.0, transform, &rest, None, None);
+                        let outer_tr = self.context.transform_column_range.replace((!single).then_some((self.node.id, fragment.start, fragment.end)));
                         self.draw_broken_boxes(scene, transform, self.node.id, Vec2::ZERO, fragment.end, free as f32, 0);
+                        self.context.transform_column_range.set(outer_tr);
                         self.context.layer_manager.maybe_pop_layer(scene, pushed);
                     }
                 }
@@ -337,7 +339,12 @@ impl ElementCx<'_, '_> {
                     });
                 let mut taller = layout;
                 taller.size.height += free;
-                let box_transform = transform.pre_translate(at_box * self.scale);
+                let dx = self
+                    .context
+                    .fragment_inline_rect(id)
+                    .filter(|_| !super::flex_items_shifted_for_parallel_floats(node))
+                    .map_or(0.0, |(dx, _)| f64::from(dx));
+                let box_transform = transform.pre_translate((at_box + Vec2::new(dx, 0.0)) * self.scale);
                 let cx = self.context.element_cx(node, taller, box_transform, None);
                 if !skip_grid_box && !skip_table_box {
                     cx.draw_background(scene);
@@ -423,7 +430,12 @@ impl ElementCx<'_, '_> {
             if !cloned {
                 let mut taller = layout;
                 taller.size.height += lead;
-                let shifted = Vec2::new(at_box.x, at_box.y - lead as f64);
+                let dx = self
+                    .context
+                    .fragment_inline_rect(id)
+                    .filter(|_| !super::flex_items_shifted_for_parallel_floats(node))
+                    .map_or(0.0, |(dx, _)| f64::from(dx));
+                let shifted = Vec2::new(at_box.x + dx, at_box.y - lead as f64);
                 let box_transform = transform.pre_translate(shifted * self.scale);
                 let cx = self.context.element_cx(node, taller, box_transform, None);
                 cx.draw_background(scene);

@@ -815,7 +815,14 @@ impl Geometry {
                 let shows =
                     if strip.height() > 0.0 { y1 > y0 } else { strip.y0 >= start as f64 && strip.y0 < f.end as f64 };
                 if shows {
-                    let mut piece = Rect::new(strip.x0, y0, strip.x1, y1) + kurbo::Vec2::new(f.offset.x as f64, f.offset.y as f64);
+                    let (x0, x1) = match columns.fragment_inline_rect(chain[0].id, f.start, f.end) {
+                        Some((dx, w)) => {
+                            let x0 = strip.x0 + f64::from(dx);
+                            (x0, x0 + f64::from(w))
+                        }
+                        None => (strip.x0, strip.x1),
+                    };
+                    let mut piece = Rect::new(x0, y0, x1, y1) + kurbo::Vec2::new(f.offset.x as f64, f.offset.y as f64);
                     if y1 == f64::from(f.end) && columns.owner_spends_slot(chain[0].id, f.end) {
                         piece.y1 = piece.y1.max(f64::from(f.top + f.height));
                     }

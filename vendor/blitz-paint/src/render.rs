@@ -1012,13 +1012,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             };
             Vec2::new(snap(sticky.x, unrounded.x, location.x), snap(sticky.y, unrounded.y, location.y))
         };
+        let inline_dx = self
+            .fragment_inline_rect(node.id)
+            .filter(|_| !flex_items_shifted_for_parallel_floats(node))
+            .map_or(0.0, |(dx, _)| f64::from(dx) * self.scale);
         let css_transform = self
             .fragment_node_transform(node)
             .or_else(|| node.transform().as_deref().copied())
             .unwrap_or_default();
         parent
             * self.table_part_transform(node)
-            * Affine::translate(Vec2::new(location.x as f64, location.y as f64) * self.scale + sticky)
+            * Affine::translate(Vec2::new(location.x as f64 * self.scale + inline_dx, location.y as f64 * self.scale) + sticky)
             * css_transform
             * self.combined_text_compression(node)
     }
@@ -1727,12 +1731,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .is_some_and(|t| !t.is_multiline);
 
         // Apply padding/border offset to inline root
+        let mut node_layout = *node.final_layout();
+        if let Some((_, w)) = self.fragment_inline_rect(node_id) {
+            node_layout.size.width = w;
+        }
         let taffy::Layout {
             size,
             border,
             padding,
             ..
-        } = *node.final_layout();
+        } = node_layout;
         let box_size = Size::new(
             size.width as f64 * self.scale,
             size.height as f64 * self.scale,
@@ -1891,7 +1899,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // Apply CSS transform property (where transforms are 2d)
 
-        let mut cx = self.element_cx(node, *node.final_layout(), transform, custom_widget_scene);
+        let mut cx = self.element_cx(node, node_layout, transform, custom_widget_scene);
 
         // If this element clips its overflow it establishes a scrollport: narrow the clip
         // rectangle passed to descendants to the visible (clipped) region so that content
@@ -3717,6 +3725,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// Returns `(origin, exact_x, painted_left, direct_child_width)` when `node` paints inside a
     /// horizontal multi-column pass with fractional column widths (`column_inline_origin`),
     /// provided its containing-block chain stays inside `container`.
+    /// pyro: per-fragment `(dx, width)` inline override when a fragmented auto-width BFC's
+    /// inline slot varies beside floats (`ColumnFragments::fragment_inline_rect`).
+    fn fragment_inline_rect(&self, node_id: NodeId) -> Option<(f32, f32)> {
+        let (container, start, end) = self.transform_column_range.get()?;
+        if node_id == container {
+            return None;
+        }
+        self.dom
+            .column_fragments(container)?
+            .fragment_inline_rect(node_id, start, end)
+    }
+
     pub(crate) fn column_inline_offsets(
         &self,
         node: &Node,
@@ -3799,7 +3819,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 + layout.padding.top
                 + layout.padding.bottom;
         }
-        if let Some((origin, exact_x, painted_left, col_w)) =
+        let flex_parallel_shifted = flex_items_shifted_for_parallel_floats(node);
+        let inline_rect = self.fragment_inline_rect(node.id);
+        if let Some((dx, w)) = inline_rect {
+            layout.size.width = if let Some((origin, exact_x, painted_left, col_w)) =
+                self.column_inline_offsets(node, layout.location.x, scale)
+                && ((exact_x + dx + w) - col_w).abs() < 0.5
+            {
+                let right = f64::from(origin + exact_x + dx + w) * scale;
+                let left = painted_left + f64::from(dx) * scale;
+                ((right.round() - left) / scale).max(0.0) as f32
+            } else {
+                w
+            };
+        } else if let Some((origin, exact_x, painted_left, col_w)) =
             self.column_inline_offsets(node, layout.location.x, scale)
         {
             // Direct in-flow children of the multicol container, and descendants whose right edge
@@ -3896,6 +3929,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                 }
             },
+        };
+        let frame = match inline_rect.filter(|_| flex_parallel_shifted) {
+            Some((dx, _)) if dx.abs() > 0.0 => CssBox::new(
+                frame.border_box + Vec2::new(f64::from(dx) * scale, 0.0),
+                frame.border_width,
+                frame.padding_width,
+                frame.outline_width,
+                frame.border_radii,
+            ),
+            _ => frame,
         };
 
         ElementCx {
@@ -11859,6 +11902,16 @@ fn collect_early_break_oofs(
         }
     }
     (!oofs.is_empty()).then_some((ancestors, oofs))
+}
+
+/// pyro: whether `node` is a non-wrapping column flex container whose items already received
+/// per-fragmentainer parallel-float inline shifts in `taffy::compute::flexbox`.
+pub(super) fn flex_items_shifted_for_parallel_floats(node: &Node) -> bool {
+    node.primary_styles().is_some_and(|s| {
+        s.clone_display().inside() == style::values::specified::box_::DisplayInside::Flex
+            && matches!(taffy::FlexboxContainerStyle::flex_direction(&node.layout_style()), taffy::FlexDirection::Column)
+            && matches!(taffy::FlexboxContainerStyle::flex_wrap(&node.layout_style()), taffy::FlexWrap::NoWrap)
+    })
 }
 
 /// pyro: static strip block-axis `(min_top, max_bottom)` of out-of-flow descendants in
