@@ -61,7 +61,6 @@ struct Entry {
     /// Element name; `None` for text.
     name: Option<QualName>,
     parent: Option<u64>,
-    children: Vec<u64>,
     /// Whether this element currently has any engine-reserved / state attributes
     /// stored outside `el.attrs.inner` (so diffing must consult `el.attrs.wire`).
     has_reserved: bool,
@@ -113,7 +112,7 @@ pub(crate) struct Mirror {
     pub(crate) facts: (bool, Option<String>, bool, bool),
     pub(crate) viewport: crate::ViewportKey,
     pub(crate) sheets: HashMap<String, String>,
-    tree: Arc<Tree>,
+    tree: Option<Arc<Tree>>,
     nodes: FxHashMap<u64, Entry>,
     /// The key of each mirrored Blitz node, by the node id's slot (with the
     /// whole id, which a reused slot does not match): `nodes` reversed,
@@ -267,11 +266,31 @@ fn children_of_into(tree: &Tree, kids: &mut FxHashMap<u64, Vec<u64>>) -> Vec<u64
     top
 }
 
-/// Keys of the children of each node, and of the top level.
-fn children_of(tree: &Tree) -> (FxHashMap<u64, Vec<u64>>, Vec<u64>) {
-    let mut kids: FxHashMap<u64, Vec<u64>> = FxHashMap::with_capacity_and_hasher(tree.nodes.len(), Default::default());
-    let top = children_of_into(tree, &mut kids);
-    (kids, top)
+#[inline]
+fn lookup_dom_slot(dom_slots: &[(u32, NodeId)], nodes: &FxHashMap<u64, Entry>, key: u64) -> Option<NodeId> {
+    if (key >> 59) == 0 {
+        let idx = key as u32 as usize;
+        if let Some(&(gen, id)) = dom_slots.get(idx) {
+            if id != NodeId::default() && gen == (key >> 32) as u32 {
+                return Some(id);
+            }
+        }
+    }
+    nodes.get(&key).map(|e| e.id)
+}
+
+#[inline]
+fn key_of_in(keys: &[(NodeId, u64)], id: NodeId) -> Option<u64> {
+    let slot = id.as_u64() as u32 as usize;
+    keys.get(slot).filter(|(at, _)| *at == id && id != NodeId::default()).map(|&(_, key)| key)
+}
+
+fn children_match(doc: &BaseDocument, keys: &[(NodeId, u64)], id: NodeId, want: &[u64]) -> bool {
+    let Some(node) = doc.get_node(id) else { return false };
+    if node.children.len() != want.len() {
+        return false;
+    }
+    node.children.iter().zip(want).all(|(&cid, &wkey)| key_of_in(keys, cid) == Some(wkey))
 }
 
 impl Mirror {
@@ -294,7 +313,7 @@ impl Mirror {
             doc.set_incremental_layout(false);
         }
         let root = doc.root_node().id;
-        let (mut kids, top) = children_of(&tree);
+        let top: Vec<u64> = tree.nodes.iter().filter(|n| n.parent == TOP).map(|n| n.key).collect();
         let mut nodes: FxHashMap<u64, Entry> =
             FxHashMap::with_capacity_and_hasher(tree.nodes.len(), Default::default());
         let mut keys = Vec::new();
@@ -322,7 +341,6 @@ impl Mirror {
                     id,
                     name: name_of(&n.kind),
                     parent: parent_key,
-                    children: kids.remove(&n.key).unwrap_or_default(),
                     has_reserved: kind_has_reserved(&nonce, &n.kind),
                 };
                 if nodes.insert(n.key, entry).is_some() {
@@ -348,7 +366,7 @@ impl Mirror {
             facts,
             viewport,
             sheets,
-            tree,
+            tree: Some(tree),
             nodes,
             keys,
             dom_slots,
@@ -404,7 +422,6 @@ impl Mirror {
             let mut node_keys: Vec<u64> = Vec::new();
             let mut top_ids: Vec<NodeId> = Vec::new();
             let mut child_ids: Vec<Vec<NodeId>> = Vec::new();
-            let mut child_keys: Vec<Vec<u64>> = Vec::new();
             let visited_sheets = visit_fn(&mut |vn| {
                 if malformed {
                     return;
@@ -431,7 +448,6 @@ impl Mirror {
                 ids.push(id);
                 node_keys.push(key);
                 child_ids.push(Vec::new());
-                child_keys.push(Vec::new());
                 let parent_key = match parent {
                     TOP => {
                         top.push(key);
@@ -441,11 +457,10 @@ impl Mirror {
                     p => {
                         let pi = p as usize;
                         child_ids[pi].push(id);
-                        child_keys[pi].push(key);
                         Some(node_keys[pi])
                     }
                 };
-                let entry = Entry { id, name, parent: parent_key, children: Vec::new(), has_reserved };
+                let entry = Entry { id, name, parent: parent_key, has_reserved };
                 if nodes.insert(key, entry).is_some() {
                     malformed = true;
                     return;
@@ -458,13 +473,6 @@ impl Mirror {
             if !visited_sheets.is_empty() {
                 bridge.set_sheets(visited_sheets.clone());
                 sheets = visited_sheets;
-            }
-            for (i, ckeys) in child_keys.into_iter().enumerate() {
-                if !ckeys.is_empty() {
-                    if let Some(e) = nodes.get_mut(&node_keys[i]) {
-                        e.children = ckeys;
-                    }
-                }
             }
             if !top_ids.is_empty() {
                 m.append_children(root, &top_ids);
@@ -484,7 +492,7 @@ impl Mirror {
             facts,
             viewport,
             sheets,
-            tree: Arc::new(Tree::default()),
+            tree: None,
             nodes,
             keys,
             dom_slots,
@@ -586,7 +594,7 @@ impl Mirror {
         let directions = directions
             .iter()
             .filter_map(|&(key, dirs)| {
-                let id = if key == u64::MAX { root? } else { self.nodes.get(&key)?.id };
+                let id = if key == u64::MAX { root? } else { self.node(key)? };
                 Some((id, dirs))
             })
             .collect();
@@ -596,14 +604,14 @@ impl Mirror {
     /// Gives the document the elements that are a scroll container's snap target, with the axes
     /// (x, y) they are snapped on, for `scroll-state(snapped)`. Whether they changed.
     pub(crate) fn set_snapped(&mut self, snapped: &[(u64, (bool, bool))]) -> bool {
-        let snapped = snapped.iter().filter_map(|&(key, axes)| Some((self.nodes.get(&key)?.id, axes))).collect();
+        let snapped = snapped.iter().filter_map(|&(key, axes)| Some((self.node(key)?, axes))).collect();
         self.doc.set_snapped(snapped)
     }
 
     /// Gives the document the sticky boxes held at an edge by their insets, with the edges (bit 0
     /// top, 1 right, 2 bottom, 3 left), for `scroll-state(stuck)`. Whether they changed.
     pub(crate) fn set_stuck(&mut self, stuck: &[(u64, u8)]) -> bool {
-        let stuck = stuck.iter().filter_map(|&(key, edges)| Some((self.nodes.get(&key)?.id, edges))).collect();
+        let stuck = stuck.iter().filter_map(|&(key, edges)| Some((self.node(key)?, edges))).collect();
         self.doc.set_stuck(stuck)
     }
 
@@ -702,20 +710,11 @@ impl Mirror {
 
     #[inline]
     pub(crate) fn node(&self, key: u64) -> Option<NodeId> {
-        if (key >> 59) == 0 {
-            let idx = key as u32 as usize;
-            if let Some(&(gen, id)) = self.dom_slots.get(idx) {
-                if id != NodeId::default() && gen == (key >> 32) as u32 {
-                    return Some(id);
-                }
-            }
-            if let Some(e) = self.nodes.get(&key) {
-                return Some(e.id);
-            }
-            return None;
+        if let Some(id) = lookup_dom_slot(&self.dom_slots, &self.nodes, key) {
+            return Some(id);
         }
-        if let Some(e) = self.nodes.get(&key) {
-            return Some(e.id);
+        if (key >> 59) == 0 {
+            return None;
         }
         // pyro: a `::before` / `::after` box, by its element's key with the pseudo-element in the
         // top two bits (pyro-dom `snapshot::pseudo_render_key`).
@@ -732,8 +731,7 @@ impl Mirror {
 
     /// The key of the mirrored Blitz node `id`.
     pub(crate) fn key_of(&self, id: NodeId) -> Option<u64> {
-        let slot = id.as_u64() as u32 as usize;
-        self.keys.get(slot).filter(|(at, _)| *at == id && id != NodeId::default()).map(|&(_, key)| key)
+        key_of_in(&self.keys, id)
     }
 
     /// pyro: the key of `id`, or its originating element's key tagged with `::before` / `::after` / `::first-letter` bits.
@@ -832,7 +830,10 @@ impl Mirror {
     pub(crate) fn apply(&mut self, tree: &Arc<Tree>, sheets: &HashMap<String, String>) -> Result<u32, Rebuild> {
         let changed_sheets: Vec<String> =
             sheets.iter().filter(|(url, text)| self.sheets.get(*url) != Some(text)).map(|(u, _)| u.clone()).collect();
-        if Arc::ptr_eq(&self.tree, tree) && changed_sheets.is_empty() && sheets.len() == self.sheets.len() {
+        if self.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, tree))
+            && changed_sheets.is_empty()
+            && sheets.len() == self.sheets.len()
+        {
             return Ok(0);
         }
         let new = &tree.nodes;
@@ -873,7 +874,7 @@ impl Mirror {
                 Some(e) => {
                     let cd = differs(doc, e.id, &n.kind, e.has_reserved);
                     scratch.content_dirty[i] = cd;
-                    (cd, e.children != *scratch.kids.get(&n.key).unwrap_or(&empty))
+                    (cd, !children_match(doc, keys, e.id, scratch.kids.get(&n.key).unwrap_or(&empty)))
                 }
             };
             if !(content_dirty || children_dirty) {
@@ -925,15 +926,21 @@ impl Mirror {
             if parent_removed {
                 continue;
             }
-            let mut stack: Vec<u64> = nodes[key].children.clone();
-            while let Some(k) = stack.pop() {
-                if scratch.removed.contains(&k) {
-                    stack.extend(nodes[&k].children.iter().copied());
-                } else if let Some(e) = nodes.get(&k) {
-                    m.remove_node(e.id);
+            let id = nodes[key].id;
+            let mut stack: Vec<NodeId> =
+                m.doc.get_node(id).map(|n| n.children.iter().copied().collect()).unwrap_or_default();
+            while let Some(cid) = stack.pop() {
+                if let Some(ckey) = key_of_in(keys, cid) {
+                    if scratch.removed.contains(&ckey) {
+                        if let Some(cn) = m.doc.get_node(cid) {
+                            stack.extend(cn.children.iter().copied());
+                        }
+                    } else {
+                        m.remove_node(cid);
+                    }
                 }
             }
-            m.remove_and_drop_node(nodes[key].id);
+            m.remove_and_drop_node(id);
             mutations += 1;
         }
         for key in &scratch.removed {
@@ -952,7 +959,7 @@ impl Mirror {
                     let has_reserved = kind_has_reserved(&nonce, &n.kind);
                     nodes.insert(
                         n.key,
-                        Entry { id, name: name_of(&n.kind), parent: None, children: Vec::new(), has_reserved },
+                        Entry { id, name: name_of(&n.kind), parent: None, has_reserved },
                     );
                     set_key(keys, dom_slots, id, Some(n.key));
                     mutations += 1;
@@ -972,16 +979,14 @@ impl Mirror {
         // A replaced node keeps its key: its parent's key list looks the same.
         let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
         if *old_top != top || renewed(&top) {
-            mutations += reorder(&mut m, root, &top, nodes);
+            mutations += reorder(&mut m, root, &top, dom_slots, nodes);
             *old_top = top.clone();
         }
         for n in new {
             let want = scratch.kids.get(&n.key).unwrap_or(&empty);
-            let e = &nodes[&n.key];
-            if e.children != *want || renewed(want) {
-                let id = e.id;
-                mutations += reorder(&mut m, id, want, nodes);
-                nodes.get_mut(&n.key).expect("entry").children = want.clone();
+            let id = lookup_dom_slot(dom_slots, nodes, n.key).expect("entry");
+            if !children_match(m.doc, keys, id, want) || renewed(want) {
+                mutations += reorder(&mut m, id, want, dom_slots, nodes);
             }
         }
         for n in new {
@@ -1006,7 +1011,8 @@ impl Mirror {
                         let url = attrs.iter().find(|(a, _)| a.local == href.local).map(|(_, v)| v);
                         if let (Some(sheet), Some(url)) = (sheet, url) {
                             if changed_sheets.contains(sheet) {
-                                m.set_attribute(nodes[&n.key].id, href.clone(), url);
+                                let id = lookup_dom_slot(dom_slots, nodes, n.key).expect("entry");
+                                m.set_attribute(id, href.clone(), url);
                                 mutations += 1;
                             }
                         }
@@ -1016,7 +1022,7 @@ impl Mirror {
         }
         drop(m);
         self.sheets.clone_from(sheets);
-        self.tree = tree.clone();
+        self.tree = Some(tree.clone());
         self.debug_check_keys();
         Ok(mutations)
     }
@@ -1189,7 +1195,6 @@ impl Mirror {
                                         id,
                                         name: name_of(&n.kind),
                                         parent: None,
-                                        children: Vec::new(),
                                         has_reserved,
                                     },
                                 );
@@ -1209,24 +1214,26 @@ impl Mirror {
                     }
                     for n in sub {
                         let want = kids_of.remove(&n.key).unwrap_or_default();
-                        let e = &nodes[&n.key];
-                        for old in missing_from(&e.children, &want) {
+                        let id = lookup_dom_slot(dom_slots, nodes, n.key).expect("entry");
+                        let old_kids: Vec<u64> =
+                            m.child_ids(id).iter().filter_map(|&cid| key_of_in(keys, cid)).collect();
+                        for old in missing_from(&old_kids, &want) {
                             dropped.push((old, Some(n.key)));
                         }
-                        if e.children != want || !want.is_empty() {
-                            let id = e.id;
-                            mutations += reorder(&mut m, id, &want, nodes);
-                            nodes.get_mut(&n.key).expect("entry").children = want;
+                        if old_kids != want || !want.is_empty() {
+                            mutations += reorder(&mut m, id, &want, dom_slots, nodes);
                         }
                     }
                     // The parent's own list.
                     let pid = match parent {
                         Some(p) => {
-                            let pe = &nodes[p];
-                            for k in missing_from(&pe.children, kids) {
+                            let pid = lookup_dom_slot(dom_slots, nodes, *p).expect("entry");
+                            let old_kids: Vec<u64> =
+                                m.child_ids(pid).iter().filter_map(|&cid| key_of_in(keys, cid)).collect();
+                            for k in missing_from(&old_kids, kids) {
                                 dropped.push((k, *parent));
                             }
-                            pe.id
+                            pid
                         }
                         None => {
                             for k in missing_from(top, kids) {
@@ -1235,10 +1242,9 @@ impl Mirror {
                             m.doc.root_node().id
                         }
                     };
-                    mutations += reorder(&mut m, pid, kids, nodes);
-                    match parent {
-                        Some(p) => nodes.get_mut(p).expect("entry").children.clone_from(kids),
-                        None => top.clone_from(kids),
+                    mutations += reorder(&mut m, pid, kids, dom_slots, nodes);
+                    if parent.is_none() {
+                        top.clone_from(kids);
                     }
                     for k in kids {
                         nodes.get_mut(k).expect("entry").parent = *parent;
@@ -1253,32 +1259,48 @@ impl Mirror {
             if e.parent != from {
                 continue;
             }
+            let e_id = e.id;
             let on_list = |p: &Option<u64>| match p {
-                Some(p) => nodes.get(p).is_some_and(|pe| pe.children.contains(&key)),
+                Some(p) => lookup_dom_slot(dom_slots, nodes, *p)
+                    .and_then(|pid| m.doc.get_node(pid))
+                    .is_some_and(|pn| pn.children.contains(&e_id)),
                 None => top.contains(&key),
             };
             if on_list(&e.parent) {
                 continue;
             }
-            m.remove_and_drop_node(e.id);
+            // Collect the subtree to drop while the nodes are still in `m.doc`.
+            // A detached parent's child list can still name subtrees moved earlier
+            // in this delta; their new parent now owns their key mappings.
+            let mut to_drop = vec![key];
+            let mut i = 0;
+            while i < to_drop.len() {
+                let k = to_drop[i];
+                i += 1;
+                if let Some(e) = nodes.get(&k) {
+                    if let Some(node) = m.doc.get_node(e.id) {
+                        for &cid in &node.children {
+                            if let Some(child_key) = key_of_in(keys, cid) {
+                                if nodes.get(&child_key).is_some_and(|entry| entry.parent == Some(k)) {
+                                    to_drop.push(child_key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            m.remove_and_drop_node(e_id);
             mutations += 1;
-            let mut stack = vec![key];
-            while let Some(k) = stack.pop() {
+            for k in to_drop {
                 if let Some(e) = nodes.remove(&k) {
                     set_key(keys, dom_slots, e.id, None);
-                    // A detached parent's last child list can still name
-                    // subtrees moved earlier in this delta. Their new parent
-                    // now owns their forward and reverse key mappings.
-                    stack.extend(e.children.into_iter().filter(|child| {
-                        nodes.get(child).is_some_and(|entry| entry.parent == Some(k))
-                    }));
                 }
             }
         }
         drop(m);
         // The kept tree no longer describes the document: the next whole
         // tree is diffed in full.
-        self.tree = Arc::new(Tree::default());
+        self.tree = None;
         self.debug_check_keys();
         Ok(mutations)
     }
@@ -1498,8 +1520,14 @@ fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, 
 /// shifted. Children that do not belong here any more are detached last
 /// (their new parent places them), so a wanted node moved out of one of
 /// them never leaves the document on the way.
-fn reorder(m: &mut DocumentMutator<'_>, parent: NodeId, want: &[u64], nodes: &FxHashMap<u64, Entry>) -> u32 {
-    let want: Vec<NodeId> = want.iter().map(|k| nodes[k].id).collect();
+fn reorder(
+    m: &mut DocumentMutator<'_>,
+    parent: NodeId,
+    want: &[u64],
+    dom_slots: &[(u32, NodeId)],
+    nodes: &FxHashMap<u64, Entry>,
+) -> u32 {
+    let want: Vec<NodeId> = want.iter().map(|&k| lookup_dom_slot(dom_slots, nodes, k).expect("entry")).collect();
     let have = m.child_ids(parent);
     if have == want {
         return 0;
@@ -1626,7 +1654,7 @@ mod reorder_tests {
             let mut nodes: FxHashMap<u64, Entry> = FxHashMap::default();
             let mut entry = |m: &mut DocumentMutator<'_>, key: u64| {
                 let id = m.create_element(blitz_dom::qual_name!("span"), vec![]);
-                nodes.insert(key, Entry { id, name: None, parent: None, children: Vec::new(), has_reserved: false });
+                nodes.insert(key, Entry { id, name: None, parent: None, has_reserved: false });
                 id
             };
             // Children 0..5 and 9 (dropped); 7 is new.
@@ -1635,7 +1663,7 @@ mod reorder_tests {
             entry(&mut m, 7);
             let mut want: Vec<u64> = perm.iter().map(|&k| k as u64).collect();
             want.insert(2, 7);
-            let ops = reorder(&mut m, parent, &want, &nodes);
+            let ops = reorder(&mut m, parent, &want, &[], &nodes);
             let ids: Vec<NodeId> = want.iter().map(|k| nodes[k].id).collect();
             assert_eq!(m.child_ids(parent).to_vec(), ids, "{perm:?}");
             assert!(m.doc.get_node(old[5]).unwrap().parent.is_none(), "dropped child detached");
@@ -1662,7 +1690,7 @@ mod reorder_tests {
         let mut entry = |m: &mut DocumentMutator<'_>, key: u64, tag: &str| {
             let name = QualName::new(None, blitz_dom::ns!(html), tag.into());
             let id = m.create_element(name, vec![]);
-            nodes.insert(key, Entry { id, name: None, parent: None, children: Vec::new(), has_reserved: false });
+            nodes.insert(key, Entry { id, name: None, parent: None, has_reserved: false });
             id
         };
         let parent = entry(&mut m, 0, "div");
@@ -1677,7 +1705,7 @@ mod reorder_tests {
         assert_eq!(doc.focused_node(), Some(moved));
 
         let mut m = doc.mutate();
-        reorder(&mut m, parent, &[2, 3], &nodes);
+        reorder(&mut m, parent, &[2, 3], &[], &nodes);
         assert_eq!(m.child_ids(parent).to_vec(), vec![moved, stays]);
         assert!(m.doc.get_node(leaving).unwrap().parent.is_none());
         drop(m);
