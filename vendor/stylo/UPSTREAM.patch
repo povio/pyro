@@ -1172,7 +1172,7 @@ diff -ruN a/device/mod.rs b/device/mod.rs
          self.used_root_font_size.store(true, Ordering::Relaxed);
 diff -ruN a/device/servo.rs b/device/servo.rs
 --- a/device/servo.rs	2026-11-14 22:08:19
-+++ b/device/servo.rs	2026-12-05 09:27:28
++++ b/device/servo.rs	2026-12-06 00:44:49
 @@ -33,12 +33,37 @@
  use parking_lot::RwLock;
  use servo_arc::Arc;
@@ -1431,7 +1431,24 @@ diff -ruN a/device/servo.rs b/device/servo.rs
      }
  
      /// Set the [`PrefersColorScheme`] value on this [`Device`].
-@@ -361,7 +496,15 @@
+@@ -333,6 +468,16 @@
+         self.extra.media_data.prefers_color_scheme
+     }
+ 
++    /// pyro: effective `prefers-color-scheme` for media queries, taking `<meta name=color-scheme>`
++    /// into account when the page declares only `light` or only `dark`.
++    pub(crate) fn effective_prefers_color_scheme(&self) -> PrefersColorScheme {
++        if self.is_dark_color_scheme(ColorSchemeFlags::empty()) {
++            PrefersColorScheme::Dark
++        } else {
++            PrefersColorScheme::Light
++        }
++    }
++
+     /// Set the [`PointerCapbabilities`] value for the primary pointer on this [`Device`]
+     ///
+     /// Note that this does not update any associated `Stylist`. For this you must call
+@@ -361,7 +506,15 @@
          self.extra.media_data.all_pointer_capabilities
      }
  
@@ -1447,7 +1464,7 @@ diff -ruN a/device/servo.rs b/device/servo.rs
          // Inspired by
          // https://searchfox.org/firefox-main/rev/0a7f146ccac85b8f413264042dcd764028d419ec/widget/nsXPLookAndFeel.cpp#1296
          let supports_dark_mode = color_scheme_flags.contains(ColorSchemeFlags::DARK);
-@@ -377,7 +520,8 @@
+@@ -377,7 +530,8 @@
          return self.color_scheme() == PrefersColorScheme::Dark;
      }
  
@@ -1457,7 +1474,7 @@ diff -ruN a/device/servo.rs b/device/servo.rs
          &self,
          system_color: SystemColor,
          color_scheme_flags: ColorSchemeFlags,
-@@ -400,15 +544,17 @@
+@@ -400,15 +554,17 @@
                  | SystemColor::Activeborder
                  | SystemColor::Inactiveborder
                  | SystemColor::Threeddarkshadow
@@ -1478,7 +1495,7 @@ diff -ruN a/device/servo.rs b/device/servo.rs
                  SystemColor::Buttontext => srgb(245, 245, 245),
                  SystemColor::Canvas
                  // Deprecated system colors (CSS Color 4) mapped to Canvas.
-@@ -450,15 +596,17 @@
+@@ -450,15 +606,17 @@
                  | SystemColor::Activeborder
                  | SystemColor::Inactiveborder
                  | SystemColor::Threeddarkshadow
@@ -8914,7 +8931,7 @@ diff -ruN a/rule_collector.rs b/rule_collector.rs
      }
 diff -ruN a/servo/media_features.rs b/servo/media_features.rs
 --- a/servo/media_features.rs	2026-11-11 19:55:57
-+++ b/servo/media_features.rs	2026-11-28 20:05:28
++++ b/servo/media_features.rs	2026-12-06 00:44:49
 @@ -7,8 +7,12 @@
  use crate::derives::*;
  use crate::queries::feature::{AllowsRanges, Evaluator, FeatureFlags, QueryFeatureDescription};
@@ -8928,6 +8945,15 @@ diff -ruN a/servo/media_features.rs b/servo/media_features.rs
  
  /// https://drafts.csswg.org/mediaqueries-4/#width
  fn eval_width(context: &Context) -> CSSPixelLength {
+@@ -65,7 +69,7 @@
+ 
+ fn eval_prefers_color_scheme(context: &Context, query_value: Option<PrefersColorScheme>) -> bool {
+     match query_value {
+-        Some(v) => context.device().color_scheme() == v,
++        Some(v) => context.device().effective_prefers_color_scheme() == v,
+         None => true,
+     }
+ }
 @@ -157,11 +161,299 @@
  fn eval_aspect_ratio(context: &Context) -> Ratio {
      let size = context.device().au_viewport_size();
@@ -9468,7 +9494,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-05 22:09:43
++++ b/servo/selector_parser.rs	2026-12-06 06:28:54
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -9698,7 +9724,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -113,31 +295,130 @@
+@@ -113,31 +295,131 @@
  }
  
  impl ::selectors::parser::PseudoElement for PseudoElement {
@@ -9773,6 +9799,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    | Self::Checkmark
 +                    | Self::PickerIcon
 +                    | Self::PickerSelect
++                    | Self::PermissionIcon
 +                    | Self::InterestButton
 +                    | Self::ScrollMarkerGroup
 +                    | Self::ScrollMarker
@@ -9835,7 +9862,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -145,8 +426,18 @@
+@@ -145,8 +427,18 @@
      pub fn from_eager_index(i: usize) -> Self {
          const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
          assert!(i < EAGER_PSEUDO_COUNT);
@@ -9855,7 +9882,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -159,15 +450,72 @@
+@@ -159,15 +451,72 @@
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -9873,8 +9900,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    #[inline]
 +    pub fn is_scroll_marker(&self) -> bool {
 +        *self == PseudoElement::ScrollMarker
-+    }
-+
+     }
+ 
 +    /// pyro: whether this pseudo-element is a `::scroll-button()`, whatever its argument.
 +    #[inline]
 +    pub fn is_scroll_button(&self) -> bool {
@@ -9890,8 +9917,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                | PseudoElement::ScrollButtonLeft
 +                | PseudoElement::ScrollButtonRight
 +        )
-     }
- 
++    }
++
 +    /// pyro: the key a rule for this pseudo-element is filed under in the stylist's maps: every
 +    /// `::scroll-button()` rule under `::scroll-button(*)`, as which a button's box is styled (its
 +    /// node then matches each rule's argument against its direction).
@@ -9929,7 +9956,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      /// Whether this pseudo-element is the ::selection pseudo.
      #[inline]
      pub fn is_selection(&self) -> bool {
-@@ -249,6 +597,9 @@
+@@ -249,6 +598,9 @@
              | PseudoElement::Before
              | PseudoElement::FirstLetter
              | PseudoElement::FirstLine
@@ -9939,7 +9966,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              | PseudoElement::Selection => PseudoElementCascadeType::Eager,
              PseudoElement::Backdrop
              | PseudoElement::ColorSwatch
-@@ -261,7 +612,37 @@
+@@ -261,7 +613,37 @@
              | PseudoElement::SliderTrack
              | PseudoElement::MozProgressBar
              | PseudoElement::ServoTextControlInnerContainer
@@ -9978,7 +10005,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              PseudoElement::ServoAnonymousBox
              | PseudoElement::ServoAnonymousTable
              | PseudoElement::ServoAnonymousTableCell
-@@ -292,7 +673,10 @@
+@@ -292,7 +674,10 @@
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -9990,7 +10017,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => PropertyFlags::empty(),
          }
      }
-@@ -313,19 +697,22 @@
+@@ -313,19 +698,22 @@
  
      /// Whether this pseudo-element is the ::highlight pseudo.
      pub fn is_highlight(&self) -> bool {
@@ -10016,7 +10043,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -341,7 +728,10 @@
+@@ -341,7 +729,10 @@
      #[inline]
      pub fn is_element_backed(&self) -> bool {
          use selectors::parser::PseudoElement;
@@ -10027,11 +10054,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -356,7 +746,40 @@
-             )
+@@ -357,6 +748,39 @@
      }
  }
-+
+ 
 +/// pyro: the element state `:target-current` matches. Servo has no state of its own for it; this
 +/// Gecko devtools bit is never set by Servo.
 +pub const TARGET_CURRENT: ElementState = ElementState::STYLEEDITOR_TRANSITIONING;
@@ -10039,7 +10065,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 +/// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 +pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
- 
++
 +// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
 +// the states (a block of its own, apart from the ones above).
 +/// pyro: the element state `:interest-source` matches (an invoker that has interest).
@@ -10068,7 +10094,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
  
-@@ -364,6 +787,36 @@
+@@ -364,6 +788,36 @@
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
  
@@ -10105,7 +10131,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -373,9 +826,16 @@
+@@ -373,9 +827,16 @@
      AnyLink,
      Autofill,
      Checked,
@@ -10122,7 +10148,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -388,6 +848,8 @@
+@@ -388,6 +849,8 @@
      Indeterminate,
      Invalid,
      Lang(Lang),
@@ -10131,7 +10157,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Link,
      Modal,
      MozInert,
-@@ -395,9 +857,27 @@
+@@ -395,9 +858,27 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
@@ -10159,7 +10185,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      PlaceholderShown,
      PopoverOpen,
      ReadOnly,
-@@ -405,10 +885,24 @@
+@@ -405,10 +886,24 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -10184,7 +10210,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
-@@ -417,14 +911,33 @@
+@@ -417,14 +912,33 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -10219,7 +10245,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn visit<V>(&self, _: &mut V) -> bool {
          true
      }
-@@ -438,15 +951,76 @@
+@@ -438,15 +952,76 @@
          use self::NonTSPseudoClass::*;
          if let Lang(ref lang) = *self {
              dest.write_str(":lang(")?;
@@ -10297,7 +10323,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::CustomState(ref state) => {
                  dest.write_str(":state(")?;
                  state.0.to_css(dest)?;
-@@ -471,21 +1045,34 @@
+@@ -471,21 +1046,34 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -10333,7 +10359,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,20 +1105,40 @@
+@@ -518,20 +1106,40 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -10375,7 +10401,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +1174,14 @@
+@@ -567,6 +1175,14 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -10390,7 +10416,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -620,9 +1235,13 @@
+@@ -620,9 +1236,13 @@
      fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
@@ -10405,7 +10431,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
              "disabled" => NonTSPseudoClass::Disabled,
-@@ -640,12 +1259,25 @@
+@@ -640,12 +1260,25 @@
              "open" => NonTSPseudoClass::Open,
              "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
@@ -10431,7 +10457,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -658,9 +1290,9 @@
+@@ -658,9 +1291,9 @@
                  }
                  NonTSPseudoClass::MozInert
              },
@@ -10444,7 +10470,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-moz-topmost-modal" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -669,6 +1301,14 @@
+@@ -669,6 +1302,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -10459,7 +10485,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,16 +1327,82 @@
+@@ -687,16 +1328,82 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -10545,7 +10571,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
  
-@@ -714,9 +1420,30 @@
+@@ -714,9 +1421,30 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -10577,7 +10603,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,11 +1496,59 @@
+@@ -769,11 +1497,59 @@
                  }
                  ServoTableWrapper
              },
@@ -10638,7 +10664,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      fn default_namespace(&self) -> Option<Namespace> {
-@@ -959,6 +1734,11 @@
+@@ -959,6 +1735,11 @@
              .map(|v| SelectorAttrValue::from(v as &str))
      }
  
@@ -10679,7 +10705,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-05 09:43:47
++++ b/style_adjuster.rs	2026-12-06 00:03:54
 @@ -186,6 +186,99 @@
              .set_adjusted_display(new_display, false);
      }
@@ -10818,7 +10844,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -231,8 +355,16 @@
+@@ -231,8 +355,25 @@
  
          blockify_if!(self.style.is_root_element);
          if !self.skip_item_display_fixup(element) {
@@ -10831,13 +10857,22 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +                    crate::values::computed::Appearance::Listbox | crate::values::computed::Appearance::Menulist
 +                );
 +            if !parent_is_base_select {
++                use crate::values::specified::box_::{DisplayInside, DisplayOutside};
 +                let parent_display = *parent_box.get_display();
-+                blockify_if!(parent_display.is_item_container());
++                // pyro: MathML Core § 2.1: HTML children of a MathML layout box (`display: math`,
++                // represented in the UA sheet by inline-flow MathML elements) are blockified, as
++                // Chromium's `LayoutNG` MathML box does (`first-line-first-letter-pseudo-elements-004`).
++                let in_math_layout = element.is_some_and(|e| {
++                    !e.is_mathml_element()
++                        && e.traversal_parent().is_some_and(|p| p.is_mathml_element())
++                }) && parent_display.outside() == DisplayOutside::Inline
++                    && parent_display.inside() == DisplayInside::Flow;
++                blockify_if!(parent_display.is_item_container() || parent_display.is_pyro_math() || in_math_layout);
 +            }
          }
  
          let is_item_or_root = blockify;
-@@ -240,12 +372,19 @@
+@@ -240,12 +381,19 @@
          blockify_if!(self.style.is_floating());
          blockify_if!(self.style.is_absolutely_positioned());
  
@@ -10858,7 +10893,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          if display != blockified_display {
              self.style
                  .mutate_box()
-@@ -392,7 +531,8 @@
+@@ -275,6 +423,11 @@
+             .is_item_container()
+             || self
+                 .style
++                .get_parent_box()
++                .get_display()
++                .is_pyro_math()
++            || self
++                .style
+                 .get_parent_flags()
+                 .contains(ComputedValueFlags::DISPLAY_CONTENTS_IN_ITEM_CONTAINER)
+         {
+@@ -392,7 +545,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -10868,7 +10915,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -406,6 +546,51 @@
+@@ -406,6 +560,51 @@
          }
      }
  
@@ -10920,7 +10967,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
      /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
      /// "Computed value: as specified, except with `visible`/`clip` computing to
-@@ -419,9 +604,14 @@
+@@ -419,9 +618,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -10937,19 +10984,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -493,6 +683,31 @@
-             return;
+@@ -502,6 +706,31 @@
          }
+     }
  
-+        let pos = self.style.mutate_position();
-+        if let Some(width) = new_width {
-+            pos.set_contain_intrinsic_width(width);
-+        }
-+        if let Some(height) = new_height {
-+            pos.set_contain_intrinsic_height(height);
-+        }
-+    }
-+
 +    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
 +    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
 +    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
@@ -10966,10 +11004,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if new_width.is_none() && new_height.is_none() {
 +            return;
 +        }
-         let pos = self.style.mutate_position();
-         if let Some(width) = new_width {
-             pos.set_contain_intrinsic_width(width);
-@@ -547,6 +762,7 @@
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
+     /// Handles the relevant sections in:
+     ///
+     /// https://drafts.csswg.org/css-display/#unbox-html
+@@ -547,6 +776,7 @@
          let new_collapse = match old_collapse {
              WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => old_collapse,
              WhiteSpaceCollapse::Collapse
@@ -10977,7 +11024,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              | WhiteSpaceCollapse::PreserveSpaces
              | WhiteSpaceCollapse::PreserveBreaks => WhiteSpaceCollapse::Preserve,
          };
-@@ -602,7 +818,6 @@
+@@ -602,7 +832,6 @@
              .set_text_align(TextAlign::Start)
      }
  
@@ -10985,7 +11032,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      fn should_suppress_linebreak<E>(&self, element: Option<E>) -> bool
      where
          E: TElement,
-@@ -627,17 +842,21 @@
+@@ -627,17 +856,21 @@
                  return true;
              }
          }
@@ -11015,7 +11062,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              Display::RubyBaseContainer | Display::RubyTextContainer
                  if element.is_none_or(|e| e.is_html_element()) =>
              {
-@@ -655,13 +874,10 @@
+@@ -655,13 +888,10 @@
      /// * inlinify block descendants,
      /// * suppress border and padding for ruby level containers,
      /// * correct unicode-bidi.
@@ -11029,7 +11076,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          let self_display = *self.style.get_box().get_display();
          // Check whether line break should be suppressed for this element.
          if self.should_suppress_linebreak(element) {
-@@ -688,7 +904,10 @@
+@@ -688,7 +918,10 @@
  
          // Force bidi isolation on all internal ruby boxes and ruby container
          // per spec https://drafts.csswg.org/css-ruby-1/#bidi
@@ -11040,7 +11087,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              let new_value = match *self.style.get_text().get_unicode_bidi() {
                  UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                  UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
-@@ -793,7 +1012,9 @@
+@@ -793,7 +1026,9 @@
              a => a,
          };
  
@@ -11051,7 +11098,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1042,253 @@
+@@ -821,6 +1056,242 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -11223,20 +11270,9 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        }
 +        .min(3. * em)
 +        .max(min_px);
-+        let min_w_bound = 6. * em;
-+        let max_w_bound = 3. * min_w_bound;
-+        let min_w = line(&position.min_width, 0.).max(min_w_bound).min(max_w_bound);
-+        let max_w = match &position.max_width {
-+            GenericMaxSize::LengthPercentage(lp) => lp.0.to_length().map_or(max_w_bound, |l| l.px()),
-+            _ => max_w_bound,
-+        }
-+        .min(max_w_bound)
-+        .max(min_w);
 +        let pos = self.style.mutate_position();
 +        pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(min_px))));
 +        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(max_px))));
-+        pos.set_min_width(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_w)))));
-+        pos.set_max_width(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(max_w)))));
 +        // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
 +        let border = self.style.get_border();
 +        let bw = [
@@ -11305,11 +11341,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1029,7 +1497,32 @@
-             pos.set_align_self(flipped);
+@@ -1030,6 +1501,31 @@
          } else {
              pos.set_justify_self(flipped);
-+        }
+         }
 +    }
 +
 +    /// pyro: `backface-visibility: hidden` on an element participating in a 3D rendering context
@@ -11329,7 +11364,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +            || box_style.will_change.bits.contains(WillChangeBits::FIXPOS_CB_NON_SVG)
 +        {
 +            return;
-         }
++        }
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
@@ -11338,7 +11373,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      }
  
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-@@ -1064,7 +1557,20 @@
+@@ -1064,7 +1560,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -11359,7 +11394,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1578,15 @@
+@@ -1072,6 +1581,15 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -11375,7 +11410,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1597,25 @@
+@@ -1082,14 +1600,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }
@@ -13078,7 +13113,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-05 22:09:43
++++ b/stylist.rs	2026-12-06 06:26:24
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -13099,23 +13134,25 @@ diff -ruN a/stylist.rs b/stylist.rs
  };
  use crate::stylesheets::{CustomMediaEvaluator, CustomMediaMap};
  use crate::substitution::AttrTaint;
-@@ -474,6 +474,12 @@
-     user: CascadeData,
-     author: CascadeData,
+@@ -476,6 +476,12 @@
      per_origin: PerOrigin<()>,
-+}
-+
+ }
+ 
 +impl std::fmt::Debug for DocumentCascadeData {
 +    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 +        f.debug_struct("DocumentCascadeData").finish_non_exhaustive()
 +    }
- }
- 
++}
++
  impl Default for DocumentCascadeData {
-@@ -527,6 +533,15 @@
+     fn default() -> Self {
+         Self {
+@@ -525,6 +531,15 @@
+             iter: self.per_origin.iter_origins_rev(),
+             cascade_data: self,
          }
-     }
- 
++    }
++
 +    /// Look up the highest-precedence `@location` rule by `--name`.
 +    pub fn lookup_location(&self, name: &Atom) -> Option<&Arc<LocationRule>> {
 +        self.iter_origins()
@@ -13123,25 +13160,23 @@ diff -ruN a/stylist.rs b/stylist.rs
 +            .filter(|(rule, _)| rule.name.0 == *name)
 +            .last()
 +            .map(|(rule, _)| rule)
-+    }
-+
+     }
+ 
      fn custom_media_for_sheet(
-         &self,
-         s: &StylistSheet,
-@@ -1040,6 +1055,13 @@
-     #[inline]
-     pub fn iter_extra_data_origins_rev(&self) -> ExtraStyleDataIterator<'_> {
+@@ -1042,6 +1057,13 @@
          ExtraStyleDataIterator(self.cascade_data.iter_origins_rev())
-+    }
-+
+     }
+ 
 +    /// Whether active cascade data contains a container condition.
 +    pub fn has_container_queries(&self) -> bool {
 +        self.cascade_data
 +            .iter_origins()
 +            .any(|(data, _)| data.container_conditions.len() > 1)
-     }
- 
++    }
++
      /// Returns the number of selectors.
+     pub fn num_selectors(&self) -> usize {
+         self.cascade_data
 @@ -1217,6 +1239,74 @@
          }
  
@@ -13217,19 +13252,10 @@ diff -ruN a/stylist.rs b/stylist.rs
      }
  
      /// Execute callback for all applicable style rule data.
-@@ -1352,6 +1442,28 @@
-     where
-         E: TElement,
-     {
-+        self.lazily_compute_pseudo_element_style_in_tree(
-+            guards, element, pseudo, rule_inclusion, originating_element_style, is_probe, matching_fn, false,
-+        )
-+    }
-+
-+    /// pyro: [`Self::lazily_compute_pseudo_element_style`] for a pseudo-element of a pseudo-element tree
-+    /// (`::view-transition-group(x)`...) that `only_child` says is its parent's only child (what
-+    /// `:only-child` after the pseudo-element matches).
-+    pub fn lazily_compute_pseudo_element_style_in_tree<E>(
+@@ -1340,6 +1430,64 @@
+     /// Check the documentation on lazy pseudo-elements in
+     /// docs/components/style.md
+     pub fn lazily_compute_pseudo_element_style<E>(
 +        &self,
 +        guards: &StylesheetGuards,
 +        element: E,
@@ -13238,15 +13264,68 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        originating_element_style: &ComputedValues,
 +        is_probe: bool,
 +        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
-+        only_child: bool,
 +    ) -> Option<Arc<ComputedValues>>
 +    where
 +        E: TElement,
 +    {
-         let cascade_inputs = self.lazy_pseudo_rules(
-             guards,
-             element,
-@@ -1360,6 +1472,7 @@
++        self.lazily_compute_pseudo_element_style_in_tree(
++            guards, element, pseudo, rule_inclusion, originating_element_style, is_probe, matching_fn, false,
++        )
++    }
++
++    /// pyro: [`Self::lazily_compute_pseudo_element_style`] with web-animation declarations
++    /// cascaded at animation priority on top of the pseudo-element's rules.
++    pub fn lazily_compute_pseudo_element_style_with_animations<E>(
++        &self,
++        guards: &StylesheetGuards,
++        element: E,
++        pseudo: &PseudoElement,
++        rule_inclusion: RuleInclusion,
++        originating_element_style: &ComputedValues,
++        is_probe: bool,
++        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
++        animations: Option<Arc<Locked<PropertyDeclarationBlock>>>,
++    ) -> Option<Arc<ComputedValues>>
++    where
++        E: TElement,
++    {
++        let cascade_inputs = self.lazy_pseudo_rules_with_animations(
++            guards,
++            element,
++            originating_element_style,
++            pseudo,
++            is_probe,
++            rule_inclusion,
++            matching_fn,
++            false,
++            animations,
++        )?;
++
++        Some(self.compute_pseudo_element_style_with_inputs(
++            cascade_inputs,
++            pseudo,
++            guards,
++            Some(originating_element_style),
++            Some(element),
++        ))
++    }
++
++    /// pyro: [`Self::lazily_compute_pseudo_element_style`] for a pseudo-element of a pseudo-element tree
++    /// (`::view-transition-group(x)`...) that `only_child` says is its parent's only child (what
++    /// `:only-child` after the pseudo-element matches).
++    pub fn lazily_compute_pseudo_element_style_in_tree<E>(
+         &self,
+         guards: &StylesheetGuards,
+         element: E,
+@@ -1348,6 +1496,7 @@
+         originating_element_style: &ComputedValues,
+         is_probe: bool,
+         matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
++        only_child: bool,
+     ) -> Option<Arc<ComputedValues>>
+     where
+         E: TElement,
+@@ -1360,6 +1509,7 @@
              is_probe,
              rule_inclusion,
              matching_fn,
@@ -13254,7 +13333,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          )?;
  
          Some(self.compute_pseudo_element_style_with_inputs(
-@@ -1371,6 +1484,65 @@
+@@ -1371,6 +1521,65 @@
          ))
      }
  
@@ -13320,7 +13399,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// Computes a pseudo-element style lazily using the given CascadeInputs.
      /// This can be used for truly lazy pseudo-elements or to avoid redoing
      /// selector matching for eager pseudo-elements when we need to recompute
-@@ -1583,11 +1755,12 @@
+@@ -1583,11 +1792,40 @@
          is_probe: bool,
          rule_inclusion: RuleInclusion,
          matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
@@ -13330,11 +13409,51 @@ diff -ruN a/stylist.rs b/stylist.rs
          E: TElement,
      {
 -        debug_assert!(pseudo.is_lazy());
++        self.lazy_pseudo_rules_with_animations(
++            guards,
++            element,
++            originating_element_style,
++            pseudo,
++            is_probe,
++            rule_inclusion,
++            matching_fn,
++            only_child,
++            None,
++        )
++    }
++
++    fn lazy_pseudo_rules_with_animations<E>(
++        &self,
++        guards: &StylesheetGuards,
++        element: E,
++        originating_element_style: &ComputedValues,
++        pseudo: &PseudoElement,
++        is_probe: bool,
++        rule_inclusion: RuleInclusion,
++        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
++        only_child: bool,
++        animations: Option<Arc<Locked<PropertyDeclarationBlock>>>,
++    ) -> Option<CascadeInputs>
++    where
++        E: TElement,
++    {
 +        debug_assert!(pseudo.is_lazy() || matches!(pseudo, PseudoElement::Selection));
  
          let mut selector_caches = SelectorCaches::default();
          // No need to bother setting the selector flags when we're computing
-@@ -1610,7 +1783,9 @@
+@@ -1598,7 +1836,10 @@
+             NeedsSelectorFlags::Yes
+         };
+ 
+-        let animation_declarations = AnimationDeclarations::default();
++        let animation_declarations = AnimationDeclarations {
++            animations,
++            transitions: None,
++        };
+         let mut declarations = ApplicableDeclarationList::new();
+         let mut matching_context = MatchingContext::<'_, E::Impl>::new(
+             MatchingMode::ForStatelessPseudoElement,
+@@ -1610,7 +1851,9 @@
          );
  
          matching_context.pseudo_element_matching_fn = matching_fn;
@@ -13344,7 +13463,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
          self.push_applicable_declarations(
              element,
-@@ -1623,10 +1798,9 @@
+@@ -1623,10 +1866,9 @@
              &mut matching_context,
          );
  
@@ -13358,7 +13477,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          let rules = self.rule_tree.compute_rule_node(&mut declarations, guards);
  
          let mut visited_rules = None;
-@@ -1644,7 +1818,9 @@
+@@ -1644,7 +1886,9 @@
                  MatchingForInvalidation::No,
              );
              matching_context.pseudo_element_matching_fn = matching_fn;
@@ -13368,7 +13487,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
              self.push_applicable_declarations(
                  element,
-@@ -1667,6 +1843,10 @@
+@@ -1667,6 +1911,10 @@
              }
          }
  
@@ -13379,7 +13498,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          Some(CascadeInputs {
              rules: Some(rules),
              visited_rules,
-@@ -1686,6 +1866,12 @@
+@@ -1686,6 +1934,12 @@
      /// Also, the device that arrives here may need to take the viewport rules
      /// into account.
      pub fn set_device(&mut self, device: Device, guards: &StylesheetGuards) -> OriginSet {
@@ -13392,7 +13511,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          self.device = device;
          self.media_features_change_changed_style(guards, &self.device)
      }
-@@ -1757,6 +1943,8 @@
+@@ -1757,6 +2011,8 @@
          let mut cur = element;
          let mut pseudos = SmallVec::<[_; 2]>::new();
          if let Some(pseudo) = pseudo_element {
@@ -13401,7 +13520,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              pseudos.push(pseudo.clone());
          }
          while let Some(p) = cur.implemented_pseudo_element() {
-@@ -1857,7 +2045,36 @@
+@@ -1857,7 +2113,36 @@
          self.lookup_element_dependent_at_rule(element, |data| data.animations.get(name))
      }
  
@@ -13439,7 +13558,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// <https://drafts.csswg.org/css-view-transitions-2/#resolve-view-transition-rule>
      #[inline]
      pub fn last_view_transition_rule(&self) -> Option<&Arc<ViewTransitionRule>> {
-@@ -1870,7 +2087,7 @@
+@@ -1870,7 +2155,7 @@
  
      /// Returns the registered `@position-try-rule` animation for the specified name.
      #[inline]
@@ -13448,7 +13567,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          &'a self,
          name: &Atom,
          scope: CascadeLevel,
-@@ -1913,12 +2130,17 @@
+@@ -1913,12 +2198,17 @@
      where
          E: TElement,
      {
@@ -13467,7 +13586,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
          // Note that, by the time we're revalidating, we're guaranteed that the
          // candidate and the entry have the same id, classes, and local name.
-@@ -1982,7 +2204,8 @@
+@@ -1982,7 +2272,8 @@
          selector_caches: &mut SelectorCaches,
          needs_selector_flags: NeedsSelectorFlags,
      ) -> ScopeRevalidationResult {
@@ -13477,7 +13596,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              MatchingMode::Normal,
              None,
              selector_caches,
-@@ -1990,6 +2213,10 @@
+@@ -1990,6 +2281,10 @@
              needs_selector_flags,
              MatchingForInvalidation::No,
          );
@@ -13488,17 +13607,17 @@ diff -ruN a/stylist.rs b/stylist.rs
  
          let mut result = ScopeRevalidationResult::default();
          let matches_document_rules =
-@@ -2407,6 +2634,9 @@
- 
+@@ -2408,6 +2703,9 @@
      /// A list of effective font-palette-values rules.
      pub font_palette_values: LayerOrderedVec<Arc<FontPaletteValuesRule>>,
-+
+ 
 +    /// Effective custom functions by dashed name.
 +    pub functions: LayerOrderedMap<Arc<crate::stylesheets::FunctionRule>>,
- 
++
      /// A map of effective counter-style rules.
      pub counter_styles: LayerOrderedMap<Arc<Locked<CounterStyleRule>>>,
-@@ -2419,6 +2649,8 @@
+ 
+@@ -2419,6 +2717,8 @@
  
      /// A list of effective @view-transition rules.
      pub view_transitions: LayerOrderedVec<Arc<ViewTransitionRule>>,
@@ -13507,14 +13626,16 @@ diff -ruN a/stylist.rs b/stylist.rs
  }
  
  impl ExtraStyleData {
-@@ -2487,23 +2719,31 @@
-         self.view_transitions.push(rule.clone(), layer)
-     }
+@@ -2485,25 +2785,33 @@
  
-+    fn add_location(&mut self, rule: &Arc<LocationRule>, layer: LayerId) {
-+        self.locations.push(rule.clone(), layer)
+     fn add_view_transition(&mut self, rule: &Arc<ViewTransitionRule>, layer: LayerId) {
+         self.view_transitions.push(rule.clone(), layer)
 +    }
 +
++    fn add_location(&mut self, rule: &Arc<LocationRule>, layer: LayerId) {
++        self.locations.push(rule.clone(), layer)
+     }
+ 
      fn sort_by_layer(&mut self, layers: &[CascadeLayer]) {
          self.font_faces.sort(layers);
          self.font_feature_values.sort(layers);
@@ -13539,7 +13660,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      }
  }
  
-@@ -2536,6 +2776,7 @@
+@@ -2536,6 +2844,7 @@
          let mut n = 0;
          n += self.font_faces.shallow_size_of(ops);
          n += self.font_feature_values.shallow_size_of(ops);
@@ -13547,7 +13668,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          n += self.font_palette_values.shallow_size_of(ops);
          n += self.counter_styles.shallow_size_of(ops);
          n += self.position_try_rules.shallow_size_of(ops);
-@@ -2645,7 +2886,7 @@
+@@ -2645,7 +2954,7 @@
  
  fn component_needs_revalidation(c: &Component<SelectorImpl>) -> bool {
      match *c {
@@ -13556,11 +13677,21 @@ diff -ruN a/stylist.rs b/stylist.rs
          | Component::AttributeInNoNamespace { .. }
          | Component::AttributeOther(_)
          | Component::Empty
-@@ -2863,6 +3104,82 @@
-     fn clear(&mut self) {
+@@ -2826,6 +3135,10 @@
+             current = current.pseudos_map.get(pseudo)?;
+         }
+         Some(&current.element_map)
++    }
++
++    fn has_any_rules(&self, empty: &impl Fn(&Map) -> bool) -> bool {
++        !empty(&self.element_map) || self.pseudos_map.iter().any(|sub| sub.has_any_rules(empty))
+     }
+ 
+     /// Measures heap usage.
+@@ -2864,8 +3177,84 @@
          self.element_map.clear();
          self.pseudos_map.clear();
-+    }
+     }
 +}
 +
 +/// pyro: the `::before` and `::after` rules (one pseudo-element level, in
@@ -13577,8 +13708,8 @@ diff -ruN a/stylist.rs b/stylist.rs
 +/// pseudo-element generate a box (see `BoxGeneratingPseudoRules`).
 +pub fn declarations_may_generate_pseudo_box(block: &PropertyDeclarationBlock) -> bool {
 +    BoxGeneratingPseudoRules::declarations_may_generate_box(block)
-+}
-+
+ }
+ 
 +#[derive(Clone, Debug, Default, MallocSizeOf)]
 +struct BoxGeneratingPseudoRules {
 +    before: SelectorMap<Rule>,
@@ -13636,10 +13767,13 @@ diff -ruN a/stylist.rs b/stylist.rs
 +    fn shrink_if_needed(&mut self) {
 +        self.before.shrink_if_needed();
 +        self.after.shrink_if_needed();
-     }
- }
- 
-@@ -3261,6 +3578,7 @@
++    }
++}
++
+ /// The id of a given layer, a sequentially-increasing identifier.
+ #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, PartialOrd, Ord)]
+ pub struct LayerId(u16);
+@@ -3261,6 +3650,7 @@
  #[derive(Copy, Clone, Debug, MallocSizeOf)]
  enum StylistImplicitScopeRoot {
      Normal(ImplicitScopeRoot),
@@ -13647,7 +13781,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      Cached(usize),
  }
  // Should be safe, only mutated through mutable methods in `Stylist`.
-@@ -3360,6 +3678,10 @@
+@@ -3360,6 +3750,10 @@
      /// The data coming from normal style rules that apply to elements at this
      /// cascade level.
      normal_rules: ElementAndPseudoRules,
@@ -13658,7 +13792,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
      /// The `:host` pseudo rules that are the rightmost selector (without
      /// accounting for pseudo-elements), or `:scope` rules that may match
-@@ -3522,10 +3844,22 @@
+@@ -3522,10 +3916,22 @@
  }
  
  impl CascadeData {
@@ -13681,7 +13815,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              featureless_host_rules: None,
              slotted_rules: None,
              part_rules: None,
-@@ -3732,6 +4066,25 @@
+@@ -3732,6 +4138,38 @@
          self.normal_rules.rules(pseudo_elements)
      }
  
@@ -13693,21 +13827,34 @@ diff -ruN a/stylist.rs b/stylist.rs
 +    }
 +
 +    /// pyro: whether any rule here is for `pseudo`, in any of the maps the rule
-+    /// collector reads for it.
++    /// collector reads for it (including chained pseudo-elements such as
++    /// `::picker(select)::highlight(...)`).
 +    pub fn has_rules_for_pseudo(&self, pseudo: &PseudoElement) -> bool {
-+        let pseudos = std::slice::from_ref(pseudo);
-+        self.normal_rules(pseudos).is_some_and(|m| !m.is_empty())
++        self.normal_rules
++            .pseudos_map
++            .get(pseudo)
++            .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
 +            || self
-+                .featureless_host_rules(pseudos)
-+                .is_some_and(|m| !m.is_empty())
-+            || self.slotted_rules(pseudos).is_some_and(|m| !m.is_empty())
-+            || self.part_rules(pseudos).is_some_and(|m| !m.is_empty())
++                .featureless_host_rules
++                .as_ref()
++                .and_then(|r| r.pseudos_map.get(pseudo))
++                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
++            || self
++                .slotted_rules
++                .as_ref()
++                .and_then(|r| r.pseudos_map.get(pseudo))
++                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
++            || self
++                .part_rules
++                .as_ref()
++                .and_then(|r| r.pseudos_map.get(pseudo))
++                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
 +    }
 +
      /// Returns the featureless pseudo rule map for a given pseudo-element.
      #[inline]
      pub fn featureless_host_rules(
-@@ -3794,12 +4147,33 @@
+@@ -3794,12 +4232,33 @@
              if condition_ref.conditions.is_empty() {
                  return true;
              }
@@ -13743,7 +13890,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                          &mut context.extra_data.cascade_input_flags,
                      )
                      .to_bool(/* unknown = */ false)
-@@ -3850,6 +4224,7 @@
+@@ -3850,6 +4309,7 @@
  
      fn shrink_maps_if_needed(&mut self) {
          self.normal_rules.shrink_if_needed();
@@ -13751,7 +13898,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          if let Some(ref mut host_rules) = self.featureless_host_rules {
              host_rules.shrink_if_needed();
          }
-@@ -3955,10 +4330,20 @@
+@@ -3955,10 +4415,20 @@
          quirks_mode: QuirksMode,
          mut collected_scope_dependencies: Option<&mut Vec<Dependency>>,
      ) -> Result<(), AllocErr> {
@@ -13773,7 +13920,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              let pseudo_elements = selector.pseudo_elements();
              let inner_pseudo_element = pseudo_elements.first();
              if let Some(pseudo) = inner_pseudo_element {
-@@ -4102,6 +4487,15 @@
+@@ -4102,6 +4572,15 @@
                  // :scope may match featureless shadow host if the scope
                  // root is the shadow root.
                  // See https://github.com/w3c/csswg-drafts/issues/9025
@@ -13789,7 +13936,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  let rules = if matches_featureless_host_only {
                      self.featureless_host_rules.get_or_insert_with(Box::default)
                  } else if rule.selector.is_slotted() {
-@@ -4249,6 +4643,47 @@
+@@ -4249,6 +4728,47 @@
                      self.extra_data
                          .add_font_face(rule, containing_rule_state.layer_id);
                  },
@@ -13837,7 +13984,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  CssRule::FontFeatureValues(ref rule) => {
                      self.extra_data
                          .add_font_feature_values(rule, containing_rule_state.layer_id);
-@@ -4284,6 +4719,10 @@
+@@ -4284,6 +4804,10 @@
                      self.extra_data
                          .add_view_transition(rule, containing_rule_state.layer_id);
                  },
@@ -13848,7 +13995,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  _ => {
                      handled = false;
                  },
-@@ -4476,7 +4915,14 @@
+@@ -4476,7 +5000,14 @@
                                  | ImplicitScopeRoot::DocumentElement => {
                                      StylistImplicitScopeRoot::Normal(root)
                                  },
@@ -13863,7 +14010,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                                  | ImplicitScopeRoot::InShadowTree(_) => {
                                      // Style data can be shared between shadow trees, so we must
                                      // query the implicit root for that specific tree.
-@@ -4714,7 +5160,8 @@
+@@ -4714,7 +5245,8 @@
                  | CssRule::AppearanceBase(..)
                  | CssRule::CustomMedia(..)
                  | CssRule::PositionTry(..)
@@ -13873,10 +14020,12 @@ diff -ruN a/stylist.rs b/stylist.rs
                      // Not affected by device changes. @custom-media is handled by the potential
                      // @media rules referencing it being handled.
                      continue;
-@@ -4746,6 +5193,53 @@
+@@ -4744,6 +5276,53 @@
+ 
+                     if !effective_now {
                          iter.skip_children();
-                     }
-                 },
++                    }
++                },
 +                CssRule::Function(ref rule) => {
 +                    fn function_media_matches(
 +                        stmts: &[crate::stylesheets::function_rule::FunctionStatement],
@@ -13922,12 +14071,10 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                        &self.effective_media_query_results,
 +                    ) {
 +                        return false;
-+                    }
-+                },
+                     }
+                 },
                  CssRule::Media(ref media_rule) => {
-                     let mq = media_rule.media_queries.read_with(guard);
-                     let effective_now = mq.evaluate(
-@@ -4817,6 +5311,7 @@
+@@ -4817,6 +5396,7 @@
      /// Clears the cascade data, but not the invalidation data.
      fn clear_cascade_data(&mut self) {
          self.normal_rules.clear();
@@ -16881,7 +17028,7 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
          }
 diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percentage.rs
 --- a/values/computed/length_percentage.rs	2026-11-11 19:55:57
-+++ b/values/computed/length_percentage.rs	2026-12-02 15:18:45
++++ b/values/computed/length_percentage.rs	2026-12-06 00:03:54
 @@ -149,6 +149,10 @@
          Self::new_percent(Percentage::hundred())
      }
@@ -16893,12 +17040,10 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
      fn to_calc_node(&self) -> CalcNode {
          match self.unpack() {
              Unpacked::Length(l) => CalcNode::Leaf(ComputedLeaf::Length(l)),
-@@ -157,6 +161,21 @@
-             )),
-             Unpacked::Calc(p) => p.node.clone(),
+@@ -159,6 +163,21 @@
          }
-+    }
-+
+     }
+ 
 +    pub(crate) fn substitute_size(&self, basis: &Self) -> Self {
 +        let mut result = self.to_calc_node();
 +        result.visit_depth_first(|node| {
@@ -16912,9 +17057,11 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +            }
 +        });
 +        Self::new_calc(result, AllowedNumericType::All)
-     }
- 
++    }
++
      fn map_lengths(&self, mut map_fn: impl FnMut(Length) -> Length) -> Self {
+         match self.unpack() {
+             Unpacked::Length(l) => Self::new_length(map_fn(l)),
 @@ -234,6 +253,9 @@
      pub fn new_calc(mut node: CalcNode, clamping_mode: AllowedNumericType) -> Self {
          node.simplify_and_sort();
@@ -16925,7 +17072,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
          match node {
              CalcNode::Leaf(l) => match l {
                  ComputedLeaf::Length(l) => {
-@@ -270,6 +292,16 @@
+@@ -270,7 +292,28 @@
          Self(NumericUnion::boxed(calc))
      }
  
@@ -16939,10 +17086,22 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +        }))
 +    }
 +
++    /// Returns the pixel length if this is an unsimplified single-length `calc(<px>)`.
      #[inline]
++    pub fn calc_length(&self) -> Option<Length> {
++        if let Unpacked::Calc(c) = self.unpack() {
++            if let CalcNode::Leaf(ComputedLeaf::Length(l)) = c.node {
++                return Some(Length::new(c.clamping_mode.clamp(l.px())));
++            }
++        }
++        None
++    }
++
++    #[inline]
      fn unpack_mut<'a>(&'a mut self) -> UnpackedMut<'a> {
          match self.0.unpack_mut() {
-@@ -317,10 +349,33 @@
+             tagged::UnpackedMut::Boxed(calc) => UnpackedMut::Calc(calc),
+@@ -317,13 +360,36 @@
      /// Resolves the percentage.
      #[inline]
      pub fn resolve(&self, basis: Length) -> Length {
@@ -16956,9 +17115,9 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
              Unpacked::Percentage(p) => (basis * p.0).normalized(),
 -            Unpacked::Calc(c) => c.resolve(basis),
 +            Unpacked::Calc(c) => c.resolve_size(size, basis),
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// Resolves an intrinsic calculation without assuming an indefinite percentage basis is zero.
 +    pub fn resolve_size_with_optional_basis(&self, size: Length, basis: Option<Length>) -> Option<Length> {
 +        if let Some(basis) = basis { return Some(self.resolve_size(size, basis)); }
@@ -16974,10 +17133,13 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +                let ComputedLeaf::Length(length) = value else { return None };
 +                Some(Length::new(calc.clamping_mode.clamp(length.px())).normalized())
 +            }
-         }
-     }
- 
-@@ -640,15 +695,42 @@
++        }
++    }
++
+     /// Resolves the percentage. Just an alias of resolve().
+     #[inline]
+     pub fn percentage_relative_to(&self, basis: Length) -> Length {
+@@ -640,15 +706,42 @@
  }
  
  impl CalcLengthPercentage {
@@ -17021,7 +17183,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
                  } else {
                      leaf.clone()
                  })
-@@ -820,7 +902,7 @@
+@@ -820,7 +913,7 @@
  
          let node = self.0.node.map_leaves(|leaf| match *leaf {
              Leaf::Percentage(p) => {
@@ -17030,7 +17192,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
              },
              Leaf::Length(l) => ComputedLeaf::Length({
                  let result =
-@@ -987,14 +1069,41 @@
+@@ -987,14 +1080,41 @@
                      }
                  }
  
@@ -17078,7 +17240,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
              },
          })
      }
-@@ -1003,6 +1112,12 @@
+@@ -1003,6 +1123,12 @@
  /// A wrapper of LengthPercentage, whose value must be >= 0.
  pub type NonNegativeLengthPercentage = NonNegative<LengthPercentage>;
  
@@ -17091,7 +17253,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
  impl NonNegativeLengthPercentage {
      /// Returns the used value.
      #[inline]
-@@ -1050,3 +1165,98 @@
+@@ -1050,3 +1176,98 @@
          });
      }
  }

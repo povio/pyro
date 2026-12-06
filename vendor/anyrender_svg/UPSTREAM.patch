@@ -23,10 +23,10 @@ index 14aded4..a32eae1 100644
  
 diff --git b/src/filter.rs b/src/filter.rs
 new file mode 100644
-index 0000000..eef5d0a
+index 0000000..de54ac9
 --- /dev/null
 +++ b/src/filter.rs
-@@ -0,0 +1,1129 @@
+@@ -0,0 +1,1147 @@
 +// Copyright 2024 the Vello Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -251,6 +251,15 @@ index 0000000..eef5d0a
 +    }
 +
 +    pub fn push_layer<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
++        self.push_layer_with(scene, transform, &mut crate::util::default_error_handler);
++    }
++
++    pub fn push_layer_with<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
++        &self,
++        scene: &mut S,
++        transform: Affine,
++        error_handler: &mut F,
++    ) {
 +        #[cfg(feature = "image")]
 +        let _resources = crate::util::RasterScope::enter();
 +        scene.push_layer(
@@ -262,12 +271,21 @@ index 0000000..eef5d0a
 +            Some(self.filter.clone()),
 +            None,
 +        );
-+        self.push_images(scene, transform);
++        self.push_images_with(scene, transform, error_handler);
 +    }
 +
 +    /// pyro: pushes the graph's `feImage` content sub-layers (`IMAGE_SOURCE`) inside an open
 +    /// filter or backdrop-filter layer.
 +    pub fn push_images<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
++        self.push_images_with(scene, transform, &mut crate::util::default_error_handler);
++    }
++
++    pub fn push_images_with<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
++        &self,
++        scene: &mut S,
++        transform: Affine,
++        error_handler: &mut F,
++    ) {
 +        #[cfg(feature = "image")]
 +        let _resources = crate::util::RasterScope::enter();
 +        for (k, &index) in self.images.iter().enumerate() {
@@ -296,7 +314,7 @@ index 0000000..eef5d0a
 +                image.root(),
 +                base,
 +                transform,
-+                &mut crate::util::default_error_handler,
++                error_handler,
 +                &ctx,
 +            );
 +            scene.pop_layer();
@@ -1422,7 +1440,7 @@ index 3370fa2..0daa95d 100644
      fn fill_rule_does_not_control_clipping() {
          assert_eq!(clip_rule("", r#"fill-rule="evenodd""#), Fill::NonZero);
 diff --git a/src/render.rs b/src/render.rs
-index 2e9e1c4..eb362ce 100644
+index 2e9e1c4..6d0ef84 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -2,112 +2,232 @@
@@ -2327,7 +2345,7 @@ index 2e9e1c4..eb362ce 100644
 +    backdrop_draw: Option<&(Affine, Rect, std::sync::Arc<anyrender::filters::Filter>, f32)>,
 +) {
 +    for graph in filters.iter().rev() {
-+        graph.push_layer(scene, ts);
++        graph.push_layer_with(scene, ts, error_handler);
 +    }
 +    let clip = filters.first().filter(|graph| graph.bounded).map(|graph| graph.region).filter(|region| {
 +        let content = g.stroke_bounding_box();
