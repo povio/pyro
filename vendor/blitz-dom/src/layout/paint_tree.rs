@@ -777,8 +777,10 @@ impl BaseDocument {
         let mut stack = vec![mc];
         let mut seen = 0usize;
         let mut has_clip = false;
+        let mut has_sc = false;
         let mut has_positioned = false;
         let mut has_nested_mc = false;
+        let mut escaping_oof = false;
         while let Some(id) = stack.pop() {
             seen += 1;
             if seen > 256 {
@@ -797,10 +799,10 @@ impl BaseDocument {
                 }) {
                     has_clip = true;
                 }
-                if node.z_index() == 0 {
-                    if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static) || is_sc(id) {
-                        has_positioned = true;
-                    }
+                if node.z_index() == 0
+                    && node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static)
+                {
+                    has_positioned = true;
                 }
                 if node.is_out_of_flow()
                     && node.z_index() == 0
@@ -820,10 +822,11 @@ impl BaseDocument {
                         at = crate::layout::scroll_markers::box_parent(&self.nodes, cur);
                     }
                     if !inside_mc && sc_of(Some(cb)) == mc_sc {
-                        return true;
+                        escaping_oof = true;
                     }
                 }
-                if is_sc(id) || node.is_paint_layer_root() {
+                if is_sc(id) {
+                    has_sc = true;
                     continue;
                 }
             }
@@ -831,7 +834,13 @@ impl BaseDocument {
             let children = lc.as_deref().unwrap_or(&self.nodes[id].children);
             stack.extend(children.iter().copied());
         }
-        if has_clip || !has_positioned {
+        if has_clip || has_sc || has_nested_mc {
+            return false;
+        }
+        if escaping_oof {
+            return true;
+        }
+        if !has_positioned {
             return false;
         }
         let Some(sc) = mc_sc else { return false };
@@ -846,9 +855,6 @@ impl BaseDocument {
             }
             at = crate::layout::scroll_markers::box_parent(&self.nodes, cur);
         }
-        if has_nested_mc {
-            return false;
-        }
         let mut peer_stack = vec![sc];
         let mut peer_seen = 0usize;
         while let Some(id) = peer_stack.pop() {
@@ -861,7 +867,7 @@ impl BaseDocument {
             }
             if id != sc {
                 let node = &self.nodes[id];
-                if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static) || is_sc(id) {
+                if node.primary_styles().is_some_and(|s| s.clone_position() != Position::Static) {
                     return true;
                 }
                 if node.is_paint_layer_root() {

@@ -1645,7 +1645,12 @@ fn measure_stacking_size<Tree: LayoutGridContainer>(
     let margin = item.margin.map(|margin| margin.resolve_or_zero(inline_basis, |val, basis| tree.calc(val, basis)));
     let (grid_margins, stacking_margins) = (margin.grid_axis_sum(gaxis), margin.grid_axis_sum(saxis));
     if let Some(size) = known.get_abs(saxis) {
-        return size + stacking_margins;
+        let exp = if saxis == AbsoluteAxis::Vertical && item.size.height.is_auto() {
+            tree.child_column_expansion(item.node)
+        } else {
+            0.0
+        };
+        return size + exp + stacking_margins;
     }
     let parent_size = with_abs(grid_area_size, saxis, stacking_inner);
     let available = with_abs(

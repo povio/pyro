@@ -521,10 +521,17 @@ impl LayoutPassState<'_> {
             output.size.height = (output.size.height - used).max(0.0);
         }
         if self.multicol_strip_depth > 0
-            && inputs.known_dimensions.height.is_none()
-            && let Some(exp) = self.column_expansion.get(&dom_node_id(node_id))
+            && let Some(&exp) = self.column_expansion.get(&dom_node_id(node_id))
         {
-            output.size.height += exp;
+            if inputs.known_dimensions.height.is_none() {
+                output.size.height += exp;
+            } else if self.nodes[dom_node_id(node_id)]
+                .primary_styles()
+                .is_some_and(|s| s.get_position().height.is_auto())
+            {
+                let target = output.size.height + exp;
+                output.size.height = output.size.height.max(output.scrollable_overflow_rect.bottom().min(target));
+            }
         }
         match line_clamp {
             Some(max_lines) => self.clamp_lines(dom_node_id(node_id), max_lines, inputs, &mut output),
