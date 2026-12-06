@@ -1221,7 +1221,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         clamped + shift
     };
     if let Some(center) = anchor_center {
-        let shift = anchor_container.map_or(Point::ZERO, |container| tree.position_try_scroll_offset_in_layout_axes(candidate.node, container));
+        let shift = anchor_container.map_or(Point::ZERO, |container| tree.anchor_center_scroll_offset(candidate.node, container, trial));
         let delta = Point { x: shift.x - area_shift.x, y: shift.y - area_shift.y };
         if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin,delta.x); }
         if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin,delta.y); }

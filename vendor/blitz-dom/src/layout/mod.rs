@@ -2008,8 +2008,11 @@ impl LayoutPassState<'_> {
             }
         };
         // pyro: an editing host with no content keeps one line (Chromium's `HasLineIfEmpty`):
-        // the caret's.
+        // the caret's, using Parley's strut height so it matches `<div><br></div>`.
         let empty_editing_host = empty_editing_host(&self.nodes, dom_node_id(node_id));
+        let empty_editing_host_line_height = empty_editing_host
+            .then(|| editing_host_strut_height(self.doc, dom_node_id(node_id), scale))
+            .flatten();
         // pyro: the nonce engine attributes are checked against (`crate::engine_marked`).
         let frames = self.frames.clone();
         let is_layout_child = self.nodes[dom_node_id(node_id)]
@@ -3095,7 +3098,9 @@ impl LayoutPassState<'_> {
                         ChildLayout::Multicol { inline_root: false }
                     }
                     Display::Block | Display::FlowRoot if empty_editing_host => {
-                        let line_height = resolved_line_height.unwrap_or(16.0);
+                        let line_height = empty_editing_host_line_height
+                            .or(resolved_line_height)
+                            .unwrap_or(16.0);
                         ChildLayout::Done(compute_leaf_layout(
                             inputs,
                             &node.layout_style(),
@@ -4048,6 +4053,23 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             }
             logical
         })
+    }
+
+    fn anchor_center_scroll_offset(&self, candidate: NodeId, container: NodeId, trial: bool) -> taffy::Point<f32> {
+        if !trial {
+            if let Some(&(_, snap)) = self.anchor_area_snapshots.borrow().get(&dom_node_id(candidate)) {
+                use stylo_taffy::WritingModeExt;
+                return self.node_from_id(container).primary_styles().map_or(snap, |style| {
+                    let wm = style.writing_mode;
+                    let mut logical = wm.logical_point(snap);
+                    if wm.swaps_axes() && !wm.is_vertical_lr() {
+                        logical.y = -logical.y;
+                    }
+                    logical
+                });
+            }
+        }
+        self.position_try_scroll_offset_in_layout_axes(candidate, container)
     }
 
     fn uses_calc_size(&self, id: NodeId) -> bool {
@@ -5653,10 +5675,26 @@ impl LayoutPassState<'_> {
     }
 }
 
+/// pyro: one line of an editing host's font (`HasLineIfEmpty`), using Parley's strut metrics
+/// so it matches `<div><br></div>`.
+pub(crate) fn editing_host_strut_height(
+    doc: &mut BaseDocument,
+    dom_id: blitz_traits::node_id::NodeId,
+    scale: f32,
+) -> Option<f32> {
+    let styles = doc.nodes[dom_id].primary_styles()?;
+    let parley_style = crate::stylo_to_parley::style(dom_id, &styles);
+    let mut font_ctx = doc.font_ctx.lock().unwrap();
+    let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
+    builder.push_text("x");
+    let mut layout = builder.build().0;
+    layout.break_all_lines(None);
+    layout.lines().next().map(|line| line.metrics().line_height / scale)
+}
+
 /// pyro: whether `node_id` is an editing host (an element whose `contenteditable` makes it
-/// editable, in an element that is not) with no content: no children but comments and white
-/// space.
-fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
+/// editable, in an element that is not).
+pub(crate) fn is_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
     let editable = |id: blitz_traits::node_id::NodeId| -> Option<bool> {
         let value = nodes[id].data.downcast_element()?.attr(local_name!("contenteditable"))?;
         match value.to_ascii_lowercase().as_str() {
@@ -5671,17 +5709,26 @@ fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::N
     let mut parent = nodes[node_id].parent;
     while let Some(id) = parent {
         if let Some(value) = editable(id) {
-            if value {
-                return false;
-            }
-            break;
+            return !value;
         }
         parent = nodes[id].parent;
+    }
+    true
+}
+
+/// pyro: whether `node_id` is an editing host with no content: no children but comments and white
+/// space.
+fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
+    if !is_editing_host(nodes, node_id) {
+        return false;
     }
     nodes[node_id].children.iter().all(|&child| match &nodes[child].data {
         crate::NodeData::Comment { .. } => true,
         crate::NodeData::Text(text) => text.content.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')),
-        _ => false,
+        _ => nodes[child].primary_styles().is_some_and(|style| {
+            style.clone_display() == style::values::specified::box_::Display::None
+                || style.get_box().position.is_absolutely_positioned()
+        }),
     })
 }
 

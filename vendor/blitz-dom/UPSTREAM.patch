@@ -27604,12 +27604,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                        line_bottoms[(kept - 1) % 2] = breaker.state().line_y();
 +                        line_count_so_far = kept;
 +                    }
- 
--                            let min_y = state.line_y() / scale as f64;
--                            line_slot =
--                                block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
--                            has_active_floats = line_slot.segment_id.is_some();
--                            set_line_slot(state, &line_slot, scale, slack);
++
 +                    // The state at the start of the current line, which is reverted to when the line
 +                    // needs to be retried lower down (or narrower) to avoid floats.
 +                    // `None` if the line can't be retried (no floats beside it, or a float was placed
@@ -27684,9 +27679,11 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                    }
 +                                }
  
--                            // The float can't be unplaced, so the line can no longer be retried
--                            line_start_state = None;
--                        }
+-                            let min_y = state.line_y() / scale as f64;
+-                            line_slot =
+-                                block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
+-                            has_active_floats = line_slot.segment_id.is_some();
+-                            set_line_slot(state, &line_slot, scale, slack);
 +                                let state = breaker.state_mut();
 +                                if line_break_data.reason == BreakReason::Explicit && !group_balance_limits.is_empty() {
 +                                    balance_group_idx += 1;
@@ -27698,12 +27695,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                    state.set_wrap_limit(limit);
 +                                }
  
--                        // Floats are out-of-flow and must not contribute to the line's height.
--                        state.append_inline_box_to_line(
--                            box_break_data.advance,
--                            f32::NEG_INFINITY,
--                            f32::NEG_INFINITY,
--                        );
+-                            // The float can't be unplaced, so the line can no longer be retried
+-                            line_start_state = None;
+-                        }
 +                                // pyro: a `<br>` with `clear` ended the line: what follows starts
 +                                // below the floats it clears.
 +                                if line_break_data.reason == BreakReason::Explicit
@@ -27729,7 +27723,13 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                        has_active_floats = true;
 +                                    }
 +                                }
-+
+ 
+-                        // Floats are out-of-flow and must not contribute to the line's height.
+-                        state.append_inline_box_to_line(
+-                            box_break_data.advance,
+-                            f32::NEG_INFINITY,
+-                            f32::NEG_INFINITY,
+-                        );
 +                                // pyro: a float met past the point where the line wrapped is met
 +                                // again on the next line, and placed after that one (CSS 2.1 §9.5.1
 +                                // rule 6; WPT `floats-line-wrap-shifted-001`).
@@ -27824,14 +27824,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                    );
 +                                    continue;
 +                                }
- 
--                        // if float.is_floated() {
--                        //     println!("INLINE FLOATED BOX ({}) {:?}", ibox.id, float);
--                        //     println!(
--                        //         "w:{} h:{} x:{}, y:{}",
--                        //         layout.size.width, layout.size.height, 0, 0
--                        //     );
--                        // }
++
 +                                // pyro: the initial letter box (`layout::first_letter`) is placed by
 +                                // the first line, which it starts: at the line's start (after the
 +                                // text indent, beside the floats along its whole height), its cap
@@ -27916,7 +27909,14 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                    line_start_state = has_active_floats.then(|| breaker.state().clone());
 +                                    continue;
 +                                }
-+
+ 
+-                        // if float.is_floated() {
+-                        //     println!("INLINE FLOATED BOX ({}) {:?}", ibox.id, float);
+-                        //     println!(
+-                        //         "w:{} h:{} x:{}, y:{}",
+-                        //         layout.size.width, layout.size.height, 0, 0
+-                        //     );
+-                        // }
 +                                let (direction, clear, margin, sizing) = {
 +                                    let style = self.child_layout_style(&self.nodes[node_id]);
 +                                    // We can assume that the box is a float because we only set `break_on_box: true` for floats
@@ -28077,7 +28077,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Propagate the height consumed by floats placed within this container to the
-@@ -979,29 +2788,98 @@
+@@ -979,32 +2788,108 @@
              container_pb.top + float_height_contribution,
          );
  
@@ -28193,7 +28193,17 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
          let mut height = if has_inline_content {
              inline_layout.layout.height()
-@@ -1047,9 +2925,79 @@
++        } else if crate::layout::is_editing_host(&self.nodes, node_id) {
++            let h = inline_layout.layout.height();
++            if h > 0.0 {
++                h
++            } else {
++                crate::layout::editing_host_strut_height(self.doc, node_id, scale).unwrap_or(0.0) * scale
++            }
+         } else {
+             0.0
+         };
+@@ -1047,9 +2932,79 @@
              }
          }
  
@@ -28274,7 +28284,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                  height = height.max(float_height_contribution * scale)
              };
          }
-@@ -1066,23 +3014,51 @@
+@@ -1066,23 +3021,51 @@
          // Unbreakable content (e.g. `white-space: pre` text) may overflow the max advance the
          // lines were broken at. `width` is the advance the lines were broken at, so the actual
          // extent of the line boxes must be taken from the laid-out lines for `content_size`.
@@ -28329,7 +28339,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
          let container_direction = self.nodes[node_id].layout_style().direction();
  
-@@ -1090,21 +3066,52 @@
+@@ -1090,21 +3073,52 @@
          // the block axis. Floats are positioned relative to the formatting context and are not
          // moved. The offset is stored on the text layout for painting and hit-testing.
          let align_content = BlockContainerStyle::align_content(&self.nodes[node_id].layout_style());
@@ -28385,7 +28395,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          let lines = has_inline_boxes.then(|| inline_layout.layout.lines());
          for line in lines.into_iter().flatten() {
              let mut line_has_in_flow_content = false;
-@@ -1113,6 +3120,13 @@
+@@ -1113,6 +3127,13 @@
                      line_has_in_flow_content |= run.advance() > 0.0;
                  }
                  if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
@@ -28399,7 +28409,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                      let order = ibox_order;
                      ibox_order += 1;
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -1172,7 +3186,6 @@
+@@ -1172,7 +3193,6 @@
                              .bottom
                              .maybe_resolve(container_content_size.height, resolve_calc_value),
                      };
@@ -28407,7 +28417,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                      drop(style);
  
                      if is_absolute {
-@@ -1186,10 +3199,20 @@
+@@ -1186,10 +3206,20 @@
                          //   box, or below it if in-flow content precedes it on the line (its
                          //   hypothetical box would start a new line after that content).
                          let line_metrics = line.metrics();
@@ -28431,7 +28441,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              (
                                  taffy::Line { start: x, end: x },
                                  taffy::Line {
-@@ -1198,21 +3221,55 @@
+@@ -1198,21 +3228,55 @@
                                  },
                              )
                          } else {
@@ -28496,7 +28506,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              node: taffy::NodeId::from(ibox.id),
                              order,
                              position,
-@@ -1220,11 +3277,11 @@
+@@ -1220,11 +3284,11 @@
                                  x: AxisStaticPosition::from_alignment(
                                      justify_self.resolve_self_relative(
                                          item_direction,
@@ -28510,7 +28520,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                                  ),
                                  y: AxisStaticPosition::from_alignment(
                                      align_self.resolve_self_relative(
-@@ -1238,18 +3295,36 @@
+@@ -1238,18 +3302,36 @@
                              },
                          });
                      } else if is_floated {
@@ -28551,7 +28561,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                          let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
  
                          let is_relative = position == taffy::Position::Relative;
-@@ -1266,23 +3341,45 @@
+@@ -1266,23 +3348,45 @@
                              taffy::Point::ZERO
                          };
  
@@ -28610,7 +28620,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              output.oof_candidates.translate(location);
                              oof_candidates.append(&mut output.oof_candidates);
                          }
-@@ -1297,20 +3394,145 @@
+@@ -1297,20 +3401,145 @@
          // println!("known_dimensions: w: {:?} h: {:?}", inputs.known_dimensions.width, inputs.known_dimensions.height);
          // println!("\n");
  
@@ -28759,7 +28769,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Put layout back
-@@ -1320,12 +3542,7 @@
+@@ -1320,12 +3549,7 @@
              .unwrap()
              .inline_layout_data = Some(inline_layout);
  
@@ -28773,7 +28783,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
          LayoutOutput {
              size: final_size,
-@@ -1360,14 +3577,19 @@
+@@ -1360,14 +3584,19 @@
                  )
              },
              baselines: taffy::Baselines {
@@ -28796,7 +28806,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
              oof_candidates,
              oof_positioning_area: Some(OofPositioningArea {
                  size: final_size - oof_position_inset.sum_axes(),
-@@ -1384,3 +3606,414 @@
+@@ -1384,3 +3613,430 @@
  fn f32_max(a: f32, b: f32) -> f32 {
      a.max(b)
  }
@@ -29005,6 +29015,20 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +        box_id: NodeId,
 +        position: taffy::Position,
 +    ) -> Option<NodeId> {
++        self.doc.split_inline_holding(parent, box_id, position)
++    }
++}
++
++impl crate::BaseDocument {
++    /// pyro: the split inline that is the containing block of the out-of-flow box `box_id`
++    /// (`position`), when it is a layout child of `parent`: the box's nearest containing-block
++    /// ancestor for `position`.
++    pub(crate) fn split_inline_holding(
++        &self,
++        parent: NodeId,
++        box_id: NodeId,
++        position: taffy::Position,
++    ) -> Option<NodeId> {
 +        let mut current = self.nodes[box_id].parent;
 +        while let Some(id) = current {
 +            if id == parent {
@@ -29025,7 +29049,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +        }
 +        None
 +    }
++}
 +
++impl LayoutPassState<'_> {
 +    /// pyro: the containing block of the absolutely positioned boxes in the split inline `span`
 +    /// (a positioned inline box split around block-level content), a layout child of `parent`: the
 +    /// bounding box of the padding boxes of its first and last fragments (CSS 2.1 § 10.1 4.1), its
@@ -35089,7 +35115,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      /// Lay out `node_id` in the writing mode of the currently running algorithm (its parent's)
-@@ -191,72 +436,1677 @@
+@@ -191,72 +436,1680 @@
          inputs: taffy::tree::LayoutInput,
          block_ctx: Option<&mut BlockContext<'_>>,
      ) -> taffy::tree::LayoutOutput {
@@ -36699,8 +36725,11 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +            }
 +        };
 +        // pyro: an editing host with no content keeps one line (Chromium's `HasLineIfEmpty`):
-+        // the caret's.
++        // the caret's, using Parley's strut height so it matches `<div><br></div>`.
 +        let empty_editing_host = empty_editing_host(&self.nodes, dom_node_id(node_id));
++        let empty_editing_host_line_height = empty_editing_host
++            .then(|| editing_host_strut_height(self.doc, dom_node_id(node_id), scale))
++            .flatten();
 +        // pyro: the nonce engine attributes are checked against (`crate::engine_marked`).
 +        let frames = self.frames.clone();
 +        let is_layout_child = self.nodes[dom_node_id(node_id)]
@@ -36801,7 +36830,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  
                  // compute_leaf_layout(inputs, &node.style, |known_dimensions, available_space| {
                  //     let context = TextContext {
-@@ -278,24 +2128,100 @@
+@@ -278,24 +2131,100 @@
              NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                  // TODO: deduplicate with single-line text input
                  if *element_data.name.local == *"textarea" {
@@ -36913,7 +36942,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          },
                      );
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -308,94 +2234,454 @@
+@@ -308,94 +2237,454 @@
                                      .border()
                                      .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
                          };
@@ -37007,9 +37036,8 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                    taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
 +                                return ChildLayout::Done(output);
 +                            }
-                         }
-                     }
--                    return output;
++                        }
++                    }
 +                    return ChildLayout::Done(output);
 +                }
 +
@@ -37096,8 +37124,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                ..inputs
 +                            };
 +                            output = compute_leaf_layout(wider, &style, resolve_calc_value, |_known_size, _available_space| content);
-+                        }
-+                    }
+                         }
+                     }
+-                    return output;
 +                    // pyro: layout containment leaves it no baseline (css-contain-2 § 3.2; WPT
 +                    // css-contain `contain-layout-suppress-baseline-002`).
 +                    if let Some(line) = select_line.filter(|_| !style.contain().suppresses_baseline()) {
@@ -37412,7 +37441,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                                  (
                                      IntrinsicSizes {
                                          width: Some(width),
-@@ -407,39 +2693,110 @@
+@@ -407,39 +2696,110 @@
                              }
                              #[cfg(feature = "svg")]
                              ImageData::Svg(svg) => {
@@ -37546,7 +37575,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                              // A canvas's content attributes determine its intrinsic size,
                              // overriding the widget-reported one; the widget-reported size
                              // in turn overrides the tag's fallback.
-@@ -472,6 +2829,142 @@
+@@ -472,6 +2832,142 @@
                          _ => unreachable!(),
                      };
  
@@ -37689,7 +37718,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                      #[cfg(feature = "writing-mode")]
                      let (intrinsic_sizes, default_object_size) =
                          if node.writing_mode().is_vertical() {
-@@ -488,124 +2981,818 @@
+@@ -488,126 +2984,822 @@
                              (intrinsic_sizes, default_object_size)
                          };
  
@@ -37751,34 +37780,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          &replaced_context,
 -                    );
 +                    ));
-+                }
-+
-+                // pyro: a fixed-layout table with a percentage width asks to be as wide as possible:
-+                // its max-content width is Blink's `kTableMaxWidth` (flex items holding such tables
-+                // share the line evenly; WPT css-flexbox
-+                // `fixed-table-layout-with-percentage-width-in-flex-item`). Empty tables too, which
-+                // are laid out as blocks.
-+                if inputs.run_mode == RunMode::ComputeSize
-+                    && inputs.axis == taffy::RequestedAxis::Horizontal
-+                    && inputs.known_dimensions.width.is_none()
-+                    && inputs.available_space.width == AvailableSpace::MaxContent
-+                    && node.primary_styles().is_some_and(|style| {
-+                        style.clone_display().inside() == style::values::specified::box_::DisplayInside::Table
-+                            && style.get_table().table_layout
-+                                == style::computed_values::table_layout::T::Fixed
-+                            && matches!(
-+                                &style.get_position().width,
-+                                style::values::computed::Size::LengthPercentage(lp) if lp.0.has_percentage()
-+                            )
-+                    })
-+                {
-+                    return ChildLayout::Done(taffy::LayoutOutput::from_outer_size(taffy::Size {
-+                        width: 1_000_000.0,
-+                        height: 0.0,
-+                    }));
                  }
  
-                 if node.flags.is_table_root() {
+-                if node.flags.is_table_root() {
 -                    // The space available to an absolutely positioned table never exceeds
 -                    // the size of its containing block (less the table's margins), even
 -                    // when negative insets would otherwise add to it
@@ -37796,9 +37800,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 -                        inputs.available_space =
 -                            inputs.available_space.maybe_min(max_available_space);
 -                    }
-+                    return ChildLayout::Table;
-+                }
- 
+-
 -                    let SpecialElementData::TableRoot(context) = &self.nodes[dom_node_id(node_id)]
 -                        .data
 -                        .downcast_element()
@@ -37808,23 +37810,11 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 -                        panic!("Node marked as table root but doesn't have TableContext");
 -                    };
 -                    let context = Arc::clone(context);
-+                // pyro: an ordinary MathML fraction, built as one (`math::construct_fraction`).
-+                if node.flags.contains(NodeFlags::IS_MATH_FRACTION) {
-+                    return ChildLayout::MathFraction;
-+                }
-+                // pyro: any other MathML box with a layout of its own (`math::construct_math`).
-+                if node.flags.contains(NodeFlags::IS_MATH_BOX) {
-+                    return ChildLayout::MathBox;
-+                }
- 
+-
 -                    let mut table_wrapper = TableTreeWrapper {
 -                        doc: self,
 -                        ctx: context,
-+                if node.flags.is_inline_root() {
-+                    return match multicol::is_multicol_node(node) {
-+                        true => ChildLayout::Multicol { inline_root: true },
-+                        false => ChildLayout::Inline,
-                     };
+-                    };
 -                    let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
 -
 -                    // Absolutely positioned children take no part in the table grid. Their
@@ -37855,7 +37845,31 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 -                            });
 -                        }
 -                    }
--
++                // pyro: a fixed-layout table with a percentage width asks to be as wide as possible:
++                // its max-content width is Blink's `kTableMaxWidth` (flex items holding such tables
++                // share the line evenly; WPT css-flexbox
++                // `fixed-table-layout-with-percentage-width-in-flex-item`). Empty tables too, which
++                // are laid out as blocks.
++                if inputs.run_mode == RunMode::ComputeSize
++                    && inputs.axis == taffy::RequestedAxis::Horizontal
++                    && inputs.known_dimensions.width.is_none()
++                    && inputs.available_space.width == AvailableSpace::MaxContent
++                    && node.primary_styles().is_some_and(|style| {
++                        style.clone_display().inside() == style::values::specified::box_::DisplayInside::Table
++                            && style.get_table().table_layout
++                                == style::computed_values::table_layout::T::Fixed
++                            && matches!(
++                                &style.get_position().width,
++                                style::values::computed::Size::LengthPercentage(lp) if lp.0.has_percentage()
++                            )
++                    })
++                {
++                    return ChildLayout::Done(taffy::LayoutOutput::from_outer_size(taffy::Size {
++                        width: 1_000_000.0,
++                        height: 0.0,
++                    }));
++                }
+ 
 -                    // HACK: Cap scrollable overflow at node size to prevent scrolling
 -                    let overflow = output.scrollable_overflow_rect;
 -                    output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
@@ -37867,12 +37881,28 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 -                        },
 -                        output.scrollable_overflow_rect.is_reversed(),
 -                    );
--
++                if node.flags.is_table_root() {
++                    return ChildLayout::Table;
++                }
+ 
 -                    return output;
++                // pyro: an ordinary MathML fraction, built as one (`math::construct_fraction`).
++                if node.flags.contains(NodeFlags::IS_MATH_FRACTION) {
++                    return ChildLayout::MathFraction;
++                }
++                // pyro: any other MathML box with a layout of its own (`math::construct_math`).
++                if node.flags.contains(NodeFlags::IS_MATH_BOX) {
++                    return ChildLayout::MathBox;
                  }
  
--                if node.flags.is_inline_root() {
+                 if node.flags.is_inline_root() {
 -                    return self.compute_inline_layout(dom_node_id(node_id), inputs, block_ctx);
++                    return match multicol::is_multicol_node(node) {
++                        true => ChildLayout::Multicol { inline_root: true },
++                        false => ChildLayout::Inline,
++                    };
++                }
++
 +                if node.primary_styles().is_some_and(|s| s.get_box().display.inside() == style::values::specified::box_::DisplayInside::Layout) {
 +                    return ChildLayout::CustomLayout;
                  }
@@ -37886,7 +37916,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                        ChildLayout::Multicol { inline_root: false }
 +                    }
 +                    Display::Block | Display::FlowRoot if empty_editing_host => {
-+                        let line_height = resolved_line_height.unwrap_or(16.0);
++                        let line_height = empty_editing_host_line_height
++                            .or(resolved_line_height)
++                            .unwrap_or(16.0);
 +                        ChildLayout::Done(compute_leaf_layout(
 +                            inputs,
 +                            &node.layout_style(),
@@ -37906,20 +37938,16 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          }
 -                        compute_flexbox_layout(self, node_id, inputs)
 +                        ChildLayout::Flex
-                     }
--                    Display::Grid => compute_grid_layout(self, node_id, inputs),
--                    Display::None => taffy::LayoutOutput::HIDDEN,
++                    }
 +                    Display::Grid => ChildLayout::Grid,
 +                    Display::None => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
-                 }
-             }
--            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
++                }
++            }
 +            NodeData::Document(_) => ChildLayout::FlowRoot,
- 
--            _ => taffy::LayoutOutput::HIDDEN,
++
 +            _ => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
-         }
-     }
++        }
++    }
 +
 +    /// A table root's layout (see [`Self::dispatch_child_layout`]).
 +    #[inline(never)]
@@ -38045,7 +38073,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    taffy::BoxSizing::ContentBox => {
 +                        own + style.padding.resolve_or_zero(parent.width, resolve_calc_value).vertical_axis_sum()
 +                            + style.border.resolve_or_zero(parent.width, resolve_calc_value).vertical_axis_sum()
-+                    }
+                     }
+-                    Display::Grid => compute_grid_layout(self, node_id, inputs),
+-                    Display::None => taffy::LayoutOutput::HIDDEN,
 +                })
 +            };
 +            // An inflexible item of a column flex container has its definite flex basis as its height: the
@@ -38084,8 +38114,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    };
 +                    table_wrapper.style = table_wrapper.auto_column_widths(&inner);
 +                    output = table_wrapper.layout_grid(node_id, inner);
-+                }
-+            }
+                 }
+             }
+-            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
 +        }
 +
 +        // Absolutely positioned children take no part in the table grid. Their
@@ -38143,7 +38174,8 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                });
 +            }
 +        }
-+
+ 
+-            _ => taffy::LayoutOutput::HIDDEN,
 +        // pyro: an absolutely positioned box whose containing block is a positioned row or row
 +        // group of this table (they have no boxes of their own) is laid out here, against the
 +        // part's box moved by its relative offset (`table_part_containing_block`).
@@ -38160,7 +38192,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    candidate.position,
 +                );
 +            }
-+        }
+         }
 +
 +        // HACK: Cap scrollable overflow at node size to prevent scrolling
 +        let overflow = output.scrollable_overflow_rect;
@@ -38175,9 +38207,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        );
 +
 +        output
-+    }
-+}
-+
+     }
+ }
+ 
 +impl LayoutPassState<'_> {
 +    /// pyro: lays out the open picker of a customizable select (`construct::is_open_base_select`),
 +    /// whose own box is the leaf `output`: its options, groups and separators (its layout
@@ -38589,10 +38621,12 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    MathFraction,
 +    /// pyro: a MathML box of the class `ElementData::math_kind` (`layout::math`).
 +    MathBox,
- }
- 
++}
++
  impl TraversePartialTree for LayoutPassState<'_> {
-@@ -650,24 +3837,69 @@
+     type ChildIter<'a>
+         = RefCellChildIter<'a>
+@@ -650,24 +3842,69 @@
  
      type CustomIdent = Atom;
  
@@ -38667,7 +38701,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
-@@ -675,11 +3907,32 @@
+@@ -675,11 +3912,32 @@
      }
  
      #[inline(always)]
@@ -38700,13 +38734,11 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
              tree.compute_child_layout_internal(node_id, inputs, None)
          })
-@@ -692,23 +3945,607 @@
-     where
+@@ -693,22 +3951,623 @@
          Self: 'a;
  
--    fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
+     fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
 -        self.child_layout_style(self.node_from_id(node_id))
-+    fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
 +        // pyro: the box is laid out: it records the anchors it resolves anew (`touch_cv_anchor_uses`).
 +        if self.uses_anchor_queries(node_id) {
 +            self.touch_cv_anchor_uses(dom_node_id(node_id));
@@ -38809,6 +38841,23 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +            }
 +            logical
 +        })
++    }
++
++    fn anchor_center_scroll_offset(&self, candidate: NodeId, container: NodeId, trial: bool) -> taffy::Point<f32> {
++        if !trial {
++            if let Some(&(_, snap)) = self.anchor_area_snapshots.borrow().get(&dom_node_id(candidate)) {
++                use stylo_taffy::WritingModeExt;
++                return self.node_from_id(container).primary_styles().map_or(snap, |style| {
++                    let wm = style.writing_mode;
++                    let mut logical = wm.logical_point(snap);
++                    if wm.swaps_axes() && !wm.is_vertical_lr() {
++                        logical.y = -logical.y;
++                    }
++                    logical
++                });
++            }
++        }
++        self.position_try_scroll_offset_in_layout_axes(candidate, container)
 +    }
 +
 +    fn uses_calc_size(&self, id: NodeId) -> bool {
@@ -39312,7 +39361,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
-@@ -718,9 +4555,24 @@
+@@ -718,9 +4577,24 @@
              .borrow_mut()
              .extend(hoisted.iter().copied().map(dom_node_id));
          for &hoisted_id in hoisted {
@@ -39337,7 +39386,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          }
      }
  
-@@ -732,6 +4584,160 @@
+@@ -732,6 +4606,160 @@
      }
  }
  
@@ -39498,7 +39547,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl taffy::CacheTree for LayoutPassState<'_> {
      #[inline]
      fn cache_get(
-@@ -739,10 +4745,12 @@
+@@ -739,10 +4767,12 @@
          node_id: NodeId,
          inputs: &taffy::LayoutInput,
      ) -> Option<taffy::LayoutOutput> {
@@ -39515,7 +39564,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -752,9 +4760,11 @@
+@@ -752,9 +4782,11 @@
          inputs: &taffy::LayoutInput,
          layout_output: taffy::LayoutOutput,
      ) {
@@ -39530,7 +39579,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -782,16 +4792,325 @@
+@@ -782,16 +4814,325 @@
          self.child_layout_style(self.node_from_id(child_node_id))
      }
  
@@ -39860,7 +39909,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -806,6 +5125,28 @@
+@@ -806,6 +5147,28 @@
      where
          Self: 'a;
  
@@ -39889,7 +39938,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
          self.get_core_container_style(node_id)
      }
-@@ -844,6 +5185,108 @@
+@@ -844,6 +5207,108 @@
              element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
          }
      }
@@ -39998,7 +40047,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl RoundTree for LayoutPassState<'_> {
-@@ -852,7 +5295,19 @@
+@@ -852,7 +5317,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -40019,7 +40068,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +5323,30 @@
+@@ -868,6 +5345,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -40050,7 +40099,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +5451,247 @@
+@@ -972,3 +5473,272 @@
          })
      }
  }
@@ -40256,10 +40305,26 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    }
 +}
 +
++/// pyro: one line of an editing host's font (`HasLineIfEmpty`), using Parley's strut metrics
++/// so it matches `<div><br></div>`.
++pub(crate) fn editing_host_strut_height(
++    doc: &mut BaseDocument,
++    dom_id: blitz_traits::node_id::NodeId,
++    scale: f32,
++) -> Option<f32> {
++    let styles = doc.nodes[dom_id].primary_styles()?;
++    let parley_style = crate::stylo_to_parley::style(dom_id, &styles);
++    let mut font_ctx = doc.font_ctx.lock().unwrap();
++    let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
++    builder.push_text("x");
++    let mut layout = builder.build().0;
++    layout.break_all_lines(None);
++    layout.lines().next().map(|line| line.metrics().line_height / scale)
++}
++
 +/// pyro: whether `node_id` is an editing host (an element whose `contenteditable` makes it
-+/// editable, in an element that is not) with no content: no children but comments and white
-+/// space.
-+fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
++/// editable, in an element that is not).
++pub(crate) fn is_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
 +    let editable = |id: blitz_traits::node_id::NodeId| -> Option<bool> {
 +        let value = nodes[id].data.downcast_element()?.attr(local_name!("contenteditable"))?;
 +        match value.to_ascii_lowercase().as_str() {
@@ -40274,17 +40339,26 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    let mut parent = nodes[node_id].parent;
 +    while let Some(id) = parent {
 +        if let Some(value) = editable(id) {
-+            if value {
-+                return false;
-+            }
-+            break;
++            return !value;
 +        }
 +        parent = nodes[id].parent;
++    }
++    true
++}
++
++/// pyro: whether `node_id` is an editing host with no content: no children but comments and white
++/// space.
++fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::NodeId) -> bool {
++    if !is_editing_host(nodes, node_id) {
++        return false;
 +    }
 +    nodes[node_id].children.iter().all(|&child| match &nodes[child].data {
 +        crate::NodeData::Comment { .. } => true,
 +        crate::NodeData::Text(text) => text.content.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')),
-+        _ => false,
++        _ => nodes[child].primary_styles().is_some_and(|style| {
++            style.clone_display() == style::values::specified::box_::Display::None
++                || style.get_box().position.is_absolutely_positioned()
++        }),
 +    })
 +}
 +
@@ -40302,7 +40376,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,7109 @@
+@@ -0,0 +1,7265 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -41649,11 +41723,57 @@ new file mode 100644
 +        let mut pushed_nested: std::collections::HashMap<crate::NodeId, f32> = std::collections::HashMap::new();
 +        let (strip, mut breaks) = loop {
 +            self.multicol_strip_depth += 1;
-+            let strip = if inline_root {
++            let mut strip = if inline_root {
 +                self.compute_inline_layout(dom_id, strip_inputs, None)
 +            } else {
 +                compute_block_layout(self, node_id, strip_inputs, None)
 +            };
++            if !strip.oof_candidates.is_empty()
++                && self.has_positioned_split_inline_child(dom_id)
++                && let Some(area) = strip.oof_positioning_area
++            {
++                let mut original = taffy::OofCandidates::new();
++                for &c in strip.oof_candidates.as_slice() {
++                    original.push(c);
++                }
++                taffy::LayoutContainingBlock::clear_hoisted_children(self, node_id);
++                let direction = taffy::LayoutPartialTree::get_core_container_style(self, node_id).direction();
++                let mut pending = strip.oof_candidates.take();
++                let mut passes = 0;
++                while passes < 8 {
++                    passes += 1;
++                    let mut held = Vec::new();
++                    let mut rest = taffy::OofCandidates::new();
++                    for &mut candidate in pending.take().as_mut_slice() {
++                        let mut candidate = candidate;
++                        if candidate.containing_block.is_none()
++                            && let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position)
++                            && let Some(cb) = self.split_inline_containing_block(dom_id, span)
++                        {
++                            candidate.containing_block = Some(cb);
++                            held.push(candidate);
++                        } else {
++                            rest.push(candidate);
++                        }
++                    }
++                    if held.is_empty() {
++                        break;
++                    }
++                    let result = taffy::compute_oof_layout_for_area(
++                        self,
++                        node_id,
++                        &held,
++                        area,
++                        direction,
++                        taffy::ContainingBlockClaims::NONE,
++                    );
++                    taffy::LayoutContainingBlock::add_hoisted_children(self, node_id, &result.hoisted);
++                    let mut unclaimed = result.unclaimed;
++                    rest.append(&mut unclaimed);
++                    pending = rest;
++                }
++                strip.oof_candidates = original;
++            }
 +            self.multicol_strip_depth -= 1;
 +            // Taffy's block algorithm clamps the strip by the container's `min-height` and
 +            // `max-height` whatever the sizing mode: under either, the content's end is taken from
@@ -43354,7 +43474,26 @@ new file mode 100644
 +                })
 +                .collect()
 +        };
-+        if child_ids.is_empty() || !child_ids.iter().any(|cid| self.spanner_floors.contains_key(cid)) {
++        let has_descendant_floor = |doc: &Self, id: crate::NodeId| -> bool {
++            let mut stack = vec![id];
++            while let Some(cur) = stack.pop() {
++                if doc.spanner_floors.contains_key(&cur) {
++                    return true;
++                }
++                if let Some(ch) = doc.nodes[cur].layout_children.borrow().as_deref() {
++                    stack.extend_from_slice(ch);
++                }
++            }
++            false
++        };
++        if child_ids.is_empty()
++            || !child_ids.iter().any(|&cid| {
++                self.spanner_floors.contains_key(&cid)
++                    || (inputs.known_dimensions.height.is_none()
++                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
++                        && has_descendant_floor(self, cid))
++            })
++        {
 +            return;
 +        }
 +
@@ -43397,12 +43536,26 @@ new file mode 100644
 +                    if new_y > shifted_y + EPSILON {
 +                        shift += new_y - shifted_y;
 +                    }
-+                    if (new_y - old_y).abs() > EPSILON {
++                    let mut item_h = old_bottom - old_y;
++                    let mut grew = false;
++                    if inputs.known_dimensions.height.is_none()
++                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
++                        && has_descendant_floor(self, cid)
++                    {
++                        let overflow_h = self.nodes[cid].unrounded_layout().scrollable_overflow_rect.bottom();
++                        if overflow_h > item_h + EPSILON {
++                            shift += overflow_h - item_h;
++                            item_h = overflow_h;
++                            grew = true;
++                        }
++                    }
++                    if (new_y - old_y).abs() > EPSILON || grew {
 +                        let mut l = *self.nodes[cid].unrounded_layout();
 +                        l.location.y = new_y;
++                        l.size.height = item_h;
 +                        self.set_unrounded_layout(crate::taffy_node_id(cid), &l);
 +                    }
-+                    new_max_bottom = new_max_bottom.max(new_y + (old_bottom - old_y));
++                    new_max_bottom = new_max_bottom.max(new_y + item_h);
 +                }
 +            }
 +        } else {
@@ -44883,6 +45036,13 @@ new file mode 100644
 +                // `spanner-fragmentation-005`).
 +                if !found.container.is_some_and(|container| self.is_column_spanner_of(container, child_id)) {
 +                    let clips_y = style.get_box().overflow_y == Overflow::Clip;
++                    if (!style.get_position().height.is_auto() && layout.size.height > EPSILON)
++                        || (clips_y
++                            && !matches!(style.get_position().max_height, style::values::computed::MaxSize::None)
++                            && layout.scrollable_overflow_rect.bottom() >= layout.size.height - EPSILON)
++                    {
++                        found.definite_boxes.push((child_id, child_top, child_bottom));
++                    }
 +                    let clip_mark = clips_y.then(|| (
 +                        found.bottom,
 +                        found.strict.len(),
@@ -44946,11 +45106,16 @@ new file mode 100644
 +                    found.forced.len(),
 +                    found.forced_after.len(),
 +                ));
++                let previous_constrained = found.constrained_end;
++                if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
++                    found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
++                }
 +                if style.clone_display().inside() == DisplayInside::Flex {
 +                    crate::util::ensure_stack(|| self.collect_flex_breaks(child_id, child_top, child_bottom, &style, layout, found, trims));
 +                } else {
 +                    crate::util::ensure_stack(|| self.collect_grid_breaks(child_id, child_top, child_bottom, &style, layout, found, trims));
 +                }
++                found.constrained_end = previous_constrained;
 +                if let Some((prev_bottom, s0, wo0, l0, w0, g0, f0, fa0)) = clip_mark {
 +                    Self::clamp_clipped_breaks(found, child_bottom, prev_bottom, s0, wo0, l0, w0, g0, f0, fa0);
 +                }
@@ -45015,9 +45180,6 @@ new file mode 100644
 +        let Some(cb) = child.containing_block() else {
 +            return;
 +        };
-+        if cb == container {
-+            return;
-+        }
 +        let Some(style) = child.primary_styles() else {
 +            return;
 +        };
@@ -45025,37 +45187,55 @@ new file mode 100644
 +        if !is_frag && found.fixed_columns {
 +            return;
 +        }
-+        // Walk from `cb` up to `container` to verify `cb` is inside `container` and compute its
-+        // strip block-start offset.
-+        let mut cb_top = 0.0f32;
-+        let mut cur = cb;
-+        let mut inside = false;
-+        for _ in 0..64 {
-+            let n = &self.nodes[cur];
-+            cb_top += n.unrounded_layout().location.y;
-+            match n.layout_parent.get() {
-+                Some(p) if p == container => {
-+                    inside = true;
-+                    break;
-+                }
-+                Some(p) => cur = p,
-+                None => break,
++        let cb_top = if cb == container {
++            let pos = match style.get_box().position {
++                style::computed_values::position::T::Fixed => taffy::Position::Fixed,
++                _ => taffy::Position::Absolute,
++            };
++            if self.split_inline_holding(container, child_id, pos).is_none() {
++                return;
 +            }
-+        }
-+        if !inside {
-+            return;
-+        }
++            0.0
++        } else {
++            // Walk from `cb` up to `container` to verify `cb` is inside `container` and compute its
++            // strip block-start offset.
++            let mut cb_top = 0.0f32;
++            let mut cur = cb;
++            let mut inside = false;
++            for _ in 0..64 {
++                let n = &self.nodes[cur];
++                cb_top += n.unrounded_layout().location.y;
++                match n.layout_parent.get() {
++                    Some(p) if p == container => {
++                        inside = true;
++                        break;
++                    }
++                    Some(p) => cur = p,
++                    None => break,
++                }
++            }
++            if !inside {
++                return;
++            }
++            cb_top
++        };
 +        let layout = child.unrounded_layout();
 +        let child_top = cb_top + layout.location.y;
 +        let child_bottom = child_top + layout.size.height;
 +        found.bottom = found.bottom.max(child_bottom);
 +        if is_frag {
++            let previous_parallel = found.parallel;
++            let previous_parallel_lanes = found.parallel_lanes;
 +            let previous_constrained = found.constrained_end;
++            found.parallel = true;
++            found.parallel_lanes = true;
 +            if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
 +                found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
 +            }
 +            crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
 +            found.constrained_end = previous_constrained;
++            found.parallel_lanes = previous_parallel_lanes;
++            found.parallel = previous_parallel;
 +        } else {
 +            found.strict.push((child_top, child_bottom));
 +            found.loose.push((child_top, child_bottom));
@@ -45266,7 +45446,10 @@ new file mode 100644
 +                found.forced_after.len(),
 +            ));
 +            let previous_constrained = found.constrained_end;
-+            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
++            if !item_style.get_position().height.is_auto()
++                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
++                && item_layout.size.height > EPSILON
++            {
 +                found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
 +            }
 +            crate::util::ensure_stack(|| self.collect_breaks(item_id, item_top, found, None, trims));
@@ -45293,7 +45476,10 @@ new file mode 100644
 +                found.forced_after.len(),
 +            ));
 +            let previous_constrained = found.constrained_end;
-+            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
++            if !item_style.get_position().height.is_auto()
++                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
++                && item_layout.size.height > EPSILON
++            {
 +                found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
 +            }
 +            if item_style.clone_display().inside() == DisplayInside::Flex {
@@ -45315,6 +45501,12 @@ new file mode 100644
 +                    found.parallel_monolithic_overflows.push((item_id, item_top, item_bottom));
 +                } else {
 +                    found.whole.push((item_top, item_bottom));
++                }
++                if let Some(anc_end) = found.constrained_end
++                    && item_top < anc_end - EPSILON
++                    && item_bottom > anc_end + EPSILON
++                {
++                    found.constrained_whole.push((item_top, item_bottom, anc_end));
 +                }
 +            }
 +            if nested {
@@ -45619,7 +45811,12 @@ new file mode 100644
 +                        }
 +                        let layout = child.unrounded_layout();
 +                        prev_overflow_end = prev_overflow_end.max(it.top + layout.scrollable_overflow_rect.bottom());
++                        let prev_parallel = found.parallel;
++                        if pos + 1 < col.len() && it.top + layout.scrollable_overflow_rect.bottom() > items[col[pos + 1]].top + EPSILON {
++                            found.parallel = true;
++                        }
 +                        self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
++                        found.parallel = prev_parallel;
 +                    }
 +                }
 +            }
@@ -45729,6 +45926,20 @@ new file mode 100644
 +                        avoid || (!fragmentable(c, &s) && !fragmentable_flex_or_grid(c, &s) && !c.flags.is_table_root())
 +                    })
 +                });
++                if row_items.len() > 1
++                    && !row_all_unbreakable
++                    && row_top > top + flex_layout.border.top + flex_layout.padding.top + EPSILON
++                {
++                    let row_first_bottom = row_items
++                        .iter()
++                        .map(|&i| self.first_unit_bottom(items[i].id, items[i].top))
++                        .fold(row_top, f32::max);
++                    if row_first_bottom > row_top + EPSILON {
++                        for &idx in row_items {
++                            found.parallel_items.push((items[idx].id, top, row_top, row_first_bottom, false));
++                        }
++                    }
++                }
 +                for &idx in row_items {
 +                    let it = &items[idx];
 +                    if row_items.len() > 1 {
@@ -45761,7 +45972,11 @@ new file mode 100644
 +                            && !fragmentable_flex_or_grid(child, &style)
 +                            && !(child.flags.is_table_root() && !avoid_inside)
 +                            && !(is_multicol_style(&style) && fragmentable_but_multicol(child, &style));
++                        let is_constrained_overflow = found.constrained_end.is_some_and(|anc| {
++                            it.top < anc - EPSILON && it.bottom > anc + EPSILON
++                        });
 +                        if (is_monolithic || avoid_inside)
++                            && !is_constrained_overflow
 +                            && (row_items.len() == 1 || row_all_unbreakable || it.top > row_top + EPSILON)
 +                        {
 +                            found.parallel_items.push((it.id, top, it.top, it.bottom, avoid_inside));
@@ -46259,6 +46474,14 @@ new file mode 100644
 +            }
 +            return;
 +        }
++        let item_layout = item.unrounded_layout();
++        let item_constrained = (item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
++            && item_layout.size.height > EPSILON)
++            .then_some(item_top + item_layout.size.height);
++        let constrained_end = match (found.constrained_end, item_constrained) {
++            (Some(a), Some(b)) => Some(a.min(b)),
++            (a, b) => a.or(b),
++        };
 +        let children = item.layout_children.borrow();
 +        let Some(children) = children.as_deref() else { return };
 +        for &child_id in children {
@@ -46275,7 +46498,14 @@ new file mode 100644
 +                let child_top = item_top + layout.location.y;
 +                let child_bottom = child_top + layout.size.height;
 +                if child_bottom > child_top + EPSILON {
-+                    found.parallel_items.push((child_id, item_top, child_top, child_bottom, avoids_column_break_inside(&style)));
++                    if let Some(anc_end) = constrained_end
++                        && child_top < anc_end - EPSILON
++                        && child_bottom > anc_end + EPSILON
++                    {
++                        found.constrained_whole.push((child_top, child_bottom, anc_end));
++                    } else {
++                        found.parallel_items.push((child_id, item_top, child_top, child_bottom, avoids_column_break_inside(&style)));
++                    }
 +                }
 +            }
 +        }

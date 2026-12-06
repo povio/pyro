@@ -1344,11 +1344,57 @@ impl LayoutPassState<'_> {
         let mut pushed_nested: std::collections::HashMap<crate::NodeId, f32> = std::collections::HashMap::new();
         let (strip, mut breaks) = loop {
             self.multicol_strip_depth += 1;
-            let strip = if inline_root {
+            let mut strip = if inline_root {
                 self.compute_inline_layout(dom_id, strip_inputs, None)
             } else {
                 compute_block_layout(self, node_id, strip_inputs, None)
             };
+            if !strip.oof_candidates.is_empty()
+                && self.has_positioned_split_inline_child(dom_id)
+                && let Some(area) = strip.oof_positioning_area
+            {
+                let mut original = taffy::OofCandidates::new();
+                for &c in strip.oof_candidates.as_slice() {
+                    original.push(c);
+                }
+                taffy::LayoutContainingBlock::clear_hoisted_children(self, node_id);
+                let direction = taffy::LayoutPartialTree::get_core_container_style(self, node_id).direction();
+                let mut pending = strip.oof_candidates.take();
+                let mut passes = 0;
+                while passes < 8 {
+                    passes += 1;
+                    let mut held = Vec::new();
+                    let mut rest = taffy::OofCandidates::new();
+                    for &mut candidate in pending.take().as_mut_slice() {
+                        let mut candidate = candidate;
+                        if candidate.containing_block.is_none()
+                            && let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position)
+                            && let Some(cb) = self.split_inline_containing_block(dom_id, span)
+                        {
+                            candidate.containing_block = Some(cb);
+                            held.push(candidate);
+                        } else {
+                            rest.push(candidate);
+                        }
+                    }
+                    if held.is_empty() {
+                        break;
+                    }
+                    let result = taffy::compute_oof_layout_for_area(
+                        self,
+                        node_id,
+                        &held,
+                        area,
+                        direction,
+                        taffy::ContainingBlockClaims::NONE,
+                    );
+                    taffy::LayoutContainingBlock::add_hoisted_children(self, node_id, &result.hoisted);
+                    let mut unclaimed = result.unclaimed;
+                    rest.append(&mut unclaimed);
+                    pending = rest;
+                }
+                strip.oof_candidates = original;
+            }
             self.multicol_strip_depth -= 1;
             // Taffy's block algorithm clamps the strip by the container's `min-height` and
             // `max-height` whatever the sizing mode: under either, the content's end is taken from
@@ -3049,7 +3095,26 @@ impl LayoutPassState<'_> {
                 })
                 .collect()
         };
-        if child_ids.is_empty() || !child_ids.iter().any(|cid| self.spanner_floors.contains_key(cid)) {
+        let has_descendant_floor = |doc: &Self, id: crate::NodeId| -> bool {
+            let mut stack = vec![id];
+            while let Some(cur) = stack.pop() {
+                if doc.spanner_floors.contains_key(&cur) {
+                    return true;
+                }
+                if let Some(ch) = doc.nodes[cur].layout_children.borrow().as_deref() {
+                    stack.extend_from_slice(ch);
+                }
+            }
+            false
+        };
+        if child_ids.is_empty()
+            || !child_ids.iter().any(|&cid| {
+                self.spanner_floors.contains_key(&cid)
+                    || (inputs.known_dimensions.height.is_none()
+                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
+                        && has_descendant_floor(self, cid))
+            })
+        {
             return;
         }
 
@@ -3092,12 +3157,26 @@ impl LayoutPassState<'_> {
                     if new_y > shifted_y + EPSILON {
                         shift += new_y - shifted_y;
                     }
-                    if (new_y - old_y).abs() > EPSILON {
+                    let mut item_h = old_bottom - old_y;
+                    let mut grew = false;
+                    if inputs.known_dimensions.height.is_none()
+                        && self.nodes[cid].primary_styles().is_some_and(|s| s.get_position().height.is_auto())
+                        && has_descendant_floor(self, cid)
+                    {
+                        let overflow_h = self.nodes[cid].unrounded_layout().scrollable_overflow_rect.bottom();
+                        if overflow_h > item_h + EPSILON {
+                            shift += overflow_h - item_h;
+                            item_h = overflow_h;
+                            grew = true;
+                        }
+                    }
+                    if (new_y - old_y).abs() > EPSILON || grew {
                         let mut l = *self.nodes[cid].unrounded_layout();
                         l.location.y = new_y;
+                        l.size.height = item_h;
                         self.set_unrounded_layout(crate::taffy_node_id(cid), &l);
                     }
-                    new_max_bottom = new_max_bottom.max(new_y + (old_bottom - old_y));
+                    new_max_bottom = new_max_bottom.max(new_y + item_h);
                 }
             }
         } else {
@@ -4578,6 +4657,13 @@ impl BaseDocument {
                 // `spanner-fragmentation-005`).
                 if !found.container.is_some_and(|container| self.is_column_spanner_of(container, child_id)) {
                     let clips_y = style.get_box().overflow_y == Overflow::Clip;
+                    if (!style.get_position().height.is_auto() && layout.size.height > EPSILON)
+                        || (clips_y
+                            && !matches!(style.get_position().max_height, style::values::computed::MaxSize::None)
+                            && layout.scrollable_overflow_rect.bottom() >= layout.size.height - EPSILON)
+                    {
+                        found.definite_boxes.push((child_id, child_top, child_bottom));
+                    }
                     let clip_mark = clips_y.then(|| (
                         found.bottom,
                         found.strict.len(),
@@ -4641,11 +4727,16 @@ impl BaseDocument {
                     found.forced.len(),
                     found.forced_after.len(),
                 ));
+                let previous_constrained = found.constrained_end;
+                if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
+                    found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
+                }
                 if style.clone_display().inside() == DisplayInside::Flex {
                     crate::util::ensure_stack(|| self.collect_flex_breaks(child_id, child_top, child_bottom, &style, layout, found, trims));
                 } else {
                     crate::util::ensure_stack(|| self.collect_grid_breaks(child_id, child_top, child_bottom, &style, layout, found, trims));
                 }
+                found.constrained_end = previous_constrained;
                 if let Some((prev_bottom, s0, wo0, l0, w0, g0, f0, fa0)) = clip_mark {
                     Self::clamp_clipped_breaks(found, child_bottom, prev_bottom, s0, wo0, l0, w0, g0, f0, fa0);
                 }
@@ -4710,9 +4801,6 @@ impl BaseDocument {
         let Some(cb) = child.containing_block() else {
             return;
         };
-        if cb == container {
-            return;
-        }
         let Some(style) = child.primary_styles() else {
             return;
         };
@@ -4720,37 +4808,55 @@ impl BaseDocument {
         if !is_frag && found.fixed_columns {
             return;
         }
-        // Walk from `cb` up to `container` to verify `cb` is inside `container` and compute its
-        // strip block-start offset.
-        let mut cb_top = 0.0f32;
-        let mut cur = cb;
-        let mut inside = false;
-        for _ in 0..64 {
-            let n = &self.nodes[cur];
-            cb_top += n.unrounded_layout().location.y;
-            match n.layout_parent.get() {
-                Some(p) if p == container => {
-                    inside = true;
-                    break;
-                }
-                Some(p) => cur = p,
-                None => break,
+        let cb_top = if cb == container {
+            let pos = match style.get_box().position {
+                style::computed_values::position::T::Fixed => taffy::Position::Fixed,
+                _ => taffy::Position::Absolute,
+            };
+            if self.split_inline_holding(container, child_id, pos).is_none() {
+                return;
             }
-        }
-        if !inside {
-            return;
-        }
+            0.0
+        } else {
+            // Walk from `cb` up to `container` to verify `cb` is inside `container` and compute its
+            // strip block-start offset.
+            let mut cb_top = 0.0f32;
+            let mut cur = cb;
+            let mut inside = false;
+            for _ in 0..64 {
+                let n = &self.nodes[cur];
+                cb_top += n.unrounded_layout().location.y;
+                match n.layout_parent.get() {
+                    Some(p) if p == container => {
+                        inside = true;
+                        break;
+                    }
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            if !inside {
+                return;
+            }
+            cb_top
+        };
         let layout = child.unrounded_layout();
         let child_top = cb_top + layout.location.y;
         let child_bottom = child_top + layout.size.height;
         found.bottom = found.bottom.max(child_bottom);
         if is_frag {
+            let previous_parallel = found.parallel;
+            let previous_parallel_lanes = found.parallel_lanes;
             let previous_constrained = found.constrained_end;
+            found.parallel = true;
+            found.parallel_lanes = true;
             if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
                 found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
             }
             crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
             found.constrained_end = previous_constrained;
+            found.parallel_lanes = previous_parallel_lanes;
+            found.parallel = previous_parallel;
         } else {
             found.strict.push((child_top, child_bottom));
             found.loose.push((child_top, child_bottom));
@@ -4961,7 +5067,10 @@ impl BaseDocument {
                 found.forced_after.len(),
             ));
             let previous_constrained = found.constrained_end;
-            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
+            if !item_style.get_position().height.is_auto()
+                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
+                && item_layout.size.height > EPSILON
+            {
                 found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
             }
             crate::util::ensure_stack(|| self.collect_breaks(item_id, item_top, found, None, trims));
@@ -4988,7 +5097,10 @@ impl BaseDocument {
                 found.forced_after.len(),
             ));
             let previous_constrained = found.constrained_end;
-            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
+            if !item_style.get_position().height.is_auto()
+                && item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
+                && item_layout.size.height > EPSILON
+            {
                 found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
             }
             if item_style.clone_display().inside() == DisplayInside::Flex {
@@ -5010,6 +5122,12 @@ impl BaseDocument {
                     found.parallel_monolithic_overflows.push((item_id, item_top, item_bottom));
                 } else {
                     found.whole.push((item_top, item_bottom));
+                }
+                if let Some(anc_end) = found.constrained_end
+                    && item_top < anc_end - EPSILON
+                    && item_bottom > anc_end + EPSILON
+                {
+                    found.constrained_whole.push((item_top, item_bottom, anc_end));
                 }
             }
             if nested {
@@ -5314,7 +5432,12 @@ impl BaseDocument {
                         }
                         let layout = child.unrounded_layout();
                         prev_overflow_end = prev_overflow_end.max(it.top + layout.scrollable_overflow_rect.bottom());
+                        let prev_parallel = found.parallel;
+                        if pos + 1 < col.len() && it.top + layout.scrollable_overflow_rect.bottom() > items[col[pos + 1]].top + EPSILON {
+                            found.parallel = true;
+                        }
                         self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
+                        found.parallel = prev_parallel;
                     }
                 }
             }
@@ -5424,6 +5547,20 @@ impl BaseDocument {
                         avoid || (!fragmentable(c, &s) && !fragmentable_flex_or_grid(c, &s) && !c.flags.is_table_root())
                     })
                 });
+                if row_items.len() > 1
+                    && !row_all_unbreakable
+                    && row_top > top + flex_layout.border.top + flex_layout.padding.top + EPSILON
+                {
+                    let row_first_bottom = row_items
+                        .iter()
+                        .map(|&i| self.first_unit_bottom(items[i].id, items[i].top))
+                        .fold(row_top, f32::max);
+                    if row_first_bottom > row_top + EPSILON {
+                        for &idx in row_items {
+                            found.parallel_items.push((items[idx].id, top, row_top, row_first_bottom, false));
+                        }
+                    }
+                }
                 for &idx in row_items {
                     let it = &items[idx];
                     if row_items.len() > 1 {
@@ -5456,7 +5593,11 @@ impl BaseDocument {
                             && !fragmentable_flex_or_grid(child, &style)
                             && !(child.flags.is_table_root() && !avoid_inside)
                             && !(is_multicol_style(&style) && fragmentable_but_multicol(child, &style));
+                        let is_constrained_overflow = found.constrained_end.is_some_and(|anc| {
+                            it.top < anc - EPSILON && it.bottom > anc + EPSILON
+                        });
                         if (is_monolithic || avoid_inside)
+                            && !is_constrained_overflow
                             && (row_items.len() == 1 || row_all_unbreakable || it.top > row_top + EPSILON)
                         {
                             found.parallel_items.push((it.id, top, it.top, it.bottom, avoid_inside));
@@ -5954,6 +6095,14 @@ impl BaseDocument {
             }
             return;
         }
+        let item_layout = item.unrounded_layout();
+        let item_constrained = (item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON
+            && item_layout.size.height > EPSILON)
+            .then_some(item_top + item_layout.size.height);
+        let constrained_end = match (found.constrained_end, item_constrained) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let children = item.layout_children.borrow();
         let Some(children) = children.as_deref() else { return };
         for &child_id in children {
@@ -5970,7 +6119,14 @@ impl BaseDocument {
                 let child_top = item_top + layout.location.y;
                 let child_bottom = child_top + layout.size.height;
                 if child_bottom > child_top + EPSILON {
-                    found.parallel_items.push((child_id, item_top, child_top, child_bottom, avoids_column_break_inside(&style)));
+                    if let Some(anc_end) = constrained_end
+                        && child_top < anc_end - EPSILON
+                        && child_bottom > anc_end + EPSILON
+                    {
+                        found.constrained_whole.push((child_top, child_bottom, anc_end));
+                    } else {
+                        found.parallel_items.push((child_id, item_top, child_top, child_bottom, avoids_column_break_inside(&style)));
+                    }
                 }
             }
         }
