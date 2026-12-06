@@ -180,7 +180,7 @@ impl ElementCx<'_, '_> {
     }
 
     pub(super) fn draw_background_inside_overflow(&self, scene: &mut impl PaintScene, clip: &BezPath) {
-        self.draw_background_layers(scene, &self.style, &self.element.background_images, None, None, Some(clip));
+        self.draw_background_layers(scene, &self.style, self.element.background_images(), None, None, Some(clip));
     }
 
     pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
@@ -215,10 +215,10 @@ impl ElementCx<'_, '_> {
         let style = self.style.clone();
         if let Some(frame) = self.collapsed_cell_background_frame() {
             let cx = ElementCx { frame, style: self.style.clone(), ..*self };
-            cx.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
+            cx.draw_background_layers(scene, &style, self.element.background_images(), None, None, None);
             return;
         }
-        self.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
+        self.draw_background_layers(scene, &style, self.element.background_images(), None, None, None);
     }
 
     /// pyro: fast-path for `post_frag_own_clips` when an element's own box paints at most a single
@@ -316,7 +316,7 @@ impl ElementCx<'_, '_> {
         }
         let canvas = self.transform.inverse().transform_rect_bbox(canvas);
         let style = (*style).clone();
-        self.draw_background_layers(scene, &style, &element.background_images, Some(canvas), None, None);
+        self.draw_background_layers(scene, &style, element.background_images(), Some(canvas), None, None);
     }
 
     /// The background of `style` with the images `image_data`, over this element's background
@@ -895,10 +895,10 @@ impl ElementCx<'_, '_> {
                     // modifiers is not its image).
                     GenericImage::Url(style::values::computed::url::ComputedUrl::Valid(url, modifiers)) => self
                         .element
-                        .background_images
+                        .background_images()
                         .iter()
-                        .chain(&self.element.mask_images)
-                        .chain(&self.element.content_cross_fade_images)
+                        .chain(self.element.mask_images())
+                        .chain(self.element.content_cross_fade_images())
                         .flatten()
                         .find(|data| {
                             *data.url == **url && blitz_dom::net::asks_same_request(&data.options, modifiers.as_deref())
@@ -1031,10 +1031,10 @@ impl ElementCx<'_, '_> {
                     };
                     let data = self
                         .element
-                        .background_images
+                        .background_images()
                         .iter()
-                        .chain(&self.element.mask_images)
-                        .chain(&self.element.content_cross_fade_images)
+                        .chain(self.element.mask_images())
+                        .chain(self.element.content_cross_fade_images())
                         .flatten()
                         .find(|data| {
                             *data.url == **url
@@ -1502,7 +1502,7 @@ impl ElementCx<'_, '_> {
         let canvas = *clip - Vec2::new(part.x0, part.y0) * self.scale;
         if let (Some(style), Some(element)) = (node.primary_styles(), node.element_data()) {
             let style = (*style).clone();
-            part_cx.draw_background_layers(scene, &style, &element.background_images, Some(canvas), Some((cell, cell_transform)), None);
+            part_cx.draw_background_layers(scene, &style, element.background_images(), Some(canvas), Some((cell, cell_transform)), None);
         }
         scene.pop_layer();
     }
@@ -2642,7 +2642,7 @@ pub fn collect_paint_worklets(
         let bg = style.get_background();
         for (idx, image) in bg.background_image.0.iter().enumerate() {
             if let GenericImage::PaintWorklet(pw) = image {
-                let layer = ImageLayerStyles::from_background(bg, &element.background_images, idx);
+                let layer = ImageLayerStyles::from_background(bg, element.background_images(), idx);
                 let (ow, oh) = origin_size(layer.origin, layer.attachment);
                 let (_, mut size) = compute_layer_position_and_size(&layer, ow, oh, BackgroundSizeComputeMode::Auto);
                 let BackgroundRepeat(rx, ry) = layer.repeat;
@@ -2690,7 +2690,7 @@ pub fn collect_paint_worklets(
         let svg = style.get_svg();
         for (idx, image) in svg.mask_image.0.iter().enumerate() {
             if let GenericImage::PaintWorklet(pw) = image {
-                let layer = ImageLayerStyles::from_svg(svg, &element.mask_images, idx);
+                let layer = ImageLayerStyles::from_svg(svg, element.mask_images(), idx);
                 let (ow, oh) = origin_size(layer.origin, layer.attachment);
                 let (_, size) = compute_layer_position_and_size(&layer, ow, oh, BackgroundSizeComputeMode::Auto);
                 if size.width > 0.0 && size.height > 0.0 {

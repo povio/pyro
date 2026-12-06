@@ -2058,7 +2058,11 @@ impl LayoutPassState<'_> {
                 });
                 drop(styles);
                 if let Some(el) = doc.nodes[dom_id].element_data_mut() {
-                    el.select_label_layout = built;
+                    if let Some(built) = built {
+                        el.rare_mut().select_label_layout = Some(built);
+                    } else {
+                        el.clear_select_label_layout();
+                    }
                 }
             }
             select_line
@@ -2902,9 +2906,9 @@ impl LayoutPassState<'_> {
                         | SpecialElementData::None => {
                             let stylo_guard = element_data.stylo_element_data.get();
                             let style_ref = stylo_guard.as_ref().and_then(|d| d.styles.get_primary()).map(|s| &**s);
-                            if element_data.content_cross_fade
+                            if element_data.content_cross_fade()
                                 && let Some(cf) = style_ref.and_then(crate::util::content_cross_fade)
-                                && let Some((w, h)) = cross_fade_natural_size(cf, &element_data.content_cross_fade_images, style_ref)
+                                && let Some((w, h)) = cross_fade_natural_size(cf, element_data.content_cross_fade_images(), style_ref)
                             {
                                 (IntrinsicSizes { width: Some(w), height: Some(h), ratio: Some(w / h) }, DEFAULT_OBJECT_SIZE)
                             } else {
@@ -2994,8 +2998,8 @@ impl LayoutPassState<'_> {
                         ),
                         _ if is_image
                             && !loaded
-                            && element_data.content_image.is_none()
-                            && (element_data.image_failed || is_image_input(element_data))
+                            && element_data.content_image().is_none()
+                            && (element_data.image_failed() || is_image_input(element_data))
                             && element_data.attr(local_name!("alt")).is_none() =>
                         {
                             // HTML rendering: a broken <img> or unloaded <input type=image> with
@@ -3042,7 +3046,7 @@ impl LayoutPassState<'_> {
 
                     // pyro: an image of generated content or of the element's `content` at the
                     // resolution of its `image-set()` option.
-                    let intrinsic_sizes = match &element_data.content_image {
+                    let intrinsic_sizes = match element_data.content_image() {
                         Some((_, density)) if raster && *density > 0.0 && *density != 1.0 => IntrinsicSizes {
                             width: intrinsic_sizes.width.map(|w| w / density),
                             height: intrinsic_sizes.height.map(|h| h / density),
@@ -4258,8 +4262,8 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         if !x && !y {return none;}
         let node = self.node_from_id(id);
         let Some((anchor,point,extent)) = self.default_anchor_rect(node,container,&item.style) else {return none};
-        let old = node.anchor_scroll_axes.get();
-        node.anchor_scroll_axes.set((if x {Some(anchor)} else {old.0}, if y {Some(anchor)} else {old.1}));
+        let old = node.anchor_scroll_axes();
+        node.set_anchor_scroll_axes((if x {Some(anchor)} else {old.0}, if y {Some(anchor)} else {old.1}));
         use stylo_taffy::WritingModeExt;
         let wm = cb.writing_mode;
         let center_x = point.x + extent.width * 0.5;
@@ -4271,7 +4275,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let node = self.node_from_id(id);
         if node.flags.contains(NodeFlags::POSITION_VISIBILITY_CHECK) {
             if overflow { node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed); }
-            node.anchor_hidden.set(overflow);
+            node.set_anchor_hidden(overflow);
         }
     }
 
@@ -4434,8 +4438,8 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
                 default.filter(|&id| id == anchor || self.nodes[id].nearest_anchor_scrollport(horizontal) == self.nodes[anchor].nearest_anchor_scrollport(horizontal))
             };
             if let Some(anchor) = adjustment_anchor {
-                let (old_x,old_y) = node.anchor_scroll_axes.get();
-                node.anchor_scroll_axes.set(if horizontal {(Some(anchor),old_y)} else {(old_x,Some(anchor))});
+                let (old_x,old_y) = node.anchor_scroll_axes();
+                node.set_anchor_scroll_axes(if horizontal {(Some(anchor),old_y)} else {(old_x,Some(anchor))});
             }
             let (start, length, available) = if horizontal { (point.x-offset.x,extent.width,size.width) } else { (point.y-offset.y,extent.height,size.height) };
             let reversed = matches!(side, PhysicalSide::Right | PhysicalSide::Bottom);
@@ -4493,9 +4497,9 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     fn oof_anchor_area(&self, node: NodeId, container: NodeId, size: taffy::Size<f32>, offset: taffy::Point<f32>, trial: bool) -> Option<(taffy::Size<f32>, taffy::Point<f32>, taffy::Point<taffy::AlignSelf>, taffy::Point<f32>)> {
         use style::values::specified::position::PositionAreaTrack;
         let node = self.node_from_id(node);
-        if node.anchor_scroll_axes.get() != (None,None) { node.anchor_scroll_axes.set((None,None)); }
-        node.anchor_visibility_target.set(None);
-        node.anchor_invalid.set(false);
+        node.set_anchor_scroll_axes((None, None));
+        node.set_anchor_visibility_target(None);
+        node.set_anchor_invalid(false);
         let container = self.node_from_id(container);
         let item = self.get_oof_item_style(taffy_node_id(node.id));
         let style = &item.style;
@@ -4505,7 +4509,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         if pos.position_area.is_none() && !valid && !visible {return None;}
         let default = self.default_anchor_rect(node,container,style);
         if visible {
-            node.anchor_visibility_target.set(default.map(|(id,_,_)|id));
+            node.set_anchor_visibility_target(default.map(|(id,_,_)|id));
             node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if valid && default.is_none() {
@@ -4518,7 +4522,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
                 || [&pos.max_width,&pos.max_height].iter().any(|v|matches!(v,MaxSize::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()))
                 || [&margin.margin_left,&margin.margin_top,&margin.margin_bottom,&margin.margin_right].iter().any(|v|matches!(v,Margin::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()));
             if referenced { node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed); }
-            node.anchor_invalid.set(referenced);
+            node.set_anchor_invalid(referenced);
         }
         if pos.position_area.is_none() || default.is_none() {
             if !trial { self.anchor_area_snapshots.borrow_mut().remove(&node.id); }
@@ -4530,7 +4534,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let area = pos.position_area.to_physical(wm, style.writing_mode);
         let tracks = (area.first.track()?, area.second.track()?);
         let axes = (tracks.0 != PositionAreaTrack::SpanAll, tracks.1 != PositionAreaTrack::SpanAll);
-        node.anchor_scroll_axes.set((axes.0.then_some(anchor), axes.1.then_some(anchor)));
+        node.set_anchor_scroll_axes((axes.0.then_some(anchor), axes.1.then_some(anchor)));
         let live = || self.position_try_scroll_offset(taffy_node_id(node.id), taffy_node_id(container.id));
         let cb_scroll = self.timeline_scroll.as_ref().map_or_else(
             || {
@@ -4985,7 +4989,7 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     ) -> Option<Vec<shape_outside::Band>> {
         let node = self.node_from_id(child_node_id);
         let style = node.primary_styles()?;
-        let image = node.element_data().and_then(|e| e.shape_images.first()).and_then(Option::as_ref).map(|d| &d.image);
+        let image = node.element_data().and_then(|e| e.shape_images().first()).and_then(Option::as_ref).map(|d| &d.image);
         shape_outside::float_bands_for(&style, margin_box, margin, self.layout_wm, containing_block_width, image)
     }
 

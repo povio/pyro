@@ -176,7 +176,7 @@ impl ElementCx<'_, '_> {
     /// Draw the mask image layers (analogous to `draw_background` for `background-image`)
     fn draw_css_mask(&self, scene: &mut impl PaintScene, area: &BezPath) {
         let svg_styles = self.style.get_svg();
-        let image_data = &self.element.mask_images;
+        let image_data = self.element.mask_images();
         let layer_count = svg_styles.mask_image.0.len();
         // pyro: while one of its images is loading the mask lets nothing through: the element
         // stays hidden, all of its layers waiting (as Chromium shows it; WPT css-masking
@@ -310,7 +310,7 @@ impl ElementCx<'_, '_> {
             Some(target) => dom.get_node(target).is_some_and(|node| is_svg_element(node, "mask")),
             None => self
                 .element
-                .mask_images
+                .mask_images()
                 .get(layer..layer + 1)
                 .and_then(|image| external_reference(image, url))
                 .is_some_and(|(source, id)| {
@@ -352,7 +352,7 @@ impl ElementCx<'_, '_> {
                 (Some(target), id.to_string(), user_space)
             }
             None => {
-                let images = &self.element.mask_images;
+                let images = self.element.mask_images();
                 // pyro: HTML-in-Canvas privacy: a mask document from an opaque response is left
                 // out (the layer is then its image, which is left out too).
                 if self.context.privacy.is_some()

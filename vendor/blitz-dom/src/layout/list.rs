@@ -213,7 +213,7 @@ fn node_list_item_child(
     if let Some(url) = &content_image {
         let stored = doc.nodes[child_id]
             .element_data()
-            .and_then(|element| element.list_style_images.first().cloned().flatten())
+            .and_then(|element| element.list_style_images().first().cloned().flatten())
             .map(|data| data.url.as_str().to_string());
         if stored.as_deref() != Some(url.as_str()) {
             doc.flush_image_layers_from_style(child_id, crate::util::ImageLayerKind::ListStyle);
@@ -408,7 +408,7 @@ pub(crate) fn marker_content_image(doc: &BaseDocument, node_id: NodeId) -> Optio
 /// pyro: the marker an item's `list-style-image` makes once it has loaded: its natural size.
 fn image_marker(element: &crate::node::ElementData, resolution: f32) -> Option<Marker> {
     use crate::node::{ImageData, Status};
-    let image = element.list_style_images.first()?.as_ref()?;
+    let image = element.list_style_images().first()?.as_ref()?;
     if !matches!(image.status, Status::Ok) {
         return None;
     }

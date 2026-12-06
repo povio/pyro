@@ -218,7 +218,7 @@ impl ElementCx<'_, '_> {
                 Some(raster) => Source::Raster(raster),
                 None => return false,
             },
-            GenericImage::Url(_) => match self.element.border_images.get(values.image) {
+            GenericImage::Url(_) => match self.element.border_images().get(values.image) {
                 // pyro: HTML-in-Canvas privacy: an image from an opaque response is left out
                 // (the border shows as it does without the image).
                 Some(Some(data)) if self.context.privacy.is_some() && super::Privacy::opaque(&data.image) => return false,

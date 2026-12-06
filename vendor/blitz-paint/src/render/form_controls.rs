@@ -181,7 +181,7 @@ impl ElementCx<'_, '_> {
     /// drop-down arrow when native appearance draws one, and vertically centred to match the
     /// baseline `layout/mod.rs` reports.
     fn draw_select_text(&self, scene: &mut impl PaintScene) {
-        let Some(label) = self.element.select_label_layout.as_deref() else {
+        let Some(label) = self.element.select_label_layout() else {
             return;
         };
         if blitz_dom::select_is_listbox(self.element)

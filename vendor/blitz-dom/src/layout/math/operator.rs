@@ -250,7 +250,11 @@ pub(crate) fn stretch(state: &mut LayoutPassState<'_>, natural: ChildMetrics) ->
     }
     let stretched = compute(state, &natural);
     if let Some(element) = state.nodes[id].element_data_mut() {
-        element.math_stretch = stretched.as_ref().map(|stretched| stretched.paint.clone());
+        if let Some(stretched) = stretched.as_ref() {
+            element.rare_mut().math_stretch = Some(stretched.paint.clone());
+        } else {
+            element.clear_math_stretch();
+        }
     }
     let Some(stretched) = stretched else { return natural };
     let (extra_top, extra_bottom) = vertical_extras(state, id);

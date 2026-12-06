@@ -1,3 +1,4 @@
+use bitflags::bitflags;
 use blitz_traits::node_id::NodeId;
 use cssparser::Parser;
 use kurbo::{Affine, Rect as KurboRect};
@@ -110,6 +111,97 @@ pub struct MathRadicalSign {
     pub baseline: f32,
 }
 
+bitflags! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ElementFlags: u8 {
+        /// Whether the element is focussable.
+        const IS_FOCUSSABLE = 1 << 0;
+        /// pyro: an `<img>` whose image failed to load (or has no source) and that has non-empty
+        /// `alt` text: it represents its alt text, laid out as a non-replaced box holding it
+        /// (HTML rendering § images; `BaseDocument::show_image_alt_text`).
+        const IMAGE_BROKEN = 1 << 1;
+        /// pyro: an `<img>` whose image failed to load (whatever its `alt`): painted with Chromium's
+        /// broken-image icon (and, when it has no alt text, a border round its box).
+        const IMAGE_FAILED = 1 << 2;
+        /// pyro: this box (an element or a `::before`/`::after`) shows the gradient its `content` is
+        /// in place of content, as an image without a natural size (`util::content_gradient`).
+        const CONTENT_GRADIENT = 1 << 3;
+        /// pyro: this box shows the `cross-fade()` image its `content` is in place of content.
+        const CONTENT_CROSS_FADE = 1 << 4;
+        /// Whether Stylo has a snapshot for this element.
+        const HAS_SNAPSHOT = 1 << 5;
+    }
+}
+
+/// Cold per-element state, allocated lazily behind [`ElementData::rare`].
+#[derive(Default)]
+pub struct ElementRareData {
+    pub background_images: ThinVec<Option<ImageResourceData>>,
+    pub mask_images: ThinVec<Option<ImageResourceData>>,
+    /// pyro: the `border-image-source` image (at most one entry).
+    pub border_images: ThinVec<Option<ImageResourceData>>,
+    /// pyro: the SVG documents this element references elements of by `url(document.svg#id)`:
+    /// its computed `clip-path` and `filter` functions, then (an SVG element's) `filter` and
+    /// `mask` attributes, one entry each in that order ([`super::svg::reference_candidates`]).
+    /// A reference into this document has an entry without an image. `mask-image` documents
+    /// are in `mask_images`.
+    pub reference_images: ThinVec<Option<ImageResourceData>>,
+    /// pyro: the `list-style-image` image of a list item (a list of one), its marker once loaded.
+    pub list_style_images: ThinVec<Option<ImageResourceData>>,
+    /// pyro: the `shape-outside` image of a float (a list of one), its float area once loaded.
+    pub shape_images: ThinVec<Option<ImageResourceData>>,
+    /// pyro: the `cursor: url(...)` images of an element.
+    pub cursor_images: ThinVec<Option<ImageResourceData>>,
+    pub content_cross_fade_images: ThinVec<Option<ImageResourceData>>,
+    /// pyro: the image this box shows in place of content and its pixels per CSS px: the URL
+    /// of a generated `img` box (`content: url()` of `::before`/`::after`), or of an element
+    /// whose own `content` is one image (it is laid out as an `<img>` of it).
+    pub content_image: Option<(String, f32)>,
+    /// pyro: how [`Self::content_image`] was requested: the `url()` modifiers of its `content`
+    /// and the style sheet it was written in as referrer (CSS Values 5 § 4.5.4, Blink
+    /// `CSSImageValue::PrepareFetch`); the defaults for the document's own CSS.
+    pub(crate) content_image_options: blitz_traits::net::FetchOptions,
+    pub(crate) source_image_request: Option<Box<(String, blitz_traits::net::FetchOptions)>>,
+    /// pyro: an ordinary MathML fraction's bar, as its last layout placed it: its top (from the
+    /// border box's top) and thickness, CSS px (`layout::math`). `None` without one.
+    pub math_fraction_bar: Option<[f32; 2]>,
+    /// pyro: a MathML radical's bar and sign, as its last layout placed them (`layout::math::radical`).
+    pub math_radical: Option<Box<MathRadical>>,
+    /// pyro: the glyphs a stretched or large MathML operator paints in place of its text, as its
+    /// last layout placed them (`layout::math::operator`). `None` for a text operator.
+    pub math_stretch: Option<MathStretch>,
+    /// pyro: the class of a MathML box built with a layout of its own (`layout::math`, set with
+    /// `NodeFlags::IS_MATH_BOX` by its construction); `None` for any other element.
+    pub(crate) math_kind: Option<crate::layout::math::MathKind>,
+    /// pyro: a MathML box's italic correction as its last layout set it, CSS px (`layout::math`).
+    pub(crate) math_italic_correction: f32,
+    /// pyro: a MathML box's propagated ink `(ascent, descent)` from its last layout (`layout::math`).
+    pub(crate) math_ink: Option<(f32, f32)>,
+    /// pyro: laid-out text of a native drop-down `<select>`'s selected option label
+    /// (`layout/mod.rs`), painted by `blitz-paint`.
+    pub select_label_layout: Option<Box<SelectLabelLayout>>,
+    /// The element's template contents (\<template\> elements only)
+    pub template_contents: Option<NodeId>,
+}
+
+impl ElementRareData {
+    #[inline]
+    fn has_cloned_content(&self) -> bool {
+        !self.background_images.is_empty()
+            || !self.mask_images.is_empty()
+            || !self.border_images.is_empty()
+            || !self.reference_images.is_empty()
+            || !self.list_style_images.is_empty()
+            || !self.shape_images.is_empty()
+            || !self.cursor_images.is_empty()
+            || !self.content_cross_fade_images.is_empty()
+            || self.content_image.is_some()
+            || self.content_image_options != Default::default()
+            || self.source_image_request.is_some()
+            || self.template_contents.is_some()
+    }
+}
+
 pub struct ElementData {
     /// The elements tag name, namespace and prefix
     pub name: QualName,
@@ -126,8 +218,7 @@ pub struct ElementData {
     /// The element's attributes
     pub attrs: Attributes,
 
-    /// Whether the element is focussable
-    pub is_focussable: bool,
+    pub flags: ElementFlags,
 
     /// The element's parsed style attribute (used by stylo)
     pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
@@ -141,75 +232,15 @@ pub struct ElementData {
     /// pyro: WebVTT cue overlay document painted on top of a `<video>` element's content box.
     pub vtt_overlay: Option<Box<crate::BaseDocument>>,
 
-    pub background_images: ThinVec<Option<ImageResourceData>>,
-
-    pub mask_images: ThinVec<Option<ImageResourceData>>,
-
-    /// pyro: the `border-image-source` image (at most one entry).
-    pub border_images: ThinVec<Option<ImageResourceData>>,
-    /// pyro: the SVG documents this element references elements of by `url(document.svg#id)`:
-    /// its computed `clip-path` and `filter` functions, then (an SVG element's) `filter` and
-    /// `mask` attributes, one entry each in that order ([`super::svg::reference_candidates`]).
-    /// A reference into this document has an entry without an image. `mask-image` documents
-    /// are in `mask_images`.
-    pub reference_images: ThinVec<Option<ImageResourceData>>,
-    /// pyro: the `list-style-image` image of a list item (a list of one), its marker once loaded.
-    pub list_style_images: ThinVec<Option<ImageResourceData>>,
-    /// pyro: the `shape-outside` image of a float (a list of one), its float area once loaded.
-    pub shape_images: ThinVec<Option<ImageResourceData>>,
-    /// pyro: the `cursor: url(...)` images of an element.
-    pub cursor_images: ThinVec<Option<ImageResourceData>>,
-    /// pyro: the image this box shows in place of content and its pixels per CSS px: the URL
-    /// of a generated `img` box (`content: url()` of `::before`/`::after`), or of an element
-    /// whose own `content` is one image (it is laid out as an `<img>` of it).
-    pub content_image: Option<(String, f32)>,
-    /// pyro: how [`Self::content_image`] was requested: the `url()` modifiers of its `content`
-    /// and the style sheet it was written in as referrer (CSS Values 5 § 4.5.4, Blink
-    /// `CSSImageValue::PrepareFetch`); the defaults for the document's own CSS.
-    pub(crate) content_image_options: blitz_traits::net::FetchOptions,
-    pub(crate) source_image_request: Option<Box<(String, blitz_traits::net::FetchOptions)>>,
-    /// pyro: an `<img>` whose image failed to load (or has no source) and that has non-empty
-    /// `alt` text: it represents its alt text, laid out as a non-replaced box holding it
-    /// (HTML rendering § images; `BaseDocument::show_image_alt_text`).
-    pub image_broken: bool,
-    /// pyro: an `<img>` whose image failed to load (whatever its `alt`): painted with Chromium's
-    /// broken-image icon (and, when it has no alt text, a border round its box).
-    pub image_failed: bool,
-    /// pyro: this box (an element or a `::before`/`::after`) shows the gradient its `content` is
-    /// in place of content, as an image without a natural size (`util::content_gradient`).
-    pub content_gradient: bool,
-    /// pyro: this box shows the `cross-fade()` image its `content` is in place of content.
-    pub content_cross_fade: bool,
-    pub content_cross_fade_images: ThinVec<Option<ImageResourceData>>,
-    /// pyro: an ordinary MathML fraction's bar, as its last layout placed it: its top (from the
-    /// border box's top) and thickness, CSS px (`layout::math`). `None` without one.
-    pub math_fraction_bar: Option<[f32; 2]>,
-    /// pyro: a MathML radical's bar and sign, as its last layout placed them (`layout::math::radical`).
-    pub math_radical: Option<Box<MathRadical>>,
-    /// pyro: the glyphs a stretched or large MathML operator paints in place of its text, as its
-    /// last layout placed them (`layout::math::operator`). `None` for a text operator.
-    pub math_stretch: Option<MathStretch>,
-    /// pyro: the class of a MathML box built with a layout of its own (`layout::math`, set with
-    /// `NodeFlags::IS_MATH_BOX` by its construction); `None` for any other element.
-    pub(crate) math_kind: Option<crate::layout::math::MathKind>,
-    /// pyro: a MathML box's italic correction as its last layout set it, CSS px (`layout::math`).
-    pub(crate) math_italic_correction: f32,
-    /// pyro: a MathML box's propagated ink `(ascent, descent)` from its last layout (`layout::math`).
-    pub(crate) math_ink: Option<(f32, f32)>,
-
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
-
-    /// pyro: laid-out text of a native drop-down `<select>`'s selected option label
-    /// (`layout/mod.rs`), painted by `blitz-paint`.
-    pub select_label_layout: Option<Box<SelectLabelLayout>>,
 
     /// Data associated with display: list-item. Note that this display mode
     /// does not exclude inline_layout_data
     pub list_item_data: Option<Box<ListItemLayout>>,
 
-    /// The element's template contents (\<template\> elements only)
-    pub template_contents: Option<NodeId>,
+    /// Cold per-element state (images, math layout, select label, template contents).
+    pub rare: Option<Box<ElementRareData>>,
     // /// Whether the node is a [HTML integration point] (https://html.spec.whatwg.org/multipage/#html-integration-point)
     // pub mathml_annotation_xml_integration_point: bool,
 
@@ -224,7 +255,6 @@ pub struct ElementData {
     /// [`Node`](super::Node) is constructed.
     pub guard: Option<SharedRwLock>,
     pub element_state: ElementState,
-    pub has_snapshot: bool,
     pub snapshot_handled: AtomicBool,
     /// Whether any descendant of this node needs restyling.
     /// Used by Stylo's incremental style traversal to skip unchanged subtrees.
@@ -535,19 +565,19 @@ impl std::fmt::Debug for ElementData {
             .field("name", &self.name)
             .field("id", &self.id)
             .field("attrs", &self.attrs)
-            .field("is_focussable", &self.is_focussable)
+            .field("flags", &self.flags)
             .field("style_attribute", &self.style_attribute)
             .field("special_data", &self.special_data)
-            .field("background_images", &self.background_images)
-            .field("mask_images", &self.mask_images)
-            .field("border_images", &self.border_images)
-            .field("list_style_images", &self.list_style_images)
-            .field("shape_images", &self.shape_images)
-            .field("cursor_images", &self.cursor_images)
-            .field("reference_images", &self.reference_images)
+            .field("background_images", &self.background_images())
+            .field("mask_images", &self.mask_images())
+            .field("border_images", &self.border_images())
+            .field("list_style_images", &self.list_style_images())
+            .field("shape_images", &self.shape_images())
+            .field("cursor_images", &self.cursor_images())
+            .field("reference_images", &self.reference_images())
             .field("inline_layout_data", &self.inline_layout_data)
             .field("list_item_data", &self.list_item_data)
-            .field("template_contents", &self.template_contents)
+            .field("template_contents", &self.template_contents())
             .field("element_state", &self.element_state)
             .field("display_constructed_as", &self.display_constructed_as)
             .finish_non_exhaustive()
@@ -566,41 +596,37 @@ impl Clone for ElementData {
             id: self.id.clone(),
             classes: self.classes.clone(),
             attrs: self.attrs.clone(),
-            is_focussable: self.is_focussable,
+            flags: self.flags - ElementFlags::HAS_SNAPSHOT,
             style_attribute: self.style_attribute.clone(),
             special_data: self.special_data.clone(),
             vtt_overlay: None,
-            background_images: self.background_images.clone(),
-            mask_images: self.mask_images.clone(),
-            border_images: self.border_images.clone(),
-            list_style_images: self.list_style_images.clone(),
-            shape_images: self.shape_images.clone(),
-            cursor_images: self.cursor_images.clone(),
-            content_image: self.content_image.clone(),
-            content_image_options: self.content_image_options.clone(),
-            source_image_request: self.source_image_request.clone(),
-            image_broken: self.image_broken,
-            image_failed: self.image_failed,
-            content_gradient: self.content_gradient,
-            content_cross_fade: self.content_cross_fade,
-            content_cross_fade_images: self.content_cross_fade_images.clone(),
-            math_fraction_bar: None,
-            math_radical: None,
-            math_stretch: None,
-            math_kind: None,
-            math_italic_correction: 0.0,
-            math_ink: None,
-            reference_images: self.reference_images.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
             list_item_data: self.list_item_data.clone(),
-            template_contents: self.template_contents,
+            rare: self.rare.as_ref().and_then(|r| {
+                r.has_cloned_content().then(|| {
+                    Box::new(ElementRareData {
+                        background_images: r.background_images.clone(),
+                        mask_images: r.mask_images.clone(),
+                        border_images: r.border_images.clone(),
+                        reference_images: r.reference_images.clone(),
+                        list_style_images: r.list_style_images.clone(),
+                        shape_images: r.shape_images.clone(),
+                        cursor_images: r.cursor_images.clone(),
+                        content_cross_fade_images: r.content_cross_fade_images.clone(),
+                        content_image: r.content_image.clone(),
+                        content_image_options: r.content_image_options.clone(),
+                        source_image_request: r.source_image_request.clone(),
+                        template_contents: r.template_contents,
+                        ..Default::default()
+                    })
+                })
+            }),
 
             // Runtime state: reset to defaults.
             stylo_element_data: Default::default(),
             selector_flags: Cell::new(ElementSelectorFlags::empty()),
             guard: self.guard.clone(),
             element_state: self.element_state,
-            has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
@@ -621,7 +647,6 @@ impl Clone for ElementData {
             interest_button: None,
             picker: None,
             select_label: None,
-            select_label_layout: None,
             checkmark: None,
             slider_track: None,
             slider_fill: None,
@@ -727,40 +752,18 @@ impl ElementData {
             id: id_attr_atom,
             classes,
             attrs: Attributes::new(attrs),
-            is_focussable: false,
+            flags: ElementFlags::empty(),
             style_attribute: Default::default(),
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
             vtt_overlay: None,
-            template_contents: None,
-            background_images: ThinVec::new(),
-            mask_images: ThinVec::new(),
-            border_images: ThinVec::new(),
-            list_style_images: ThinVec::new(),
-            shape_images: ThinVec::new(),
-            cursor_images: ThinVec::new(),
-            content_image: None,
-            content_image_options: Default::default(),
-            source_image_request: None,
-            image_broken: false,
-            image_failed: false,
-            content_gradient: false,
-            content_cross_fade: false,
-            content_cross_fade_images: ThinVec::new(),
-            math_fraction_bar: None,
-            math_radical: None,
-            math_stretch: None,
-            math_kind: None,
-            math_italic_correction: 0.0,
-            math_ink: None,
-            reference_images: ThinVec::new(),
+            rare: None,
 
             stylo_element_data: Default::default(),
             selector_flags: Cell::new(ElementSelectorFlags::empty()),
             guard: None,
             element_state: ElementState::empty(),
-            has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
@@ -781,7 +784,6 @@ impl ElementData {
             interest_button: None,
             picker: None,
             select_label: None,
-            select_label_layout: None,
             checkmark: None,
             slider_track: None,
             slider_fill: None,
@@ -829,6 +831,211 @@ impl ElementData {
         data.flush_open_state();
 
         data
+    }
+
+    #[inline]
+    pub fn rare(&self) -> Option<&ElementRareData> {
+        self.rare.as_deref()
+    }
+
+    #[inline]
+    pub fn rare_mut(&mut self) -> &mut ElementRareData {
+        self.rare.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
+    pub fn is_focussable(&self) -> bool {
+        self.flags.contains(ElementFlags::IS_FOCUSSABLE)
+    }
+
+    #[inline]
+    pub fn image_broken(&self) -> bool {
+        self.flags.contains(ElementFlags::IMAGE_BROKEN)
+    }
+
+    #[inline]
+    pub fn set_image_broken(&mut self, value: bool) {
+        self.flags.set(ElementFlags::IMAGE_BROKEN, value);
+    }
+
+    #[inline]
+    pub fn image_failed(&self) -> bool {
+        self.flags.contains(ElementFlags::IMAGE_FAILED)
+    }
+
+    #[inline]
+    pub fn set_image_failed(&mut self, value: bool) {
+        self.flags.set(ElementFlags::IMAGE_FAILED, value);
+    }
+
+    #[inline]
+    pub fn content_gradient(&self) -> bool {
+        self.flags.contains(ElementFlags::CONTENT_GRADIENT)
+    }
+
+    #[inline]
+    pub fn set_content_gradient(&mut self, value: bool) {
+        self.flags.set(ElementFlags::CONTENT_GRADIENT, value);
+    }
+
+    #[inline]
+    pub fn content_cross_fade(&self) -> bool {
+        self.flags.contains(ElementFlags::CONTENT_CROSS_FADE)
+    }
+
+    #[inline]
+    pub fn set_content_cross_fade(&mut self, value: bool) {
+        self.flags.set(ElementFlags::CONTENT_CROSS_FADE, value);
+    }
+
+    #[inline]
+    pub fn has_snapshot(&self) -> bool {
+        self.flags.contains(ElementFlags::HAS_SNAPSHOT)
+    }
+
+    #[inline]
+    pub fn set_has_snapshot(&mut self, value: bool) {
+        self.flags.set(ElementFlags::HAS_SNAPSHOT, value);
+    }
+
+    #[inline]
+    pub fn background_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.background_images)
+    }
+
+    #[inline]
+    pub fn mask_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.mask_images)
+    }
+
+    #[inline]
+    pub fn border_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.border_images)
+    }
+
+    #[inline]
+    pub fn reference_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.reference_images)
+    }
+
+    #[inline]
+    pub fn list_style_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.list_style_images)
+    }
+
+    #[inline]
+    pub fn shape_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.shape_images)
+    }
+
+    #[inline]
+    pub fn cursor_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.cursor_images)
+    }
+
+    #[inline]
+    pub fn content_cross_fade_images(&self) -> &[Option<ImageResourceData>] {
+        self.rare().map_or(&[], |r| &r.content_cross_fade_images)
+    }
+
+    #[inline]
+    pub fn content_image(&self) -> Option<&(String, f32)> {
+        self.rare().and_then(|r| r.content_image.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn content_image_options(&self) -> Option<&blitz_traits::net::FetchOptions> {
+        self.rare().map(|r| &r.content_image_options)
+    }
+
+    #[inline]
+    pub(crate) fn source_image_request(&self) -> Option<&(String, blitz_traits::net::FetchOptions)> {
+        self.rare().and_then(|r| r.source_image_request.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn take_source_image_request(&mut self) -> Option<Box<(String, blitz_traits::net::FetchOptions)>> {
+        self.rare.as_deref_mut().and_then(|r| r.source_image_request.take())
+    }
+
+    #[inline]
+    pub fn math_fraction_bar(&self) -> Option<[f32; 2]> {
+        self.rare().and_then(|r| r.math_fraction_bar)
+    }
+
+    #[inline]
+    pub fn clear_math_fraction_bar(&mut self) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.math_fraction_bar = None;
+        }
+    }
+
+    #[inline]
+    pub fn math_radical(&self) -> Option<&MathRadical> {
+        self.rare().and_then(|r| r.math_radical.as_deref())
+    }
+
+    #[inline]
+    pub fn clear_math_radical(&mut self) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.math_radical = None;
+        }
+    }
+
+    #[inline]
+    pub fn math_stretch(&self) -> Option<&MathStretch> {
+        self.rare().and_then(|r| r.math_stretch.as_ref())
+    }
+
+    #[inline]
+    pub fn clear_math_stretch(&mut self) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.math_stretch = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn math_kind(&self) -> Option<crate::layout::math::MathKind> {
+        self.rare().and_then(|r| r.math_kind)
+    }
+
+    #[inline]
+    pub(crate) fn math_italic_correction(&self) -> f32 {
+        self.rare().map_or(0.0, |r| r.math_italic_correction)
+    }
+
+    #[inline]
+    pub(crate) fn math_ink(&self) -> Option<(f32, f32)> {
+        self.rare().and_then(|r| r.math_ink)
+    }
+
+    #[inline]
+    pub(crate) fn clear_math(&mut self) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.math_fraction_bar = None;
+            r.math_radical = None;
+            r.math_stretch = None;
+            r.math_kind = None;
+            r.math_italic_correction = 0.0;
+            r.math_ink = None;
+        }
+    }
+
+    #[inline]
+    pub fn select_label_layout(&self) -> Option<&SelectLabelLayout> {
+        self.rare().and_then(|r| r.select_label_layout.as_deref())
+    }
+
+    #[inline]
+    pub fn clear_select_label_layout(&mut self) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.select_label_layout = None;
+        }
+    }
+
+    #[inline]
+    pub fn template_contents(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.template_contents)
     }
 
     pub fn attrs(&self) -> &[Attribute] {
@@ -1077,7 +1284,7 @@ impl ElementData {
         let tabindex: Option<i32> = self.attr_parsed(local_name!("tabindex"));
         let contains_sub_document: bool = self.sub_doc_data().is_some();
 
-        self.is_focussable = contains_sub_document
+        let is_focussable = contains_sub_document
             || (!disabled
                 && match tabindex {
                     Some(index) => index >= 0,
@@ -1103,7 +1310,8 @@ impl ElementData {
                             DEFAULT_FOCUSSABLE_ELEMENTS.contains(&self.name.local)
                         }
                     }
-                })
+                });
+        self.flags.set(ElementFlags::IS_FOCUSSABLE, is_focussable);
     }
 
     /// Inline CSS for the cascade. The ordinary attribute keeps its CSSOM serialization.

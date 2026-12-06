@@ -1142,7 +1142,7 @@ fn collect_layout_children_with_wrap(
         && doc.nodes[container_node_id].picker().is_some());
     if listbox_select {
         if let Some(el) = doc.nodes[container_node_id].element_data_mut() {
-            el.select_label_layout = None;
+            el.clear_select_label_layout();
         }
         doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
             if id != container_node_id {
@@ -1153,7 +1153,7 @@ fn collect_layout_children_with_wrap(
 
     if is_base_select_dropdown(&doc.nodes[container_node_id]) && doc.nodes[container_node_id].picker().is_none() {
         if let Some(el) = doc.nodes[container_node_id].element_data_mut() {
-            el.select_label_layout = None;
+            el.clear_select_label_layout();
         }
         // pyro: a closed `base-select` drop-down lays out its button box through the normal
         // CSS display path below (`Flex`/`Grid`/`Flow`), using only its invoker button
@@ -1843,9 +1843,9 @@ fn sync_generated_children(
     let gradient = crate::util::content_gradient(pe_style).is_some();
     let cross_fade = crate::util::content_cross_fade(pe_style).is_some();
     let gradient_changed = doc.nodes[pe_node_id].element_data_mut().is_some_and(|element| {
-        let changed = element.content_gradient != gradient || element.content_cross_fade != cross_fade;
-        element.content_gradient = gradient;
-        element.content_cross_fade = cross_fade;
+        let changed = element.content_gradient() != gradient || element.content_cross_fade() != cross_fade;
+        element.set_content_gradient(gradient);
+        element.set_content_cross_fade(cross_fade);
         changed
     });
     if cross_fade {
@@ -1865,8 +1865,8 @@ fn sync_generated_children(
                     Piece::Image(url, density, options) => child.element_data().is_some_and(|element| {
                         element.name.local == local_name!("img")
                             && element.attr(local_name!("src")) == Some(url.as_str())
-                            && element.content_image.as_ref().is_some_and(|(_, d)| d.to_bits() == *density)
-                            && element.content_image_options == *options
+                            && element.content_image().is_some_and(|(_, d)| d.to_bits() == *density)
+                            && element.content_image_options().is_some_and(|o| *o == *options)
                     }),
                 }
             })
@@ -1916,8 +1916,9 @@ fn sync_generated_children(
                     doc.nodes[child].flags.insert(NodeFlags::IS_IN_DOCUMENT);
                 }
                 if let Some(element) = doc.nodes[child].element_data_mut() {
-                    element.content_image = Some((url.clone(), f32::from_bits(*density)));
-                    element.content_image_options = options.clone();
+                    let rare = element.rare_mut();
+                    rare.content_image = Some((url.clone(), f32::from_bits(*density)));
+                    rare.content_image_options = options.clone();
                 }
                 doc.load_generated_image(child, url, options);
                 child

@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
@@ -421,6 +421,29 @@ impl NodeFlags {
     }
 }
 
+/// Cold per-node layout/anchor state, allocated lazily behind [`Node::rare`].
+pub struct NodeRareData {
+    /// pyro: the anonymous inline table a table part of an inline box is wrapped in
+    /// (`layout::table_fixup::wrap_inline_table_parts`); read with `inline_table_of`, which checks it.
+    pub inline_table: Cell<Option<NodeId>>,
+    pub(crate) anchor_scroll_axes: Cell<(Option<NodeId>, Option<NodeId>)>,
+    pub anchor_hidden: Cell<bool>,
+    pub(crate) anchor_visibility_target: Cell<Option<NodeId>>,
+    pub(crate) anchor_invalid: Cell<bool>,
+}
+
+impl Default for NodeRareData {
+    fn default() -> Self {
+        Self {
+            inline_table: Cell::new(None),
+            anchor_scroll_axes: Cell::new((None, None)),
+            anchor_hidden: Cell::new(false),
+            anchor_visibility_target: Cell::new(None),
+            anchor_invalid: Cell::new(false),
+        }
+    }
+}
+
 pub struct Node {
     // The actual tree we belong to. This is unsafe!!
     tree: *mut crate::NodeTree,
@@ -440,9 +463,6 @@ pub struct Node {
     /// is a box of the current layout when it equals `layout_parent` (which
     /// inline content of an inline root also has, without being listed).
     pub layout_child_of: Cell<Option<NodeId>>,
-    /// pyro: the anonymous inline table a table part of an inline box is wrapped in
-    /// (`layout::table_fixup::wrap_inline_table_parts`); read with `inline_table_of`, which checks it.
-    pub inline_table: Cell<Option<NodeId>>,
     /// Out-of-flow (absolutely/fixed positioned) boxes for which this node is the
     /// containing block. Recorded by Taffy's out-of-flow positioning pass. The
     /// `Layout.location` of these boxes is relative to this node's border box.
@@ -452,10 +472,7 @@ pub struct Node {
     /// block). The box's `Layout.location` is relative to this node rather than
     /// to its `layout_parent`. `None` for in-flow boxes.
     pub oof_containing_block: Cell<Option<NodeId>>,
-    pub(crate) anchor_scroll_axes: Cell<(Option<NodeId>, Option<NodeId>)>,
-    pub anchor_hidden: Cell<bool>,
-    pub(crate) anchor_visibility_target: Cell<Option<NodeId>>,
-    pub(crate) anchor_invalid: Cell<bool>,
+    rare: AtomicPtr<NodeRareData>,
     /// Anonymous block boxes created for this node during layout construction.
     ///
     /// Anonymous blocks live only in the slab (they are not part of the DOM
@@ -492,6 +509,19 @@ pub struct Node {
 
 unsafe impl Send for Node {}
 unsafe impl Sync for Node {}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let ptr = *self.rare.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated via `Box::into_raw` in `init_rare`
+            // and is uniquely owned by this `Node`.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
 
 /// Generates forwarding accessors for fields that live on both [`ElementData`]
 /// (element / anonymous block nodes) and [`DocumentData`] (the document node).
@@ -678,7 +708,7 @@ impl Node {
     }
 
     pub fn anchor_scroll_offset(&self) -> crate::Point<f64> {
-        if self.anchor_scroll_axes.get() == (None,None) { return crate::Point::ZERO; }
+        if self.anchor_scroll_axes() == (None, None) { return crate::Point::ZERO; }
         let tree = self.tree();
         let generation = tree.geometry_generation();
         let mut offsets = tree.anchor_offsets.lock().unwrap();
@@ -690,7 +720,7 @@ impl Node {
     }
 
     pub fn anchor_scroll_offset_with(&self, scroll: impl Fn(Option<NodeId>) -> crate::Point<f64>) -> crate::Point<f64> {
-        if self.anchor_scroll_axes.get() == (None, None) { return crate::Point::ZERO; }
+        if self.anchor_scroll_axes() == (None, None) { return crate::Point::ZERO; }
         self.anchor_scroll_offset_in(self.containing_block(), scroll)
     }
 
@@ -722,7 +752,7 @@ impl Node {
     }
 
     pub fn live_anchor_scroll_offset(&self, scroll: impl FnMut(Option<NodeId>) -> crate::Point<f64>, mut sticky: impl FnMut(NodeId) -> crate::Point<f64>) -> crate::Point<f64> {
-        if self.anchor_scroll_axes.get() == (None,None) { return crate::Point::ZERO; }
+        if self.anchor_scroll_axes() == (None, None) { return crate::Point::ZERO; }
         self.anchor_adjustment(self.containing_block(), scroll, |node| {
             if node.primary_styles().is_some_and(|style| style.clone_position() == Position::Sticky) { sticky(node.id) } else { crate::Point::ZERO }
         })
@@ -740,7 +770,7 @@ impl Node {
         depth: u8,
     ) -> crate::Point<f64> {
         if depth >= 16 { return crate::Point::ZERO; }
-        let (anchor_x, anchor_y) = self.anchor_scroll_axes.get();
+        let (anchor_x, anchor_y) = self.anchor_scroll_axes();
         if anchor_x.is_none() && anchor_y.is_none() { return crate::Point::ZERO; }
         let tree = self.tree();
         let fixed_to_viewport = |mut cur: Option<NodeId>| -> bool {
@@ -787,7 +817,7 @@ impl Node {
                 let sticky = sticky_of(node);
                 offset.x += sticky.x;
                 offset.y += sticky.y;
-                if node.id != self.id && node.anchor_scroll_axes.get() != (None, None) {
+                if node.id != self.id && node.anchor_scroll_axes() != (None, None) {
                     let chained = node.anchor_adjustment_depth(node.containing_block(), scroll, sticky_of, depth + 1);
                     offset.x += chained.x;
                     offset.y += chained.y;
@@ -907,7 +937,7 @@ impl Node {
     #[inline]
     pub fn has_snapshot(&self) -> bool {
         match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.has_snapshot,
+            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.has_snapshot(),
             NodeData::Document(data) => data.has_snapshot,
             _ => false,
         }
@@ -916,7 +946,7 @@ impl Node {
     #[inline]
     pub fn set_has_snapshot(&mut self, value: bool) {
         match &mut self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.has_snapshot = value,
+            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.set_has_snapshot(value),
             NodeData::Document(data) => data.has_snapshot = value,
             _ => {}
         }
@@ -958,12 +988,8 @@ impl Node {
             children: ThinVec::new(),
             layout_parent: Cell::new(None),
             layout_child_of: Cell::new(None),
-            inline_table: Cell::new(None),
             oof_containing_block: Cell::new(None),
-            anchor_scroll_axes: Cell::new((None,None)),
-            anchor_hidden: Cell::new(false),
-            anchor_visibility_target: Cell::new(None),
-            anchor_invalid: Cell::new(false),
+            rare: AtomicPtr::new(std::ptr::null_mut()),
             layout_children: RefCell::new(None),
             hoisted_children: RefCell::new(ThinVec::new()),
             anonymous_blocks: ThinVec::new(),
@@ -1741,10 +1767,120 @@ impl Node {
         }
     }
 
+    #[inline]
+    pub fn rare(&self) -> Option<&NodeRareData> {
+        let ptr = self.rare.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: once initialized to a non-null `Box::into_raw` pointer,
+            // `self.rare` remains valid until `Node::drop`.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    #[inline]
+    pub fn rare_or_init(&self) -> &NodeRareData {
+        let ptr = self.rare.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: see `rare()`.
+            return unsafe { &*ptr };
+        }
+        self.init_rare()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_rare(&self) -> &NodeRareData {
+        let boxed = Box::into_raw(Box::new(NodeRareData::default()));
+        match self.rare.compare_exchange(
+            std::ptr::null_mut(),
+            boxed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => unsafe { &*boxed },
+            Err(existing) => {
+                unsafe { drop(Box::from_raw(boxed)) };
+                unsafe { &*existing }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn inline_table(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.inline_table.get())
+    }
+
+    #[inline]
+    pub fn set_inline_table(&self, value: Option<NodeId>) {
+        if let Some(v) = value {
+            self.rare_or_init().inline_table.set(Some(v));
+        } else if let Some(r) = self.rare() {
+            r.inline_table.set(None);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn anchor_scroll_axes(&self) -> (Option<NodeId>, Option<NodeId>) {
+        self.rare().map_or((None, None), |r| r.anchor_scroll_axes.get())
+    }
+
+    #[inline]
+    pub(crate) fn set_anchor_scroll_axes(&self, value: (Option<NodeId>, Option<NodeId>)) {
+        if value != (None, None) {
+            self.rare_or_init().anchor_scroll_axes.set(value);
+        } else if let Some(r) = self.rare() {
+            r.anchor_scroll_axes.set((None, None));
+        }
+    }
+
+    #[inline]
+    pub fn anchor_hidden(&self) -> bool {
+        self.rare().is_some_and(|r| r.anchor_hidden.get())
+    }
+
+    #[inline]
+    pub fn set_anchor_hidden(&self, value: bool) {
+        if value {
+            self.rare_or_init().anchor_hidden.set(true);
+        } else if let Some(r) = self.rare() {
+            r.anchor_hidden.set(false);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn anchor_visibility_target(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.anchor_visibility_target.get())
+    }
+
+    #[inline]
+    pub(crate) fn set_anchor_visibility_target(&self, value: Option<NodeId>) {
+        if let Some(v) = value {
+            self.rare_or_init().anchor_visibility_target.set(Some(v));
+        } else if let Some(r) = self.rare() {
+            r.anchor_visibility_target.set(None);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn anchor_invalid(&self) -> bool {
+        self.rare().is_some_and(|r| r.anchor_invalid.get())
+    }
+
+    #[inline]
+    pub(crate) fn set_anchor_invalid(&self, value: bool) {
+        if value {
+            self.rare_or_init().anchor_invalid.set(true);
+        } else if let Some(r) = self.rare() {
+            r.anchor_invalid.set(false);
+        }
+    }
+
     pub fn is_focussable(&self) -> bool {
         self.data
             .downcast_element()
-            .map(|el| el.is_focussable)
+            .map(|el| el.is_focussable())
             .unwrap_or(false)
     }
 
@@ -2505,7 +2641,7 @@ impl Node {
                     flags |= stylo_taffy::StyleFlags::HAS_NATURAL_RATIO;
                     natural_ratio = crate::layout::replaced::natural_ratio(el);
                 }
-            } else if el.image_broken && styles.get_position().aspect_ratio.auto {
+            } else if el.image_broken() && styles.get_position().aspect_ratio.auto {
                 // pyro: a broken image showing its alt text is not sized by the `auto <ratio>` its
                 // width and height attributes map to, as in Chromium (WPT html/rendering
                 // img-aspect-ratio-alt-text): the flag makes it `auto`, with no natural ratio.

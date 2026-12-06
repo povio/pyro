@@ -51,8 +51,8 @@ impl Node {
     /// Whether `position-visibility` can hide this box (it has a check, or a visibility anchor).
     fn hides_by_position_visibility(&self) -> bool {
         self.flags.contains(crate::node::NodeFlags::POSITION_VISIBILITY_CHECK)
-            || self.anchor_visibility_target.get().is_some()
-            || self.anchor_invalid.get()
+            || self.anchor_visibility_target().is_some()
+            || self.anchor_invalid()
     }
 
     /// Whether the box itself is hidden by `position-visibility`, not counting the boxes it is in.
@@ -60,7 +60,7 @@ impl Node {
     /// not visible, is inside a hidden box, or is itself hidden (a chain of anchors), solved once
     /// per geometry generation. `depth` bounds the chains of anchors inside hidden boxes.
     fn hidden_alone(&self, depth: u8) -> bool {
-        if self.anchor_visibility_target.get().is_none() {return self.anchor_hidden.get() || self.anchor_invalid.get();}
+        if self.anchor_visibility_target().is_none() {return self.anchor_hidden() || self.anchor_invalid();}
         let mut target = self;
         let tree = self.tree();
         let generation = tree.geometry_generation();
@@ -74,10 +74,10 @@ impl Node {
             if path.len() >= tree.len() { break false; }
             path.push(target.id);
             tree.anchor_clip_steps.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-            if target.anchor_hidden.get() || target.anchor_invalid.get() {
+            if target.anchor_hidden() || target.anchor_invalid() {
                 break true;
             }
-            let Some(anchor) = target.anchor_visibility_target.get().and_then(|id| tree.get(id)) else { break false };
+            let Some(anchor) = target.anchor_visibility_target().and_then(|id| tree.get(id)) else { break false };
             if anchor
                 .primary_styles()
                 .is_some_and(|s| s.clone_visibility() != style::computed_values::visibility::T::Visible)
