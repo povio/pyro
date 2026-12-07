@@ -621,28 +621,69 @@ pub fn parse_local_storage(text: &str) -> Result<pyro_webapi::StorageSeed, Strin
     pyro_webapi::StorageSeed::new(seed)
 }
 
+fn validate_proxy(options: &ServeOptions) -> Result<Option<pyro_net::ProxyConfig>, String> {
+    if let Some(server) = &options.proxy {
+        pyro_net::ProxyConfig::parse(server, options.proxy_bypass.as_deref()).map_err(|e| format!("--proxy: {e}"))
+    } else if options.proxy_bypass.is_some() {
+        Err("--proxy-bypass needs --proxy".into())
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_local_storage(options: &ServeOptions) -> Result<Option<pyro_webapi::StorageSeed>, String> {
+    let Some(path) = &options.local_storage else { return Ok(None) };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("--local-storage: cannot read {}: {e}", path.display()))?;
+    let seed = parse_local_storage(&text).map_err(|e| format!("--local-storage: {}: {e}", path.display()))?;
+    Ok(Some(seed))
+}
+
+fn validate_prepare_urls(urls: &[String]) -> Result<(), String> {
+    for url in urls {
+        pyro_net::Url::parse(url).map_err(|e| format!("--prepare: '{url}' is not an absolute URL ({e})"))?;
+    }
+    Ok(())
+}
+
+/// Summary of a validated fork-mode profile without retaining preloaded assets
+/// or spawning the static preload thread in the server process.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForkProfileSummary {
+    pub local_storage: Vec<(String, usize)>,
+    pub static_files: Vec<(String, PathBuf)>,
+    pub prepared: Vec<String>,
+}
+
+/// Validates `--local-storage`, `--static`, `--proxy`, `--proxy-bypass`, and
+/// `--prepare` for the fork-mode server process without spawning
+/// `pyro-static-preload` or keeping `StaticFiles`/`StorageSeed` in memory.
+pub fn validate_fork_profile(options: &ServeOptions) -> Result<ForkProfileSummary, String> {
+    let local_storage = validate_local_storage(options)?.map_or_else(Vec::new, |s| s.summary());
+    let static_files = if options.static_roots.is_empty() {
+        Vec::new()
+    } else {
+        pyro_net::StaticFiles::validate(&options.static_roots).map_err(|e| format!("--static: {e}"))?
+    };
+    let _ = validate_proxy(options)?;
+    validate_prepare_urls(&options.prepare)?;
+    Ok(ForkProfileSummary { local_storage, static_files, prepared: options.prepare.clone() })
+}
+
 /// The browser profile for `options`: reads and validates the preload files.
 pub fn browser_profile(options: &ServeOptions) -> Result<BrowserProfile, String> {
     let mut profile = BrowserProfile::default();
-    if let Some(path) = &options.local_storage {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("--local-storage: cannot read {}: {e}", path.display()))?;
-        profile.local_storage =
-            parse_local_storage(&text).map_err(|e| format!("--local-storage: {}: {e}", path.display()))?;
+    if let Some(seed) = validate_local_storage(options)? {
+        profile.local_storage = seed;
     }
     if !options.static_roots.is_empty() {
         profile.net.static_files = pyro_net::StaticFiles::new(options.static_roots.clone())
             .map_err(|e| format!("--static: {e}"))?
             .with_spa_fallback(options.static_spa_fallback);
     }
-    if let Some(server) = &options.proxy {
-        profile.net.proxy =
-            pyro_net::ProxyConfig::parse(server, options.proxy_bypass.as_deref()).map_err(|e| format!("--proxy: {e}"))?;
-    } else if options.proxy_bypass.is_some() {
-        return Err("--proxy-bypass needs --proxy".into());
-    }
+    profile.net.proxy = validate_proxy(options)?;
+    validate_prepare_urls(&options.prepare)?;
     for url in &options.prepare {
-        pyro_net::Url::parse(url).map_err(|e| format!("--prepare: '{url}' is not an absolute URL ({e})"))?;
         profile.prepared.push(crate::target::PreparedProfile {
             url: url.clone(),
             init_scripts: Vec::new(),
@@ -731,7 +772,16 @@ pub fn serve_main(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let profile = match browser_profile(&options) {
+    enum StartupProfile {
+        Fork(ForkProfileSummary),
+        Direct(BrowserProfile),
+    }
+    let startup_profile = if template.is_some() {
+        validate_fork_profile(&options).map(StartupProfile::Fork)
+    } else {
+        browser_profile(&options).map(StartupProfile::Direct)
+    };
+    let startup_profile = match startup_profile {
         Ok(p) => p,
         Err(e) => {
             eprintln!("pyro serve: {e}");
@@ -765,14 +815,29 @@ pub fn serve_main(args: &[String]) -> ExitCode {
         }
     }
     if options.log_level <= LogLevel::Info {
-        for (origin, count) in profile.local_storage.summary() {
-            eprintln!("pyro: localStorage preload for {origin}: {count} entries");
-        }
-        for (origin, dir) in profile.net.static_files.summary() {
-            eprintln!("pyro: serving {origin} from {}", dir.display());
-        }
-        for prepared in &profile.prepared {
-            eprintln!("pyro: preparing a page at {} per connection", prepared.url);
+        match &startup_profile {
+            StartupProfile::Fork(summary) => {
+                for (origin, count) in &summary.local_storage {
+                    eprintln!("pyro: localStorage preload for {origin}: {count} entries");
+                }
+                for (origin, dir) in &summary.static_files {
+                    eprintln!("pyro: serving {origin} from {}", dir.display());
+                }
+                for url in &summary.prepared {
+                    eprintln!("pyro: preparing a page at {url} per connection");
+                }
+            }
+            StartupProfile::Direct(profile) => {
+                for (origin, count) in profile.local_storage.summary() {
+                    eprintln!("pyro: localStorage preload for {origin}: {count} entries");
+                }
+                for (origin, dir) in profile.net.static_files.summary() {
+                    eprintln!("pyro: serving {origin} from {}", dir.display());
+                }
+                for prepared in &profile.prepared {
+                    eprintln!("pyro: preparing a page at {} per connection", prepared.url);
+                }
+            }
         }
     }
     // With --render-prewarm, fonts and the other process-wide render state
@@ -792,13 +857,17 @@ pub fn serve_main(args: &[String]) -> ExitCode {
     };
     let result = runtime.block_on(async {
         let addr = SocketAddr::new(options.host, options.port);
-        if let Some(template) = template {
-            let server = Server::bind(addr, options.server.clone(), ForkPerConnection { template }).await?;
-            if options.log_level <= LogLevel::Info {
-                eprintln!("pyro: CDP server listening on ws://{}/ (fork mode)", server.local_addr()?);
+        let profile = match startup_profile {
+            StartupProfile::Fork(_) => {
+                let template = template.expect("fork profile implies template");
+                let server = Server::bind(addr, options.server.clone(), ForkPerConnection { template }).await?;
+                if options.log_level <= LogLevel::Info {
+                    eprintln!("pyro: CDP server listening on ws://{}/ (fork mode)", server.local_addr()?);
+                }
+                return server.run().await;
             }
-            return server.run().await;
-        }
+            StartupProfile::Direct(profile) => profile,
+        };
         let factory = if options.spare_engine() {
             ThreadPerConnection::with_spare_and_reuse(profile, options.engine_reuse)?
         } else {
@@ -1773,8 +1842,10 @@ pub(crate) fn serve_browser(
     browser.host_mut().thread.event_loop.watch_fd(None);
     if after == AfterServe::Exit {
         browser.host().thread.browser.engine.skip_release_until_exit();
+        browser.shutdown_for_exit();
+    } else {
+        browser.shutdown();
     }
-    browser.shutdown();
     let mut workers_joined = true;
     if after == AfterServe::TearDown {
         browser.host_mut().close_all();
@@ -1969,6 +2040,27 @@ mod tests {
             ..Default::default()
         };
         assert!(browser_profile(&o).is_err());
+        assert!(validate_fork_profile(&o).is_err());
+
+        let o = ServeOptions {
+            static_roots: vec![("http://a.test".into(), dir.clone())],
+            prepare: vec!["http://a.test/".into()],
+            proxy: Some("http://127.0.0.1:3128".into()),
+            proxy_bypass: Some("*.test".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_fork_profile(&o).unwrap(),
+            ForkProfileSummary {
+                local_storage: Vec::new(),
+                static_files: vec![("http://a.test".to_string(), dir)],
+                prepared: vec!["http://a.test/".to_string()],
+            }
+        );
+        let bad_prepare = ServeOptions { prepare: vec!["/relative".into()], ..Default::default() };
+        assert!(validate_fork_profile(&bad_prepare).is_err());
+        let bad_bypass = ServeOptions { proxy_bypass: Some("*.test".into()), ..Default::default() };
+        assert!(validate_fork_profile(&bad_bypass).is_err());
     }
 }
 

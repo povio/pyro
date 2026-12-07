@@ -56,19 +56,19 @@ impl Outbox {
     /// Queues a frame; frames for a closed or over-budget connection are dropped.
     pub fn push(&self, frame: OutFrame) {
         let _t = crate::perf::span("outbox.push");
-        if self.budget.exceeded.load(Ordering::Relaxed) {
+        if self.budget.exceeded.load(Ordering::Acquire) {
             return;
         }
         let frame = frame.finish_text();
         let len = frame.as_ref().len();
-        let queued = self.budget.queued.fetch_add(len, Ordering::Relaxed) + len;
+        let queued = self.budget.queued.fetch_add(len, Ordering::AcqRel) + len;
         if queued > self.budget.limit {
-            self.budget.queued.fetch_sub(len, Ordering::Relaxed);
+            self.budget.queued.fetch_sub(len, Ordering::AcqRel);
             self.exceed();
             return;
         }
         if self.tx.send(Outbound::Frame(frame)).is_err() {
-            self.budget.queued.fetch_sub(len, Ordering::Relaxed);
+            self.budget.queued.fetch_sub(len, Ordering::AcqRel);
         }
     }
 
@@ -76,7 +76,7 @@ impl Outbox {
     /// it (1008). Used for the outbound queue and other per-connection
     /// budgets (queued engine events).
     pub fn exceed(&self) {
-        if !self.budget.exceeded.swap(true, Ordering::Relaxed) {
+        if !self.budget.exceeded.swap(true, Ordering::AcqRel) {
             // Not counted against the budget: it is the wake-up itself.
             let _ = self.tx.send(Outbound::Exceeded);
             if let Some(wake) = self.budget.waker.get() {
@@ -114,7 +114,7 @@ impl OutboundRx {
     fn account(&self, item: Outbound) -> Outbound {
         match item {
             Outbound::Frame(frame) => {
-                self.budget.queued.fetch_sub(frame.as_ref().len(), Ordering::Relaxed);
+                self.budget.queued.fetch_sub(frame.as_ref().len(), Ordering::AcqRel);
                 Outbound::Frame(frame)
             }
             Outbound::Exceeded => Outbound::Exceeded,
@@ -125,7 +125,12 @@ impl OutboundRx {
 impl OutboundRx {
     /// Whether the budget was exceeded (the connection must close with 1008).
     pub fn is_exceeded(&self) -> bool {
-        self.budget.exceeded.load(Ordering::Relaxed)
+        self.budget.exceeded.load(Ordering::Acquire)
+    }
+
+    /// Whether frames (or an exceeded marker) are queued waiting to be received.
+    pub fn has_pending(&self) -> bool {
+        self.budget.queued.load(Ordering::Acquire) > 0 || self.budget.exceeded.load(Ordering::Acquire)
     }
 
     /// Next queued frame without waiting (tests, synchronous drivers).
@@ -184,6 +189,11 @@ mod tests {
             assert!(matches!(rx.recv().await, Some(Outbound::Frame(_))));
         }
         assert_eq!(out.queued_bytes(), 0);
+        assert!(!rx.has_pending());
+        out.push(frame(10));
+        assert!(rx.has_pending());
+        assert!(matches!(rx.recv().await, Some(Outbound::Frame(_))));
+        assert!(!rx.has_pending());
         drop(out);
         assert!(rx.recv().await.is_none());
     }

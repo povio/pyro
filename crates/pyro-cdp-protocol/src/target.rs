@@ -2357,6 +2357,16 @@ impl<H: Host> Browser<H> {
             self.dispose_context(&id, &mut Discard);
         }
     }
+
+    /// Lean teardown for `AfterServe::Exit` processes that immediately
+    /// `std::mem::forget(browser)` and `_exit(0)`: skips unacquired
+    /// `self.prepared` pages, context disposal, and inherited metadata drops,
+    /// closing only open/acquired targets (`self.targets`) for unload semantics.
+    pub fn shutdown_for_exit(&mut self) {
+        for target in &self.targets {
+            self.host.close_page(target.page);
+        }
+    }
 }
 
 /// A sink for internal operations whose events no client should see.
@@ -2405,4 +2415,90 @@ fn matches_about_blank(url: &str) -> bool {
     pyro_net::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "about" && u.path() == "blank" && u.username().is_empty() && u.password().is_none() && u.host().is_none()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TeardownHost {
+        closed_pages: Vec<PageKey>,
+        disposed_contexts: Vec<ContextKey>,
+    }
+
+    impl Host for TeardownHost {
+        fn create_context(&mut self) -> CdpResult<ContextKey> {
+            Ok(0)
+        }
+        fn dispose_context(&mut self, context: ContextKey) {
+            self.disposed_contexts.push(context);
+        }
+        fn create_page(&mut self, _context: ContextKey) -> CdpResult<(PageKey, String)> {
+            Ok((0, String::new()))
+        }
+        fn navigate(&mut self, _page: PageKey, _url: &str) -> CdpResult<()> {
+            Ok(())
+        }
+        fn close_page(&mut self, page: PageKey) {
+            self.closed_pages.push(page);
+        }
+        fn page_url(&self, _page: PageKey) -> String {
+            String::new()
+        }
+        fn page_title(&self, _page: PageKey) -> String {
+            String::new()
+        }
+        fn session_attached(&mut self, _page: PageKey, _session_id: &str) {}
+        fn session_detached(&mut self, _page: PageKey, _session_id: &str) {}
+        fn page_command(&mut self, _cmd: PageCommand<'_, '_>, _out: &mut dyn Sink) {}
+        fn browser_command(&mut self, _command: &Command<'_>, _context: Option<ContextKey>, _out: &mut dyn Sink) {}
+    }
+
+    fn browser_with_acquired_and_prepared() -> Browser<TeardownHost> {
+        let mut browser = Browser::new(TeardownHost::default());
+        browser.contexts.push(ContextEntry {
+            id: "ctx-acquired".into(),
+            key: 1,
+            is_default: false,
+            hidden: false,
+        });
+        browser.targets.push(TargetEntry {
+            id: "target-acquired".into(),
+            context_id: "ctx-acquired".into(),
+            page: 10,
+            opener_id: None,
+            can_access_opener: false,
+            pending_url: None,
+            keep_initial: false,
+            prepared_profile: Some(0),
+        });
+        browser.contexts.push(ContextEntry {
+            id: "ctx-prepared".into(),
+            key: 2,
+            is_default: false,
+            hidden: true,
+        });
+        browser.prepared.push(PreparedEntry {
+            profile: 0,
+            context_id: "ctx-prepared".into(),
+            page: 20,
+            target_id: "target-prepared".into(),
+            settled: true,
+        });
+        browser
+    }
+
+    #[test]
+    fn shutdown_for_exit_closes_only_acquired_targets() {
+        let mut browser = browser_with_acquired_and_prepared();
+        browser.shutdown_for_exit();
+        assert_eq!(browser.host.closed_pages, vec![10]);
+        assert!(browser.host.disposed_contexts.is_empty());
+
+        let mut full = browser_with_acquired_and_prepared();
+        full.shutdown();
+        assert_eq!(full.host.closed_pages, vec![20, 10]);
+        assert_eq!(full.host.disposed_contexts, vec![1, 2]);
+    }
 }

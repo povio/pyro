@@ -1810,8 +1810,9 @@ impl Engine {
             if child {
                 FORK_CHILD.store(true, Ordering::Relaxed);
                 self.inner.release_gate.forked();
-                self.inner.idle_floor.set(process_footprint().unwrap_or(u64::MAX));
-                reseed(self.inner.root);
+                if std::env::var_os("PYRO_IDLE_COLLECT").is_some_and(|v| v == "1") {
+                    self.inner.idle_floor.set(process_footprint().unwrap_or(u64::MAX));
+                }
                 for (global, realm) in self.inner.realms.borrow().iter() {
                     if realm.upgrade().is_some_and(|r| !r.is_lingering()) {
                         reseed(*global as sys::JSGlobalContextRef);

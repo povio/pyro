@@ -273,7 +273,7 @@ fn connections_are_forks_of_the_booted_app() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The template starts with fork mode's JavaScriptCore defaults (a 32 MB JIT
+/// The template starts with fork mode's JavaScriptCore defaults (a 12 MB JIT
 /// pool, JavaScriptCore's own heap growth) in place of the server's own
 /// defaults, and a value the user set wins.
 #[test]
@@ -311,7 +311,7 @@ fn the_template_takes_the_fork_defaults_unless_the_user_set_them() {
     };
     let (growth, pool) = options(None);
     assert!(growth.contains(&"3".to_owned()), "template heap growth: {growth:?}");
-    assert!(pool.contains(&"33554432".to_owned()), "template JIT pool: {pool:?}");
+    assert!(pool.contains(&"12582912".to_owned()), "template JIT pool: {pool:?}");
     let (growth, _) = options(Some("2"));
     assert!(growth.contains(&"2".to_owned()) && !growth.contains(&"3".to_owned()), "user's heap growth: {growth:?}");
 }
@@ -914,4 +914,68 @@ fn eval_in_prepared_async(port: u16, url: &str, expression: &str) -> Value {
         Some(&session),
     );
     r["result"]["value"].clone()
+}
+
+/// A prepared page with >=256 elements and >=16 inline table cells lays out
+/// sequentially in the template (no Stylo/Rayon worker pools spawned before
+/// `fork()`), then lays out and renders screenshots cleanly in forked children
+/// without deadlocking.
+#[test]
+fn a_prepared_large_table_forks_and_screenshots_without_pre_fork_threads() {
+    if !pyro_js::Capabilities::detect().fork {
+        eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pyro-fork-large-table-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rows = String::from("<!doctype html><title>table</title><table><tbody>");
+    for i in 0..300 {
+        use std::fmt::Write;
+        let _ = write!(rows, "<tr><td>row {i}</td><td>cell {i}</td></tr>");
+    }
+    rows.push_str(
+        "</tbody></table><script>window.__lastH = document.querySelectorAll('tr')[299].getBoundingClientRect().height;</script>",
+    );
+    std::fs::write(dir.join("index.html"), rows).unwrap();
+
+    let port = free_port();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_pyro"))
+            .args(["serve", "--port", &port.to_string(), "--fork", "--log-level", "warn"])
+            .arg("--static")
+            .arg(format!("http://app.test={}", dir.display()))
+            .args(["--prepare", "http://app.test/"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut c = connect(port);
+    let page = call(&mut c, 1, "Pyro.acquirePreparedPage", json!({ "url": "http://app.test/", "attach": true }), None);
+    assert_eq!(page["ready"], json!(true));
+    let session = page["sessionId"].as_str().unwrap().to_owned();
+    let rect_ok = call(
+        &mut c,
+        2,
+        "Runtime.evaluate",
+        json!({ "expression": "window.__lastH > 0 && document.querySelectorAll('tr')[299].getBoundingClientRect().height > 0", "returnByValue": true }),
+        Some(&session),
+    );
+    assert_eq!(rect_ok["result"]["value"], json!(true));
+    let shot = call(&mut c, 3, "Page.captureScreenshot", json!({ "format": "png" }), Some(&session));
+    let data = shot["data"].as_str().unwrap_or("");
+    assert!(!data.is_empty(), "empty screenshot: {shot}");
+
+    let mut stderr = server.0.stderr.take().unwrap();
+    drop(c);
+    drop(server);
+    let mut err_text = String::new();
+    stderr.read_to_string(&mut err_text).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !err_text.contains("threads alive at fork"),
+        "unexpected pre-fork threads in template stderr:\n{err_text}"
+    );
 }
