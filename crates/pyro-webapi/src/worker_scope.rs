@@ -2236,7 +2236,10 @@ impl JsClass for WorkerGlobalScope {
                     )
                 })?;
                 let fetched = match page.blob_url(&name) {
-                    Some((bytes, _)) => Ok((bytes, None)),
+                    Some((bytes, mime)) => {
+                        let (essence, _) = pyro_net::parse_content_type(&mime);
+                        Ok((bytes, Some((essence, url))))
+                    }
                     None => fetch_script(
                         page,
                         &net,
@@ -2307,10 +2310,22 @@ impl JsClass for WorkerGlobalScope {
             }
             Ok(s.undefined())
         });
-        def.accessor(
-            "onerror",
-            |s, g| crate::target::event_handler(s, &g.target, "error"),
-            |s, g, value| crate::target::set_event_handler(s, &g.target, "error", value),
+        macro_rules! worker_handler {
+            ($($prop:literal => $event:literal),+ $(,)?) => {$(
+                def.accessor(
+                    $prop,
+                    |s, g| crate::target::event_handler(s, &g.target, $event),
+                    |s, g, value| crate::target::set_event_handler(s, &g.target, $event, value),
+                );
+            )+};
+        }
+        worker_handler!(
+            "onerror" => "error",
+            "onlanguagechange" => "languagechange",
+            "onoffline" => "offline",
+            "ononline" => "online",
+            "onrejectionhandled" => "rejectionhandled",
+            "onunhandledrejection" => "unhandledrejection",
         );
         // Made on first use, as in a window.
         def.accessor(
@@ -2573,6 +2588,7 @@ impl JsClass for WorkerNavigator {
         def.getter("serviceWorker", |s, _ua| crate::service_worker::worker_container(s));
         // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
         def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
+        def.getter("userAgentData", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "userAgentData"));
         def.promise_method("setAppBadge", 0, |s, _ua, a| crate::window::set_app_badge(s, a));
         def.promise_method("clearAppBadge", 0, |s, _ua, _a| crate::window::resolved_undefined(s));
     }
