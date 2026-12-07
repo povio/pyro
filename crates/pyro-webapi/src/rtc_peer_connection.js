@@ -1287,7 +1287,6 @@
             }
           }
         }
-        S.lastReturned = null;
         S.degradation = degradation;
         newEncs.forEach((e, i) => {
           const keep = S.encodings[i];
@@ -1298,7 +1297,7 @@
           S.encodings[i] = merged;
         });
         void T;
-        return PromiseC.resolve();
+        return new PromiseC((resolve) => task(resolve));
       } catch (e) {
         return PromiseC.reject(e);
       }
@@ -2034,7 +2033,7 @@
       lines.push(`a=setup:${setup}`, `a=mid:${entry.mid}`);
       if (/^\d+$/.test(fmt)) lines.push(`a=sctpmap:${fmt} webrtc-datachannel 65535`);
       else lines.push('a=sctp-port:5000');
-      lines.push('a=max-message-size:262144');
+      lines.push('a=max-message-size:65536');
       return lines;
     }
     const T = entry.T;
@@ -2837,7 +2836,7 @@
       return state === (local ? 'have-local-offer' : 'have-remote-offer') ? 'stable' : null;
     }
     if (local) {
-      if (type === 'offer') return state === 'stable' || state === 'have-local-offer' || state === 'have-remote-pranswer' ? 'have-local-offer' : null;
+      if (type === 'offer') return state === 'stable' || state === 'have-local-offer' ? 'have-local-offer' : null;
       if (state === 'have-remote-offer' || state === 'have-local-pranswer') return type === 'answer' ? 'stable' : 'have-local-pranswer';
       return null;
     }
@@ -5273,7 +5272,7 @@
   }
   staticIdl(RTCPeerConnection, ['generateCertificate']);
   for (const n of ['negotiationneeded', 'icecandidate', 'icecandidateerror', 'signalingstatechange', 'iceconnectionstatechange', 'icegatheringstatechange',
-    'connectionstatechange', 'track', 'datachannel', 'addstream', 'removestream']) {
+    'connectionstatechange', 'track', 'datachannel']) {
     handler(RTCPeerConnection, n, (o) => getPc(o, 'on' + n));
   }
   idl(RTCPeerConnection, 'RTCPeerConnection');
