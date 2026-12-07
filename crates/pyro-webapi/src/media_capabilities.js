@@ -70,11 +70,13 @@
       if (!webrtc && !IMPLIED.has(essence)) throw bad(`'${text}' does not imply a single codec and has no codecs parameter.`);
       return { essence, codecs: [], isWebrtcCodec: false };
     }
-    const video = codecs.filter((c) => VIDEO_CODECS.test(c)).length;
-    const audio = codecs.filter((c) => AUDIO_CODECS.test(c) && !VIDEO_CODECS.test(c)).length;
-    if (kind === 'video') {
-      if (codecs.length !== 1 || video !== 1) throw bad(`'${text}' must name exactly one video codec.`);
-    } else if (codecs.length !== 1 || audio !== 1) {
+    if (codecs.length !== 1) {
+      throw bad(`'${text}' must name exactly one ${kind} codec.`);
+    }
+    if (kind === 'video' && AUDIO_CODECS.test(codecs[0]) && !VIDEO_CODECS.test(codecs[0])) {
+      throw bad(`'${text}' must name exactly one video codec.`);
+    }
+    if (kind === 'audio' && VIDEO_CODECS.test(codecs[0]) && !AUDIO_CODECS.test(codecs[0])) {
       throw bad(`'${text}' must name exactly one audio codec.`);
     }
     return { essence, codecs };
