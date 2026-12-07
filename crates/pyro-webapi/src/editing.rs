@@ -709,18 +709,42 @@ fn placeholder_if_empty_in(page: Option<&PageDom>, dom: &mut Dom, block: NodeId)
     if has_content {
         return None;
     }
-    let kids: Vec<NodeId> = dom.children(block).ok()?.collect();
+    let mut target = block;
+    if plaintext_at(dom, block) {
+        loop {
+            let children: Vec<NodeId> = dom.children(target).ok()?.collect();
+            let non_empty: Vec<NodeId> = children
+                .iter()
+                .copied()
+                .filter(|&c| !(is_text(dom, c) && dom.char_length(c).unwrap_or(0) == 0))
+                .collect();
+            if non_empty.len() == 1
+                && paragraph_join::formatting_element(dom, non_empty[0])
+                && is_editable(dom, non_empty[0])
+            {
+                for k in children {
+                    if k != non_empty[0] {
+                        let _ = dom.remove_child(target, k);
+                    }
+                }
+                target = non_empty[0];
+            } else {
+                break;
+            }
+        }
+    }
+    let kids: Vec<NodeId> = dom.children(target).ok()?.collect();
     for k in kids {
-        let _ = dom.remove_child(block, k);
+        let _ = dom.remove_child(target, k);
     }
     // Inline editing hosts (e.g. `<span contenteditable>`) do not get a `<br>` placeholder when emptied.
     if !block_box {
-        return Some((block, 0));
+        return Some((target, 0));
     }
-    let doc = dom.node_document(block).ok()?;
+    let doc = dom.node_document(target).ok()?;
     let br = dom.create_element(doc, "br").ok()?;
-    dom.append_child(block, br).ok()?;
-    Some((block, 0))
+    dom.append_child(target, br).ok()?;
+    Some((target, 0))
 }
 
 /// Deletes [start, end) inside `host`, merging the end block into the start
@@ -746,11 +770,13 @@ fn prune_empty_inline_ex(dom: &mut Dom, host: NodeId, block: NodeId, text: NodeI
         return None;
     }
     let parent = dom.parent(text).ok()??;
+    let plaintext = plaintext_at(dom, host);
     let protected = |dom: &Dom, n: NodeId| {
         matches!(local(dom, n).as_str(), "body" | "head" | "html")
             || (keep_link && local(dom, n) == "a" && dom.has_attribute(n, "href").unwrap_or(false))
+            || (plaintext && paragraph_join::formatting_element(dom, n))
     };
-    if parent == host || parent == block || is_block(dom, parent) || protected(dom, parent) {
+    if parent == host || parent == block || is_block(dom, parent) {
         return None;
     }
     let idx = dom.index_in_parent(text).unwrap_or(0);
@@ -1413,6 +1439,7 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                     whitespace::consume_padding_lf(page, &mut dom, host, point);
                     let point = whitespace::trim_leading_space_for_typing(page, &mut dom, point);
                     let inserted_end = insert_at_point(&mut dom, point, part, true);
+                    consume_trailing_padding_br(page, &mut dom, host, inserted_end, part);
                     whitespace::inserted(page, &mut dom, host, inserted_end, part);
                     caret = crate::edit_commands::inline_value::format_typed(
                         page,
@@ -1649,6 +1676,9 @@ fn selection_host(dom: &Dom, start: Point, end: Point) -> Option<NodeId> {
 /// Remove editable inline elements strictly (or inclusively) between `from`
 /// and `to` in the same block when they contain only empty inline nodes/text.
 fn remove_empty_inline_between(dom: &mut Dom, host: NodeId, from: Point, to: Point, inclusive: bool) {
+    if plaintext_at(dom, host) {
+        return;
+    }
     let block = block_of(dom, from.0, host);
     let empty_between: Vec<NodeId> = dom
         .descendants(block)
@@ -1888,7 +1918,13 @@ fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, _start: Point, 
                 let mut fallback = (parent, dom.index_in_parent(from.0).unwrap_or(0));
                 let _ = dom.remove_child(parent, from.0);
                 let mut cur = parent;
-                while cur != host && cur != block && !is_layout_block(page, dom, cur) && dom.child_count(cur).ok() == Some(0) {
+                let plaintext = plaintext_at(dom, host);
+                while cur != host
+                    && cur != block
+                    && !is_layout_block(page, dom, cur)
+                    && !(plaintext && paragraph_join::formatting_element(dom, cur))
+                    && dom.child_count(cur).ok() == Some(0)
+                {
                     let Ok(Some(gp)) = dom.parent(cur) else { break };
                     let idx = dom.index_in_parent(cur).unwrap_or(0);
                     let _ = dom.remove_child(gp, cur);
@@ -1896,6 +1932,15 @@ fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, _start: Point, 
                     cur = gp;
                 }
                 return placeholder_if_empty_in(Some(page), dom, block).unwrap_or(fallback);
+            }
+            if [dom.prev_sibling(from.0).ok().flatten(), dom.next_sibling(from.0).ok().flatten()]
+                .into_iter()
+                .flatten()
+                .any(|s| enclosing_link(dom, host, s).is_some())
+            {
+                let idx = dom.index_in_parent(from.0).unwrap_or(0);
+                let _ = dom.remove_child(parent, from.0);
+                return placeholder_if_empty_in(Some(page), dom, block).unwrap_or((parent, idx));
             }
         }
     }
@@ -2425,7 +2470,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
     });
     if let Some(br) = trailing {
         if let (Ok(Some(parent)), Ok(idx)) = (dom.parent(br), dom.index_in_parent(br)) {
-            if from == (parent, idx + 1) {
+            if from == (parent, idx) || from == (parent, idx + 1) {
                 from = deep_backward(dom, (parent, idx));
             }
         }
@@ -2559,19 +2604,21 @@ fn delete_for_paragraph(page: &PageDom, dom: &mut Dom, host: NodeId, start: Poin
         }
     }
     let mut caret = delete_range_in(page, dom, host, start, end, true);
-    for wrapper in wrappers {
-        if !dom.is_connected(wrapper).unwrap_or(false) { continue; }
-        // Preserve any surviving child, including an atomic or locked node.
-        let empty = dom.descendants(wrapper).is_ok_and(|mut nodes| nodes.all(|n| {
-            if is_text(dom, n) { len(dom, n) == 0 }
-            else { matches!(local(dom, n).as_str(), "span" | "b" | "strong" | "i" | "em") && editing_host(dom, n) == Some(host) }
-        }));
-        if !empty { continue; }
-        if dom.contains(wrapper, caret.0).unwrap_or(false) {
-            let Ok(Some(parent)) = dom.parent(wrapper) else { continue };
-            caret = (parent, dom.index_in_parent(wrapper).unwrap_or(0));
+    if !plaintext_at(dom, host) {
+        for wrapper in wrappers {
+            if !dom.is_connected(wrapper).unwrap_or(false) { continue; }
+            // Preserve any surviving child, including an atomic or locked node.
+            let empty = dom.descendants(wrapper).is_ok_and(|mut nodes| nodes.all(|n| {
+                if is_text(dom, n) { len(dom, n) == 0 }
+                else { matches!(local(dom, n).as_str(), "span" | "b" | "strong" | "i" | "em") && editing_host(dom, n) == Some(host) }
+            }));
+            if !empty { continue; }
+            if dom.contains(wrapper, caret.0).unwrap_or(false) {
+                let Ok(Some(parent)) = dom.parent(wrapper) else { continue };
+                caret = (parent, dom.index_in_parent(wrapper).unwrap_or(0));
+            }
+            let _ = dom.remove_node(wrapper);
         }
-        let _ = dom.remove_node(wrapper);
     }
     caret
 }
@@ -3073,6 +3120,10 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
                         let _ = dom.append_child(empty, br);
                         if trailing { empty_caret = Some((empty, 0)); }
                     }
+                }
+            } else if plaintext_at(dom, host) && parent != block && empty_caret.is_none() && dom.child_count(dest).ok() == Some(1) {
+                if dom.first_child(dest).ok().flatten().is_some_and(|c| local(dom, c) == "br") {
+                    empty_caret = Some((dest, 0));
                 }
             }
         }
@@ -3935,11 +3986,59 @@ fn preserved_break_at(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point)
     }
     // A padding BR in these editors already supplies the final empty line.
     let keep_padding = !is_text(dom, point.0) && plaintext_at(dom, point.0);
+    if !in_text_only_element(dom, point.0) && plaintext_at(dom, point.0) {
+        let after = insert_at_point(dom, point, "\n", !keep_padding);
+        if at_end {
+            let has_br = next_in_block(dom, host, after.0)
+                .is_some_and(|n| local(dom, n) == "br" && next_in_block(dom, host, n).is_none_or(|b| is_block(dom, b)));
+            if !has_br {
+                if let Ok(doc) = dom.node_document(host) {
+                    if let Ok(br) = dom.create_element(doc, "br") {
+                        let _ = insert_break_node(dom, host, after, br);
+                    }
+                }
+            }
+        }
+        return after;
+    }
     let after = insert_at_point(dom, point, if at_end { "\n\n" } else { "\n" }, !keep_padding);
     if at_end {
         (after.0, after.1.saturating_sub(1))
     } else {
         after
+    }
+}
+
+/// In a plaintext editor with preserved newlines, typing text at the end of a
+/// trailing newline removes the now-redundant padding `<br>` after the text.
+fn consume_trailing_padding_br(page: &PageDom, dom: &mut Dom, host: NodeId, end: Point, part: &str) {
+    if part.is_empty()
+        || !plaintext_at(dom, host)
+        || !is_text(dom, end.0)
+        || end.1 != len(dom, end.0)
+        || !crate::edit_commands::newlines_significant_in(page, dom, end.0)
+    {
+        return;
+    }
+    let prefix_ends_lf = dom.char_data(end.0).ok().is_some_and(|s| {
+        s.strip_suffix(part).is_some_and(|head| {
+            head.ends_with('\n')
+                || (head.is_empty()
+                    && dom.prev_sibling(end.0).ok().flatten().is_some_and(|p| {
+                        is_text(dom, p) && dom.char_data(p).ok().is_some_and(|t| t.ends_with('\n'))
+                    }))
+        })
+    });
+    if !prefix_ends_lf {
+        return;
+    }
+    if let Some(br) = next_in_block(dom, host, end.0) {
+        if local(dom, br) == "br"
+            && editing_host(dom, br) == Some(host)
+            && next_in_block(dom, host, br).is_none_or(|n| is_block(dom, n))
+        {
+            let _ = dom.remove_node(br);
+        }
     }
 }
 
