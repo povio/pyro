@@ -937,7 +937,7 @@ impl PageHooks for Hooks {
             .flatten()
             .is_some_and(|owner| host.dom.borrow().get_attribute(owner, "name").ok().flatten() == Some(name));
         if has_name_attr || host.same_origin_domain(self.page, child) {
-            host.window_value(scope, self.page, child).ok().map(Some)
+            host.window_value_for_incumbent(scope, self.page, child).ok().map(Some)
         } else {
             Some(None)
         }
@@ -2044,7 +2044,8 @@ pub(crate) fn create(
     bindings.set_cookie_context(top_level_site, if same_site { pyro_net::cookies::SiteContext::SameSite } else { pyro_net::cookies::SiteContext::CrossSite });
     // The origin's identity, which an opaque origin needs (`PageDom::origin_key`).
     bindings.set_opaque_origin_token(frame.opaque_origin);
-    bindings.set_window_agent_cluster(host.cluster_group.get(), crate::frames::frame_origin_key(&frame));
+    bindings.set_origin_keyed(host.origin_keyed(&frame.origin));
+    bindings.set_window_agent_cluster(host.cluster_group.get(), crate::frames::agent_cluster_key(&host, &frame, 0));
     // Fetch deferred-fetch quota: a frame of its parent's origin shares the parent's control
     // document's; any other (a sandboxed one without allow-same-origin included) has its own
     // minimal one.

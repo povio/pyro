@@ -2568,7 +2568,9 @@ impl JsClass for Document {
                 if !registrable_domain_suffix_or_equal(&value, &effective) {
                     return Err(security(&format!("'{value}' is not a suffix of '{effective}'.")));
                 }
-                n.page().set_document_domain(value.to_ascii_lowercase());
+                if !n.page().origin_keyed() {
+                    n.page().set_document_domain(value.to_ascii_lowercase());
+                }
                 Ok(())
             },
         );

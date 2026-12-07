@@ -2266,6 +2266,24 @@ impl FrameHost {
         let value = pyro_js::Persistent::new(&scope, doc);
         Ok(value.get(s))
     }
+    pub(crate) fn window_value_for_incumbent<'s>(
+        self: &Rc<Self>,
+        s: &pyro_js::Scope<'s>,
+        source: FrameKey,
+        target: FrameKey,
+    ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
+        if let Some((inc_host, inc_key)) = incumbent_window() {
+            if Rc::ptr_eq(&inc_host, self) && inc_key != source {
+                if let Some(realm) = pyro_js::entry_realm().filter(|r| r.id() != s.realm().id() && !r.is_disposed()) {
+                    if let Ok(inc_scope) = realm.scope() {
+                        let v = self.window_value(&inc_scope, inc_key, target)?;
+                        return Ok(pyro_js::Persistent::new(&inc_scope, v).get(s));
+                    }
+                }
+            }
+        }
+        self.window_value(s, source, target)
+    }
     pub fn window_value<'s>(
         self: &Rc<Self>,
         s: &pyro_js::Scope<'s>,
@@ -2281,7 +2299,7 @@ impl FrameHost {
         let name = self.world_of(source, s.realm().id())?;
         let domain_modified = self.page_dom(source).and_then(|p| p.document_domain()).is_some()
             || self.page_dom(target).and_then(|p| p.document_domain()).is_some();
-        if self.same_origin_domain(source, target) && (!domain_modified || name.is_some()) {
+        if self.same_origin_domain(source, target) && (!domain_modified || name.is_some() || (name.is_none() && self.was_handed(target))) {
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
@@ -2307,6 +2325,7 @@ impl FrameHost {
             from: None,
             target,
             foreign: false,
+            dynamic: target.child.is_none() || domain_modified,
             holder: None,
         };
         cross_window(s, data, pyro_js::IdentityKey(0x4652414d45505258, target.child.unwrap_or(0)))
@@ -2318,6 +2337,14 @@ impl FrameHost {
         let proxies = self.window_proxies.borrow();
         let kept = proxies.get(&id)?.entries.iter().find(|e| e.shielded && e.handed.get() && e.key == key)?;
         Some(kept.proxy.get(s))
+    }
+    fn was_handed(&self, target: FrameKey) -> bool {
+        let Some(id) = target.child else { return false };
+        self.window_proxies
+            .borrow()
+            .get(&id)
+            .and_then(|p| p.entries.iter().find(|e| !e.shielded))
+            .is_some_and(|kept| kept.handed.get())
     }
     /// Notes that the proxy of child frame `target` that reaches its document now (the one that is not
     /// shielded) was handed to a script other than the document's own: `window_value` and its likes hand
@@ -2476,6 +2503,11 @@ pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
     if isolation_of(a) != isolation_of(b) {
         return false;
     }
+    if a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+        || b.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+    {
+        return frames_same_origin(a, b);
+    }
     let da = a.page_dom.as_ref().and_then(|p| p.document_domain());
     let db = b.page_dom.as_ref().and_then(|p| p.document_domain());
     match (da, db) {
@@ -2529,6 +2561,7 @@ impl FrameHost {
             from: Some((Rc::downgrade(accessor.0), accessor.1)),
             target,
             foreign: true,
+            dynamic: false,
             holder: None,
         };
         cross_window(s, data, key)
@@ -2594,7 +2627,7 @@ fn opener_proxy<'s>(
         None => pyro_js::IdentityKey(0x4f50454e45525758, u64::from(opener.page.0)),
         Some(child) => pyro_js::IdentityKey(0x4f50454e45524658, child),
     };
-    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, holder: None };
+    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, dynamic: false, holder: None };
     cross_window(s, data, key)
 }
 
@@ -2612,11 +2645,11 @@ fn cross_window<'s>(
             return Ok(proxy);
         }
     }
-    let dynamic_source = data.source;
+    let dynamic_source = data.source.filter(|_| data.dynamic);
     let dynamic_host = data.host.clone();
     let dynamic_target = data.target;
     let stand_in = s.wrap::<CrossWindow>(data, Some(key))?;
-    let proxy = if let Some(source) = dynamic_source.filter(|_| dynamic_target.child.is_none()) {
+    let proxy = if let Some(source) = dynamic_source {
         let th = dynamic_host.clone();
         let target_fn = s.function("", move |s, _, _| {
             let Some(host) = th.upgrade() else { return Ok(s.string("null")) };
@@ -2687,15 +2720,18 @@ fn message_source(
         let value = if Rc::ptr_eq(&th, &sh) {
             th.window_value(s, target, source)
         } else if source.child.is_none() && opener_of(&th).is_some_and(|o| Rc::ptr_eq(&o, &sh)) {
-            th.opener_window(s, target)
-        } else if target.child.is_none()
-            && source.child.is_none()
-            && opener_of(&sh).is_some_and(|o| Rc::ptr_eq(&o, &th))
-        {
-            let ticket = sh.popup.borrow().clone();
-            match (ticket, th.page_dom(target)) {
-                (Some(ticket), Some(dom)) => ticket.window_in(s, &dom),
-                _ => Ok(s.null()),
+            th.opener_window_as(s, target)
+        } else if opener_of(&sh).is_some_and(|o| Rc::ptr_eq(&o, &th)) {
+            if target.child.is_none() && source.child.is_none() {
+                let ticket = sh.popup.borrow().clone();
+                match (ticket, th.page_dom(target)) {
+                    (Some(ticket), Some(dom)) => ticket.window_in(s, &dom),
+                    _ => Ok(s.null()),
+                }
+            } else if source.child.is_some() {
+                sh.foreign_window(s, source, (&th, target))
+            } else {
+                Ok(s.null())
             }
         } else {
             Ok(s.null())
@@ -2753,10 +2789,19 @@ pub(crate) fn isolation_of(f: &Frame) -> u8 {
 }
 
 /// A frame's origin key (`PageDom::origin_key`'s): its tuple origin, or `opaque:<token>`.
-/// The key of a document's agent cluster within its browsing context group: its origin, plus its
-/// Document-Isolation-Policy (`isolation`, 0 none) so documents with different policies never share one.
-pub(crate) fn agent_cluster_key(f: &Frame, isolation: u8) -> String {
-    if isolation == 0 { frame_origin_key(f) } else { format!("{}#isolation{isolation}", frame_origin_key(f)) }
+/// The key of a document's agent cluster within its browsing context group: its origin when
+/// origin-keyed or cross-origin isolated (`isolation != 0`), else its site (`scheme://registrable-domain`).
+pub(crate) fn agent_cluster_key(host: &FrameHost, f: &Frame, isolation: u8) -> String {
+    if isolation != 0 {
+        format!("{}#isolation{isolation}", frame_origin_key(f))
+    } else if f.origin == "null" || host.origin_keyed(&f.origin) {
+        frame_origin_key(f)
+    } else {
+        pyro_net::Url::parse(&f.origin)
+            .ok()
+            .and_then(|url| pyro_net::cookies::partition_key(&url))
+            .unwrap_or_else(|| frame_origin_key(f))
+    }
 }
 
 pub(crate) fn frame_origin_key(f: &Frame) -> String {
@@ -2777,6 +2822,8 @@ pub(crate) struct CrossWindowData {
     /// A child window of a popup as its opener (`from`, another page) sees
     /// it (`FrameHost::foreign_window`), rather than the popup's opener.
     foreign: bool,
+    /// Whether this WindowProxy dynamically switches between same-origin-domain and cross-origin.
+    dynamic: bool,
     /// For the stand-in a shielded WindowProxy reaches (`FrameHost::shield_proxy`): the `proxy_key` of the
     /// origin whose scripts hold that proxy. It has no accessor of its own: whichever script of that
     /// origin reads through the proxy is the accessor (`holder_get`).
@@ -2826,6 +2873,7 @@ fn shield_data(host: &Rc<FrameHost>, child: u64, holder: &str) -> CrossWindowDat
         from: None,
         target: FrameKey { page: host.page, child: Some(child) },
         foreign: false,
+        dynamic: false,
         holder: Some(holder.to_owned()),
     }
 }
@@ -3127,6 +3175,7 @@ fn holder_read<'s>(
             from: None,
             target: w.target,
             foreign: false,
+            dynamic: false,
             holder: None,
         };
         let window = cross_window(reader, data, pyro_js::IdentityKey(0x4652414d45505258, w.target.child.unwrap_or(0)))?;
