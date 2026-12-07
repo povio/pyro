@@ -46,8 +46,8 @@ pub(crate) struct DocSelection {
     origin: Option<(crate::collections::NodeHold, crate::collections::NodeHold)>,
     /// Separate live endpoints for shadow selections, which can span trees
     /// and follow removal of a shadow host. The exposed Range stays in one tree.
-    composed: Option<Rc<crate::range::RangeOwner>>,
-    cross_tree: bool,
+    pub(crate) composed: Option<Rc<crate::range::RangeOwner>>,
+    pub(crate) cross_tree: bool,
     pub(crate) directionless: bool,
 }
 

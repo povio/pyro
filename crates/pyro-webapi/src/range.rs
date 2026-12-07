@@ -169,12 +169,41 @@ fn set_boundary(r: &RangeData, s: &Scope<'_>, a: &Args<'_>, start: bool) -> JsRe
 }
 
 fn set_point(r: &RangeData, node: NodeId, offset: u32, start: bool) -> JsResult<()> {
-    let mut dom = r.page.dom.borrow_mut();
-    check_point(&dom, node, offset)?;
-    let (s, e) = (r.live.start(), r.live.end());
     let p = (node, offset);
-    let other = if start { e } else { s };
-    let same_root = dom.root_node(node, false).js()? == dom.root_node(other.0, false).js()?;
+    let (s, e, same_root, is_selected, in_doc) = {
+        let dom = r.page.dom.borrow();
+        check_point(&dom, node, offset)?;
+        let (s, e) = (r.live.start(), r.live.end());
+        let other = if start { e } else { s };
+        let same_root = dom.root_node(node, false).js()? == dom.root_node(other.0, false).js()?;
+        let is_selected = r.page.selection.borrow().as_ref().is_some_and(|sel| Rc::ptr_eq(&sel.range, &r.owner));
+        let in_doc = dom.is_connected(node).unwrap_or(false) && dom.node_document(node).ok() == Some(r.page.document());
+        (s, e, same_root, is_selected, in_doc)
+    };
+    if !same_root && is_selected && in_doc {
+        let mut slot = r.page.selection.borrow_mut();
+        if let Some(sel) = slot.as_mut() {
+            let (cs, ce) = sel.composed.as_ref().map_or((s, e), |c| (c.live.start(), c.live.end()));
+            let (new_s, new_e) = {
+                let dom = r.page.dom.borrow();
+                if start {
+                    let end = if composed_order(&dom, p, ce)? > 0 { p } else { ce };
+                    (p, end)
+                } else {
+                    let begin = if composed_order(&dom, p, cs)? < 0 { p } else { cs };
+                    (begin, p)
+                }
+            };
+            if let Some(composed) = sel.composed.as_ref() {
+                r.page.dom.borrow_mut().set_live_range(&composed.live, new_s, new_e).js()?;
+            } else if let Ok(composed) = RangeOwner::new(&r.page, new_s, new_e) {
+                composed.live.track_shadow_host_removal();
+                sel.composed = Some(composed);
+            }
+            sel.cross_tree = true;
+        }
+    }
+    let mut dom = r.page.dom.borrow_mut();
     // Moving one end past the other, or to another tree, collapses onto it.
     if start {
         let end = if !same_root || compare_points_in(&dom, p, e)? > 0 { p } else { e };
