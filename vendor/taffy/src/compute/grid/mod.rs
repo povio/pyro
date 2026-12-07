@@ -1049,7 +1049,10 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     &mut items,
                     |track: &GridTrack, _, _| Some(track.measured_size()),
                     baseline_params(true),
-                    table_rows,
+                    table_rows.then_some((
+                        node,
+                        Tree::distribute_table_row_group_heights as fn(&Tree, NodeId, &mut [f32], Option<f32>),
+                    )),
                     None,
                     None,
                     table_row_groups.as_mut(),
