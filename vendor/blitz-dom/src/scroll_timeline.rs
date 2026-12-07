@@ -615,11 +615,41 @@ fn resolve(doc: &BaseDocument, node: NodeId, timeline: &AnimationTimeline) -> Op
     }
 }
 
+fn has_timeline_scope(el: &Node, name: &str) -> bool {
+    let Some(style) = el.primary_styles() else { return false };
+    let scope = &style.get_ui().timeline_scope.value;
+    if scope.is_none() {
+        return false;
+    }
+    let css = scope.to_css_string();
+    css.split(',').map(str::trim).any(|scoped| scoped == name || scoped == "all")
+}
+
+fn scoped_last(doc: &BaseDocument, scope_id: NodeId, name: &str) -> Option<Resolved> {
+    let mut last: Option<Option<Resolved>> = None;
+    let mut stack = vec![scope_id];
+    while let Some(id) = stack.pop() {
+        let Some(n) = doc.get_node(id) else { continue };
+        if id != scope_id {
+            if has_timeline_scope(n, name) {
+                continue;
+            }
+            if let Some(resolved) = declared(doc, n, name) {
+                last = Some(resolved);
+            }
+        }
+        stack.extend(n.after());
+        stack.extend(n.children.iter().rev().copied().filter(|&c| doc.get_node(c).is_some_and(Node::is_element)));
+        stack.extend(n.before());
+    }
+    last.flatten()
+}
+
 /// The nearest ancestor-or-self of `node` declaring timeline `name`: a scroll progress timeline
 /// before a view progress timeline on the same element (Scroll-driven Animations 1 §4.4.1).
-/// pyro: an ancestor whose `timeline-scope` names it (or is `all`) makes the timeline of the one
-/// element in its subtree declaring it visible (§4.5; pseudo-elements count). With none, or more
-/// than one, the name is inactive.
+/// pyro: an ancestor whose `timeline-scope` names it (or is `all`) scopes the lookup to its
+/// subtree (or the document root acts as an implicit `timeline-scope: all`); naming conflicts
+/// resolve to the last declaration in tree order.
 fn named(doc: &BaseDocument, node: &Node, name: &str) -> Option<Resolved> {
     let mut current = Some(node.id);
     while let Some(id) = current {
@@ -627,36 +657,12 @@ fn named(doc: &BaseDocument, node: &Node, name: &str) -> Option<Resolved> {
         if let Some(found) = declared(doc, el, name) {
             return found;
         }
-        if let Some(style) = el.primary_styles() {
-            let scope = &style.get_ui().timeline_scope.value;
-            let css = scope.to_css_string();
-            let names = css.split(',').map(str::trim).collect::<Vec<_>>();
-            if !scope.is_none() && names.iter().any(|&scoped| scoped == name || scoped == "all") {
-                let mut found = Vec::new();
-                let mut stack = vec![id];
-                while let Some(id) = stack.pop() {
-                    let Some(n) = doc.get_node(id) else { continue };
-                    if found.len() > 1 {
-                        break;
-                    }
-                    if n.id != el.id {
-                        if let Some(resolved) = declared(doc, n, name) {
-                            found.push(resolved);
-                        }
-                    }
-                    stack.extend(n.before());
-                    stack.extend(n.after());
-                    stack.extend(n.children.iter().rev().copied().filter(|&c| doc.get_node(c).is_some_and(Node::is_element)));
-                }
-                return match found.len() {
-                    1 => found.pop().flatten(),
-                    _ => None,
-                };
-            }
+        if has_timeline_scope(el, name) {
+            return scoped_last(doc, id, name);
         }
         current = el.parent.filter(|&p| doc.get_node(p).is_some_and(Node::is_element));
     }
-    None
+    scoped_last(doc, doc.root_element().id, name)
 }
 
 /// The timeline `name` that `el` declares itself (`Some(None)`: declared, but inactive; `None`:

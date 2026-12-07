@@ -2153,7 +2153,7 @@
     if (!a.effect || playStateOf(a) === 'idle' || a.replaceState === 'removed') return false;
     // (On a progress-based timeline it is current while not idle: the timeline moves either way
     // as the page scrolls; Web Animations 2, Chromium.)
-    if (progressBased(a)) return true;
+    if (progressBased(a) || a.pending === 'play') return true;
     const c = computedTimingOf(a.effect);
     if (c.activeTime !== null) return true;
     const rate = a.rate;
@@ -2715,21 +2715,21 @@
       return timeline;
     }
     if (t.startsWith('--')) {
-      // The nearest ancestor-or-self declaring it (a scroll progress timeline before a view one on
-      // the same element); an ancestor's `timeline-scope` naming it (or `all`) makes the one
-      // element below it declaring it visible, none or several leave it unresolved (Scroll-driven
-      // Animations 1 § 4.5; the engine's `scroll_timeline.rs` `named`).
+      // Nearest ancestor-or-self declaring it, else nearest ancestor with matching `timeline-scope`,
+      // else document root (implicit `timeline-scope: all`); conflicts resolve to last in tree order.
+      let root = null;
       for (let el = target; el !== null; el = parentOf(el)) {
+        root = el;
         const found = declaredTimeline(el, null, t);
         if (found) return timelineOf(found);
-        let scope = '';
-        try { scope = String(computedStyle(el).getPropertyValue('timeline-scope') || ''); } catch {}
-        const scoped = scope.split(',').map(x => x.trim());
-        if (scoped.some(n => n === t || n === 'all')) {
-          const all = [];
-          scopedDeclarations(el, t, all);
-          return all.length === 1 ? timelineOf(all[0]) : null;
+        if (hasTimelineScope(el, t)) {
+          const d = scopedLastDeclaration(el, t);
+          return d ? timelineOf(d) : null;
         }
+      }
+      if (root) {
+        const d = scopedLastDeclaration(root, t);
+        return d ? timelineOf(d) : null;
       }
     }
     return null;
@@ -2761,25 +2761,46 @@
     }
     return null;
   }
-  // The declarations of `name` below `scope` (its own pseudo-elements and those of the elements
-  // below it included, shadow trees too), stopping at a second.
-  function scopedDeclarations(scope, name, out) {
+  function hasTimelineScope(el, name) {
+    let scope = '';
+    try { scope = String(computedStyle(el).getPropertyValue('timeline-scope') || ''); } catch {}
+    return scope.split(',').some(x => { const s = x.trim(); return s === name || s === 'all'; });
+  }
+  function scopedLastDeclaration(scope, name) {
+    let last = null;
     const visit = el => {
-      if (out.length > 1) return;
-      if (el !== scope) { const d = declaredTimeline(el, null, name); if (d) out.push(d); }
-      for (const pseudo of ['::before', '::after']) { const d = declaredTimeline(el, pseudo, name); if (d) out.push(d); }
+      if (el !== scope) {
+        if (hasTimelineScope(el, name)) return;
+        const d = declaredTimeline(el, null, name);
+        if (d) last = d;
+      }
+      for (const pseudo of ['::before', '::after']) {
+        const d = declaredTimeline(el, pseudo, name);
+        if (d) last = d;
+      }
       if (el.shadowRoot) for (const c of el.shadowRoot.children) visit(c);
       for (const c of el.children) visit(c);
     };
     visit(scope);
+    return last;
   }
+  const namedTimelines = new WeakMap();
   // The timeline object of a declaration. (A pseudo-element's timeline reports its originating
   // element as the source or subject, as browsers do: the pseudo-element is never exposed.)
   function timelineOf(d) {
-    if (d.scroll) return new ScrollTimeline({ source: d.el, axis: d.axis });
-    const timeline = new ViewTimeline({ subject: d.el, axis: d.axis, inset: d.inset });
-    const code = ({ '::before': 2, '::after': 3 })[d.pseudo];
-    if (code) timelines.get(timeline).subjectPseudo = code;
+    let map = namedTimelines.get(d.el);
+    if (!map) { map = new Map(); namedTimelines.set(d.el, map); }
+    const key = `${d.pseudo || ''}|${d.scroll ? 's' : 'v'}|${d.axis}|${d.inset || ''}`;
+    const existing = map.get(key);
+    if (existing) return existing;
+    let timeline;
+    if (d.scroll) timeline = new ScrollTimeline({ source: d.el, axis: d.axis });
+    else {
+      timeline = new ViewTimeline({ subject: d.el, axis: d.axis, inset: d.inset });
+      const code = ({ '::before': 2, '::after': 3 })[d.pseudo];
+      if (code) timelines.get(timeline).subjectPseudo = code;
+    }
+    map.set(key, timeline);
     return timeline;
   }
   function cssRun([id, target, transition, name, start, delay, duration, iterations, direction, fill, easing, held, pseudo, timelineText, trigger, keyframeEasing, generation]) {
