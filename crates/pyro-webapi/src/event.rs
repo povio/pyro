@@ -1745,6 +1745,29 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
             }
             el = parent;
         }
+    } else {
+        // Non-replaced inline elements have no block padding box of their own; offsetX/Y are
+        // relative to the nearest non-inline containing ancestor's padding edge.
+        let is_replaced = |node| {
+            dom.element(node).is_ok_and(|e| {
+                e.name.ns != markup5ever::ns!(html)
+                    || matches!(
+                        &*e.name.local,
+                        "img" | "input" | "textarea" | "select" | "button" | "canvas" | "video" | "audio" | "iframe" | "embed" | "object"
+                    )
+            })
+        };
+        while !is_replaced(el)
+            && layout.style().computed(&dom, el).is_some_and(|s| s.box_kind == pyro_dom::style::BoxKind::Inline)
+        {
+            let parent = dom
+                .parent_element(el)
+                .ok()
+                .flatten()
+                .or_else(|| dom.parent(el).ok().flatten().and_then(|p| dom.fragment_host(p).ok().flatten()));
+            let Some(p) = parent else { break };
+            el = p;
+        }
     }
     let rect = layout.bounding_client_rect(&dom, el);
     (x - rect.left() - layout.client_left(&dom, el), y - rect.top() - layout.client_top(&dom, el))
