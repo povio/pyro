@@ -564,6 +564,8 @@ pub(super) fn refresh(p: &Rc<PageDom>, node: NodeId) {
             } else {
                 HAVE_FUTURE_DATA
             }
+        } else if blocked && m.loaded_data {
+            HAVE_CURRENT_DATA
         } else {
             HAVE_METADATA
         };
@@ -611,6 +613,7 @@ pub(super) fn refresh(p: &Rc<PageDom>, node: NodeId) {
         }
     }
     if playing && old >= HAVE_FUTURE_DATA && ready < HAVE_FUTURE_DATA {
+        queue_event(p, node, gen, "timeupdate");
         queue_event(p, node, gen, "waiting");
     }
     sync_clock(p, node);
