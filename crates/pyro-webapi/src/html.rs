@@ -999,10 +999,10 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "applet" | "bgsound" | "blink" | "isindex" | "keygen" | "multicol" | "nextid" | "spacer" => Unknown,
         "abbr" | "address" | "article" | "aside" | "b" | "bdi" | "bdo" | "cite" | "code" | "dd" | "dfn" | "dt"
         | "em" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "i" | "kbd" | "main" | "mark" | "nav"
-        | "noscript" | "rp" | "rt" | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strong" | "sub"
+        | "noscript" | "rb" | "rp" | "rt" | "rtc" | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strong" | "sub"
         | "summary" | "sup" | "u" | "var" | "wbr" | "center" | "nobr" | "noembed" | "noframes" | "plaintext"
         | "big" | "strike" | "tt" | "acronym" | "basefont" => Generic,
-        l if l.contains('-') => Generic,
+        l if pyro_dom::dom::is_valid_custom_element_name(l) => Generic,
         _ => Unknown,
     }
 }
@@ -1779,30 +1779,21 @@ pub(crate) fn internals_aria_elements_set(
         page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = None;
         return Ok(());
     }
-    let list = v
-        .as_object()
-        .ok_or_else(|| JsError::Type("Failed to set the property: the value is not a sequence.".into()))?;
-    let len = to_u32(list.get_atom("length")?)?;
-    let mut elements = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        elements.push(aria_element_arg(s, list.get_index(i)?, page)?);
-    }
+    let elements = parse_aria_elements_list(s, page, v)?;
     page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = Some(elements);
     Ok(())
+}
+
+fn parse_aria_elements_list(s: &Scope<'_>, page: &Rc<PageDom>, v: Value<'_>) -> JsResult<Vec<NodeId>> {
+    let page = page.clone();
+    s.convert_sequence(v, "Failed to set ARIA element array", move |s, item| aria_element_arg(s, item, &page))
 }
 
 fn aria_elements_set(s: &Scope<'_>, page: &Rc<PageDom>, el: NodeId, attr: &'static str, v: Value<'_>) -> JsResult<()> {
     if v.is_null() || v.is_undefined() {
         return set_aria_explicit(page, el, attr, None);
     }
-    let list = v
-        .as_object()
-        .ok_or_else(|| JsError::Type("Failed to set the property: the value is not a sequence.".into()))?;
-    let len = to_u32(list.get_atom("length")?)?;
-    let mut elements = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        elements.push(aria_element_arg(s, list.get_index(i)?, page)?);
-    }
+    let elements = parse_aria_elements_list(s, page, v)?;
     set_aria_explicit(page, el, attr, Some(elements))
 }
 
@@ -5964,6 +5955,10 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     {
         return Ok(document);
     }
+    // HTML document open steps step 6: ignore opens during unload.
+    if n.id == page.document() && page.ignore_opens_during_unload() {
+        return Ok(document);
+    }
     open_document(page, n.id)?;
     Ok(document)
 }
@@ -6104,7 +6099,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     if (!page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id)) && !writes_to_network_parser(page, n.id) {
         // No insertion point: ignored from an external or module script, else
         // an implicit open on a loaded document.
-        if page.ignore_destructive_writes.get() > 0 {
+        if page.ignore_destructive_writes.get() > 0 || (n.id == page.document() && page.ignore_opens_during_unload()) {
             return Ok(s.undefined());
         }
         open_document(page, n.id)?;

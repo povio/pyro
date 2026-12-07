@@ -1010,6 +1010,54 @@ impl BaseDocument {
                     return format_px(0.0);
                 }
             }
+            // HTML § 15.5.1 (The input element as a text entry widget): the used
+            // value of `line-height` on a text-entry `<input>` is no smaller than
+            // `normal`.
+            "line-height"
+                if node.element_data().is_some_and(|e| {
+                    *e.name.local == local_name!("input")
+                        && !e.attr(local_name!("type")).is_some_and(|ty| {
+                            matches!(
+                                ty.to_ascii_lowercase().as_str(),
+                                "hidden"
+                                    | "checkbox"
+                                    | "radio"
+                                    | "range"
+                                    | "button"
+                                    | "submit"
+                                    | "reset"
+                                    | "image"
+                                    | "color"
+                                    | "file"
+                                    | "date"
+                                    | "datetime-local"
+                                    | "month"
+                                    | "week"
+                                    | "time"
+                                    | "number"
+                            )
+                        })
+                }) =>
+            {
+                use style::values::generics::font::GenericLineHeight;
+                let font = styles.get_font();
+                let used_px = match font.line_height {
+                    GenericLineHeight::Length(l) => l.0.px(),
+                    GenericLineHeight::Number(n) => n.0 * font.font_size.computed_size().px(),
+                    GenericLineHeight::Normal => return "normal".into(),
+                    #[allow(unreachable_patterns)]
+                    _ => return "normal".into(),
+                };
+                let mut normal_font = font.clone();
+                normal_font.line_height = GenericLineHeight::Normal;
+                let normal_px = self
+                    .stylist
+                    .device()
+                    .calc_line_height(&normal_font, styles.writing_mode, None)
+                    .0
+                    .px();
+                return format_used_px(used_px.max(normal_px));
+            }
             // pyro: an element that generates no box at all (`display: none`, or inside such a subtree, or not in
             // the document) resolves to `none`, as Chrome (measured: `display:none; transform: translate(10px, 5px)`
             // reads "none"; it has no LayoutObject); WPT transform-2d-getComputedStyle-001 accepts that or the matrix.

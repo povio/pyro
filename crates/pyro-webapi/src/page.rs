@@ -418,6 +418,9 @@ pub struct PageDom {
     unloading: Cell<bool>,
     /// `beforeunload` listeners of this document running now (HTML "unload counter").
     before_unload_depth: Cell<u32>,
+    /// HTML "ignore-opens-during-unload counter": incremented while `beforeunload`,
+    /// `pagehide`, `visibilitychange` (during unload), or `unload` listeners run.
+    ignore_opens_during_unload: Cell<u32>,
     /// `beforeunload` already fired, synchronously, for the script navigation now queued (the
     /// embedder's navigation then does not fire it again).
     before_unload_fired: Cell<bool>,
@@ -1496,6 +1499,7 @@ impl PageDom {
             transition_quota: RefCell::new(None),
             unloading: Cell::new(false),
             before_unload_depth: Cell::new(0),
+            ignore_opens_during_unload: Cell::new(0),
             before_unload_fired: Cell::new(false),
             timing: Cell::new(DocumentTiming::default()),
             resource_timings: Default::default(),
@@ -4430,6 +4434,18 @@ impl PageDom {
 
     pub(crate) fn leave_before_unload(&self) {
         self.before_unload_depth.set(self.before_unload_depth.get().saturating_sub(1));
+    }
+
+    pub fn ignore_opens_during_unload(&self) -> bool {
+        self.ignore_opens_during_unload.get() > 0
+    }
+
+    pub fn enter_ignore_opens_during_unload(&self) {
+        self.ignore_opens_during_unload.set(self.ignore_opens_during_unload.get() + 1);
+    }
+
+    pub fn leave_ignore_opens_during_unload(&self) {
+        self.ignore_opens_during_unload.set(self.ignore_opens_during_unload.get().saturating_sub(1));
     }
 
     /// Marks the document as unloading; false when it already was.

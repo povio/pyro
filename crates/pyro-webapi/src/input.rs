@@ -1403,10 +1403,19 @@ fn run_activation_behavior(
                     }
                 }
                 InputType::File => {
+                    page.consume_transient_activation();
                     if let Some(h) = page.hooks() {
                         let multiple = page.dom.borrow().has_attribute(el, "multiple").unwrap_or(false);
                         h.file_chooser(el, multiple);
                     }
+                }
+                InputType::Color
+                | InputType::Date
+                | InputType::DateTimeLocal
+                | InputType::Month
+                | InputType::Time
+                | InputType::Week => {
+                    page.consume_transient_activation();
                 }
                 // A button or a text field: nothing a link around it would not also do.
                 _ => handled = false,
@@ -1535,7 +1544,19 @@ fn run_activation_behavior(
             }
         }
         "summary" => {
-            if !page.dom.borrow().is_details_summary(el) {
+            let mut suppressed = !page.dom.borrow().is_details_summary(el);
+            if !suppressed {
+                let dom = page.dom.borrow();
+                let mut cur = Some(target);
+                while let Some(n) = cur.filter(|&n| n != el) {
+                    if swallows_label_click(&dom, n) {
+                        suppressed = true;
+                        break;
+                    }
+                    cur = dom.parent(n).ok().flatten();
+                }
+            }
+            if suppressed {
                 return false;
             }
             let details = page.dom.borrow().parent(el).ok().flatten();

@@ -2885,15 +2885,23 @@ impl Browser {
         // (`pyro_webapi::lifecycle::before_unload`).
         let own = self.doc(page).and_then(|doc| doc.main_frame.page_dom.clone());
         let descendants = self.page(page.page).map(|p| p.frames.subtree_documents(page)).unwrap_or_default();
-        let leaving = own.iter().cloned().chain(
-            descendants.into_iter().filter(|d| !own.as_ref().is_some_and(|own| Rc::ptr_eq(own, d))),
-        );
-        for document in leaving {
+        let leaving: Vec<Rc<pyro_webapi::PageDom>> = own
+            .iter()
+            .cloned()
+            .chain(descendants.into_iter().filter(|d| !own.as_ref().is_some_and(|own| Rc::ptr_eq(own, d))))
+            .collect();
+        for document in &leaving {
+            document.enter_ignore_opens_during_unload();
+        }
+        for document in &leaving {
             // A script navigation fired the document's own `beforeunload` when it was asked for
             // (`PageNav::navigate_from`).
             if !document.take_before_unload_fired() {
-                pyro_webapi::lifecycle::before_unload(&document);
+                pyro_webapi::lifecycle::before_unload(document);
             }
+        }
+        for document in &leaving {
+            document.leave_ignore_opens_during_unload();
         }
         self.cancel_lazy_frame(page);
         // A speculation-rules prerender of this URL, made by this tab's document (or by the tab's
@@ -3137,8 +3145,14 @@ impl Browser {
         }
         let mut documents = Vec::new();
         collect(self, &host, frame, &mut documents);
-        for dom in documents {
-            pyro_webapi::lifecycle::unload(&dom);
+        for dom in &documents {
+            dom.enter_ignore_opens_during_unload();
+        }
+        for dom in &documents {
+            pyro_webapi::lifecycle::unload(dom);
+        }
+        for dom in &documents {
+            dom.leave_ignore_opens_during_unload();
         }
     }
 

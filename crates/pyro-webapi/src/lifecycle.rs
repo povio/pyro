@@ -402,7 +402,9 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
     }
     let ev = EventCore::trusted(page, EventInterface::BeforeUnloadEvent, "beforeunload", false, true);
     page.enter_before_unload();
+    page.enter_ignore_opens_during_unload();
     let canceled = !fire_for_document(page, window, page.document(), &ev);
+    page.leave_ignore_opens_during_unload();
     page.leave_before_unload();
     let asked = ev.fields.borrow().data.as_deref().is_some_and(|text| !text.is_empty());
     canceled || asked
@@ -492,6 +494,7 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
         Ok(dom) => (dom.has_listeners(window), dom.node_key(doc).is_some_and(|key| dom.has_listeners(key))),
         Err(_) => (false, false),
     };
+    page.enter_ignore_opens_during_unload();
     if listens(page).0 {
         fire_for_document(page, window, doc, &page_transition_event(page, "pagehide"));
     }
@@ -507,6 +510,7 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
         let ev = EventCore::trusted(page, EventInterface::Event, "unload", false, false);
         fire_for_document(page, window, doc, &ev);
     }
+    page.leave_ignore_opens_during_unload();
     // The document is no longer fully active: its deferred fetches go out now, those its
     // `pagehide` and `unload` listeners queued included (Fetch "process deferred fetches").
     crate::fetch_later::flush(page);

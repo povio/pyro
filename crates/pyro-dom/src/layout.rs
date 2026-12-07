@@ -1507,6 +1507,33 @@ impl Layout {
         size
     }
 
+    fn is_text_entry_input(&self, dom: &Dom, el: NodeId) -> bool {
+        let Ok(idx) = dom.check(el) else { return false };
+        if self.html_local(dom, idx) != Some("input") {
+            return false;
+        }
+        let ty = dom.get_attribute(el, "type").ok().flatten().unwrap_or_default();
+        !matches!(
+            ty.to_ascii_lowercase().as_str(),
+            "hidden"
+                | "checkbox"
+                | "radio"
+                | "range"
+                | "button"
+                | "submit"
+                | "reset"
+                | "image"
+                | "color"
+                | "file"
+                | "date"
+                | "datetime-local"
+                | "month"
+                | "week"
+                | "time"
+                | "number"
+        )
+    }
+
     fn text_input_vertical(&self, dom: &Dom, el: NodeId) -> Option<bool> {
         let idx = dom.check(el).ok()?;
         if self.html_local(dom, idx) != Some("input") {
@@ -7979,6 +8006,18 @@ impl Layout {
             return v;
         }
         let (declared, zoom) = self.style.computed_value_with_zoom(dom, el, name).unzip();
+        if name == "line-height"
+            && declared.as_deref().is_some_and(|value| value != "normal")
+            && self.is_text_entry_input(dom, el)
+        {
+            if let Some(value) = self
+                .synced_geometry_source(dom)
+                .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), "line-height"))
+                .filter(|value| !value.is_empty())
+            {
+                return value;
+            }
+        }
         if !self.style.style_overridden()
             && matches!(name, "margin" | "margin-inline" | "margin-block" | "margin-inline-start" | "margin-inline-end"
                 | "margin-block-start" | "margin-block-end" | "margin-left" | "margin-right" | "margin-top" | "margin-bottom"
