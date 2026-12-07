@@ -15,7 +15,7 @@ use crate::tree::{
     AxisStaticPosition, Layout, LayoutContainingBlock, LayoutInput, LayoutOutput, LayoutPartialTreeExt, NodeId,
     OofCandidate, OofCandidates, OofPositioningArea, RequestedAxis, RunMode, SizingMode,
 };
-use crate::util::sys::{abs, f32_max, Vec};
+use crate::util::sys::{abs, f32_max, f32_min, Vec};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{AxisStaticEdge, BoxSizing, Direction};
 
@@ -385,9 +385,11 @@ pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId
         let overflow = style.overflow();
         let reversed = output.scrollable_overflow_rect.is_reversed();
         let rect = output.scrollable_overflow_rect.rect();
-        (overflow.x.is_scroll_container() || overflow.y.is_scroll_container()).then(|| Size {
-            width: if reversed.x { area.size.width } else { f32_max(area.size.width, rect.right) },
-            height: if reversed.y { area.size.height } else { f32_max(area.size.height, rect.bottom) },
+        (overflow.x.is_scroll_container() || overflow.y.is_scroll_container()).then(|| Rect {
+            left: if reversed.x { f32_min(0.0, rect.left) } else { 0.0 },
+            right: if reversed.x { area.size.width } else { f32_max(area.size.width, rect.right) },
+            top: if reversed.y { f32_min(0.0, rect.top) } else { 0.0 },
+            bottom: if reversed.y { area.size.height } else { f32_max(area.size.height, rect.bottom) },
         })
     };
     #[cfg(not(feature = "content_size"))]
@@ -615,7 +617,9 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     let child_style = tree.get_oof_item_style(candidate.node);
 
     // pyro: the scrollable containing block of a box with a valid default anchor in a scroll container
-    let area_size = anchor_container.and_then(|container| tree.oof_scrollable_area(candidate.node, container, area_size)).unwrap_or(area_size);
+    let (area_size, area_offset) = anchor_container
+        .and_then(|container| tree.oof_scrollable_area(candidate.node, container, area_size, area_offset))
+        .unwrap_or((area_size, area_offset));
     // The containing block before a grid area or `position-area` cell replaces it bounds the
     // default overflow limit (css-align-3 § auto-safety-position, css-position-3 § original-cb; Chrome)
     let (original_size, original_offset) = (area_size, area_offset);

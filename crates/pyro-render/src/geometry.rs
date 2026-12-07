@@ -920,15 +920,25 @@ impl Geometry {
         let (t, fixed, projective) = self.transform_and_planes(doc, id)?;
         let l = doc.physical_unrounded_layout(id);
         let border = Rect::new(0.0, 0.0, l.size.width as f64, l.size.height as f64);
-        // pyro (lane H2): a box in a plane drawn through a perspective is where paint draws it;
-        // pyro: a box in columns is the union of its pieces in them.
+        // pyro: a box in a plane drawn through a perspective is where paint draws it;
+        // pyro: a box in columns is the union of its pieces in them, with its first piece's
+        // top-left as its untransformed layout origin for `offsetLeft`/`offsetTop`.
         let columns = !projective || node.plane_3d().is_some_and(is_projective_plane);
-        let rect = columns.then(|| self.columns_box(doc, id)).flatten().unwrap_or_else(|| {
-            match projective.then(|| self.projective(doc, id)).flatten() {
-                Some(h) => h.bbox(border).unwrap_or(Rect::ZERO),
-                None => t.transform_rect_bbox(border),
+        let pieces = columns.then(|| self.columns_pieces(doc, id)).flatten();
+        let (rect, layout_origin) = match pieces.as_deref() {
+            Some([first, rest @ ..]) => {
+                let union = rest.iter().copied().fold(*first, |a, b| a.union(b));
+                let origin = (!rest.is_empty()).then_some([first.x0, first.y0]);
+                (union, origin)
             }
-        });
+            _ => (
+                match projective.then(|| self.projective(doc, id)).flatten() {
+                    Some(h) => h.bbox(border).unwrap_or(Rect::ZERO),
+                    None => t.transform_rect_bbox(border),
+                },
+                None,
+            ),
+        };
         let client_width = (l.size.width - l.border.left - l.border.right - l.scrollbar_size.width).max(0.0) as f64;
         let client_height = (l.size.height - l.border.top - l.border.bottom - l.scrollbar_size.height).max(0.0) as f64;
         // Scrollable overflow is kept in device px.
@@ -1022,7 +1032,7 @@ impl Geometry {
             padding: [l.padding.top, l.padding.right, l.padding.bottom, l.padding.left].map(f64::from),
             position: BoxPosition::Static,
             hidden: hidden_by_clamp(doc, id),
-            layout_origin: None,
+            layout_origin,
             items_in_phases: false,
         })
     }
@@ -1098,7 +1108,7 @@ impl Geometry {
             padding: b.padding.map(unit),
             position: box_position(doc.get_node(id)?),
             hidden: b.hidden,
-            layout_origin: self.untransformed_origin(doc, id).map(|origin| origin.map(unit)),
+            layout_origin: self.untransformed_origin(doc, id).or(b.layout_origin).map(|origin| origin.map(unit)),
             items_in_phases: doc.get_node(id).is_some_and(|node| node.items_in_phases()),
         })
     }
@@ -1243,6 +1253,10 @@ impl Geometry {
                 b.y -= top;
                 b.width += 2.0 * gx;
                 b.height += top + bottom;
+                if let Some([ox, oy]) = &mut b.layout_origin {
+                    *ox -= gx;
+                    *oy -= top;
+                }
             }
             return Some(b);
         }
@@ -1275,8 +1289,8 @@ impl Geometry {
                     return Some(row);
                 }
             }
-            if let Some(r) = self.children_union(doc, id) {
-                return Some(LayoutBox::from_rect(r, b.fixed));
+            if let Some((r, layout_origin)) = self.children_union(doc, id) {
+                return Some(LayoutBox { layout_origin, ..LayoutBox::from_rect(r, b.fixed) });
             }
             return Some(b);
         }
@@ -1352,13 +1366,29 @@ impl Geometry {
         let base = table_gutter_base(doc, table);
         // (Moved by its own relative offset and its group's, as its cells are.)
         let offset = part_offset(doc, id);
-        Some(row_track_rect(doc, (row.start as f64, row.end as f64), columns, id, base, offset, transform, fixed))
+        let top = context.grid_box.borrow().map_or(0.0, |(top, _)| f64::from(top));
+        let local = row_track_local(doc, table, (top + row.start as f64, top + row.end as f64), columns, id, base, offset)?;
+        Some(self.fragment_local_box(doc, table, local, fixed, transform))
+    }
+
+    fn fragment_local_box(&self, doc: &BaseDocument, table: NodeId, local: Rect, fixed: bool, transform: Affine) -> LayoutBox {
+        if let Some(pieces) = self.column_rects_in(doc, table, false, Some(local)) {
+            if let Some((&first, rest)) = pieces.split_first() {
+                let union = rest.iter().copied().fold(first, |a, b| a.union(b));
+                let mut b = LayoutBox::from_rect(union, fixed);
+                if !rest.is_empty() {
+                    b.layout_origin = Some([first.x0, first.y0]);
+                }
+                return b;
+            }
+        }
+        LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed)
     }
 
     fn column_track_box(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
         let (table, local) = self.column_track_local(doc, id)?;
         let (transform, fixed) = self.transform(doc, table)?;
-        Some(LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed))
+        Some(self.fragment_local_box(doc, table, local, fixed, transform))
     }
 
     /// The table of column or column group `id` and its tracks' rectangle in the table's coordinates.
@@ -1368,7 +1398,6 @@ impl Geometry {
             return None;
         }
         let table_node = doc.get_node(table)?;
-        let wm = table_node.primary_styles()?.writing_mode;
         let element = table_node.element_data()?;
         let blitz_dom::node::SpecialElementData::TableRoot(context) = &element.special_data else { return None };
         let grid = context.computed_grid_info.try_borrow().ok()?;
@@ -1385,24 +1414,7 @@ impl Geometry {
         let inline_end = f64::from(first.end.max(last.end));
         let block_start = f64::from(top + grid.rows.positions.first()?.start);
         let block_end = f64::from(top + grid.rows.positions.last()?.end);
-        let local = if wm.is_vertical() {
-            let table_size = doc.physical_unrounded_layout(table).size;
-            let (x0, x1) = if wm.is_vertical_lr() {
-                (block_start, block_end)
-            } else {
-                let w = f64::from(table_size.width);
-                (w - block_end, w - block_start)
-            };
-            let (y0, y1) = if wm.is_bidi_ltr() {
-                (inline_start, inline_end)
-            } else {
-                let h = f64::from(table_size.height);
-                (h - inline_end, h - inline_start)
-            };
-            Rect::new(x0, y0, x1, y1)
-        } else {
-            Rect::new(inline_start, block_start, inline_end, block_end)
-        };
+        let local = table_local_rect(doc, table, inline_start, inline_end, block_start, block_end)?;
         Some((table, local))
     }
 
@@ -1416,9 +1428,6 @@ impl Geometry {
     /// The checks of [`Geometry::row_track_box`] that depend on the table
     /// alone (`None`: no row of it is projected from its track).
     fn row_tracks_apply(&self, doc: &BaseDocument, table: NodeId) -> Option<()> {
-        if doc.get_node(table)?.primary_styles()?.writing_mode.is_vertical() {
-            return None;
-        }
         // A table out of the layout tree (in a cell made a block) keeps the context of its last
         // layout, which places no row now.
         if !self.in_layout_tree(doc, table) {
@@ -1433,7 +1442,7 @@ impl Geometry {
     /// the table's rows for the row's index: quadratic in the rows). `None`
     /// when a child is not such a row (the generic union applies); the
     /// result is otherwise what the generic union would be.
-    fn group_rows_union(&self, doc: &BaseDocument, group: NodeId) -> Option<Option<Rect>> {
+    fn group_rows_union(&self, doc: &BaseDocument, group: NodeId) -> Option<Option<(Rect, Option<[f64; 2]>)>> {
         let table = table_of(doc, group)?;
         self.row_tracks_apply(doc, table)?;
         let node = doc.get_node(group)?;
@@ -1456,11 +1465,21 @@ impl Geometry {
         let base = table_gutter_base(doc, table);
         let unit = |v: f64| v.signum() * ((v.abs() * 64.0 + 0.01).trunc() / 64.0);
         let group_offset = part_offset(doc, group);
+        let top = context.grid_box.borrow().map_or(0.0, |(top, _)| f64::from(top));
         let mut rows = context.rows.iter().enumerate().filter(|(_, row)| row.group == Some(group)).peekable();
         let mut acc: Option<Rect> = None;
+        let mut first_origin: Option<[f64; 2]> = None;
+        let mut fragmented = false;
         let mut add = |b: LayoutBox| {
             let (x, y, w, h) = (unit(b.x), unit(b.y), unit(b.width), unit(b.height));
             if w > 0.0 || h > 0.0 {
+                let origin = b.layout_origin.map(|o| o.map(unit)).unwrap_or([x, y]);
+                if first_origin.is_none() {
+                    first_origin = Some(origin);
+                }
+                if b.layout_origin.is_some() {
+                    fragmented = true;
+                }
                 let r = Rect::new(x, y, x + w, y + h);
                 acc = Some(acc.map_or(r, |a| a.union(r)));
             }
@@ -1480,7 +1499,9 @@ impl Geometry {
                 }
                 let track = info.rows.positions.get(index)?;
                 // (The group's box moves with the group's relative offset alone, not its rows'.)
-                add(row_track_rect(doc, (track.start as f64, track.end as f64), columns, c, base, group_offset, transform, fixed));
+                if let Some(local) = row_track_local(doc, table, (top + track.start as f64, top + track.end as f64), columns, c, base, group_offset) {
+                    add(self.fragment_local_box(doc, table, local, fixed, transform));
+                }
             } else if let Some(b) = self.element_box(doc, c) {
                 add(b);
             }
@@ -1533,11 +1554,11 @@ impl Geometry {
                 }
             }
         }
-        Some(acc)
+        Some(acc.map(|r| (r, fragmented.then_some(first_origin).flatten())))
     }
 
     /// Union of the (adjusted) boxes of a table part's children.
-    fn children_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
+    fn children_union(&self, doc: &BaseDocument, id: NodeId) -> Option<(Rect, Option<[f64; 2]>)> {
         if display_inside(doc, id) != Some(DisplayInside::TableRow) {
             if let Some(union) = self.group_rows_union(doc, id) {
                 return union;
@@ -1545,16 +1566,24 @@ impl Geometry {
         }
         let node = doc.get_node(id)?;
         let mut acc: Option<Rect> = None;
+        let mut first_origin: Option<[f64; 2]> = None;
+        let mut fragmented = false;
         for &c in &node.children {
             if !doc.get_node(c).is_some_and(|n| n.is_element()) {
                 continue;
             }
             let Some(b) = self.element_box(doc, c) else { continue };
             if b.width > 0.0 || b.height > 0.0 {
+                if first_origin.is_none() {
+                    first_origin = Some(b.layout_origin.unwrap_or([b.x, b.y]));
+                }
+                if b.layout_origin.is_some() {
+                    fragmented = true;
+                }
                 acc = Some(acc.map_or(b.rect(), |a| a.union(b.rect())));
             }
         }
-        acc
+        acc.map(|r| (r, fragmented.then_some(first_origin).flatten()))
     }
 
     /// Union of the fragments of inline element `id` in its inline root's
@@ -2647,28 +2676,58 @@ fn transformed_table_part(node: &blitz_dom::Node) -> bool {
         })
 }
 
-/// The box of row `id` from its grid track `(start, end)` across the
-/// table's columns `(left, right)` (see [`Geometry::row_track_box`]), grown
-/// by the collapsed-border gutters (`base`, see [`table_gutter_base`]), moved by
-/// the row's and its group's relative offsets, and placed by the table's `transform`.
-fn row_track_rect(
+/// Converts logical table track coordinates `(inline_start..inline_end, block_start..block_end)`
+/// into a physical rectangle in `table`'s local coordinate space.
+fn table_local_rect(
     doc: &BaseDocument,
+    table: NodeId,
+    inline_start: f64,
+    inline_end: f64,
+    block_start: f64,
+    block_end: f64,
+) -> Option<Rect> {
+    let table_node = doc.get_node(table)?;
+    let wm = table_node.primary_styles()?.writing_mode;
+    if wm.is_vertical() {
+        let table_size = doc.physical_unrounded_layout(table).size;
+        let (x0, x1) = if wm.is_vertical_lr() {
+            (block_start, block_end)
+        } else {
+            let w = f64::from(table_size.width);
+            (w - block_end, w - block_start)
+        };
+        let (y0, y1) = if wm.is_bidi_ltr() {
+            (inline_start, inline_end)
+        } else {
+            let h = f64::from(table_size.height);
+            (h - inline_end, h - inline_start)
+        };
+        Some(Rect::new(x0, y0, x1, y1))
+    } else {
+        Some(Rect::new(inline_start, block_start, inline_end, block_end))
+    }
+}
+
+/// The table-local rectangle of row `id` from its grid track `(start, end)` across the
+/// table's columns `(inline_start, inline_end)`, grown by the collapsed-border gutters (`base`) and
+/// moved by `offset`.
+fn row_track_local(
+    doc: &BaseDocument,
+    table: NodeId,
     track: (f64, f64),
     columns: (f64, f64),
     id: NodeId,
     base: Option<(f64, f64)>,
     offset: kurbo::Vec2,
-    transform: Affine,
-    fixed: bool,
-) -> LayoutBox {
+) -> Option<Rect> {
     let (gx, top, bottom) = base.map(|b| row_gutters(doc, Some(id), b)).unwrap_or((0.0, 0.0, 0.0));
-    let local = Rect::new(columns.0 - gx, track.0 - top, columns.1 + gx, track.1 + bottom) + offset;
-    LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed)
+    let local = table_local_rect(doc, table, columns.0 - gx, columns.1 + gx, track.0 - top, track.1 + bottom)?;
+    Some(local + offset)
 }
 
-/// The inline extent `(left, right)`, in the table's coordinates, that a row's box spans: the
+/// The inline extent `(start, end)`, in the table's coordinates, that a row's box spans: the
 /// first column's start to the last column's end. A table with no columns (rows but no cells)
-/// has none: its rows are as wide as the table's inner width (css-tables-3 § 3.8, WPT css-tables
+/// has none: its rows span the table's inner inline extent (css-tables-3 § 3.8, WPT css-tables
 /// `tentative/table-rows-with-zero-columns`, as Chrome), from the table's border and padding
 /// edge, without border spacing, which sits between columns only.
 fn row_columns_extent(
@@ -2685,13 +2744,23 @@ fn row_columns_extent(
     let style = doc.get_node(table)?.primary_styles()?;
     let (border, padding) = (style.get_border(), style.get_padding());
     let zero = style::values::computed::Length::new(0.0);
-    let left = side(border.border_left_width.0, border.border_left_style)
-        + padding.padding_left.0.resolve(zero).px() as f64;
-    let right = l.size.width as f64
-        - side(border.border_right_width.0, border.border_right_style)
-        - padding.padding_right.0.resolve(zero).px() as f64
-        - l.scrollbar_size.width as f64;
-    Some((left, right.max(left)))
+    if style.writing_mode.is_vertical() {
+        let top = side(border.border_top_width.0, border.border_top_style)
+            + padding.padding_top.0.resolve(zero).px() as f64;
+        let bottom = l.size.height as f64
+            - side(border.border_bottom_width.0, border.border_bottom_style)
+            - padding.padding_bottom.0.resolve(zero).px() as f64
+            - l.scrollbar_size.height as f64;
+        Some((top, bottom.max(top)))
+    } else {
+        let left = side(border.border_left_width.0, border.border_left_style)
+            + padding.padding_left.0.resolve(zero).px() as f64;
+        let right = l.size.width as f64
+            - side(border.border_right_width.0, border.border_right_style)
+            - padding.padding_right.0.resolve(zero).px() as f64
+            - l.scrollbar_size.width as f64;
+        Some((left, right.max(left)))
+    }
 }
 
 fn side(w: app_units::Au, s: style::values::computed::BorderStyle) -> f64 {
