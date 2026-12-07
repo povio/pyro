@@ -198,6 +198,7 @@ mod tests {
             top_level_site: Some("https://example.test".into()),
             cross_site_ancestor: false,
             local_thread: None,
+            bucket: None,
         }
     }
 

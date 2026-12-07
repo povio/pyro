@@ -458,7 +458,7 @@ mod tests {
     fn names_reopen_and_recreation_are_generation_scoped() {
         let catalog = Catalog::default();
         let key = key();
-        let initial = Options { quota: Some(100), expires: Some(now_ms() + 86400000.0), persisted: true };
+        let initial = Options { quota: Some(100), expires: Some(now_ms() + 86400000.0), persisted: true, ..Default::default() };
         let original = catalog.open(&key, "z", initial).unwrap();
         let second = catalog.open(&key, "z", Options { quota: Some(3), ..Default::default() }).unwrap();
         assert!(Arc::ptr_eq(&original, &second));
