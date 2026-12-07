@@ -341,6 +341,8 @@ pub(crate) struct ReportState {
     /// layout engine's later fetch of the same image must not report again
     /// ([`PageDom::note_blocked_image`]), with the `<img>` the note belongs to.
     blocked_images: Vec<(NodeId, String)>,
+    /// Script source locations where an `<img>`'s `src` or `srcset` was set under CSP.
+    image_locations: Vec<(NodeId, crate::csp::SourceLocation)>,
     /// Deduplication set of already-sent violation reports for this document (Chrome/CSP3:
     /// duplicate identical reports from the same document are suppressed).
     seen_reports: rustc_hash::FxHashSet<u64>,
@@ -444,6 +446,33 @@ impl PageDom {
             }
             None => false,
         }
+    }
+
+    /// Records the running script's location for an `<img>` whose `src`/`srcset` was just set
+    /// under CSP, so the async image CSP check can report `sourceFile`/`lineNumber`/`columnNumber`.
+    pub fn note_image_source_location(&self, s: &pyro_js::Scope<'_>, node: NodeId) {
+        if !crate::csp::has_policies(self) {
+            return;
+        }
+        let Some(mut loc) = crate::csp::SourceLocation::running(s) else { return };
+        // JSC's property-set frame points at `.` (1 column past the receiver); step back to the receiver.
+        if loc.column > 1 {
+            loc.column -= 1;
+        }
+        let mut state = self.csp_reports.borrow_mut();
+        let state = state.for_doc(self.document());
+        state.image_locations.retain(|(n, _)| *n != node);
+        if state.image_locations.len() < MAX_BLOCKED_IMAGES {
+            state.image_locations.push((node, loc));
+        }
+    }
+
+    /// Takes the script source location recorded for `node`, if any.
+    pub fn take_image_source_location(&self, node: NodeId) -> Option<crate::csp::SourceLocation> {
+        let mut state = self.csp_reports.borrow_mut();
+        let state = state.for_doc(self.document());
+        let pos = state.image_locations.iter().position(|(n, _)| *n == node)?;
+        Some(state.image_locations.remove(pos).1)
     }
 }
 

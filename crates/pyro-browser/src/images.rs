@@ -886,7 +886,8 @@ impl Browser {
                         node,
                         pyro_webapi::resource_timing::Initiator::Img,
                     ) == pyro_webapi::resource_timing::Initiator::Imageset;
-                    if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_request(&bindings, check, None).is_err() {
+                    let img_loc = bindings.take_image_source_location(node);
+                    if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_request_located(&bindings, check, None, img_loc.as_ref()).is_err() {
                         bindings.note_blocked_image(node, &url);
                         bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), false);
                         self.image_error_task(page, loader, &bindings, node);
@@ -1029,7 +1030,8 @@ impl Browser {
                         node,
                         pyro_webapi::resource_timing::Initiator::Img,
                     ) == pyro_webapi::resource_timing::Initiator::Imageset;
-                    match pyro_webapi::csp::check_request(&bindings, check, None) {
+                    let img_loc = bindings.take_image_source_location(node);
+                    match pyro_webapi::csp::check_request_located(&bindings, check, None, img_loc.as_ref()) {
                         Ok(guard) => guard,
                         Err(_) => {
                             // Reported once: the layout engine asks for this image again when it

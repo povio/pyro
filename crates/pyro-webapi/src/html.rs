@@ -2588,9 +2588,26 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
         }
         crate::node::wrap_new_node::<Self>(s, &page, el, new_target)
     });
-    reflect_url!(def, "src", "src");
+    def.pure_accessor_typed(
+        "src",
+        pyro_js::GetterResult::String,
+        reflect_url!(@get "src"),
+        |s, n, v| {
+            let arg0 = dom_string(v)?;
+            n.page().note_image_source_location(s, n.id);
+            n.page().dom.borrow_mut().set_attribute(n.id, "src", &arg0).js()
+        },
+    );
     reflect_str!(def, "alt", "alt");
-    reflect_str!(def, "srcset", "srcset");
+    def.accessor(
+        "srcset",
+        |s, n| Ok(n.page().dom.borrow().get_attribute(n.id, "srcset").js()?.map_or(s.string(""), |v| s.string(v))),
+        |s, n, v| {
+            let arg0 = dom_string(v)?;
+            n.page().note_image_source_location(s, n.id);
+            n.page().dom.borrow_mut().set_attribute(n.id, "srcset", &arg0).js()
+        },
+    );
     reflect_str!(def, "sizes", "sizes");
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_str!(def, "useMap", "usemap");

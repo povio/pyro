@@ -1845,6 +1845,11 @@ impl JsClass for Element {
                 NameArg::Text(name) => n.page().dom.borrow_mut().set_attribute(n.id, name, &value),
             }
             .js()?;
+            if (name.text().eq_ignore_ascii_case("src") || name.text().eq_ignore_ascii_case("srcset"))
+                && n.page().dom.borrow().element(n.id).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
+            {
+                n.page().note_image_source_location(s, n.id);
+            }
             handler_attribute_changed(s, n, name.text(), Some(&value))?;
             crate::input::blur_if_focus_disabled(n.page(), n.id, name.text());
             Ok(s.undefined())

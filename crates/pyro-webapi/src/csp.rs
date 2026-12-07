@@ -240,8 +240,18 @@ pub(crate) fn response_policies(headers: &pyro_net::http::HeaderMap) -> (String,
 /// the document), else the document. `Ok` carries the guard the request should carry for its
 /// redirects (`None`: the page has no policy).
 pub fn check_request(page: &Rc<PageDom>, request: CspRequest, target: Option<NodeId>) -> Result<Option<Arc<RequestCsp>>, Blocked> {
+    check_request_located(page, request, target, None)
+}
+
+/// [`check_request`] with an explicit script [`SourceLocation`] for violations.
+pub fn check_request_located(
+    page: &Rc<PageDom>,
+    request: CspRequest,
+    target: Option<NodeId>,
+    location: Option<&SourceLocation>,
+) -> Result<Option<Arc<RequestCsp>>, Blocked> {
     match policy_list(page) {
-        Some(list) => check_request_with(page, list, request, target),
+        Some(list) => check_request_with_located(page, list, request, target, location),
         None => Ok(None),
     }
 }
@@ -253,7 +263,18 @@ pub fn check_request_with(
     request: CspRequest,
     target: Option<NodeId>,
 ) -> Result<Option<Arc<RequestCsp>>, Blocked> {
-    let outcome = list.pre_request(&request);
+    check_request_with_located(page, list, request, target, None)
+}
+
+fn check_request_with_located(
+    page: &Rc<PageDom>,
+    list: Arc<PolicyList>,
+    request: CspRequest,
+    target: Option<NodeId>,
+    location: Option<&SourceLocation>,
+) -> Result<Option<Arc<RequestCsp>>, Blocked> {
+    let mut outcome = list.pre_request(&request);
+    locate(&mut outcome.violations, location);
     report(page, outcome.violations, target);
     if outcome.blocked {
         return Err(Blocked);
