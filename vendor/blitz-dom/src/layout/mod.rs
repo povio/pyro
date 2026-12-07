@@ -2635,8 +2635,10 @@ impl LayoutPassState<'_> {
                             };
                             let percent_height = kind == Some("range")
                                 && inputs.known_dimensions.height.is_none()
-                                && style.size().height.into_raw().uses_percentage();
+                                && (style.size().height.into_raw().uses_percentage()
+                                    || style.max_size().height.into_raw().uses_percentage());
                             let h = match inputs.available_space.height {
+                                AvailableSpace::MinContent if percent_height && inputs.parent_size.height.is_some() => 0.0,
                                 AvailableSpace::Definite(space) if percent_height && inputs.parent_size.height.is_none() => {
                                     h.min(space.max(padding.vertical_axis_sum() + border.vertical_axis_sum()))
                                 }
@@ -2652,7 +2654,13 @@ impl LayoutPassState<'_> {
                                 _ => None,
                             };
                             let keyword_min_height = match taffy::BlockItemStyle::min_size_keyword(&style).height.tag() {
-                                CompactLength::MIN_CONTENT_TAG if kind == Some("range") && !style.size().height.into_raw().uses_percentage() => Some(h),
+                                CompactLength::MIN_CONTENT_TAG
+                                    if kind == Some("range")
+                                        && !style.size().height.into_raw().uses_percentage()
+                                        && !style.max_size().height.into_raw().uses_percentage() =>
+                                {
+                                    Some(h)
+                                }
                                 CompactLength::MAX_CONTENT_TAG if kind == Some("range") => Some(h),
                                 _ => None,
                             };

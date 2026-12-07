@@ -1946,10 +1946,7 @@ impl BaseDocument {
                 if !is_wholly_unreachable(child_rect_in_self) {
                     overflow = unite_overflow(overflow, child_rect_in_self);
                 }
-                if let Some(padding) = scroll_padding
-                    && self.nodes[child_id].transform().is_none()
-                    && self.nodes[child_id].plane_3d().is_none()
-                {
+                if let Some(padding) = scroll_padding {
                     let padded = self.padded_inflow_box(child_id, children, padding, scale);
                     // (A child empty in both axes adds nothing, before it is mapped into a column.)
                     if padded != Rect::ZERO {

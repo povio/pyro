@@ -1969,7 +1969,20 @@
   const copyProtoMembers = (srcProto, dstProto) => {
     for (const k of O.getOwnPropertyNames(srcProto)) {
       if (k === 'constructor' || O.prototype.hasOwnProperty.call(dstProto, k)) continue;
-      O.defineProperty(dstProto, k, O.getOwnPropertyDescriptor(srcProto, k));
+      const desc = O.getOwnPropertyDescriptor(srcProto, k);
+      if (desc && (desc.get || desc.set)) {
+        const origGet = desc.get;
+        const origSet = desc.set;
+        if (origGet) {
+          desc.get = function() { return origGet.call(this); };
+          O.defineProperty(desc.get, 'name', { value: origGet.name, configurable: true });
+        }
+        if (origSet) {
+          desc.set = function(v) { return origSet.call(this, v); };
+          O.defineProperty(desc.set, 'name', { value: origSet.name, configurable: true });
+        }
+      }
+      O.defineProperty(dstProto, k, desc);
     }
   };
   const installGlInterface = (ctor, name, consts, ops) => {

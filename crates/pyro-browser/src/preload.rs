@@ -1629,7 +1629,7 @@ fn dictionary_request(
 /// The URL (as written) an `imagesrcset` with `imagesizes` selects for `viewport`, HTML's "select an
 /// image source".
 fn image_source(srcset: &str, sizes: Option<&str>, viewport: &pyro_dom::media::Viewport, href: Option<&str>) -> Option<String> {
-    let mut candidates = pyro_dom::picture::parse_srcset(srcset, pyro_dom::picture::source_size(sizes, viewport));
+    let mut candidates = pyro_dom::picture::parse_srcset_with_sizes(srcset, sizes, viewport);
     // As an `<img>`'s `src`: the link's `href` is the 1x candidate of a set with neither a 1x
     // candidate nor width descriptors.
     if let Some(href) = href.map(str::trim).filter(|h| !h.is_empty()) {

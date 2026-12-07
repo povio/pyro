@@ -286,6 +286,8 @@ pub(super) fn stretch_subgrid_item(item: &mut GridItem, axes: Size<bool>) {
         item.size.width = Dimension::AUTO;
         item.min_size.width = LengthPercentageAuto::AUTO;
         item.max_size.width = LengthPercentageAuto::AUTO;
+        item.min_size_keyword.width = Dimension::AUTO;
+        item.max_size_keyword.width = Dimension::AUTO;
         item.justify_self = AlignSelf::STRETCH;
         for margin in [&mut item.margin.left, &mut item.margin.right] {
             if margin.is_auto() {
@@ -297,6 +299,8 @@ pub(super) fn stretch_subgrid_item(item: &mut GridItem, axes: Size<bool>) {
         item.size.height = Dimension::AUTO;
         item.min_size.height = LengthPercentageAuto::AUTO;
         item.max_size.height = LengthPercentageAuto::AUTO;
+        item.min_size_keyword.height = Dimension::AUTO;
+        item.max_size_keyword.height = Dimension::AUTO;
         item.align_self = AlignSelf::STRETCH;
         for margin in [&mut item.margin.top, &mut item.margin.bottom] {
             if margin.is_auto() {
@@ -819,6 +823,8 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
             }
             spacer.min_size = Size { width: LengthPercentageAuto::AUTO, height: LengthPercentageAuto::AUTO };
             spacer.max_size = Size { width: LengthPercentageAuto::AUTO, height: LengthPercentageAuto::AUTO };
+            spacer.min_size_keyword = Size { width: Dimension::AUTO, height: Dimension::AUTO };
+            spacer.max_size_keyword = Size { width: Dimension::AUTO, height: Dimension::AUTO };
             spacer.padding = Rect::zero();
             spacer.border = Rect::zero();
             spacer.margin = Rect::zero();

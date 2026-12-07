@@ -4506,7 +4506,7 @@ impl<'a> Writer<'a> {
                     ResolvedTransform::Flat(transform) => {
                         // (Already about the origin: the attribute's transform goes first.)
                         let origin = Affine::translate((ox, oy));
-                        let attr = attr_transform.filter(|_| !author.contains(&LonghandId::Transform));
+                        let attr = attr_transform.filter(|_| !author.contains(&LonghandId::Transform) && box_styles.transform.0.is_empty());
                         let transform = transform.unwrap_or(Affine::IDENTITY) * attr.map_or(Affine::IDENTITY, |attr| origin * attr * origin.inverse());
                         return self.push_matrix_rewrite(attribute_name, transform, rewrites);
                     }
@@ -4518,7 +4518,7 @@ impl<'a> Writer<'a> {
         let matrix = match resolved {
             ResolvedTransform::Flat(transform) => {
                 let mut transform = transform.unwrap_or(Affine::IDENTITY);
-                if !author.contains(&LonghandId::Transform) {
+                if !author.contains(&LonghandId::Transform) && box_styles.transform.0.is_empty() {
                     if let Some(attr) = attr_transform {
                         transform *= attr;
                     }
@@ -4532,7 +4532,7 @@ impl<'a> Writer<'a> {
             ResolvedTransform::Spatial(m) => {
                 // The attribute's transform first, as above, when CSS sets no `transform`.
                 let attr = match attr_transform {
-                    Some(attr) if !author.contains(&LonghandId::Transform) => {
+                    Some(attr) if !author.contains(&LonghandId::Transform) && box_styles.transform.0.is_empty() => {
                         let [a, b, c, d, e, f] = attr.as_coeffs();
                         euclid::default::Transform3D::new_2d(a, b, c, d, e, f)
                     }

@@ -851,12 +851,13 @@ pub fn compute_block_layout(
     } else {
         Size::NONE
     };
+    let is_compressible_replaced = style.is_compressible_replaced();
     let width_min_is_content = sizes.width_from_ratio
         && inputs.sizing_mode == SizingMode::InherentSize
         && known_dimensions.width.is_none()
         && !overflow.x.is_scroll_container()
         && style.min_size().width.is_auto()
-        && !style.is_compressible_replaced();
+        && !is_compressible_replaced;
 
     drop(style);
 
@@ -890,6 +891,7 @@ pub fn compute_block_layout(
         && min_max_definite_size.width.is_none()
         && inputs.sizing_mode == SizingMode::InherentSize
         && !overflow.x.is_scroll_container()
+        && !is_compressible_replaced
         && child_style.min_size().width.is_auto()
         && child_style.min_size_keyword().width.is_auto();
     drop(child_style);
@@ -1201,7 +1203,8 @@ fn compute_inner(
     let min_width_is_content = width_from_ratio
         && !overflow.x.is_scroll_container()
         && inputs.sizing_mode == SizingMode::InherentSize
-        && style.min_size().width.is_auto();
+        && style.min_size().width.is_auto()
+        && !style.is_compressible_replaced();
     drop(style);
     let min_width_is_content =
         min_width_is_content && tree.get_block_child_style(node_id).min_size_keyword().width.is_auto();

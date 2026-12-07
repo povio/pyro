@@ -365,28 +365,11 @@ impl LayoutPassState<'_> {
                     .filter(|_| cb_limit.is_none() && !(placed_by_block_container && self.containing_block_size_contained_auto(node_id, parent_wm)));
                 let available = match (inputs.available_space.width, cb_block_definite) {
                     (AvailableSpace::Definite(size), _) => size,
-                    (AvailableSpace::MinContent, _)
-                        if !placed_by_block_container
-                            && (inputs.axis != taffy::RequestedAxis::Vertical
-                                || self.grid_parent_definite_block_size(node_id).is_none())
-                            && (inputs.run_mode == RunMode::PerformLayout
-                                || (cb_block_definite.is_none()
-                                    && cb_limit.is_none()
-                                    && scroller_limit.is_none())) =>
-                    {
-                        0.0
-                    }
                     (_, Some(size)) => scroller_limit.map_or(size, |limit| limit.min(size)),
                     _ => cb_limit
                         .or(scroller_limit)
                         .map_or_else(
-                            || {
-                                if inputs.axis != taffy::RequestedAxis::Vertical {
-                                    self.grid_parent_definite_block_size(node_id).unwrap_or(icb_inline)
-                                } else {
-                                    icb_inline
-                                }
-                            },
+                            || self.grid_parent_definite_block_size(node_id).unwrap_or(icb_inline),
                             |limit| limit.min(icb_inline),
                         ),
                 };

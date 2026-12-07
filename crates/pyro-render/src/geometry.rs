@@ -2832,7 +2832,7 @@ fn find_inline_roots(doc: &BaseDocument, id: NodeId) -> Option<(Vec<NodeId>, boo
                 cur = n.layout_parent.get().or(n.parent);
                 continue;
             }
-            return Some((vec![r], false));
+            return Some((vec![r], n.is_anonymous()));
         }
         let mut out = Vec::new();
         collect_anon_inline_roots(doc, r, &targets, &mut out);

@@ -32,6 +32,11 @@ pub fn parse_srcset(input: &str, source_width: f64) -> Vec<Candidate> {
     resolve_candidates(parse_srcset_raw(input), ParsedSourceSize::Width(source_width), None)
 }
 
+/// Parses `srcset` and resolves width/height candidates against 1D or 2D `sizes` for `viewport`.
+pub fn parse_srcset_with_sizes(input: &str, sizes: Option<&str>, viewport: &Viewport) -> Vec<Candidate> {
+    resolve_candidates(parse_srcset_raw(input), parse_source_size(sizes, viewport), None)
+}
+
 fn parse_srcset_raw(input: &str) -> Vec<ParsedCandidate> {
     let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r');
     let chars: Vec<char> = input.chars().collect();

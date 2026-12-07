@@ -1583,7 +1583,7 @@ impl Node {
                 stylo_taffy::convert::button_input_display(display)
             } else if self
                 .element_data()
-                .is_some_and(crate::layout::replaced::is_inline_box)
+                .is_some_and(crate::layout::replaced::is_replaced_for_display_fixup)
                 && (matches!(
                     display.outside(),
                     DisplayOutside::InternalTable | DisplayOutside::TableCaption

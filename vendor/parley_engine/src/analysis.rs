@@ -911,22 +911,7 @@ pub(crate) fn analyze_text(
                                 | '〚'
                         )
                     });
-                let cjk_suppress_pr = (matches!(lb_config.line_break, LineBreak::Normal | LineBreak::Strict)
-                    && lb_config.word_break != WordBreak::BreakAll
-                    && (is_ja_zh_language(lb_config) || SegmenterKey::is_ja_zh(lb_config)))
-                    && matches!(
-                    ch,
-                    '\u{00A4}'
-                        | '\u{00B1}'
-                        | '\u{20AC}'
-                        | '\u{2116}'
-                        | '\u{FE69}'
-                        | '\u{FF04}'
-                        | '\u{FFE1}'
-                        | '\u{FFE5}'
-                        | '\u{FFE6}'
-                ) && prev_char.is_some_and(|p| !p.is_whitespace() && p != '\u{200B}');
-                (is_icu_line && !cjk_suppress_pr && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
+                (is_icu_line && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
                     // (Nor before a word joiner or zero width space, which UAX #14 LB7 and LB11
                     // keep: `a &#x2060;b`.)
                     || loose_inseparable
@@ -951,17 +936,6 @@ pub(crate) fn analyze_text(
                     })
                 {
                     opportunity = true;
-                } else if matches!(lb_config.line_break, LineBreak::Normal | LineBreak::Strict)
-                    && SegmenterKey::is_ja_zh(lb_config)
-                    && matches!(
-                        ch,
-                        '\u{00B1}' | '\u{20AC}' | '\u{2116}' | '\u{FE69}' | '\u{FF04}' | '\u{FFE1}' | '\u{FFE5}' | '\u{FFE6}'
-                    )
-                    && prev_char.is_some_and(|p| !p.is_whitespace() && p != '\u{200B}')
-                {
-                    // CSS Text 3 § 5.3: for Japanese and Chinese under `normal` and `strict`,
-                    // forbid breaks before prefix characters (`PR`) with East Asian Width A/F/W.
-                    opportunity = false;
                 }
             }
             if let (Some(prev), Some(lb_override)) = (prev_char, options.line_break_override) {

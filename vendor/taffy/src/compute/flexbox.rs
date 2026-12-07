@@ -1759,7 +1759,13 @@ fn determine_flex_base_size(
             let child_available_space = Size::MAX_CONTENT
                 .with_main(
                     dir,
-                    table_fit_width.or(keyword_main_available_space).unwrap_or(AvailableSpace::MaxContent),
+                    table_fit_width.or(keyword_main_available_space).unwrap_or(
+                        if available_space.main(dir) == AvailableSpace::MinContent {
+                            AvailableSpace::MinContent
+                        } else {
+                            AvailableSpace::MaxContent
+                        },
+                    ),
                 )
                 .with_cross(dir, cross_axis_available_space);
 
@@ -2310,7 +2316,7 @@ fn determine_container_main_size(
                             constants,
                             main_content_box_inset,
                         );
-                        f32_max(min_content_size, main_axis_available_space + main_content_box_inset)
+                        f32_max(f32_max(size, min_content_size), main_axis_available_space + main_content_box_inset)
                     } else {
                         f32_max(size, main_axis_available_space)
                     }
@@ -2348,7 +2354,9 @@ fn determine_container_main_size(
                             .iter()
                             .map(|child| {
                                 let padding_border_sum = (child.padding + child.border).main_axis_sum(constants.dir);
-                                (child.flex_basis.maybe_max(child.min_size.main(constants.dir))
+                                (child.flex_basis
+                                    .maybe_min(child.max_size.main(constants.dir))
+                                    .max(child.resolved_minimum_main_size)
                                     + child.margin.main_axis_sum(constants.dir))
                                 .max(padding_border_sum)
                             })
@@ -2417,8 +2425,10 @@ fn compute_row_min_content_main_size(
                     );
                     child.size.main(dir).map_or(m, |p| p.max(m))
                 };
-                let flex_basis_min = if child.flex_shrink == 0.0 { Some(child.flex_basis) } else { None };
-                let flex_basis_max = if child.flex_grow == 0.0 { Some(child.flex_basis) } else { None };
+                let flex_basis_min =
+                    if child.flex_shrink == 0.0 && child.flex_basis_is_definite { Some(child.flex_basis) } else { None };
+                let flex_basis_max =
+                    if child.flex_grow == 0.0 && child.flex_basis_is_definite { Some(child.flex_basis) } else { None };
                 let min_bound = child
                     .min_size
                     .main(dir)
@@ -2479,7 +2489,10 @@ fn compute_intrinsic_main_size(
                         // indefinite basis (its content size) keeps the clamp, which holds its contribution to that
                         // content size (a vertical flex container's image: WPT css-flexbox
                         // `flexbox-vert-lr-with-img`).
-                        let clamping_basis = if constants.is_row && item.flex_basis_is_definite {
+                        let clamping_basis = if constants.is_row
+                            && (item.flex_basis_is_definite
+                                || available_space.main(dir) == AvailableSpace::MinContent)
+                        {
                             None
                         } else if constants.is_row {
                             Some(item.flex_basis).maybe_max(style_preferred)
@@ -2691,7 +2704,7 @@ fn compute_intrinsic_main_size(
                                 if line_flex_fraction > 0.0 {
                                     item.flex_basis + item.flex_grow * line_flex_fraction * grow_scale
                                 } else if item.content_flex_fraction <= 0.0
-                                    && item.flex_shrink > 0.0
+                                    && (item.flex_shrink > 0.0 || !item.flex_basis_is_definite)
                                     && item.content_contribution < item.flex_basis
                                 {
                                     item.content_contribution

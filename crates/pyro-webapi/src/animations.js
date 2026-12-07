@@ -2556,7 +2556,7 @@
           const sampled = native.computedList(target, prop);
           let committed;
           if (prop === 'transform') {
-            if (sampled !== null && sampled !== 'none' && !sampled.includes('%')) {
+            if (sampled !== null && sampled !== 'none') {
               committed = sampled;
             } else {
               committed = apply(computedGetPropertyValue, cs, ['transform']) || 'none';
