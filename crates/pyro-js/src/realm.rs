@@ -2199,6 +2199,13 @@ impl<'s> Scope<'s> {
         Ok(obj)
     }
 
+    /// Defines the own `length` property on a closure created with [`Self::function`].
+    pub fn set_function_length(&self, f: Object<'_>, len: u32) -> JsResult<()> {
+        let len_val = self.number(f64::from(len));
+        let _ = self.realm.cached_helper(self, "setLength")?.call(None, &[f.value(), len_val])?;
+        Ok(())
+    }
+
     /// The realm's own `Function.prototype` (%Function.prototype%), kept
     /// from realm creation until disposal: what native functions get,
     /// whatever page script did to the global `Function` since. A disposed

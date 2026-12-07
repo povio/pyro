@@ -1140,9 +1140,20 @@ pub(crate) fn send_pings(
 }
 
 pub(crate) fn install(s: &Scope<'_>) -> JsResult<()> {
-    let function = s.function("fetch", |s, _this, args| fetch_call(s, &args, None, None))?;
+    let function = s.function("fetch", |s, this, args| {
+        if !this.is_undefined() && !this.is_null() && !this.strict_equals(s.global().value()) {
+            let deferred = s.deferred()?;
+            let promise = deferred.promise.get(s);
+            deferred.reject(
+                s,
+                JsError::Type("Failed to execute 'fetch' on 'Window': Illegal invocation.".into()).to_value(s),
+            )?;
+            return Ok(promise);
+        }
+        fetch_call(s, &args, None, None)
+    })?;
     // WebIDL `fetch(input, optional init)`: length 1.
-    function.set_atom("length", s.number(1.0))?;
+    s.set_function_length(function, 1)?;
     s.global().set_atom("fetch", function.value())
 }
 

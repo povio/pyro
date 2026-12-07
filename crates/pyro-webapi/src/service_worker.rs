@@ -1930,7 +1930,7 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
                 let newest = registration.newest().and_then(|v| pyro_net::Url::parse(&v.script_url).ok());
                 if let (Some(page), Some(url)) = (page, newest) {
                     registration.last_worker_update.set(Some(std::time::Instant::now()));
-                    update(&page, &registration, url, Settle { page: Weak::new(), id: 0, realm: None });
+                    update(&page, &registration, url, Settle { page: Weak::new(), id: 0, realm: None }, false);
                 }
             }
             Ok(String::new())
@@ -2258,7 +2258,7 @@ fn end_update(registration: &Rc<Registration>) {
             registration.set_pending_update_via_cache(update_via_cache);
         }
         registration.module.set(module);
-        update(&page, registration, url, settle);
+        update(&page, registration, url, settle, true);
         if registration.updating.get() {
             return;
         }
@@ -2563,13 +2563,19 @@ fn register(
         }
     };
     registration.module.set(module);
-    update(page, &registration, script_url, settle);
+    update(page, &registration, script_url, settle, true);
     Ok(())
 }
 
 /// The Update algorithm: fetches the script on `page`'s network and, when it
 /// is new, starts a version and installs it.
-fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_net::Url, settle: Settle) {
+fn update(
+    page: &Rc<PageDom>,
+    registration: &Rc<Registration>,
+    script_url: pyro_net::Url,
+    settle: Settle,
+    from_register: bool,
+) {
     let Some(net) = page.net.borrow().clone() else {
         settle.done(reply_error("InvalidStateError", "The page has no network."));
         end_update(registration);
@@ -2622,7 +2628,7 @@ fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_
     let finish: Finisher = Rc::new(RefCell::new(Some(Box::new(move |result| {
         let Some(registration) = registration_weak.upgrade() else { return };
         match page_weak.upgrade().filter(|p| !p.is_disposed()) {
-            Some(page) => fetched_script(&page, &registration, script_url, result, settle),
+            Some(page) => fetched_script(&page, &registration, script_url, result, settle, from_register),
             // The page that started the job is gone: the job ends, and the next one runs.
             None => end_update(&registration),
         }
@@ -2742,6 +2748,7 @@ fn fetched_script(
     script_url: pyro_net::Url,
     result: Result<(pyro_net::ResponseHead, Bytes), String>,
     settle: Settle,
+    from_register: bool,
 ) {
     let prefix =
         format!("Failed to register a ServiceWorker for scope ('{}') with script ('{script_url}')", registration.scope);
@@ -2752,10 +2759,10 @@ fn fetched_script(
     };
     let (head, body) = match result {
         Ok(found) => found,
-        // Fetch with the redirect mode "error": no service worker script comes from a redirect.
+        // Fetch with the redirect mode "error": `register()` rejects redirects with SecurityError, while `update()` rejects with TypeError.
         Err(error) if error == "redirected" => {
             return fail(reply_error(
-                "SecurityError",
+                if from_register { "SecurityError" } else { "TypeError" },
                 &format!("{prefix}: The script resource is behind a redirect, which is disallowed."),
             ))
         }
@@ -2862,7 +2869,7 @@ fn run_soft_update(version_id: u64) {
     let Some(page) = soft_update_page(&registration) else { return };
     let Some(newest) = registration.newest() else { return };
     let Ok(script_url) = pyro_net::Url::parse(&newest.script_url) else { return };
-    update(&page, &registration, script_url, Settle { page: Weak::new(), id: 0, realm: None });
+    update(&page, &registration, script_url, Settle { page: Weak::new(), id: 0, realm: None }, false);
 }
 
 fn trigger_soft_update(version_id: u64) {
@@ -3411,7 +3418,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
                 match registration.newest() {
                     Some(newest) if !registration.updating.get() => {
                         if let Ok(url) = pyro_net::Url::parse(&newest.script_url) {
-                            update(&page_cb, &registration, url, settle);
+                            update(&page_cb, &registration, url, settle, false);
                         }
                     }
                     _ => settle.registration(&registration),
@@ -3430,7 +3437,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         match registration.newest() {
             Some(newest) if !registration.updating.get() => {
                 let url = pyro_net::Url::parse(&newest.script_url).map_err(|_| unavailable())?;
-                update(&page, &registration, url, settle);
+                update(&page, &registration, url, settle, false);
             }
             _ => settle.registration(&registration),
         }

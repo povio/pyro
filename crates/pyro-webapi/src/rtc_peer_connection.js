@@ -547,6 +547,14 @@
     return i;
   };
   idl(RTCIceCandidate, 'RTCIceCandidate');
+  const makePrflxCandidate = (mid, mlineIdx, ufrag, port) => {
+    const c = new RTCIceCandidate({ candidate: '', sdpMid: mid, sdpMLineIndex: mlineIdx, usernameFragment: ufrag });
+    candInfo.get(c).p = {
+      foundation: '1', component: 'rtp', protocol: 'udp', priority: 2122260223,
+      address: null, port, type: 'prflx', relatedAddress: null, relatedPort: null, tcpType: null, ufrag,
+    };
+    return c;
+  };
 
   // ---- Codec and header extension capabilities (what Chrome's WebRTC lists, by name and clock rate) ----
   const C = (mimeType, clockRate, channels, sdpFmtpLine) => {
@@ -2102,12 +2110,24 @@
     const remote = P.pendingRemote || P.currentRemote;
     const plan = [];
     const sections = [];
+    const offerGroup = remote.parsed.session.groups.find((g) => g[0] === 'BUNDLE');
+    const allowedBundle = offerGroup ? new Set(offerGroup.slice(1)) : null;
+    let maxBundleFirstTaken = false;
+    const maxBundleRejects = (rejected, mid) => {
+      if (rejected || P.config.bundlePolicy !== 'max-bundle') return false;
+      if (allowedBundle) return !allowedBundle.has(mid);
+      if (maxBundleFirstTaken) return true;
+      maxBundleFirstTaken = true;
+      return false;
+    };
     remote.parsed.sections.forEach((r, i) => {
       const lay = P.mlines[i];
       const mid = lay.mid;
       const rejectedRemote = r.port === 0;
       if (lay.data) {
-        const e = { mid, T: null, data: true, rejected: rejectedRemote || (r.proto.indexOf('SCTP') < 0), direction: null };
+        const rej = rejectedRemote || (r.proto.indexOf('SCTP') < 0);
+        const byPolicy = !rej && maxBundleRejects(rej, mid);
+        const e = { mid, T: null, data: true, rejected: rej || byPolicy, rejectedByPolicy: byPolicy, direction: null };
         const rs = r.setup || remote.parsed.session.setup || 'actpass';
         const setup = rs === 'active' ? 'passive' : 'active';
         plan.push(e);
@@ -2157,6 +2177,11 @@
       }
       e.codecs = codecs;
       if (!e.rejected && !codecs.some((c) => !['rtx', 'red', 'ulpfec', 'cn', 'telephone-event'].includes(c.name.toLowerCase()))) e.rejected = true;
+      if (maxBundleRejects(e.rejected, mid)) {
+        e.rejected = true;
+        e.rejectedByPolicy = true;
+        e.direction = 'inactive';
+      }
       e.exts = [];
       const prefs = headerExtPrefs(T);
       for (const x of r.extmaps) {
@@ -2168,7 +2193,6 @@
       sections.push(writeSection(P, e, r, rs === 'active' ? 'passive' : 'active'));
     });
     const bundle = plan.filter((e) => !e.rejected).map((e) => e.mid);
-    const offerGroup = remote.parsed.session.groups.find((g) => g[0] === 'BUNDLE');
     const inBundle = new Set(bundle);
     const groupMids = offerGroup ? offerGroup.slice(1).filter((m) => inBundle.has(m)) : [];
     return { plan, sdp: writeSdp(P, plan, sections, groupMids) };
@@ -2686,10 +2710,10 @@
     return d ? d.parsed.sections.map((s) => s.mid).filter((m) => m !== null) : [];
   };
   const recyclable = (P, i) => {
-    // A rejected section may be reused once it is rejected in both the local and remote description.
+    // RFC 9429 5.2.2: a rejected section may be reused if rejected in the current local OR current remote description.
     const cl = P.currentLocal && P.currentLocal.plan[i];
     const rem = P.currentRemote && P.currentRemote.parsed.sections[i];
-    return !!(cl && cl.rejected && rem && rem.port === 0 && !P.pendingLocal && !P.pendingRemote);
+    return !!(((cl && cl.rejected) || (rem && rem.port === 0)) && !P.pendingLocal && !P.pendingRemote);
   };
 
   // ---- Stopping, transports, rollback ---------------------------------------------------------
@@ -2708,11 +2732,11 @@
     T.currentCodecs = [];
     T.currentExts = [];
     T.dtls = null;
-    endReceiverTrack(T);
+    deferCommit(T.P, () => endReceiverTrack(T));
   };
   const removeStopped = (P) => {
-    for (const T of P.transceivers) if (T.stopped && !T.rejectedByRemote) T.mid = null;
-    P.transceivers = P.transceivers.filter((T) => !T.stopped || T.rejectedByRemote);
+    for (const T of P.transceivers) if (T.stopped && !T.rejectedByRemote && !T.rejectedByPolicy) T.mid = null;
+    P.transceivers = P.transceivers.filter((T) => !T.stopped || T.rejectedByRemote || T.rejectedByPolicy);
   };
   const transportFor = (P, mid) => {
     let t = P.transports.get(mid);
@@ -3435,10 +3459,7 @@
                 sdpMid: mid, sdpMLineIndex: 0, usernameFragment: Qpre.ufrag,
               });
               if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
-              const rCand = new RTCIceCandidate({
-                candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${P.port} typ prflx raddr 0.0.0.0 rport 0 generation 0`,
-                sdpMid: mid, sdpMLineIndex: 0,
-              });
+              const rCand = makePrflxCandidate(mid, 0, P.ufrag, P.port);
               ice.selectedPair = { local: lCand, remote: rCand };
             }
             if (P.iceConnectionState === 'new') {
@@ -3511,10 +3532,12 @@
         });
         if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
         const rType = A.remoteCandidates.length > 0 ? 'host' : 'prflx';
-        const rCand = ice.remoteCandidates[0] || new RTCIceCandidate({
-          candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ ${rType}${rType === 'prflx' ? ' raddr 0.0.0.0 rport 0' : ''} generation 0 ufrag ${B.ufrag}`,
-          sdpMid: mid, sdpMLineIndex: 0, usernameFragment: B.ufrag,
-        });
+        const rCand = ice.remoteCandidates[0] || (rType === 'prflx'
+          ? makePrflxCandidate(mid, 0, B.ufrag, B.port)
+          : new RTCIceCandidate({
+            candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ host generation 0 ufrag ${B.ufrag}`,
+            sdpMid: mid, sdpMLineIndex: 0, usernameFragment: B.ufrag,
+          }));
         if (!ice.remoteCandidates.length) ice.remoteCandidates.push(rCand);
         ice.selectedPair = { local: lCand, remote: rCand };
         ice.pairChanges++;
@@ -3607,6 +3630,12 @@
       setGathering(P, 'gathering');
       task(() => {
         if (P.closed || gen !== P.gatherGen) return;
+        const gatheredMids = [];
+        let firstLive = null;
+        for (let i = 0; i < P.mlines.length; i++) {
+          const e = P.mlines[i];
+          if (!e.rejected && e.mid && !firstLive) firstLive = { mid: e.mid, idx: i };
+        }
         if (P.config.iceTransportPolicy !== 'relay') {
           const emittedMids = new Set();
           const emittedIce = new Set();
@@ -3617,6 +3646,7 @@
             if (t && emittedIce.has(t.ice)) continue;
             emittedMids.add(e.mid);
             if (t) emittedIce.add(t.ice);
+            gatheredMids.push({ mid: e.mid, idx: i });
             const candStr = `candidate:1 1 udp 2122260223 127.0.0.1 ${P.port} typ host generation 0 ufrag ${P.ufrag} network-cost 999`;
             const candObj = new RTCIceCandidate({ candidate: candStr, sdpMid: e.mid, sdpMLineIndex: i, usernameFragment: P.ufrag });
             P.localCandidates.push(candObj);
@@ -3626,11 +3656,19 @@
             fire(P.obj, new RTCPeerConnectionIceEvent('icecandidate', { candidate: candObj }));
           }
         }
+        const emptyTargets = gatheredMids.length ? gatheredMids : firstLive ? [firstLive] : [];
         task(() => {
           if (P.closed || gen !== P.gatherGen) return;
-          fire(P.obj, new RTCPeerConnectionIceEvent('icecandidate', { candidate: null }));
-          setGathering(P, 'complete');
-          tryConnect(P);
+          for (const m of emptyTargets) {
+            const emptyCand = new RTCIceCandidate({ candidate: '', sdpMid: m.mid, sdpMLineIndex: m.idx, usernameFragment: P.ufrag });
+            fire(P.obj, new RTCPeerConnectionIceEvent('icecandidate', { candidate: emptyCand }));
+          }
+          task(() => {
+            if (P.closed || gen !== P.gatherGen) return;
+            setGathering(P, 'complete');
+            fire(P.obj, new RTCPeerConnectionIceEvent('icecandidate', { candidate: null }));
+            tryConnect(P);
+          });
         });
       });
     }));
@@ -3890,7 +3928,11 @@
       for (const e of plan) {
         if (!e.T) continue;
         const T = e.T;
-        if (e.rejected) { stopTransceiver(T); continue; }
+        if (e.rejected) {
+          if (e.rejectedByPolicy) T.rejectedByPolicy = true;
+          stopTransceiver(T);
+          continue;
+        }
         T.currentDirection = e.direction;
         if (sendOf(e.direction)) T.currentDirectionWasSending = true;
         const rs = remote && remote.parsed.sections.find((x) => x.mid === T.mid);
@@ -4036,7 +4078,9 @@
         const e = local.plan[i];
         if (s.mid !== null && s.mid !== e.mid) throw dom('Failed to set remote answer sdp: The answer mid does not match the offer.', 'InvalidAccessError');
         const isData = s.media === 'application';
-        if (isData !== !!e.data || (!isData && !e.rejected && e.T && s.media !== e.T.kind)) throw dom('Failed to set remote answer sdp: The answer media type does not match the offer.', 'InvalidAccessError');
+        if (isData !== !!e.data || (!isData && !e.rejected && e.T && s.media !== e.T.kind) || (e.rejected && e.info && s.media !== e.info.media)) {
+          throw dom('Failed to set remote answer sdp: The answer media type does not match the offer.', 'InvalidAccessError');
+        }
         if (s.mid === null) s.mid = e.mid;
         if (!e.rejected && !e.data && s.port !== 0) {
           const od = e.direction;
