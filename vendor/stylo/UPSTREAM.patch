@@ -20149,6 +20149,11 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
          generic_font_family!(MATH, Math);
          #[cfg(feature = "gecko")]
          generic_font_family!(MOZ_EMOJI, MozEmoji);
+         generic_font_family!(SYSTEM_UI, SystemUi);
++        generic_font_family!(UI_SERIF, UiSerif);
++        generic_font_family!(UI_SANS_SERIF, UiSansSerif);
++        generic_font_family!(UI_MONOSPACE, UiMonospace);
++        generic_font_family!(UI_ROUNDED, UiRounded);
 @@ -467,7 +470,6 @@
              GenericFontFamily::Monospace => &*MONOSPACE,
              GenericFontFamily::Cursive => &*CURSIVE,
@@ -20157,6 +20162,11 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
              GenericFontFamily::Math => &*MATH,
              #[cfg(feature = "gecko")]
              GenericFontFamily::MozEmoji => &*MOZ_EMOJI,
++            GenericFontFamily::SystemUi => &*SYSTEM_UI,
++            GenericFontFamily::UiSerif => &*UI_SERIF,
++            GenericFontFamily::UiSansSerif => &*UI_SANS_SERIF,
++            GenericFontFamily::UiMonospace => &*UI_MONOSPACE,
++            GenericFontFamily::UiRounded => &*UI_ROUNDED,
 @@ -678,7 +680,7 @@
      Monospace,
      Cursive,
@@ -20166,12 +20176,24 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
      Math,
      #[parse(condition = "system_ui_enabled")]
      SystemUi,
-@@ -694,9 +696,9 @@
++    UiSerif,
++    UiSansSerif,
++    UiMonospace,
++    UiRounded,
+@@ -694,9 +696,17 @@
      /// the user. See bug 789788 and bug 1730098.
      pub(crate) fn valid_for_user_font_prioritization(self) -> bool {
          match self {
 -            Self::None | Self::Cursive | Self::Fantasy | Self::SystemUi => false,
-+            Self::None | Self::Cursive | Self::Fantasy | Self::SystemUi | Self::Math => false,
++            Self::None
++            | Self::Cursive
++            | Self::Fantasy
++            | Self::SystemUi
++            | Self::UiSerif
++            | Self::UiSansSerif
++            | Self::UiMonospace
++            | Self::UiRounded
++            | Self::Math => false,
              #[cfg(feature = "gecko")]
 -            Self::Math | Self::MozEmoji => false,
 +            Self::MozEmoji => false,

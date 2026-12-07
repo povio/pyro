@@ -459,6 +459,10 @@ impl FontFamily {
         #[cfg(feature = "gecko")]
         generic_font_family!(MOZ_EMOJI, MozEmoji);
         generic_font_family!(SYSTEM_UI, SystemUi);
+        generic_font_family!(UI_SERIF, UiSerif);
+        generic_font_family!(UI_SANS_SERIF, UiSansSerif);
+        generic_font_family!(UI_MONOSPACE, UiMonospace);
+        generic_font_family!(UI_ROUNDED, UiRounded);
 
         let family = match generic {
             GenericFontFamily::None => {
@@ -474,6 +478,10 @@ impl FontFamily {
             #[cfg(feature = "gecko")]
             GenericFontFamily::MozEmoji => &*MOZ_EMOJI,
             GenericFontFamily::SystemUi => &*SYSTEM_UI,
+            GenericFontFamily::UiSerif => &*UI_SERIF,
+            GenericFontFamily::UiSansSerif => &*UI_SANS_SERIF,
+            GenericFontFamily::UiMonospace => &*UI_MONOSPACE,
+            GenericFontFamily::UiRounded => &*UI_ROUNDED,
         };
         debug_assert_eq!(
             *family.families.iter().next().unwrap(),
@@ -684,6 +692,10 @@ pub enum GenericFontFamily {
     Math,
     #[parse(condition = "system_ui_enabled")]
     SystemUi,
+    UiSerif,
+    UiSansSerif,
+    UiMonospace,
+    UiRounded,
     /// An internal value for emoji font selection.
     #[css(skip)]
     #[cfg(feature = "gecko")]
@@ -696,7 +708,15 @@ impl GenericFontFamily {
     /// the user. See bug 789788 and bug 1730098.
     pub(crate) fn valid_for_user_font_prioritization(self) -> bool {
         match self {
-            Self::None | Self::Cursive | Self::Fantasy | Self::SystemUi | Self::Math => false,
+            Self::None
+            | Self::Cursive
+            | Self::Fantasy
+            | Self::SystemUi
+            | Self::UiSerif
+            | Self::UiSansSerif
+            | Self::UiMonospace
+            | Self::UiRounded
+            | Self::Math => false,
             #[cfg(feature = "gecko")]
             Self::MozEmoji => false,
             Self::Serif | Self::SansSerif | Self::Monospace => true,
