@@ -3419,8 +3419,11 @@
           fire(P.sctp, new EventC('statechange'));
           openDataChannels(P);
         }
-        syncMediaTracks(P);
-        syncMediaTracks(P.peer);
+        task(() => {
+          if (P.closed) return;
+          syncMediaTracks(P);
+          if (P.peer && !P.peer.closed) syncMediaTracks(P.peer);
+        });
         return;
       }
     }
