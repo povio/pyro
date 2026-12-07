@@ -458,10 +458,14 @@ impl JsClass for Window {
         def.getter("navigation", |s, w| crate::nav::navigation_module(s, &w.nav)?.get("navigation"));
         macro_rules! navigation_interfaces {
             ($($name:literal),*) => {$(
-                def.accessor(
+                def.global_value_accessor(
                     $name,
-                    |s, w| crate::nav::navigation_module(s, &w.nav)?.get($name),
-                    |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, $name, v),
+                    |s, w| {
+                        let value = crate::nav::navigation_module(s, &w.nav)?.get($name)?;
+                        pyro_webapi::window::replace_window_interface(s, &w.target.page, $name, value)?;
+                        Ok(value)
+                    },
+                    |s, w, v| pyro_webapi::window::replace_window_interface(s, &w.target.page, $name, v),
                 );
             )*};
         }

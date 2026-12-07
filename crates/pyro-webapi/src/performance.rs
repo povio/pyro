@@ -264,16 +264,20 @@ pub fn navigation_fields(n: &NavigationValues) -> [(&'static str, f64); 10] {
 
 pub struct PerformanceEntry;
 
+fn define_entry_core_getters<C: JsClass<Data = PerformanceEntryData>>(def: &mut ClassDef<C>) {
+    def.getter("name", |s, e| Ok(s.string(&e.name)));
+    def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
+    def.getter("startTime", |s, e| Ok(s.number(e.start)));
+    def.getter("duration", |s, e| Ok(s.number(e.duration)));
+}
+
 impl JsClass for PerformanceEntry {
     const NAME: &'static str = "PerformanceEntry";
     type Data = PerformanceEntryData;
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("name", |s, e| Ok(s.string(&e.name)));
-        def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
-        def.getter("startTime", |s, e| Ok(s.number(e.start)));
-        def.getter("duration", |s, e| Ok(s.number(e.duration)));
+        define_entry_core_getters(def);
         def.getter("navigationId", |s, e| Ok(s.number(e.navigation_id as f64)));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
@@ -290,7 +294,10 @@ impl JsClass for VisibilityStateEntry {
     type Data = PerformanceEntryData;
     type Parent = PerformanceEntry;
 
-    fn define(_def: &mut ClassDef<Self>) {}
+    fn define(def: &mut ClassDef<Self>) {
+        // HTML `VisibilityStateEntry` re-declares the core entry attributes on its interface.
+        define_entry_core_getters(def);
+    }
 }
 
 impl JsClass for PerformancePaintTiming {

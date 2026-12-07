@@ -2403,7 +2403,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         load(&page, n.id);
         Ok(s.undefined())
     });
-    def.method("play", 0, |s, n, _a| {
+    def.promise_method("play", 0, |s, n, _a| {
         let page = page_rc(n);
         flush(&page, &Rc::downgrade(&page));
         let rejected = |name: &'static str, message: &'static str| -> JsResult<Value<'_>> {
@@ -2430,6 +2430,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         internal_pause(&page, n.id);
         Ok(s.undefined())
     });
+    def.method("getStartDate", 0, |s, _n, _a| Ok(s.date(f64::NAN)?.value()));
     def.pure_method("canPlayType", 1, |s, _n, a| {
         a.require(1, "HTMLMediaElement.canPlayType")?;
         let ty = dom_string(a.get(0))?;

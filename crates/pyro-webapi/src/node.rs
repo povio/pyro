@@ -1286,6 +1286,12 @@ fn define_document_unforgeables<'s>(s: &Scope<'s>, page: &PageDom, wrapper: Obje
                 }
                 Ok(s.undefined())
             })?;
+            if let Some(define) = page.define_properties.borrow().get(&realm).and_then(|p| p.get(s).as_object()) {
+                let len_desc = s.object();
+                len_desc.set_atom("value", s.number(1.0))?;
+                len_desc.set_atom("configurable", s.boolean(true))?;
+                let _ = define.call(None, &[set.value(), s.string("length"), len_desc.value()]);
+            }
             let desc = s.object();
             desc.set_prototype(s.null());
             desc.set_atom("get", get.value())?;
@@ -2764,8 +2770,8 @@ impl JsClass for Document {
             s.global().get_atom("getSelection")?.as_object().map_or(Ok(s.null()), |f| f.call(None, &[]))
         });
         def.method("execCommand", 1, |s, n, a| {
-            editing_document_only(n, "execCommand")?;
             let command = arg_string(&a, 0, "Document.execCommand")?;
+            editing_document_only(n, "execCommand")?;
             // Trusted Types: the value of "insertHTML" is a TrustedHTML sink ("Document execCommand"); other commands take a plain string.
             let value = if command.eq_ignore_ascii_case("insertHTML") {
                 let html = if a.get(2).is_undefined() { s.string("") } else { a.get(2) };
@@ -2778,28 +2784,28 @@ impl JsClass for Document {
             Ok(s.boolean(crate::edit_commands::exec_command(n.page(), n.id, &command, &value)))
         });
         def.method("queryCommandSupported", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandSupported")?;
             let command = arg_string(&a, 0, "Document.queryCommandSupported")?;
+            editing_document_only(n, "queryCommandSupported")?;
             Ok(s.boolean(n.id == n.page().document() && crate::edit_commands::query_supported(&command)))
         });
         def.method("queryCommandEnabled", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandEnabled")?;
             let command = arg_string(&a, 0, "Document.queryCommandEnabled")?;
+            editing_document_only(n, "queryCommandEnabled")?;
             Ok(s.boolean(crate::edit_commands::query_enabled(n.page(), n.id, &command)))
         });
         def.method("queryCommandState", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandState")?;
             let command = arg_string(&a, 0, "Document.queryCommandState")?;
+            editing_document_only(n, "queryCommandState")?;
             Ok(s.boolean(crate::edit_commands::query_state(n.page(), n.id, &command)))
         });
         def.method("queryCommandIndeterm", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandIndeterm")?;
             let command = arg_string(&a, 0, "Document.queryCommandIndeterm")?;
+            editing_document_only(n, "queryCommandIndeterm")?;
             Ok(s.boolean(crate::edit_commands::query_indeterm(n.page(), &command)))
         });
         def.method("queryCommandValue", 1, |s, n, a| {
-            editing_document_only(n, "queryCommandValue")?;
             let command = arg_string(&a, 0, "Document.queryCommandValue")?;
+            editing_document_only(n, "queryCommandValue")?;
             Ok(s.string(&crate::edit_commands::query_value(n.page(), n.id, &command)))
         });
         def.method("caretRangeFromPoint", 0, crate::editing_globals::caret_range_from_point);

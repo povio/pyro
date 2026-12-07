@@ -34,13 +34,22 @@
     return n;
   }
   class TimeRanges {
-    constructor(token, list) {
+    constructor(...args) {
+      const [token, list] = args;
       if (token !== secret) throw illegal();
       ranges.set(this, list);
     }
     get length() { return rangesOf(this).length; }
-    start(i) { const r = rangesOf(this); return r[index(r, i, 'start')][0]; }
-    end(i) { const r = rangesOf(this); return r[index(r, i, 'end')][1]; }
+    start(i) {
+      const r = rangesOf(this);
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'start' on 'TimeRanges': 1 argument required, but only 0 present.");
+      return r[index(r, i, 'start')][0];
+    }
+    end(i) {
+      const r = rangesOf(this);
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'end' on 'TimeRanges': 1 argument required, but only 0 present.");
+      return r[index(r, i, 'end')][1];
+    }
   }
   webidl(TimeRanges, 'TimeRanges');
 
@@ -51,7 +60,8 @@
     return e;
   }
   class MediaError {
-    constructor(token, code, message) {
+    constructor(...args) {
+      const [token, code, message] = args;
       if (token !== secret) throw illegal();
       errors.set(this, { code, message });
     }

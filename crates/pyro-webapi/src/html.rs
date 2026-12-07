@@ -2318,7 +2318,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
         },
     );
     def.static_method("supports", 1, |s, a| {
-        let t = dom_string(a.get(0))?;
+        let t = arg_string(&a, 0, "HTMLScriptElement.supports")?;
         Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap" | "webbundle") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
     });
 });
@@ -2525,7 +2525,7 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
         drop(state);
         Ok(s.string(&live))
     });
-    def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
+    def.promise_method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
 });
 
 /// `currentSrc` of `<img>` elements with a relevant mutation whose microtask has not run yet.
@@ -2703,7 +2703,7 @@ fn define_validation<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.method("checkValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, false))));
     def.method("reportValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, true))));
     def.method("setCustomValidity", 1, |s, n, a| {
-        crate::validity::set_custom(n.page(), n.id, dom_string(a.get(0))?);
+        crate::validity::set_custom(n.page(), n.id, arg_string(&a, 0, "setCustomValidity")?);
         Ok(s.undefined())
     });
 }
@@ -2821,12 +2821,13 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         },
     );
     def.method("setSelectionRange", 2, |s, n, a| {
-        if !has_selection(n) {
-            return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
-        }
+        a.require(2, "setSelectionRange")?;
         let arg0 = to_u32(a.get(0))?;
         let arg1 = to_u32(a.get(1))?;
         let direction = if a.get(2).is_undefined() { None } else { selection_direction(&dom_string(a.get(2))?) };
+        if !has_selection(n) {
+            return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
+        }
         let before = selection_state(n);
         {
             let mut dom = n.page().dom.borrow_mut();
@@ -3186,6 +3187,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
         },
     );
     def.pure_method("item", 1, |s, n, a| {
+        a.require(1, "HTMLSelectElement.item")?;
         let i = to_u32(a.get(0))? as usize;
         let o = n.page().dom.borrow().select_options(n.id).js()?.get(i).copied();
         node_value(s, n.page(), o)
@@ -3200,7 +3202,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
         }
     });
     def.pure_method("namedItem", 1, |s, n, a| {
-        let name = dom_string(a.get(0))?;
+        let name = arg_string(&a, 0, "HTMLSelectElement.namedItem")?;
         // HTMLCollection's namedItem: the empty string names nothing.
         if name.is_empty() {
             return Ok(s.null());
@@ -3809,6 +3811,8 @@ simple_class!(HtmlTableColElement, "HTMLTableColElement", HtmlElement, |def| {
     define_cell_alignment(def);
     reflect_clamped_ulong!(def, "span", "span", 1, 1, 1000);
     reflect_str!(def, "width", "width");
+    def.method("start", 0, |s, _n, _a| Ok(s.undefined()));
+    def.method("stop", 0, |s, _n, _a| Ok(s.undefined()));
 });
 
 // ----- embedded / misc --------------------------------------------------------------
@@ -4091,6 +4095,8 @@ simple_class!(HtmlHrElement, "HTMLHRElement", HtmlElement, |def| {
     reflect_bool!(def, "noShade", "noshade");
     reflect_str!(def, "size", "size");
     reflect_str!(def, "width", "width");
+    def.method("start", 0, |s, _n, _a| Ok(s.undefined()));
+    def.method("stop", 0, |s, _n, _a| Ok(s.undefined()));
 });
 simple_class!(HtmlPreElement, "HTMLPreElement", HtmlElement, |def| {
     reflect_long!(def, "width", "width", 0);
@@ -4300,6 +4306,8 @@ simple_class!(HtmlMarqueeElement, "HTMLMarqueeElement", HtmlElement, |def| {
     reflect_bool!(def, "trueSpeed", "truespeed");
     reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_str!(def, "width", "width");
+    def.method("start", 0, |s, _n, _a| Ok(s.undefined()));
+    def.method("stop", 0, |s, _n, _a| Ok(s.undefined()));
 });
 simple_class!(HtmlFrameSetElement, "HTMLFrameSetElement", HtmlElement, |def| {
     crate::handlers::define_window_reflecting(def);
@@ -5061,7 +5069,7 @@ simple_class!(SvgImageElement, "SVGImageElement", SvgGraphicsElement, |def| {
     svg_href(def);
     reflect_cors!(def, "crossOrigin", "crossorigin");
     // As HTMLImageElement's, for the request of its href (SVG 2 / HTML image decode).
-    def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
+    def.promise_method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_327)?.value()));
     def.getter("width", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_330)?.value()));

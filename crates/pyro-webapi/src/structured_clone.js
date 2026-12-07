@@ -60,7 +60,7 @@
     // the buffer by up to 8 bytes and back (at its maximum, it counts as tracking).
     const abResize = AB.prototype.resize, typedByteLength = getter(typedProto, 'byteLength');
     function tracksLength(view, buffer, offset, viewBytes) {
-        if (!call(abResizable, buffer)) return false;
+        if (call(objectTag, buffer) !== '[object ArrayBuffer]' || !call(abResizable, buffer)) return false;
         const length = call(abLength, buffer), before = call(viewBytes, view);
         const room = call(abMax, buffer) - length;
         if (length - offset - before >= 8 || length - offset - before < 0) return false;
@@ -158,16 +158,17 @@
                     if (port === undefined) {
                         if (!ordinary) {
                             const frame = host(entry, 12, clusterBound);
-                            if (frame === undefined) fail('Value is not transferable');
-                            call(mapSet, memory, [entry, frame]);
-                            if (!audio) audio = [];
-                            put(audio, audio.length, entry);
-                            put(audio, audio.length, frame);
-                            continue;
+                            if (frame !== undefined) {
+                                call(mapSet, memory, [entry, frame]);
+                                if (!audio) audio = [];
+                                put(audio, audio.length, entry);
+                                put(audio, audio.length, frame);
+                                continue;
+                            }
                         }
                         // A VideoFrame (video_frame.js): a frame sharing its resource, the
                         // original closed once the whole value cloned.
-                        if (call(objectTag, entry) === '[object VideoFrame]') {
+                        if (ordinary && call(objectTag, entry) === '[object VideoFrame]') {
                             const frame = later(() => videoFrameCopy(entry, clusterBound));
                             if (frame === null) continue;
                             call(mapSet, memory, [entry, frame]);
@@ -188,7 +189,7 @@
                         }
                         // A stream: its new stream, over new ports that the
                         // original is piped into once the whole value cloned.
-                        const stream = host(entry, 5);
+                        const stream = ordinary ? host(entry, 5) : undefined;
                         if (stream === undefined) fail('Value is not transferable');
                         call(mapSet, memory, [entry, stream[0]]);
                         if (!piped) piped = [];

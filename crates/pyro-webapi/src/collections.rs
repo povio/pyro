@@ -770,6 +770,7 @@ impl JsClass for HtmlOptionsCollection {
             Ok(s.undefined())
         });
         def.method("remove", 1, |s, c, a| {
+            a.require(1, "HTMLOptionsCollection.remove")?;
             let i = to_i32(a.get(0))?;
             let mut dom = c.root.page.dom.borrow_mut();
             let opts = dom.select_options(c.root.id).js()?;

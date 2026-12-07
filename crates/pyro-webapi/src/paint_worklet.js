@@ -42,7 +42,8 @@
   const runs = new Map();
   let nextGraph = 1;
   class Worklet {
-    constructor(t, backend = native) {
+    constructor(...args) {
+      const [t, backend = native] = args;
       if (t !== token) throw new TypeErrorC("Failed to construct 'Worklet': Illegal constructor");
       worklets.add(this);
       moduleMaps.set(this, new Map());

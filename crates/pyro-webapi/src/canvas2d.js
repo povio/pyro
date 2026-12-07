@@ -10,6 +10,9 @@
   const TypeErrorC = TypeError;
   const RangeErrorC = RangeError;
   const DOMExceptionC = DOMException;
+  const EventTargetC = EventTarget;
+  const ocListen = EventTargetC.prototype.addEventListener;
+  const ocUnlisten = EventTargetC.prototype.removeEventListener;
   const NumberC = Number;
   const MathC = Math;
   const isFinite = NumberC.isFinite;
@@ -569,14 +572,14 @@
     append(o, args);
   }
   class Path2D {
-    constructor(path) {
+    constructor(path = undefined) {
       const o = [];
       paths.set(this, o);
       if (path === undefined) return;
       if (paths.has(path)) append(o, paths.get(path));
       else append(o, [12, String(path)]);
     }
-    addPath(path, transform) {
+    addPath(path, transform = undefined) {
       const own = ops(this);
       const other = paths.get(path);
       if (!other) throw new TypeErrorC("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.");
@@ -712,7 +715,7 @@
   }
   const MAX_PIXELS = 0x10000000;
   class ImageData {
-    constructor(a, b, c, d) {
+    constructor(a, b, c = undefined, d = undefined) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'ImageData': 2 arguments required, but only ${arguments.length} present.`);
       // Web IDL converts every argument before the constructor's steps run.
       if (a instanceof Uint8ClampedArrayC || isFloat16(a)) {
@@ -758,7 +761,8 @@
   ]);
   const HUE_INTERPOLATION_METHODS = new Set(['shorter', 'longer', 'increasing', 'decreasing']);
   class CanvasGradient {
-    constructor(token, kind, args) {
+    constructor(...a) {
+      const [token, kind, args] = a;
       if (token !== secret) throw illegal();
       gradients.set(this, {
         kind, args, stops: [], nonLegacy: false, version: 0,
@@ -811,11 +815,12 @@
   // `image` is the native handle of the pixels captured at creation.
   const patterns = new WeakMap();
   class CanvasPattern {
-    constructor(token, repetition, image) {
+    constructor(...a) {
+      const [token, repetition, image] = a;
       if (token !== secret) throw illegal();
       patterns.set(this, { repetition, image, transform: [1, 0, 0, 1, 0, 0], version: 0, stops: null });
     }
-    setTransform(transform) {
+    setTransform(transform = undefined) {
       const p = patterns.get(this);
       if (!p) throw new TypeErrorC('Illegal invocation');
       const m = fixup(transform, true).m;
@@ -835,7 +840,8 @@
     return b;
   }
   class ImageBitmap {
-    constructor(token, image, width, height) {
+    constructor(...a) {
+      const [token, image, width, height] = a;
       if (token !== secret) throw illegal();
       bitmaps.set(this, { image, width, height });
     }
@@ -859,7 +865,8 @@
     return r;
   }
   class ImageBitmapRenderingContext {
-    constructor(token, canvas) {
+    constructor(...a) {
+      const [token, canvas] = a;
       if (token !== secret) throw illegal();
       renderers.set(this, { canvas, image: null, width: 0, height: 0 });
     }
@@ -991,16 +998,19 @@
     }
     return n;
   }
-  class OffscreenCanvas {
+  class OffscreenCanvas extends EventTargetC {
     constructor(width, height) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
-      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, webgl: null, webglKind: null, webglPlaceholder: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false });
+      const w = offscreenSize(width, 'width');
+      const h = offscreenSize(height, 'height');
+      super();
+      offscreens.set(this, { width: w, height: h, context: null, renderer: null, webgl: null, webglKind: null, webglPlaceholder: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false, handlers: {} });
     }
     get width() { return oc(this).width; }
     set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); if (o.webglPlaceholder) natives.resizeContext(o.webglPlaceholder, o.width, o.height); }
     get height() { return oc(this).height; }
     set height(v) { const o = live(this); o.height = offscreenSize(v, 'height'); if (o.context) natives.resizeContext(o.context, o.width, o.height); if (o.webglPlaceholder) natives.resizeContext(o.webglPlaceholder, o.width, o.height); }
-    getContext(type, options) {
+    getContext(type, options = undefined) {
       const o = oc(this);
       if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'getContext' on 'OffscreenCanvas': 1 argument required, but only 0 present.`);
       type = String(type);
@@ -1068,7 +1078,7 @@
       if (!o.context) throw domError('InvalidStateError', 'Cannot transfer an ImageBitmap from an OffscreenCanvas with no context');
       return newBitmap(natives.transferContext(o.context));
     }
-    convertToBlob(options) {
+    convertToBlob(options = undefined) {
       try {
         const o = oc(this);
         if (o.detached) throw domError('InvalidStateError', 'OffscreenCanvas object is detached.');
@@ -1084,6 +1094,24 @@
       } catch (e) {
         return PromiseC.reject(e);
       }
+    }
+    get oncontextlost() { return oc(this).handlers.contextlost?.value ?? null; }
+    set oncontextlost(v) { setOffscreenHandler(this, 'contextlost', v); }
+    get oncontextrestored() { return oc(this).handlers.contextrestored?.value ?? null; }
+    set oncontextrestored(v) { setOffscreenHandler(this, 'contextrestored', v); }
+  }
+  function setOffscreenHandler(self, type, value) {
+    const o = oc(self);
+    const old = o.handlers[type];
+    if (!value || (typeof value !== 'object' && typeof value !== 'function')) {
+      if (old) apply(ocUnlisten, self, [type, old.listener]);
+      delete o.handlers[type];
+    } else if (old) {
+      old.value = value;
+    } else {
+      const h = { value, listener(e) { if (typeof h.value === 'function') return h.value.call(this, e); } };
+      o.handlers[type] = h;
+      apply(ocListen, self, [type, h.listener]);
     }
   }
   webidl(OffscreenCanvas, 'OffscreenCanvas');
@@ -1330,7 +1358,8 @@
     return analysis(snap);
   }
   class TextMetrics {
-    constructor(token, values, snap) {
+    constructor(...a) {
+      const [token, values, snap] = a;
       if (token !== secret) throw illegal();
       metrics.set(this, values);
       snapshots.set(this, snap);

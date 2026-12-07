@@ -1287,7 +1287,7 @@ impl JsClass for CustomElementRegistry {
             });
             Ok(name.map_or(s.null(), |n| s.string(&n)))
         });
-        def.method("whenDefined", 1, |s, registry, a| {
+        def.promise_method("whenDefined", 1, |s, registry, a| {
             let page = &registry.page;
             a.require(1, "CustomElementRegistry.whenDefined")?;
             let name = dom_string(a.get(0))?;

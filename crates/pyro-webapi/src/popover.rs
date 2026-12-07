@@ -218,13 +218,18 @@ pub(crate) fn detach_pending_toggle(page: &PageDom, el: NodeId) {
 
 /// Queues the `toggle` events of the details elements pyro-dom recorded.
 pub(crate) fn flush_details_toggles(page: &Rc<PageDom>) {
+    flush_details_toggles_with_source(page, None, None);
+}
+
+fn flush_details_toggles_with_source(page: &Rc<PageDom>, target: Option<NodeId>, source: Option<NodeId>) {
     let toggles = match page.dom.try_borrow_mut() {
         Ok(mut dom) if dom.has_details_toggles() => dom.take_details_toggles(page.document()),
         _ => return,
     };
     for (el, was_open) in toggles {
         let open = is_open(&page.dom.borrow(), el);
-        queue_toggle(page, el, was_open, open, None);
+        let src = if target == Some(el) { source } else { None };
+        queue_toggle(page, el, was_open, open, src);
         // The pending task keeps the node by id; a node collected first
         // fires nothing.
         page.dom.borrow_mut().release(el);
@@ -1735,12 +1740,15 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
         Command::HidePopover => {}
         Command::Close if is_details && !is_dialog => {
             let _ = page.dom.borrow_mut().toggle_attribute(target, "open", Some(false));
+            flush_details_toggles_with_source(page, Some(target), Some(button));
         }
         Command::Toggle => {
             let _ = page.dom.borrow_mut().toggle_attribute(target, "open", None);
+            flush_details_toggles_with_source(page, Some(target), Some(button));
         }
         Command::Open => {
             let _ = page.dom.borrow_mut().toggle_attribute(target, "open", Some(true));
+            flush_details_toggles_with_source(page, Some(target), Some(button));
         }
         Command::ShowModal | Command::Close | Command::RequestClose if showing => {}
         Command::ShowModal => {
