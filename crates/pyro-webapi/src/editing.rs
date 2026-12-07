@@ -2238,8 +2238,11 @@ fn formatted_split_edge_before(dom: &Dom, block: NodeId, point: Point, padding_b
 
 /// Enter on the placeholder of an empty list item exits one list level.
 fn exit_empty_list_item(page: &PageDom, dom: &mut Dom, host: NodeId, item: NodeId) -> Option<Point> {
-    if !dom.element(item).is_ok_and(|el| el.is_html() && el.local_name() == &markup5ever::local_name!("li"))
-        || item == host || editing_host(dom, item) != Some(host)
+    let item_tag = local(dom, item);
+    if !dom.element(item).is_ok_and(|el| el.is_html())
+        || !matches!(item_tag.as_str(), "li" | "dt" | "dd")
+        || item == host
+        || editing_host(dom, item) != Some(host)
     {
         return None;
     }
@@ -2250,17 +2253,23 @@ fn exit_empty_list_item(page: &PageDom, dom: &mut Dom, host: NodeId, item: NodeI
     }
     let list = dom.parent_element(item).ok()??;
     let list_element = |dom: &Dom, n| dom.element(n).is_ok_and(|el| el.is_html() && matches!(&**el.local_name(), "ol" | "ul"));
-    if list == host || !list_element(dom, list) { return None; }
+    let is_dl = item_tag != "li" && dom.element(list).is_ok_and(|el| el.is_html() && &**el.local_name() == "dl");
+    if list == host || (!is_dl && (item_tag != "li" || !list_element(dom, list))) { return None; }
     let parent = dom.parent_element(list).ok()??;
-    let nested_item = local(dom, parent) == "li";
+    let nested_item = !is_dl && local(dom, parent) == "li";
     let destination = if nested_item {
         let outer = dom.parent_element(parent).ok()??;
         if parent == host || !list_element(dom, outer) || dom.next_sibling(list).ok()?.is_some() { return None; }
         outer
-    } else { parent };
+    } else {
+        if is_dl && matches!(local(dom, parent).as_str(), "dt" | "dd") {
+            return None;
+        }
+        parent
+    };
     if editing_host(dom, destination) != Some(host) { return None; }
     let doc = dom.node_document(item).ok()?;
-    let tag = if list_element(dom, destination) { "li" } else { dom.document_data(doc).ok()?.default_paragraph_separator };
+    let tag = if !is_dl && list_element(dom, destination) { "li" } else { dom.document_data(doc).ok()?.default_paragraph_separator };
     let paragraph = dom.create_element(doc, tag).ok()?;
     let br = dom.create_element(doc, "br").ok()?;
     dom.append_child(paragraph, br).ok()?;
@@ -2949,7 +2958,14 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
     }
     let mut kids: Vec<NodeId> = dom.children(frag).map(|c| c.collect()).unwrap_or_default();
     let Some(&last) = kids.last() else { return caret };
-    let caret = insertion_point(dom, caret);
+    let frag_has_li = kids.iter().any(|&n| local(dom, n) == "li");
+    let frag_has_dt_dd = kids.iter().any(|&n| matches!(local(dom, n).as_str(), "dt" | "dd"));
+    let frag_has_block = kids.iter().any(|&n| is_block(dom, n) || matches!(local(dom, n).as_str(), "hr" | "li" | "dt" | "dd"));
+    let caret = if !sanitize && frag_has_block && matches!(local(dom, caret.0).as_str(), "ol" | "ul" | "dir") {
+        caret
+    } else {
+        insertion_point(dom, caret)
+    };
     let single_image = kids.len() == 1 && dom.element(last).is_ok_and(|el| el.is_html() && el.local_name() == &markup5ever::local_name!("img"));
     let split_text = is_text(dom, caret.0) && caret.1 > 0 && caret.1 < len(dom, caret.0);
     let (parent, before) = if is_text(dom, caret.0) {
@@ -2980,8 +2996,26 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
             } else { (outer, reference) }
         } else { (parent, before) }
     } else { (parent, before) };
-    let frag_has_block = kids.iter().any(|&n| is_block(dom, n) || matches!(local(dom, n).as_str(), "hr" | "li"));
-    let inside_list = enclosing_html(dom, parent, &["ol", "ul"]).is_some_and(|l| editing_host(dom, l) == Some(host));
+    let inside_list = enclosing_html(dom, parent, &["ol", "ul", "dir"]).is_some_and(|l| editing_host(dom, l) == Some(host));
+    let inside_dl = enclosing_html(dom, parent, &["dl"]).is_some_and(|d| editing_host(dom, d) == Some(host));
+    if !sanitize && kids.len() == 1 && matches!(local(dom, kids[0]).as_str(), "ol" | "ul")
+        && parent != host && local(dom, parent) == "li" && placeholder_block(dom, parent)
+    {
+        if let Some(outer_list) = dom.parent_element(parent).ok().flatten()
+            .filter(|&l| matches!(local(dom, l).as_str(), "ol" | "ul") && editing_host(dom, l) == Some(host))
+        {
+            let nested = kids[0];
+            let li_children: Vec<NodeId> = dom.children(nested).map(|c| c.collect()).unwrap_or_default();
+            if !li_children.is_empty() && li_children.iter().all(|&c| local(dom, c) == "li") {
+                let last_li = *li_children.last().unwrap();
+                for li in li_children {
+                    let _ = dom.insert_before(outer_list, li, Some(parent));
+                }
+                let _ = dom.remove_child(outer_list, parent);
+                return deep_backward(dom, (outer_list, dom.index_in_parent(last_li).unwrap_or(0) + 1));
+            }
+        }
+    }
     if !sanitize && !inside_list {
         if let Ok(doc) = dom.node_document(host) {
             let sep = dom.document_data(doc).map(|d| d.default_paragraph_separator).unwrap_or("div");
@@ -2999,23 +3033,73 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
             }
         }
     }
-    let last = *kids.last().unwrap_or(&last);
-    let (parent, before) = if !sanitize && frag_has_block {
-        if let Some(p_el) = enclosing_html(dom, parent, &["p"]).filter(|&p| p != host && editing_host(dom, p) == Some(host)) {
-            if let Ok(Some(p_parent)) = dom.parent(p_el) {
-                let result = if let Some(b) = before {
-                    let right_p = crate::edit_commands::alignment::split_edge(dom, p_parent, b, false, &mut []);
-                    (p_parent, right_p.or_else(|| dom.next_sibling(p_el).ok().flatten()))
+    let wrapped_dl = if !sanitize && frag_has_dt_dd && !inside_dl {
+        if let Ok(doc) = dom.node_document(host) {
+            let mut next_kids = Vec::with_capacity(kids.len());
+            let mut cur_dl: Option<NodeId> = None;
+            for k in kids {
+                if matches!(local(dom, k).as_str(), "dt" | "dd") {
+                    let dl = match cur_dl {
+                        Some(d) => d,
+                        None => {
+                            let Ok(d) = dom.create_element(doc, "dl") else {
+                                next_kids.push(k);
+                                continue;
+                            };
+                            let _ = dom.insert_before(frag, d, Some(k));
+                            next_kids.push(d);
+                            cur_dl = Some(d);
+                            d
+                        }
+                    };
+                    let _ = dom.append_child(dl, k);
                 } else {
-                    (p_parent, dom.next_sibling(p_el).ok().flatten())
-                };
-                if dom.child_count(p_el).ok() == Some(0) {
-                    let _ = dom.remove_child(p_parent, p_el);
+                    cur_dl = None;
+                    next_kids.push(k);
                 }
-                result
-            } else { (parent, before) }
-        } else { (parent, before) }
-    } else { (parent, before) };
+            }
+            kids = next_kids;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let last = *kids.last().unwrap_or(&last);
+    let split_enclosing = |dom: &mut Dom, parent: NodeId, before: Option<NodeId>, tags: &[&str]| -> (NodeId, Option<NodeId>) {
+        if let Some(el) = enclosing_html(dom, parent, tags).filter(|&e| e != host && editing_host(dom, e) == Some(host)) {
+            if let Ok(Some(el_parent)) = dom.parent(el) {
+                let result = if let Some(b) = before {
+                    let right = crate::edit_commands::alignment::split_edge(dom, el_parent, b, false, &mut []);
+                    (el_parent, right.or_else(|| dom.next_sibling(el).ok().flatten()))
+                } else {
+                    (el_parent, dom.next_sibling(el).ok().flatten())
+                };
+                if dom.child_count(el).ok() == Some(0) {
+                    let _ = dom.remove_child(el_parent, el);
+                }
+                return result;
+            }
+        }
+        (parent, before)
+    };
+    let (parent, before) = if !sanitize && frag_has_li && inside_list {
+        split_enclosing(dom, parent, before, &["li"])
+    } else if !sanitize && frag_has_dt_dd && inside_dl {
+        split_enclosing(dom, parent, before, &["dt", "dd"])
+    } else if !sanitize && kids.iter().any(|&n| local(dom, n) == "nobr") {
+        split_enclosing(dom, parent, before, &["nobr"])
+    } else if !sanitize && frag_has_block && !wrapped_dl {
+        let (p, b) = split_enclosing(dom, parent, before, &["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
+        if matches!(local(dom, p).as_str(), "ol" | "ul" | "dir") {
+            split_enclosing(dom, p, b, &["ol", "ul", "dir"])
+        } else {
+            (p, b)
+        }
+    } else {
+        (parent, before)
+    };
     // Content replaces an empty block's placeholder <br>.
     let placeholder =
         before.filter(|&b| local(dom, b) == "br" && dom.child_count(parent).unwrap_or(0) == 1 && parent != host);
@@ -3242,9 +3326,31 @@ pub(crate) fn insert_html(page: &Rc<PageDom>, host: NodeId, html: &str, input_ty
         let caret = {
             let mut dom = page.dom.borrow_mut();
             let caret = if start != end {
-                let caret = delete_range(&mut dom, host, start, end, true);
-                let block = block_of(&dom, caret.0, host);
-                prune_empty_inline(&mut dom, host, block, caret.0).unwrap_or(caret)
+                let direct_list_slice = (start.0 == end.0
+                    && !is_text(&dom, start.0)
+                    && end.1 > start.1
+                    && matches!(local(&dom, start.0).as_str(), "ul" | "ol")
+                    && end.1 < len(&dom, start.0))
+                .then(|| {
+                    (start.1..end.1)
+                        .map(|i| {
+                            dom.child_at(start.0, i).ok().flatten().filter(|&n| {
+                                local(&dom, n) == "li" && is_editable(&dom, n) && editing_host(&dom, n) == Some(host)
+                            })
+                        })
+                        .collect::<Option<Vec<NodeId>>>()
+                })
+                .flatten();
+                if let Some(items) = direct_list_slice {
+                    for item in items.into_iter().rev() {
+                        let _ = dom.remove_child(start.0, item);
+                    }
+                    start
+                } else {
+                    let caret = delete_range(&mut dom, host, start, end, true);
+                    let block = block_of(&dom, caret.0, host);
+                    prune_empty_inline(&mut dom, host, block, caret.0).unwrap_or(caret)
+                }
             } else { start };
             let context = if is_text(&dom, caret.0) { dom.parent(caret.0).ok().flatten() } else { Some(caret.0) };
             let context = context.filter(|&c| dom.node_type(c).ok() == Some(NodeType::Element)).unwrap_or(host);

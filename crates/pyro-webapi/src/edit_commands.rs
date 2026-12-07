@@ -4291,13 +4291,13 @@ fn format_state(page: &PageDom, command: &str) -> (bool, bool) {
     let mut elements: Vec<NodeId> = if start == end {
         vec![start.0]
     } else {
-        let texts = match editing::editing_host(&dom, start.0) {
+        match editing::editing_host(&dom, start.0) {
             Some(host) if editing::editing_host(&dom, end.0) == Some(host) => inline_texts(page, &dom, host, start, end),
-            _ => texts_in(&dom, scope, start, end),
-        };
-        texts.into_iter()
-            .filter(|&t| !dom.char_data(t).unwrap_or("").trim().is_empty())
-            .collect()
+            _ => texts_in(&dom, scope, start, end)
+                .into_iter()
+                .filter(|&t| !dom.char_data(t).unwrap_or("").trim().is_empty())
+                .collect(),
+        }
     };
     if elements.is_empty() {
         elements.push(start.0);
