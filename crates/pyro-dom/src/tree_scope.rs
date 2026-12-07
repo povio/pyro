@@ -512,6 +512,8 @@ pub(crate) fn is_role_affecting_attr(local: &LocalName) -> bool {
 pub(crate) struct SemanticIndex {
     /// Slot indices per [`RoleId`] (unordered; swap-removed in O(1)).
     by_role: [Vec<u32>; RoleId::COUNT],
+    /// Whether `by_role[r]` is already sorted in DFS document order.
+    role_sorted: [bool; RoleId::COUNT],
     /// Attribute local name indexed in `by_testid` (default: `data-testid`).
     testid_attr: LocalName,
     /// Exact attribute value -> slot indices for `testid_attr`.
@@ -526,6 +528,7 @@ impl SemanticIndex {
     fn new(testid_attr: LocalName) -> Self {
         SemanticIndex {
             by_role: std::array::from_fn(|_| Vec::new()),
+            role_sorted: [false; RoleId::COUNT],
             testid_attr,
             by_testid: FxHashMap::default(),
             explicit_roles: FxHashSet::default(),
@@ -542,7 +545,9 @@ impl SemanticIndex {
             }
         }
         for r in roles.iter_buckets() {
-            self.by_role[r.index()].push(slot);
+            let idx = r.index();
+            self.by_role[idx].push(slot);
+            self.role_sorted[idx] = false;
         }
     }
 
@@ -555,9 +560,11 @@ impl SemanticIndex {
             }
         }
         for r in roles.iter_buckets() {
-            let bucket = &mut self.by_role[r.index()];
+            let idx = r.index();
+            let bucket = &mut self.by_role[idx];
             if let Some(pos) = bucket.iter().position(|&x| x == slot) {
                 bucket.swap_remove(pos);
+                self.role_sorted[idx] = false;
             }
         }
     }
@@ -1079,13 +1086,19 @@ impl Dom {
         if needs_build {
             let attr = wanted_testid_attr.map(LocalName::from).unwrap_or_else(|| LocalName::from("data-testid"));
             let mut sem = Box::new(SemanticIndex::new(attr));
-            let mut cur = self.n(scope).first_child;
+            let walk = self.walk_slice();
+            let mut cur = walk[scope as usize].first_child;
             while cur != NIL {
-                if let Some(e) = self.n(cur).element() {
-                    sem.add_element(cur, e);
+                let w = walk[cur as usize];
+                if w.sum != 0 {
+                    if let Some(e) = self.n(cur).element() {
+                        sem.add_element(cur, e);
+                    }
                 }
-                cur = self.following_in(cur, scope);
+                cur = crate::select_query::next_in_walk(walk, cur, w, scope);
             }
+            // Initial DFS pre-order walk inserts every slot in strict document order.
+            sem.role_sorted = [true; RoleId::COUNT];
             *si.semantic.borrow_mut() = Some(sem);
             self.has_semantic_index.set(true);
             return true;
@@ -1153,6 +1166,46 @@ impl Dom {
         let scope = self.root_idx(r);
         if !self.ensure_semantic_index(scope, None) {
             return Ok(self.walk_role_candidates(r, role));
+        }
+        if r == scope {
+            let si = self.scope_index(scope).unwrap();
+            let need_sort = {
+                let guard = si.semantic.borrow();
+                let sem = guard.as_deref().unwrap();
+                let idx = role.index();
+                !(role == RoleId::Gridcell && sem.grid_role_count > 0)
+                    && !sem.role_sorted[idx]
+                    && sem.by_role[idx].len() > 1
+            };
+            if need_sort {
+                let mut slots = {
+                    let guard = si.semantic.borrow();
+                    guard.as_deref().unwrap().by_role[role.index()].clone()
+                };
+                if slots.len() <= 8 {
+                    slots.sort_by(|&a, &b| {
+                        if a == b {
+                            std::cmp::Ordering::Equal
+                        } else if self.tree_order_before(a, b) {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    });
+                } else if let Ok(walk) = self.euler_walk(self.id_of(scope)) {
+                    slots.sort_unstable_by_key(|&s| walk.walk_order_idx(s));
+                }
+                let mut guard = si.semantic.borrow_mut();
+                if let Some(sem) = guard.as_deref_mut() {
+                    sem.by_role[role.index()] = slots;
+                    sem.role_sorted[role.index()] = true;
+                }
+            }
+            let guard = si.semantic.borrow();
+            let sem = guard.as_deref().unwrap();
+            if !(role == RoleId::Gridcell && sem.grid_role_count > 0) && (sem.role_sorted[role.index()] || sem.by_role[role.index()].len() <= 1) {
+                return Ok(sem.by_role[role.index()].iter().map(|&s| self.id_of(s)).collect());
+            }
         }
         let raw_slots: Vec<u32> = {
             let si = self.scope_index(scope).unwrap();

@@ -1,15 +1,16 @@
 //! Native node identity and automation geometry. Backend IDs do not retain DOM
 //! nodes or old documents. Frontend mirror/mutation tracking remains unsupported.
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::rc::{Rc, Weak};
 
 use pyro_dom::{NodeId, NodeType};
 use pyro_webapi::{node::Node, PageDom};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{remote, runtime::context_id, EngineHost};
-use crate::msg::{CdpError, CdpResult};
+use super::driver::FxHashMap;
+use super::{remote, runtime::context_id, EngineHost, Queued};
+use crate::msg::{self, CdpError, CdpResult};
 use crate::target::{PageCommand, PageKey};
 
 const MAX_BACKEND_NODES: usize = 4096;
@@ -26,8 +27,8 @@ struct BackendNode {
 
 #[derive(Default)]
 pub(super) struct BackendNodes {
-    ids: HashMap<u64, BackendNode>,
-    reverse: HashMap<(usize, NodeId), u64>,
+    ids: FxHashMap<u64, BackendNode>,
+    reverse: FxHashMap<(usize, NodeId), u64>,
 }
 
 impl BackendNodes {
@@ -64,10 +65,31 @@ impl BackendNodes {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct NodeParams {
-    node_id: Option<u64>,
-    backend_node_id: Option<u64>,
-    object_id: Option<String>,
+pub(super) struct NodeParams<'a> {
+    pub(super) node_id: Option<u64>,
+    pub(super) backend_node_id: Option<u64>,
+    #[serde(borrow)]
+    pub(super) object_id: Option<Cow<'a, str>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DescribedNode {
+    node_id: u64,
+    backend_node_id: u64,
+    node_type: u16,
+    node_name: String,
+    local_name: String,
+    node_value: String,
+    child_node_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attributes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_document: Option<Box<DescribedNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<DescribedNode>>,
 }
 
 fn stale() -> CdpError {
@@ -77,11 +99,173 @@ fn dom_error(error: pyro_dom::DomError) -> CdpError {
     CdpError::server(format!("DOM error: {error:?}"))
 }
 
+fn fast_parse_describe_node(raw: &str) -> Option<(Option<u64>, Option<u64>, Option<&str>, Option<i32>, bool)> {
+    let b = raw.as_bytes();
+    let mut i = msg::skip_json_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = msg::skip_json_ws(b, i + 1);
+    if b.get(i) == Some(&b'}') {
+        return Some((None, None, None, None, false));
+    }
+    let (mut node_id, mut backend_node_id, mut object_id, mut depth, mut pierce) = (None, None, None, None, false);
+    let mut seen: u8 = 0;
+    loop {
+        let (key, next) = msg::scan_plain_str(raw, i)?;
+        i = msg::skip_json_ws(b, next);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i = msg::skip_json_ws(b, i + 1);
+        match key {
+            "nodeId" => {
+                if (seen & 1) != 0 { return None; }
+                seen |= 1;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::parse_u64_digits(b, i)?;
+                    node_id = Some(v);
+                    i = end;
+                }
+            }
+            "backendNodeId" => {
+                if (seen & 2) != 0 { return None; }
+                seen |= 2;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::parse_u64_digits(b, i)?;
+                    backend_node_id = Some(v);
+                    i = end;
+                }
+            }
+            "objectId" => {
+                if (seen & 4) != 0 { return None; }
+                seen |= 4;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::scan_plain_str(raw, i)?;
+                    object_id = Some(v);
+                    i = end;
+                }
+            }
+            "depth" => {
+                if (seen & 8) != 0 { return None; }
+                seen |= 8;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::parse_i64_digits(b, i)?;
+                    depth = Some(i32::try_from(v).ok()?);
+                    i = end;
+                }
+            }
+            "pierce" => {
+                if (seen & 16) != 0 { return None; }
+                seen |= 16;
+                let (v, end) = msg::parse_json_bool(b, i)?;
+                pierce = v;
+                i = end;
+            }
+            _ => {
+                i = msg::skip_json_value(b, i, 0)?;
+            }
+        }
+        i = msg::skip_json_ws(b, i);
+        match b.get(i) {
+            Some(&b',') => i = msg::skip_json_ws(b, i + 1),
+            Some(&b'}') => {
+                i = msg::skip_json_ws(b, i + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    (i == b.len()).then_some((node_id, backend_node_id, object_id, depth, pierce))
+}
+
+fn fast_parse_resolve_node(raw: &str) -> Option<(Option<u64>, Option<u64>, Option<&str>, Option<i64>, Option<&str>)> {
+    let b = raw.as_bytes();
+    let mut i = msg::skip_json_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = msg::skip_json_ws(b, i + 1);
+    if b.get(i) == Some(&b'}') {
+        return Some((None, None, None, None, None));
+    }
+    let (mut node_id, mut backend_node_id, mut object_id, mut ctx_id, mut group) = (None, None, None, None, None);
+    let mut seen: u8 = 0;
+    loop {
+        let (key, next) = msg::scan_plain_str(raw, i)?;
+        i = msg::skip_json_ws(b, next);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i = msg::skip_json_ws(b, i + 1);
+        match key {
+            "nodeId" => {
+                if (seen & 1) != 0 { return None; }
+                seen |= 1;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::parse_u64_digits(b, i)?;
+                    node_id = Some(v);
+                    i = end;
+                }
+            }
+            "backendNodeId" => {
+                if (seen & 2) != 0 { return None; }
+                seen |= 2;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::parse_u64_digits(b, i)?;
+                    backend_node_id = Some(v);
+                    i = end;
+                }
+            }
+            "objectId" => {
+                if (seen & 4) != 0 { return None; }
+                seen |= 4;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::scan_plain_str(raw, i)?;
+                    object_id = Some(v);
+                    i = end;
+                }
+            }
+            "executionContextId" => {
+                if (seen & 8) != 0 { return None; }
+                seen |= 8;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::parse_i64_digits(b, i)?;
+                    ctx_id = Some(v);
+                    i = end;
+                }
+            }
+            "objectGroup" => {
+                if (seen & 16) != 0 { return None; }
+                seen |= 16;
+                if b[i..].starts_with(b"null") { i += 4; } else {
+                    let (v, end) = msg::scan_plain_str(raw, i)?;
+                    group = Some(v);
+                    i = end;
+                }
+            }
+            _ => {
+                i = msg::skip_json_value(b, i, 0)?;
+            }
+        }
+        i = msg::skip_json_ws(b, i);
+        match b.get(i) {
+            Some(&b',') => i = msg::skip_json_ws(b, i + 1),
+            Some(&b'}') => {
+                i = msg::skip_json_ws(b, i + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    (i == b.len()).then_some((node_id, backend_node_id, object_id, ctx_id, group))
+}
+
 impl EngineHost {
     pub(super) fn resolve_dom_node(
         &mut self,
         cmd: &PageCommand<'_, '_>,
-        p: &NodeParams,
+        p: &NodeParams<'_>,
     ) -> CdpResult<(Rc<PageDom>, NodeId)> {
         if usize::from(p.node_id.is_some())
             + usize::from(p.backend_node_id.is_some())
@@ -123,7 +307,8 @@ impl EngineHost {
         node: NodeId,
         depth: u32,
         remaining: &mut usize,
-    ) -> CdpResult<Value> {
+        doc_el: Option<NodeId>,
+    ) -> CdpResult<DescribedNode> {
         if *remaining == 0 {
             return Err(CdpError::server("DOM description exceeds node budget"));
         }
@@ -134,45 +319,69 @@ impl EngineHost {
             let dom = page.dom.borrow();
             let native = dom.node(node).map_err(dom_error)?;
             let ty = native.kind.node_type();
-            let child_count = dom.children(node).map_err(dom_error)?.count();
-            if depth > 0 && child_count > *remaining {
-                return Err(CdpError::server("DOM description exceeds node budget"));
-            }
-            let children: Vec<_> =
-                if depth > 0 { dom.children(node).map_err(dom_error)?.collect() } else { Vec::new() };
+            let (child_count, children) = if depth > 0 {
+                let mut kids = Vec::new();
+                for c in dom.children(node).map_err(dom_error)? {
+                    if kids.len() >= *remaining {
+                        return Err(CdpError::server("DOM description exceeds node budget"));
+                    }
+                    kids.push(c);
+                }
+                (kids.len(), kids)
+            } else {
+                (dom.children(node).map_err(dom_error)?.count(), Vec::new())
+            };
             let local = match &native.kind {
                 pyro_dom::NodeKind::Element(e) => e.name.local.to_string(),
                 _ => String::new(),
             };
-            let mut value = json!({"nodeId":0,"backendNodeId":backend,"nodeType":ty as u16,
-                "nodeName":dom.node_name(node).map_err(dom_error)?,"localName":local,
-                "nodeValue":native.kind.char_data().unwrap_or(""),"childNodeCount":child_count});
-            if ty == NodeType::Element {
-                let attrs: Vec<_> = dom
-                    .attributes(node)
-                    .map_err(dom_error)?
-                    .iter()
-                    .flat_map(|a| [a.qualified_name(), a.value.to_string()])
-                    .collect();
-                value["attributes"] = json!(attrs);
-            }
-            let owns_frame =
-                node == page.document() || dom.document_element(page.document()).map_err(dom_error)? == Some(node);
+            let attributes = if ty == NodeType::Element {
+                Some(
+                    dom.attributes(node)
+                        .map_err(dom_error)?
+                        .iter()
+                        .flat_map(|a| [a.qualified_name(), a.value.to_string()])
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let value = DescribedNode {
+                node_id: 0,
+                backend_node_id: backend,
+                node_type: ty as u16,
+                node_name: dom.node_name(node).map_err(dom_error)?,
+                local_name: local,
+                node_value: native.kind.char_data().unwrap_or("").to_owned(),
+                child_node_count: child_count,
+                attributes,
+                frame_id: None,
+                content_document: None,
+                children: None,
+            };
+            let owns_frame = node == page.document() || doc_el == Some(node);
             (value, children, owns_frame)
         };
         let state = self.pages.get(&key).ok_or_else(stale)?;
         let page_id = state.id;
         if owns_frame {
-            value["frameId"] = json!(self.with_frame_of_document(key, page, |f| f.id.0.clone()).ok_or_else(stale)?);
+            value.frame_id = Some(self.with_frame_of_document(key, page, |f| f.id.0.clone()).ok_or_else(stale)?);
         }
         if let Some(child_id) = self.thread.browser.frame_of_owner(page_id, node) {
-            value["frameId"] = json!(child_id.0);
+            value.frame_id = Some(child_id.0.clone());
             if depth > 0 {
                 if let Some(child) =
                     self.thread.browser.with_frame(page_id, &child_id, |f| f.page_dom.clone()).flatten()
                 {
-                    value["contentDocument"] =
-                        self.describe_dom_node(key, &child, child.document(), depth - 1, remaining)?;
+                    let child_doc_el = child.dom.borrow().document_element(child.document()).map_err(dom_error)?;
+                    value.content_document = Some(Box::new(self.describe_dom_node(
+                        key,
+                        &child,
+                        child.document(),
+                        depth - 1,
+                        remaining,
+                        child_doc_el,
+                    )?));
                 }
             }
         }
@@ -182,9 +391,9 @@ impl EngineHost {
             }
             let mut described = Vec::with_capacity(children.len());
             for child in children {
-                described.push(self.describe_dom_node(key, page, child, depth - 1, remaining)?);
+                described.push(self.describe_dom_node(key, page, child, depth - 1, remaining, doc_el)?);
             }
-            value["children"] = json!(described);
+            value.children = Some(described);
         }
         Ok(value)
     }
@@ -228,16 +437,120 @@ impl EngineHost {
                 )?;
                 return Ok(Some(json!({"backendNodeId": backend})));
             }
-            "describeNode"
-            | "resolveNode"
-            | "getBoxModel"
+            "describeNode" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P<'a> {
+                    node_id: Option<u64>,
+                    backend_node_id: Option<u64>,
+                    #[serde(borrow)]
+                    object_id: Option<Cow<'a, str>>,
+                    depth: Option<i32>,
+                    #[serde(default)]
+                    pierce: bool,
+                }
+                #[derive(Serialize)]
+                struct DescribeNodeResult {
+                    node: DescribedNode,
+                }
+                let p: P<'_> = match cmd.command.raw_params().and_then(|r| fast_parse_describe_node(r.get())) {
+                    Some((node_id, backend_node_id, object_id, depth, pierce)) => P {
+                        node_id,
+                        backend_node_id,
+                        object_id: object_id.map(Cow::Borrowed),
+                        depth,
+                        pierce,
+                    },
+                    None => cmd.command.params_borrowed()?,
+                };
+                let (page, node) = self.resolve_dom_node(
+                    cmd,
+                    &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
+                )?;
+                if p.pierce {
+                    return Err(CdpError::unsupported("DOM pierced subtree descriptions"));
+                }
+                let depth = p.depth.unwrap_or(1);
+                if !(0..=32).contains(&depth) {
+                    return Err(CdpError::invalid_params("DOM depth must be between 0 and 32"));
+                }
+                let doc_el = page.dom.borrow().document_element(page.document()).map_err(dom_error)?;
+                let mut remaining = MAX_DESCRIPTION_NODES;
+                let node = self.describe_dom_node(cmd.page, &page, node, depth as u32, &mut remaining, doc_el)?;
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &DescribeNodeResult { node },
+                    Some(cmd.session_id),
+                )));
+                return Ok(None);
+            }
+            "resolveNode" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P<'a> {
+                    node_id: Option<u64>,
+                    backend_node_id: Option<u64>,
+                    #[serde(borrow)]
+                    object_id: Option<Cow<'a, str>>,
+                    execution_context_id: Option<i64>,
+                    #[serde(borrow)]
+                    object_group: Option<Cow<'a, str>>,
+                }
+                #[derive(Serialize)]
+                struct ResolveNodeResult {
+                    object: crate::runtime_protocol::RemoteObject,
+                }
+                let p: P<'_> = match cmd.command.raw_params().and_then(|r| fast_parse_resolve_node(r.get())) {
+                    Some((node_id, backend_node_id, object_id, execution_context_id, object_group)) => P {
+                        node_id,
+                        backend_node_id,
+                        object_id: object_id.map(Cow::Borrowed),
+                        execution_context_id,
+                        object_group: object_group.map(Cow::Borrowed),
+                    },
+                    None => cmd.command.params_borrowed()?,
+                };
+                let (page, node) = self.resolve_dom_node(
+                    cmd,
+                    &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
+                )?;
+                let realm = if let Some(id) = p.execution_context_id {
+                    let realm = self.target_realm(cmd.page, Some(id))?;
+                    let target_id = realm.id();
+                    let belongs = self
+                        .with_frame_of_document(cmd.page, &page, |f| f.realms.iter().any(|r| r.realm.id() == target_id))
+                        .ok_or_else(stale)?;
+                    if !belongs {
+                        return Err(CdpError::server("Execution context belongs to a different frame"));
+                    }
+                    realm
+                } else {
+                    self.with_frame_of_document(cmd.page, &page, |f| {
+                        f.realms.iter().find(|r| r.world.is_none()).map(|r| r.realm.clone())
+                    })
+                    .flatten()
+                    .ok_or_else(stale)?
+                };
+                let scope = realm.scope().map_err(remote::js_to_cdp)?;
+                let object = pyro_webapi::wrap_node(&scope, &page, node).map_err(remote::js_to_cdp)?;
+                let described = remote::describe(&scope, object.value(), false)?;
+                let handles = self.sessions.get(cmd.session_id).ok_or_else(stale)?.handles.clone();
+                let obj = remote::register(described, &handles, context_id(realm.id()), p.object_group.as_deref())?;
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &ResolveNodeResult { object: obj },
+                    Some(cmd.session_id),
+                )));
+                return Ok(None);
+            }
+            "getBoxModel"
             | "getContentQuads"
             | "scrollIntoViewIfNeeded"
             | "focus"
             | "setFileInputFiles" => {}
             _ => return Err(CdpError::unsupported(&cmd.command.method)),
         }
-        let p: NodeParams = cmd.command.params()?;
+        let p: NodeParams<'_> = cmd.command.params_borrowed()?;
         let (page, node) = self.resolve_dom_node(cmd, &p)?;
         let result = match action {
             // Files by path, as Playwright sends for a local browser; input
@@ -255,48 +568,6 @@ impl EngineHost {
                     p.files.iter().map(|f| super::driver::read_upload_path(f)).collect::<CdpResult<Vec<_>>>()?;
                 super::driver::set_file_input(&page, node, &files).map_err(CdpError::server)?;
                 json!({})
-            }
-            "describeNode" => {
-                #[derive(Deserialize)]
-                struct P {
-                    depth: Option<i32>,
-                    #[serde(default)]
-                    pierce: bool,
-                }
-                let p: P = cmd.command.params()?;
-                if p.pierce {
-                    return Err(CdpError::unsupported("DOM pierced subtree descriptions"));
-                }
-                let depth = p.depth.unwrap_or(1);
-                if !(0..=32).contains(&depth) {
-                    return Err(CdpError::invalid_params("DOM depth must be between 0 and 32"));
-                }
-                let mut remaining = MAX_DESCRIPTION_NODES;
-                json!({"node":self.describe_dom_node(cmd.page,&page,node,depth as u32,&mut remaining)?})
-            }
-            "resolveNode" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct P {
-                    execution_context_id: Option<i64>,
-                    object_group: Option<String>,
-                }
-                let p: P = cmd.command.params()?;
-                let realms = self.with_frame_of_document(cmd.page, &page, |f| f.realms.clone()).ok_or_else(stale)?;
-                let realm = if let Some(id) = p.execution_context_id {
-                    let realm = self.target_realm(cmd.page, Some(id))?;
-                    if !realms.iter().any(|r| r.realm.id() == realm.id()) {
-                        return Err(CdpError::server("Execution context belongs to a different frame"));
-                    }
-                    realm
-                } else {
-                    realms.iter().find(|r| r.world.is_none()).map(|r| r.realm.clone()).ok_or_else(stale)?
-                };
-                let scope = realm.scope().map_err(remote::js_to_cdp)?;
-                let object = pyro_webapi::wrap_node(&scope, &page, node).map_err(remote::js_to_cdp)?;
-                let described = remote::describe(&scope, object.value(), false)?;
-                let handles = self.sessions.get(cmd.session_id).ok_or_else(stale)?.handles.clone();
-                json!({"object":remote::register(described,&handles,context_id(realm.id()),p.object_group.as_deref())?})
             }
             _ => {
                 let frame = self.with_frame_of_document(cmd.page, &page, |f| (f.parent.clone(), f.owner));
@@ -333,6 +604,23 @@ impl EngineHost {
                 let (rx, ry) = (rect.x, rect.y);
                 let quad =
                     to_root([rx, ry, rx + rect.width, ry, rx + rect.width, ry + rect.height, rx, ry + rect.height]);
+                #[derive(Serialize)]
+                struct BoxModel {
+                    content: [f64; 8],
+                    padding: [f64; 8],
+                    border: [f64; 8],
+                    margin: [f64; 8],
+                    width: i64,
+                    height: i64,
+                }
+                #[derive(Serialize)]
+                struct BoxModelResult {
+                    model: BoxModel,
+                }
+                #[derive(Serialize)]
+                struct ContentQuadsResult {
+                    quads: Vec<[f64; 8]>,
+                }
                 match (action, quads) {
                     ("getBoxModel", Some(q)) => {
                         let border = offset_quad(q.border, 0.0, 0.0, !q.transformed);
@@ -342,8 +630,21 @@ impl EngineHost {
                         let padding = inset(b);
                         let content = inset([b[0] + p[0], b[1] + p[1], b[2] + p[2], b[3] + p[3]]);
                         let margin = inset(m.map(|v| -v));
-                        json!({"model":{"content":to_root(content),"padding":to_root(padding),"border":to_root(border),"margin":to_root(margin),
-                            "width":q.width.round() as i64,"height":q.height.round() as i64}})
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &BoxModelResult {
+                                model: BoxModel {
+                                    content: to_root(content),
+                                    padding: to_root(padding),
+                                    border: to_root(border),
+                                    margin: to_root(margin),
+                                    width: q.width.round() as i64,
+                                    height: q.height.round() as i64,
+                                },
+                            },
+                            Some(cmd.session_id),
+                        )));
+                        return Ok(None);
                     }
                     ("getContentQuads", Some(q)) => {
                         let quads: Vec<[f64; 8]> = if q.fragments.is_empty() {
@@ -351,12 +652,38 @@ impl EngineHost {
                         } else {
                             q.fragments.iter().map(|f| to_root(offset_quad(*f, 0.0, 0.0, true))).collect()
                         };
-                        json!({ "quads": quads })
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &ContentQuadsResult { quads },
+                            Some(cmd.session_id),
+                        )));
+                        return Ok(None);
                     }
                     ("getBoxModel", None) => {
-                        json!({"model":{"content":quad,"padding":quad,"border":quad,"margin":quad,"width":rect.width.round() as i64,"height":rect.height.round() as i64}})
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &BoxModelResult {
+                                model: BoxModel {
+                                    content: quad,
+                                    padding: quad,
+                                    border: quad,
+                                    margin: quad,
+                                    width: rect.width.round() as i64,
+                                    height: rect.height.round() as i64,
+                                },
+                            },
+                            Some(cmd.session_id),
+                        )));
+                        return Ok(None);
                     }
-                    ("getContentQuads", None) => json!({"quads":[quad]}),
+                    ("getContentQuads", None) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &ContentQuadsResult { quads: vec![quad] },
+                            Some(cmd.session_id),
+                        )));
+                        return Ok(None);
+                    }
                     ("focus", _) => {
                         if !page.dom.borrow().is_focusable(node).map_err(dom_error)? {
                             return Err(CdpError::server("Node is not focusable"));

@@ -14,6 +14,7 @@
 //! (list markers, the `<select>` popup, text-field inner editors), name
 //! `sources`, and shadow/child-frame contents (an `<iframe>` is an `Iframe`
 //! leaf; its tree is fetched with `frameId`).
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -21,13 +22,13 @@ use pyro_dom::forms::InputType;
 use pyro_dom::layout::Layout;
 use pyro_dom::{Dom, NodeId, NodeKind};
 use pyro_webapi::PageDom;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::dom::NodeParams;
 use super::driver::{ax_name_in, aria_attr, aria_true, attr, id_refs, implicit_role, labels, local, normalize, role_of, text_of};
-use super::EngineHost;
-use crate::msg::{CdpError, CdpResult};
+use super::{EngineHost, Queued};
+use crate::msg::{self, CdpError, CdpResult};
 use crate::target::PageCommand;
 
 /// Most nodes one command builds; past it the command fails explicitly
@@ -210,7 +211,7 @@ fn static_role(role: &str) -> Option<&'static str> {
         "treegrid",
         "treeitem",
     ];
-    ROLES.iter().copied().find(|r| *r == role)
+    ROLES.binary_search(&role).ok().map(|i| ROLES[i])
 }
 
 fn from_role(role: &str) -> Class {
@@ -274,7 +275,7 @@ fn known_role(token: &str) -> bool {
         "sectionheader",
         "suggestion",
     ];
-    token == "img" || static_role(token).is_some() || EXTRA.contains(&token)
+    token == "img" || static_role(token).is_some() || EXTRA.binary_search(&token).is_ok()
 }
 
 /// `aria-label` with text or an `aria-labelledby`: what makes a `region` or `form` a landmark.
@@ -1265,6 +1266,102 @@ fn ax_id(node: NodeId) -> String {
     ((u64::from(node.generation()) << 32) | u64::from(node.index())).to_string()
 }
 
+#[derive(Serialize)]
+struct AxRelatedNodeOut {
+    #[serde(rename = "backendDOMNodeId", skip_serializing_if = "Option::is_none")]
+    backend_dom_node_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AxTypedStr<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    value: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AxIgnoredReasonOut {
+    name: &'static str,
+    value: AxIgnoredValueOut,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AxIgnoredValueOut {
+    Bool {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        value: bool,
+    },
+    IdRef {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        #[serde(rename = "relatedNodes")]
+        related_nodes: [AxRelatedNodeOut; 1],
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AxPropValueOut<'a> {
+    Plain(&'a Value),
+    NodeList {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        #[serde(rename = "relatedNodes")]
+        related_nodes: Vec<AxRelatedNodeOut>,
+    },
+    IdRefList {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        value: &'a str,
+        #[serde(rename = "relatedNodes")]
+        related_nodes: Vec<AxRelatedNodeOut>,
+    },
+}
+
+#[derive(Serialize)]
+struct AxPropOut<'a> {
+    name: &'static str,
+    value: AxPropValueOut<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AxNodeOut<'a> {
+    node_id: String,
+    ignored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignored_reasons: Option<[AxIgnoredReasonOut; 1]>,
+    role: AxTypedStr<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<AxTypedStr<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<AxTypedStr<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<Vec<AxPropOut<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
+    child_ids: Vec<String>,
+    #[serde(rename = "backendDOMNodeId", skip_serializing_if = "Option::is_none")]
+    backend_dom_node_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AxTreeResult<'a> {
+    nodes: Vec<AxNodeOut<'a>>,
+}
+
 impl<'h> Out<'h> {
     fn new(host: &'h mut EngineHost, key: crate::target::PageKey, page: Rc<PageDom>) -> Self {
         Out { host, key, page, ids: HashMap::new(), exhausted: false }
@@ -1292,97 +1389,109 @@ impl<'h> Out<'h> {
         Ok(id)
     }
 
-    fn related_node(&mut self, node: NodeId) -> CdpResult<serde_json::Map<String, Value>> {
-        let mut m = serde_json::Map::new();
-        if let Some(id) = self.backend(node)? {
-            m.insert("backendDOMNodeId".into(), json!(id));
-        }
-        Ok(m)
+    fn related_node(&mut self, node: NodeId) -> CdpResult<AxRelatedNodeOut> {
+        Ok(AxRelatedNodeOut { backend_dom_node_id: self.backend(node)?, idref: None, text: None })
     }
 
-    fn related(&mut self, nodes: &[(NodeId, String)], idrefs: bool) -> CdpResult<Vec<Value>> {
+    fn related(&mut self, nodes: &[(NodeId, String)], idrefs: bool) -> CdpResult<Vec<AxRelatedNodeOut>> {
         let dom = self.page.dom.clone();
         nodes
             .iter()
             .map(|(n, text)| {
-                let mut m = self.related_node(*n)?;
-                if idrefs {
-                    m.insert("idref".into(), json!(attr(&dom.borrow(), *n, "id").unwrap_or_default()));
+                let backend_dom_node_id = self.backend(*n)?;
+                let (idref, text) = if idrefs {
+                    (Some(attr(&dom.borrow(), *n, "id").unwrap_or_default().to_owned()), None)
                 } else {
-                    m.insert("text".into(), json!(text));
-                }
-                Ok(Value::Object(m))
+                    (None, Some(text.clone()))
+                };
+                Ok(AxRelatedNodeOut { backend_dom_node_id, idref, text })
             })
             .collect()
     }
 
     /// One node. `query` reports ignored nodes with their role and name, as
     /// Chromium's `queryAXTree` does; the tree commands report them as `none`.
-    fn node(&mut self, tree: &[AxNode], idx: usize, frame: Option<&str>, query: bool) -> CdpResult<Value> {
+    fn node<'a>(&mut self, tree: &'a [AxNode], idx: usize, frame: Option<&'a str>, query: bool) -> CdpResult<AxNodeOut<'a>> {
         let n = &tree[idx];
-        let backend = self.backend(n.node)?;
-        let mut v = serde_json::Map::new();
-        v.insert("nodeId".into(), json!(ax_id(n.node)));
-        v.insert("ignored".into(), json!(n.ignored.is_some()));
-        if let Some(why) = n.ignored {
-            let reason = match why {
-                Ignored::Uninteresting => json!({"name":"uninteresting","value":{"type":"boolean","value":true}}),
-                Ignored::Presentational => json!({"name":"presentationalRole","value":{"type":"boolean","value":true}}),
-                Ignored::AriaHiddenElement => {
-                    json!({"name":"ariaHiddenElement","value":{"type":"boolean","value":true}})
-                }
-                Ignored::NotRendered => json!({"name":"notRendered","value":{"type":"boolean","value":true}}),
-                Ignored::AriaHiddenSubtree(root) => {
-                    json!({"name":"ariaHiddenSubtree","value":{"type":"idref","relatedNodes":[self.related_node(root)?]}})
-                }
-                Ignored::LabelFor(control) => {
-                    json!({"name":"labelFor","value":{"type":"idref","relatedNodes":[self.related_node(control)?]}})
-                }
-            };
-            v.insert("ignoredReasons".into(), json!([reason]));
-        }
+        let backend_dom_node_id = self.backend(n.node)?;
+        let ignored_reasons = match n.ignored {
+            Some(why) => {
+                let reason = match why {
+                    Ignored::Uninteresting => AxIgnoredReasonOut {
+                        name: "uninteresting",
+                        value: AxIgnoredValueOut::Bool { ty: "boolean", value: true },
+                    },
+                    Ignored::Presentational => AxIgnoredReasonOut {
+                        name: "presentationalRole",
+                        value: AxIgnoredValueOut::Bool { ty: "boolean", value: true },
+                    },
+                    Ignored::AriaHiddenElement => AxIgnoredReasonOut {
+                        name: "ariaHiddenElement",
+                        value: AxIgnoredValueOut::Bool { ty: "boolean", value: true },
+                    },
+                    Ignored::NotRendered => AxIgnoredReasonOut {
+                        name: "notRendered",
+                        value: AxIgnoredValueOut::Bool { ty: "boolean", value: true },
+                    },
+                    Ignored::AriaHiddenSubtree(root) => AxIgnoredReasonOut {
+                        name: "ariaHiddenSubtree",
+                        value: AxIgnoredValueOut::IdRef { ty: "idref", related_nodes: [self.related_node(root)?] },
+                    },
+                    Ignored::LabelFor(control) => AxIgnoredReasonOut {
+                        name: "labelFor",
+                        value: AxIgnoredValueOut::IdRef { ty: "idref", related_nodes: [self.related_node(control)?] },
+                    },
+                };
+                Some([reason])
+            }
+            None => None,
+        };
         let show = n.ignored.is_none() || query;
-        let (ty, role) =
+        let (ty, role_val) =
             if show { (if n.internal { "internalRole" } else { "role" }, n.role()) } else { ("role", "none") };
-        v.insert("role".into(), json!({"type":ty,"value":role}));
-        if show {
-            v.insert("name".into(), json!({"type":"computedString","value":n.name}));
-        }
-        if n.ignored.is_none() {
-            if let Some(d) = &n.description {
-                v.insert("description".into(), json!({"type":"computedString","value":d}));
-            }
-            if let Some(value) = &n.value {
-                v.insert("value".into(), value.clone());
-            }
+        let properties = if n.ignored.is_none() {
             let mut props = Vec::with_capacity(n.props.len());
             for (name, prop) in &n.props {
                 let value = match prop {
-                    Prop::Plain(value) => value.clone(),
-                    Prop::Nodes(nodes) => json!({"type":"nodeList","relatedNodes":self.related(nodes, false)?}),
-                    Prop::IdRefs(attr, nodes) => {
-                        json!({"type":"idrefList","value":attr,"relatedNodes":self.related(nodes, true)?})
-                    }
+                    Prop::Plain(value) => AxPropValueOut::Plain(value),
+                    Prop::Nodes(nodes) => AxPropValueOut::NodeList {
+                        ty: "nodeList",
+                        related_nodes: self.related(nodes, false)?,
+                    },
+                    Prop::IdRefs(attr, nodes) => AxPropValueOut::IdRefList {
+                        ty: "idrefList",
+                        value: attr,
+                        related_nodes: self.related(nodes, true)?,
+                    },
                 };
-                props.push(json!({"name":name,"value":value}));
+                props.push(AxPropOut { name, value });
             }
-            v.insert("properties".into(), json!(props));
-        }
-        if let Some(p) = n.parent {
-            v.insert("parentId".into(), json!(ax_id(tree[p].node)));
-        }
-        let mut children = Vec::with_capacity(n.children.len());
+            Some(props)
+        } else {
+            None
+        };
+        let mut child_ids = Vec::with_capacity(n.children.len());
         for c in &n.children {
-            children.push(json!(ax_id(tree[*c].node)));
+            child_ids.push(ax_id(tree[*c].node));
         }
-        v.insert("childIds".into(), json!(children));
-        if let Some(id) = backend {
-            v.insert("backendDOMNodeId".into(), json!(id));
-        }
-        if let Some(frame) = frame.filter(|_| n.parent.is_none()) {
-            v.insert("frameId".into(), json!(frame));
-        }
-        Ok(Value::Object(v))
+        Ok(AxNodeOut {
+            node_id: ax_id(n.node),
+            ignored: n.ignored.is_some(),
+            ignored_reasons,
+            role: AxTypedStr { ty, value: role_val },
+            name: show.then(|| AxTypedStr { ty: "computedString", value: &n.name }),
+            description: if n.ignored.is_none() {
+                n.description.as_deref().map(|d| AxTypedStr { ty: "computedString", value: d })
+            } else {
+                None
+            },
+            value: if n.ignored.is_none() { n.value.as_ref() } else { None },
+            properties,
+            parent_id: n.parent.map(|p| ax_id(tree[p].node)),
+            child_ids,
+            backend_dom_node_id,
+            frame_id: frame.filter(|_| n.parent.is_none()),
+        })
     }
 }
 
@@ -1411,9 +1520,9 @@ impl EngineHost {
     pub(super) fn accessibility_domain(&mut self, action: &str, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<Value>> {
         match action {
             "enable" | "disable" => Ok(Some(json!({}))),
-            "getFullAXTree" => self.full_ax_tree(cmd).map(Some),
-            "getPartialAXTree" => self.partial_ax_tree(cmd).map(Some),
-            "queryAXTree" => self.query_ax_tree(cmd).map(Some),
+            "getFullAXTree" => self.full_ax_tree(cmd).map(|()| None),
+            "getPartialAXTree" => self.partial_ax_tree(cmd).map(|()| None),
+            "queryAXTree" => self.query_ax_tree(cmd).map(|()| None),
             _ => Err(CdpError::unsupported(&cmd.command.method)),
         }
     }
@@ -1434,7 +1543,7 @@ impl EngineHost {
         Ok((b.nodes, b.flattened, Some(frame_id)))
     }
 
-    fn full_ax_tree(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Value> {
+    fn full_ax_tree(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<()> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct P {
@@ -1451,10 +1560,16 @@ impl EngineHost {
         let page = frame.page_dom.ok_or_else(|| CdpError::invalid_params("No document for given frame found"))?;
         let (tree, _, frame) = self.build_ax(cmd, &page, false)?;
         let order = walk_to_depth(&tree, p.depth.map(|d| d.clamp(0, u32::MAX as i64) as u32));
-        let mut out = Out::new(self, cmd.page, page);
-        let nodes =
-            order.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), false)).collect::<CdpResult<Vec<_>>>()?;
-        Ok(json!({ "nodes": nodes }))
+        let nodes = {
+            let mut out = Out::new(self, cmd.page, page);
+            order.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), false)).collect::<CdpResult<Vec<_>>>()?
+        };
+        self.collector.push(Queued::Frame(msg::result_frame(
+            cmd.command.id,
+            &AxTreeResult { nodes },
+            Some(cmd.session_id),
+        )));
+        Ok(())
     }
 
     /// The tree node for a DOM node: its own, or (for a node that is not in
@@ -1497,15 +1612,21 @@ impl EngineHost {
         tree.len() - 1
     }
 
-    fn partial_ax_tree(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Value> {
+    fn partial_ax_tree(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<()> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct P {
+        struct P<'a> {
             fetch_relatives: Option<bool>,
+            node_id: Option<u64>,
+            backend_node_id: Option<u64>,
+            #[serde(borrow)]
+            object_id: Option<Cow<'a, str>>,
         }
-        let p: P = cmd.command.params()?;
-        let target: NodeParams = cmd.command.params()?;
-        let (page, node) = self.resolve_dom_node(cmd, &target)?;
+        let p: P<'_> = cmd.command.params_borrowed()?;
+        let (page, node) = self.resolve_dom_node(
+            cmd,
+            &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
+        )?;
         let (mut tree, flattened, frame) = self.build_ax(cmd, &page, true)?;
         let flattened = flattened.unwrap_or_default();
         let idx = self.ax_target(&page, &mut tree, &flattened, node);
@@ -1524,28 +1645,39 @@ impl EngineHost {
                 cur = tree[a].parent;
             }
         }
-        let mut out = Out::new(self, cmd.page, page);
-        let nodes =
-            order.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), false)).collect::<CdpResult<Vec<_>>>()?;
-        Ok(json!({ "nodes": nodes }))
+        let nodes = {
+            let mut out = Out::new(self, cmd.page, page);
+            order.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), false)).collect::<CdpResult<Vec<_>>>()?
+        };
+        self.collector.push(Queued::Frame(msg::result_frame(
+            cmd.command.id,
+            &AxTreeResult { nodes },
+            Some(cmd.session_id),
+        )));
+        Ok(())
     }
 
-    fn query_ax_tree(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Value> {
+    fn query_ax_tree(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<()> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct P {
-            accessible_name: Option<String>,
-            role: Option<String>,
+        struct P<'a> {
+            #[serde(borrow)]
+            accessible_name: Option<Cow<'a, str>>,
+            #[serde(borrow)]
+            role: Option<Cow<'a, str>>,
             node_id: Option<u64>,
             backend_node_id: Option<u64>,
-            object_id: Option<String>,
+            #[serde(borrow)]
+            object_id: Option<Cow<'a, str>>,
         }
-        let p: P = cmd.command.params()?;
+        let p: P<'_> = cmd.command.params_borrowed()?;
         if p.node_id.is_none() && p.backend_node_id.is_none() && p.object_id.is_none() {
             return Err(CdpError::invalid_params("Either nodeId, backendNodeId or objectId must be specified"));
         }
-        let target: NodeParams = cmd.command.params()?;
-        let (page, root) = self.resolve_dom_node(cmd, &target)?;
+        let (page, root) = self.resolve_dom_node(
+            cmd,
+            &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
+        )?;
         let (tree, _, frame) = self.build_ax(cmd, &page, false)?;
         let want_name = p.accessible_name.as_deref().map(normalize);
         let matches: Vec<usize> = {
@@ -1567,9 +1699,15 @@ impl EngineHost {
                 })
                 .collect()
         };
-        let mut out = Out::new(self, cmd.page, page);
-        let nodes =
-            matches.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), true)).collect::<CdpResult<Vec<_>>>()?;
-        Ok(json!({ "nodes": nodes }))
+        let nodes = {
+            let mut out = Out::new(self, cmd.page, page);
+            matches.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), true)).collect::<CdpResult<Vec<_>>>()?
+        };
+        self.collector.push(Queued::Frame(msg::result_frame(
+            cmd.command.id,
+            &AxTreeResult { nodes },
+            Some(cmd.session_id),
+        )));
+        Ok(())
     }
 }

@@ -18,7 +18,7 @@
 //! by the same [`ServerConfig`] timeouts.
 
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::net::{Shutdown, TcpStream};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -42,6 +42,8 @@ const BUSY_READ_INTERVAL: Duration = Duration::from_micros(100);
 /// Frames and bytes handed to one `writev(2)` (well under IOV_MAX).
 const MAX_BATCH: usize = 64;
 const MAX_BATCH_BYTES: usize = 64 * 1024;
+/// Bytes requested per non-blocking socket read directly into `Decoder`.
+const READ_CHUNK: usize = 64 * 1024;
 
 fn is_close(p: &Pending) -> bool {
     matches!(p, Pending::Control(c) if c.first() == Some(&0x88))
@@ -75,7 +77,6 @@ pub(crate) struct Conn {
     sock: TcpStream,
     watch: Rc<FdWatch>,
     decoder: Decoder,
-    chunk: Vec<u8>,
     read_ahead: usize,
     out: OutboundRx,
     control: VecDeque<Vec<u8>>,
@@ -118,7 +119,6 @@ impl Conn {
             sock,
             watch,
             decoder,
-            chunk: vec![0u8; 64 * 1024],
             read_ahead,
             out,
             control: VecDeque::new(),
@@ -225,9 +225,9 @@ impl Conn {
                 break;
             }
             self.stall_since = None;
-            match (&self.sock).read(&mut self.chunk) {
+            match self.decoder.read_from(&mut &self.sock, READ_CHUNK) {
                 Ok(0) => self.state = State::Gone,
-                Ok(n) => self.decoder.feed(&self.chunk[..n]),
+                Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => self.state = State::Gone,
@@ -309,9 +309,9 @@ impl Conn {
                 self.wait_socket(true);
                 continue;
             }
-            match (&self.sock).read(&mut self.chunk) {
+            match self.decoder.read_from(&mut &self.sock, READ_CHUNK) {
                 Ok(0) => self.state = State::Gone,
-                Ok(n) => self.decoder.feed(&self.chunk[..n]),
+                Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => self.wait_socket(self.write_blocked_since.is_some()),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => self.state = State::Gone,
@@ -394,7 +394,7 @@ impl Conn {
                 break;
             }
             let read = crate::perf::now();
-            match (&self.sock).read(&mut self.chunk) {
+            match self.decoder.read_from(&mut &self.sock, READ_CHUNK) {
                 Ok(0) => {
                     // The client went away without a close handshake: queued
                     // frames cannot be delivered.
@@ -403,9 +403,8 @@ impl Conn {
                     break;
                 }
                 Ok(n) => {
-                    self.decoder.feed(&self.chunk[..n]);
                     crate::perf::record_since("io.ws_read", read);
-                    drained = n < self.chunk.len();
+                    drained = n < READ_CHUNK;
                     self.just_drained = drained;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -537,13 +536,19 @@ impl Conn {
             }
             let written = {
                 let (first, offset) = self.current.as_ref().expect("set above");
-                let mut slices = [std::io::IoSlice::new(&[]); MAX_BATCH];
-                slices[0] = std::io::IoSlice::new(&first.as_ref()[*offset..]);
-                for (slot, p) in slices[1..].iter_mut().zip(&batch) {
-                    *slot = std::io::IoSlice::new(p.as_ref());
-                }
                 let write = crate::perf::now();
-                let r = (&self.sock).write_vectored(&slices[..batch.len() + 1]);
+                let r = if batch.is_empty() {
+                    // Single frame (the common synchronous reply case): avoid initializing
+                    // the 64-entry IoSlice array and use write(2) instead of writev(2).
+                    (&self.sock).write(&first.as_ref()[*offset..])
+                } else {
+                    let mut slices = [std::io::IoSlice::new(&[]); MAX_BATCH];
+                    slices[0] = std::io::IoSlice::new(&first.as_ref()[*offset..]);
+                    for (slot, p) in slices[1..].iter_mut().zip(&batch) {
+                        *slot = std::io::IoSlice::new(p.as_ref());
+                    }
+                    (&self.sock).write_vectored(&slices[..batch.len() + 1])
+                };
                 if r.is_ok() {
                     crate::perf::record_since("io.ws_write", write);
                 }

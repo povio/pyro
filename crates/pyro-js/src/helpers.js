@@ -675,6 +675,129 @@
       }
       return out;
     },
+    propertiesFlat(obj, ownOnly) {
+      const out = [];
+      let n = 0;
+      if (ownOnly) {
+        const names = getOwnPropertyNames(obj);
+        for (let i = 0; i < names.length; i++) {
+          const key = names[i];
+          const d = getOwnPropertyDescriptor(obj, key);
+          if (!d) continue;
+          let flags = (d.writable ? 1 : 0) | (d.configurable ? 2 : 0) | (d.enumerable ? 4 : 0) | 8;
+          out[n++] = key;
+          const fidx = n++;
+          if ('value' in d) {
+            flags |= 16;
+            out[n++] = d.value;
+          }
+          if (d.get) {
+            flags |= 32;
+            out[n++] = d.get;
+          }
+          if (d.set) {
+            flags |= 64;
+            out[n++] = d.set;
+          }
+          out[fidx] = flags;
+        }
+        const syms = getOwnPropertySymbols(obj);
+        for (let i = 0; i < syms.length; i++) {
+          const key = syms[i];
+          const d = getOwnPropertyDescriptor(obj, key);
+          if (!d) continue;
+          let flags = (d.writable ? 1 : 0) | (d.configurable ? 2 : 0) | (d.enumerable ? 4 : 0) | 8 | 128;
+          out[n++] = String(key);
+          const fidx = n++;
+          if ('value' in d) {
+            flags |= 16;
+            out[n++] = d.value;
+          }
+          if (d.get) {
+            flags |= 32;
+            out[n++] = d.get;
+          }
+          if (d.set) {
+            flags |= 64;
+            out[n++] = d.set;
+          }
+          out[n++] = key;
+          out[fidx] = flags;
+        }
+        return out;
+      }
+      const seen = new Set();
+      const add = (k) => apply(setAdd, seen, [k]);
+      const has = (k) => apply(setHas, seen, [k]);
+      let o = obj;
+      let isOwn = true;
+      while (o !== null && o !== undefined) {
+        const names = getOwnPropertyNames(o);
+        for (let i = 0; i < names.length; i++) {
+          const key = names[i];
+          if (has(key)) continue;
+          add(key);
+          const d = getOwnPropertyDescriptor(o, key);
+          if (!d) continue;
+          let flags = (d.writable ? 1 : 0) | (d.configurable ? 2 : 0) | (d.enumerable ? 4 : 0) | (isOwn ? 8 : 0);
+          out[n++] = key;
+          const fidx = n++;
+          if ('value' in d) {
+            flags |= 16;
+            out[n++] = d.value;
+          } else if (!isOwn && d.get) {
+            try {
+              const val = reflectGet(o, key, obj);
+              flags |= 16;
+              out[n++] = val;
+            } catch (_) {}
+          }
+          if (d.get) {
+            flags |= 32;
+            out[n++] = d.get;
+          }
+          if (d.set) {
+            flags |= 64;
+            out[n++] = d.set;
+          }
+          out[fidx] = flags;
+        }
+        const syms = getOwnPropertySymbols(o);
+        for (let i = 0; i < syms.length; i++) {
+          const key = syms[i];
+          if (has(key)) continue;
+          add(key);
+          const d = getOwnPropertyDescriptor(o, key);
+          if (!d) continue;
+          let flags = (d.writable ? 1 : 0) | (d.configurable ? 2 : 0) | (d.enumerable ? 4 : 0) | (isOwn ? 8 : 0) | 128;
+          out[n++] = String(key);
+          const fidx = n++;
+          if ('value' in d) {
+            flags |= 16;
+            out[n++] = d.value;
+          } else if (!isOwn && d.get) {
+            try {
+              const val = reflectGet(o, key, obj);
+              flags |= 16;
+              out[n++] = val;
+            } catch (_) {}
+          }
+          if (d.get) {
+            flags |= 32;
+            out[n++] = d.get;
+          }
+          if (d.set) {
+            flags |= 64;
+            out[n++] = d.set;
+          }
+          out[n++] = key;
+          out[fidx] = flags;
+        }
+        o = getPrototypeOf(o);
+        isOwn = false;
+      }
+      return out;
+    },
     // CDP `Runtime.ObjectPreview` of `v` as JSON text (V8's shape: up to 5
     // properties of an object, 100 of an array, 5 entries of a Map/Set;
     // internal slots as `[[PrimitiveValue]]`/`[[PromiseState]]`).
@@ -690,9 +813,15 @@
     internals(obj, withPrototype) {
       const out = [];
       if (withPrototype) apply(arrayPush, out, [['[[Prototype]]', getPrototypeOf(obj)]]);
-      const prim = primitiveOf(obj);
-      if (prim) apply(arrayPush, out, [['[[PrimitiveValue]]', prim.value]]);
-      const kind = collectionKind(obj);
+      if (obj === null || typeof obj !== 'object') return out;
+      const tag = apply(objToString, obj, []);
+      const pf = PRIMITIVE_VALUE_OF[tag];
+      if (pf) {
+        try { apply(arrayPush, out, [['[[PrimitiveValue]]', apply(pf, obj, [])]]); } catch (_) {}
+      }
+      const kind = (tag === '[object Map]' || tag === '[object Set]' || obj instanceof MapC || obj instanceof SetC || (toStringTag in obj))
+        ? collectionKind(obj)
+        : undefined;
       if (kind) {
         const entries = [];
         const it = apply(kind === 'map' ? mapEntries : setValues, obj, []);

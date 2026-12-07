@@ -59,16 +59,34 @@ impl CdpError {
 
 pub type CdpResult<T> = Result<T, CdpError>;
 
+/// Borrowed raw JSON slice for command parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct RawParams<'a>(&'a str);
+
+impl<'a> RawParams<'a> {
+    pub fn get(&self) -> &'a str {
+        self.0
+    }
+}
+
 /// A parsed command. Borrows from the message text.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct Command<'a> {
     pub id: u64,
-    #[serde(borrow)]
     pub method: Cow<'a, str>,
+    params: Option<&'a str>,
+    pub session_id: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SerdeCommand<'a> {
+    id: u64,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
     #[serde(borrow, default)]
     params: Option<&'a RawValue>,
     #[serde(rename = "sessionId", borrow, default)]
-    pub session_id: Option<Cow<'a, str>>,
+    session_id: Option<Cow<'a, str>>,
 }
 
 impl<'a> Command<'a> {
@@ -84,7 +102,7 @@ impl<'a> Command<'a> {
     /// Deserializes params into `T`; absent params deserialize from `{}`.
     pub fn params<T: DeserializeOwned>(&self) -> CdpResult<T> {
         let _t = crate::perf::span("cdp.params");
-        let raw = self.params.map_or("{}", RawValue::get);
+        let raw = self.params.unwrap_or("{}");
         serde_json::from_str(raw).map_err(|e| CdpError::invalid_params(format!("Invalid parameters: {e}")))
     }
 
@@ -93,12 +111,12 @@ impl<'a> Command<'a> {
     /// `functionDeclaration`).
     pub fn params_borrowed<T: Deserialize<'a>>(&self) -> CdpResult<T> {
         let _t = crate::perf::span("cdp.params");
-        let raw = self.params.map_or("{}", RawValue::get);
+        let raw = self.params.unwrap_or("{}");
         serde_json::from_str(raw).map_err(|e| CdpError::invalid_params(format!("Invalid parameters: {e}")))
     }
 
-    pub fn raw_params(&self) -> Option<&'a RawValue> {
-        self.params
+    pub fn raw_params(&self) -> Option<RawParams<'a>> {
+        self.params.map(RawParams)
     }
 }
 
@@ -111,22 +129,380 @@ pub struct ParseFailure {
     pub error: CdpError,
 }
 
-pub fn parse_command(text: &str) -> Result<Command<'_>, ParseFailure> {
-    serde_json::from_str::<Command<'_>>(text).map_err(|e| {
-        // Recover id/sessionId so a client waiting on that id is answered.
-        #[derive(Deserialize)]
-        struct Loose<'a> {
-            id: Option<u64>,
-            #[serde(rename = "sessionId", borrow)]
-            session_id: Option<Cow<'a, str>>,
+#[inline]
+pub fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Scans a JSON string literal starting at the opening `"` (`b[start] == b'"'`),
+/// validating RFC 8259 syntax (no unescaped control chars `< 0x20`, valid escapes).
+/// Returns the byte index immediately after the closing `"`, or `None` on invalid
+/// syntax or `\uDxxx` surrogate escapes (so callers can fall back to `serde_json`).
+pub fn skip_json_string(b: &[u8], start: usize) -> Option<usize> {
+    if b.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    loop {
+        while i + 8 <= b.len() {
+            let w = u64::from_ne_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+            let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+            let q = w ^ 0x2222_2222_2222_2222;
+            let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
+            let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+            let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & 0x8080_8080_8080_8080;
+            if (ctrl | quote | slash) == 0 {
+                i += 8;
+            } else {
+                break;
+            }
         }
-        let loose = serde_json::from_str::<Loose<'_>>(text).ok();
-        let code = if loose.is_some() { code::INVALID_REQUEST } else { code::PARSE_ERROR };
-        ParseFailure {
-            id: loose.as_ref().and_then(|l| l.id),
-            session_id: loose.and_then(|l| l.session_id.map(Cow::into_owned)),
-            error: CdpError::new(code, format!("Message must be a valid command: {e}")),
+        loop {
+            let byte = *b.get(i)?;
+            if byte == b'"' {
+                return Some(i + 1);
+            } else if byte == b'\\' {
+                i += 1;
+                let esc = *b.get(i)?;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
+                    b'u' => {
+                        let hex = b.get(i + 1..i + 5)?;
+                        if !hex.iter().all(|c| c.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        // Surrogates need pair validation; let serde_json handle them.
+                        if (hex[0] | 0x20) == b'd' {
+                            return None;
+                        }
+                        i += 5;
+                    }
+                    _ => return None,
+                }
+                break; // resume SWAR loop after escape
+            } else if byte < 0x20 {
+                return None;
+            } else {
+                i += 1;
+            }
         }
+    }
+}
+
+fn skip_json_number(b: &[u8], mut i: usize) -> Option<usize> {
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match *b.get(i)? {
+        b'0' => i += 1,
+        b'1'..=b'9' => {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        if !b.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !b.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+pub fn skip_json_value(b: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > 64 {
+        return None;
+    }
+    let i = skip_json_ws(b, start);
+    match *b.get(i)? {
+        b'"' => skip_json_string(b, i),
+        b'{' => {
+            let mut j = skip_json_ws(b, i + 1);
+            if b.get(j) == Some(&b'}') {
+                return Some(j + 1);
+            }
+            loop {
+                j = skip_json_string(b, j)?;
+                j = skip_json_ws(b, j);
+                if b.get(j) != Some(&b':') {
+                    return None;
+                }
+                j = skip_json_value(b, j + 1, depth + 1)?;
+                j = skip_json_ws(b, j);
+                match b.get(j) {
+                    Some(&b',') => j = skip_json_ws(b, j + 1),
+                    Some(&b'}') => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut j = skip_json_ws(b, i + 1);
+            if b.get(j) == Some(&b']') {
+                return Some(j + 1);
+            }
+            loop {
+                j = skip_json_value(b, j, depth + 1)?;
+                j = skip_json_ws(b, j);
+                match b.get(j) {
+                    Some(&b',') => j = skip_json_ws(b, j + 1),
+                    Some(&b']') => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b't' => b[i..].starts_with(b"true").then_some(i + 4),
+        b'f' => b[i..].starts_with(b"false").then_some(i + 5),
+        b'n' => b[i..].starts_with(b"null").then_some(i + 4),
+        b'-' | b'0'..=b'9' => skip_json_number(b, i),
+        _ => None,
+    }
+}
+
+/// Scans an unescaped JSON string starting at `b[start] == b'"'`, returning
+/// `(inner_slice, end_index_after_quote)`. Returns `None` if it contains `\` or
+/// unescaped control bytes `< 0x20`.
+pub fn scan_plain_str(text: &str, start: usize) -> Option<(&str, usize)> {
+    let b = text.as_bytes();
+    if b.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < b.len() {
+        let byte = b[i];
+        if byte == b'"' {
+            return Some((&text[start + 1..i], i + 1));
+        }
+        if byte == b'\\' || byte < 0x20 {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn parse_u64_digits(b: &[u8], start: usize) -> Option<(u64, usize)> {
+    let first = *b.get(start)?;
+    if first == b'0' {
+        if b.get(start + 1).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        return Some((0, start + 1));
+    }
+    if !matches!(first, b'1'..=b'9') {
+        return None;
+    }
+    let mut val = u64::from(first - b'0');
+    let mut i = start + 1;
+    while i < b.len() && b[i].is_ascii_digit() {
+        val = val.checked_mul(10)?.checked_add(u64::from(b[i] - b'0'))?;
+        i += 1;
+    }
+    // Reject float syntax like 1.0 or 1e2 so serde_json handles it.
+    if matches!(b.get(i), Some(b'.' | b'e' | b'E')) {
+        return None;
+    }
+    Some((val, i))
+}
+
+pub fn parse_i64_digits(b: &[u8], start: usize) -> Option<(i64, usize)> {
+    let (neg, dstart) = if b.get(start) == Some(&b'-') { (true, start + 1) } else { (false, start) };
+    let (abs, end) = parse_u64_digits(b, dstart)?;
+    let val = if neg {
+        if abs == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else {
+            -i64::try_from(abs).ok()?
+        }
+    } else {
+        i64::try_from(abs).ok()?
+    };
+    Some((val, end))
+}
+
+#[inline]
+pub fn parse_json_bool(b: &[u8], pos: usize) -> Option<(bool, usize)> {
+    if b[pos..].starts_with(b"true") {
+        Some((true, pos + 4))
+    } else if b[pos..].starts_with(b"false") {
+        Some((false, pos + 5))
+    } else {
+        None
+    }
+}
+
+/// Fast parser for single-field JSON objects of the form `{"<expected_key>":"<plain_value>"}`.
+/// Returns `None` on escapes, extra fields, or unexpected syntax so callers fall back to `serde_json`.
+pub fn parse_single_string_param<'a>(raw: &'a str, expected_key: &str) -> Option<&'a str> {
+    let b = raw.as_bytes();
+    let mut i = skip_json_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(b, i + 1);
+    let (key, next) = scan_plain_str(raw, i)?;
+    if key != expected_key {
+        return None;
+    }
+    i = skip_json_ws(b, next);
+    if b.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_json_ws(b, i + 1);
+    let (val, next) = scan_plain_str(raw, i)?;
+    i = skip_json_ws(b, next);
+    if b.get(i) != Some(&b'}') {
+        return None;
+    }
+    i = skip_json_ws(b, i + 1);
+    if i != b.len() {
+        return None;
+    }
+    Some(val)
+}
+
+/// True when `s` can be written verbatim inside JSON quotes without escaping.
+#[inline]
+pub fn is_plain_json_str(s: &str) -> bool {
+    s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
+/// Appends decimal ASCII representation of `v` to `buf` without `core::fmt`.
+#[inline]
+pub fn write_u64(buf: &mut Vec<u8>, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[pos..]);
+}
+
+/// Appends decimal ASCII representation of `v` to `buf` without `core::fmt`.
+#[inline]
+pub fn write_i64(buf: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        buf.push(b'-');
+    }
+    write_u64(buf, v.unsigned_abs());
+}
+
+fn fast_parse_command(text: &str) -> Option<Command<'_>> {
+    let b = text.as_bytes();
+    let mut i = skip_json_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(b, i + 1);
+    if b.get(i) == Some(&b'}') {
+        return None; // missing id/method
+    }
+    let mut id: Option<u64> = None;
+    let mut method: Option<&str> = None;
+    let mut params: Option<&str> = None;
+    let mut saw_params = false;
+    let mut session_id: Option<&str> = None;
+    let mut saw_session = false;
+    loop {
+        let (key, next) = scan_plain_str(text, i)?;
+        i = skip_json_ws(b, next);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_json_ws(b, i + 1);
+        match key {
+            "id" => {
+                if id.is_some() {
+                    return None;
+                }
+                let (v, end) = parse_u64_digits(b, i)?;
+                id = Some(v);
+                i = end;
+            }
+            "method" => {
+                if method.is_some() {
+                    return None;
+                }
+                let (v, end) = scan_plain_str(text, i)?;
+                method = Some(v);
+                i = end;
+            }
+            "params" => {
+                if saw_params {
+                    return None;
+                }
+                saw_params = true;
+                if b[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    let end = skip_json_value(b, i, 0)?;
+                    params = Some(&text[i..end]);
+                    i = end;
+                }
+            }
+            "sessionId" => {
+                if saw_session {
+                    return None;
+                }
+                saw_session = true;
+                if b[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    let (v, end) = scan_plain_str(text, i)?;
+                    session_id = Some(v);
+                    i = end;
+                }
+            }
+            _ => {
+                i = skip_json_value(b, i, 0)?;
+            }
+        }
+        i = skip_json_ws(b, i);
+        match b.get(i) {
+            Some(&b',') => i = skip_json_ws(b, i + 1),
+            Some(&b'}') => {
+                i = skip_json_ws(b, i + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    Some(Command {
+        id: id?,
+        method: Cow::Borrowed(method?),
+        params,
+        session_id: session_id.map(Cow::Borrowed),
     })
 }
 
@@ -150,6 +526,58 @@ pub fn binary_result_frame(id: u64, data: &[u8], pyro: &serde_json::Value, sessi
         }
         payload.push(b'}');
     }
+    frame
+}
+
+pub fn parse_command(text: &str) -> Result<Command<'_>, ParseFailure> {
+    if let Some(cmd) = fast_parse_command(text) {
+        return Ok(cmd);
+    }
+    serde_json::from_str::<SerdeCommand<'_>>(text)
+        .map(|c| Command {
+            id: c.id,
+            method: c.method,
+            params: c.params.map(RawValue::get),
+            session_id: c.session_id,
+        })
+        .map_err(|e| {
+            // Recover id/sessionId so a client waiting on that id is answered.
+            #[derive(Deserialize)]
+            struct Loose<'a> {
+                id: Option<u64>,
+                #[serde(rename = "sessionId", borrow)]
+                session_id: Option<Cow<'a, str>>,
+            }
+            let loose = serde_json::from_str::<Loose<'_>>(text).ok();
+            let code = if loose.is_some() { code::INVALID_REQUEST } else { code::PARSE_ERROR };
+            ParseFailure {
+                id: loose.as_ref().and_then(|l| l.id),
+                session_id: loose.and_then(|l| l.session_id.map(Cow::into_owned)),
+                error: CdpError::new(code, format!("Message must be a valid command: {e}")),
+            }
+        })
+}
+
+/// Serializes `{"id":..,"result":{},"sessionId":..}` straight into a pooled
+/// frame without `serde_json` overhead when `session_id` needs no escaping.
+pub fn empty_result_frame(id: u64, session_id: Option<&str>) -> OutFrame {
+    if let Some(sid) = session_id {
+        if !is_plain_json_str(sid) {
+            return result_frame(id, &Empty {}, session_id);
+        }
+    }
+    let _t = crate::perf::span("json.serialize");
+    let mut frame = OutFrame::take_pooled(96);
+    let buf = frame.payload();
+    buf.extend_from_slice(br#"{"id":"#);
+    write_u64(buf, id);
+    buf.extend_from_slice(br#","result":{}"#);
+    if let Some(sid) = session_id {
+        buf.extend_from_slice(br#","sessionId":""#);
+        buf.extend_from_slice(sid.as_bytes());
+        buf.push(b'"');
+    }
+    buf.push(b'}');
     frame
 }
 
@@ -199,37 +627,11 @@ pub fn event_frame<T: Serialize + ?Sized>(method: &str, params: &T, session_id: 
     to_frame(&Out { method, params, session_id })
 }
 
-/// Scratch buffers above this size are not kept for the next message.
-const SCRATCH_KEEP: usize = 256 * 1024;
-
-thread_local! {
-    /// Serialization scratch: a message is written here, then copied once
-    /// into a frame of exactly its size, instead of growing the frame from a
-    /// guess (several reallocations and copies for a typical reply).
-    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 fn to_frame<T: Serialize>(value: &T) -> OutFrame {
     let _t = crate::perf::span("json.serialize");
-    // Serializing plain structs/maps into a Vec cannot fail.
-    let direct = |value: &T| {
-        let mut frame = OutFrame::with_capacity(128);
-        serde_json::to_writer(frame.payload(), value).expect("CDP message serializes");
-        frame
-    };
-    SCRATCH.with(|scratch| {
-        let Ok(mut scratch) = scratch.try_borrow_mut() else { return direct(value) };
-        let mut buf = OutFrame::with_buffer(std::mem::take(&mut *scratch));
-        serde_json::to_writer(buf.payload(), value).expect("CDP message serializes");
-        if buf.payload_len() > SCRATCH_KEEP {
-            // A large message keeps the buffer it was written into.
-            return buf;
-        }
-        let mut frame = OutFrame::with_capacity(buf.payload_len());
-        frame.payload().extend_from_slice(buf.payload_bytes());
-        *scratch = buf.into_buffer();
-        frame
-    })
+    let mut frame = OutFrame::take_pooled(256);
+    serde_json::to_writer(frame.payload(), value).expect("CDP message serializes");
+    frame
 }
 
 /// Empty `{}` result for commands that return nothing.
@@ -308,8 +710,47 @@ mod tests {
     }
 
     #[test]
+    fn fast_parser_matches_serde_on_edge_cases() {
+        // Escaped function declaration with newlines, quotes, unicode.
+        let big = format!(
+            r#"{{"id":42,"method":"Runtime.callFunctionOn","params":{{"functionDeclaration":"function(a){{\n  const s = \"hi\\t\\u0041\";\n  return a + 1;\n}}","arguments":[{{"value":1.5e-2}},{{"value":null}},{{"value":true}},{{"value":false}}]}},"sessionId":"S9"}}"#
+        );
+        let cmd = parse_command(&big).unwrap();
+        assert_eq!(cmd.id, 42);
+        assert_eq!(cmd.method, "Runtime.callFunctionOn");
+        assert_eq!(cmd.session_id(), Some("S9"));
+        assert!(cmd.raw_params().unwrap().get().starts_with('{'));
+
+        // Null params / sessionId
+        let cmd = parse_command(r#"{"id":0,"method":"Page.enable","params":null,"sessionId":null}"#).unwrap();
+        assert_eq!(cmd.id, 0);
+        assert!(cmd.raw_params().is_none());
+        assert!(cmd.session_id().is_none());
+
+        // Malformed JSON inside params must still fail with PARSE_ERROR
+        let err = parse_command(r#"{"id":9,"method":"X.y","params":{bad}}"#).unwrap_err();
+        assert_eq!(err.error.code, code::PARSE_ERROR);
+
+        // Unescaped control char inside string must fail with PARSE_ERROR
+        let err = parse_command("{\"id\":9,\"method\":\"X.y\",\"params\":{\"a\":\"x\ny\"}}").unwrap_err();
+        assert_eq!(err.error.code, code::PARSE_ERROR);
+
+        // Trailing garbage must fail with PARSE_ERROR
+        let err = parse_command(r#"{"id":9,"method":"X.y"} trailing"#).unwrap_err();
+        assert_eq!(err.error.code, code::PARSE_ERROR);
+
+        // Surrogate pair in params falls back to serde_json and still succeeds
+        let cmd = parse_command(r#"{"id":5,"method":"X.y","params":{"s":"\uD83D\uDE00"}}"#).unwrap();
+        assert_eq!(cmd.id, 5);
+    }
+
+    #[test]
     fn serializes_envelopes() {
         assert_eq!(text(result_frame(1, &Empty {}, None)), r#"{"id":1,"result":{}}"#);
+        assert_eq!(text(empty_result_frame(1, None)), r#"{"id":1,"result":{}}"#);
+        assert_eq!(text(empty_result_frame(42, Some("S1"))), r#"{"id":42,"result":{},"sessionId":"S1"}"#);
+        assert_eq!(parse_single_string_param(r#"{"objectId":"1.2"}"#, "objectId"), Some("1.2"));
+        assert_eq!(parse_single_string_param(r#"{"objectId":"1.2","extra":1}"#, "objectId"), None);
         assert_eq!(
             text(error_frame(Some(2), &CdpError::method_not_found("X.y"), Some("S"))),
             r#"{"id":2,"error":{"code":-32601,"message":"'X.y' wasn't found"},"sessionId":"S"}"#

@@ -11,14 +11,15 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 
-use markup5ever::ns;
+use markup5ever::{local_name, ns, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::parser::{ArithOp, Axis, CmpOp, Expr, Func, NodeTest, PathStart, Step};
 use super::tokenizer::is_xml_space;
 use super::{XPathError, XPathNode, XPathValue};
 use crate::dom::Dom;
-use crate::node::{DocumentKind, NodeKind, NIL};
+use crate::node::{Atom, DocumentKind, ElementData, NodeKind, NIL};
+use crate::select_query::{next_in_walk, subtree_bits};
 
 /// Internal node reference: slot index, or (owner element slot, attribute
 /// index).
@@ -56,6 +57,9 @@ const PAIRWISE_SORT_MAX: usize = 32;
 struct Eval<'d> {
     dom: &'d Dom,
     source: &'d str,
+    /// Cached owner_doc of the context node and whether it is an HTML document.
+    ctx_doc: u32,
+    ctx_is_html: bool,
     /// slot -> (tree root, pre-order index), filled per tree on demand.
     order: RefCell<FxHashMap<u32, (u32, u32)>>,
     indexed_roots: RefCell<FxHashSet<u32>>,
@@ -82,9 +86,29 @@ fn to_public(dom: &Dom, n: XN) -> XPathNode {
     }
 }
 
-pub(crate) fn evaluate(dom: &Dom, expr: &Expr, source: &str, context: XPathNode) -> Result<XPathValue, XPathError> {
+pub(crate) fn evaluate_limited(
+    dom: &Dom,
+    expr: &Expr,
+    fast: Option<&FastPlan>,
+    source: &str,
+    context: XPathNode,
+    limit: Option<usize>,
+) -> Result<XPathValue, XPathError> {
     let node = to_internal(dom, context)?;
-    let ev = Eval { dom, source, order: Default::default(), indexed_roots: Default::default() };
+    if let (XN::N(ctx_slot), Some(plan)) = (node, fast) {
+        return Ok(XPathValue::NodeSet(run_fast_plan(dom, plan, ctx_slot, limit)));
+    }
+    let ctx_doc = dom.n(node.owner()).owner_doc;
+    let ctx_is_html = ctx_doc != NIL
+        && matches!(&dom.n(ctx_doc).kind, NodeKind::Document(d) if d.kind == DocumentKind::Html);
+    let ev = Eval {
+        dom,
+        source,
+        ctx_doc,
+        ctx_is_html,
+        order: Default::default(),
+        indexed_roots: Default::default(),
+    };
     Ok(match ev.eval(expr, Ctx { node, pos: 1, size: 1 })? {
         Val::Nodes(v) => XPathValue::NodeSet(v.into_iter().map(|n| to_public(dom, n)).collect()),
         Val::Num(n) => XPathValue::Number(n),
@@ -93,12 +117,1616 @@ pub(crate) fn evaluate(dom: &Dom, expr: &Expr, source: &str, context: XPathNode)
     })
 }
 
+// ============================================================================
+// Pre-compiled FastPlan for common XPath 1.0 locator patterns
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FastStart {
+    Root,
+    Context,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TagMatcher {
+    local_lower: LocalName,
+    local_exact: LocalName,
+    sum_name: u32,
+    html_subtree_bit: u64,
+}
+
+impl TagMatcher {
+    fn new(name: &str) -> Self {
+        let local_exact = LocalName::from(name);
+        let local_lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            LocalName::from(name.to_ascii_lowercase())
+        } else {
+            local_exact.clone()
+        };
+        let sum_name = crate::dom::name_hash(&local_lower);
+        let html_subtree_bit = html_tag_subtree_bit(&local_lower);
+        Self { local_lower, local_exact, sum_name, html_subtree_bit }
+    }
+
+    #[inline(always)]
+    fn matches(&self, el: &ElementData, html_doc: bool) -> bool {
+        if html_doc {
+            el.is_html()
+                && (el.name.local == self.local_lower
+                    || el.name.local.as_bytes().eq_ignore_ascii_case(self.local_lower.as_bytes()))
+        } else {
+            el.name.ns.is_empty() && el.name.local == self.local_exact
+        }
+    }
+
+    #[inline(always)]
+    fn subtree_bit(&self, html_doc: bool) -> u64 {
+        if html_doc {
+            self.html_subtree_bit
+        } else {
+            0
+        }
+    }
+}
+
+fn html_tag_subtree_bit(local_lower: &LocalName) -> u64 {
+    match *local_lower {
+        local_name!("button") => subtree_bits::HAS_BUTTON,
+        local_name!("input") => subtree_bits::HAS_INPUT,
+        local_name!("a")
+        | local_name!("area")
+        | local_name!("summary")
+        | local_name!("details")
+        | local_name!("option") => subtree_bits::HAS_INTERACTIVE,
+        local_name!("select") | local_name!("textarea") => {
+            subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL
+        }
+        local_name!("fieldset")
+        | local_name!("output")
+        | local_name!("meter")
+        | local_name!("progress") => subtree_bits::HAS_FORM_CONTROL,
+        local_name!("label") => subtree_bits::HAS_LABEL,
+        local_name!("h1")
+        | local_name!("h2")
+        | local_name!("h3")
+        | local_name!("h4")
+        | local_name!("h5")
+        | local_name!("h6") => subtree_bits::HAS_HEADING,
+        local_name!("img") => subtree_bits::HAS_IMG,
+        local_name!("table")
+        | local_name!("tr")
+        | local_name!("td")
+        | local_name!("th")
+        | local_name!("thead")
+        | local_name!("tbody")
+        | local_name!("tfoot")
+        | local_name!("caption") => subtree_bits::HAS_TABLE,
+        local_name!("ul") | local_name!("ol") | local_name!("menu") | local_name!("li") => subtree_bits::HAS_LIST,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AttrMatcher {
+    local_lower: LocalName,
+    local_exact: LocalName,
+    attr_bit: u32,
+    /// `subtree_bits::*` guaranteed when the attribute is present (only when `local_exact == local_lower`).
+    subtree_bit: u64,
+    is_id: bool,
+    is_testid: bool,
+}
+
+impl AttrMatcher {
+    fn new(name: &str) -> Self {
+        let local_exact = LocalName::from(name);
+        let is_all_lower = !name.bytes().any(|b| b.is_ascii_uppercase());
+        let local_lower = if is_all_lower {
+            local_exact.clone()
+        } else {
+            LocalName::from(name.to_ascii_lowercase())
+        };
+        let attr_bit = crate::dom::attr_bit(&local_lower);
+        let is_id = local_lower == local_name!("id");
+        let is_testid = &*local_lower == "data-testid";
+        // Only set subtree_bit when the XPath attribute name is already lowercase
+        // (foreign/XML elements match case-sensitively, while compute_node_mask only
+        // sets bits on lowercase attribute local names).
+        let subtree_bit = if is_all_lower {
+            match &*local_lower {
+                "role" => subtree_bits::HAS_ROLE_ATTR,
+                "data-testid" => subtree_bits::HAS_TESTID,
+                "href" => subtree_bits::HAS_HREF,
+                "placeholder" => subtree_bits::HAS_PLACEHOLDER,
+                "alt" => subtree_bits::HAS_ALT,
+                "title" => subtree_bits::HAS_TITLE,
+                "tabindex" | "contenteditable" => subtree_bits::HAS_INTERACTIVE,
+                "aria-label" | "aria-labelledby" => subtree_bits::HAS_LABEL | subtree_bits::HAS_ARIA_ATTR,
+                s if s.starts_with("aria-") => subtree_bits::HAS_ARIA_ATTR,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        Self { local_lower, local_exact, attr_bit, subtree_bit, is_id, is_testid }
+    }
+
+    #[inline(always)]
+    fn matches_name(&self, el: &ElementData, html_doc: bool, attr_local: &LocalName) -> bool {
+        if html_doc && el.is_html() {
+            *attr_local == self.local_lower
+                || attr_local.as_bytes().eq_ignore_ascii_case(self.local_lower.as_bytes())
+        } else {
+            *attr_local == self.local_exact
+        }
+    }
+
+    #[inline(always)]
+    fn find_value<'a>(&self, el: &'a ElementData, html_doc: bool) -> Option<&'a str> {
+        el.attrs
+            .iter()
+            .find(|a| a.name.ns.is_empty() && self.matches_name(el, html_doc, &a.name.local))
+            .map(|a| &*a.value)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FastPred {
+    AttrExists(AttrMatcher),
+    AttrEq {
+        attr: AttrMatcher,
+        val: String,
+        id_atom: Option<Atom>,
+    },
+    AttrNeq {
+        attr: AttrMatcher,
+        val: String,
+    },
+    AttrContains {
+        attr: AttrMatcher,
+        val: String,
+    },
+    AttrStartsWith {
+        attr: AttrMatcher,
+        val: String,
+    },
+    TextEq(String),
+    TextContains(String),
+    TextStartsWith(String),
+    NormalizeSpaceEq(String),
+    NormalizeSpaceContains(String),
+    ChildTextEq {
+        child: TagMatcher,
+        val: String,
+    },
+    ChildExists(TagMatcher),
+    Not(Box<FastPred>),
+    And(Vec<FastPred>),
+    Or(Vec<FastPred>),
+}
+
+impl FastPred {
+    fn required_attr_mask(&self) -> u32 {
+        match self {
+            FastPred::AttrExists(a) | FastPred::AttrEq { attr: a, .. } | FastPred::AttrNeq { attr: a, .. } => {
+                a.attr_bit
+            }
+            FastPred::AttrContains { attr: a, val } | FastPred::AttrStartsWith { attr: a, val } => {
+                if val.is_empty() { 0 } else { a.attr_bit }
+            }
+            FastPred::And(ps) => ps.iter().fold(0u32, |acc, p| acc | p.required_attr_mask()),
+            FastPred::Or(ps) => {
+                ps.iter().map(FastPred::required_attr_mask).reduce(|a, b| a & b).unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    fn required_subtree_mask(&self, html_doc: bool) -> u64 {
+        match self {
+            FastPred::AttrExists(a) | FastPred::AttrNeq { attr: a, .. } => a.subtree_bit,
+            FastPred::AttrEq { attr: a, val, .. } => {
+                if a.is_id && !val.is_empty() && (html_doc || a.local_exact == local_name!("id")) {
+                    subtree_bits::HAS_ID
+                } else {
+                    a.subtree_bit
+                }
+            }
+            FastPred::AttrContains { attr: a, val } | FastPred::AttrStartsWith { attr: a, val } => {
+                if val.is_empty() { 0 } else { a.subtree_bit }
+            }
+            FastPred::TextEq(v)
+            | FastPred::TextContains(v)
+            | FastPred::TextStartsWith(v)
+            | FastPred::NormalizeSpaceEq(v)
+            | FastPred::NormalizeSpaceContains(v) => {
+                if v.is_empty() { 0 } else { subtree_bits::HAS_TEXT }
+            }
+            FastPred::ChildTextEq { child, val } => {
+                child.subtree_bit(html_doc) | if val.is_empty() { 0 } else { subtree_bits::HAS_TEXT }
+            }
+            FastPred::ChildExists(child) => child.subtree_bit(html_doc),
+            FastPred::And(ps) => ps.iter().fold(0u64, |acc, p| acc | p.required_subtree_mask(html_doc)),
+            FastPred::Or(ps) => {
+                ps.iter().map(|p| p.required_subtree_mask(html_doc)).reduce(|a, b| a & b).unwrap_or(0)
+            }
+            FastPred::Not(_) => 0,
+        }
+    }
+
+    /// Finds an exact `@id='nonempty'` equality guaranteed by this predicate.
+    fn guaranteed_id(&self, html_doc: bool) -> Option<&Atom> {
+        match self {
+            FastPred::AttrEq { attr, val, id_atom: Some(atom) }
+                if !val.is_empty() && (html_doc || attr.local_exact == local_name!("id")) =>
+            {
+                Some(atom)
+            }
+            FastPred::And(ps) => ps.iter().find_map(|p| p.guaranteed_id(html_doc)),
+            _ => None,
+        }
+    }
+
+    /// Finds an exact `@data-testid='...'` equality guaranteed by this predicate.
+    fn guaranteed_testid(&self, html_doc: bool) -> Option<&str> {
+        match self {
+            FastPred::AttrEq { attr, val, .. }
+                if attr.is_testid && (html_doc || &*attr.local_exact == "data-testid") =>
+            {
+                Some(val.as_str())
+            }
+            FastPred::And(ps) => ps.iter().find_map(|p| p.guaranteed_testid(html_doc)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn matches(
+        &self,
+        dom: &Dom,
+        walk: &[crate::dom::Walk],
+        slot: u32,
+        w: crate::dom::Walk,
+        el: &ElementData,
+        html_doc: bool,
+        scratch: &mut String,
+    ) -> bool {
+        match self {
+            FastPred::AttrExists(attr) => attr.find_value(el, html_doc).is_some(),
+            FastPred::AttrEq { attr, val, .. } => attr.find_value(el, html_doc) == Some(val.as_str()),
+            FastPred::AttrNeq { attr, val } => attr.find_value(el, html_doc).is_some_and(|v| v != val.as_str()),
+            FastPred::AttrContains { attr, val } => {
+                if val.is_empty() {
+                    true
+                } else {
+                    attr.find_value(el, html_doc).is_some_and(|v| v.contains(val.as_str()))
+                }
+            }
+            FastPred::AttrStartsWith { attr, val } => {
+                if val.is_empty() {
+                    true
+                } else {
+                    attr.find_value(el, html_doc).is_some_and(|v| v.starts_with(val.as_str()))
+                }
+            }
+            FastPred::TextEq(val) => element_text_eq(dom, walk, slot, val),
+            FastPred::TextStartsWith(prefix) => element_text_starts_with(dom, walk, slot, prefix),
+            FastPred::TextContains(needle) => element_text_contains(dom, walk, slot, needle, scratch),
+            FastPred::NormalizeSpaceEq(target) => element_normalize_space_eq(dom, walk, slot, target, scratch),
+            FastPred::NormalizeSpaceContains(needle) => {
+                element_normalize_space_contains(dom, walk, slot, needle, scratch)
+            }
+            FastPred::ChildTextEq { child, val } => {
+                match_child_text_eq(dom, walk, w.first_child, child, val, html_doc)
+            }
+            FastPred::ChildExists(child) => {
+                let mut c = w.first_child;
+                while c != NIL {
+                    let cw = walk[c as usize];
+                    if (cw.sum & crate::dom::SUM_NAME) == child.sum_name {
+                        if let Some(cel) = dom.n(c).element() {
+                            if child.matches(cel, html_doc) {
+                                return true;
+                            }
+                        }
+                    }
+                    c = cw.next;
+                }
+                false
+            }
+            FastPred::Not(inner) => !inner.matches(dom, walk, slot, w, el, html_doc, scratch),
+            FastPred::And(ps) => ps.iter().all(|p| p.matches(dom, walk, slot, w, el, html_doc, scratch)),
+            FastPred::Or(ps) => ps.iter().any(|p| p.matches(dom, walk, slot, w, el, html_doc, scratch)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DescStep {
+    start: FastStart,
+    tag: Option<TagMatcher>,
+    pred: Option<FastPred>,
+    sum_name: u32,
+    attr_mask: u32,
+    req_mask_html: u64,
+    req_mask_xml: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ChainStep {
+    is_child: bool,
+    tag: Option<TagMatcher>,
+    pred: Option<FastPred>,
+    sum_name: u32,
+    attr_mask: u32,
+    req_mask_html: u64,
+    req_mask_xml: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AncestorPlan {
+    include_self: bool,
+    tag: Option<TagMatcher>,
+    pred: Option<FastPred>,
+    sum_name: u32,
+    attr_mask: u32,
+    /// Optional 1-based proximity position (`[1]` = nearest matching ancestor).
+    pos: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PerParentPosPlan {
+    start: FastStart,
+    tag: Option<TagMatcher>,
+    pred: Option<FastPred>,
+    sum_name: u32,
+    attr_mask: u32,
+    req_mask_html: u64,
+    req_mask_xml: u64,
+    /// 1-based child position per parent (`//tag[1]` -> 1).
+    pos: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FastPlan {
+    Descendant(DescStep),
+    Chain {
+        start: FastStart,
+        steps: Vec<ChainStep>,
+    },
+    FilterPos {
+        inner: Box<FastPlan>,
+        pos: usize,
+    },
+    Union {
+        start: FastStart,
+        branches: Vec<DescStep>,
+    },
+    /// `//tag[1]`, `//tag[pred][1]`, `.//tag[1]` (unfused `descendant-or-self::node()/child::T[preds...][N]`).
+    PerParentPos(PerParentPosPlan),
+    /// `ancestor::tag[pred][1]` or `ancestor-or-self::tag[pred]`.
+    Ancestor(AncestorPlan),
+}
+
+const MAX_FAST_UNION_BRANCHES: usize = 16;
+
+pub(crate) fn compile_fast_plan(expr: &Expr) -> Option<FastPlan> {
+    match expr {
+        Expr::Path(start, steps) => compile_path_plan(start, steps),
+        Expr::Filter(primary, preds) => {
+            let [pred] = preds.as_slice() else { return None };
+            let pos = match_exact_pos_pred(pred)?;
+            let inner = compile_fast_plan(primary)?;
+            Some(FastPlan::FilterPos { inner: Box::new(inner), pos })
+        }
+        Expr::Union(terms) if terms.len() <= MAX_FAST_UNION_BRANCHES => {
+            let mut branches = Vec::with_capacity(terms.len());
+            let mut common_start = None;
+            for t in terms {
+                let Expr::Path(start, steps) = t else { return None };
+                let steps = strip_leading_self(start, steps);
+                let [step] = steps else { return None };
+                let desc = compile_desc_step(start, step)?;
+                match common_start {
+                    None => common_start = Some(desc.start),
+                    Some(s) if s != desc.start => return None,
+                    _ => {}
+                }
+                branches.push(desc);
+            }
+            Some(FastPlan::Union { start: common_start?, branches })
+        }
+        _ => None,
+    }
+}
+
+fn match_exact_pos_pred(pred: &Expr) -> Option<usize> {
+    match pred {
+        Expr::Number(n) => {
+            let k = *n as usize;
+            if *n == k as f64 && k >= 1 { Some(k) } else { None }
+        }
+        Expr::Cmp(lhs, rest) => {
+            let [(CmpOp::Eq, rhs)] = rest.as_slice() else { return None };
+            match (&**lhs, rhs) {
+                (Expr::Call(Func::Position, _), Expr::Number(n))
+                | (Expr::Number(n), Expr::Call(Func::Position, _)) => {
+                    let k = *n as usize;
+                    if *n == k as f64 && k >= 1 { Some(k) } else { None }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn strip_leading_self<'a>(start: &PathStart, mut steps: &'a [Step]) -> &'a [Step] {
+    if matches!(start, PathStart::Context) {
+        while let Some(first) = steps.first() {
+            if first.axis == Axis::SelfOnly && matches!(first.test, NodeTest::Node) && first.preds.is_empty() {
+                steps = &steps[1..];
+            } else {
+                break;
+            }
+        }
+    }
+    steps
+}
+
+fn compile_path_plan(start: &PathStart, steps: &[Step]) -> Option<FastPlan> {
+    let fast_start = match start {
+        PathStart::Root => FastStart::Root,
+        PathStart::Context => FastStart::Context,
+        PathStart::Expr(_) => return None,
+    };
+    let steps = strip_leading_self(start, steps);
+    if steps.len() == 1 {
+        let s = &steps[0];
+        if s.axis == Axis::Descendant {
+            return compile_desc_step(start, s).map(FastPlan::Descendant);
+        }
+        if matches!(s.axis, Axis::Ancestor | Axis::AncestorOrSelf) && fast_start == FastStart::Context {
+            return compile_ancestor_plan(s).map(FastPlan::Ancestor);
+        }
+        return None;
+    }
+    // Unfused `descendant-or-self::node()/child::T[preds...][N]` (`//tag[1]`, `//tag[pred][1]`).
+    if steps.len() == 2
+        && steps[0].axis == Axis::DescendantOrSelf
+        && matches!(steps[0].test, NodeTest::Node)
+        && steps[0].preds.is_empty()
+        && steps[1].axis == Axis::Child
+    {
+        if let Some(plan) = compile_per_parent_pos(fast_start, &steps[1]) {
+            return Some(FastPlan::PerParentPos(plan));
+        }
+    }
+    if steps.len() < 2 || steps[0].axis != Axis::Descendant {
+        return None;
+    }
+    let mut chain = Vec::with_capacity(steps.len());
+    for s in steps {
+        let is_child = match s.axis {
+            Axis::Child => true,
+            Axis::Descendant => false,
+            _ => return None,
+        };
+        let tag = match &s.test {
+            NodeTest::Name { prefix: None, local, .. } => local.as_deref().map(TagMatcher::new),
+            _ => return None,
+        };
+        let pred = compile_preds(&s.preds)?;
+        let sum_name = tag.as_ref().map_or(0, |t| t.sum_name);
+        let attr_mask = pred.as_ref().map_or(0, FastPred::required_attr_mask);
+        let req_mask_html = tag.as_ref().map_or(0, |t| t.subtree_bit(true))
+            | pred.as_ref().map_or(0, |p| p.required_subtree_mask(true));
+        let req_mask_xml = pred.as_ref().map_or(0, |p| p.required_subtree_mask(false));
+        chain.push(ChainStep { is_child, tag, pred, sum_name, attr_mask, req_mask_html, req_mask_xml });
+    }
+    Some(FastPlan::Chain { start: fast_start, steps: chain })
+}
+
+fn compile_ancestor_plan(step: &Step) -> Option<AncestorPlan> {
+    let include_self = step.axis == Axis::AncestorOrSelf;
+    let tag = match &step.test {
+        NodeTest::Name { prefix: None, local, .. } => local.as_deref().map(TagMatcher::new),
+        _ => return None,
+    };
+    let (pred_slice, pos) = match step.preds.split_last() {
+        Some((last, rest)) => match match_exact_pos_pred(last) {
+            Some(p) => (rest, Some(p)),
+            None => (step.preds.as_slice(), None),
+        },
+        None => (&[][..], None),
+    };
+    let pred = compile_preds(pred_slice)?;
+    let sum_name = tag.as_ref().map_or(0, |t| t.sum_name);
+    let attr_mask = pred.as_ref().map_or(0, FastPred::required_attr_mask);
+    Some(AncestorPlan { include_self, tag, pred, sum_name, attr_mask, pos })
+}
+
+fn compile_per_parent_pos(start: FastStart, step: &Step) -> Option<PerParentPosPlan> {
+    let (last, rest) = step.preds.split_last()?;
+    let pos = match_exact_pos_pred(last)?;
+    let tag = match &step.test {
+        NodeTest::Name { prefix: None, local, .. } => local.as_deref().map(TagMatcher::new),
+        _ => return None,
+    };
+    let pred = compile_preds(rest)?;
+    let sum_name = tag.as_ref().map_or(0, |t| t.sum_name);
+    let attr_mask = pred.as_ref().map_or(0, FastPred::required_attr_mask);
+    let req_mask_html = tag.as_ref().map_or(0, |t| t.subtree_bit(true))
+        | pred.as_ref().map_or(0, |p| p.required_subtree_mask(true));
+    let req_mask_xml = pred.as_ref().map_or(0, |p| p.required_subtree_mask(false));
+    Some(PerParentPosPlan { start, tag, pred, sum_name, attr_mask, req_mask_html, req_mask_xml, pos })
+}
+
+fn compile_desc_step(start: &PathStart, step: &Step) -> Option<DescStep> {
+    let fast_start = match start {
+        PathStart::Root => FastStart::Root,
+        PathStart::Context => FastStart::Context,
+        PathStart::Expr(_) => return None,
+    };
+    if step.axis != Axis::Descendant {
+        return None;
+    }
+    let tag = match &step.test {
+        NodeTest::Name { prefix: None, local, .. } => local.as_deref().map(TagMatcher::new),
+        _ => return None,
+    };
+    let pred = compile_preds(&step.preds)?;
+    let sum_name = tag.as_ref().map_or(0, |t| t.sum_name);
+    let attr_mask = pred.as_ref().map_or(0, FastPred::required_attr_mask);
+    let req_mask_html = tag.as_ref().map_or(0, |t| t.subtree_bit(true))
+        | pred.as_ref().map_or(0, |p| p.required_subtree_mask(true));
+    let req_mask_xml = pred.as_ref().map_or(0, |p| p.required_subtree_mask(false));
+    Some(DescStep { start: fast_start, tag, pred, sum_name, attr_mask, req_mask_html, req_mask_xml })
+}
+
+fn compile_preds(preds: &[Expr]) -> Option<Option<FastPred>> {
+    match preds {
+        [] => Some(None),
+        [p] => compile_fast_pred(p).map(Some),
+        many => {
+            let mut out = Vec::with_capacity(many.len());
+            for p in many {
+                out.push(compile_fast_pred(p)?);
+            }
+            Some(Some(FastPred::And(out)))
+        }
+    }
+}
+
+fn is_self_text_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Path(PathStart::Context, steps) => match steps.as_slice() {
+            [] => true,
+            [step] => step.preds.is_empty() && step.axis == Axis::SelfOnly && matches!(step.test, NodeTest::Node),
+            _ => false,
+        },
+        Expr::Call(Func::String, args) => args.is_empty() || (args.len() == 1 && is_self_text_expr(&args[0])),
+        _ => false,
+    }
+}
+
+fn is_normalize_space_self(e: &Expr) -> bool {
+    match e {
+        Expr::Call(Func::NormalizeSpace, args) => args.is_empty() || (args.len() == 1 && is_self_text_expr(&args[0])),
+        _ => false,
+    }
+}
+
+fn extract_attr_step(e: &Expr) -> Option<&str> {
+    let Expr::Path(start @ PathStart::Context, steps) = e else { return None };
+    let [step] = strip_leading_self(start, steps) else { return None };
+    if !step.preds.is_empty() || step.axis != Axis::Attribute {
+        return None;
+    }
+    let NodeTest::Name { prefix: None, local: Some(name), .. } = &step.test else {
+        return None;
+    };
+    Some(name.as_str())
+}
+
+fn extract_child_step(e: &Expr) -> Option<&str> {
+    let Expr::Path(start @ PathStart::Context, steps) = e else { return None };
+    let [step] = strip_leading_self(start, steps) else { return None };
+    if !step.preds.is_empty() || step.axis != Axis::Child {
+        return None;
+    }
+    let NodeTest::Name { prefix: None, local: Some(name), .. } = &step.test else {
+        return None;
+    };
+    Some(name.as_str())
+}
+
+fn compile_fast_pred(pred: &Expr) -> Option<FastPred> {
+    match pred {
+        Expr::And(terms) => {
+            let mut out = Vec::with_capacity(terms.len());
+            for t in terms {
+                out.push(compile_fast_pred(t)?);
+            }
+            Some(FastPred::And(out))
+        }
+        Expr::Or(terms) => {
+            let mut out = Vec::with_capacity(terms.len());
+            for t in terms {
+                out.push(compile_fast_pred(t)?);
+            }
+            Some(FastPred::Or(out))
+        }
+        Expr::Call(Func::Not, args) => {
+            let [arg] = args.as_slice() else { return None };
+            Some(FastPred::Not(Box::new(compile_fast_pred(arg)?)))
+        }
+        Expr::Path(..) => {
+            if let Some(attr) = extract_attr_step(pred) {
+                Some(FastPred::AttrExists(AttrMatcher::new(attr)))
+            } else if let Some(child) = extract_child_step(pred) {
+                Some(FastPred::ChildExists(TagMatcher::new(child)))
+            } else {
+                None
+            }
+        }
+        Expr::Cmp(lhs, rest) => {
+            let [(op, rhs)] = rest.as_slice() else { return None };
+            if !matches!(op, CmpOp::Eq | CmpOp::Neq) {
+                return None;
+            }
+            let (expr_side, val) = match (&**lhs, rhs) {
+                (e, Expr::Literal(v)) | (Expr::Literal(v), e) => (e, v),
+                _ => return None,
+            };
+            if let Some(attr) = extract_attr_step(expr_side) {
+                let am = AttrMatcher::new(attr);
+                return match op {
+                    CmpOp::Eq => {
+                        let id_atom = if am.is_id && !val.is_empty() { Some(Atom::from(val.as_str())) } else { None };
+                        Some(FastPred::AttrEq { attr: am, val: val.clone(), id_atom })
+                    }
+                    CmpOp::Neq => Some(FastPred::AttrNeq { attr: am, val: val.clone() }),
+                    _ => None,
+                };
+            }
+            if *op != CmpOp::Eq {
+                return None;
+            }
+            if is_self_text_expr(expr_side) {
+                return Some(FastPred::TextEq(val.clone()));
+            }
+            if is_normalize_space_self(expr_side) {
+                return Some(FastPred::NormalizeSpaceEq(val.clone()));
+            }
+            if let Some(child) = extract_child_step(expr_side) {
+                return Some(FastPred::ChildTextEq { child: TagMatcher::new(child), val: val.clone() });
+            }
+            None
+        }
+        Expr::Call(Func::Contains, args) => {
+            let [haystack, Expr::Literal(val)] = args.as_slice() else { return None };
+            if let Some(attr) = extract_attr_step(haystack) {
+                Some(FastPred::AttrContains { attr: AttrMatcher::new(attr), val: val.clone() })
+            } else if is_self_text_expr(haystack) {
+                Some(FastPred::TextContains(val.clone()))
+            } else if is_normalize_space_self(haystack) {
+                Some(FastPred::NormalizeSpaceContains(val.clone()))
+            } else {
+                None
+            }
+        }
+        Expr::Call(Func::StartsWith, args) => {
+            let [haystack, Expr::Literal(val)] = args.as_slice() else { return None };
+            if let Some(attr) = extract_attr_step(haystack) {
+                Some(FastPred::AttrStartsWith { attr: AttrMatcher::new(attr), val: val.clone() })
+            } else if is_self_text_expr(haystack) {
+                Some(FastPred::TextStartsWith(val.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn match_child_text_eq(
+    dom: &Dom,
+    walk: &[crate::dom::Walk],
+    first_child: u32,
+    child: &TagMatcher,
+    val: &str,
+    html_doc: bool,
+) -> bool {
+    let want_non_empty = !val.is_empty();
+    let child_sum_name = child.sum_name;
+    let mut c = first_child;
+    while c != NIL {
+        let cw = walk[c as usize];
+        if (cw.sum & crate::dom::SUM_NAME) == child_sum_name && (!want_non_empty || cw.first_child != NIL) {
+            if element_text_eq_fc(dom, walk, c, cw.first_child, val) {
+                if let Some(cel) = dom.n(c).element() {
+                    if child.matches(cel, html_doc) {
+                        return true;
+                    }
+                }
+            }
+        }
+        c = cw.next;
+    }
+    false
+}
+
+#[inline]
+fn element_text_eq(dom: &Dom, walk: &[crate::dom::Walk], slot: u32, val: &str) -> bool {
+    element_text_eq_fc(dom, walk, slot, walk[slot as usize].first_child, val)
+}
+
+#[inline]
+fn element_text_eq_fc(dom: &Dom, walk: &[crate::dom::Walk], slot: u32, fc: u32, val: &str) -> bool {
+    if fc == NIL {
+        return val.is_empty();
+    }
+    if walk[fc as usize].next == NIL {
+        match &dom.n(fc).kind {
+            NodeKind::Text(s) | NodeKind::CData(s) => return s.as_str() == val,
+            _ => {}
+        }
+    }
+    let mut rem = val;
+    let mut cur = fc;
+    while cur != NIL {
+        let w = walk[cur as usize];
+        if w.sum == 0 {
+            if let NodeKind::Text(s) | NodeKind::CData(s) = &dom.n(cur).kind {
+                if !s.is_empty() {
+                    let Some(rest) = rem.strip_prefix(s.as_str()) else {
+                        return false;
+                    };
+                    rem = rest;
+                }
+            }
+        }
+        cur = next_in_walk(walk, cur, w, slot);
+    }
+    rem.is_empty()
+}
+
+#[inline]
+fn element_text_starts_with(dom: &Dom, walk: &[crate::dom::Walk], slot: u32, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let fc = walk[slot as usize].first_child;
+    if fc == NIL {
+        return false;
+    }
+    if walk[fc as usize].next == NIL {
+        if let NodeKind::Text(s) | NodeKind::CData(s) = &dom.n(fc).kind {
+            return s.starts_with(prefix);
+        }
+    }
+    let mut rem = prefix;
+    let mut cur = fc;
+    while cur != NIL {
+        let w = walk[cur as usize];
+        if w.sum == 0 {
+            if let NodeKind::Text(s) | NodeKind::CData(s) = &dom.n(cur).kind {
+                if !s.is_empty() {
+                    if s.len() >= rem.len() {
+                        return s.starts_with(rem);
+                    }
+                    let Some(rest) = rem.strip_prefix(s.as_str()) else {
+                        return false;
+                    };
+                    rem = rest;
+                }
+            }
+        }
+        cur = next_in_walk(walk, cur, w, slot);
+    }
+    rem.is_empty()
+}
+
+#[inline]
+fn element_text_contains(
+    dom: &Dom,
+    walk: &[crate::dom::Walk],
+    slot: u32,
+    needle: &str,
+    scratch: &mut String,
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let fc = walk[slot as usize].first_child;
+    if fc == NIL {
+        return false;
+    }
+    if walk[fc as usize].next == NIL {
+        if let NodeKind::Text(s) | NodeKind::CData(s) = &dom.n(fc).kind {
+            return s.contains(needle);
+        }
+    }
+    scratch.clear();
+    dom.collect_text(slot, scratch);
+    scratch.contains(needle)
+}
+
+#[inline]
+fn str_normalize_space_eq(s: &str, target: &str) -> bool {
+    let mut rem = target;
+    let mut first = true;
+    for word in s.split(is_xml_space) {
+        if word.is_empty() {
+            continue;
+        }
+        if !first {
+            let Some(after_sp) = rem.strip_prefix(' ') else {
+                return false;
+            };
+            rem = after_sp;
+        }
+        first = false;
+        let Some(rest) = rem.strip_prefix(word) else {
+            return false;
+        };
+        rem = rest;
+    }
+    rem.is_empty()
+}
+
+fn normalize_space_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut first = true;
+    for word in s.split(is_xml_space) {
+        if word.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(word);
+    }
+    out
+}
+
+#[inline]
+fn element_normalize_space_eq(
+    dom: &Dom,
+    walk: &[crate::dom::Walk],
+    slot: u32,
+    target: &str,
+    scratch: &mut String,
+) -> bool {
+    let fc = walk[slot as usize].first_child;
+    if fc == NIL {
+        return target.is_empty();
+    }
+    if walk[fc as usize].next == NIL {
+        if let NodeKind::Text(s) | NodeKind::CData(s) = &dom.n(fc).kind {
+            return str_normalize_space_eq(s, target);
+        }
+    }
+    scratch.clear();
+    dom.collect_text(slot, scratch);
+    str_normalize_space_eq(scratch, target)
+}
+
+#[inline]
+fn element_normalize_space_contains(
+    dom: &Dom,
+    walk: &[crate::dom::Walk],
+    slot: u32,
+    needle: &str,
+    scratch: &mut String,
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let fc = walk[slot as usize].first_child;
+    if fc == NIL {
+        return false;
+    }
+    if walk[fc as usize].next == NIL {
+        if let NodeKind::Text(s) | NodeKind::CData(s) = &dom.n(fc).kind {
+            return normalize_space_str(s).contains(needle);
+        }
+    }
+    scratch.clear();
+    dom.collect_text(slot, scratch);
+    normalize_space_str(scratch).contains(needle)
+}
+
+#[inline]
+fn is_html_doc_for_slot(dom: &Dom, slot: u32) -> bool {
+    let owner_doc = dom.n(slot).owner_doc;
+    owner_doc != NIL && matches!(&dom.n(owner_doc).kind, NodeKind::Document(d) if d.kind == DocumentKind::Html)
+}
+
+fn run_fast_plan(dom: &Dom, plan: &FastPlan, ctx_slot: u32, limit: Option<usize>) -> Vec<XPathNode> {
+    if limit == Some(0) {
+        return Vec::new();
+    }
+    match plan {
+        FastPlan::Descendant(step) => {
+            let root_slot = match step.start {
+                FastStart::Root => dom.root_idx(ctx_slot),
+                FastStart::Context => ctx_slot,
+            };
+            run_desc_step(dom, step, root_slot, limit)
+        }
+        FastPlan::Chain { start, steps } => {
+            let root_slot = match start {
+                FastStart::Root => dom.root_idx(ctx_slot),
+                FastStart::Context => ctx_slot,
+            };
+            run_chain(dom, steps, root_slot, limit)
+        }
+        FastPlan::FilterPos { inner, pos } => {
+            let mut nodes = run_fast_plan(dom, inner, ctx_slot, Some(*pos));
+            if nodes.len() >= *pos {
+                vec![nodes.swap_remove(*pos - 1)]
+            } else {
+                Vec::new()
+            }
+        }
+        FastPlan::Union { start, branches } => {
+            let root_slot = match start {
+                FastStart::Root => dom.root_idx(ctx_slot),
+                FastStart::Context => ctx_slot,
+            };
+            run_union(dom, branches, root_slot, limit)
+        }
+        FastPlan::PerParentPos(plan) => {
+            let root_slot = match plan.start {
+                FastStart::Root => dom.root_idx(ctx_slot),
+                FastStart::Context => ctx_slot,
+            };
+            run_per_parent_pos(dom, plan, root_slot, limit)
+        }
+        FastPlan::Ancestor(plan) => run_ancestor(dom, plan, ctx_slot, limit),
+    }
+}
+
+fn run_desc_step(dom: &Dom, step: &DescStep, root_slot: u32, limit: Option<usize>) -> Vec<XPathNode> {
+    let html_doc = is_html_doc_for_slot(dom, root_slot);
+    let walk = dom.walk_slice();
+
+    // 1. O(1) index fast paths: `@id='...'` and `@data-testid='...'`
+    if let Some(pred) = &step.pred {
+        if let Some(id_atom) = pred.guaranteed_id(html_doc) {
+            let scope = dom.root_idx(root_slot);
+            match dom.indexed_by_id_count(scope, id_atom) {
+                Some((_, 0)) => return Vec::new(),
+                Some((slot, 1)) => {
+                    if slot != root_slot && dom.is_inclusive_ancestor(root_slot, slot) {
+                        if let Some(el) = dom.n(slot).element() {
+                            if step.tag.as_ref().is_none_or(|t| t.matches(el, html_doc)) {
+                                let mut scratch = String::new();
+                                if pred.matches(dom, walk, slot, walk[slot as usize], el, html_doc, &mut scratch) {
+                                    return vec![XPathNode::Node(dom.id_of(slot))];
+                                }
+                            }
+                        }
+                    }
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+        if let Some(testid) = pred.guaranteed_testid(html_doc) {
+            if let Ok(mut nodes) = dom.nodes_with_testid(dom.id_of(root_slot), testid) {
+                let mut out = Vec::with_capacity(nodes.len().min(limit.unwrap_or(nodes.len())));
+                let mut scratch = String::new();
+                for nid in nodes.drain(..) {
+                    let slot = nid.idx;
+                    if slot == root_slot {
+                        continue;
+                    }
+                    if let Some(el) = dom.n(slot).element() {
+                        if step.tag.as_ref().is_none_or(|t| t.matches(el, html_doc))
+                            && pred.matches(dom, walk, slot, walk[slot as usize], el, html_doc, &mut scratch)
+                        {
+                            out.push(XPathNode::Node(nid));
+                            if limit.is_some_and(|lim| out.len() >= lim) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+    }
+
+    let req_mask = if html_doc { step.req_mask_html } else { step.req_mask_xml };
+    let sum_name = step.sum_name;
+    let attr_mask = step.attr_mask;
+
+    // 2. Warm EulerWalk O(1) subtree-pruning pass (works for root OR any descendant root_slot!).
+    if req_mask != 0 {
+        let tv = dom.tree_version();
+        let euler_guard = dom.euler_cache.borrow();
+        if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+            if let Some(root_entry) = euler.entry_by_idx(root_slot) {
+                if (root_entry.subtree_mask & req_mask) != req_mask {
+                    return Vec::new();
+                }
+                let pre = euler.pre_order_slots();
+                let mut pos = root_entry.enter as usize + 1;
+                let end = root_entry.exit as usize;
+                let mut out = Vec::new();
+
+                // Specialized tight loop for tag-only `//tag` (no predicate).
+                if let (Some(tag), None) = (&step.tag, &step.pred) {
+                    while pos < end {
+                        let cur = pre[pos];
+                        let entry = euler.entry_by_idx(cur).unwrap();
+                        if (entry.subtree_mask & req_mask) != req_mask {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        let w = walk[cur as usize];
+                        if (w.sum & crate::dom::SUM_NAME) == sum_name {
+                            if let Some(el) = dom.n(cur).element() {
+                                if tag.matches(el, html_doc) {
+                                    out.push(XPathNode::Node(dom.id_of(cur)));
+                                    if limit.is_some_and(|lim| out.len() >= lim) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return out;
+                }
+
+                // Specialized tight loop for `//tag[child='val']` (e.g. `//tr[td='R200']`):
+                // checks child text before loading the parent's `ElementData`!
+                if let (Some(tag), Some(FastPred::ChildTextEq { child, val })) = (&step.tag, &step.pred) {
+                    while pos < end {
+                        let cur = pre[pos];
+                        let entry = euler.entry_by_idx(cur).unwrap();
+                        if (entry.subtree_mask & req_mask) != req_mask {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        let w = walk[cur as usize];
+                        if (w.sum & crate::dom::SUM_NAME) == sum_name
+                            && w.first_child != NIL
+                            && match_child_text_eq(dom, walk, w.first_child, child, val, html_doc)
+                        {
+                            if let Some(el) = dom.n(cur).element() {
+                                if tag.matches(el, html_doc) {
+                                    out.push(XPathNode::Node(dom.id_of(cur)));
+                                    if limit.is_some_and(|lim| out.len() >= lim) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return out;
+                }
+
+                let mut scratch = String::new();
+                while pos < end {
+                    let cur = pre[pos];
+                    let entry = euler.entry_by_idx(cur).unwrap();
+                    if (entry.subtree_mask & req_mask) != req_mask {
+                        pos = entry.exit as usize;
+                        continue;
+                    }
+                    let w = walk[cur as usize];
+                    if w.sum != 0
+                        && (sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == sum_name)
+                        && (w.sum & attr_mask) == attr_mask
+                    {
+                        if let Some(el) = dom.n(cur).element() {
+                            if step.tag.as_ref().is_none_or(|t| t.matches(el, html_doc))
+                                && step
+                                    .pred
+                                    .as_ref()
+                                    .is_none_or(|p| p.matches(dom, walk, cur, w, el, html_doc, &mut scratch))
+                            {
+                                out.push(XPathNode::Node(dom.id_of(cur)));
+                                if limit.is_some_and(|lim| out.len() >= lim) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pos += 1;
+                }
+                return out;
+            }
+        }
+    }
+
+    // 3. Cold dense Walk scan (specialized for tag-only `//tag` vs predicated).
+    let mut cur = walk[root_slot as usize].first_child;
+    let mut out = Vec::new();
+    if let (Some(tag), None) = (&step.tag, &step.pred) {
+        while cur != NIL {
+            let w = walk[cur as usize];
+            if (w.sum & crate::dom::SUM_NAME) == sum_name {
+                if let Some(el) = dom.n(cur).element() {
+                    if tag.matches(el, html_doc) {
+                        out.push(XPathNode::Node(dom.id_of(cur)));
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+            }
+            cur = next_in_walk(walk, cur, w, root_slot);
+        }
+        return out;
+    }
+
+    // Specialized cold-Walk tight loop for `//tag[child='val']` (e.g. `//tr[td='R200']`).
+    if let (Some(tag), Some(FastPred::ChildTextEq { child, val })) = (&step.tag, &step.pred) {
+        while cur != NIL {
+            let w = walk[cur as usize];
+            if (w.sum & crate::dom::SUM_NAME) == sum_name
+                && w.first_child != NIL
+                && match_child_text_eq(dom, walk, w.first_child, child, val, html_doc)
+            {
+                if let Some(el) = dom.n(cur).element() {
+                    if tag.matches(el, html_doc) {
+                        out.push(XPathNode::Node(dom.id_of(cur)));
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+            }
+            cur = next_in_walk(walk, cur, w, root_slot);
+        }
+        return out;
+    }
+
+    let mut scratch = String::new();
+    while cur != NIL {
+        let w = walk[cur as usize];
+        if w.sum != 0
+            && (sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == sum_name)
+            && (w.sum & attr_mask) == attr_mask
+        {
+            if let Some(el) = dom.n(cur).element() {
+                if step.tag.as_ref().is_none_or(|t| t.matches(el, html_doc))
+                    && step
+                        .pred
+                        .as_ref()
+                        .is_none_or(|p| p.matches(dom, walk, cur, w, el, html_doc, &mut scratch))
+                {
+                    out.push(XPathNode::Node(dom.id_of(cur)));
+                    if limit.is_some_and(|lim| out.len() >= lim) {
+                        break;
+                    }
+                }
+            }
+        }
+        cur = next_in_walk(walk, cur, w, root_slot);
+    }
+    out
+}
+
+fn run_per_parent_pos(dom: &Dom, plan: &PerParentPosPlan, root_slot: u32, limit: Option<usize>) -> Vec<XPathNode> {
+    let html_doc = is_html_doc_for_slot(dom, root_slot);
+    let walk = dom.walk_slice();
+    let first = walk[root_slot as usize].first_child;
+    if first == NIL {
+        return Vec::new();
+    }
+    let req_mask = if html_doc { plan.req_mask_html } else { plan.req_mask_xml };
+    let tv = dom.tree_version();
+    let euler_guard = dom.euler_cache.borrow();
+    let euler = if req_mask != 0 {
+        euler_guard.as_ref().filter(|e| e.tree_version == tv && e.entry_by_idx(root_slot).is_some())
+    } else {
+        None
+    };
+    if let Some(e) = euler {
+        if let Some(re) = e.entry_by_idx(root_slot) {
+            if (re.subtree_mask & req_mask) != req_mask {
+                return Vec::new();
+            }
+        }
+    }
+
+    let sum_name = plan.sum_name;
+    let attr_mask = plan.attr_mask;
+    let target_pos = plan.pos;
+    let mut out = Vec::new();
+    let mut scratch = String::new();
+    let mut stack: Vec<(u32, usize)> = Vec::with_capacity(64);
+    stack.push((first, 0));
+
+    while let Some((next_sib, count)) = stack.last_mut() {
+        let cur = *next_sib;
+        if cur == NIL {
+            stack.pop();
+            continue;
+        }
+        let w = walk[cur as usize];
+        *next_sib = w.next;
+
+        if *count < target_pos
+            && w.sum != 0
+            && (sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == sum_name)
+            && (w.sum & attr_mask) == attr_mask
+        {
+            if let Some(el) = dom.n(cur).element() {
+                if plan.tag.as_ref().is_none_or(|t| t.matches(el, html_doc))
+                    && plan
+                        .pred
+                        .as_ref()
+                        .is_none_or(|p| p.matches(dom, walk, cur, w, el, html_doc, &mut scratch))
+                {
+                    *count += 1;
+                    if *count == target_pos {
+                        out.push(XPathNode::Node(dom.id_of(cur)));
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if w.first_child != NIL {
+            let descend = match euler {
+                Some(e) => e.entry_by_idx(cur).is_none_or(|en| (en.subtree_mask & req_mask) == req_mask),
+                None => true,
+            };
+            if descend {
+                stack.push((w.first_child, 0));
+            }
+        }
+    }
+    out
+}
+
+fn run_ancestor(dom: &Dom, plan: &AncestorPlan, ctx_slot: u32, limit: Option<usize>) -> Vec<XPathNode> {
+    let html_doc = is_html_doc_for_slot(dom, ctx_slot);
+    let walk = dom.walk_slice();
+    let mut cur = if plan.include_self { ctx_slot } else { walk[ctx_slot as usize].parent };
+    let sum_name = plan.sum_name;
+    let attr_mask = plan.attr_mask;
+    let mut out = Vec::new();
+    let mut scratch = String::new();
+    let mut matched = 0usize;
+
+    while cur != NIL {
+        let w = walk[cur as usize];
+        if w.sum != 0
+            && (sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == sum_name)
+            && (w.sum & attr_mask) == attr_mask
+        {
+            if let Some(el) = dom.n(cur).element() {
+                if plan.tag.as_ref().is_none_or(|t| t.matches(el, html_doc))
+                    && plan
+                        .pred
+                        .as_ref()
+                        .is_none_or(|p| p.matches(dom, walk, cur, w, el, html_doc, &mut scratch))
+                {
+                    matched += 1;
+                    if let Some(pos) = plan.pos {
+                        if matched == pos {
+                            return vec![XPathNode::Node(dom.id_of(cur))];
+                        }
+                    } else {
+                        out.push(XPathNode::Node(dom.id_of(cur)));
+                    }
+                }
+            }
+        }
+        cur = w.parent;
+    }
+    if plan.pos.is_some() {
+        return Vec::new();
+    }
+    out.reverse();
+    if let Some(lim) = limit {
+        out.truncate(lim);
+    }
+    out
+}
+
+#[inline]
+fn chain_step_matches(
+    dom: &Dom,
+    walk: &[crate::dom::Walk],
+    step: &ChainStep,
+    slot: u32,
+    html_doc: bool,
+    scratch: &mut String,
+) -> bool {
+    let w = walk[slot as usize];
+    if w.sum == 0
+        || (step.sum_name != 0 && (w.sum & crate::dom::SUM_NAME) != step.sum_name)
+        || (w.sum & step.attr_mask) != step.attr_mask
+    {
+        return false;
+    }
+    let Some(el) = dom.n(slot).element() else { return false };
+    if let Some(tag) = &step.tag {
+        if !tag.matches(el, html_doc) {
+            return false;
+        }
+    }
+    if let Some(pred) = &step.pred {
+        if !pred.matches(dom, walk, slot, w, el, html_doc, scratch) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies that `slot` has ancestors strictly below `root_slot` matching `steps[..idx]`
+/// given the combinator `steps[idx].is_child`.
+fn verify_ancestors(
+    dom: &Dom,
+    walk: &[crate::dom::Walk],
+    steps: &[ChainStep],
+    idx: usize,
+    slot: u32,
+    root_slot: u32,
+    html_doc: bool,
+    scratch: &mut String,
+) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let mut anc = walk[slot as usize].parent;
+    if anc == NIL || anc == root_slot {
+        return false;
+    }
+    if steps[idx].is_child {
+        chain_step_matches(dom, walk, &steps[idx - 1], anc, html_doc, scratch)
+            && verify_ancestors(dom, walk, steps, idx - 1, anc, root_slot, html_doc, scratch)
+    } else {
+        while anc != NIL && anc != root_slot {
+            if chain_step_matches(dom, walk, &steps[idx - 1], anc, html_doc, scratch)
+                && verify_ancestors(dom, walk, steps, idx - 1, anc, root_slot, html_doc, scratch)
+            {
+                return true;
+            }
+            anc = walk[anc as usize].parent;
+        }
+        false
+    }
+}
+
+fn run_chain(dom: &Dom, steps: &[ChainStep], root_slot: u32, limit: Option<usize>) -> Vec<XPathNode> {
+    let html_doc = is_html_doc_for_slot(dom, root_slot);
+    let walk = dom.walk_slice();
+
+    // Fast path: if step 0 is `//*[@id='x']` or `//div[@id='x']` with a single unique match
+    // and step 1 is `Descendant`, re-root directly at that element!
+    if let Some(pred0) = &steps[0].pred {
+        if let Some(id_atom) = pred0.guaranteed_id(html_doc) {
+            let scope = dom.root_idx(root_slot);
+            match dom.indexed_by_id_count(scope, id_atom) {
+                Some((_, 0)) => return Vec::new(),
+                Some((slot, 1)) => {
+                    if slot != root_slot && dom.is_inclusive_ancestor(root_slot, slot) {
+                        let mut scratch = String::new();
+                        if chain_step_matches(dom, walk, &steps[0], slot, html_doc, &mut scratch) {
+                            if steps.len() == 2 && !steps[1].is_child {
+                                let sub = DescStep {
+                                    start: FastStart::Context,
+                                    tag: steps[1].tag.clone(),
+                                    pred: steps[1].pred.clone(),
+                                    sum_name: steps[1].sum_name,
+                                    attr_mask: steps[1].attr_mask,
+                                    req_mask_html: steps[1].req_mask_html,
+                                    req_mask_xml: steps[1].req_mask_xml,
+                                };
+                                return run_desc_step(dom, &sub, slot, limit);
+                            }
+                            if steps.len() == 2 && steps[1].is_child {
+                                let mut out = Vec::new();
+                                let mut c = walk[slot as usize].first_child;
+                                while c != NIL {
+                                    if chain_step_matches(dom, walk, &steps[1], c, html_doc, &mut scratch) {
+                                        out.push(XPathNode::Node(dom.id_of(c)));
+                                        if limit.is_some_and(|lim| out.len() >= lim) {
+                                            break;
+                                        }
+                                    }
+                                    c = walk[c as usize].next;
+                                }
+                                return out;
+                            }
+                        }
+                    }
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Bottom-up single-pass over descendants of `root_slot`, pruned by the subject (last step).
+    let last_idx = steps.len() - 1;
+    let subj = &steps[last_idx];
+    let req_mask = if html_doc { subj.req_mask_html } else { subj.req_mask_xml };
+    let mut out = Vec::new();
+    let mut scratch = String::new();
+
+    if req_mask != 0 {
+        let tv = dom.tree_version();
+        let euler_guard = dom.euler_cache.borrow();
+        if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+            if let Some(root_entry) = euler.entry_by_idx(root_slot) {
+                if (root_entry.subtree_mask & req_mask) != req_mask {
+                    return Vec::new();
+                }
+                let pre = euler.pre_order_slots();
+                let mut pos = root_entry.enter as usize + 1;
+                let end = root_entry.exit as usize;
+                while pos < end {
+                    let cur = pre[pos];
+                    let entry = euler.entry_by_idx(cur).unwrap();
+                    if (entry.subtree_mask & req_mask) != req_mask {
+                        pos = entry.exit as usize;
+                        continue;
+                    }
+                    if chain_step_matches(dom, walk, subj, cur, html_doc, &mut scratch)
+                        && verify_ancestors(dom, walk, steps, last_idx, cur, root_slot, html_doc, &mut scratch)
+                    {
+                        out.push(XPathNode::Node(dom.id_of(cur)));
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            break;
+                        }
+                    }
+                    pos += 1;
+                }
+                return out;
+            }
+        }
+    }
+
+    let mut cur = walk[root_slot as usize].first_child;
+    while cur != NIL {
+        let w = walk[cur as usize];
+        if chain_step_matches(dom, walk, subj, cur, html_doc, &mut scratch)
+            && verify_ancestors(dom, walk, steps, last_idx, cur, root_slot, html_doc, &mut scratch)
+        {
+            out.push(XPathNode::Node(dom.id_of(cur)));
+            if limit.is_some_and(|lim| out.len() >= lim) {
+                break;
+            }
+        }
+        cur = next_in_walk(walk, cur, w, root_slot);
+    }
+    out
+}
+
+fn run_union(dom: &Dom, branches: &[DescStep], root_slot: u32, limit: Option<usize>) -> Vec<XPathNode> {
+    let html_doc = is_html_doc_for_slot(dom, root_slot);
+    let walk = dom.walk_slice();
+
+    // If every branch has a non-zero required mask, we can skip subtrees where NO branch can match.
+    let can_prune = branches
+        .iter()
+        .all(|b| (if html_doc { b.req_mask_html } else { b.req_mask_xml }) != 0);
+
+    let mut out = Vec::new();
+    let mut scratch = String::new();
+
+    if can_prune {
+        let tv = dom.tree_version();
+        let euler_guard = dom.euler_cache.borrow();
+        if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+            if let Some(root_entry) = euler.entry_by_idx(root_slot) {
+                let any_possible = |mask: u64| -> bool {
+                    branches.iter().any(|b| {
+                        let req = if html_doc { b.req_mask_html } else { b.req_mask_xml };
+                        (mask & req) == req
+                    })
+                };
+                if !any_possible(root_entry.subtree_mask) {
+                    return Vec::new();
+                }
+                let pre = euler.pre_order_slots();
+                let mut pos = root_entry.enter as usize + 1;
+                let end = root_entry.exit as usize;
+                while pos < end {
+                    let cur = pre[pos];
+                    let entry = euler.entry_by_idx(cur).unwrap();
+                    if !any_possible(entry.subtree_mask) {
+                        pos = entry.exit as usize;
+                        continue;
+                    }
+                    let w = walk[cur as usize];
+                    if w.sum != 0 {
+                        let mut matched = false;
+                        for b in branches {
+                            if (b.sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == b.sum_name)
+                                && (w.sum & b.attr_mask) == b.attr_mask
+                            {
+                                if let Some(el) = dom.n(cur).element() {
+                                    if b.tag.as_ref().is_none_or(|t| t.matches(el, html_doc))
+                                        && b.pred
+                                            .as_ref()
+                                            .is_none_or(|p| p.matches(dom, walk, cur, w, el, html_doc, &mut scratch))
+                                    {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if matched {
+                            out.push(XPathNode::Node(dom.id_of(cur)));
+                            if limit.is_some_and(|lim| out.len() >= lim) {
+                                break;
+                            }
+                        }
+                    }
+                    pos += 1;
+                }
+                return out;
+            }
+        }
+    }
+
+    let mut cur = walk[root_slot as usize].first_child;
+    while cur != NIL {
+        let w = walk[cur as usize];
+        if w.sum != 0 {
+            let mut matched = false;
+            for b in branches {
+                if (b.sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == b.sum_name)
+                    && (w.sum & b.attr_mask) == b.attr_mask
+                {
+                    if let Some(el) = dom.n(cur).element() {
+                        if b.tag.as_ref().is_none_or(|t| t.matches(el, html_doc))
+                            && b.pred
+                                .as_ref()
+                                .is_none_or(|p| p.matches(dom, walk, cur, w, el, html_doc, &mut scratch))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                out.push(XPathNode::Node(dom.id_of(cur)));
+                if limit.is_some_and(|lim| out.len() >= lim) {
+                    break;
+                }
+            }
+        }
+        cur = next_in_walk(walk, cur, w, root_slot);
+    }
+    out
+}
+
 /// XPath §5 string-value.
 pub(crate) fn string_value(dom: &Dom, n: XN) -> Cow<'_, str> {
     match n {
         XN::A(e, k) => Cow::Borrowed(dom.n(e).element().map_or("", |el| &el.attrs[k as usize].value)),
         XN::N(i) => match &dom.n(i).kind {
             NodeKind::Element(_) | NodeKind::Document(_) | NodeKind::Fragment(_) => {
+                let fc = dom.n(i).first_child;
+                if fc == NIL {
+                    return Cow::Borrowed("");
+                }
+                if dom.n(fc).next == NIL {
+                    if let NodeKind::Text(s) | NodeKind::CData(s) = &dom.n(fc).kind {
+                        return Cow::Borrowed(s.as_str());
+                    }
+                }
                 let mut out = String::new();
                 dom.collect_text(i, &mut out);
                 Cow::Owned(out)
@@ -370,10 +1998,24 @@ impl<'d> Eval<'d> {
                 if axis == Axis::DescendantOrSelf {
                     push(i);
                 }
-                let mut cur = dom.n(i).first_child;
-                while cur != NIL {
-                    push(cur);
-                    cur = dom.following_in(cur, i);
+                let walk = dom.walk_slice();
+                let mut cur = walk[i as usize].first_child;
+                if matches!(test, NodeTest::Name { .. }) {
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if w.sum != 0 && self.matches(cur, test) {
+                            out.push(XN::N(cur));
+                        }
+                        cur = next_in_walk(walk, cur, w, i);
+                    }
+                } else {
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if self.matches(cur, test) {
+                            out.push(XN::N(cur));
+                        }
+                        cur = next_in_walk(walk, cur, w, i);
+                    }
                 }
             }
             (XN::N(i), Axis::Parent) => push(dom.n(i).parent),
@@ -538,9 +2180,13 @@ impl<'d> Eval<'d> {
         }
     }
 
+    #[inline(always)]
     fn in_html_document(&self, i: u32) -> bool {
-        let doc = self.dom.id_of(self.dom.n(i).owner_doc);
-        self.dom.document_data(doc).is_ok_and(|d| d.kind == DocumentKind::Html)
+        let doc = self.dom.n(i).owner_doc;
+        if doc == self.ctx_doc {
+            return self.ctx_is_html;
+        }
+        doc != NIL && matches!(&self.dom.n(doc).kind, NodeKind::Document(d) if d.kind == DocumentKind::Html)
     }
 
     // ----- document order ------------------------------------------------------------
@@ -582,18 +2228,28 @@ impl<'d> Eval<'d> {
 
     fn order_key(&self, n: XN) -> (u32, u32, u32) {
         let owner = n.owner();
+        let tv = self.dom.tree_version();
+        {
+            let euler_guard = self.dom.euler_cache.borrow();
+            if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+                if let Some(entry) = euler.entry_by_idx(owner) {
+                    return (euler.root, entry.enter, Self::sub_index(n));
+                }
+            }
+        }
         if let Some(&(root, pre)) = self.order.borrow().get(&owner) {
             return (root, pre, Self::sub_index(n));
         }
         let root = self.dom.root_idx(owner);
         if self.indexed_roots.borrow_mut().insert(root) {
             let mut order = self.order.borrow_mut();
+            let walk = self.dom.walk_slice();
             let mut cur = root;
             let mut k = 0;
             while cur != NIL {
                 order.insert(cur, (root, k));
                 k += 1;
-                cur = self.dom.following_in(cur, root);
+                cur = next_in_walk(walk, cur, walk[cur as usize], root);
             }
         }
         let pre = self.order.borrow().get(&owner).map_or(0, |&(_, p)| p);
@@ -602,6 +2258,15 @@ impl<'d> Eval<'d> {
 
     /// Pre-order index just past the subtree of `i`.
     fn subtree_end(&self, i: u32) -> u32 {
+        let tv = self.dom.tree_version();
+        {
+            let euler_guard = self.dom.euler_cache.borrow();
+            if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+                if let Some(entry) = euler.entry_by_idx(i) {
+                    return entry.exit;
+                }
+            }
+        }
         let mut cur = i;
         while cur != NIL {
             let next = self.dom.n(cur).next;
@@ -800,9 +2465,7 @@ impl<'d> Eval<'d> {
                 Val::Str(out)
             }
             Func::StringLength => Val::Num(str_or_ctx()?.chars().count() as f64),
-            Func::NormalizeSpace => {
-                Val::Str(str_or_ctx()?.split(is_xml_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
-            }
+            Func::NormalizeSpace => Val::Str(normalize_space_str(&str_or_ctx()?)),
             Func::Translate => {
                 let (s, from, to) = (str_arg(0)?, str_arg(1)?, str_arg(2)?);
                 let from: Vec<char> = from.chars().collect();
@@ -844,8 +2507,7 @@ impl<'d> Eval<'d> {
         let mut wanted: FxHashSet<&str> =
             ids.iter().flat_map(|s| s.split(is_xml_space)).filter(|t| !t.is_empty()).collect();
         let owner = ctx.owner();
-        let doc = self.dom.n(owner).owner_doc;
-        let root = if doc != NIL { doc } else { self.dom.root_idx(owner) };
+        let root = self.dom.root_idx(owner);
         let mut out = Vec::new();
         let mut cur = root;
         while cur != NIL && !wanted.is_empty() {
@@ -963,5 +2625,94 @@ mod tests {
         assert_eq!(round(2.4), 2.0);
         assert!(round(f64::NAN).is_nan());
         assert_eq!(round(f64::INFINITY), f64::INFINITY);
+    }
+
+    #[test]
+    fn fast_plan_matches_general_eval_cold_and_warm_euler() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let html = r#"<!doctype html><html><body>
+            <div id="app" data-testid="root-app">
+                <table><tbody>
+                    <tr class="row"><td class="cell" data-k="1">R1</td><td><span>Val 1</span><a href="/a">Link A</a></td><td></td><td><button data-testid="pay-1">  Pay   Now </button></td></tr>
+                    <tr class="row"><td class="cell" data-k="2">R2</td><td><span>Val 2</span><a href="/b">Link B</a></td><td></td><td><button disabled>Disabled</button><input type="text" placeholder="Search"></td></tr>
+                    <tr class="row"><td class="cell" data-k="3"></td><td><span>Val 3</span></td><td></td><td><span id="">empty-id</span></td></tr>
+                </tbody></table>
+                <svg id="s1"><rect id="r1"></rect></svg>
+            </div>
+        </body></html>"#;
+        let dom_ref: crate::parse::DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = crate::parse::parse_document(&dom_ref, "http://test/", html);
+        let dom = Rc::try_unwrap(dom_ref).ok().unwrap().into_inner();
+        let app = dom.get_element_by_id(doc, "app").unwrap().unwrap();
+        let btn = dom.nodes_with_testid(doc, "pay-1").unwrap()[0];
+
+        let queries = [
+            "//button",
+            "//BUTTON",
+            "//tr[td='R2']",
+            "//tr['R2'=td]",
+            "//tr[td='']",
+            "//tr[button]",
+            "//tr[td]",
+            "//td[@data-k='2']",
+            "//td[@data-k!='2']",
+            "//*[@id='app']",
+            "//*[@id='']",
+            "//*[@data-testid='pay-1']",
+            "//*[@data-testid]",
+            "//button[not(@disabled)]",
+            "//button[@data-testid='pay-1' and not(@disabled)]",
+            "//button[@disabled or @data-testid='pay-1']",
+            "//a[starts-with(@href, '/b')]",
+            "//a[starts-with(@href, '')]",
+            "//td[contains(@class, 'cell')]",
+            "//td[contains(@nonexistent, '')]",
+            "//button[normalize-space(.)='Pay Now']",
+            "//button[normalize-space()='Pay Now']",
+            "//button[contains(normalize-space(.), 'Pay Now')]",
+            "//td[contains(., 'Val 2Link B')]",
+            "//td[starts-with(., 'Val 1')]",
+            "//td[.='Val 2Link B']",
+            "//table//tr/td[@data-k='1']",
+            "//div[@id='app']//button",
+            "//div[@id='app']/table",
+            "//tr/td/a",
+            "(//button)[1]",
+            "(//button)[2]",
+            "(//button)[position()=2]",
+            "(//tr[td='R2'])[1]",
+            "//a | //button",
+            "//button | //input",
+            "//svg",
+            ".//button",
+            "//td[1]",
+            "//td[2]",
+            "//td[@class='cell'][1]",
+            "//tr[2]",
+            ".//td[1]",
+            "ancestor::div[1]",
+            "ancestor::div[@id='app'][1]",
+            "ancestor::*",
+            "ancestor-or-self::*",
+            "ancestor-or-self::div[1]",
+        ];
+
+        for pass in 0..2 {
+            if pass == 1 {
+                // Warm EulerWalk on doc and re-verify every query matches general eval.
+                let _ = dom.euler_walk(doc).unwrap();
+            }
+            for q in queries {
+                let xp = super::super::XPathExpression::parse(q).unwrap();
+                assert!(xp.fast.is_some(), "expected FastPlan for {q}");
+                for ctx in [doc, app, btn] {
+                    let fast_res = xp.evaluate(&dom, XPathNode::Node(ctx)).unwrap();
+                    let slow_res = evaluate_limited(&dom, &xp.expr, None, q, XPathNode::Node(ctx), None).unwrap();
+                    assert_eq!(fast_res, slow_res, "mismatch on pass {pass} query={q:?} ctx={ctx:?}");
+                }
+            }
+        }
     }
 }

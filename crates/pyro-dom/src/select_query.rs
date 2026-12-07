@@ -7,9 +7,11 @@
 //! context, selector caches and trait dispatch per element), and a query
 //! whose selector names an id walks only the subtree that can match.
 
+use std::cell::Cell;
+
 use markup5ever::{local_name, ns, LocalName};
 use selectors::attr::{AttrSelectorOperator, CaseSensitivity, ParsedCaseSensitivity};
-use selectors::parser::{Combinator, Component, SelectorImpl, SelectorList};
+use selectors::parser::{AnPlusB, Combinator, Component, NthType, RelativeSelectorMatchHint, SelectorImpl, SelectorList};
 
 use crate::dom::Dom;
 use crate::error::DomResult;
@@ -64,6 +66,10 @@ pub mod subtree_bits {
     pub const HAS_LIST: u64 = 1 << 17;
     /// Any element carrying an `aria-*` attribute.
     pub const HAS_ARIA_ATTR: u64 = 1 << 18;
+    /// An HTML `<button>` element.
+    pub const HAS_BUTTON: u64 = 1 << 19;
+    /// An HTML `<input>` element.
+    pub const HAS_INPUT: u64 = 1 << 20;
 }
 
 /// Flow control returned by [`Dom::walk_filtered`] visitors.
@@ -278,7 +284,7 @@ impl EulerWalk {
 
 /// Computes the own-node `subtree_bits` mask for `node`.
 #[inline]
-fn compute_node_mask(node: &Node) -> u64 {
+pub(crate) fn compute_node_mask(node: &Node) -> u64 {
     match &node.kind {
         NodeKind::Text(s) | NodeKind::CData(s) => {
             if s.is_empty() { 0 } else { subtree_bits::HAS_TEXT }
@@ -296,7 +302,13 @@ fn compute_node_mask(node: &Node) -> u64 {
                     local_name!("a") | local_name!("area") | local_name!("summary") | local_name!("details") | local_name!("option") => {
                         m |= subtree_bits::HAS_INTERACTIVE;
                     }
-                    local_name!("button") | local_name!("input") | local_name!("select") | local_name!("textarea") => {
+                    local_name!("button") => {
+                        m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL | subtree_bits::HAS_BUTTON;
+                    }
+                    local_name!("input") => {
+                        m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL | subtree_bits::HAS_INPUT;
+                    }
+                    local_name!("select") | local_name!("textarea") => {
                         m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL;
                     }
                     local_name!("fieldset") | local_name!("output") | local_name!("meter") | local_name!("progress") => {
@@ -360,6 +372,32 @@ fn compute_node_mask(node: &Node) -> u64 {
 }
 
 impl Dom {
+    /// Incrementally updates cached `EulerWalk::subtree_mask` after an attribute edit on `i`.
+    /// Zero cost when no `EulerWalk` is cached.
+    #[inline]
+    pub(crate) fn euler_after_attr(&mut self, i: u32) {
+        let Some(mut euler) = self.euler_cache.get_mut().take() else {
+            return;
+        };
+        if euler.entries.get(i as usize).is_some_and(|e| e.is_present()) {
+            let own = compute_node_mask(self.n(i));
+            let root = euler.root;
+            let mut cur = i;
+            while cur != NIL {
+                let entry = &mut euler.entries[cur as usize];
+                if (entry.subtree_mask & own) == own {
+                    break;
+                }
+                entry.subtree_mask |= own;
+                if cur == root {
+                    break;
+                }
+                cur = self.w(cur).parent;
+            }
+        }
+        *self.euler_cache.get_mut() = Some(euler);
+    }
+
     /// Returns a borrowed reference to the cached [`EulerWalk`] rooted at `root`,
     /// building it lazily in O(N) if absent or stale (`tree_version` changed).
     pub fn euler_walk(&self, root: NodeId) -> DomResult<std::cell::Ref<'_, EulerWalk>> {
@@ -463,6 +501,7 @@ pub(crate) trait Source: SelectorImpl {
     fn ident(i: &Self::Identifier) -> &Atom;
     fn local(n: &Self::LocalName) -> &LocalName;
     fn value(v: &Self::AttrValue) -> &str;
+    fn fast_pseudo(pc: &Self::NonTSPseudoClass) -> Option<crate::select::PseudoClass>;
 }
 
 impl Source for crate::select::Impl {
@@ -475,6 +514,13 @@ impl Source for crate::select::Impl {
     fn value(v: &Self::AttrValue) -> &str {
         &v.0
     }
+    fn fast_pseudo(pc: &Self::NonTSPseudoClass) -> Option<crate::select::PseudoClass> {
+        use crate::select::PseudoClass as P;
+        match pc {
+            P::Checked | P::Disabled | P::Enabled | P::Required | P::Focus => Some(pc.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl Source for style::selector_parser::SelectorImpl {
@@ -486,6 +532,18 @@ impl Source for style::selector_parser::SelectorImpl {
     }
     fn value(v: &Self::AttrValue) -> &str {
         v.as_ref()
+    }
+    fn fast_pseudo(pc: &Self::NonTSPseudoClass) -> Option<crate::select::PseudoClass> {
+        use crate::select::PseudoClass as P;
+        use style::selector_parser::NonTSPseudoClass as N;
+        match pc {
+            N::Checked => Some(P::Checked),
+            N::Disabled => Some(P::Disabled),
+            N::Enabled => Some(P::Enabled),
+            N::Required => Some(P::Required),
+            N::Focus => Some(P::Focus),
+            _ => None,
+        }
     }
 }
 
@@ -521,6 +579,40 @@ enum AttrTest {
     Value { name: LocalName, op: AttrSelectorOperator, value: Box<str>, case: ParsedCaseSensitivity },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum FastComb {
+    #[default]
+    Descendant,
+    Child,
+    NextSibling,
+    LaterSibling,
+}
+
+enum FastPseudo {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    NthChild(AnPlusB),
+    NthLastChild(AnPlusB),
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    NthOfType(AnPlusB),
+    NthLastOfType(AnPlusB),
+    NthChildOf(AnPlusB, Box<[Complex]>),
+    NthLastChildOf(AnPlusB, Box<[Complex]>),
+    Empty,
+    Root,
+    Scope,
+    State(crate::select::PseudoClass),
+    Not(Box<[Compound]>),
+    NotComplex(Box<[Complex]>),
+    Is(Box<[Compound]>),
+    IsComplex(Box<[Complex]>),
+    HasDescendant(Box<[Compound]>, u64),
+    HasChild(Box<[Compound]>, u64),
+}
+
 /// The simple selectors of one compound selector, all of which must hold.
 #[derive(Default)]
 struct Compound {
@@ -528,27 +620,59 @@ struct Compound {
     id: Option<Atom>,
     classes: Box<[Atom]>,
     attrs: Box<[AttrTest]>,
-    /// The combinator to the compound on the left: the parent must match it
-    /// (`>`), or an ancestor (descendant).
-    child: bool,
-    /// What the type and class tests need of an element's summary
+    pseudos: Box<[FastPseudo]>,
+    /// The combinator to the compound on the left.
+    comb: FastComb,
+    /// What the type, class and attribute tests need of an element's summary
     /// (`crate::dom::summary`): the name's hash (a name compared as written
-    /// in some elements and lowercased in others has none) and the bits of
-    /// its classes.
+    /// in some elements and lowercased in others has none), the bits of
+    /// its classes, and the bits of its plain attribute names.
     sum_name: Option<u32>,
     sum_classes: u32,
+    sum_attrs: u32,
 }
 
 impl Compound {
     fn seal(&mut self) {
         self.sum_name = self.local.as_ref().filter(|n| !n.mixed_case).map(|n| crate::dom::name_hash(&n.lower));
         self.sum_classes = self.classes.iter().fold(0, |m, c| m | crate::dom::class_bit(c));
+        self.sum_attrs = self.attrs.iter().fold(0, |m, a| match a {
+            AttrTest::Exists(n) => m | crate::dom::attr_bit(&n.lower),
+            AttrTest::Value { name, .. } => m | crate::dom::attr_bit(name),
+        });
     }
 }
 
 /// One complex selector: its compounds from the subject leftwards.
 struct Complex {
     compounds: Box<[Compound]>,
+}
+
+/// Computes fused `(mask, expected)` for a single `(w.sum & mask) == expected` check
+/// that simultaneously tests `w.sum != 0` (element), optional `sum_name`, and Bloom bits.
+#[inline(always)]
+pub(crate) const fn sum_mask_expected(sum_name: u32, sum_bits: u32) -> (u32, u32) {
+    if sum_name != 0 {
+        (crate::dom::SUM_NAME | sum_bits, sum_name | sum_bits)
+    } else {
+        (crate::dom::SUM_ELEMENT | sum_bits, crate::dom::SUM_ELEMENT | sum_bits)
+    }
+}
+
+/// Returns true if a subtree with `mask` is guaranteed to contain zero matching elements.
+#[inline(always)]
+pub(crate) const fn subtree_pruned(mask: u64, req_all: u64, req_any: u64) -> bool {
+    (mask & req_all) != req_all || (req_any != 0 && (mask & req_any) == 0)
+}
+
+/// Cheap pseudo-class check that can reject candidates in `SingleGeneral` before
+/// touching `ElementData` (and for `Empty`/`LastChild`, before even touching `Node`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuickPseudo {
+    None,
+    Empty,
+    LastChild,
+    FirstChild,
 }
 
 /// Specialized fast dispatch for single-selector `FastList`s (the 99% `querySelectorAll` case),
@@ -558,19 +682,50 @@ enum SingleFast {
     /// Single selector, single compound, pure non-mixed-case tag (e.g. `div`, `li`).
     TagOnly { sum_name: u32, local: LocalName },
     /// Single selector, single compound, pure single class (e.g. `.item`).
-    ClassOnly { sum_class: u32, class: Atom },
+    ClassOnly { mask: u32, class: Atom },
     /// Single selector, single compound, non-mixed-case tag + single class (e.g. `div.item`).
-    TagAndClass { sum_name: u32, sum_class: u32, local: LocalName, class: Atom },
+    TagAndClass { mask: u32, expected: u32, local: LocalName, class: Atom },
+    /// Single selector, single compound, optional non-mixed-case tag + single case-sensitive `[attr="val"]`.
+    TagAndAttrEq {
+        mask: u32,
+        expected: u32,
+        local: Option<LocalName>,
+        attr_name: LocalName,
+        attr_val: Box<str>,
+    },
+    /// Single selector, two compounds joined by a child combinator (`A > B`).
+    ChildTwo {
+        subj_mask: u32,
+        subj_exp: u32,
+        parent_mask: u32,
+        parent_exp: u32,
+    },
     /// Single selector, two compounds joined by a descendant combinator (`A B`),
     /// e.g. `.item[data-k="3"] span`: matched top-down without per-subject ancestor walks.
     DescendantTwo {
-        subj_sum_name: u32,
-        subj_sum_classes: u32,
-        anc_sum_name: u32,
-        anc_sum_classes: u32,
+        subj_mask: u32,
+        subj_exp: u32,
+        anc_mask: u32,
+        anc_exp: u32,
     },
     /// Any other single selector: subject summary hoisted into registers.
-    SingleGeneral { sum_name: u32, sum_classes: u32 },
+    SingleGeneral { mask: u32, expected: u32, quick: QuickPseudo },
+    /// Subject matches one of up to 4 non-mixed-case tag hashes (e.g. `:is(button, a)` or `button, a`).
+    MultiName { names: [u32; 4], len: u8 },
+    /// 2..=4 selectors where each has a fused `(mask, expected)` filter
+    /// (e.g. `button, a[href], [role="button"]`), tested in flat registers without
+    /// touching `Compound` or `ElementData` on non-matching elements.
+    MultiFilter { filters: [(u32, u32); 4], len: u8 },
+}
+
+/// Subject pre-filter for selectors that fall back to Stylo (`:has()`, etc.).
+#[derive(Clone, Copy)]
+pub(crate) struct FallbackFilter {
+    pub(crate) sum_name: u32,
+    pub(crate) sum_classes: u32,
+    pub(crate) sum_attrs: u32,
+    pub(crate) required_all: u64,
+    pub(crate) required_any: u64,
 }
 
 /// A compiled selector list (see the module documentation).
@@ -582,11 +737,44 @@ pub struct FastList {
     /// One selector with an id: the subtree a query walks follows from the
     /// element with it (`subject`: the subject compound has it).
     anchor: Option<(Atom, bool)>,
+    /// Single selector with an exact `[data-testid="..."]` on the subject:
+    /// uses `SemanticIndex` in O(1) when already warm.
+    testid_anchor: Option<(Box<str>, bool)>,
     /// Specialized fast path for single-selector lists in non-quirks mode.
     single_fast: SingleFast,
-    /// Intersection of `subtree_bits::*` guaranteed to be set on any matching element
-    /// (used for O(1) subtree skipping when an `EulerWalk` is already warm).
-    required_mask: u64,
+    /// Conjunctive `subtree_bits::*`: EVERY bit set here must be present in `subtree_mask`.
+    required_all: u64,
+    /// Disjunctive `subtree_bits::*` (when non-zero): AT LEAST ONE bit must be present.
+    required_any: u64,
+}
+
+/// Picks the single most selective `subtree_bits::*` bit set in `mask`.
+fn rarest_subtree_bit(mask: u64) -> u64 {
+    const PRIORITY: [u64; 17] = [
+        subtree_bits::HAS_TESTID,
+        subtree_bits::HAS_PLACEHOLDER,
+        subtree_bits::HAS_ALT,
+        subtree_bits::HAS_TITLE,
+        subtree_bits::HAS_ROLE_ATTR,
+        subtree_bits::HAS_BUTTON,
+        subtree_bits::HAS_INPUT,
+        subtree_bits::HAS_HREF,
+        subtree_bits::HAS_FORM_CONTROL,
+        subtree_bits::HAS_HEADING,
+        subtree_bits::HAS_IMG,
+        subtree_bits::HAS_LABEL,
+        subtree_bits::HAS_ARIA_ATTR,
+        subtree_bits::HAS_ID,
+        subtree_bits::HAS_INTERACTIVE,
+        subtree_bits::HAS_TABLE,
+        subtree_bits::HAS_LIST,
+    ];
+    for bit in PRIORITY {
+        if (mask & bit) != 0 {
+            return bit;
+        }
+    }
+    0
 }
 
 fn compound_required_mask(c: &Compound) -> u64 {
@@ -598,7 +786,13 @@ fn compound_required_mask(c: &Compound) -> u64 {
         if !local.mixed_case {
             match &*local.lower {
                 "a" | "area" | "summary" | "details" | "option" => m |= subtree_bits::HAS_INTERACTIVE,
-                "button" | "input" | "select" | "textarea" => {
+                "button" => {
+                    m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL | subtree_bits::HAS_BUTTON;
+                }
+                "input" => {
+                    m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL | subtree_bits::HAS_INPUT;
+                }
+                "select" | "textarea" => {
                     m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL;
                 }
                 "fieldset" | "output" | "meter" | "progress" => m |= subtree_bits::HAS_FORM_CONTROL,
@@ -632,7 +826,344 @@ fn compound_required_mask(c: &Compound) -> u64 {
             _ => {}
         }
     }
+    for p in &*c.pseudos {
+        match p {
+            FastPseudo::HasDescendant(_, has_req) | FastPseudo::HasChild(_, has_req) => {
+                m |= *has_req;
+            }
+            FastPseudo::Is(list) if !list.is_empty() => {
+                let mut inter = u64::MAX;
+                for b in list {
+                    inter &= compound_required_mask(b);
+                }
+                m |= inter;
+            }
+            _ => {}
+        }
+    }
     m
+}
+
+fn compile_component<I: Source>(
+    c: &Component<I>,
+    cur: &mut Compound,
+    classes: &mut Vec<Atom>,
+    attrs: &mut Vec<AttrTest>,
+    pseudos: &mut Vec<FastPseudo>,
+    needs_doc: &mut bool,
+) -> bool {
+    match c {
+        Component::LocalName(n) => {
+            let name = Name::new(I::local(&n.name), I::local(&n.lower_name));
+            *needs_doc |= name.mixed_case;
+            if cur.local.replace(name).is_some() {
+                return false;
+            }
+        }
+        Component::ExplicitUniversalType => {}
+        Component::ID(id) => {
+            *needs_doc = true;
+            if cur.id.replace(I::ident(id).clone()).is_some() {
+                return false;
+            }
+        }
+        Component::Class(class) => {
+            *needs_doc = true;
+            classes.push(I::ident(class).clone());
+        }
+        Component::AttributeInNoNamespaceExists { local_name, local_name_lower } => {
+            let name = Name::new(I::local(local_name), I::local(local_name_lower));
+            *needs_doc |= name.mixed_case;
+            attrs.push(AttrTest::Exists(name));
+        }
+        Component::AttributeInNoNamespace { local_name, operator, value, case_sensitivity } => {
+            *needs_doc |=
+                *case_sensitivity == ParsedCaseSensitivity::AsciiCaseInsensitiveIfInHtmlElementInHtmlDocument;
+            attrs.push(AttrTest::Value {
+                name: I::local(local_name).clone(),
+                op: *operator,
+                value: I::value(value).into(),
+                case: *case_sensitivity,
+            });
+        }
+        Component::Nth(d) => match d.ty {
+            NthType::Child => {
+                if !d.is_function {
+                    pseudos.push(FastPseudo::FirstChild);
+                } else {
+                    pseudos.push(FastPseudo::NthChild(d.an_plus_b));
+                }
+            }
+            NthType::LastChild => {
+                if !d.is_function {
+                    pseudos.push(FastPseudo::LastChild);
+                } else {
+                    pseudos.push(FastPseudo::NthLastChild(d.an_plus_b));
+                }
+            }
+            NthType::OnlyChild => pseudos.push(FastPseudo::OnlyChild),
+            NthType::OfType => {
+                if !d.is_function {
+                    pseudos.push(FastPseudo::FirstOfType);
+                } else {
+                    pseudos.push(FastPseudo::NthOfType(d.an_plus_b));
+                }
+            }
+            NthType::LastOfType => {
+                if !d.is_function {
+                    pseudos.push(FastPseudo::LastOfType);
+                } else {
+                    pseudos.push(FastPseudo::NthLastOfType(d.an_plus_b));
+                }
+            }
+            NthType::OnlyOfType => pseudos.push(FastPseudo::OnlyOfType),
+        },
+        Component::Empty => pseudos.push(FastPseudo::Empty),
+        Component::Root => pseudos.push(FastPseudo::Root),
+        Component::Scope => pseudos.push(FastPseudo::Scope),
+        Component::NthOf(d) => {
+            let Some(compiled) = compile_complex_slice(d.selectors(), needs_doc) else {
+                return false;
+            };
+            match d.nth_data().ty {
+                NthType::Child => pseudos.push(FastPseudo::NthChildOf(d.nth_data().an_plus_b, compiled)),
+                NthType::LastChild => pseudos.push(FastPseudo::NthLastChildOf(d.nth_data().an_plus_b, compiled)),
+                _ => return false,
+            }
+        }
+        Component::NonTSPseudoClass(pc) => {
+            let Some(fp) = I::fast_pseudo(pc) else {
+                return false;
+            };
+            *needs_doc = true;
+            pseudos.push(FastPseudo::State(fp));
+        }
+        Component::Negation(list) => {
+            if let Some(compiled) = compile_compound_list(list, needs_doc) {
+                pseudos.push(FastPseudo::Not(compiled));
+            } else if let Some(compiled) = compile_complex_slice(list.slice(), needs_doc) {
+                pseudos.push(FastPseudo::NotComplex(compiled));
+            } else {
+                return false;
+            }
+        }
+        Component::Is(list) | Component::Where(list) => {
+            if let Some(compiled) = compile_compound_list(list, needs_doc) {
+                pseudos.push(FastPseudo::Is(compiled));
+            } else if let Some(compiled) = compile_complex_slice(list.slice(), needs_doc) {
+                pseudos.push(FastPseudo::IsComplex(compiled));
+            } else {
+                return false;
+            }
+        }
+        Component::Has(rel_list) => {
+            let mut is_child: Option<bool> = None;
+            let mut out = Vec::with_capacity(rel_list.len());
+            for rel in rel_list.iter() {
+                let want_child = match rel.match_hint {
+                    RelativeSelectorMatchHint::InSubtree => false,
+                    RelativeSelectorMatchHint::InChild => true,
+                    _ => return false,
+                };
+                if is_child.is_some_and(|prev| prev != want_child) {
+                    return false;
+                }
+                is_child = Some(want_child);
+                let mut cur = Compound::default();
+                let (mut classes, mut attrs, mut inner_pseudos) = (Vec::new(), Vec::new(), Vec::new());
+                let mut iter = rel.selector.iter_raw_match_order();
+                let mut saw_anchor = false;
+                while let Some(part) = iter.next() {
+                    match part {
+                        Component::Combinator(comb) => {
+                            let ok_comb = (!want_child && *comb == Combinator::Descendant)
+                                || (want_child && *comb == Combinator::Child);
+                            if !ok_comb {
+                                return false;
+                            }
+                            if matches!(iter.next(), Some(Component::RelativeSelectorAnchor)) && iter.next().is_none() {
+                                saw_anchor = true;
+                                break;
+                            }
+                            return false;
+                        }
+                        _ => {
+                            if !compile_component(
+                                part,
+                                &mut cur,
+                                &mut classes,
+                                &mut attrs,
+                                &mut inner_pseudos,
+                                needs_doc,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if !saw_anchor {
+                    return false;
+                }
+                cur.classes = classes.into();
+                cur.attrs = attrs.into();
+                cur.pseudos = inner_pseudos.into();
+                cur.seal();
+                out.push(cur);
+            }
+            if out.is_empty() {
+                return false;
+            }
+            let mut req_mask = u64::MAX;
+            for c in &out {
+                req_mask &= compound_required_mask(c);
+            }
+            req_mask &= !subtree_bits::HAS_ELEMENT;
+            if is_child == Some(true) {
+                pseudos.push(FastPseudo::HasChild(out.into(), req_mask));
+            } else {
+                pseudos.push(FastPseudo::HasDescendant(out.into(), req_mask));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn compile_compound_list<I: Source>(list: &SelectorList<I>, needs_doc: &mut bool) -> Option<Box<[Compound]>> {
+    let mut out = Vec::with_capacity(list.len());
+    for sel in list.slice() {
+        let mut cur = Compound::default();
+        let (mut classes, mut attrs, mut pseudos) = (Vec::new(), Vec::new(), Vec::new());
+        for c in sel.iter_raw_match_order() {
+            if matches!(c, Component::Combinator(_)) {
+                return None;
+            }
+            if !compile_component(c, &mut cur, &mut classes, &mut attrs, &mut pseudos, needs_doc) {
+                return None;
+            }
+        }
+        cur.classes = classes.into();
+        cur.attrs = attrs.into();
+        cur.pseudos = pseudos.into();
+        cur.seal();
+        out.push(cur);
+    }
+    Some(out.into())
+}
+
+fn compile_complex_slice<I: Source>(
+    slice: &[selectors::parser::Selector<I>],
+    needs_doc: &mut bool,
+) -> Option<Box<[Complex]>> {
+    let mut out = Vec::with_capacity(slice.len());
+    for sel in slice {
+        let mut compounds = Vec::new();
+        let mut cur = Compound::default();
+        let (mut classes, mut attrs, mut pseudos) = (Vec::new(), Vec::new(), Vec::new());
+        for c in sel.iter_raw_match_order() {
+            match c {
+                Component::Combinator(comb) => {
+                    cur.comb = match comb {
+                        Combinator::Descendant => FastComb::Descendant,
+                        Combinator::Child => FastComb::Child,
+                        Combinator::NextSibling => FastComb::NextSibling,
+                        Combinator::LaterSibling => FastComb::LaterSibling,
+                        _ => return None,
+                    };
+                    cur.classes = std::mem::take(&mut classes).into();
+                    cur.attrs = std::mem::take(&mut attrs).into();
+                    cur.pseudos = std::mem::take(&mut pseudos).into();
+                    cur.seal();
+                    compounds.push(std::mem::take(&mut cur));
+                }
+                _ => {
+                    if !compile_component(c, &mut cur, &mut classes, &mut attrs, &mut pseudos, needs_doc) {
+                        return None;
+                    }
+                }
+            }
+        }
+        cur.classes = classes.into();
+        cur.attrs = attrs.into();
+        cur.pseudos = pseudos.into();
+        cur.seal();
+        compounds.push(cur);
+        out.push(Complex { compounds: compounds.into() });
+    }
+    Some(out.into())
+}
+
+/// Computes a subject pre-filter for selectors that fall back to Stylo.
+pub(crate) fn fallback_filter<I: Source>(list: &SelectorList<I>) -> Option<FallbackFilter> {
+    let slice = list.slice();
+    if slice.is_empty() {
+        return None;
+    }
+    let mut common_name: Option<u32> = None;
+    let mut first_name = true;
+    let mut common_classes = u32::MAX;
+    let mut common_attrs = u32::MAX;
+    let mut common_mask = u64::MAX;
+
+    for sel in slice {
+        let mut cur = Compound::default();
+        let (mut classes, mut attrs) = (Vec::new(), Vec::new());
+        for c in sel.iter_raw_match_order() {
+            match c {
+                Component::Combinator(_) => break,
+                Component::LocalName(n) => {
+                    let name = Name::new(I::local(&n.name), I::local(&n.lower_name));
+                    let _ = cur.local.replace(name);
+                }
+                Component::ID(id) => {
+                    let _ = cur.id.replace(I::ident(id).clone());
+                }
+                Component::Class(class) => {
+                    classes.push(I::ident(class).clone());
+                }
+                Component::AttributeInNoNamespaceExists { local_name, local_name_lower } => {
+                    attrs.push(AttrTest::Exists(Name::new(I::local(local_name), I::local(local_name_lower))));
+                }
+                Component::AttributeInNoNamespace { local_name, operator, value, case_sensitivity } => {
+                    attrs.push(AttrTest::Value {
+                        name: I::local(local_name).clone(),
+                        op: *operator,
+                        value: I::value(value).into(),
+                        case: *case_sensitivity,
+                    });
+                }
+                _ => {}
+            }
+        }
+        cur.classes = classes.into();
+        cur.attrs = attrs.into();
+        cur.seal();
+
+        let sn = cur.sum_name.unwrap_or(0);
+        if first_name {
+            common_name = Some(sn);
+            first_name = false;
+        } else if common_name != Some(sn) {
+            common_name = Some(0);
+        }
+        common_classes &= cur.sum_classes;
+        common_attrs &= cur.sum_attrs;
+        common_mask &= compound_required_mask(&cur);
+    }
+
+    let sum_name = common_name.unwrap_or(0);
+    let required_all = common_mask & !subtree_bits::HAS_ELEMENT;
+    if sum_name == 0 && common_classes == 0 && common_attrs == 0 && required_all == 0 {
+        None
+    } else {
+        Some(FallbackFilter {
+            sum_name,
+            sum_classes: common_classes,
+            sum_attrs: common_attrs,
+            required_all,
+            required_any: 0,
+        })
+    }
 }
 
 /// Compiles `list` when every selector in it is of the supported form.
@@ -642,54 +1173,33 @@ pub(crate) fn compile<I: Source>(list: &SelectorList<I>) -> Option<FastList> {
     for sel in list.slice() {
         let mut compounds = Vec::new();
         let mut cur = Compound::default();
-        let (mut classes, mut attrs) = (Vec::new(), Vec::new());
+        let (mut classes, mut attrs, mut pseudos) = (Vec::new(), Vec::new(), Vec::new());
         for c in sel.iter_raw_match_order() {
             match c {
-                Component::LocalName(n) => {
-                    let name = Name::new(I::local(&n.name), I::local(&n.lower_name));
-                    needs_doc |= name.mixed_case;
-                    if cur.local.replace(name).is_some() {
-                        return None;
-                    }
-                }
-                Component::ExplicitUniversalType => {}
-                Component::ID(id) => {
-                    needs_doc = true;
-                    if cur.id.replace(I::ident(id).clone()).is_some() {
-                        return None;
-                    }
-                }
-                Component::Class(class) => {
-                    needs_doc = true;
-                    classes.push(I::ident(class).clone());
-                }
-                Component::AttributeInNoNamespaceExists { local_name, local_name_lower } => {
-                    let name = Name::new(I::local(local_name), I::local(local_name_lower));
-                    needs_doc |= name.mixed_case;
-                    attrs.push(AttrTest::Exists(name));
-                }
-                Component::AttributeInNoNamespace { local_name, operator, value, case_sensitivity } => {
-                    needs_doc |=
-                        *case_sensitivity == ParsedCaseSensitivity::AsciiCaseInsensitiveIfInHtmlElementInHtmlDocument;
-                    attrs.push(AttrTest::Value {
-                        name: I::local(local_name).clone(),
-                        op: *operator,
-                        value: I::value(value).into(),
-                        case: *case_sensitivity,
-                    });
-                }
-                Component::Combinator(comb @ (Combinator::Child | Combinator::Descendant)) => {
-                    cur.child = *comb == Combinator::Child;
+                Component::Combinator(comb) => {
+                    cur.comb = match comb {
+                        Combinator::Descendant => FastComb::Descendant,
+                        Combinator::Child => FastComb::Child,
+                        Combinator::NextSibling => FastComb::NextSibling,
+                        Combinator::LaterSibling => FastComb::LaterSibling,
+                        _ => return None,
+                    };
                     cur.classes = std::mem::take(&mut classes).into();
                     cur.attrs = std::mem::take(&mut attrs).into();
+                    cur.pseudos = std::mem::take(&mut pseudos).into();
                     cur.seal();
                     compounds.push(std::mem::take(&mut cur));
                 }
-                _ => return None,
+                _ => {
+                    if !compile_component(c, &mut cur, &mut classes, &mut attrs, &mut pseudos, &mut needs_doc) {
+                        return None;
+                    }
+                }
             }
         }
         cur.classes = classes.into();
         cur.attrs = attrs.into();
+        cur.pseudos = pseudos.into();
         cur.seal();
         compounds.push(cur);
         selectors.push(Complex { compounds: compounds.into() });
@@ -698,67 +1208,231 @@ pub(crate) fn compile<I: Source>(list: &SelectorList<I>) -> Option<FastList> {
         [one] => one.compounds.iter().enumerate().find_map(|(k, c)| Some((c.id.clone()?, k == 0))),
         _ => None,
     };
+    let testid_anchor = if anchor.is_none() {
+        match &selectors[..] {
+            [one] => one.compounds.first().and_then(|subj| {
+                subj.attrs.iter().find_map(|a| match a {
+                    AttrTest::Value {
+                        name,
+                        op: AttrSelectorOperator::Equal,
+                        value,
+                        case: ParsedCaseSensitivity::CaseSensitive,
+                    } if &**name == "data-testid" => Some((value.clone(), true)),
+                    _ => None,
+                })
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let quick_of = |subj: &Compound| -> QuickPseudo {
+        if subj.pseudos.iter().any(|p| matches!(p, FastPseudo::Empty)) {
+            QuickPseudo::Empty
+        } else if subj.pseudos.iter().any(|p| matches!(p, FastPseudo::LastChild)) {
+            QuickPseudo::LastChild
+        } else if subj.pseudos.iter().any(|p| matches!(p, FastPseudo::FirstChild)) {
+            QuickPseudo::FirstChild
+        } else {
+            QuickPseudo::None
+        }
+    };
     let single_fast = match &selectors[..] {
         [one] => match &one.compounds[..] {
-            [subj] if subj.id.is_none() && subj.attrs.is_empty() => {
+            [subj] if subj.id.is_none() && subj.attrs.is_empty() && subj.pseudos.is_empty() => {
                 match (&subj.local, &*subj.classes) {
                     (Some(n), []) if !n.mixed_case => {
                         SingleFast::TagOnly { sum_name: subj.sum_name.unwrap_or(0), local: n.lower.clone() }
                     }
-                    (None, [cls]) => {
-                        SingleFast::ClassOnly { sum_class: subj.sum_classes, class: cls.clone() }
-                    }
-                    (Some(n), [cls]) if !n.mixed_case => SingleFast::TagAndClass {
-                        sum_name: subj.sum_name.unwrap_or(0),
-                        sum_class: subj.sum_classes,
-                        local: n.lower.clone(),
+                    (None, [cls]) => SingleFast::ClassOnly {
+                        mask: crate::dom::SUM_ELEMENT | subj.sum_classes,
                         class: cls.clone(),
                     },
-                    _ => SingleFast::SingleGeneral {
-                        sum_name: subj.sum_name.unwrap_or(0),
-                        sum_classes: subj.sum_classes,
-                    },
+                    (Some(n), [cls]) if !n.mixed_case => {
+                        let (mask, expected) = sum_mask_expected(subj.sum_name.unwrap_or(0), subj.sum_classes);
+                        SingleFast::TagAndClass { mask, expected, local: n.lower.clone(), class: cls.clone() }
+                    }
+                    _ => {
+                        let (mask, expected) =
+                            sum_mask_expected(subj.sum_name.unwrap_or(0), subj.sum_classes | subj.sum_attrs);
+                        SingleFast::SingleGeneral { mask, expected, quick: QuickPseudo::None }
+                    }
                 }
             }
-            [subj, anc] if !subj.child => SingleFast::DescendantTwo {
-                subj_sum_name: subj.sum_name.unwrap_or(0),
-                subj_sum_classes: subj.sum_classes,
-                anc_sum_name: anc.sum_name.unwrap_or(0),
-                anc_sum_classes: anc.sum_classes,
-            },
-            [subj, ..] => SingleFast::SingleGeneral {
-                sum_name: subj.sum_name.unwrap_or(0),
-                sum_classes: subj.sum_classes,
-            },
+            [subj] if subj.id.is_none() && subj.classes.is_empty() && subj.pseudos.is_empty() && subj.attrs.len() == 1 => {
+                match (&subj.local, &subj.attrs[0]) {
+                    (
+                        local,
+                        AttrTest::Value {
+                            name,
+                            op: AttrSelectorOperator::Equal,
+                            value,
+                            case: ParsedCaseSensitivity::CaseSensitive | ParsedCaseSensitivity::ExplicitCaseSensitive,
+                        },
+                    ) if local.as_ref().is_none_or(|n| !n.mixed_case) => {
+                        let (mask, expected) = sum_mask_expected(subj.sum_name.unwrap_or(0), subj.sum_attrs);
+                        SingleFast::TagAndAttrEq {
+                            mask,
+                            expected,
+                            local: local.as_ref().map(|n| n.lower.clone()),
+                            attr_name: name.clone(),
+                            attr_val: value.clone(),
+                        }
+                    }
+                    _ => {
+                        let (mask, expected) =
+                            sum_mask_expected(subj.sum_name.unwrap_or(0), subj.sum_classes | subj.sum_attrs);
+                        SingleFast::SingleGeneral { mask, expected, quick: QuickPseudo::None }
+                    }
+                }
+            }
+            [subj, parent] if subj.comb == FastComb::Child => {
+                let (subj_mask, subj_exp) =
+                    sum_mask_expected(subj.sum_name.unwrap_or(0), subj.sum_classes | subj.sum_attrs);
+                let (parent_mask, parent_exp) =
+                    sum_mask_expected(parent.sum_name.unwrap_or(0), parent.sum_classes | parent.sum_attrs);
+                SingleFast::ChildTwo { subj_mask, subj_exp, parent_mask, parent_exp }
+            }
+            [subj, anc] if subj.comb == FastComb::Descendant => {
+                let (subj_mask, subj_exp) =
+                    sum_mask_expected(subj.sum_name.unwrap_or(0), subj.sum_classes | subj.sum_attrs);
+                let (anc_mask, anc_exp) =
+                    sum_mask_expected(anc.sum_name.unwrap_or(0), anc.sum_classes | anc.sum_attrs);
+                SingleFast::DescendantTwo { subj_mask, subj_exp, anc_mask, anc_exp }
+            }
+            [subj, ..] => {
+                if subj.sum_name.is_none() && subj.sum_classes == 0 && subj.sum_attrs == 0 {
+                    if let Some(FastPseudo::Is(list)) = subj.pseudos.iter().find(|p| matches!(p, FastPseudo::Is(_))) {
+                        if !list.is_empty() && list.len() <= 4 && list.iter().all(|c| c.sum_name.is_some()) {
+                            let mut names = [0u32; 4];
+                            for (i, c) in list.iter().enumerate() {
+                                names[i] = c.sum_name.unwrap();
+                            }
+                            SingleFast::MultiName { names, len: list.len() as u8 }
+                        } else {
+                            let (mask, expected) = sum_mask_expected(0, 0);
+                            SingleFast::SingleGeneral { mask, expected, quick: quick_of(subj) }
+                        }
+                    } else {
+                        let (mask, expected) = sum_mask_expected(0, 0);
+                        SingleFast::SingleGeneral { mask, expected, quick: quick_of(subj) }
+                    }
+                } else {
+                    let (mask, expected) =
+                        sum_mask_expected(subj.sum_name.unwrap_or(0), subj.sum_classes | subj.sum_attrs);
+                    SingleFast::SingleGeneral { mask, expected, quick: quick_of(subj) }
+                }
+            }
             [] => SingleFast::None,
         },
+        list if list.len() >= 2 && list.len() <= 4 => {
+            if list.iter().all(|s| {
+                s.compounds
+                    .first()
+                    .is_some_and(|c| c.sum_name.is_some() && c.sum_classes == 0 && c.sum_attrs == 0)
+            }) {
+                let mut names = [0u32; 4];
+                for (i, s) in list.iter().enumerate() {
+                    names[i] = s.compounds[0].sum_name.unwrap();
+                }
+                SingleFast::MultiName { names, len: list.len() as u8 }
+            } else if list.iter().all(|s| {
+                s.compounds
+                    .first()
+                    .is_some_and(|c| c.sum_name.is_some() || c.sum_classes != 0 || c.sum_attrs != 0)
+            }) {
+                let mut filters = [(0u32, 0u32); 4];
+                for (i, s) in list.iter().enumerate() {
+                    let c = &s.compounds[0];
+                    filters[i] = sum_mask_expected(c.sum_name.unwrap_or(0), c.sum_classes | c.sum_attrs);
+                }
+                SingleFast::MultiFilter { filters, len: list.len() as u8 }
+            } else {
+                SingleFast::None
+            }
+        }
         _ => SingleFast::None,
     };
-    // Intersection of required masks across all selectors in the list (excluding the universal HAS_ELEMENT bit).
-    let mut required_mask = u64::MAX;
-    for sel in &selectors {
-        let mut sel_mask = 0u64;
-        if let Some(subj) = sel.compounds.first() {
-            sel_mask = compound_required_mask(subj);
+    let (required_all, required_any) = match &selectors[..] {
+        [] => (0, 0),
+        [one] => {
+            let Some(subj) = one.compounds.first() else {
+                return Some(FastList {
+                    selectors: selectors.into(),
+                    needs_doc,
+                    anchor,
+                    testid_anchor,
+                    single_fast,
+                    required_all: 0,
+                    required_any: 0,
+                });
+            };
+            let req_all = compound_required_mask(subj) & !subtree_bits::HAS_ELEMENT;
+            let mut req_any = 0u64;
+            if let Some(FastPseudo::Is(list)) = subj.pseudos.iter().find(|p| matches!(p, FastPseudo::Is(_))) {
+                if !list.is_empty() {
+                    let mut union_m = 0u64;
+                    let mut ok = true;
+                    for b in list {
+                        let bit = rarest_subtree_bit(compound_required_mask(b));
+                        if bit == 0 {
+                            ok = false;
+                            break;
+                        }
+                        union_m |= bit;
+                    }
+                    if ok && (union_m & req_all) != union_m {
+                        req_any = union_m;
+                    }
+                }
+            }
+            (req_all, req_any)
         }
-        required_mask &= sel_mask;
-    }
-    if selectors.is_empty() {
-        required_mask = 0;
-    } else {
-        required_mask &= !subtree_bits::HAS_ELEMENT;
-    }
-    Some(FastList { selectors: selectors.into(), needs_doc, anchor, single_fast, required_mask })
+        many => {
+            let mut inter = u64::MAX;
+            let mut union_m = 0u64;
+            let mut ok = true;
+            for sel in many {
+                let cm = sel
+                    .compounds
+                    .first()
+                    .map_or(0, |subj| compound_required_mask(subj) & !subtree_bits::HAS_ELEMENT);
+                inter &= cm;
+                let bit = rarest_subtree_bit(cm);
+                if bit == 0 {
+                    ok = false;
+                } else {
+                    union_m |= bit;
+                }
+            }
+            let req_any = if ok && (union_m & inter) != union_m { union_m } else { 0 };
+            (inter, req_any)
+        }
+    };
+    Some(FastList {
+        selectors: selectors.into(),
+        needs_doc,
+        anchor,
+        testid_anchor,
+        single_fast,
+        required_all,
+        required_any,
+    })
 }
 
 /// What one call's tests need from the document, read once.
-#[derive(Clone, Copy)]
 pub(crate) struct Cx<'a> {
     dom: &'a Dom,
     /// Ids and classes compare ASCII case-insensitively.
     quirks: bool,
     /// An HTML document: its HTML elements compare names in lowercase.
     html_doc: bool,
+    /// `:scope` element (`NIL` when scoping root is not an element, in which case `:scope` matches `:root`).
+    scope: u32,
+    /// Optional borrowed warm `EulerWalk` (avoids per-node `RefCell::borrow()` in `:empty` / `:has`).
+    euler: Option<&'a EulerWalk>,
+    /// O(1) amortized `:nth-child` cursor: `(parent_slot, last_child_slot, last_1based_pos)`.
+    nth_cache: Cell<(u32, u32, i32)>,
 }
 
 /// How a compound failed to match from an element (`selectors`'
@@ -775,22 +1449,40 @@ enum Res {
 impl<'a> Cx<'a> {
     /// The context for `list` on nodes of the document `doc`.
     #[inline]
-    pub(crate) fn new(dom: &'a Dom, list: &FastList, doc: u32) -> Cx<'a> {
+    pub(crate) fn new(dom: &'a Dom, list: &FastList, doc: u32, scope: u32) -> Cx<'a> {
+        let nth_cache = Cell::new((NIL, NIL, 0));
         if !list.needs_doc {
-            return Cx { dom, quirks: false, html_doc: false };
+            return Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache };
         }
         match &dom.n(doc).kind {
-            NodeKind::Document(d) => {
-                Cx { dom, quirks: d.quirks == QuirksMode::Quirks, html_doc: d.kind == DocumentKind::Html }
-            }
-            _ => Cx { dom, quirks: false, html_doc: false },
+            NodeKind::Document(d) => Cx {
+                dom,
+                quirks: d.quirks == QuirksMode::Quirks,
+                html_doc: d.kind == DocumentKind::Html,
+                scope,
+                euler: None,
+                nth_cache,
+            },
+            _ => Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache },
         }
     }
 
-    /// Whether element node `n` (its data `e`) matches a selector of `list`.
     #[inline]
-    pub(crate) fn matches(&self, list: &FastList, n: &Node, e: &ElementData) -> bool {
-        list.selectors.iter().any(|sel| self.complex(sel, n, e))
+    fn with_euler(&self, euler: &'a EulerWalk) -> Cx<'a> {
+        Cx {
+            dom: self.dom,
+            quirks: self.quirks,
+            html_doc: self.html_doc,
+            scope: self.scope,
+            euler: Some(euler),
+            nth_cache: Cell::new((NIL, NIL, 0)),
+        }
+    }
+
+    /// Whether element node `n` (slot `idx`, its data `e`) matches a selector of `list`.
+    #[inline]
+    pub(crate) fn matches(&self, list: &FastList, idx: u32, n: &Node, e: &ElementData) -> bool {
+        list.selectors.iter().any(|sel| self.complex(sel, idx, n, e))
     }
 
     /// Whether the summary `sum` of an element proves that no selector of
@@ -808,54 +1500,408 @@ impl<'a> Cx<'a> {
                 return true;
             }
         }
+        if sum & c.sum_attrs != c.sum_attrs {
+            return true;
+        }
         // Quirks mode compares classes ASCII case-insensitively.
         !self.quirks && sum & c.sum_classes != c.sum_classes
     }
 
     #[inline]
-    fn complex(&self, sel: &Complex, n: &Node, e: &ElementData) -> bool {
+    fn complex(&self, sel: &Complex, idx: u32, n: &Node, e: &ElementData) -> bool {
         let Some((subject, rest)) = sel.compounds.split_first() else { return false };
-        self.compound(subject, e) && (rest.is_empty() || self.ancestors(subject.child, rest, n) == Res::Matched)
+        self.compound(subject, idx, e) && (rest.is_empty() || self.relate(subject.comb, rest, n) == Res::Matched)
     }
 
-    /// `rest[0]` (and what follows it) against the parent of `node` (`child`)
-    /// or its ancestors, nearest first. A shadow root or document ends the
-    /// walk: these selectors have no `:host`. The walk reads the dense walk
-    /// array (`crate::dom::Walk`), and an ancestor's data only when its
-    /// summary does not rule out `rest[0]`.
-    fn ancestors(&self, child: bool, rest: &[Compound], node: &Node) -> Res {
+    fn relate(&self, comb: FastComb, rest: &[Compound], node: &Node) -> Res {
         let (c, more) = rest.split_first().expect("a compound");
-        let mut parent = node.parent;
-        loop {
-            if parent == NIL {
-                return Res::Global;
-            }
-            let w = self.dom.w(parent);
-            if w.sum == 0 {
-                // No element: a document or shadow root (or fragment).
-                return Res::Global;
-            }
-            if !self.rejects(c, w.sum) {
-                let node = self.dom.n(parent);
-                let NodeKind::Element(e) = &node.kind else { return Res::Global };
-                if self.compound(c, e) {
-                    let r = if more.is_empty() { Res::Matched } else { self.ancestors(c.child, more, node) };
-                    if r != Res::Restart {
-                        return r;
+        match comb {
+            FastComb::Child | FastComb::Descendant => {
+                let child = comb == FastComb::Child;
+                let mut parent = node.parent;
+                loop {
+                    if parent == NIL {
+                        return Res::Global;
                     }
+                    let w = self.dom.w(parent);
+                    if w.sum == 0 {
+                        // No element: a document or shadow root (or fragment).
+                        return Res::Global;
+                    }
+                    if !self.rejects(c, w.sum) {
+                        let pnode = self.dom.n(parent);
+                        let NodeKind::Element(e) = &pnode.kind else { return Res::Global };
+                        if self.compound(c, parent, e) {
+                            let r = if more.is_empty() {
+                                Res::Matched
+                            } else {
+                                self.relate(c.comb, more, pnode)
+                            };
+                            if r != Res::Restart {
+                                return r;
+                            }
+                        }
+                    }
+                    if child {
+                        return Res::Restart;
+                    }
+                    parent = w.parent;
                 }
             }
-            if child {
-                return Res::Restart;
+            FastComb::NextSibling => {
+                let mut sib = node.prev;
+                while sib != NIL {
+                    let w = self.dom.w(sib);
+                    if w.sum != 0 {
+                        if !self.rejects(c, w.sum) {
+                            let snode = self.dom.n(sib);
+                            if let NodeKind::Element(e) = &snode.kind {
+                                if self.compound(c, sib, e) {
+                                    return if more.is_empty() {
+                                        Res::Matched
+                                    } else {
+                                        self.relate(c.comb, more, snode)
+                                    };
+                                }
+                            }
+                        }
+                        return Res::Restart;
+                    }
+                    sib = self.dom.n(sib).prev;
+                }
+                Res::Restart
             }
-            parent = w.parent;
+            FastComb::LaterSibling => {
+                let mut sib = node.prev;
+                while sib != NIL {
+                    let w = self.dom.w(sib);
+                    if w.sum != 0 && !self.rejects(c, w.sum) {
+                        let snode = self.dom.n(sib);
+                        if let NodeKind::Element(e) = &snode.kind {
+                            if self.compound(c, sib, e) {
+                                let r = if more.is_empty() {
+                                    Res::Matched
+                                } else {
+                                    self.relate(c.comb, more, snode)
+                                };
+                                if r != Res::Restart {
+                                    return r;
+                                }
+                            }
+                        }
+                    }
+                    sib = self.dom.n(sib).prev;
+                }
+                Res::Restart
+            }
         }
     }
 
-    /// The tests of `c` on `e`: inline, so a universal compound reads
+    #[inline]
+    fn has_prev_element_sibling(&self, idx: u32) -> bool {
+        let walk = self.dom.walk_slice();
+        let mut cur = self.dom.n(idx).prev;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 {
+                return true;
+            }
+            cur = self.dom.n(cur).prev;
+        }
+        false
+    }
+
+    #[inline]
+    fn has_next_element_sibling(&self, idx: u32) -> bool {
+        let walk = self.dom.walk_slice();
+        let mut cur = walk[idx as usize].next;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 {
+                return true;
+            }
+            cur = walk[cur as usize].next;
+        }
+        false
+    }
+
+    #[inline]
+    fn nth_child_index(&self, idx: u32) -> i32 {
+        let walk = self.dom.walk_slice();
+        let parent = walk[idx as usize].parent;
+        let (cached_parent, cached_slot, cached_pos) = self.nth_cache.get();
+        if idx == cached_slot && parent == cached_parent {
+            return cached_pos;
+        }
+        let mut pos = 1i32;
+        let mut cur = self.dom.n(idx).prev;
+        while cur != NIL {
+            if cur == cached_slot && parent == cached_parent {
+                pos += cached_pos;
+                break;
+            }
+            if walk[cur as usize].sum != 0 {
+                pos += 1;
+            }
+            cur = self.dom.n(cur).prev;
+        }
+        self.nth_cache.set((parent, idx, pos));
+        pos
+    }
+
+    #[inline]
+    fn nth_last_child_index(&self, idx: u32) -> i32 {
+        let walk = self.dom.walk_slice();
+        let mut pos = 1i32;
+        let mut cur = walk[idx as usize].next;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 {
+                pos += 1;
+            }
+            cur = walk[cur as usize].next;
+        }
+        pos
+    }
+
+    #[inline]
+    fn is_empty_element(&self, idx: u32) -> bool {
+        if let Some(euler) = self.euler {
+            if let Some(e) = euler.entry_by_idx(idx) {
+                if e.exit == e.enter + 1 {
+                    return true;
+                }
+                if (e.subtree_mask & subtree_bits::HAS_TEXT) != 0 {
+                    return false;
+                }
+            }
+        }
+        let walk = self.dom.walk_slice();
+        let mut c = walk[idx as usize].first_child;
+        while c != NIL {
+            if walk[c as usize].sum != 0 {
+                return false;
+            }
+            match &self.dom.n(c).kind {
+                NodeKind::Text(s) | NodeKind::CData(s) if !s.is_empty() => return false,
+                _ => {}
+            }
+            c = walk[c as usize].next;
+        }
+        true
+    }
+
+    #[inline]
+    fn is_root_element(&self, idx: u32) -> bool {
+        let p = self.dom.walk_slice()[idx as usize].parent;
+        p != NIL && matches!(self.dom.n(p).kind, NodeKind::Document(_))
+    }
+
+    #[inline]
+    fn matches_complex_list(&self, list: &[Complex], idx: u32) -> bool {
+        let n = self.dom.n(idx);
+        let NodeKind::Element(e) = &n.kind else { return false };
+        list.iter().any(|sel| self.complex(sel, idx, n, e))
+    }
+
+    #[inline]
+    fn nth_child_of_matches(&self, ab: AnPlusB, list: &[Complex], idx: u32, e: &ElementData) -> bool {
+        let n = self.dom.n(idx);
+        if !list.iter().any(|sel| self.complex(sel, idx, n, e)) {
+            return false;
+        }
+        let walk = self.dom.walk_slice();
+        let mut pos = 1i32;
+        let mut cur = n.prev;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 && self.matches_complex_list(list, cur) {
+                pos += 1;
+            }
+            cur = self.dom.n(cur).prev;
+        }
+        ab.matches_index(pos)
+    }
+
+    #[inline]
+    fn nth_last_child_of_matches(&self, ab: AnPlusB, list: &[Complex], idx: u32, e: &ElementData) -> bool {
+        let n = self.dom.n(idx);
+        if !list.iter().any(|sel| self.complex(sel, idx, n, e)) {
+            return false;
+        }
+        let walk = self.dom.walk_slice();
+        let mut pos = 1i32;
+        let mut cur = walk[idx as usize].next;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 && self.matches_complex_list(list, cur) {
+                pos += 1;
+            }
+            cur = walk[cur as usize].next;
+        }
+        ab.matches_index(pos)
+    }
+
+    #[inline]
+    fn has_prev_of_type(&self, idx: u32, e: &ElementData) -> bool {
+        let walk = self.dom.walk_slice();
+        let mut cur = self.dom.n(idx).prev;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 {
+                if let Some(ce) = self.dom.n(cur).element() {
+                    if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
+                        return true;
+                    }
+                }
+            }
+            cur = self.dom.n(cur).prev;
+        }
+        false
+    }
+
+    #[inline]
+    fn has_next_of_type(&self, idx: u32, e: &ElementData) -> bool {
+        let walk = self.dom.walk_slice();
+        let mut cur = walk[idx as usize].next;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 {
+                if let Some(ce) = self.dom.n(cur).element() {
+                    if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
+                        return true;
+                    }
+                }
+            }
+            cur = walk[cur as usize].next;
+        }
+        false
+    }
+
+    #[inline]
+    fn nth_of_type_index(&self, idx: u32, e: &ElementData) -> i32 {
+        let walk = self.dom.walk_slice();
+        let mut pos = 1i32;
+        let mut cur = self.dom.n(idx).prev;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 {
+                if let Some(ce) = self.dom.n(cur).element() {
+                    if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
+                        pos += 1;
+                    }
+                }
+            }
+            cur = self.dom.n(cur).prev;
+        }
+        pos
+    }
+
+    #[inline]
+    fn nth_last_of_type_index(&self, idx: u32, e: &ElementData) -> i32 {
+        let walk = self.dom.walk_slice();
+        let mut pos = 1i32;
+        let mut cur = walk[idx as usize].next;
+        while cur != NIL {
+            if walk[cur as usize].sum != 0 {
+                if let Some(ce) = self.dom.n(cur).element() {
+                    if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
+                        pos += 1;
+                    }
+                }
+            }
+            cur = walk[cur as usize].next;
+        }
+        pos
+    }
+
+    #[inline]
+    fn has_descendant(&self, idx: u32, list: &[Compound], req_mask: u64) -> bool {
+        if req_mask != 0 {
+            if let Some(euler) = self.euler {
+                if let Some(entry) = euler.entry_by_idx(idx) {
+                    if (entry.subtree_mask & req_mask) != req_mask {
+                        return false;
+                    }
+                }
+            } else {
+                let tv = self.dom.tree_version();
+                let euler_guard = self.dom.euler_cache.borrow();
+                if let Some(euler) = euler_guard.as_ref() {
+                    if euler.tree_version == tv {
+                        if let Some(entry) = euler.entry_by_idx(idx) {
+                            if (entry.subtree_mask & req_mask) != req_mask {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let walk = self.dom.walk_slice();
+        let mut cur = walk[idx as usize].first_child;
+        while cur != NIL {
+            let w = walk[cur as usize];
+            if w.sum != 0 && list.iter().any(|c| !self.rejects(c, w.sum)) {
+                if let Some(ce) = self.dom.n(cur).element() {
+                    if list.iter().any(|c| !self.rejects(c, w.sum) && self.compound(c, cur, ce)) {
+                        return true;
+                    }
+                }
+            }
+            cur = next_in_walk(walk, cur, w, idx);
+        }
+        false
+    }
+
+    #[inline]
+    fn has_child(&self, idx: u32, list: &[Compound]) -> bool {
+        let walk = self.dom.walk_slice();
+        let mut cur = walk[idx as usize].first_child;
+        while cur != NIL {
+            let w = walk[cur as usize];
+            if w.sum != 0 && list.iter().any(|c| !self.rejects(c, w.sum)) {
+                if let Some(ce) = self.dom.n(cur).element() {
+                    if list.iter().any(|c| !self.rejects(c, w.sum) && self.compound(c, cur, ce)) {
+                        return true;
+                    }
+                }
+            }
+            cur = w.next;
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn pseudo(&self, p: &FastPseudo, idx: u32, e: &ElementData) -> bool {
+        match p {
+            FastPseudo::FirstChild => !self.has_prev_element_sibling(idx),
+            FastPseudo::LastChild => !self.has_next_element_sibling(idx),
+            FastPseudo::OnlyChild => !self.has_prev_element_sibling(idx) && !self.has_next_element_sibling(idx),
+            FastPseudo::NthChild(ab) => ab.matches_index(self.nth_child_index(idx)),
+            FastPseudo::NthLastChild(ab) => ab.matches_index(self.nth_last_child_index(idx)),
+            FastPseudo::FirstOfType => !self.has_prev_of_type(idx, e),
+            FastPseudo::LastOfType => !self.has_next_of_type(idx, e),
+            FastPseudo::OnlyOfType => !self.has_prev_of_type(idx, e) && !self.has_next_of_type(idx, e),
+            FastPseudo::NthOfType(ab) => ab.matches_index(self.nth_of_type_index(idx, e)),
+            FastPseudo::NthLastOfType(ab) => ab.matches_index(self.nth_last_of_type_index(idx, e)),
+            FastPseudo::NthChildOf(ab, list) => self.nth_child_of_matches(*ab, list, idx, e),
+            FastPseudo::NthLastChildOf(ab, list) => self.nth_last_child_of_matches(*ab, list, idx, e),
+            FastPseudo::Empty => self.is_empty_element(idx),
+            FastPseudo::Root => self.is_root_element(idx),
+            FastPseudo::Scope => {
+                if self.scope != NIL {
+                    idx == self.scope
+                } else {
+                    self.is_root_element(idx)
+                }
+            }
+            FastPseudo::State(pc) => self.dom.matches_state(idx, pc),
+            FastPseudo::Not(list) => !list.iter().any(|ic| self.compound(ic, idx, e)),
+            FastPseudo::NotComplex(list) => !list.iter().any(|sel| self.complex(sel, idx, self.dom.n(idx), e)),
+            FastPseudo::Is(list) => list.iter().any(|ic| self.compound(ic, idx, e)),
+            FastPseudo::IsComplex(list) => list.iter().any(|sel| self.complex(sel, idx, self.dom.n(idx), e)),
+            FastPseudo::HasDescendant(list, req_mask) => self.has_descendant(idx, list, *req_mask),
+            FastPseudo::HasChild(list, _) => self.has_child(idx, list),
+        }
+    }
+
+    /// The tests of `c` on `e` (at slot `idx`): inline, so a universal compound reads
     /// nothing of the element and a type test is one atom compare.
     #[inline(always)]
-    fn compound(&self, c: &Compound, e: &ElementData) -> bool {
+    fn compound(&self, c: &Compound, idx: u32, e: &ElementData) -> bool {
         let html = || self.html_doc && e.is_html();
         if let Some(n) = &c.local {
             let want = n.pick(html);
@@ -879,7 +1925,15 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        c.attrs.is_empty() || self.attrs(c, e)
+        if !c.attrs.is_empty() && !self.attrs(c, e) {
+            return false;
+        }
+        c.pseudos.is_empty() || self.pseudos(c, idx, e)
+    }
+
+    #[inline(never)]
+    fn pseudos(&self, c: &Compound, idx: u32, e: &ElementData) -> bool {
+        c.pseudos.iter().all(|p| self.pseudo(p, idx, e))
     }
 
     #[inline]
@@ -925,18 +1979,18 @@ fn attr_matches(t: &AttrTest, e: &ElementData, html: impl Fn() -> bool) -> bool 
 impl Dom {
     /// `Element.matches` for a compiled list on node `n`; `None` when it is
     /// no element.
-    pub(crate) fn fast_matches(&self, n: &Node, list: &FastList) -> Option<bool> {
+    pub(crate) fn fast_matches(&self, el: u32, n: &Node, list: &FastList) -> Option<bool> {
         let NodeKind::Element(e) = &n.kind else { return None };
-        Some(Cx::new(self, list, n.owner_doc).matches(list, n, e))
+        Some(Cx::new(self, list, n.owner_doc, el).matches(list, el, n, e))
     }
 
     /// `Element.closest` for a compiled list on node `el` (`n`).
     pub(crate) fn fast_closest(&self, el: u32, n: &Node, list: &FastList) -> Option<u32> {
-        let cx = Cx::new(self, list, n.owner_doc);
+        let cx = Cx::new(self, list, n.owner_doc, el);
         let mut cur = el;
         let mut node = n;
         while let NodeKind::Element(e) = &node.kind {
-            if cx.matches(list, node, e) {
+            if cx.matches(list, cur, node, e) {
                 return Some(cur);
             }
             cur = node.parent;
@@ -952,7 +2006,9 @@ impl Dom {
     /// order, while it returns true (`first_only`: it returns false on the
     /// first, as `querySelector`'s does).
     pub(crate) fn fast_select(&self, r: u32, list: &FastList, first_only: bool, mut found: impl FnMut(u32) -> bool) {
-        let cx = Cx::new(self, list, self.n(r).owner_doc);
+        let r_node = self.n(r);
+        let scope = if r_node.is_element() { r } else { NIL };
+        let cx = Cx::new(self, list, r_node.owner_doc, scope);
         let mut start = r;
         if let (Some((id, subject)), false) = (&list.anchor, cx.quirks) {
             // The tree scope's id index: where the elements with the id are.
@@ -968,7 +2024,7 @@ impl Dom {
                     if e != r && self.is_inclusive_ancestor(r, e) {
                         let n = self.n(e);
                         if let NodeKind::Element(data) = &n.kind {
-                            if cx.matches(list, n, data) {
+                            if cx.matches(list, e, n, data) {
                                 found(e);
                                 return;
                             }
@@ -989,38 +2045,64 @@ impl Dom {
                 Some(_) => {}
             }
         }
-        // If an `EulerWalk` is already warm for `start` at the current `tree_version` and
-        // `list.required_mask` can prune subtrees, skip entire non-matching subtrees in O(1).
-        if list.required_mask != 0 {
-            let tv = self.tree_version();
-            let euler_guard = self.euler_cache.borrow();
-            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == start && w.tree_version == tv) {
-                let req = list.required_mask;
-                let pre = euler.pre_order_slots();
-                let len = pre.len();
-                if len <= 1 || (euler.entries[pre[0] as usize].subtree_mask & req) == 0 {
-                    return;
-                }
-                let walk = self.walk_slice();
-                let mut pos = 1usize;
-                while pos < len {
-                    let cur = pre[pos];
-                    let entry = euler.entries[cur as usize];
-                    if (entry.subtree_mask & req) == 0 {
-                        pos = entry.exit as usize;
-                        continue;
-                    }
-                    let w = walk[cur as usize];
-                    if w.sum != 0 && !cx.rejects_all(list, w.sum) {
-                        let n = self.n(cur);
-                        if let NodeKind::Element(e) = &n.kind {
-                            if cx.matches(list, n, e) && !found(cur) {
-                                return;
+        if let Some((ref val, true)) = list.testid_anchor {
+            if self.has_semantic_index.get() {
+                if let Ok(nodes) = self.nodes_with_testid_attr(self.id_of(r), "data-testid", val) {
+                    for nid in nodes {
+                        let e = nid.idx;
+                        if e != r {
+                            let n = self.n(e);
+                            if let NodeKind::Element(data) = &n.kind {
+                                if cx.matches(list, e, n, data) && !found(e) {
+                                    break;
+                                }
                             }
                         }
                     }
-                    pos += 1;
+                    return;
                 }
+            }
+        }
+        // Direct-children-only fast path for `:scope > X` when scoped to an element:
+        // only direct children of `r` can match, so this is O(deg(r)) instead of O(subtree(r)).
+        if scope == r && start == r {
+            if let [one] = &list.selectors[..] {
+                if let [subj, parent_c] = &one.compounds[..] {
+                    if subj.comb == FastComb::Child
+                        && parent_c.pseudos.iter().any(|p| matches!(p, FastPseudo::Scope))
+                    {
+                        let Some(re) = r_node.element() else { return };
+                        if !cx.compound(parent_c, r, re) {
+                            return;
+                        }
+                        let walk = self.walk_slice();
+                        let mut cur = walk[r as usize].first_child;
+                        while cur != NIL {
+                            let w = walk[cur as usize];
+                            if w.sum != 0 && !cx.rejects(subj, w.sum) {
+                                if let NodeKind::Element(e) = &self.n(cur).kind {
+                                    if cx.compound(subj, cur, e) && !found(cur) {
+                                        return;
+                                    }
+                                }
+                            }
+                            cur = w.next;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        // If an `EulerWalk` is already warm for `start` at the current `tree_version` and
+        // `required_all | required_any` can prune subtrees, walk `pre_order` linearly and
+        // skip entire non-matching subtrees in O(1) with specialized register-hoisted loops.
+        let req_all = list.required_all;
+        let req_any = list.required_any;
+        if (req_all | req_any) != 0 {
+            let tv = self.tree_version();
+            let euler_guard = self.euler_cache.borrow();
+            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == start && w.tree_version == tv) {
+                self.fast_select_euler(start, list, &cx, euler, &mut found);
                 return;
             }
         }
@@ -1052,11 +2134,11 @@ impl Dom {
                     }
                     return;
                 }
-                SingleFast::ClassOnly { sum_class, class } => {
-                    let sum_class = *sum_class;
+                SingleFast::ClassOnly { mask, class } => {
+                    let mask = *mask;
                     while cur != NIL {
                         let w = walk[cur as usize];
-                        if w.sum != 0 && (w.sum & sum_class) == sum_class {
+                        if (w.sum & mask) == mask {
                             if let NodeKind::Element(e) = &self.n(cur).kind {
                                 if e.classes().contains(class) && !found(cur) {
                                     return;
@@ -1067,12 +2149,11 @@ impl Dom {
                     }
                     return;
                 }
-                SingleFast::TagAndClass { sum_name, sum_class, local, class } => {
-                    let sum_name = *sum_name;
-                    let sum_class = *sum_class;
+                SingleFast::TagAndClass { mask, expected, local, class } => {
+                    let (mask, expected) = (*mask, *expected);
                     while cur != NIL {
                         let w = walk[cur as usize];
-                        if (w.sum & crate::dom::SUM_NAME) == sum_name && (w.sum & sum_class) == sum_class {
+                        if (w.sum & mask) == expected {
                             if let NodeKind::Element(e) = &self.n(cur).kind {
                                 if (e.name.local == *local
                                     || (cx.html_doc && e.name.ns == ns!(svg) && e.name.local.eq_ignore_ascii_case(local)))
@@ -1087,11 +2168,74 @@ impl Dom {
                     }
                     return;
                 }
-                SingleFast::DescendantTwo { subj_sum_name, subj_sum_classes, anc_sum_name, anc_sum_classes } => {
-                    let subj_sum_name = *subj_sum_name;
-                    let subj_sum_classes = *subj_sum_classes;
-                    let anc_sum_name = *anc_sum_name;
-                    let anc_sum_classes = *anc_sum_classes;
+                SingleFast::TagAndAttrEq { mask, expected, local, attr_name, attr_val } => {
+                    let (mask, expected) = (*mask, *expected);
+                    let want_val = &**attr_val;
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if (w.sum & mask) == expected {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                let tag_ok = match local {
+                                    Some(l) => {
+                                        e.name.local == *l
+                                            || (cx.html_doc
+                                                && e.name.ns == ns!(svg)
+                                                && e.name.local.eq_ignore_ascii_case(l))
+                                    }
+                                    None => true,
+                                };
+                                if tag_ok
+                                    && e.attrs.iter().any(|a| {
+                                        a.name.local == *attr_name && a.name.ns == ns!() && &*a.value == want_val
+                                    })
+                                    && !found(cur)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        cur = next_in_walk(walk, cur, w, start);
+                    }
+                    return;
+                }
+                SingleFast::ChildTwo { subj_mask, subj_exp, parent_mask, parent_exp } => {
+                    let (subj_mask, subj_exp) = (*subj_mask, *subj_exp);
+                    let (parent_mask, parent_exp) = (*parent_mask, *parent_exp);
+                    let subj = &list.selectors[0].compounds[0];
+                    let parent_c = &list.selectors[0].compounds[1];
+                    let mut last_parent = NIL;
+                    let mut last_parent_ok = false;
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if (w.sum & subj_mask) == subj_exp {
+                            let p = w.parent;
+                            if p != NIL {
+                                let parent_ok = if p == last_parent {
+                                    last_parent_ok
+                                } else {
+                                    let pw = walk[p as usize];
+                                    let ok = (pw.sum & parent_mask) == parent_exp
+                                        && matches!(&self.n(p).kind, NodeKind::Element(pe) if cx.compound(parent_c, p, pe));
+                                    last_parent = p;
+                                    last_parent_ok = ok;
+                                    ok
+                                };
+                                if parent_ok {
+                                    if let NodeKind::Element(se) = &self.n(cur).kind {
+                                        if cx.compound(subj, cur, se) && !found(cur) {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cur = next_in_walk(walk, cur, w, start);
+                    }
+                    return;
+                }
+                SingleFast::DescendantTwo { subj_mask, subj_exp, anc_mask, anc_exp } => {
+                    let (subj_mask, subj_exp) = (*subj_mask, *subj_exp);
+                    let (anc_mask, anc_exp) = (*anc_mask, *anc_exp);
                     let subj = &list.selectors[0].compounds[0];
                     let anc = &list.selectors[0].compounds[1];
                     // Check once whether `start` or any element ancestor of `start` already satisfies `anc`.
@@ -1102,11 +2246,9 @@ impl Dom {
                         if pw.sum == 0 {
                             break;
                         }
-                        if (anc_sum_name == 0 || (pw.sum & crate::dom::SUM_NAME) == anc_sum_name)
-                            && (pw.sum & anc_sum_classes) == anc_sum_classes
-                        {
+                        if (pw.sum & anc_mask) == anc_exp {
                             if let NodeKind::Element(e) = &self.n(p).kind {
-                                if cx.compound(anc, e) {
+                                if cx.compound(anc, p, e) {
                                     anc_above = true;
                                     break;
                                 }
@@ -1117,12 +2259,9 @@ impl Dom {
                     if anc_above {
                         while cur != NIL {
                             let w = walk[cur as usize];
-                            if w.sum != 0
-                                && (subj_sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == subj_sum_name)
-                                && (w.sum & subj_sum_classes) == subj_sum_classes
-                            {
+                            if (w.sum & subj_mask) == subj_exp {
                                 if let NodeKind::Element(e) = &self.n(cur).kind {
-                                    if cx.compound(subj, e) && !found(cur) {
+                                    if cx.compound(subj, cur, e) && !found(cur) {
                                         return;
                                     }
                                 }
@@ -1131,51 +2270,99 @@ impl Dom {
                         }
                         return;
                     }
-                    // Top-down descendant tracking: `anc_root` is the outermost
-                    // matching `anc` element containing `cur` (NIL when outside).
-                    let mut anc_root = NIL;
+                    // Top-down descendant walk: when `anc` matches at `cur`, scan `cur`'s
+                    // subtree in a tight inner loop for `subj` and jump straight past `cur`'s
+                    // subtree, avoiding per-node `anc_root` tracking on the outer walk.
                     while cur != NIL {
                         let w = walk[cur as usize];
-                        if anc_root == NIL {
-                            if w.first_child != NIL
-                                && w.sum != 0
-                                && (anc_sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == anc_sum_name)
-                                && (w.sum & anc_sum_classes) == anc_sum_classes
-                            {
+                        if w.first_child != NIL && (w.sum & anc_mask) == anc_exp {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if cx.compound(anc, cur, e) {
+                                    let mut sub = w.first_child;
+                                    while sub != NIL {
+                                        let sw = walk[sub as usize];
+                                        if (sw.sum & subj_mask) == subj_exp {
+                                            if let NodeKind::Element(se) = &self.n(sub).kind {
+                                                if cx.compound(subj, sub, se) && !found(sub) {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        sub = next_in_walk(walk, sub, sw, cur);
+                                    }
+                                    cur = next_after_subtree(walk, cur, w, start);
+                                    continue;
+                                }
+                            }
+                        }
+                        cur = next_in_walk(walk, cur, w, start);
+                    }
+                    return;
+                }
+                SingleFast::SingleGeneral { mask, expected, .. } => {
+                    let (mask, expected) = (*mask, *expected);
+                    let sel = &list.selectors[0];
+                    if sel.compounds.len() == 1 {
+                        let subj = &sel.compounds[0];
+                        while cur != NIL {
+                            let w = walk[cur as usize];
+                            if (w.sum & mask) == expected {
                                 if let NodeKind::Element(e) = &self.n(cur).kind {
-                                    if cx.compound(anc, e) {
-                                        anc_root = cur;
+                                    if cx.compound(subj, cur, e) && !found(cur) {
+                                        return;
                                     }
                                 }
                             }
-                        } else if w.sum != 0
-                            && (subj_sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == subj_sum_name)
-                            && (w.sum & subj_sum_classes) == subj_sum_classes
-                        {
-                            if let NodeKind::Element(e) = &self.n(cur).kind {
-                                if cx.compound(subj, e) && !found(cur) {
+                            cur = next_in_walk(walk, cur, w, start);
+                        }
+                    } else {
+                        while cur != NIL {
+                            let w = walk[cur as usize];
+                            if (w.sum & mask) == expected {
+                                let n = self.n(cur);
+                                if let NodeKind::Element(e) = &n.kind {
+                                    if cx.complex(sel, cur, n, e) && !found(cur) {
+                                        return;
+                                    }
+                                }
+                            }
+                            cur = next_in_walk(walk, cur, w, start);
+                        }
+                    }
+                    return;
+                }
+                SingleFast::MultiName { names, len } => {
+                    let names = &names[..(*len as usize)];
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if w.sum != 0 && names.contains(&(w.sum & crate::dom::SUM_NAME)) {
+                            let n = self.n(cur);
+                            if let NodeKind::Element(e) = &n.kind {
+                                if cx.matches(list, cur, n, e) && !found(cur) {
                                     return;
                                 }
                             }
                         }
-                        cur = next_in_walk_track(walk, cur, w, start, &mut anc_root);
+                        cur = next_in_walk(walk, cur, w, start);
                     }
                     return;
                 }
-                SingleFast::SingleGeneral { sum_name, sum_classes } => {
-                    let sum_name = *sum_name;
-                    let sum_classes = *sum_classes;
-                    let sel = &list.selectors[0];
+                SingleFast::MultiFilter { filters, len } => {
+                    let filters = &filters[..(*len as usize)];
                     while cur != NIL {
                         let w = walk[cur as usize];
-                        if w.sum != 0
-                            && (sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == sum_name)
-                            && (w.sum & sum_classes) == sum_classes
-                        {
-                            let n = self.n(cur);
-                            if let NodeKind::Element(e) = &n.kind {
-                                if cx.complex(sel, n, e) && !found(cur) {
-                                    return;
+                        if w.sum != 0 {
+                            for (i, &(m, exp)) in filters.iter().enumerate() {
+                                if (w.sum & m) == exp {
+                                    let n = self.n(cur);
+                                    if let NodeKind::Element(e) = &n.kind {
+                                        if cx.complex(&list.selectors[i], cur, n, e) {
+                                            if !found(cur) {
+                                                return;
+                                            }
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1191,7 +2378,7 @@ impl Dom {
             if w.sum != 0 && !cx.rejects_all(list, w.sum) {
                 let n = self.n(cur);
                 if let NodeKind::Element(e) = &n.kind {
-                    if cx.matches(list, n, e) && !found(cur) {
+                    if cx.matches(list, cur, n, e) && !found(cur) {
                         return;
                     }
                 }
@@ -1199,26 +2386,366 @@ impl Dom {
             cur = next_in_walk(walk, cur, w, start);
         }
     }
+
+    #[inline(never)]
+    fn fast_select_euler(
+        &self,
+        start: u32,
+        list: &FastList,
+        cx: &Cx<'_>,
+        euler: &EulerWalk,
+        found: &mut impl FnMut(u32) -> bool,
+    ) {
+        let req_all = list.required_all;
+        let req_any = list.required_any;
+        let pre = euler.pre_order_slots();
+        let len = pre.len();
+        if len <= 1 || subtree_pruned(euler.entries[pre[0] as usize].subtree_mask, req_all, req_any) {
+            return;
+        }
+        let walk = self.walk_slice();
+        let entries = &euler.entries;
+        let ecx = cx.with_euler(euler);
+        if !ecx.quirks {
+            match &list.single_fast {
+                SingleFast::TagOnly { sum_name, local } => {
+                    let sum_name = *sum_name;
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        if (walk[cur as usize].sum & crate::dom::SUM_NAME) == sum_name {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if (e.name.local == *local
+                                    || (ecx.html_doc
+                                        && e.name.ns == ns!(svg)
+                                        && e.name.local.eq_ignore_ascii_case(local)))
+                                    && !found(cur)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::ClassOnly { mask, class } => {
+                    let mask = *mask;
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        if (walk[cur as usize].sum & mask) == mask {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if e.classes().contains(class) && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::TagAndClass { mask, expected, local, class } => {
+                    let (mask, expected) = (*mask, *expected);
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        if (walk[cur as usize].sum & mask) == expected {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if (e.name.local == *local
+                                    || (ecx.html_doc
+                                        && e.name.ns == ns!(svg)
+                                        && e.name.local.eq_ignore_ascii_case(local)))
+                                    && e.classes().contains(class)
+                                    && !found(cur)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::TagAndAttrEq { mask, expected, local, attr_name, attr_val } => {
+                    let (mask, expected) = (*mask, *expected);
+                    let want_val = &**attr_val;
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        if (walk[cur as usize].sum & mask) == expected {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                let tag_ok = match local {
+                                    Some(l) => {
+                                        e.name.local == *l
+                                            || (ecx.html_doc
+                                                && e.name.ns == ns!(svg)
+                                                && e.name.local.eq_ignore_ascii_case(l))
+                                    }
+                                    None => true,
+                                };
+                                if tag_ok
+                                    && e.attrs.iter().any(|a| {
+                                        a.name.local == *attr_name && a.name.ns == ns!() && &*a.value == want_val
+                                    })
+                                    && !found(cur)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::ChildTwo { subj_mask, subj_exp, parent_mask, parent_exp } => {
+                    let (subj_mask, subj_exp) = (*subj_mask, *subj_exp);
+                    let (parent_mask, parent_exp) = (*parent_mask, *parent_exp);
+                    let subj = &list.selectors[0].compounds[0];
+                    let parent_c = &list.selectors[0].compounds[1];
+                    let mut last_parent = NIL;
+                    let mut last_parent_ok = false;
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        let w = walk[cur as usize];
+                        if (w.sum & subj_mask) == subj_exp {
+                            let p = w.parent;
+                            if p != NIL {
+                                let parent_ok = if p == last_parent {
+                                    last_parent_ok
+                                } else {
+                                    let pw = walk[p as usize];
+                                    let ok = (pw.sum & parent_mask) == parent_exp
+                                        && matches!(&self.n(p).kind, NodeKind::Element(pe) if ecx.compound(parent_c, p, pe));
+                                    last_parent = p;
+                                    last_parent_ok = ok;
+                                    ok
+                                };
+                                if parent_ok {
+                                    if let NodeKind::Element(se) = &self.n(cur).kind {
+                                        if ecx.compound(subj, cur, se) && !found(cur) {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::DescendantTwo { subj_mask, subj_exp, anc_mask, anc_exp } => {
+                    let (subj_mask, subj_exp) = (*subj_mask, *subj_exp);
+                    let (anc_mask, anc_exp) = (*anc_mask, *anc_exp);
+                    let subj = &list.selectors[0].compounds[0];
+                    let anc = &list.selectors[0].compounds[1];
+                    let mut anc_above = false;
+                    let mut p = start;
+                    while p != NIL {
+                        let pw = walk[p as usize];
+                        if pw.sum == 0 {
+                            break;
+                        }
+                        if (pw.sum & anc_mask) == anc_exp {
+                            if let NodeKind::Element(e) = &self.n(p).kind {
+                                if ecx.compound(anc, p, e) {
+                                    anc_above = true;
+                                    break;
+                                }
+                            }
+                        }
+                        p = pw.parent;
+                    }
+                    let mut anc_exit = if anc_above { len } else { 0 };
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        let sum = walk[cur as usize].sum;
+                        if pos >= anc_exit {
+                            if entry.exit > entry.enter + 1 && (sum & anc_mask) == anc_exp {
+                                if let NodeKind::Element(e) = &self.n(cur).kind {
+                                    if ecx.compound(anc, cur, e) {
+                                        anc_exit = entry.exit as usize;
+                                    }
+                                }
+                            }
+                        } else if (sum & subj_mask) == subj_exp {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if ecx.compound(subj, cur, e) && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::SingleGeneral { mask, expected, quick } => {
+                    let (mask, expected, quick) = (*mask, *expected, *quick);
+                    let sel = &list.selectors[0];
+                    let is_single_compound = sel.compounds.len() == 1;
+                    let subj = &sel.compounds[0];
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        let w = walk[cur as usize];
+                        if (w.sum & mask) == expected {
+                            let quick_ok = match quick {
+                                QuickPseudo::None => true,
+                                QuickPseudo::Empty => {
+                                    entry.exit == entry.enter + 1
+                                        || ((entry.subtree_mask & subtree_bits::HAS_TEXT) == 0
+                                            && ecx.is_empty_element(cur))
+                                }
+                                QuickPseudo::LastChild => {
+                                    w.next == NIL
+                                        || (walk[w.next as usize].sum == 0 && !ecx.has_next_element_sibling(cur))
+                                }
+                                QuickPseudo::FirstChild => {
+                                    self.n(cur).prev == NIL || !ecx.has_prev_element_sibling(cur)
+                                }
+                            };
+                            if quick_ok {
+                                if is_single_compound {
+                                    if let NodeKind::Element(e) = &self.n(cur).kind {
+                                        if ecx.compound(subj, cur, e) && !found(cur) {
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    let n = self.n(cur);
+                                    if let NodeKind::Element(e) = &n.kind {
+                                        if ecx.complex(sel, cur, n, e) && !found(cur) {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::MultiName { names, len: nlen } => {
+                    let names = &names[..(*nlen as usize)];
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        let sum = walk[cur as usize].sum;
+                        if sum != 0 && names.contains(&(sum & crate::dom::SUM_NAME)) {
+                            let n = self.n(cur);
+                            if let NodeKind::Element(e) = &n.kind {
+                                if ecx.matches(list, cur, n, e) && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::MultiFilter { filters, len: flen } => {
+                    let filters = &filters[..(*flen as usize)];
+                    let mut pos = 1usize;
+                    while pos < len {
+                        let cur = pre[pos];
+                        let entry = entries[cur as usize];
+                        if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                            pos = entry.exit as usize;
+                            continue;
+                        }
+                        let sum = walk[cur as usize].sum;
+                        if sum != 0 {
+                            for (i, &(m, exp)) in filters.iter().enumerate() {
+                                if (sum & m) == exp {
+                                    let n = self.n(cur);
+                                    if let NodeKind::Element(e) = &n.kind {
+                                        if ecx.complex(&list.selectors[i], cur, n, e) {
+                                            if !found(cur) {
+                                                return;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pos += 1;
+                    }
+                    return;
+                }
+                SingleFast::None => {}
+            }
+        }
+        let mut pos = 1usize;
+        while pos < len {
+            let cur = pre[pos];
+            let entry = entries[cur as usize];
+            if subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                pos = entry.exit as usize;
+                continue;
+            }
+            let w = walk[cur as usize];
+            if w.sum != 0 && !ecx.rejects_all(list, w.sum) {
+                let n = self.n(cur);
+                if let NodeKind::Element(e) = &n.kind {
+                    if ecx.matches(list, cur, n, e) && !found(cur) {
+                        return;
+                    }
+                }
+            }
+            pos += 1;
+        }
+    }
 }
 
-/// Pre-order successor of `cur` within `start`, clearing `anc_root` when ascending out of it.
+/// First node in pre-order *after* `cur`'s entire subtree within `start`.
 #[inline(always)]
-fn next_in_walk_track(
-    walk: &[crate::dom::Walk],
-    cur: u32,
-    w: crate::dom::Walk,
-    start: u32,
-    anc_root: &mut u32,
-) -> u32 {
-    if w.first_child != NIL {
-        return w.first_child;
-    }
+fn next_after_subtree(walk: &[crate::dom::Walk], cur: u32, w: crate::dom::Walk, start: u32) -> u32 {
     let mut c = cur;
     let mut cw = w;
     loop {
-        if c == *anc_root {
-            *anc_root = NIL;
-        }
         if c == start {
             return NIL;
         }
@@ -1235,7 +2762,7 @@ fn next_in_walk_track(
 
 /// Pre-order successor of `cur` within `start`, reading only the dense 16-byte `Walk` slice.
 #[inline(always)]
-fn next_in_walk(walk: &[crate::dom::Walk], cur: u32, w: crate::dom::Walk, start: u32) -> u32 {
+pub(crate) fn next_in_walk(walk: &[crate::dom::Walk], cur: u32, w: crate::dom::Walk, start: u32) -> u32 {
     if w.first_child != NIL {
         return w.first_child;
     }
@@ -1253,5 +2780,77 @@ fn next_in_walk(walk: &[crate::dom::Walk], cur: u32, w: crate::dom::Walk, start:
             return NIL;
         }
         cw = walk[c as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::dom::Dom;
+    use crate::parse::{parse_document, DomRef};
+    use crate::select::{parse_query, parse_selectors};
+
+    #[test]
+    fn fast_list_new_pseudos_match_reference_cold_and_warm_euler() {
+        let html = concat!(
+            "<!doctype html><html><body>",
+            "<div id='box'>",
+            "  <p class='a' data-k='3'>1</p>",
+            "  <span class='b'>2</span>",
+            "  <p class='a' data-k='2'>3</p>",
+            "  <div class='inner item' data-k='3'><p class='a'>4</p><span>S1</span><button>Go</button></div>",
+            "  <p class='a'>5</p>",
+            "</div>",
+            "<table><tbody>",
+            "  <tr class='r'><td>A</td><td><button>B1</button></td></tr>",
+            "  <tr class='r'><td>C</td><td><a href='#'>L1</a></td></tr>",
+            "  <tr class='r'><td></td><td><input type='checkbox' checked></td></tr>",
+            "</tbody></table>",
+            "</body></html>"
+        );
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom_ref, "http://test/", html);
+        let dom = dom_ref.borrow();
+        let box_el = dom.get_element_by_id(doc, "box").unwrap().unwrap();
+
+        let selectors = [
+            ":root",
+            ":scope > p",
+            ":scope.missing > p",
+            ":scope > div > p",
+            "p[data-k=\"3\"]",
+            "[data-k=\"3\"]",
+            ".item[data-k=\"3\"] span",
+            "div div",
+            "p:nth-child(2n of .a)",
+            "p:nth-last-child(2n of .a)",
+            "p:not(.inner > p)",
+            ":is(div > p, tbody > tr)",
+            ":where(table > tbody > tr)",
+            "tr:has(button)",
+            "tr:has(> td)",
+            "tr:nth-child(2n) td",
+            "td:empty",
+            "tr:first-child",
+            "tr:last-child",
+        ];
+
+        for pass in 0..2 {
+            if pass == 1 {
+                let _ = dom.euler_walk(doc).unwrap();
+            }
+            for sel in selectors {
+                let q = parse_query(sel).unwrap();
+                assert!(q.is_compiled(), "expected FastList for `{sel}`");
+                let lp = parse_selectors(sel).unwrap();
+                for root in [doc, box_el] {
+                    let got = dom.query_all(root, &q).unwrap();
+                    let want = dom.query_selector_all(root, &lp).unwrap();
+                    assert_eq!(got, want, "mismatch for `{sel}` (pass={pass}, root={root:?})");
+                }
+            }
+        }
     }
 }

@@ -81,16 +81,58 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
-    fn peek(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
+    #[inline(always)]
+    fn peek_byte(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
     }
+    #[inline(always)]
+    fn peek_byte_at(&self, n: usize) -> Option<u8> {
+        self.src.as_bytes().get(self.pos + n).copied()
+    }
+    #[inline]
+    fn peek(&self) -> Option<char> {
+        let b = *self.src.as_bytes().get(self.pos)?;
+        if b < 0x80 {
+            Some(b as char)
+        } else {
+            self.src[self.pos..].chars().next()
+        }
+    }
+    #[inline]
     fn peek_at(&self, n: usize) -> Option<char> {
+        let bytes = self.src.as_bytes();
+        if n == 1 {
+            let b0 = *bytes.get(self.pos)?;
+            if b0 < 0x80 {
+                let b1 = *bytes.get(self.pos + 1)?;
+                if b1 < 0x80 {
+                    return Some(b1 as char);
+                }
+            }
+        }
         self.src[self.pos..].chars().nth(n)
     }
+    #[inline]
     fn ncname(&mut self) -> &str {
         let start = self.pos;
-        while let Some(c) = self.peek().filter(|&c| is_name_char(c)) {
-            self.pos += c.len_utf8();
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b < 0x80 {
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            } else if let Some(c) = self.src[self.pos..].chars().next() {
+                if is_name_char(c) {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
         &self.src[start..self.pos]
     }
@@ -98,66 +140,90 @@ impl Lexer<'_> {
 
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Tok>, XPathError> {
     let mut lx = Lexer { src, pos: 0 };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((src.len() / 2).max(4));
+    let bytes = src.as_bytes();
     loop {
-        while lx.peek().is_some_and(is_xml_space) {
+        while lx.pos < bytes.len() && matches!(bytes[lx.pos], b' ' | b'\t' | b'\n' | b'\r') {
             lx.pos += 1;
         }
-        let Some(c) = lx.peek() else { break };
-        let next = lx.peek_at(1);
-        let two = |t: Tok, lx: &mut Lexer<'_>| {
-            lx.pos += 2;
-            t
-        };
-        let tok = match c {
-            '"' | '\'' => {
-                let start = lx.pos + 1;
-                let end = src[start..].find(c).ok_or_else(|| syntax(src))? + start;
-                lx.pos = end + 1;
-                Tok::Literal(src[start..end].to_owned())
-            }
-            '0'..='9' => number(&mut lx),
-            '.' if next.is_some_and(|n| n.is_ascii_digit()) => number(&mut lx),
-            '.' if next == Some('.') => two(Tok::DoubleDot, &mut lx),
-            '/' if next == Some('/') => two(Tok::DoubleSlash, &mut lx),
-            ':' if next == Some(':') => two(Tok::DoubleColon, &mut lx),
-            '!' if next == Some('=') => two(Tok::Neq, &mut lx),
-            '<' if next == Some('=') => two(Tok::Lte, &mut lx),
-            '>' if next == Some('=') => two(Tok::Gte, &mut lx),
-            '$' => {
-                lx.pos += 1;
-                if !lx.peek().is_some_and(is_name_start) {
-                    return Err(syntax(src));
+        let Some(b) = lx.peek_byte() else { break };
+        let tok = if b < 0x80 {
+            let next = lx.peek_byte_at(1);
+            match b {
+                b'"' | b'\'' => {
+                    let start = lx.pos + 1;
+                    let end = src[start..].find(b as char).ok_or_else(|| syntax(src))? + start;
+                    lx.pos = end + 1;
+                    Tok::Literal(src[start..end].to_owned())
                 }
-                let name = qname(&mut lx, src)?;
-                match name {
-                    Tok::Name(n) => Tok::Var(n),
-                    _ => return Err(syntax(src)),
+                b'0'..=b'9' => number(&mut lx),
+                b'.' if next.is_some_and(|n| n.is_ascii_digit()) => number(&mut lx),
+                b'.' if next == Some(b'.') => {
+                    lx.pos += 2;
+                    Tok::DoubleDot
+                }
+                b'/' if next == Some(b'/') => {
+                    lx.pos += 2;
+                    Tok::DoubleSlash
+                }
+                b':' if next == Some(b':') => {
+                    lx.pos += 2;
+                    Tok::DoubleColon
+                }
+                b'!' if next == Some(b'=') => {
+                    lx.pos += 2;
+                    Tok::Neq
+                }
+                b'<' if next == Some(b'=') => {
+                    lx.pos += 2;
+                    Tok::Lte
+                }
+                b'>' if next == Some(b'=') => {
+                    lx.pos += 2;
+                    Tok::Gte
+                }
+                b'$' => {
+                    lx.pos += 1;
+                    if !lx.peek().is_some_and(is_name_start) {
+                        return Err(syntax(src));
+                    }
+                    match qname(&mut lx, src)? {
+                        Tok::Name(n) => Tok::Var(n),
+                        _ => return Err(syntax(src)),
+                    }
+                }
+                b'A'..=b'Z' | b'a'..=b'z' | b'_' => qname(&mut lx, src)?,
+                _ => {
+                    let t = match b {
+                        b'.' => Tok::Dot,
+                        b'/' => Tok::Slash,
+                        b'@' => Tok::At,
+                        b'(' => Tok::LParen,
+                        b')' => Tok::RParen,
+                        b'[' => Tok::LBracket,
+                        b']' => Tok::RBracket,
+                        b',' => Tok::Comma,
+                        b'|' => Tok::Pipe,
+                        b'=' => Tok::Eq,
+                        b'<' => Tok::Lt,
+                        b'>' => Tok::Gt,
+                        b'+' => Tok::Plus,
+                        b'-' => Tok::Minus,
+                        b'*' => Tok::Star,
+                        _ => return Err(syntax(src)),
+                    };
+                    lx.pos += 1;
+                    t
                 }
             }
-            c if is_name_start(c) => qname(&mut lx, src)?,
-            _ => {
-                let t = match c {
-                    '.' => Tok::Dot,
-                    '/' => Tok::Slash,
-                    '@' => Tok::At,
-                    '(' => Tok::LParen,
-                    ')' => Tok::RParen,
-                    '[' => Tok::LBracket,
-                    ']' => Tok::RBracket,
-                    ',' => Tok::Comma,
-                    '|' => Tok::Pipe,
-                    '=' => Tok::Eq,
-                    '<' => Tok::Lt,
-                    '>' => Tok::Gt,
-                    '+' => Tok::Plus,
-                    '-' => Tok::Minus,
-                    '*' => Tok::Star,
-                    _ => return Err(syntax(src)),
-                };
-                lx.pos += 1;
-                t
+        } else if let Some(c) = lx.peek() {
+            if is_name_start(c) {
+                qname(&mut lx, src)?
+            } else {
+                return Err(syntax(src));
             }
+        } else {
+            break;
         };
         out.push(tok);
     }
@@ -167,12 +233,13 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Tok>, XPathError> {
 
 fn number(lx: &mut Lexer<'_>) -> Tok {
     let start = lx.pos;
-    while lx.peek().is_some_and(|c| c.is_ascii_digit()) {
+    let bytes = lx.src.as_bytes();
+    while lx.pos < bytes.len() && bytes[lx.pos].is_ascii_digit() {
         lx.pos += 1;
     }
-    if lx.peek() == Some('.') {
+    if lx.pos < bytes.len() && bytes[lx.pos] == b'.' {
         lx.pos += 1;
-        while lx.peek().is_some_and(|c| c.is_ascii_digit()) {
+        while lx.pos < bytes.len() && bytes[lx.pos].is_ascii_digit() {
             lx.pos += 1;
         }
     }

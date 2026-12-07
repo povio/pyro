@@ -223,16 +223,22 @@ struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     depth: u32,
+    has_prefix: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn parse(src: &str) -> Result<Expr, XPathError> {
+    parse_with_meta(src).map(|(e, _)| e)
+}
+
+pub(crate) fn parse_with_meta(src: &str) -> Result<(Expr, bool), XPathError> {
     let toks = tokenize(src)?;
-    let mut p = Parser { src, toks, pos: 0, depth: 0 };
+    let mut p = Parser { src, toks, pos: 0, depth: 0, has_prefix: false };
     let e = p.expr()?;
     if p.peek() != &Tok::Eof {
         return Err(p.err());
     }
-    Ok(optimize(e))
+    Ok((optimize(e), p.has_prefix))
 }
 
 impl Parser<'_> {
@@ -246,11 +252,13 @@ impl Parser<'_> {
         self.toks.get(self.pos + n).unwrap_or(&Tok::Eof)
     }
     fn bump(&mut self) -> Tok {
-        let t = self.toks[self.pos].clone();
-        if t != Tok::Eof {
+        if self.toks[self.pos] == Tok::Eof {
+            Tok::Eof
+        } else {
+            let t = std::mem::replace(&mut self.toks[self.pos], Tok::Eof);
             self.pos += 1;
+            t
         }
-        t
     }
     fn eat(&mut self, t: &Tok) -> bool {
         if self.peek() == t {
@@ -285,8 +293,13 @@ impl Parser<'_> {
     /// §3.7 disambiguation). Keeping this out of the per-level recursion
     /// keeps nested expressions cheap on the native stack.
     fn or_expr(&mut self) -> Result<Expr, XPathError> {
-        let mut items = vec![self.unary()?];
-        let mut ops = Vec::new();
+        let first = self.unary()?;
+        let Some(first_op) = self.binary_op() else {
+            return Ok(first);
+        };
+        self.pos += 1;
+        let mut items = vec![first, self.unary()?];
+        let mut ops = vec![first_op];
         while let Some(op) = self.binary_op() {
             self.pos += 1;
             ops.push(op);
@@ -322,11 +335,16 @@ impl Parser<'_> {
         while self.eat(&Tok::Minus) {
             negations += 1;
         }
-        let mut terms = vec![self.path_expr()?];
-        while self.eat(&Tok::Pipe) {
-            terms.push(self.path_expr()?);
-        }
-        let e = if terms.len() == 1 { terms.pop().unwrap() } else { Expr::Union(terms) };
+        let first = self.path_expr()?;
+        let e = if self.eat(&Tok::Pipe) {
+            let mut terms = vec![first, self.path_expr()?];
+            while self.eat(&Tok::Pipe) {
+                terms.push(self.path_expr()?);
+            }
+            Expr::Union(terms)
+        } else {
+            first
+        };
         Ok(if negations == 0 { e } else { Expr::Neg(Box::new(e), negations % 2 == 1) })
     }
 
@@ -426,7 +444,10 @@ impl Parser<'_> {
     fn node_test(&mut self) -> Result<NodeTest, XPathError> {
         match self.bump() {
             Tok::Star => Ok(NodeTest::Name { prefix: None, ns: None, local: None }),
-            Tok::PrefixStar(p) => Ok(NodeTest::Name { prefix: Some(p), ns: None, local: None }),
+            Tok::PrefixStar(p) => {
+                self.has_prefix = true;
+                Ok(NodeTest::Name { prefix: Some(p), ns: None, local: None })
+            }
             Tok::Name(n) => {
                 if is_node_type(&n) && self.peek() == &Tok::LParen {
                     self.pos += 1;
@@ -434,9 +455,9 @@ impl Parser<'_> {
                         "node" => NodeTest::Node,
                         "text" => NodeTest::Text,
                         "comment" => NodeTest::Comment,
-                        _ => match self.peek().clone() {
-                            Tok::Literal(target) => {
-                                self.pos += 1;
+                        _ => match self.peek() {
+                            Tok::Literal(_) => {
+                                let Tok::Literal(target) = self.bump() else { unreachable!() };
                                 NodeTest::Pi(Some(target))
                             }
                             _ => NodeTest::Pi(None),
@@ -446,7 +467,10 @@ impl Parser<'_> {
                     return Ok(test);
                 }
                 Ok(match n.split_once(':') {
-                    Some((p, l)) => NodeTest::Name { prefix: Some(p.to_owned()), ns: None, local: Some(l.to_owned()) },
+                    Some((p, l)) => {
+                        self.has_prefix = true;
+                        NodeTest::Name { prefix: Some(p.to_owned()), ns: None, local: Some(l.to_owned()) }
+                    }
                     None => NodeTest::Name { prefix: None, ns: None, local: Some(n) },
                 })
             }

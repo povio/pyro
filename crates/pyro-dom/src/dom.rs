@@ -41,9 +41,9 @@ pub(crate) const SUM_NAME: u32 = SUM_ELEMENT | (SUM_ELEMENT - 1);
 /// A 32-bit digest of a node for selector queries (`crate::select_query`):
 /// 0 for a node that is no element; for an element, bit 15 is set, bits
 /// 0-14 are a hash of its local name and bits 16-31 a one-bit-per-token
-/// Bloom filter of its classes. Equal names have equal hashes, and a class
-/// the element has sets its bit, so a mismatch proves a type or class test
-/// fails; a match proves nothing.
+/// Bloom filter of its classes and plain attribute names. Equal names have
+/// equal hashes, and a class or attribute the element has sets its bit, so
+/// a mismatch proves a type, class or attribute test fails; a match proves nothing.
 #[inline]
 pub(crate) fn summary(kind: &NodeKind) -> u32 {
     match kind {
@@ -51,6 +51,11 @@ pub(crate) fn summary(kind: &NodeKind) -> u32 {
             let mut bloom = 0u32;
             for c in e.classes() {
                 bloom |= class_bit(c);
+            }
+            for a in &e.attrs {
+                if a.name.ns == ns!() {
+                    bloom |= attr_bit(&a.name.local);
+                }
             }
             name_hash(&e.name.local) | bloom
         }
@@ -73,6 +78,17 @@ pub(crate) fn name_hash(local: &markup5ever::LocalName) -> u32 {
 #[inline]
 pub(crate) fn class_bit(class: &Atom) -> u32 {
     1 << (16 + (mix(class.get_hash()) >> 60) as u32)
+}
+
+/// The bit of [`summary`]'s upper 16-bit Bloom filter that plain attribute `local` sets.
+#[inline]
+pub(crate) fn attr_bit(local: &markup5ever::LocalName) -> u32 {
+    let h = if local.bytes().any(|b| b.is_ascii_uppercase()) {
+        markup5ever::LocalName::from(local.to_ascii_lowercase()).get_hash()
+    } else {
+        local.get_hash()
+    };
+    1 << (16 + (mix(h) >> 60) as u32)
 }
 
 #[inline]
@@ -604,7 +620,7 @@ impl Dom {
     pub(crate) fn resummarize(&mut self, idx: u32) {
         self.walk[idx as usize].sum = summary(&self.n(idx).kind);
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn id_of(&self, idx: u32) -> NodeId {
         NodeId { idx, gen: self.generation_at(idx) }
     }
@@ -632,6 +648,7 @@ impl Dom {
     pub fn slot_count(&self) -> u32 {
         self.slots.len() as u32
     }
+    #[inline(always)]
     pub(crate) fn generation_at(&self, idx: u32) -> u32 {
         self.slots.get(idx as usize).map_or(0, |s| s.gen)
     }
@@ -4610,6 +4627,7 @@ impl Dom {
         if track_href && old_href.as_deref() != crate::blob_hyperlinks::hyperlink_href(el) {
             self.capture_hyperlink_blob(i);
         }
+        self.euler_after_attr(i);
         if let Some(old) = old_range_type {
             let new_type = self.input_type_idx(i);
             if old != new_type {
@@ -4648,7 +4666,7 @@ impl Dom {
                 lists.attribute_changed(self.n(i).element().unwrap().attr_local(&name.local).unwrap_or_default());
             }
         }
-        if plain && name.local == local_name!("class") {
+        if plain {
             self.resummarize(i);
         }
         if let Some(old) = old_id {

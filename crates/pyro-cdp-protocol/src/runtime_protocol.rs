@@ -7,6 +7,7 @@
 //! consumed by Playwright 1.59 (`crExecutionContext.js`, `crProtocolHelper.js`).
 //! The engine-backed domain lives in `engine::runtime`.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -27,13 +28,13 @@ pub struct RemoteObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtype: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub class_name: Option<String>,
+    pub class_name: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<RemoteValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unserializable_value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub description: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_id: Option<String>,
     /// `Runtime.ObjectPreview` (JSON text from the engine), when asked for.
@@ -93,9 +94,9 @@ impl RemoteObject {
         } else {
             None
         };
-        let description = match unserializable {
-            Some(u) => u.to_owned(),
-            None => format_number(n),
+        let description: Cow<'static, str> = match unserializable {
+            Some(u) => Cow::Borrowed(u),
+            None => format_number_cow(n),
         };
         Self {
             kind: "number",
@@ -111,6 +112,25 @@ impl RemoteObject {
 /// ECMAScript tie rule and exponent thresholds), via `ryu-js`.
 pub fn format_number(n: f64) -> String {
     ryu_js::Buffer::new().format(n).to_owned()
+}
+
+fn format_number_cow(n: f64) -> Cow<'static, str> {
+    const SMALL: [&str; 100] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+        "20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+        "30", "31", "32", "33", "34", "35", "36", "37", "38", "39",
+        "40", "41", "42", "43", "44", "45", "46", "47", "48", "49",
+        "50", "51", "52", "53", "54", "55", "56", "57", "58", "59",
+        "60", "61", "62", "63", "64", "65", "66", "67", "68", "69",
+        "70", "71", "72", "73", "74", "75", "76", "77", "78", "79",
+        "80", "81", "82", "83", "84", "85", "86", "87", "88", "89",
+        "90", "91", "92", "93", "94", "95", "96", "97", "98", "99",
+    ];
+    if n >= 0.0 && n < 100.0 && n.fract() == 0.0 {
+        return Cow::Borrowed(SMALL[n as usize]);
+    }
+    Cow::Owned(format_number(n))
 }
 
 fn number_value(n: f64) -> Value {
@@ -373,18 +393,88 @@ pub struct Found<'a, H> {
     pub group: Option<&'a Rc<str>>,
 }
 
+/// Formats `"<context>.<n>"` without `core::fmt` overhead.
+fn format_object_id(context: ExecutionContextId, n: u64) -> String {
+    let mut buf = [0u8; 42];
+    let mut pos = buf.len();
+    let mut v = n;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    pos -= 1;
+    buf[pos] = b'.';
+    let neg = context < 0;
+    let mut cv = context.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (cv % 10) as u8;
+        cv /= 10;
+        if cv == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: only ASCII digits, '.', and '-' were written.
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned()
+}
+
 /// Splits `"<context>.<n>"` into its two integers, accepting only the
 /// canonical spelling the table hands out (no `+`, no leading zeros).
 fn parse_object_id(id: &str) -> Option<(ExecutionContextId, u64)> {
-    fn digits(s: &str) -> bool {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
-    }
-    let (context, n) = id.split_once('.')?;
-    let unsigned = context.strip_prefix('-').unwrap_or(context);
-    if !digits(unsigned) || !digits(n) || context == "-0" {
+    let b = id.as_bytes();
+    let dot = b.iter().position(|&c| c == b'.')?;
+    let ctx_b = &b[..dot];
+    let n_b = &b[dot + 1..];
+    if ctx_b.is_empty() || n_b.is_empty() {
         return None;
     }
-    Some((context.parse().ok()?, n.parse().ok()?))
+    let (neg, ctx_digits) = if ctx_b[0] == b'-' {
+        let rest = &ctx_b[1..];
+        if rest.is_empty() || rest == b"0" {
+            return None;
+        }
+        (true, rest)
+    } else {
+        (false, ctx_b)
+    };
+    if ctx_digits.len() > 1 && ctx_digits[0] == b'0' {
+        return None;
+    }
+    let mut ctx_abs = 0u64;
+    for &c in ctx_digits {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        ctx_abs = ctx_abs.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
+    }
+    let context = if neg {
+        if ctx_abs == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else {
+            -i64::try_from(ctx_abs).ok()?
+        }
+    } else {
+        i64::try_from(ctx_abs).ok()?
+    };
+    if n_b.len() > 1 && n_b[0] == b'0' {
+        return None;
+    }
+    let mut n = 0u64;
+    for &c in n_b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
+    }
+    Some((context, n))
 }
 
 fn not_found() -> CdpError {
@@ -451,7 +541,7 @@ impl<H> HandleTable<H> {
         slot.entry = Some(entry);
         self.len += 1;
         let n = (u64::from(slot.generation) << 32) | u64::from(index + 1);
-        Ok(format!("{context}.{n}"))
+        Ok(format_object_id(context, n))
     }
 
     fn intern_group(&mut self, name: &str) -> u32 {
@@ -510,18 +600,19 @@ impl<H> HandleTable<H> {
 
     pub fn release(&mut self, object_id: &str) -> Option<H> {
         let index = self.index_of(object_id)?;
-        let handle = self.remove(index, true);
+        let handle = self.remove(index, true, true);
         self.budget.give_back(1);
         Some(handle)
     }
 
     pub fn release_group(&mut self, group: &str) -> usize {
-        let Some(&id) = self.group_ids.get(group) else { return 0 };
-        let mut index = self.group_mut(id).head;
+        let Some(id) = self.group_ids.remove(group) else { return 0 };
+        let mut index = self.groups[id as usize].take().expect("live group").head;
+        self.free_groups.push(id);
         let mut released = 0;
         while index != NIL {
             let next = self.entry_mut(index).in_group.next;
-            drop(self.remove(index, true));
+            drop(self.remove(index, true, false));
             released += 1;
             index = next;
         }
@@ -535,7 +626,7 @@ impl<H> HandleTable<H> {
         let mut released = 0;
         while index != NIL {
             let next = self.entry_mut(index).in_context.next;
-            drop(self.remove(index, false));
+            drop(self.remove(index, false, true));
             released += 1;
             index = next;
         }
@@ -558,9 +649,9 @@ impl<H> HandleTable<H> {
         self.group_ids.clear();
     }
 
-    /// Frees slot `index` and unlinks it from its group list and, unless the
-    /// caller is dropping that whole list from its head, its context list.
-    fn remove(&mut self, index: u32, unlink_context: bool) -> H {
+    /// Frees slot `index` and unlinks it from its group and context lists
+    /// unless the caller is dropping that whole list from its head.
+    fn remove(&mut self, index: u32, unlink_context: bool, unlink_group: bool) -> H {
         let slot = &mut self.slots[index as usize];
         let entry = slot.entry.take().expect("removing a live entry");
         slot.generation = slot.generation.wrapping_add(1);
@@ -577,7 +668,7 @@ impl<H> HandleTable<H> {
         if next != NIL {
             self.entry_mut(next).in_context.prev = if unlink_context { prev } else { NIL };
         }
-        if entry.group != NIL {
+        if unlink_group && entry.group != NIL {
             let Link { prev, next } = entry.in_group;
             if prev == NIL {
                 self.group_mut(entry.group).head = next;
