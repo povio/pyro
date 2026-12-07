@@ -3966,7 +3966,7 @@ impl crate::BaseDocument {
     /// found through its parent and earlier siblings.
     pub(crate) fn invalidate_relative_selectors_for_removal(&self, node_id: NodeId) {
         let node = &self.nodes[node_id];
-        if !node.is_element() || !node.flags.is_in_document() {
+        if !node.is_element() || !node.flags.is_in_document() || node.assigned_slot_id().is_some() {
             return;
         }
         self.invalidate_relative_selectors(node, ElementSelectorFlags::empty(), DomMutationOperation::Remove);

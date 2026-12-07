@@ -835,6 +835,8 @@ pub struct Substitution<'a> {
     pub last_token_type: TokenSerializationType,
     /// Whether any attr()-tainted values were involved in the substitution.
     pub attr_tainted: bool,
+    /// Whether an empty substituted value represents authored whitespace (`--var:;`).
+    pub preserve_whitespace: bool,
 }
 
 impl<'a> Substitution<'a> {
@@ -845,6 +847,7 @@ impl<'a> Substitution<'a> {
             first_token_type: v.first_token_type,
             last_token_type: v.last_token_type,
             attr_tainted,
+            preserve_whitespace: v.preserve_whitespace,
         }
     }
 
@@ -857,12 +860,14 @@ impl<'a> Substitution<'a> {
         property_id: Option<PropertyIdRef>,
     ) -> Result<ComputedRegisteredValue, ()> {
         if registration.is_universal() {
-            let mut value = ComputedRegisteredValue::universal(Arc::new(VariableValue::new(
+            let mut var_value = VariableValue::new(
                 self.css.into_owned(),
                 url_data,
                 self.first_token_type,
                 self.last_token_type,
-            )));
+            );
+            var_value.preserve_whitespace = self.preserve_whitespace;
+            let mut value = ComputedRegisteredValue::universal(Arc::new(var_value));
             value.attr_tainted |= self.attr_tainted;
             return Ok(value);
         }
@@ -899,6 +904,7 @@ impl<'a> Substitution<'a> {
             first_token_type,
             last_token_type,
             attr_tainted,
+            preserve_whitespace: false,
         }
     }
 }
@@ -926,6 +932,8 @@ pub struct SubstitutionReplacementContext<'a, 'b, 'c, 't> {
     pub(crate) function_dependencies: Option<std::rc::Rc<std::cell::RefCell<Vec<Name>>>>,
     /// The custom properties currently being resolved, for cycle detection.
     pub seen: SmallVec<[Name; 8]>,
+    /// Attribute names currently being substituted inside `@function`, for cycle detection.
+    pub(crate) seen_attrs: SmallVec<[crate::Atom; 4]>,
 }
 
 impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
@@ -944,6 +952,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             computed_context,
             attribute_tracker,
             seen: SmallVec::new(),
+            seen_attrs: SmallVec::new(),
             consulted_attr_taint: false,
             early_random_count: 0,
             function_frame: None,
@@ -959,7 +968,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         variable_value: &'a VariableValue,
         attr_taint: Option<&mut AttrTaint>,
     ) -> Result<Substitution<'a>, ()> {
-        self.substitute_chunk(
+        let mut sub = self.substitute_chunk(
             variable_value,
             /* start = */ 0,
             /* end = */ variable_value.css.len(),
@@ -967,7 +976,38 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             variable_value.last_token_type,
             &variable_value.references.refs,
             attr_taint,
-        )
+        )?;
+        if sub.css.is_empty() && variable_value.preserve_whitespace && !variable_value.has_references() {
+            sub.preserve_whitespace = true;
+        }
+        Ok(sub)
+    }
+
+    /// Substitutes a locally parsed attribute value inside `@function` while preserving cycle
+    /// tracking and function frame state.
+    pub(crate) fn substitute_nested_value(
+        &mut self,
+        variable_value: &VariableValue,
+    ) -> Result<(String, bool), ()> {
+        let mut nested = SubstitutionReplacementContext {
+            property_id: self.property_id,
+            substitution_functions: self.substitution_functions,
+            stylist: self.stylist,
+            computed_context: self.computed_context,
+            attribute_tracker: self.attribute_tracker,
+            consulted_attr_taint: false,
+            early_random_count: self.early_random_count,
+            function_frame: self.function_frame.clone(),
+            function_units: ReferenceFlags::empty(),
+            function_dependencies: self.function_dependencies.clone(),
+            seen: self.seen.clone(),
+            seen_attrs: self.seen_attrs.clone(),
+        };
+        let sub = nested.substitute_variable_value(variable_value, None)?;
+        self.consulted_attr_taint |= nested.consulted_attr_taint;
+        self.early_random_count = nested.early_random_count;
+        self.function_units |= nested.function_units;
+        Ok((sub.css.into_owned(), sub.attr_tainted))
     }
 
     /// Substitutes one of a function's nested values, which is part of `source`.

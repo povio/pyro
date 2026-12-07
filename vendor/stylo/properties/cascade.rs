@@ -875,6 +875,9 @@ pub(crate) struct Cascade<'a> {
     /// Lower-priority custom declarations deferred in case the winning declaration
     /// substitutes to a revert keyword.
     deferred_custom_fallbacks: PrecomputedHashMap<&'a Name, Vec<(&'a CustomDeclaration, CascadePriority)>>,
+    /// Winning custom declarations with variable/function references so any dependent custom
+    /// property can be re-evaluated if another custom property resolves to a revert keyword.
+    custom_with_refs: PrecomputedHashMap<&'a Name, (&'a CustomDeclaration, CascadePriority)>,
 }
 
 impl<'a> Cascade<'a> {
@@ -896,6 +899,7 @@ impl<'a> Cascade<'a> {
             references_from_non_custom_properties: Default::default(),
             custom_winning_priority: Default::default(),
             deferred_custom_fallbacks: Default::default(),
+            custom_with_refs: Default::default(),
         }
     }
 
@@ -915,6 +919,7 @@ impl<'a> Cascade<'a> {
             references_from_non_custom_properties: Default::default(),
             custom_winning_priority: Default::default(),
             deferred_custom_fallbacks: Default::default(),
+            custom_with_refs: Default::default(),
         }
     }
 
@@ -1860,6 +1865,7 @@ impl<'a> Cascade<'a> {
             }
             self.may_have_custom_property_cycles = false;
             for (name, revert_kind) in reverted {
+                self.custom_with_refs.remove(&name);
                 let Some(winning_priority) = self.custom_winning_priority.remove(&name) else {
                     continue;
                 };
@@ -1869,6 +1875,9 @@ impl<'a> Cascade<'a> {
                         self.cascade_custom_property(context, decl, priority);
                     }
                 }
+            }
+            for (_, (decl, priority)) in std::mem::take(&mut self.custom_with_refs) {
+                self.cascade_custom_property(context, decl, priority);
             }
         }
         // Apply any prioritary property that wasn't applied while resolving custom properties.
@@ -1977,6 +1986,7 @@ impl<'a> Cascade<'a> {
         self.may_have_custom_property_cycles |= has_references;
         if has_references {
             self.custom_winning_priority.insert(name, priority);
+            self.custom_with_refs.insert(name, (declaration, priority));
         }
         entry.insert(has_references);
 
@@ -1986,7 +1996,7 @@ impl<'a> Cascade<'a> {
                     // If the variable value has no references to other properties, perform
                     // substitution here instead of forcing a full traversal in `substitute_all`
                     // afterwards.
-                    substitute_references_if_needed_and_apply(
+                    if let Some(revert_kind) = substitute_references_if_needed_and_apply(
                         name,
                         SubstitutionFunctionKind::Var,
                         unparsed_value,
@@ -1994,7 +2004,10 @@ impl<'a> Cascade<'a> {
                         context,
                         // We just checked there are no attr dependencies.
                         &mut AttributeTracker::new_dummy(),
-                    );
+                    ) {
+                        self.seen.custom.var.remove(name);
+                        self.reverted.custom.insert(name.clone(), (priority, revert_kind));
+                    }
                     return;
                 }
                 let value = ComputedRegisteredValue::universal(Arc::clone(unparsed_value));
