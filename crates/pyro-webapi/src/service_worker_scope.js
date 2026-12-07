@@ -73,13 +73,15 @@
   // -- Events -------------------------------------------------------------------
   const extendData = new WeakMap();
   class ExtendableEvent extends EventC {
-    constructor(type, init) {
+    constructor(type) {
+      const [, init] = arguments;
       super(type, init);
       extendData.set(this, { promises: [], dispatching: false, pendingCount: 0 });
     }
     waitUntil(promise) {
       const d = extendData.get(this);
       if (!d) throw new TypeErrorC("Illegal invocation");
+      if (arguments.length === 0) throw new TypeErrorC("Failed to execute 'waitUntil' on 'ExtendableEvent': 1 argument required, but only 0 present.");
       // Events this scope dispatches are made here (script-constructed, so
       // `isTrusted` reads false); one a page script made cannot be extended.
       if (!d.internal) throw new DOMExceptionC("Failed to execute 'waitUntil' on 'ExtendableEvent': The event is not trusted.", 'InvalidStateError');
@@ -136,13 +138,17 @@
     get request() { return fetchData.get(this).request; }
     get clientId() { return fetchData.get(this).clientId; }
     get resultingClientId() { return fetchData.get(this).resultingClientId; }
-    get replacesClientId() { return ''; }
+    get replacesClientId() {
+      if (!fetchData.has(this)) throw new TypeErrorC('Illegal invocation');
+      return '';
+    }
     get handled() { return fetchData.get(this).handled; }
     get preloadResponse() { return fetchData.get(this).preloadResponse; }
     respondWith(r) {
       const d = fetchData.get(this);
       const e = extendData.get(this);
       if (!d) throw new TypeErrorC('Illegal invocation');
+      if (arguments.length === 0) throw new TypeErrorC("Failed to execute 'respondWith' on 'FetchEvent': 1 argument required, but only 0 present.");
       if (!e.dispatching) {
         throw new DOMExceptionC("Failed to execute 'respondWith' on 'FetchEvent': The event handler is already finished.", 'InvalidStateError');
       }
@@ -268,6 +274,10 @@
   }
 
   class InstallEvent extends ExtendableEvent {
+    constructor(type) {
+      const [, init] = arguments;
+      super(type, init);
+    }
     addRoutes(rules) {
       try {
         if (!extendData.has(this) || !(this instanceof InstallEvent)) throw new TypeErrorC('Illegal invocation');
@@ -300,7 +310,8 @@
 
   const messageData = new WeakMap();
   class ExtendableMessageEvent extends ExtendableEvent {
-    constructor(type, init) {
+    constructor(type) {
+      const [, init] = arguments;
       super(type, init);
       const i = init || {};
       // WebIDL: `(Client or ServiceWorker or MessagePort)? source = null`, `sequence<MessagePort> ports = []`.
@@ -339,7 +350,8 @@
   // -- Clients ------------------------------------------------------------------
   const clientData = new WeakMap();
   class Client {
-    constructor(t, c) {
+    constructor() {
+      const [t, c] = arguments;
       if (t !== token) throw illegal('Client');
       clientData.set(this, c);
     }
@@ -358,13 +370,17 @@
   tag(Client, 'Client');
   const windowClientAncestors = new WeakMap();
   class WindowClient extends Client {
-    constructor(t, c) {
+    constructor() {
+      const [t, c] = arguments;
       super(t, c);
       windowClientAncestors.set(this, freeze(Array.isArray(c.ancestorOrigins) ? c.ancestorOrigins.slice() : []));
     }
     get visibilityState() { return clientData.get(this).visibilityState; }
     get focused() { return clientData.get(this).focused; }
-    get ancestorOrigins() { return windowClientAncestors.get(this); }
+    get ancestorOrigins() {
+      if (!clientData.has(this)) throw new TypeErrorC('Illegal invocation');
+      return windowClientAncestors.get(this);
+    }
     focus() {
       return PromiseC.reject(new DOMExceptionC("Failed to execute 'focus' on 'WindowClient': Not allowed to focus a window.", 'InvalidAccessError'));
     }
@@ -389,7 +405,8 @@
   const client = (c) => (c === null ? undefined : c.type === 'window' ? new WindowClient(token, c) : new Client(token, c));
 
   class Clients {
-    constructor(t) {
+    constructor() {
+      const [t] = arguments;
       if (t !== token) throw illegal('Clients');
     }
     get(id) {
@@ -428,7 +445,8 @@
     }
     get scriptURL() { return workerData.get(this).scriptURL; }
     get state() { return workerData.get(this).state; }
-    postMessage(message, options) {
+    postMessage(message) {
+      const [, options] = arguments;
       const d = workerData.get(this);
       if (d === undefined) throw new TypeErrorC('Illegal invocation');
       if (arguments.length === 0) throw new TypeErrorC("ServiceWorker.postMessage requires a message.");
@@ -445,7 +463,8 @@
 
   const managers = new WeakMap();
   class ServiceWorkerRegistration extends EventTargetC {
-    constructor(t) {
+    constructor() {
+      const [t] = arguments;
       if (t !== token) throw illegal('ServiceWorkerRegistration');
       super();
       defineProperty(this, Symbol.toStringTag, { value: 'ServiceWorkerRegistration', configurable: true });
@@ -455,12 +474,12 @@
       if (!managers.has(this)) managers.set(this, native.cookieManager());
       return managers.get(this);
     }
-    get scope() { return info.scope; }
-    get updateViaCache() { return info.updateViaCache; }
-    get installing() { return slots.installing; }
-    get waiting() { return slots.waiting; }
-    get active() { return slots.active; }
-    get navigationPreload() { return navigationPreload; }
+    get scope() { if (this !== registration) throw new TypeErrorC('Illegal invocation'); return info.scope; }
+    get updateViaCache() { if (this !== registration) throw new TypeErrorC('Illegal invocation'); return info.updateViaCache; }
+    get installing() { if (this !== registration) throw new TypeErrorC('Illegal invocation'); return slots.installing; }
+    get waiting() { if (this !== registration) throw new TypeErrorC('Illegal invocation'); return slots.waiting; }
+    get active() { if (this !== registration) throw new TypeErrorC('Illegal invocation'); return slots.active; }
+    get navigationPreload() { if (this !== registration) throw new TypeErrorC('Illegal invocation'); return navigationPreload; }
     get backgroundFetch() { if (this !== registration) throw illegal('ServiceWorkerRegistration.backgroundFetch'); return null; }
     get sync() { if (this !== registration) throw illegal('ServiceWorkerRegistration.sync'); return null; }
     get periodicSync() { if (this !== registration) throw illegal('ServiceWorkerRegistration.periodicSync'); return null; }
@@ -635,7 +654,8 @@
     return query('preload', op, value).then((state) => state);
   };
   class NavigationPreloadManager {
-    constructor(t) {
+    constructor() {
+      const [t] = arguments;
       if (t !== token) throw illegal('NavigationPreloadManager');
     }
     enable() { return preloadOp(this, 'enable'); }
@@ -1079,6 +1099,33 @@
     }
   }
   tag(ContentIndexEvent, 'ContentIndexEvent');
+
+  const eventHandlers = new WeakMap();
+  const defineEventHandler = (C, type) => {
+    const get = function () {
+      if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
+      const map = eventHandlers.get(this);
+      return (map && map[type]) || null;
+    };
+    const set = function (value) {
+      if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
+      let map = eventHandlers.get(this);
+      if (!map) eventHandlers.set(this, (map = Object.create(null)));
+      const had = type in map;
+      map[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
+      if (!had) {
+        this.addEventListener(type, (event) => {
+          const f = map[type];
+          if (typeof f === 'function') f.call(this, event);
+        });
+      }
+    };
+    defineProperty(get, 'name', { value: 'get on' + type, configurable: true });
+    defineProperty(set, 'name', { value: 'set on' + type, configurable: true });
+    defineProperty(C.prototype, 'on' + type, { get, set, enumerable: true, configurable: true });
+  };
+  defineEventHandler(ServiceWorker, 'statechange');
+  defineEventHandler(ServiceWorkerRegistration, 'updatefound');
 
   for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent, NotificationEvent, ContentIndexEvent]) {
     for (const k of Object.getOwnPropertyNames(C.prototype)) {
