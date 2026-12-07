@@ -2158,6 +2158,8 @@ impl JsClass for CssPageDescriptors {
             ("marginLeft", "margin-left"),
             ("size", "size"),
             ("pageOrientation", "page-orientation"),
+            ("marks", "marks"),
+            ("bleed", "bleed"),
         );
     }
 }

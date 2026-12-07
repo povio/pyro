@@ -4017,7 +4017,8 @@ impl crate::BaseDocument {
         // sibling's previous one is the element's: what it was before an insertion, what it
         // is after a removal.
         if let Some(prev) = prev {
-            invalidator(prev, SiblingTraversalMap::default()).invalidate_relative_selectors_for_dom_mutation(
+            let map = SiblingTraversalMap::new(prev, prev.prev_sibling_element(), next);
+            invalidator(prev, map).invalidate_relative_selectors_for_dom_mutation(
                 false,
                 &self.stylist,
                 ElementSelectorFlags::empty(),

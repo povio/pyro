@@ -827,7 +827,8 @@ impl BaseDocument {
                 if let style::values::computed::length::Margin::LengthPercentage(lp) = specified {
                     if let Some(cb_id) = node.containing_block()
                         && let Some(cb) = self.get_node(cb_id)
-                        && cb.primary_styles().is_some_and(|s| !s.get_margin().margin_trim.is_empty())
+                        && (sampled_style.is_some()
+                            || cb.primary_styles().is_some_and(|s| !s.get_margin().margin_trim.is_empty()))
                     {
                         let pl = cb.final_layout();
                         let vertical = cb.primary_styles().is_some_and(|s| s.writing_mode.is_vertical());

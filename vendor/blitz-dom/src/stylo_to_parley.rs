@@ -557,6 +557,7 @@ pub(crate) fn text_align_last(input: stylo::TextAlignLast) -> Option<parley::Ali
         stylo::TextAlignLast::Right => Some(parley::Alignment::Right),
         stylo::TextAlignLast::Center => Some(parley::Alignment::Center),
         stylo::TextAlignLast::Justify => Some(parley::Alignment::Justify),
+        stylo::TextAlignLast::MatchParent => None,
     }
 }
 

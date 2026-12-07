@@ -7979,6 +7979,7 @@ impl Layout {
         let timing_pseudo = match pseudo {
             style::selector_parser::PseudoElement::Before => Some(crate::style::PseudoElement::Before),
             style::selector_parser::PseudoElement::After => Some(crate::style::PseudoElement::After),
+            style::selector_parser::PseudoElement::Marker => Some(crate::style::PseudoElement::Marker),
             _ => None,
         };
         // Fast path for `getComputedStyle(el, '::before' | '::after').content`
@@ -7987,7 +7988,8 @@ impl Layout {
         // `content`), `content` is always `"none"` without running a full Stylo
         // pseudo-element cascade.
         if let Some(p) = timing_pseudo {
-            if name.eq_ignore_ascii_case("content")
+            if matches!(p, crate::style::PseudoElement::Before | crate::style::PseudoElement::After)
+                && name.eq_ignore_ascii_case("content")
                 && self.style.has_no_author_sheets(dom)
                 && self.style.pseudo_transition_value(el, p, "content").is_none()
             {
@@ -8410,6 +8412,18 @@ impl Layout {
             // `position-try-004`)
             if value == "auto" || value.contains('%') || value.contains('(')
                 || (matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el)) {
+                if self.style.style_overridden() {
+                    if let Some(used) = self
+                        .synced_geometry_source(dom)
+                        .and_then(|source| {
+                            let sampled = self.style.stylo_style(dom, el)?;
+                            source.resolved_transform_value(crate::snapshot::render_key(el), name, &sampled)
+                        })
+                        .filter(|used| !used.is_empty())
+                    {
+                        return used;
+                    }
+                }
                 // An `auto` margin of a position-area / anchor-center box with a valid anchor is 0.
                 if value == "auto" && matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) {
                     let zero = self.synced_geometry_source(dom)

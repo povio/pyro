@@ -734,6 +734,7 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "text-rendering",
     "text-shadow",
     "text-size-adjust",
+    "text-spacing",
     "text-spacing-trim",
     "text-transform",
     "text-underline-offset",

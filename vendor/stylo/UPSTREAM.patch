@@ -6544,13 +6544,11 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-12-07 02:44:33
-@@ -229,8 +229,62 @@
-             BorderRadius::serialize_rects(widths, heights, dest)
-         }
++++ b/properties/shorthands.rs	2026-12-07 10:48:38
+@@ -231,6 +231,60 @@
      }
-+}
-+
+ }
+ 
 +macro_rules! border_side_radius_shorthand {
 +    ($mod_name:ident, $first:ident, $second:ident) => {
 +        pub mod $mod_name {
@@ -6594,8 +6592,8 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +        }
 +    };
- }
- 
++}
++
 +border_side_radius_shorthand!(border_top_radius, border_top_left_radius, border_top_right_radius);
 +border_side_radius_shorthand!(border_right_radius, border_top_right_radius, border_bottom_right_radius);
 +border_side_radius_shorthand!(border_bottom_radius, border_bottom_left_radius, border_bottom_right_radius);
@@ -6608,14 +6606,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod corner_shape {
      pub use crate::properties::generated::shorthands::corner_shape::*;
  
-@@ -265,6 +319,390 @@
-                 self.corner_bottom_left_shape,
-             )
-             .to_css(dest)
-+        }
-+    }
-+}
-+
+@@ -269,6 +323,390 @@
+     }
+ }
+ 
 +pub mod corner {
 +    pub use crate::properties::generated::shorthands::corner::*;
 +
@@ -6996,9 +6990,13 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                self.mask_border_mode.to_css(dest)?;
 +            }
 +            Ok(())
-         }
-     }
- }
++        }
++    }
++}
++
+ pub mod border_image {
+     pub use crate::properties::generated::shorthands::border_image::*;
+ 
 @@ -542,7 +980,6 @@
      }
  }
@@ -7300,11 +7298,125 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  
              // Add the special values supported only by the shorthand
              // (see parse_special_shorthands() above).
-@@ -1000,7 +1482,94 @@
+@@ -1000,7 +1482,208 @@
      }
  }
  
 -#[cfg(feature = "gecko")]
++pub mod text_spacing {
++    pub use crate::properties::generated::shorthands::text_spacing::*;
++
++    use super::*;
++    use crate::properties::longhands::{text_autospace, text_spacing_trim};
++
++    pub fn parse_value(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Longhands, ParseError> {
++        use text_autospace::computed_value::T as Autospace;
++        use text_spacing_trim::computed_value::T as Trim;
++
++        if let Ok(result) = input.try_parse(|input| {
++            let (trim, autospace) = try_match_ident_ignore_ascii_case! { input,
++                "none" => (Trim::SpaceAll, Autospace::NO_AUTOSPACE),
++                "auto" => (Trim::Auto, Autospace::AUTO),
++            };
++            Ok(expanded! {
++                text_spacing_trim: trim,
++                text_autospace: autospace,
++            })
++        }) {
++            return Ok(result);
++        }
++
++        let mut trim = None;
++        let mut autospace = None;
++        let mut parsed = 0;
++
++        loop {
++            parsed += 1;
++            if trim.is_none() || (trim == Some(Trim::Normal) && autospace.is_none()) {
++                if let Ok(value) = input.try_parse(|input| {
++                    let value = text_spacing_trim::parse(context, input)?;
++                    if value == Trim::Auto {
++                        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++                    }
++                    Ok(value)
++                }) {
++                    if trim == Some(Trim::Normal) {
++                        autospace = Some(Autospace::NORMAL);
++                    }
++                    trim = Some(value);
++                    continue;
++                }
++            }
++            if autospace.is_none() {
++                if let Ok(value) = input.try_parse(|input| {
++                    let value = text_autospace::parse(context, input)?;
++                    if value == Autospace::AUTO {
++                        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++                    }
++                    Ok(value)
++                }) {
++                    autospace = Some(value);
++                    continue;
++                }
++            }
++            parsed -= 1;
++            break;
++        }
++
++        if parsed == 0 {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++
++        Ok(expanded! {
++            text_spacing_trim: trim.unwrap_or(Trim::Normal),
++            text_autospace: autospace.unwrap_or(Autospace::NORMAL),
++        })
++    }
++
++    impl<'a> ToCss for LonghandsToSerialize<'a> {
++        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++        where
++            W: fmt::Write,
++        {
++            use text_autospace::computed_value::T as Autospace;
++            use text_spacing_trim::computed_value::T as Trim;
++
++            let trim = *self.text_spacing_trim;
++            let Some(autospace) = self.text_autospace.copied() else {
++                return trim.to_css(dest);
++            };
++            if trim == Trim::SpaceAll && autospace == Autospace::NO_AUTOSPACE {
++                return dest.write_str("none");
++            }
++            if trim == Trim::Auto && autospace == Autospace::AUTO {
++                return dest.write_str("auto");
++            }
++            if trim == Trim::Normal && autospace == Autospace::NORMAL {
++                return dest.write_str("normal");
++            }
++            let mut writer = SequenceWriter::new(dest, " ");
++            if trim != Trim::Normal {
++                writer.item(&trim)?;
++            }
++            if autospace != Autospace::NORMAL {
++                writer.item(&autospace)?;
++            }
++            Ok(())
++        }
++    }
++
++    impl SpecifiedValueInfo for Longhands {
++        fn collect_completion_keywords(f: KeywordsCollectFn) {
++            text_spacing_trim::SpecifiedValue::collect_completion_keywords(f);
++            text_autospace::SpecifiedValue::collect_completion_keywords(f);
++            f(&["normal", "none", "auto"]);
++        }
++    }
++}
++
 +pub mod block_step {
 +    pub use crate::properties::generated::shorthands::block_step::*;
 +
@@ -7396,7 +7508,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod _webkit_text_stroke {
      pub use crate::properties::generated::shorthands::_webkit_text_stroke::*;
  
-@@ -1178,7 +1747,42 @@
+@@ -1178,7 +1861,42 @@
      }
  }
  
@@ -7440,7 +7552,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod marker {
      pub use crate::properties::generated::shorthands::marker::*;
  
-@@ -1653,7 +2257,7 @@
+@@ -1653,7 +2371,7 @@
      }
  }
  
@@ -7449,7 +7561,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod scroll_timeline {
      pub use crate::properties::generated::shorthands::scroll_timeline::*;
  
-@@ -1710,7 +2314,7 @@
+@@ -1710,7 +2428,7 @@
      }
  }
  
@@ -7458,7 +7570,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod view_timeline {
      pub use crate::properties::generated::shorthands::view_timeline::*;
  
-@@ -1797,7 +2401,7 @@
+@@ -1797,7 +2515,7 @@
      }
  }
  
@@ -7467,7 +7579,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod animation_range {
      pub use crate::properties::generated::shorthands::animation_range::*;
  
-@@ -1868,13 +2472,416 @@
+@@ -1868,13 +2586,416 @@
                  if !can_omit_end {
                      dest.write_char(' ')?;
                      end.to_css(dest)?;
@@ -7582,7 +7694,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            for (i, (start, end)) in std::iter::zip(starts.iter(), ends.iter()).enumerate() {
 +                if i != 0 {
 +                    dest.write_str(", ")?;
-+                }
+                 }
 +                super::serialize_trigger_range_value(&start.0, dest, 0.0)?;
 +                let can_omit_end = (start.0.name == end.0.name
 +                    && super::trigger_range_lp_equals_percentage(&end.0.lp, 1.0))
@@ -7591,12 +7703,12 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                    dest.write_char(' ')?;
 +                    super::serialize_trigger_range_value(&end.0, dest, 1.0)?;
 +                }
-+            }
-+            Ok(())
-+        }
-+    }
-+}
-+
+             }
+             Ok(())
+         }
+     }
+ }
+ 
 +// pyro: `timeline-trigger-active-range`: like `animation-range`, with `auto` (the initial end) as
 +// what an omitted end stands for after `auto`, `normal` or a bare length-percentage.
 +pub mod timeline_trigger_active_range {
@@ -7663,7 +7775,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            for (i, (start, end)) in std::iter::zip(starts.iter(), ends.iter()).enumerate() {
 +                if i != 0 {
 +                    dest.write_str(", ")?;
-                 }
++                }
 +                super::serialize_trigger_range_value(&start.0, dest, 0.0)?;
 +                // pyro: Chrome leaves out a trailing `auto` end whatever the start (WPT
 +                // timeline-trigger-active-range-shorthand), and the end a named start implies.
@@ -7675,12 +7787,12 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                    dest.write_char(' ')?;
 +                    super::serialize_trigger_range_value(&end.0, dest, 1.0)?;
 +                }
-             }
-             Ok(())
-         }
-     }
- }
- 
++            }
++            Ok(())
++        }
++    }
++}
++
 +// pyro: `timeline-trigger`: `<name> [<source> [<activation-range> [/ <active-range>]?]?]?`, a comma
 +// list. The name may be left out when the source is a `scroll()`/`view()` function.
 +pub mod timeline_trigger {
@@ -7884,7 +7996,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod transition {
      pub use crate::properties::generated::shorthands::transition::*;
  
-@@ -2092,7 +3099,13 @@
+@@ -2092,7 +3213,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          Ok(expanded! {
@@ -7899,7 +8011,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              outline_style: unwrap_or_initial!(outline_style, style),
              outline_width: unwrap_or_initial!(outline_width, width),
          })
-@@ -2103,15 +3116,17 @@
+@@ -2103,15 +3230,17 @@
          where
              W: fmt::Write,
          {
@@ -7921,7 +8033,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
              if !writer.has_written() {
                  self.outline_style.to_css(dest)?;
-@@ -2455,7 +3470,7 @@
+@@ -2455,7 +3584,7 @@
          let mut variant_caps = None;
          let mut weight = None;
          let mut width = None;
@@ -7930,7 +8042,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              return Ok(Longhands {
                  font_family: font_family::SpecifiedValue::system_font(sys),
                  font_size: font_size::SpecifiedValue::system_font(sys),
-@@ -2555,12 +3570,6 @@
+@@ -2555,12 +3684,6 @@
          where
              W: fmt::Write,
          {
@@ -7943,7 +8055,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2635,6 +3644,12 @@
+@@ -2635,6 +3758,12 @@
                  return Ok(());
              }
  
@@ -7956,7 +8068,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              let font_width = match self.font_width {
                  FontWidth::Keyword(kw) => *kw,
                  FontWidth::Width(percentage) => {
-@@ -2700,7 +3715,7 @@
+@@ -2700,7 +3829,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
                          Some(s) => {
@@ -7965,7 +8077,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                              sys = Some(s);
                          },
                          None => {
-@@ -3399,8 +4414,9 @@
+@@ -3399,8 +4528,9 @@
                      dest.write_str(", ")?;
                  }
  
@@ -7977,7 +8089,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  let has_timing_function = !self.animation_timing_function.0[i].is_ease();
                  let has_delay = !self.animation_delay.0[i].is_zero();
                  let has_iteration_count = !self.animation_iteration_count.0[i].is_one();
-@@ -3455,6 +4471,10 @@
+@@ -3455,6 +4585,10 @@
      pub use crate::properties::generated::shorthands::mask::*;
  
      use super::*;
@@ -7988,7 +8100,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      use crate::parser::Parse;
      use crate::properties::longhands::{
          mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
-@@ -3581,6 +4601,12 @@
+@@ -3581,6 +4715,12 @@
             mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
             mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
             mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
@@ -8001,7 +8113,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -3594,6 +4620,15 @@
+@@ -3594,6 +4734,15 @@
              use style_traits::values::SequenceWriter;
  
              let len = self.mask_image.0.len();
@@ -8017,7 +8129,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3682,18 +4717,8 @@
+@@ -3682,18 +4831,8 @@
                      writer.item(repeat)?;
                  }
  
@@ -8040,7 +8152,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  if has_clip && *clip != From::from(*origin) {
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
-+++ b/properties/shorthands.toml	2026-12-07 02:44:33
++++ b/properties/shorthands.toml	2026-12-07 10:35:28
 @@ -1,3 +1,78 @@
 +[column-rule-inset]
 +sub_properties = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"]
@@ -8160,18 +8272,18 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["scroll-padding-inline-start", "scroll-padding-inline-end"]
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-inline"
  kind = "two_properties"
-@@ -168,6 +237,11 @@
- [border-inline]
+@@ -169,6 +238,11 @@
  sub_properties = ["border-inline-start-width", "border-inline-start-style", "border-inline-start-color", "border-inline-end-width", "border-inline-end-style", "border-inline-end-color"]
  spec = "https://drafts.csswg.org/css-logical/#propdef-border-inline"
-+
+ 
 +[mask-border]
 +sub_properties = ["mask-border-mode", "mask-border-outset", "mask-border-repeat", "mask-border-slice", "mask-border-source", "mask-border-width"]
 +servo_pref = "layout.css.masking.enabled"
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border"
- 
++
  [border-image]
  sub_properties = ["border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width"]
+ extra_prefixes = ["moz:layout.css.prefixes.border-image", "webkit"]
 @@ -209,7 +283,7 @@
  kind = "two_properties"
  
@@ -8301,10 +8413,11 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  spec = "https://drafts.fxtf.org/css-masking/#propdef-mask"
  extra_prefixes = ["webkit"]
  servo_pref = "layout.css.masking.enabled"
-@@ -404,6 +504,149 @@
+@@ -403,7 +503,150 @@
+ sub_properties = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]
  spec = "https://drafts.csswg.org/css-backgrounds/#border-radius"
  extra_prefixes = ["webkit"]
- 
++
 +[border-top-radius]
 +sub_properties = ["border-top-left-radius", "border-top-right-radius"]
 +spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-top-radius"
@@ -8351,7 +8464,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 +spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner"
 +gecko_pref = "layout.css.corner-shape.enabled"
 +servo_pref = "layout.css.corner-shape.enabled"
-+
+ 
 +[corner-top-left]
 +sub_properties = ["border-top-left-radius", "corner-top-left-shape"]
 +spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
@@ -8513,7 +8626,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [text-decoration]
  sub_properties = ["text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration"
-@@ -545,18 +830,20 @@
+@@ -545,18 +830,25 @@
  spec = "https://www.w3.org/TR/css-text-4/#text-wrap"
  
  [white-space]
@@ -8522,6 +8635,11 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
  derive_value_info = false
  
++[text-spacing]
++sub_properties = ["text-spacing-trim", "text-autospace"]
++spec = "https://drafts.csswg.org/css-text-4/#text-spacing-property"
++derive_value_info = false
++
 +[block-step]
 +sub_properties = ["block-step-size", "block-step-insert", "block-step-align", "block-step-round"]
 +spec = "https://drafts.csswg.org/css-rhythm/#block-step"
@@ -29335,7 +29453,7 @@ diff -ruN a/values/specified/svg_path.rs b/values/specified/svg_path.rs
  
 diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 --- a/values/specified/text.rs	2026-11-11 19:55:57
-+++ b/values/specified/text.rs	2026-12-07 01:09:56
++++ b/values/specified/text.rs	2026-12-07 10:32:47
 @@ -13,8 +13,8 @@
  use crate::values::computed::{Context, ToComputedValue};
  use crate::values::generics::NumberOrAuto;
@@ -29449,7 +29567,15 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  #[derive(
      Clone,
      Copy,
-@@ -500,6 +568,8 @@
+@@ -471,6 +539,7 @@
+     Right,
+     Center,
+     Justify,
++    MatchParent,
+ }
+ 
+ /// Specified value of text-align keyword value.
+@@ -500,6 +569,8 @@
      Center,
      Justify,
      End,
@@ -29458,18 +29584,18 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
      #[parse(aliases = "-webkit-center")]
      MozCenter,
      #[parse(aliases = "-webkit-left")]
-@@ -826,6 +896,10 @@
+@@ -824,6 +895,10 @@
+         self.remove(Self::RIGHT); // Right is the default
+         true
      }
- }
- 
-+fn word_break_manual_enabled(_: &ParserContext) -> bool {
-+    cfg!(feature = "servo")
 +}
 +
- fn word_break_break_word_enabled(_: &ParserContext) -> bool {
-     crate::pref!("layout.css.word-break.break-word.enabled", gecko = true)
++fn word_break_manual_enabled(_: &ParserContext) -> bool {
++    cfg!(feature = "servo")
  }
-@@ -858,6 +932,14 @@
+ 
+ fn word_break_break_word_enabled(_: &ParserContext) -> bool {
+@@ -858,6 +933,14 @@
      /// `anywhere`, and `word-break` behave like `normal`.
      #[parse(condition = "word_break_break_word_enabled")]
      BreakWord,
@@ -29484,7 +29610,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  }
  
  /// Values for the `text-justify` CSS property.
-@@ -1293,11 +1375,8 @@
+@@ -1293,11 +1376,8 @@
  )]
  #[css(bitflags(
      single = "normal,auto,no-autospace",
@@ -29498,7 +29624,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  ))]
  #[repr(C)]
  pub struct TextAutospace(u8);
-@@ -1318,29 +1397,277 @@
+@@ -1318,29 +1398,277 @@
          /// 1/8ic space between ideographic characters and non-ideographic decimal numerals.
          const IDEOGRAPH_NUMERIC = 1 << 3;
  
@@ -29782,7 +29908,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  #[derive(
      Clone,
      Copy,
-@@ -1643,7 +1970,8 @@
+@@ -1643,7 +1971,8 @@
      SpaceBetween,
  }
  
@@ -29792,7 +29918,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -1660,6 +1988,31 @@
+@@ -1660,6 +1989,31 @@
      SpecifiedValueInfo,
      ToComputedValue,
      ToCss,
@@ -29824,7 +29950,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
      ToResolvedValue,
      ToShmem,
      ToTyped,
-@@ -1668,8 +2021,60 @@
+@@ -1668,8 +2022,60 @@
  pub enum TextCombineUpright {
      None,
      All,
@@ -29885,7 +30011,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  /// https://svgwg.org/svg2-draft/painting.html#TextRenderingProperty
  #[allow(missing_docs)]
  #[derive(
-@@ -1893,7 +2298,7 @@
+@@ -1893,7 +2299,7 @@
  #[repr(u8)]
  pub enum WhiteSpaceCollapse {
      Collapse,

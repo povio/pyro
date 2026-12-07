@@ -834,6 +834,11 @@ sub_properties = ["text-wrap-mode", "white-space-collapse", "white-space-trim"]
 spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
 derive_value_info = false
 
+[text-spacing]
+sub_properties = ["text-spacing-trim", "text-autospace"]
+spec = "https://drafts.csswg.org/css-text-4/#text-spacing-property"
+derive_value_info = false
+
 [block-step]
 sub_properties = ["block-step-size", "block-step-insert", "block-step-align", "block-step-round"]
 spec = "https://drafts.csswg.org/css-rhythm/#block-step"

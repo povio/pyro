@@ -2027,10 +2027,14 @@ impl JsClass for ComputedStyle {
             }
             Ok(computed_string(s, &c.value(&name)))
         });
-        def.method("getPropertyPriority", 1, |s, _c, _a| Ok(s.string("")));
+        def.method("getPropertyPriority", 1, |s, _c, a| {
+            let _ = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyPriority")?;
+            Ok(s.string(""))
+        });
         // The longhands, as indexed properties; an element without computed
         // style (not rendered) lists nothing, as in Chrome.
         def.method("item", 1, |s, c, a| {
+            a.require(1, "CSSStyleDeclaration.item")?;
             Ok(computed_item(s, c, to_u32(a.get(0))? as usize).unwrap_or_else(|| s.string("")))
         });
         def.getter("length", |s, c| {
@@ -2045,7 +2049,13 @@ impl JsClass for ComputedStyle {
             Err(pyro_js::JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."))
         });
         def.getter("parentRule", |s, _c| Ok(s.null()));
-        def.method("setProperty", 2, |_s, _c, _a| {
+        def.method("setProperty", 2, |_s, _c, a| {
+            a.require(2, "CSSStyleDeclaration.setProperty")?;
+            let _ = arg_string(&a, 0, "CSSStyleDeclaration.setProperty")?;
+            let _ = null_to_empty(a.get(1))?;
+            if !a.get(2).is_undefined() {
+                let _ = null_to_empty(a.get(2))?;
+            }
             Err::<Value, _>(pyro_js::JsError::dom(
                 "NoModificationAllowedError",
                 "These styles are computed, and therefore read-only.",
