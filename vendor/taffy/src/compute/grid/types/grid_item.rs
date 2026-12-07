@@ -167,6 +167,11 @@ pub(in super::super) struct GridItem {
     /// pyro: the subgrid a virtual item belongs to, and its lines there (origin-zero)
     pub subgrid_owner: Option<NodeId>,
     pub owner_lines: Size<Line<OriginZeroLine>>,
+    /// pyro: the direct child subgrid whose baseline group a virtual item belongs to (`record_subgrid_baselines`),
+    /// its lines there, and that subgrid's own `extra_margin` at those lines
+    pub baseline_owner: Option<NodeId>,
+    pub baseline_owner_lines: Size<Line<OriginZeroLine>>,
+    pub baseline_owner_extra: Rect<f32>,
     /// pyro: a virtual item's area in an axis where its subgrid has tracks of its own (`excluded`), from
     /// the sizes that subgrid's last layout gave them; `None` while unknown (indefinite)
     pub standalone_size: Size<Option<f32>>,
@@ -241,6 +246,9 @@ impl GridItem {
             extra_margin: Rect::ZERO,
             subgrid_owner: None,
             owner_lines: Size { width: UNPLACED, height: UNPLACED },
+            baseline_owner: None,
+            baseline_owner_lines: Size { width: UNPLACED, height: UNPLACED },
+            baseline_owner_extra: Rect::ZERO,
             standalone_size: Size::NONE,
         }
     }

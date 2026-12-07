@@ -6763,7 +6763,7 @@ index b84e8751..ed1926bf 100644
  /// The offset applied to an item in a single axis by its `inset` if it is `position: relative`
 diff --git a/src/compute/grid/baseline.rs b/src/compute/grid/baseline.rs
 new file mode 100644
-index 00000000..dcfc0621
+index 00000000..811e5b45
 --- /dev/null
 +++ b/src/compute/grid/baseline.rs
 @@ -0,0 +1,217 @@
@@ -6937,10 +6937,10 @@ index 00000000..dcfc0621
 +            .and_then(|lines| usize::try_from(own_line).ok().and_then(|line| lines.get(line)))
 +            .and_then(|line| line[is_end as usize]);
 +        let extra = match axis {
-+            AbstractAxis::Block if is_end => item.extra_margin.bottom,
-+            AbstractAxis::Block => item.extra_margin.top,
-+            AbstractAxis::Inline if is_end != direction.is_rtl() => item.extra_margin.right,
-+            AbstractAxis::Inline => item.extra_margin.left,
++            AbstractAxis::Block if is_end => item.baseline_owner_extra.bottom,
++            AbstractAxis::Block => item.baseline_owner_extra.top,
++            AbstractAxis::Inline if is_end != direction.is_rtl() => item.baseline_owner_extra.right,
++            AbstractAxis::Inline => item.baseline_owner_extra.left,
 +        };
 +        measured.push((index, is_end, line, distance, parent, extra));
 +    }
@@ -7023,7 +7023,7 @@ index 037a2d1c..aab051a4 100644
      tracks.last_mut().unwrap().collapse();
 diff --git a/src/compute/grid/masonry.rs b/src/compute/grid/masonry.rs
 new file mode 100644
-index 00000000..78ac3480
+index 00000000..52a12a9c
 --- /dev/null
 +++ b/src/compute/grid/masonry.rs
 @@ -0,0 +1,1949 @@
@@ -7461,7 +7461,7 @@ index 00000000..78ac3480
 +                    &subgrid_parent,
 +                    maps,
 +                    &mut virtual_items,
-+                    true,
++                    Size { width: true, height: true },
 +                );
 +            } else {
 +                let span = lane_item.span as usize;
@@ -7491,7 +7491,7 @@ index 00000000..78ac3480
 +                        &subgrid_parent,
 +                        maps,
 +                        &mut collected,
-+                        true,
++                        Size { width: true, height: true },
 +                    );
 +                    // An auto-placed subgrid's virtual items contribute at every valid position in the
 +                    // grid-lanes container (css-grid-3 §3.4.1, csswg-drafts#10926).
@@ -8275,7 +8275,7 @@ index 00000000..78ac3480
 +                    &subgrid_parent,
 +                    maps,
 +                    &mut vitems,
-+                    true,
++                    Size { width: true, height: true },
 +                );
 +                for mut vitem in vitems {
 +                    match gaxis {
@@ -8977,7 +8977,7 @@ index 00000000..78ac3480
 +    Some((count as u16, one(non_repeating + count * repeat_len)))
 +}
 diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
-index f0109c6e..7b8f4a4a 100644
+index f0109c6e..a113e815 100644
 --- a/src/compute/grid/mod.rs
 +++ b/src/compute/grid/mod.rs
 @@ -36,15 +36,23 @@ pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine, MAX_GRID_TRACKS
@@ -9426,7 +9426,7 @@ index f0109c6e..7b8f4a4a 100644
 +                (area.start.0 as isize) <= index as isize && (index as isize) < area.end.0 as isize
 +            }),
 +        };
-+
+ 
 +        // 5. Initialize Tracks
 +        // Initialize (explicit and implicit) grid tracks (and gutters)
 +        // This resolves the min and max track sizing functions for all tracks and gutters
@@ -9457,7 +9457,7 @@ index f0109c6e..7b8f4a4a 100644
 +                subgrid::subgrid_tracks(&mut rows, axis);
 +            }
 +        }
- 
++
 +
 +        // 6. Track Sizing
 +
@@ -9648,7 +9648,7 @@ index f0109c6e..7b8f4a4a 100644
      track_sizing_algorithm(
          tree,
          AbstractAxis::Block,
-@@ -463,10 +781,22 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -463,10 +781,30 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          &mut rows,
          &mut columns,
          &mut items,
@@ -9662,6 +9662,14 @@ index f0109c6e..7b8f4a4a 100644
      );
 +    // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
 +    rows.iter_mut().for_each(GridTrack::collapse_sized);
++    if table_rows {
++        let mut sizes: Vec<f32> = rows.iter().map(|track| track.base_size).collect();
++        tree.distribute_table_row_group_heights(node, &mut sizes, inner_node_size.height);
++        for (track, size) in rows.iter_mut().zip(sizes) {
++            track.base_size = size;
++            track.growth_limit = track.growth_limit.max(size);
++        }
++    }
 +    if has_subgrid_items {
 +        subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Vertical, &rows, false, &subgrid_parent);
 +    }
@@ -9673,7 +9681,7 @@ index f0109c6e..7b8f4a4a 100644
  
      debug_log!("initial_column_sum", dbg:initial_column_sum);
      debug_log!(dbg: columns.iter().map(|track| track.base_size).collect::<Vec<_>>());
-@@ -475,18 +805,48 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -475,18 +813,48 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
  
      // 6. Compute container size
      let resolved_style_size = known_dimensions.or(preferred_size);
@@ -9730,7 +9738,7 @@ index f0109c6e..7b8f4a4a 100644
      let mut container_content_box = Size {
          width: f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum()),
          height: f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum()),
-@@ -511,12 +871,33 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -511,12 +879,33 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let has_percentage_column = columns.iter().any(|track| track.uses_percentage());
      let has_percentage_row = rows.iter().any(|track| track.uses_percentage());
      let parent_width_indefinite = outer_node_size.width.is_none();
@@ -9766,7 +9774,7 @@ index f0109c6e..7b8f4a4a 100644
                  let grid_area_size = item.grid_area_size(
                      AbstractAxis::Inline,
                      &columns,
-@@ -554,7 +935,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -554,7 +943,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      //   - Column sizing was re-run and any grid item crossing an intrinsically sized track's min content contribution height has changed
      // TODO: Only rerun sizing for tracks that actually require it rather than for all tracks if any need it.
      let parent_height_indefinite = outer_node_size.height.is_none();
@@ -9775,7 +9783,7 @@ index f0109c6e..7b8f4a4a 100644
      let mut intrinsic_row_contribution_changed = false;
  
      if rerun_row_sizing {
-@@ -567,6 +948,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -567,6 +956,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          });
      }
  
@@ -9783,7 +9791,7 @@ index f0109c6e..7b8f4a4a 100644
      if rerun_column_sizing {
          // Re-run track sizing algorithm for Inline axis
          track_sizing_algorithm(
-@@ -582,21 +964,34 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -582,21 +972,34 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              &mut rows,
              &mut items,
              |track: &GridTrack, _, _| Some(track.base_size),
@@ -9821,10 +9829,57 @@ index f0109c6e..7b8f4a4a 100644
                          &|val, basis| tree.calc(val, basis),
                      );
                      let available_space = grid_area_size.with(AbstractAxis::Block, None);
-@@ -617,6 +1012,10 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -617,6 +1020,57 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      }
  
      if rerun_row_sizing {
++        // pyro: when columns resized and container height is indefinite (`auto`), re-measure the
++        // container's `auto` height with percentage rows acting as `auto` before resolving percentage
++        // rows against that updated height (CSS Grid 1 §11.1 / `grid-content-alignment-second-pass-002`).
++        if rerun_column_sizing
++            && !table_rows
++            && resolved_style_size.get(AbstractAxis::Block).is_none()
++            && has_percentage_row
++            && own_subgrid.as_ref().is_none_or(|c| c.rows.is_none())
++        {
++            track_sizing_algorithm(
++                tree,
++                AbstractAxis::Block,
++                inner_min_size.get(AbstractAxis::Block),
++                inner_max_size.get(AbstractAxis::Block),
++                align_content,
++                justify_content,
++                available_grid_space,
++                inner_node_size.with(AbstractAxis::Block, None),
++                &mut rows,
++                &mut columns,
++                &mut items,
++                |track: &GridTrack, _, _| Some(track.measured_size()),
++                baseline_params(true),
++                false,
++                None,
++                None,
++            );
++            let rows_height = rows.iter().map(|track| track.base_size).sum::<f32>() + content_box_inset.vertical_axis_sum();
++            let updated_auto_height = match aspect_ratio {
++                Some((ratio, adjustment, content_minimum)) => {
++                    let height = (container_border_box.width - adjustment.width).max(0.0) / ratio + adjustment.height;
++                    if content_minimum { height.max(rows_height) } else { height }
++                }
++                None => rows_height,
++            };
++            container_border_box.height =
++                updated_auto_height.maybe_clamp(min_size.height, max_size.height).max(padding_border_size.height);
++            container_content_box.height =
++                f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
++            inner_node_size.height = Some(container_content_box.height);
++            items.iter_mut().for_each(|item| {
++                item.grid_area_size_cache = None;
++                item.min_content_contribution_cache.height = None;
++                item.max_content_contribution_cache.height = None;
++                item.minimum_contribution_cache.height = None;
++            });
++        }
 +        // pyro: the cells' baselines at the columns' new widths (`table_baseline`).
 +        if table_baselines && rerun_column_sizing {
 +            table_baseline::resolve_table_cell_baselines(tree, node, &mut items, &rows, &columns, inner_node_size);
@@ -9832,7 +9887,7 @@ index f0109c6e..7b8f4a4a 100644
          // Re-run track sizing algorithm for Block axis
          track_sizing_algorithm(
              tree,
-@@ -630,9 +1029,17 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -630,9 +1084,25 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              &mut rows,
              &mut columns,
              &mut items,
@@ -9846,13 +9901,21 @@ index f0109c6e..7b8f4a4a 100644
          );
 +        // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
 +        rows.iter_mut().for_each(GridTrack::collapse_sized);
++        if table_rows {
++            let mut sizes: Vec<f32> = rows.iter().map(|track| track.base_size).collect();
++            tree.distribute_table_row_group_heights(node, &mut sizes, inner_node_size.height);
++            for (track, size) in rows.iter_mut().zip(sizes) {
++                track.base_size = size;
++                track.growth_limit = track.growth_limit.max(size);
++            }
++        }
 +        if has_subgrid_items {
 +            subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Vertical, &rows, false, &subgrid_parent);
 +        }
      }
  
      if (intrinsic_column_contribution_changed && !has_percentage_column)
-@@ -661,6 +1068,27 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -661,6 +1131,27 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                  f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
          }
      }
@@ -9880,7 +9943,7 @@ index f0109c6e..7b8f4a4a 100644
  
      // If only the container's size has been requested
      if run_mode == RunMode::ComputeSize {
-@@ -693,6 +1121,91 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -693,6 +1184,91 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          false,
      );
  
@@ -9972,7 +10035,7 @@ index f0109c6e..7b8f4a4a 100644
      // 9. Size, Align, and Position Grid Items
  
      #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
-@@ -721,6 +1234,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -721,6 +1297,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      };
  
      // Position in-flow children (stored in items vector)
@@ -9986,7 +10049,7 @@ index f0109c6e..7b8f4a4a 100644
      for (index, item) in items.iter_mut().enumerate() {
          // Tracks are stored in logical order. In RTL the physical offsets are assigned
          // right-to-left, so an item's physical left edge is derived from its logical end
-@@ -739,25 +1259,109 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -739,25 +1322,109 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                  columns[item.column_indexes.end as usize].offset
              },
          };
@@ -10114,7 +10177,7 @@ index f0109c6e..7b8f4a4a 100644
  
          #[cfg(feature = "content_size")]
          {
-@@ -765,6 +1369,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -765,6 +1432,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          }
      }
  
@@ -10139,7 +10202,7 @@ index f0109c6e..7b8f4a4a 100644
      // Position hidden and absolutely positioned children, merging in the candidates bubbled out
      // of in-flow children's subtrees (`items` is sorted by `source_order`, i.e. child index)
      let mut order = items.len() as u32;
-@@ -815,7 +1437,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -815,7 +1500,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              // coinciding with the grid's content edges (grid placement does not apply when the
              // grid is not the containing block).
              // https://www.w3.org/TR/css-grid-1/#static-position
@@ -10149,7 +10212,7 @@ index f0109c6e..7b8f4a4a 100644
                  resolve_static_position_grid_area(
                      &child_style,
                      &name_resolver,
-@@ -841,22 +1464,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -841,22 +1527,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              };
              drop(child_style);
  
@@ -10195,7 +10258,7 @@ index f0109c6e..7b8f4a4a 100644
              });
  
              order += 1;
-@@ -865,23 +1498,36 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -865,23 +1561,36 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
  
      let absolute_position_area = container_border_box - padding_box_inset.sum_axes();
      let absolute_position_offset = Point { x: padding_box_inset.left, y: padding_box_inset.top };
@@ -10242,7 +10305,7 @@ index f0109c6e..7b8f4a4a 100644
              items: items.iter().map(DetailedGridItemsInfo::from_grid_item).collect(),
              areas,
          },
-@@ -897,12 +1543,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -897,12 +1606,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              let client_width =
                  (container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
              let overflow_rect = if is_scroll_container {
@@ -10263,7 +10326,7 @@ index f0109c6e..7b8f4a4a 100644
              } else {
                  item_overflow_rect
                      .union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
-@@ -921,30 +1569,150 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -921,30 +1632,150 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          };
          #[cfg(not(feature = "content_size"))]
          let mut output = LayoutOutput::from_outer_size(container_border_box);
@@ -10420,7 +10483,7 @@ index f0109c6e..7b8f4a4a 100644
      };
  
      // A scroll container's own padding at the end of the content is part of its scrollable
-@@ -954,12 +1722,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -954,12 +1785,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let scrollable_overflow_rect = {
          let client_width = (container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
          let overflow_rect = if is_scroll_container {
@@ -10441,7 +10504,7 @@ index f0109c6e..7b8f4a4a 100644
          } else {
              item_overflow_rect.union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
          };
-@@ -976,13 +1746,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -976,13 +1809,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let mut output = LayoutOutput::from_sizes_and_baselines(
          container_border_box,
          scrollable_overflow_rect,
@@ -10529,7 +10592,7 @@ index f0109c6e..7b8f4a4a 100644
  /// Resolve the static-position rectangle (the grid area determined by the grid-placement
  /// properties) for an out-of-flow child of a positioned grid container.
  ///
-@@ -1298,6 +2141,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
+@@ -1298,6 +2204,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
      /// [`DetailedGridTracksInfo::iter_line_names`] for indices relative to the full grid
      /// (including implicit tracks). Empty if the grid has no named lines.
      pub line_names: GridLineNames<S>,
@@ -10540,7 +10603,7 @@ index f0109c6e..7b8f4a4a 100644
  }
  
  impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
-@@ -1337,6 +2184,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1337,6 +2247,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              collapsed_tracks,
              empty_axis_line,
              line_names,
@@ -10548,7 +10611,7 @@ index f0109c6e..7b8f4a4a 100644
          }
      }
  
-@@ -1380,6 +2228,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1380,6 +2291,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              out.write_char(']')
          }
  
@@ -10565,7 +10628,7 @@ index f0109c6e..7b8f4a4a 100644
          if self.positions.is_empty() {
              return out.write_str("none");
          }
-@@ -1425,6 +2283,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1425,6 +2346,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
  /// This matches the Chrome and Firefox's format as of 2nd Jan 2024.
  #[derive(Debug, Clone, PartialEq)]
  pub struct DetailedGridItemsInfo {
@@ -10574,7 +10637,7 @@ index f0109c6e..7b8f4a4a 100644
      /// row-start with 1-indexed grid line numbers
      pub row_start: u16,
      /// row-end with 1-indexed grid line numbers
-@@ -1447,6 +2307,7 @@ impl DetailedGridItemsInfo {
+@@ -1447,6 +2370,7 @@ impl DetailedGridItemsInfo {
          }
  
          DetailedGridItemsInfo {
@@ -10582,7 +10645,7 @@ index f0109c6e..7b8f4a4a 100644
              row_start: to_one_indexed_grid_line(grid_item.row_indexes.start),
              row_end: to_one_indexed_grid_line(grid_item.row_indexes.end),
              column_start: to_one_indexed_grid_line(grid_item.column_indexes.start),
-@@ -1454,3 +2315,187 @@ impl DetailedGridItemsInfo {
+@@ -1454,3 +2378,187 @@ impl DetailedGridItemsInfo {
          }
      }
  }
@@ -10772,10 +10835,10 @@ index f0109c6e..7b8f4a4a 100644
 +}
 diff --git a/src/compute/grid/subgrid.rs b/src/compute/grid/subgrid.rs
 new file mode 100644
-index 00000000..ca148c33
+index 00000000..348637aa
 --- /dev/null
 +++ b/src/compute/grid/subgrid.rs
-@@ -0,0 +1,1225 @@
+@@ -0,0 +1,1275 @@
 +//! pyro: subgrids (css-grid-2 §9).
 +//!
 +//! A grid item whose `grid-template-columns` or `grid-template-rows` is `subgrid`, and which is no
@@ -11283,7 +11346,7 @@ index 00000000..ca148c33
 +        let item = &mut items[index];
 +        item.excluded = subgrid;
 +        stretch_subgrid_item(item, subgrid);
-+        collect_virtual_items(tree, node, &context, area, subgrid, Rect::ZERO, parent, maps, items, true);
++        collect_virtual_items(tree, node, &context, area, subgrid, Rect::ZERO, parent, maps, items, Size { width: true, height: true });
 +    }
 +}
 +
@@ -11307,8 +11370,9 @@ index 00000000..ca148c33
 +    parent: &SubgridParent<'_, Tree::CustomIdent>,
 +    maps: InBothAbsAxis<AxisMap>,
 +    out: &mut Vec<GridItem>,
-+    // pyro: whether `node` is a child of the sizing grid (not a nested subgrid)
-+    top_level: bool,
++    // pyro: per sizing-grid axis (`width`: horizontal, `height`: vertical), whether items here and in nested
++    // subgrids participate in the sizing grid's baseline alignment
++    allow_baseline: Size<bool>,
 +) {
 +    // An orthogonal subgrid's own axes are the sizing grid's swapped
 +    let orthogonal = maps.horizontal.own != AbsoluteAxis::Horizontal;
@@ -11337,10 +11401,33 @@ index 00000000..ca148c33
 +        AbsoluteAxis::Horizontal => (extra.left, extra.right) = if rtl { (end, start) } else { (start, end) },
 +        AbsoluteAxis::Vertical => (extra.top, extra.bottom) = (start, end),
 +    };
++    // `node`'s own edge/gap extra at `lines` in `node`'s subgridded axes (without outer subgrid `edge_extra`)
++    let own_extra = |lines: &InBothAbsAxis<Line<OriginZeroLine>>| {
++        let mut own = Rect::ZERO;
++        for axis in [AbsoluteAxis::Horizontal, AbsoluteAxis::Vertical] {
++            let own_axis = maps.get(axis).own;
++            let Some(sub) = context.axis(own_axis).filter(|_| sizing.get_abs(axis)) else { continue };
++            let count = sub.track_count as i16;
++            let line = lines.get(own_axis);
++            let (start, end) = if sub.reversed { (count - line.end.0, count - line.start.0) } else { (line.start.0, line.end.0) };
++            let half_gap_difference = (sub.gap - parent.gap.get_abs(axis)) / 2.0;
++            let (mbp_start, mbp_end) = mbp_edges.get_abs(axis);
++            set_extra(
++                &mut own,
++                axis,
++                if start == 0 { mbp_start } else { half_gap_difference },
++                if end == count { mbp_end } else { half_gap_difference },
++            );
++        }
++        own
++    };
 +    for mut item in items {
 +        let local = InBothAbsAxis { horizontal: item.column, vertical: item.row };
 +        item.subgrid_owner = Some(node);
 +        item.owner_lines = Size { width: item.column, height: item.row };
++        item.baseline_owner = Some(node);
++        item.baseline_owner_lines = item.owner_lines;
++        item.baseline_owner_extra = own_extra(&local);
 +        let mut extra = Rect::ZERO;
 +        for axis in [AbsoluteAxis::Horizontal, AbsoluteAxis::Vertical] {
 +            let own = maps.get(axis).own;
@@ -11381,10 +11468,10 @@ index 00000000..ca148c33
 +            // this grid's writing mode already, as its style)
 +            core::mem::swap(&mut item.align_self, &mut item.justify_self);
 +        }
-+        if !top_level || maps.vertical.reversed {
++        if !allow_baseline.height {
 +            item.align_self = no_baseline(item.align_self);
 +        }
-+        if !top_level || maps.horizontal.reversed {
++        if !allow_baseline.width {
 +            item.justify_self = no_baseline(item.justify_self);
 +        }
 +        let mut excluded = Size { width: !sizing.width, height: !sizing.height };
@@ -11403,7 +11490,7 @@ index 00000000..ca148c33
 +            let nested_maps = axis_maps(&tree.get_grid_child_style(item.node));
 +            let mapped_area = InBothAbsAxis { horizontal: item.column, vertical: item.row };
 +            let nested_context = child_context(tree, item.node, nested, mapped_area, &nested_parent, nested_maps);
-+            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, false);
++            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, Size { width: false, height: false });
 +            stretch_subgrid_item(&mut item, nested);
 +            excluded.width |= nested.width;
 +            excluded.height |= nested.height;
@@ -11440,14 +11527,14 @@ index 00000000..ca148c33
 +            }
 +            let mapped_area = InBothAbsAxis { horizontal: item.column, vertical: item.row };
 +            let before = out.len();
-+            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, false);
++            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, allow_baseline);
++            let shift = |lines: Line<OriginZeroLine>, by: OriginZeroLine| Line {
++                start: OriginZeroLine(lines.start.0 + by.0),
++                end: OriginZeroLine(lines.end.0 + by.0),
++            };
 +            // pyro: a nested subgrid in both its axes has no tracks of its own: its items belong to this subgrid's
 +            // tracks, at its lines here (`resolve_standalone_heights`; WPT css-grid `subgrid/standalone-axis-size-013`)
 +            if item.subgrid.width && item.subgrid.height && !relative.horizontal.reversed && !relative.vertical.reversed {
-+                let shift = |lines: Line<OriginZeroLine>, by: OriginZeroLine| Line {
-+                    start: OriginZeroLine(lines.start.0 + by.0),
-+                    end: OriginZeroLine(lines.end.0 + by.0),
-+                };
 +                for virtual_item in &mut out[before..] {
 +                    if virtual_item.subgrid_owner == Some(item.node) {
 +                        virtual_item.subgrid_owner = Some(node);
@@ -11456,6 +11543,32 @@ index 00000000..ca148c33
 +                            height: shift(virtual_item.owner_lines.height, local.vertical.start),
 +                        };
 +                    }
++                }
++            }
++            for virtual_item in &mut out[before..] {
++                if virtual_item.baseline_owner == Some(item.node) {
++                    let map_axis = |axis: AbsoluteAxis| {
++                        if !nested.get_abs(axis) {
++                            return local.get(axis);
++                        }
++                        let s2_own = nested_maps.get(axis).own;
++                        let lines = virtual_item.baseline_owner_lines.get_abs(s2_own);
++                        let (s, e) = if relative.get(axis).reversed {
++                            let count = nested_context.axis(s2_own).map_or(0, |s| s.track_count as i16);
++                            (OriginZeroLine(count - lines.end.0), OriginZeroLine(count - lines.start.0))
++                        } else {
++                            (lines.start, lines.end)
++                        };
++                        shift(Line { start: s, end: e }, local.get(axis).start)
++                    };
++                    let mapped_width = map_axis(AbsoluteAxis::Horizontal);
++                    let mapped_height = map_axis(AbsoluteAxis::Vertical);
++                    virtual_item.baseline_owner = Some(node);
++                    virtual_item.baseline_owner_lines = Size { width: mapped_width, height: mapped_height };
++                    virtual_item.baseline_owner_extra = own_extra(&InBothAbsAxis {
++                        horizontal: mapped_width,
++                        vertical: mapped_height,
++                    });
 +                }
 +            }
 +            stretch_subgrid_item(&mut item, nested);
@@ -11971,7 +12084,7 @@ index 00000000..ca148c33
 +    axis: AbstractAxis,
 +    synthesis: f32,
 +) {
-+    let mut owners: Vec<NodeId> = items.iter().filter_map(|item| item.subgrid_owner).collect();
++    let mut owners: Vec<NodeId> = items.iter().filter_map(|item| item.baseline_owner).collect();
 +    owners.sort_unstable_by_key(|owner| u64::from(*owner));
 +    owners.dedup();
 +    for owner in owners {
@@ -11980,20 +12093,20 @@ index 00000000..ca148c33
 +            AbstractAxis::Inline => AbsoluteAxis::Horizontal,
 +            AbstractAxis::Block => AbsoluteAxis::Vertical,
 +        });
-+        // (Orthogonal or reversed subgrids are not mapped.)
-+        let Some(sub) = context.axis_mut(own_axis).as_mut().filter(|sub| !sub.reversed) else { continue };
++        let Some(sub) = context.axis_mut(own_axis).as_mut() else { continue };
 +        let mut baselines: Vec<[Option<f32>; 2]> = (0..=sub.track_count).map(|_| [None, None]).collect();
-+        for item in items.iter().filter(|item| item.subgrid_owner == Some(owner) && item.participates_in_baseline_alignment_in(axis)) {
-+            let lines = item.owner_lines.get_abs(own_axis);
++        for item in items.iter().filter(|item| item.baseline_owner == Some(owner) && item.participates_in_baseline_alignment_in(axis)) {
++            let lines = item.baseline_owner_lines.get_abs(own_axis);
 +            let is_end = item.baseline_group_is_end(axis);
 +            let Some(distance) = item.baseline_distance else { continue };
-+            let line = if is_end { lines.end.0 } else { lines.start.0 };
++            let is_end_in_owner = if sub.reversed { !is_end } else { is_end };
++            let line = if is_end_in_owner { lines.end.0 } else { lines.start.0 };
 +            let Some(slot) = usize::try_from(line).ok().and_then(|line| baselines.get_mut(line)) else { continue };
-+            let slot = &mut slot[is_end as usize];
++            let slot = &mut slot[is_end_in_owner as usize];
 +            *slot = Some(slot.map_or(distance, |other: f32| other.max(distance)));
 +        }
 +        let baselines = baselines.iter().any(|line| line[0].is_some() || line[1].is_some()).then_some(baselines);
-+        let synthesis = baselines.is_some().then_some(synthesis);
++        let synthesis = baselines.is_some().then_some(if sub.reversed { 1.0 - synthesis } else { synthesis });
 +        if sub.baselines != baselines || sub.baseline_synthesis != synthesis {
 +            sub.baselines = baselines;
 +            sub.baseline_synthesis = synthesis;
@@ -13160,7 +13273,7 @@ index 18063621..23dcebcd 100644
      }
  }
 diff --git a/src/compute/grid/types/grid_item.rs b/src/compute/grid/types/grid_item.rs
-index 6ad11edc..5a5643b9 100644
+index 6ad11edc..59b2dbf0 100644
 --- a/src/compute/grid/types/grid_item.rs
 +++ b/src/compute/grid/types/grid_item.rs
 @@ -4,7 +4,7 @@ use crate::compute::common::sizing_keyword::{resolve_sizing_keyword, SizingKeywo
@@ -13234,7 +13347,7 @@ index 6ad11edc..5a5643b9 100644
  
      /// The item's definite row-start and row-end (same as `row` field, except in a different coordinate system)
      /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
-@@ -98,16 +130,46 @@ pub(in super::super) struct GridItem {
+@@ -98,16 +130,51 @@ pub(in super::super) struct GridItem {
      pub minimum_contribution_cache: Size<Option<f32>>,
      /// Cache for the max-content size
      pub max_content_contribution_cache: Size<Option<f32>>,
@@ -13275,13 +13388,18 @@ index 6ad11edc..5a5643b9 100644
 +    /// pyro: the subgrid a virtual item belongs to, and its lines there (origin-zero)
 +    pub subgrid_owner: Option<NodeId>,
 +    pub owner_lines: Size<Line<OriginZeroLine>>,
++    /// pyro: the direct child subgrid whose baseline group a virtual item belongs to (`record_subgrid_baselines`),
++    /// its lines there, and that subgrid's own `extra_margin` at those lines
++    pub baseline_owner: Option<NodeId>,
++    pub baseline_owner_lines: Size<Line<OriginZeroLine>>,
++    pub baseline_owner_extra: Rect<f32>,
 +    /// pyro: a virtual item's area in an axis where its subgrid has tracks of its own (`excluded`), from
 +    /// the sizes that subgrid's last layout gave them; `None` while unknown (indefinite)
 +    pub standalone_size: Size<Option<f32>>,
  }
  
  impl GridItem {
-@@ -131,6 +193,7 @@ impl GridItem {
+@@ -131,6 +198,7 @@ impl GridItem {
              box_sizing: style.box_sizing(),
              size: style.size(),
              min_size: style.min_size(),
@@ -13289,7 +13407,7 @@ index 6ad11edc..5a5643b9 100644
              max_size: style.max_size(),
              aspect_ratio: style.aspect_ratio(),
              padding: style.padding(),
-@@ -138,8 +201,24 @@ impl GridItem {
+@@ -138,8 +206,24 @@ impl GridItem {
              margin: style.margin(),
              align_self: style.align_self().unwrap_or(parent_align_items),
              justify_self: style.justify_self().unwrap_or(parent_justify_items),
@@ -13314,7 +13432,7 @@ index 6ad11edc..5a5643b9 100644
              row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
              column_indexes: Line { start: 0, end: 0 }, // Properly initialised later
              crosses_flexible_row: false,            // Properly initialised later
-@@ -151,9 +230,18 @@ impl GridItem {
+@@ -151,9 +235,21 @@ impl GridItem {
              max_content_contribution_cache: Size::NONE,
              known_dimensions_cache: None,
              minimum_contribution_cache: Size::NONE,
@@ -13329,11 +13447,14 @@ index 6ad11edc..5a5643b9 100644
 +            extra_margin: Rect::ZERO,
 +            subgrid_owner: None,
 +            owner_lines: Size { width: UNPLACED, height: UNPLACED },
++            baseline_owner: None,
++            baseline_owner_lines: Size { width: UNPLACED, height: UNPLACED },
++            baseline_owner_extra: Rect::ZERO,
 +            standalone_size: Size::NONE,
          }
      }
  
-@@ -172,14 +260,91 @@ impl GridItem {
+@@ -172,14 +268,91 @@ impl GridItem {
          self.size.height.0.uses_percentage() && (self.crosses_intrinsic_row || self.crosses_flexible_row)
      }
  
@@ -13429,7 +13550,7 @@ index 6ad11edc..5a5643b9 100644
      }
  
      /// This item's placement in the specified axis in OriginZero coordinates
-@@ -297,7 +462,7 @@ impl GridItem {
+@@ -297,7 +470,7 @@ impl GridItem {
      /// Retrieve the known_dimensions for the given grid area size from the cache or compute them.
      /// The min-content and max-content contributions of an item are both computed from the same known_dimensions.
      #[inline(always)]
@@ -13438,7 +13559,7 @@ index 6ad11edc..5a5643b9 100644
          &mut self,
          tree: &mut impl LayoutPartialTree,
          grid_area_size: Size<Option<f32>>,
-@@ -312,6 +477,17 @@ impl GridItem {
+@@ -312,6 +485,17 @@ impl GridItem {
          known_dimensions
      }
  
@@ -13456,7 +13577,7 @@ index 6ad11edc..5a5643b9 100644
      /// Whether the given self-alignment stretches the item: `stretch`, or `normal` unless the item is replaced
      #[inline(always)]
      fn is_stretch_aligned(&self, alignment: AlignSelf) -> bool {
-@@ -339,7 +515,8 @@ impl GridItem {
+@@ -339,7 +523,8 @@ impl GridItem {
          // Spec:
          // https://www.w3.org/TR/css-grid-1/#item-margins
          // https://www.w3.org/TR/CSS22/box.html#padding-properties
@@ -13466,7 +13587,7 @@ index 6ad11edc..5a5643b9 100644
          let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
          let padding_border_size = (padding + border).sum_axes();
          let box_sizing_adjustment =
-@@ -349,7 +526,7 @@ impl GridItem {
+@@ -349,7 +534,7 @@ impl GridItem {
              .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
              .maybe_apply_aspect_ratio(aspect_ratio)
              .maybe_add(box_sizing_adjustment);
@@ -13475,7 +13596,7 @@ index 6ad11edc..5a5643b9 100644
              .min_size
              .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
              .maybe_apply_aspect_ratio(aspect_ratio)
-@@ -357,6 +534,13 @@ impl GridItem {
+@@ -357,6 +542,13 @@ impl GridItem {
              // The size of the item is floored by its padding and border
              .or(padding_border_size.map(Some))
              .maybe_max(padding_border_size);
@@ -13489,7 +13610,7 @@ index 6ad11edc..5a5643b9 100644
          let max_size = self
              .max_size
              .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-@@ -479,6 +663,12 @@ impl GridItem {
+@@ -479,6 +671,12 @@ impl GridItem {
                  .sum::<Option<f32>>(),
          );
  
@@ -13502,7 +13623,7 @@ index 6ad11edc..5a5643b9 100644
          size.set(
              axis.other(),
              other_axis_tracks[self.track_range_excluding_lines(axis.other())]
-@@ -526,11 +716,18 @@ impl GridItem {
+@@ -526,11 +724,18 @@ impl GridItem {
          tree: &impl LayoutPartialTree,
      ) -> Size<f32> {
          Rect {
@@ -13525,7 +13646,7 @@ index 6ad11edc..5a5643b9 100644
          }
          .sum_axes()
      }
-@@ -554,7 +751,7 @@ impl GridItem {
+@@ -554,7 +759,7 @@ impl GridItem {
          // Spec:
          // https://www.w3.org/TR/css-grid-1/#grid-item-sizing
          // https://www.w3.org/TR/css-grid-1/#algo-overview
@@ -13534,7 +13655,7 @@ index 6ad11edc..5a5643b9 100644
              self.node,
              known_dimensions,
              grid_area_size,
-@@ -569,7 +766,9 @@ impl GridItem {
+@@ -569,7 +774,9 @@ impl GridItem {
              SizingMode::InherentSize,
              axis.as_abs_naive(),
              Line::FALSE,
@@ -13545,7 +13666,7 @@ index 6ad11edc..5a5643b9 100644
      }
  
      /// Retrieve the item's min content contribution from the cache or compute it using the provided parameters
-@@ -584,6 +783,7 @@ impl GridItem {
+@@ -584,6 +791,7 @@ impl GridItem {
          self.min_content_contribution_cache.get(axis).unwrap_or_else(|| {
              let size = self.min_content_contribution(axis, tree, grid_area_size, available_space);
              self.min_content_contribution_cache.set(axis, Some(size));
@@ -13553,7 +13674,7 @@ index 6ad11edc..5a5643b9 100644
              size
          })
      }
-@@ -605,7 +805,7 @@ impl GridItem {
+@@ -605,7 +813,7 @@ impl GridItem {
          // See the min-content path above. Max-content measurement uses the same containing-block
          // basis so percentage-dependent item geometry is measured from the grid area rather than
          // from the container.
@@ -13562,7 +13683,7 @@ index 6ad11edc..5a5643b9 100644
              self.node,
              known_dimensions,
              grid_area_size,
-@@ -620,7 +820,27 @@ impl GridItem {
+@@ -620,7 +828,27 @@ impl GridItem {
              SizingMode::InherentSize,
              axis.as_abs_naive(),
              Line::FALSE,
@@ -13591,7 +13712,7 @@ index 6ad11edc..5a5643b9 100644
      }
  
      /// Subtract the item's margins (and baseline shim) from the definite axes of the space available
-@@ -637,19 +857,22 @@ impl GridItem {
+@@ -637,19 +865,22 @@ impl GridItem {
          if available_space.width.is_none() && available_space.height.is_none() {
              return available_space;
          }
@@ -13620,7 +13741,7 @@ index 6ad11edc..5a5643b9 100644
          &self,
          grid_area_size: Size<Option<f32>>,
          available_space: Size<AvailableSpace>,
-@@ -689,6 +912,7 @@ impl GridItem {
+@@ -689,6 +920,7 @@ impl GridItem {
          self.max_content_contribution_cache.get(axis).unwrap_or_else(|| {
              let size = self.max_content_contribution(axis, tree, grid_area_size, available_space);
              self.max_content_contribution_cache.set(axis, Some(size));
@@ -13628,7 +13749,7 @@ index 6ad11edc..5a5643b9 100644
              size
          })
      }
-@@ -709,14 +933,20 @@ impl GridItem {
+@@ -709,14 +941,20 @@ impl GridItem {
          grid_area_size: Size<Option<f32>>,
          inner_node_size: Size<Option<f32>>,
      ) -> f32 {
@@ -13653,7 +13774,7 @@ index 6ad11edc..5a5643b9 100644
              .maybe_add(box_sizing_adjustment)
              .get(axis)
              .map(|size| {
-@@ -743,12 +973,21 @@ impl GridItem {
+@@ -743,12 +981,21 @@ impl GridItem {
                  (size.is_sizing_keyword() && !size.is_stretch())
                      .then(|| self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size))
              })
@@ -13675,7 +13796,7 @@ index 6ad11edc..5a5643b9 100644
              })
              .or_else(|| self.overflow.get(axis).maybe_into_automatic_min_size())
              .unwrap_or_else(|| {
-@@ -805,6 +1044,22 @@ impl GridItem {
+@@ -805,6 +1052,22 @@ impl GridItem {
              })
      }
  
@@ -13698,7 +13819,7 @@ index 6ad11edc..5a5643b9 100644
      /// Retrieve the item's minimum contribution from the cache or compute it using the provided parameters
      #[inline(always)]
      pub fn minimum_contribution_cached(
-@@ -818,7 +1073,37 @@ impl GridItem {
+@@ -818,7 +1081,37 @@ impl GridItem {
          self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
              let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size);
              self.minimum_contribution_cache.set(axis, Some(size));
@@ -16669,7 +16790,7 @@ index 983e40d2..c61cca9e 100644
      }
  }
 diff --git a/src/tree/traits.rs b/src/tree/traits.rs
-index 7d4adf22..73d01fc3 100644
+index 7d4adf22..b2bd10a2 100644
 --- a/src/tree/traits.rs
 +++ b/src/tree/traits.rs
 @@ -188,6 +188,55 @@ pub trait LayoutPartialTree: TraversePartialTree {
@@ -16897,7 +17018,7 @@ index 7d4adf22..73d01fc3 100644
      /// Get the container's styles
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_>;
  
-@@ -344,6 +515,76 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -344,6 +515,80 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_>;
  
@@ -16907,6 +17028,10 @@ index 7d4adf22..73d01fc3 100644
 +    fn grid_rows_are_table_rows(&self, _node_id: NodeId) -> bool {
 +        false
 +    }
++
++    /// pyro: after a table's rows have been sized from their cells, distribute each row group's
++    /// specified height (and resolve percentage row heights against it) across its row track base sizes.
++    fn distribute_table_row_group_heights(&self, _node_id: NodeId, _row_sizes: &mut [f32], _inner_height: Option<f32>) {}
 +
 +    /// pyro: a table's grid as its last full layout left it (see `TableGridState`), and the
 +    /// items that changed since, for `compute_grid_layout` to lay out again only the rows those are in.
@@ -16974,7 +17099,7 @@ index 7d4adf22..73d01fc3 100644
      /// Set the node's detailed grid information
      ///
      /// Implementing this method is optional. Doing so allows you to access details about the the grid such as
-@@ -351,6 +592,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -351,6 +596,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: DetailedGridInfo<Self::CustomIdent>) {
          debug_log!("LayoutGridContainer::set_detailed_grid_info called");
      }
@@ -16997,7 +17122,7 @@ index 7d4adf22..73d01fc3 100644
  }
  
  #[cfg(feature = "block_layout")]
-@@ -373,6 +630,218 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
+@@ -373,6 +634,218 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_>;
  
@@ -17216,7 +17341,7 @@ index 7d4adf22..73d01fc3 100644
      /// Compute the specified node's size or full layout given the specified constraints
      #[cfg(feature = "block_layout")]
      fn compute_block_child_layout(
-@@ -403,6 +872,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -403,6 +876,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          sizing_mode: SizingMode,
          axis: AbsoluteAxis,
          vertical_margins_are_collapsible: Line<bool>,
@@ -17249,7 +17374,7 @@ index 7d4adf22..73d01fc3 100644
      ) -> f32 {
          self.compute_child_layout(
              node_id,
-@@ -415,6 +910,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -415,6 +914,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: axis.into(),
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -17257,7 +17382,7 @@ index 7d4adf22..73d01fc3 100644
              },
          )
          .size
-@@ -444,6 +940,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -444,6 +944,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -17265,7 +17390,7 @@ index 7d4adf22..73d01fc3 100644
              },
          )
          .size
-@@ -459,6 +956,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -459,6 +960,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          available_space: Size<AvailableSpace>,
          sizing_mode: SizingMode,
          vertical_margins_are_collapsible: Line<bool>,
@@ -17296,7 +17421,7 @@ index 7d4adf22..73d01fc3 100644
      ) -> LayoutOutput {
          self.compute_child_layout(
              node_id,
-@@ -471,6 +992,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -471,6 +996,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::PerformLayout,
                  vertical_margins_are_collapsible,

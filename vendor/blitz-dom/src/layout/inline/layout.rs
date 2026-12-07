@@ -3749,13 +3749,13 @@ impl LayoutPassState<'_> {
                     // `flex-align-baseline-001..003`, text lines of 16, 20 and 30px). A line holding
                     // an inline-block is positioned by the box's own half height and keeps the half
                     // pixel (`flex-align-baseline-flex-002`, `-flex-004`, `-overflow-002`).
-                    let ascent = ((m.baseline - m.content_block_min_coord) / scale).round();
-                    let descent = ((m.content_block_max_coord - m.baseline) / scale).round();
+                    let ascent = (m.baseline_content_over / scale).round();
+                    let descent = (m.baseline_content_under / scale).round();
                     let half = (ascent + descent) / 2.0;
                     let atomic = line
                         .items()
                         .any(|item| matches!(item, parley::layout::PositionedLayoutItem::InlineBox(_)));
-                    let central = m.content_block_min_coord / scale + if atomic || inline_level { half } else { half.ceil() };
+                    let central = (m.baseline - m.baseline_content_over) / scale + if atomic || inline_level { half } else { half.ceil() };
                     let central = if wm.intersects(stylo_taffy::WritingMode::LINE_INVERTED) {
                         (m.block_min_coord + m.block_max_coord) / scale - central
                     } else {

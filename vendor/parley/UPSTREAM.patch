@@ -2951,7 +2951,7 @@ index 4b0cf9a..8a28b86 100644
      /// given byte `index` in the source text.
      pub(crate) fn line_for_byte_index(&self, index: usize) -> Option<(usize, Line<'_, B>)> {
 diff --git a/src/layout/line.rs b/src/layout/line.rs
-index 1569071..6fa8489 100644
+index 1569071..bade0d5 100644
 --- a/src/layout/line.rs
 +++ b/src/layout/line.rs
 @@ -22,11 +22,31 @@ pub struct Line<'a, B: Brush> {
@@ -3181,10 +3181,15 @@ index 1569071..6fa8489 100644
      /// The minimum block-axis coordinate of the line's content.
      ///
      /// This covers, roughly, the line's glyphs and inline boxes. This does not take into account
-@@ -231,6 +322,24 @@ pub struct LineMetrics {
+@@ -231,6 +322,29 @@ pub struct LineMetrics {
      ///
      /// For horizontal text, this would be the bottom of the line's content.
      pub content_block_max_coord: f32,
++
++    /// pyro: baseline-aligned root subtree content extents (`over` and `under` relative to `baseline`),
++    /// excluding `vertical-align: top | bottom` subtrees.
++    pub baseline_content_over: f32,
++    pub baseline_content_under: f32,
 +
 +    /// pyro: the line is an invisible line box (CSS Inline 3 § 4.1): it holds no text and no
 +    /// box with content, only empty inline boxes, so it has no height and they have none.
@@ -3206,7 +3211,7 @@ index 1569071..6fa8489 100644
  }
  
  impl LineMetrics {
-@@ -266,6 +375,7 @@ pub enum PositionedLayoutItem<'a, B: Brush> {
+@@ -266,6 +380,7 @@ pub enum PositionedLayoutItem<'a, B: Brush> {
  /// The computed position of an inline box within a layout
  #[derive(Debug, Clone)]
  pub struct PositionedInlineBox {
@@ -3214,7 +3219,7 @@ index 1569071..6fa8489 100644
      pub x: f32,
      pub y: f32,
      pub width: f32,
-@@ -277,12 +387,35 @@ pub struct PositionedInlineBox {
+@@ -277,12 +392,35 @@ pub struct PositionedInlineBox {
      pub baseline: Option<f32>,
      pub id: u64,
      pub kind: InlineBoxKind,
@@ -3250,7 +3255,7 @@ index 1569071..6fa8489 100644
      style_index: u16,
      /// The glyph run's shaped clusters, indexing into the shaped run this [`Run`] belongs to.
      ///
-@@ -291,6 +424,7 @@ pub struct GlyphRun<'a, B: Brush> {
+@@ -291,6 +429,7 @@ pub struct GlyphRun<'a, B: Brush> {
      offset: f32,
      baseline: f32,
      advance: f32,
@@ -3258,7 +3263,7 @@ index 1569071..6fa8489 100644
  }
  
  impl<'a, B: Brush> GlyphRun<'a, B> {
-@@ -299,11 +433,59 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -299,11 +438,59 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
          &self.run
      }
  
@@ -3319,7 +3324,7 @@ index 1569071..6fa8489 100644
      }
  
      /// Returns the associated style index.
-@@ -313,11 +495,89 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -313,11 +500,89 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
          self.style_index
      }
  
@@ -3409,7 +3414,7 @@ index 1569071..6fa8489 100644
      /// Returns the offset to the first glyph along the baseline.
      pub fn offset(&self) -> f32 {
          self.offset
-@@ -328,9 +588,28 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -328,9 +593,28 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
          self.advance
      }
  
@@ -3439,7 +3444,7 @@ index 1569071..6fa8489 100644
      }
  
      /// Returns an iterator over the fully positioned glyphs in the run.
-@@ -356,13 +635,17 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
+@@ -356,13 +640,17 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
  struct AtomIter<'a> {
      atoms: Atoms<'a>,
      spacing: EffectiveSpacing,
@@ -3458,7 +3463,7 @@ index 1569071..6fa8489 100644
          let slice = run.line_slice();
          let is_rtl = run.is_rtl();
          Self {
-@@ -372,7 +655,9 @@ impl<'a> AtomIter<'a> {
+@@ -372,7 +660,9 @@ impl<'a> AtomIter<'a> {
                  slice.atoms_start()
              },
              spacing: run.line_spacing(),
@@ -3468,7 +3473,7 @@ index 1569071..6fa8489 100644
              peeked: None,
          }
      }
-@@ -404,10 +689,24 @@ impl<'a> AtomIter<'a> {
+@@ -404,10 +694,24 @@ impl<'a> AtomIter<'a> {
              .iter()
              .map(|cluster| usize::from(cluster.glyph_len()))
              .sum();
@@ -3494,7 +3499,7 @@ index 1569071..6fa8489 100644
          (glyph_count, advance)
      }
  }
-@@ -419,6 +718,7 @@ struct GlyphRunIter<'a, B: Brush> {
+@@ -419,6 +723,7 @@ struct GlyphRunIter<'a, B: Brush> {
      /// Iterator over the visual atoms of the run at `item_index`, positioned at the first atom
      /// not yet yielded as part of a glyph run. `None` before entering a run.
      atoms: Option<AtomIter<'a>>,
@@ -3502,7 +3507,7 @@ index 1569071..6fa8489 100644
      offset: f32,
  }
  
-@@ -426,6 +726,9 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -426,6 +731,9 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
      type Item = PositionedLayoutItem<'a, B>;
  
      fn next(&mut self) -> Option<Self::Item> {
@@ -3512,7 +3517,7 @@ index 1569071..6fa8489 100644
          loop {
              let item = self.line.item(self.item_index)?;
              match item {
-@@ -433,30 +736,47 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -433,30 +741,47 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                      let x = self.offset
                          + self.line.data.metrics.inline_min_coord
                          + self.line.data.metrics.offset;
@@ -3567,7 +3572,7 @@ index 1569071..6fa8489 100644
  
                      // Styles are uniform within an atom, so glyph runs always end on atom
                      // boundaries and the iterator only needs to resume at atom granularity.
-@@ -467,6 +787,73 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -467,6 +792,73 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                      let mut glyph_run: Option<(u16, Range<u32>)> = None;
                      while let Some(atom) = atoms.peek() {
                          let (atom_glyph_count, atom_advance) = atoms.measure(&atom);
@@ -3641,7 +3646,7 @@ index 1569071..6fa8489 100644
                          if atom_glyph_count != 0 {
                              let atom_style_index = atom.characters()[0].style_index;
                              let atom_clusters = atom.shaped_clusters_range();
-@@ -498,8 +885,11 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -498,8 +890,11 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                          );
                          let offset = self.offset;
                          self.offset += advance;
@@ -3653,7 +3658,7 @@ index 1569071..6fa8489 100644
                              style_index,
                              shaped_clusters,
                              offset: offset
-@@ -507,10 +897,12 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+@@ -507,10 +902,12 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                                  + self.line.data.metrics.offset,
                              baseline: self.line.style_baseline(style_index),
                              advance,
@@ -3667,7 +3672,7 @@ index 1569071..6fa8489 100644
                  }
              }
 diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
-index 3c3798c..9a5f77d 100644
+index 3c3798c..1e40bdc 100644
 --- a/src/layout/line_break.rs
 +++ b/src/layout/line_break.rs
 @@ -10,7 +10,9 @@ use alloc::vec::Vec;
@@ -3927,26 +3932,36 @@ index 3c3798c..9a5f77d 100644
          // Consecutive atoms almost always come from the same run and style, whose boxes are then
          // already on the line, so we can exit early. In case the run has atoms with mixed styles,
          // new boxes may still be added.
-@@ -429,7 +560,17 @@ impl LineBoxMetrics {
+@@ -429,7 +560,27 @@ impl LineBoxMetrics {
          subtrees: &mut SubtreeHistory,
      ) {
          self.last_text = (item_idx, style_index);
 -        if contributed.last() != Some(&style_index) {
 +        if data.line_height_quirk {
 +            // pyro: under the line height quirk text adds only the box of its own style: an
-+            // inline box without text of its own adds nothing (Quirks Mode §3.3, as in Blink).
-+            if !contributed.contains(&style_index) {
-+                contributed.push(style_index);
-+                if let Some(metrics) = data.style_metrics.get(usize::from(style_index)) {
-+                    let span_box = BoxMetrics::span(metrics);
-+                    self.add_box(metrics.aligned_subtree_root, metrics.baseline_offset, span_box, subtrees);
++            // inline box without text of its own adds nothing (Quirks Mode §3.3, as in Blink),
++            // except `display: contents` generates no box so its direct text activates its
++            // enclosing box's strut too.
++            let mut cur = Some(style_index);
++            while let Some(idx) = cur {
++                if !contributed.contains(&idx) {
++                    contributed.push(idx);
++                    if let Some(metrics) = data.style_metrics.get(usize::from(idx)) {
++                        let span_box = BoxMetrics::span(metrics);
++                        self.add_box(metrics.aligned_subtree_root, metrics.baseline_offset, span_box, subtrees);
++                    }
 +                }
++                cur = data
++                    .style_metrics
++                    .get(usize::from(idx))
++                    .filter(|m| m.is_contents && m.parent < idx)
++                    .map(|m| m.parent);
 +            }
 +        } else if contributed.last() != Some(&style_index) {
              self.add_style(style_index, &data.style_metrics, contributed, subtrees);
          }
          if data.runs[run_idx].has_mixed_style_atoms {
-@@ -449,7 +590,7 @@ impl LineBoxMetrics {
+@@ -449,7 +600,7 @@ impl LineBoxMetrics {
          let shaped_run = &data.shaped_text.runs()[run_idx];
          let Some(run_box) = data.runs[run_idx]
              .run_box
@@ -3955,7 +3970,7 @@ index 3c3798c..9a5f77d 100644
          else {
              return;
          };
-@@ -469,6 +610,7 @@ impl LineBoxMetrics {
+@@ -469,6 +620,7 @@ impl LineBoxMetrics {
          baseline_offset: f32,
          ascent: f32,
          descent: f32,
@@ -3963,7 +3978,7 @@ index 3c3798c..9a5f77d 100644
          subtrees: &mut SubtreeHistory,
      ) {
          // Inline box extents are exact box sizes supplied by the caller, not font metrics;
-@@ -478,27 +620,39 @@ impl LineBoxMetrics {
+@@ -478,27 +630,39 @@ impl LineBoxMetrics {
          if (ascent != 0. || descent != 0.) && ascent.is_finite() && descent.is_finite() {
              self.has_content = true;
          }
@@ -4009,7 +4024,7 @@ index 3c3798c..9a5f77d 100644
      }
  }
  
-@@ -552,6 +706,8 @@ pub struct LineBreakData {
+@@ -552,6 +716,8 @@ pub struct LineBreakData {
      pub line_y_start: f64,
      /// The position of the bottom of the line
      pub line_y_end: f64,
@@ -4018,7 +4033,7 @@ index 3c3798c..9a5f77d 100644
  }
  
  #[derive(Clone, Debug)]
-@@ -607,6 +763,11 @@ pub struct BreakerState {
+@@ -607,6 +773,11 @@ pub struct BreakerState {
      /// The y coordinate of the top/start of the current line
      /// Use of f64 here is important. f32 causes test failures due to accumulated error
      line_y: f64,
@@ -4030,7 +4045,7 @@ index 3c3798c..9a5f77d 100644
  
      /// The max advance of the entire layout.
      layout_max_advance: f32,
-@@ -614,6 +775,12 @@ pub struct BreakerState {
+@@ -614,6 +785,12 @@ pub struct BreakerState {
      line_max_advance: f32,
      /// The max height available to the current line.
      line_max_height: f32,
@@ -4043,7 +4058,7 @@ index 3c3798c..9a5f77d 100644
  
      /// The state of the current line
      line: LineState,
-@@ -630,6 +797,14 @@ pub struct BreakerState {
+@@ -630,6 +807,14 @@ pub struct BreakerState {
      prev_boundary: Option<PrevBoundaryState>,
      /// Saved breaker state for the last emergency line-breaking opportunity
      emergency_boundary: Option<PrevBoundaryState>,
@@ -4058,7 +4073,7 @@ index 3c3798c..9a5f77d 100644
  }
  
  impl Default for BreakerState {
-@@ -642,14 +817,20 @@ impl Default for BreakerState {
+@@ -642,14 +827,20 @@ impl Default for BreakerState {
              cluster_idx: 0,
              line_x: 0.0,
              line_y: 0.0,
@@ -4079,7 +4094,7 @@ index 3c3798c..9a5f77d 100644
          }
      }
  }
-@@ -674,16 +855,104 @@ impl BreakerState {
+@@ -674,16 +865,104 @@ impl BreakerState {
          self.line.clusters.end = atom.shaped_clusters_range().end;
          self.cluster_idx = atom.shaped_clusters_range().end;
          self.line.x = next_x;
@@ -4194,7 +4209,7 @@ index 3c3798c..9a5f77d 100644
          self.update_max_height_exceeded();
      }
  
-@@ -698,7 +967,7 @@ impl BreakerState {
+@@ -698,7 +977,7 @@ impl BreakerState {
          self.line.x = next_x;
          self.line
              .box_metrics
@@ -4203,7 +4218,7 @@ index 3c3798c..9a5f77d 100644
          self.update_max_height_exceeded();
      }
  
-@@ -711,13 +980,21 @@ impl BreakerState {
+@@ -711,13 +990,21 @@ impl BreakerState {
          placement: InlineBoxPlacement,
          quantize: bool,
      ) {
@@ -4225,7 +4240,7 @@ index 3c3798c..9a5f77d 100644
                  quantize,
              );
          } else {
-@@ -726,6 +1003,7 @@ impl BreakerState {
+@@ -726,6 +1013,7 @@ impl BreakerState {
                  placement.baseline_offset,
                  placement.ascent,
                  placement.descent,
@@ -4233,7 +4248,7 @@ index 3c3798c..9a5f77d 100644
                  &mut self.subtrees,
              );
          }
-@@ -758,6 +1036,35 @@ impl BreakerState {
+@@ -758,6 +1046,35 @@ impl BreakerState {
          });
      }
  
@@ -4269,7 +4284,7 @@ index 3c3798c..9a5f77d 100644
      /// Revert boundary state to prev state
      fn reset_to(&mut self, prev_state: PrevBoundaryState) {
          self.item_idx = prev_state.item_idx;
-@@ -768,6 +1075,35 @@ impl BreakerState {
+@@ -768,6 +1085,35 @@ impl BreakerState {
          self.subtrees.restore(prev_state.subtrees_len);
      }
  
@@ -4305,7 +4320,7 @@ index 3c3798c..9a5f77d 100644
      #[inline(always)]
      fn update_max_height_exceeded(&mut self) {
          self.line.max_height_exceeded = self.line_max_height != f32::MAX
-@@ -796,6 +1132,20 @@ impl BreakerState {
+@@ -796,6 +1142,20 @@ impl BreakerState {
          self.line_max_advance = advance;
      }
  
@@ -4326,7 +4341,7 @@ index 3c3798c..9a5f77d 100644
      /// Get the max-height of the current line
      #[inline(always)]
      pub fn line_max_height(&self) -> f32 {
-@@ -829,6 +1179,21 @@ impl BreakerState {
+@@ -829,6 +1189,21 @@ impl BreakerState {
      pub fn set_line_y(&mut self, y: f64) {
          self.line_y = y;
      }
@@ -4348,7 +4363,7 @@ index 3c3798c..9a5f77d 100644
  }
  
  /// Line breaking support for a paragraph.
-@@ -838,28 +1203,136 @@ pub struct BreakLines<'a, B: Brush> {
+@@ -838,28 +1213,136 @@ pub struct BreakLines<'a, B: Brush> {
      state: BreakerState,
      prev_state: Option<BreakerState>,
      done: bool,
@@ -4488,7 +4503,7 @@ index 3c3798c..9a5f77d 100644
      /// Reset the per-line running state in preparation for building a new line.
      ///
      /// The line starts out containing the root span box (the "strut", CSS 2 §10.8).
-@@ -868,15 +1341,109 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -868,15 +1351,109 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          state.line.reset();
          state.contributed.clear();
          state.subtrees.clear();
@@ -4604,7 +4619,7 @@ index 3c3798c..9a5f77d 100644
      /// Add the layout's inline box `index` to the current line. Out-of-flow boxes contribute
      /// nothing to the line's metrics.
      fn append_layout_inline_box(&mut self, index: usize, next_x: f32) {
-@@ -889,8 +1456,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -889,8 +1466,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                  layout_box.parent_style_index,
                  &self.layout.data.style_metrics,
                  quantize,
@@ -4618,7 +4633,7 @@ index 3c3798c..9a5f77d 100644
              self.state
                  .append_aligned_inline_box_to_line(next_x, inline_box, placement, quantize);
          } else {
-@@ -899,6 +1471,163 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -899,6 +1481,163 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          }
      }
  
@@ -4782,7 +4797,7 @@ index 3c3798c..9a5f77d 100644
      /// Reset state when a line has been committed
      fn start_new_line(
          &mut self,
-@@ -906,6 +1635,122 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -906,6 +1645,122 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          max_advance: f32,
          line_indent: f32,
      ) -> Option<YieldData> {
@@ -4905,7 +4920,7 @@ index 3c3798c..9a5f77d 100644
          commit_line(
              self.layout,
              &mut self.lines,
-@@ -914,6 +1759,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -914,6 +1769,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
              reason,
              line_indent,
          );
@@ -4914,7 +4929,7 @@ index 3c3798c..9a5f77d 100644
  
          // A line containing only empty inline boxes (and no text) is an invisible line box with
          // zero height; the strut only applies once the line has content. The trailing empty line
-@@ -925,17 +1772,20 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -925,17 +1782,20 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          } else {
              self.state.line.box_metrics.line_height()
          };
@@ -4937,7 +4952,7 @@ index 3c3798c..9a5f77d 100644
          self.reset_line();
  
          self.state.line_y += line_height as f64;
-@@ -952,6 +1802,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -952,6 +1812,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
              metrics: self.lines.lines.last().unwrap().metrics,
              line_y_start,
              line_y_end: self.state.line_y,
@@ -4945,7 +4960,7 @@ index 3c3798c..9a5f77d 100644
          }
      }
  
-@@ -987,6 +1838,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -987,6 +1848,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
      // than blink, for reasons which haven't been fully understood.
      #[doc(hidden)]
      pub fn set_prior_line_width(&mut self, advance: f32) {
@@ -4953,7 +4968,7 @@ index 3c3798c..9a5f77d 100644
          if let Some(line) = self.lines.lines.last_mut() {
              line.metrics.inline_max_coord = line.metrics.inline_min_coord + advance;
          }
-@@ -994,7 +1846,21 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -994,7 +1856,21 @@ impl<'a, B: Brush> BreakLines<'a, B> {
  
      /// Reverts the to an externally saved state.
      pub fn revert_to(&mut self, state: BreakerState) {
@@ -4975,7 +4990,7 @@ index 3c3798c..9a5f77d 100644
          self.lines.truncate(self.state.lines);
          self.lines.line_items.truncate(self.state.items);
          self.done = false;
-@@ -1026,6 +1892,18 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1026,6 +1902,18 @@ impl<'a, B: Brush> BreakLines<'a, B> {
      /// Computes the next line in the paragraph. Returns the advance and size
      /// (width and height for horizontal layouts) of the line.
      pub fn break_next(&mut self) -> Option<YieldData> {
@@ -4994,7 +5009,7 @@ index 3c3798c..9a5f77d 100644
          assert!(
              self.state.layout_max_advance == f32::INFINITY
                  || self.state.line_max_advance - self.state.layout_max_advance < 1.0
-@@ -1035,6 +1913,27 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1035,6 +1923,27 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          if self.done {
              return None;
          }
@@ -5022,7 +5037,7 @@ index 3c3798c..9a5f77d 100644
          match &mut self.prev_state {
              Some(prev_state) => prev_state.clone_from(&self.state),
              None => self.prev_state = Some(self.state.clone()),
-@@ -1052,15 +1951,25 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1052,15 +1961,25 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          let line_indent = self.resolve_indent();
  
          let max_advance = max_advance - line_indent;
@@ -5048,7 +5063,7 @@ index 3c3798c..9a5f77d 100644
  
                      // In-flow boxes are aligned relative to their containing style's span box
                      // (see `append_aligned_inline_box_to_line`). Out-of-flow boxes are not in-flow
-@@ -1070,7 +1979,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1070,7 +1989,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                      let (width_contribution, height_contribution) = match inline_box.kind {
                          InlineBoxKind::InFlow => (inline_box.width, inline_box.height),
                          InlineBoxKind::OutOfFlow => {
@@ -5066,7 +5081,7 @@ index 3c3798c..9a5f77d 100644
                              continue;
                          }
                          // If the box is a `CustomOutOfFlow` box then we yield control flow back to the caller.
-@@ -1082,36 +2000,164 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1082,36 +2010,164 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                  advance: self.state.line.x,
                              }));
                          }
@@ -5186,7 +5201,7 @@ index 3c3798c..9a5f77d 100644
 +                            self.state.mark_line_break_opportunity_at_depth(
 +                                self.layout.data.styles[usize::from(box_style)].wrap_avoid_depth,
 +                            );
-+                        }
+                         }
 +                    } else if (glue || glued_before) && self.state.line.x != 0.0 && self.state.line.has_inline_content {
 +                        if let Some(prev) = self.state.prev_boundary.take() {
 +                            self.state.reset_to(prev);
@@ -5227,7 +5242,7 @@ index 3c3798c..9a5f77d 100644
 +                                max_advance,
 +                                line_indent,
 +                            );
-                         }
++                        }
 +                        self.append_layout_inline_box(item.index, next_x);
 +                        self.state.mark_line_break_opportunity();
                      } else {
@@ -5243,7 +5258,7 @@ index 3c3798c..9a5f77d 100644
                      }
                  }
                  LayoutItemKind::TextRun => {
-@@ -1123,9 +2169,17 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1123,9 +2179,17 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                      let spacing = EffectiveSpacing::new(run.data.spacing, Justification::NONE);
  
                      let line_height = run.data.line_height;
@@ -5261,7 +5276,7 @@ index 3c3798c..9a5f77d 100644
                          // Retrieve metadata about the atom
                          let first_character = &atom.characters()[0];
                          let whitespace = first_character.whitespace;
-@@ -1161,34 +2215,141 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1161,34 +2225,141 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                  max_advance,
                                  line_indent,
                              );
@@ -5410,7 +5425,7 @@ index 3c3798c..9a5f77d 100644
                              if max_height_exceeded {
                                  return self.max_height_break_data(line_height);
                              }
-@@ -1216,7 +2377,33 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1216,7 +2387,33 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                  spacing,
                                  item.bidi_level.is_rtl(),
                              );
@@ -5445,7 +5460,7 @@ index 3c3798c..9a5f77d 100644
                                  if max_height_exceeded {
                                      return self.max_height_break_data(line_height);
                                  }
-@@ -1228,6 +2415,45 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1228,6 +2425,45 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                      is_separator,
                                  );
                              }
@@ -5491,7 +5506,7 @@ index 3c3798c..9a5f77d 100644
                              // Case: we have previously encountered a REGULAR line-breaking opportunity in the current line
                              //
                              // We "take" the line-breaking opportunity by starting a new line and resetting our
-@@ -1244,6 +2470,27 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1244,6 +2480,27 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                              //
                              // We "take" the line-breaking opportunity by starting a new line and resetting our
                              // item/run/cluster iteration state back to how it was when the line-breaking opportunity was encountered
@@ -5519,7 +5534,7 @@ index 3c3798c..9a5f77d 100644
                              else if let Some(prev_emergency) =
                                  self.state.emergency_boundary.take()
                              {
-@@ -1273,6 +2520,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1273,6 +2530,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                  );
                              }
                          }
@@ -5530,7 +5545,7 @@ index 3c3798c..9a5f77d 100644
                      }
                      self.state.run_idx += 1;
                      self.state.item_idx += 1;
-@@ -1283,6 +2534,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1283,6 +2544,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          if self.state.line.items.end == 0 {
              self.state.line.items.end = 1;
          }
@@ -5540,7 +5555,7 @@ index 3c3798c..9a5f77d 100644
          self.done = true;
          self.start_new_line(BreakReason::None, max_advance, line_indent)
      }
-@@ -1300,6 +2554,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1300,6 +2564,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
      /// ligature or a multi-character grapheme), the whole atom is placed on the line before
      /// breaking.
      pub fn break_next_with_length(&mut self, max_chars: u32) -> Option<()> {
@@ -5549,7 +5564,7 @@ index 3c3798c..9a5f77d 100644
          if self.done {
              return None;
          }
-@@ -1318,7 +2574,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1318,7 +2584,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                      let inline_box = &self.layout.data.inline_boxes[item.index].inline_box;
  
                      if inline_box.kind != InlineBoxKind::InFlow {
@@ -5564,7 +5579,7 @@ index 3c3798c..9a5f77d 100644
                          continue;
                      }
  
-@@ -1469,12 +2731,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1469,12 +2741,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
      }
  
      fn finish_line(&mut self, line_idx: usize, line_height: f32, invisible: bool) -> f32 {
@@ -5581,7 +5596,7 @@ index 3c3798c..9a5f77d 100644
  
          if line.item_range.is_empty() {
              line.text_range = self.layout.data.text_len..self.layout.data.text_len;
-@@ -1521,6 +2787,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1521,6 +2797,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                      bidi_level: BidiLevel::new(0),
                      shaped_cluster_range: cluster..cluster,
                      text_range: text..text,
@@ -5590,8 +5605,12 @@ index 3c3798c..9a5f77d 100644
                  });
                  line.item_range = run_index..run_index + 1;
              }
-@@ -1543,8 +2811,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1541,10 +2819,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                 box_metrics.root.content_box.or_zero(),
+             )
          };
++        line.metrics.baseline_content_over = content_box_extents.over;
++        line.metrics.baseline_content_under = content_box_extents.under;
  
          let subtrees = self.state.subtrees.current();
 -        let mut top_height = box_metrics.line_relative_top_height;
@@ -5605,7 +5624,7 @@ index 3c3798c..9a5f77d 100644
          for subtree in &subtrees {
              let height = subtree.line_box.height();
              match self.layout.data.styles[usize::from(subtree.root)]
-@@ -1599,6 +2871,52 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1599,6 +2883,52 @@ impl<'a, B: Brush> BreakLines<'a, B> {
              );
          }
  
@@ -5658,7 +5677,7 @@ index 3c3798c..9a5f77d 100644
          let top = if quantize {
              self.state.line_y.round() as f32
          } else {
-@@ -1617,6 +2935,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1617,6 +2947,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          } else {
              line.metrics.baseline + line_box_extents.under
          };
@@ -5668,7 +5687,7 @@ index 3c3798c..9a5f77d 100644
          line.metrics.content_block_min_coord = line.metrics.baseline - content_box_extents.over;
          line.metrics.content_block_max_coord = line.metrics.baseline + content_box_extents.under;
  
-@@ -1628,6 +2949,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1628,6 +2961,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
  
  impl<B: Brush> Drop for BreakLines<'_, B> {
      fn drop(&mut self) {
@@ -5679,7 +5698,7 @@ index 3c3798c..9a5f77d 100644
          // Compute the overall width and height of the entire layout
          // The "width" excludes hanging whitespace. The "full_width" includes it.
          let mut layout_width = 0_f32;
-@@ -1639,6 +2964,8 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
+@@ -1639,6 +2976,8 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
              layout_full_width = layout_full_width.max(line_max);
              layout_width = layout_width.max(line_max - line.metrics.hanging_advance);
              height += line.metrics.line_height as f64;
@@ -5688,7 +5707,7 @@ index 3c3798c..9a5f77d 100644
          }
  
          // If laying out with infinite width constraint, then set all lines' "max_width"
-@@ -1703,6 +3030,18 @@ fn commit_line<B: Brush>(
+@@ -1703,6 +3042,18 @@ fn commit_line<B: Brush>(
      // Mark line as needing bidi re-ordering if it contains any runs with non-zero bidi level
      // (zero is the default level, so this is equivalent to marking lines that have multiple levels)
      let mut needs_reorder = false;
@@ -5707,7 +5726,7 @@ index 3c3798c..9a5f77d 100644
      for (i, item) in items_to_commit.iter().enumerate() {
          match item.kind {
              LayoutItemKind::InlineBox => {
-@@ -1714,7 +3053,12 @@ fn commit_line<B: Brush>(
+@@ -1714,7 +3065,12 @@ fn commit_line<B: Brush>(
                      // These properties are ignored for inline boxes. So we just put a dummy value.
                      shaped_cluster_range: 0..0,
                      text_range: 0..0,
@@ -5720,7 +5739,7 @@ index 3c3798c..9a5f77d 100644
  
                  last_item_kind = item.kind;
              }
-@@ -1763,16 +3107,79 @@ fn commit_line<B: Brush>(
+@@ -1763,16 +3119,79 @@ fn commit_line<B: Brush>(
                  text_end = text_end.max(item_text_range.end);
                  needs_reorder |= shaped_run.bidi_level != BidiLevel::new(0);
  
@@ -5807,7 +5826,7 @@ index 3c3798c..9a5f77d 100644
      // let end_run_idx = lines.line_items.last().map(|item| item.index).unwrap_or(0);
      let end_item_idx = lines.line_items.len();
  
-@@ -1789,21 +3196,83 @@ fn commit_line<B: Brush>(
+@@ -1789,21 +3208,83 @@ fn commit_line<B: Brush>(
          BreakReason::Regular | BreakReason::Emergency => f32::INFINITY,
          BreakReason::Explicit | BreakReason::None => state.x - max_advance,
      };
@@ -5893,7 +5912,7 @@ index 3c3798c..9a5f77d 100644
      lines.lines.push(LineData {
          item_range: start_item_idx..end_item_idx,
          text_range: text_start..text_end,
-@@ -1812,15 +3281,20 @@ fn commit_line<B: Brush>(
+@@ -1812,15 +3293,20 @@ fn commit_line<B: Brush>(
          num_justification_opportunities,
          justification: Justification {
              justification_end_cluster,
@@ -5916,7 +5935,7 @@ index 3c3798c..9a5f77d 100644
      });
  
      // Reset state for the new line
-@@ -1841,6 +3315,222 @@ fn commit_line<B: Brush>(
+@@ -1841,6 +3327,222 @@ fn commit_line<B: Brush>(
      };
  }
  
@@ -6139,7 +6158,7 @@ index 3c3798c..9a5f77d 100644
  /// Returns the advance of the whitespace hanging past the end of the line made up of `line_items`,
  /// the index one past its logically last shaped cluster that's eligible for justification (see
  /// [`Justification::justification_end_cluster`]), and the number of justification opportunities
-@@ -1866,8 +3556,11 @@ fn hanging_whitespace<B: Brush>(
+@@ -1866,8 +3568,11 @@ fn hanging_whitespace<B: Brush>(
      layout: &Layout<B>,
      line_items: &[LineItemData],
      overflow: f32,
@@ -6152,7 +6171,7 @@ index 3c3798c..9a5f77d 100644
      // Atoms with shaped clusters before this index may be stretched by justification.
      let mut justification_end_cluster = u32::MAX;
      let mut hanging_opportunities = 0;
-@@ -1888,8 +3581,8 @@ fn hanging_whitespace<B: Brush>(
+@@ -1888,8 +3593,8 @@ fn hanging_whitespace<B: Brush>(
              LayoutItemKind::InlineBox => {
                  let item = &layout.data.inline_boxes[line_item.index].inline_box;
  
@@ -6163,7 +6182,7 @@ index 3c3798c..9a5f77d 100644
                      break;
                  }
              }
-@@ -1898,7 +3591,7 @@ fn hanging_whitespace<B: Brush>(
+@@ -1898,7 +3603,7 @@ fn hanging_whitespace<B: Brush>(
                  // reordering. We don't currently apply UAX #9 L1 (resetting trailing whitespace to
                  // paragraph level), so only logically-last items that match the paragraph level are
                  // guaranteed to be at that edge.
@@ -6172,7 +6191,7 @@ index 3c3798c..9a5f77d 100644
                      break;
                  }
  
-@@ -1913,6 +3606,16 @@ fn hanging_whitespace<B: Brush>(
+@@ -1913,6 +3618,16 @@ fn hanging_whitespace<B: Brush>(
                      .narrow(line_item.shaped_cluster_range.clone());
  
                  for atom in slice.atoms_end().rev() {
@@ -6189,7 +6208,7 @@ index 3c3798c..9a5f77d 100644
                      let (hanging, all_hang) = atom_hanging_advance(
                          slice,
                          &atom,
-@@ -1920,7 +3623,6 @@ fn hanging_whitespace<B: Brush>(
+@@ -1920,7 +3635,6 @@ fn hanging_whitespace<B: Brush>(
                          effective_spacing,
                          line_item.is_rtl(),
                      );
@@ -6197,7 +6216,7 @@ index 3c3798c..9a5f77d 100644
                      if in_conditional_suffix && whitespace != Whitespace::Newline {
                          // The atom hangs from its logical end, so use the last cluster's style to
                          // decide whether it hangs conditionally.
-@@ -1943,12 +3645,32 @@ fn hanging_whitespace<B: Brush>(
+@@ -1943,12 +3657,32 @@ fn hanging_whitespace<B: Brush>(
                          }
                      }
                      hanging_whitespace_advance += hanging;
@@ -6231,7 +6250,7 @@ index 3c3798c..9a5f77d 100644
                      if !all_hang {
                          break 'items;
                      }
-@@ -1965,43 +3687,316 @@ fn hanging_whitespace<B: Brush>(
+@@ -1965,43 +3699,316 @@ fn hanging_whitespace<B: Brush>(
          hanging_whitespace_advance,
          justification_end_cluster,
          hanging_opportunities,
@@ -6562,7 +6581,7 @@ index 3c3798c..9a5f77d 100644
                  i = end;
              }
              i += 1;
-@@ -2009,18 +4004,17 @@ fn reorder_line_items(runs: &mut [LineItemData]) {
+@@ -2009,18 +4016,17 @@ fn reorder_line_items(runs: &mut [LineItemData]) {
      }
  }
  
@@ -7271,7 +7290,7 @@ index 4eccc6c..f3200bc 100644
  
          gaps
 diff --git a/src/layout/style_metrics.rs b/src/layout/style_metrics.rs
-index 7b7b147..e6fa293 100644
+index 7b7b147..7063ff0 100644
 --- a/src/layout/style_metrics.rs
 +++ b/src/layout/style_metrics.rs
 @@ -56,7 +56,7 @@ use fontique::{Query, QueryFamily};
@@ -7305,7 +7324,7 @@ index 7b7b147..e6fa293 100644
      /// Distance from the baseline to the top of the line-height expanded span box.
      pub(crate) over: f32,
      /// Distance from the baseline to the bottom of the line-height expanded span box.
-@@ -94,6 +109,14 @@ pub(crate) struct StyleMetrics {
+@@ -94,6 +109,16 @@ pub(crate) struct StyleMetrics {
      pub(crate) parent: u16,
      /// The style's font size, against which `sub`/`super` of children are resolved.
      pub(crate) font_size: f32,
@@ -7317,10 +7336,12 @@ index 7b7b147..e6fa293 100644
 +    /// pyro: [`Self::over`] and [`Self::under`] before annotations grew them (see
 +    /// `LineMetrics::annotation_overflow`).
 +    pub(crate) bare: [f32; 2],
++    /// pyro: whether this style belongs to a `display: contents` element.
++    pub(crate) is_contents: bool,
  }
  
  /// Resolve the [`StyleMetrics`] of every style in `styles`, in table order.
-@@ -101,41 +124,110 @@ pub(crate) struct StyleMetrics {
+@@ -101,41 +126,111 @@ pub(crate) struct StyleMetrics {
  /// Relies on the style table being ordered parent-first (`style.parent <= index`), which both
  /// style builders guarantee. `shaped_text` is the already shaped text of the layout, whose run
  /// metrics are reused where a style's first available font was also used for shaping.
@@ -7387,6 +7408,7 @@ index 7b7b147..e6fa293 100644
 +        let mut metrics = StyleMetrics::from_font(&font_metrics, line_height, quantum);
          metrics.font_size = style.font_size;
 +        metrics.font = Some(font_metrics);
++        metrics.is_contents = style.is_contents;
 +        // pyro: the ideographic boxes: the font's `BASE` table, else derived from the em box as
 +        // Blink derives them (the em box sits on the descent; the face box is 5% of the em in).
 +        {
@@ -7441,7 +7463,7 @@ index 7b7b147..e6fa293 100644
          } else {
              let parent_index = usize::from(style.parent);
              debug_assert!(
-@@ -156,12 +248,14 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
+@@ -156,12 +251,14 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
                  metrics.exact_baseline_offset = 0.;
                  metrics.aligned_subtree_root = index as u16;
              } else {
@@ -7458,7 +7480,7 @@ index 7b7b147..e6fa293 100644
                  } else {
                      metrics.exact_baseline_offset
                  };
-@@ -173,6 +267,82 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
+@@ -173,6 +270,83 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
      }
  }
  
@@ -7491,6 +7513,7 @@ index 7b7b147..e6fa293 100644
 +        let mut metrics = StyleMetrics::from_font(&font, line_height, quantum);
 +        metrics.font = Some(font);
 +        metrics.font_size = font_size;
++        metrics.is_contents = base.is_contents;
 +        metrics.ideographic = base.ideographic.map(|value| value * scale);
 +        metrics.named = base.named.map(|value| value * scale);
 +        // A side `text-box-trim` trims stays trimmed (to its scaled edge).
@@ -7541,7 +7564,7 @@ index 7b7b147..e6fa293 100644
  /// The metrics of a shaped run using `font` at `font_size`, if any: the shaper has then already
  /// computed the metrics this style needs. Only used at the font's default variation location,
  /// which covers the common non-variable-font case without re-resolving axes.
-@@ -215,31 +385,57 @@ pub(crate) struct BoxMetrics {
+@@ -215,31 +389,57 @@ pub(crate) struct BoxMetrics {
      pub(crate) over: f32,
      /// Distance from the baseline to the bottom of the line-height expanded box.
      pub(crate) under: f32,
@@ -7609,7 +7632,7 @@ index 7b7b147..e6fa293 100644
          }
      }
  }
-@@ -248,8 +444,9 @@ impl StyleMetrics {
+@@ -248,8 +448,9 @@ impl StyleMetrics {
      /// The font-derived metrics of a span box: its [`BoxMetrics`] and x-height. The remaining
      /// fields describe the box's place in the style tree and are filled in by
      /// [`resolve_style_metrics`].
@@ -7621,7 +7644,7 @@ index 7b7b147..e6fa293 100644
          // Fonts without an `OS/2.sxHeight` get the same estimate Gecko and Blink use
          // (`DEFAULT_XHEIGHT_FACTOR`); css-inline-3 §A.2 suggests measuring the `x` glyph or
          // `0.5em` instead, but this keeps us in line with browsers.
-@@ -258,6 +455,11 @@ impl StyleMetrics {
+@@ -258,6 +459,11 @@ impl StyleMetrics {
              ascent: box_metrics.ascent,
              descent: box_metrics.descent,
              x_height: if quantize { x_height.round() } else { x_height },
@@ -7633,13 +7656,14 @@ index 7b7b147..e6fa293 100644
              over: box_metrics.over,
              under: box_metrics.under,
              baseline_offset: 0.,
-@@ -265,6 +467,55 @@ impl StyleMetrics {
+@@ -265,6 +471,56 @@ impl StyleMetrics {
              aligned_subtree_root: 0,
              parent: 0,
              font_size: 0.,
 +            font: None,
 +            annotation: [0.; 2],
 +            bare: [box_metrics.over, box_metrics.under],
++            is_contents: false,
 +        }
 +    }
 +}
@@ -7689,7 +7713,7 @@ index 7b7b147..e6fa293 100644
          }
      }
  }
-@@ -277,16 +528,50 @@ pub(crate) fn shift_from_parent(
+@@ -277,16 +533,50 @@ pub(crate) fn shift_from_parent(
      align: VerticalAlign,
      over: f32,
      under: f32,
@@ -7746,7 +7770,7 @@ index 7b7b147..e6fa293 100644
          // Constants as used by WebKit and Blink.
          BaselineShift::Sub => -(parent.font_size / 5.),
          BaselineShift::Super => parent.font_size / 3.,
-@@ -307,6 +592,8 @@ pub(crate) struct InlineBoxPlacement {
+@@ -307,6 +597,8 @@ pub(crate) struct InlineBoxPlacement {
      pub(crate) ascent: f32,
      /// Height of the box below its baseline.
      pub(crate) descent: f32,
@@ -7755,7 +7779,7 @@ index 7b7b147..e6fa293 100644
  }
  
  /// Resolve the parent-relative alignment of `inline_box` against the span box of the style
-@@ -321,24 +608,43 @@ pub(crate) fn inline_box_placement(
+@@ -321,24 +613,43 @@ pub(crate) fn inline_box_placement(
      parent_style: u16,
      style_metrics: &[StyleMetrics],
      quantize: bool,
@@ -7803,7 +7827,7 @@ index 7b7b147..e6fa293 100644
      }
  }
  
-@@ -366,3 +672,11 @@ fn first_available_font<B: Brush>(
+@@ -366,3 +677,11 @@ fn first_available_font<B: Brush>(
          synthesis: font.synthesis,
      })
  }
@@ -7914,7 +7938,7 @@ index e967f50..7b61e60 100644
  pub use layout::*;
  pub use style::*;
 diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
-index f465832..3e4b510 100644
+index f465832..077aa85 100644
 --- a/src/resolve/mod.rs
 +++ b/src/resolve/mod.rs
 @@ -15,7 +15,7 @@ use super::style::{
@@ -7955,7 +7979,7 @@ index f465832..3e4b510 100644
          }
      }
  
-@@ -210,6 +232,30 @@ impl ResolveContext {
+@@ -210,6 +232,31 @@ impl ResolveContext {
              overflow_wrap: raw_style.overflow_wrap,
              text_wrap_mode: raw_style.text_wrap_mode,
              white_space_collapse: raw_style.white_space_collapse,
@@ -7983,10 +8007,11 @@ index f465832..3e4b510 100644
 +            annotation_space: raw_style.annotation_space.scale(scale),
 +            text_box_trim: raw_style.text_box_trim,
 +            separate_snap: raw_style.separate_snap,
++            is_contents: raw_style.is_contents,
          }
      }
  
-@@ -400,6 +446,53 @@ pub(crate) enum ResolvedProperty<B: Brush> {
+@@ -400,6 +447,53 @@ pub(crate) enum ResolvedProperty<B: Brush> {
      TextWrapMode(TextWrapMode),
      /// Whitespace collapsing and hanging behavior.
      WhiteSpaceCollapse(WhiteSpaceCollapse),
@@ -8040,7 +8065,7 @@ index f465832..3e4b510 100644
  }
  
  /// Flattened group of style properties.
-@@ -448,6 +541,55 @@ pub(crate) struct ResolvedStyle<B: Brush> {
+@@ -448,6 +542,57 @@ pub(crate) struct ResolvedStyle<B: Brush> {
      pub(crate) text_wrap_mode: TextWrapMode,
      /// Whitespace collapsing and hanging behavior.
      pub(crate) white_space_collapse: WhiteSpaceCollapse,
@@ -8093,10 +8118,12 @@ index f465832..3e4b510 100644
 +    pub(crate) text_box_trim: TextBoxTrim,
 +    /// pyro: whether aligned line snapping keeps this span separate (`TextStyle::separate_snap`).
 +    pub(crate) separate_snap: bool,
++    /// pyro: whether this style belongs to a `display: contents` element (`TextStyle::is_contents`).
++    pub(crate) is_contents: bool,
  }
  
  impl<B: Brush> ResolvedStyle<B> {
-@@ -481,6 +623,28 @@ impl<B: Brush> ResolvedStyle<B> {
+@@ -481,6 +626,28 @@ impl<B: Brush> ResolvedStyle<B> {
              OverflowWrap(value) => self.overflow_wrap = value,
              TextWrapMode(value) => self.text_wrap_mode = value,
              WhiteSpaceCollapse(value) => self.white_space_collapse = value,
@@ -8125,7 +8152,7 @@ index f465832..3e4b510 100644
          }
      }
  
-@@ -513,6 +677,28 @@ impl<B: Brush> ResolvedStyle<B> {
+@@ -513,6 +680,28 @@ impl<B: Brush> ResolvedStyle<B> {
              OverflowWrap(value) => self.overflow_wrap == *value,
              TextWrapMode(value) => self.text_wrap_mode == *value,
              WhiteSpaceCollapse(value) => self.white_space_collapse == *value,
@@ -8154,7 +8181,7 @@ index f465832..3e4b510 100644
          }
      }
  
-@@ -527,7 +713,16 @@ impl<B: Brush> ResolvedStyle<B> {
+@@ -527,7 +716,16 @@ impl<B: Brush> ResolvedStyle<B> {
              overflow_wrap: self.overflow_wrap,
              text_wrap_mode: self.text_wrap_mode,
              white_space_collapse: self.white_space_collapse,
@@ -9919,7 +9946,7 @@ index 0000000..8391b3c
 +    }
 +}
 diff --git a/src/style/mod.rs b/src/style/mod.rs
-index d9977df..e28ddd7 100644
+index d9977df..4e7a1d4 100644
 --- a/src/style/mod.rs
 +++ b/src/style/mod.rs
 @@ -20,6 +20,7 @@ pub use font::{
@@ -10266,7 +10293,7 @@ index d9977df..e28ddd7 100644
  }
  
  /// Unresolved styles.
-@@ -334,6 +598,118 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
+@@ -334,6 +598,121 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
      pub text_wrap_mode: TextWrapMode,
      /// Whitespace collapsing and hanging behavior.
      pub white_space_collapse: WhiteSpaceCollapse,
@@ -10339,6 +10366,9 @@ index d9977df..e28ddd7 100644
 +    pub text_box_trim: TextBoxTrim,
 +    /// pyro: whether aligned line snapping keeps this span as its own item (e.g. an inside `::marker`).
 +    pub separate_snap: bool,
++    /// pyro: whether this style belongs to a `display: contents` element (its direct text acts as
++    /// direct content of its enclosing box under the quirks-mode line-height quirk).
++    pub is_contents: bool,
 +}
 +
 +/// pyro: a font metric a span's content area can end at (CSS Inline 3 `<text-edge>`).
@@ -10385,7 +10415,7 @@ index d9977df..e28ddd7 100644
  }
  
  impl<B: Brush> Default for TextStyle<'static, 'static, B> {
-@@ -365,6 +741,30 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
+@@ -365,6 +744,31 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
              overflow_wrap: OverflowWrap::default(),
              text_wrap_mode: TextWrapMode::default(),
              white_space_collapse: WhiteSpaceCollapse::default(),
@@ -10413,6 +10443,7 @@ index d9977df..e28ddd7 100644
 +            annotation_space: AnnotationSpace::default(),
 +            text_box_trim: TextBoxTrim::default(),
 +            separate_snap: false,
++            is_contents: false,
          }
      }
  }

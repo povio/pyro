@@ -1035,6 +1035,7 @@ pub(crate) fn style(
         // pyro: set by the inline build for inline boxes (`layout::text_box`).
         text_box_trim: Default::default(),
         separate_snap: false,
+        is_contents: false,
     }
 }
 

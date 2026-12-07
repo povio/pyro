@@ -17,7 +17,7 @@
 //! list owner Blitz records on each node as it writes the layout child lists
 //! (`Node::layout_child_of`).
 
-use stylo_taffy::CopyStyleGetters;
+use stylo_taffy::{CopyStyleGetters, WritingModeExt};
 
 use blitz_dom::{BaseDocument, NodeId};
 use kurbo::{Affine, Rect};
@@ -954,29 +954,34 @@ impl Geometry {
             g.map_or(0.0, |g| g.top),
             g.map_or(0.0, |g| g.bottom),
         );
-        let measure_width_from_right = reversed.x || node.primary_styles().is_some_and(|style| {
-            use style::logical_geometry::PhysicalSide;
-            use style::values::computed::Overflow;
-            let non_scrolling = |value| matches!(value, Overflow::Visible | Overflow::Clip);
-            let wm = style.writing_mode;
-            if !non_scrolling(style.clone_overflow_x()) || !non_scrolling(style.clone_overflow_y()) {
-                return false;
+        let (measure_width_from_right, measure_height_from_bottom) = match node.primary_styles() {
+            Some(style) => {
+                use style::values::computed::Overflow;
+                let non_scrolling = |value| matches!(value, Overflow::Visible | Overflow::Clip);
+                if non_scrolling(style.clone_overflow_x()) && non_scrolling(style.clone_overflow_y()) {
+                    let wm = style.writing_mode;
+                    let mut inline = wm.direction().is_rtl();
+                    let mut block = wm.block_left_is_end();
+                    let vertical = wm.swaps_axes();
+                    if style.clone_display().inside() == DisplayInside::Flex {
+                        use style::computed_values::flex_direction::T as FlexDirection;
+                        use style::values::computed::FlexWrap;
+                        let position = style.get_position();
+                        let row = matches!(position.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+                        let reverse =
+                            matches!(position.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+                        let wrap_reverse = position.flex_wrap.contains(FlexWrap::WRAP_REVERSE);
+                        inline ^= if row { reverse } else { wrap_reverse };
+                        block ^= if row { wrap_reverse } else { reverse };
+                    }
+                    let (rx, ry) = if vertical { (block, inline) } else { (inline, block) };
+                    (reversed.x || rx, reversed.y || ry)
+                } else {
+                    (reversed.x, reversed.y)
+                }
             }
-            let starts_on_right = wm.inline_start_physical_side() == PhysicalSide::Right
-                || wm.block_start_physical_side() == PhysicalSide::Right;
-            if !starts_on_right || style.clone_display().inside() != DisplayInside::Flex {
-                return starts_on_right;
-            }
-            use style::computed_values::flex_direction::T as FlexDirection;
-            use style::values::computed::FlexWrap;
-            let position = style.get_position();
-            let row = matches!(position.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-            if row != wm.is_vertical() {
-                !matches!(position.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse)
-            } else {
-                !position.flex_wrap.contains(FlexWrap::WRAP_REVERSE)
-            }
-        });
+            None => (reversed.x, reversed.y),
+        };
         let scroll_width = if measure_width_from_right {
             client_width.max((l.size.width - l.border.right - g.1) as f64 - o.x0)
         } else {
@@ -995,7 +1000,7 @@ impl Geometry {
         } else {
             0.0
         };
-        let scroll_height = if reversed.y {
+        let scroll_height = if measure_height_from_bottom {
             client_height.max((l.size.height - l.border.bottom - g.3) as f64 - o.y0)
         } else {
             client_height.max(o.y1 - (l.border.top + g.2) as f64 - legend_extra)
@@ -1480,8 +1485,53 @@ impl Geometry {
                 add(b);
             }
         }
+        drop(add);
         if rows.next().is_some() {
             return None;
+        }
+        if acc.is_none() && display_inside(doc, group) == Some(DisplayInside::TableRowGroup) {
+            let group_height = node
+                .primary_styles()
+                .and_then(|s| match s.get_height() {
+                    style::values::computed::Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()),
+                    _ => None,
+                })
+                .filter(|&h| h > 0.0);
+            let first_empty_tbody = context.rows.is_empty()
+                && doc
+                    .get_node(table)
+                    .and_then(|t| {
+                        t.children
+                            .iter()
+                            .copied()
+                            .find(|&c| display_inside(doc, c) == Some(DisplayInside::TableRowGroup))
+                    })
+                    == Some(group);
+            if group_height.is_some() || first_empty_tbody {
+                let l = doc.physical_unrounded_layout(table);
+                let style = doc.get_node(table)?.primary_styles()?;
+                let (border, padding) = (style.get_border(), style.get_padding());
+                let zero = style::values::computed::Length::new(0.0);
+                let bt = side(border.border_top_width.0, border.border_top_style)
+                    + padding.padding_top.0.resolve(zero).px() as f64;
+                let bb = side(border.border_bottom_width.0, border.border_bottom_style)
+                    + padding.padding_bottom.0.resolve(zero).px() as f64;
+                let (grid_top, grid_bottom) = match *context.grid_box.borrow() {
+                    Some((top, height)) => (top as f64 + bt, (top + height) as f64 - bb),
+                    None => (bt, l.size.height as f64 - bb - l.scrollbar_size.height as f64),
+                };
+                let bottom = group_height
+                    .map(|h| (grid_top + h as f64).min(grid_bottom.max(grid_top)))
+                    .unwrap_or(grid_bottom.max(grid_top));
+                if bottom > grid_top {
+                    let local = Rect::new(columns.0, grid_top, columns.1, bottom) + group_offset;
+                    let b = LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed);
+                    let (x, y, w, h) = (unit(b.x), unit(b.y), unit(b.width), unit(b.height));
+                    if w > 0.0 || h > 0.0 {
+                        acc = Some(Rect::new(x, y, x + w, y + h));
+                    }
+                }
+            }
         }
         Some(acc)
     }
@@ -1624,12 +1674,17 @@ impl Geometry {
         // or an anonymous block one wraps its inline children in. pyro: an
         // inline box split around blocks (blitz-dom's `NodeFlags::IS_SPLIT_INLINE`)
         // is in two: the anonymous blocks holding its head and its tail.
+        let split = doc.get_node(id)?.is_split_inline();
         let mut child = id;
-        let mut cur = doc.get_node(id)?.parent;
+        let mut cur = doc.get_node(id).and_then(|n| n.layout_parent.get().or(n.parent));
         let roots: Vec<NodeId> = loop {
             let r = cur?;
             let n = doc.get_node(r)?;
             if n.flags.is_inline_root() {
+                if split && n.is_anonymous() {
+                    cur = n.layout_parent.get().or(n.parent);
+                    continue;
+                }
                 break vec![r];
             }
             let anon: Vec<NodeId> = n
@@ -1642,7 +1697,7 @@ impl Geometry {
                 break anon;
             }
             child = r;
-            cur = n.parent;
+            cur = n.layout_parent.get().or(n.parent);
         };
         // Line indices go on from one root to the next.
         let mut lines = 0;

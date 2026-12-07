@@ -562,13 +562,23 @@ impl LineBoxMetrics {
         self.last_text = (item_idx, style_index);
         if data.line_height_quirk {
             // pyro: under the line height quirk text adds only the box of its own style: an
-            // inline box without text of its own adds nothing (Quirks Mode §3.3, as in Blink).
-            if !contributed.contains(&style_index) {
-                contributed.push(style_index);
-                if let Some(metrics) = data.style_metrics.get(usize::from(style_index)) {
-                    let span_box = BoxMetrics::span(metrics);
-                    self.add_box(metrics.aligned_subtree_root, metrics.baseline_offset, span_box, subtrees);
+            // inline box without text of its own adds nothing (Quirks Mode §3.3, as in Blink),
+            // except `display: contents` generates no box so its direct text activates its
+            // enclosing box's strut too.
+            let mut cur = Some(style_index);
+            while let Some(idx) = cur {
+                if !contributed.contains(&idx) {
+                    contributed.push(idx);
+                    if let Some(metrics) = data.style_metrics.get(usize::from(idx)) {
+                        let span_box = BoxMetrics::span(metrics);
+                        self.add_box(metrics.aligned_subtree_root, metrics.baseline_offset, span_box, subtrees);
+                    }
                 }
+                cur = data
+                    .style_metrics
+                    .get(usize::from(idx))
+                    .filter(|m| m.is_contents && m.parent < idx)
+                    .map(|m| m.parent);
             }
         } else if contributed.last() != Some(&style_index) {
             self.add_style(style_index, &data.style_metrics, contributed, subtrees);
@@ -2809,6 +2819,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 box_metrics.root.content_box.or_zero(),
             )
         };
+        line.metrics.baseline_content_over = content_box_extents.over;
+        line.metrics.baseline_content_under = content_box_extents.under;
 
         let subtrees = self.state.subtrees.current();
         let mut top_height = box_metrics.line_relative_top_ann[0]

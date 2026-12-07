@@ -52,6 +52,21 @@ pub(crate) fn is_replaced(element: &ElementData) -> bool {
         || is_content_image(element)
 }
 
+/// Whether `element` is treated as a replaced element for CSS display-type fixup
+/// (CSS Display 3 §2.7, CSS Tables 3 §2.1: form controls like `<input>`, `<textarea>`, `<select>`,
+/// `<progress>`, `<meter>`, plus replaced media/embedded elements).
+pub(crate) fn is_replaced_for_display_fixup(element: &ElementData) -> bool {
+    is_replaced(element)
+        || matches!(
+            element.name.local,
+            local_name!("input")
+                | local_name!("textarea")
+                | local_name!("select")
+                | local_name!("progress")
+                | local_name!("meter")
+        )
+}
+
 /// HTML "the embed element": an `<embed>` with neither a non-empty `src` nor a non-empty `type`
 /// (and no loaded subdocument/image) represents nothing.
 pub(crate) fn embed_represents_content(element: &ElementData) -> bool {

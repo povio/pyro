@@ -1955,6 +1955,20 @@ impl BaseDocument {
                     && float_clip_bottom.is_none()
                     && node_id != self.root_element().id
                     && !self.body_overflow_goes_to_viewport(node_id)
+                    && self.nodes[node_id].primary_styles().is_some_and(|s| {
+                        use style::values::specified::box_::{Contain, DisplayInside, DisplayOutside};
+                        let d = s.clone_display();
+                        d.outside() == DisplayOutside::Block
+                            && d.inside() == DisplayInside::Flow
+                            && !s.get_box().used_containment().intersects(Contain::LAYOUT | Contain::PAINT)
+                            && s.clone_float() == style::computed_values::float::T::None
+                            && !self.nodes[node_id].is_out_of_flow()
+                    })
+                    && self.nodes[node_id]
+                        .layout_parent
+                        .get()
+                        .or(self.nodes[node_id].parent)
+                        .is_some_and(|p| matches!(self.nodes[p].taffy_display(), taffy::Display::Block | taffy::Display::FlowRoot))
                     && self.nodes[child_id]
                         .primary_styles()
                         .is_none_or(|s| s.clone_float() == style::computed_values::float::T::None)

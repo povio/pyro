@@ -1319,6 +1319,24 @@ impl Layout {
         opts: CheckVisibilityOptions,
         content_visibility_auto: bool,
     ) -> bool {
+        // An element outside the flat tree (an unslotted light-DOM child of a shadow host, or a
+        // descendant of one) or inside a closed `<details>` element's hidden content generates no
+        // visible box and is never visible.
+        {
+            let mut cur = Some(el);
+            while let Some(node) = cur {
+                if is_unslotted_light_child(dom, node)
+                    || dom
+                        .parent_element(node)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| crate::style::is_closed_details_hidden_child(dom, p, node))
+                {
+                    return false;
+                }
+                cur = flat_parent_element(dom, node);
+            }
+        }
         // Fast path when there are no author stylesheets: if `el` and all of its
         // flat-tree ancestors are plain visible HTML elements (no `style`,
         // `hidden`, `popover`, `<slot>`, hidden-by-default tag, or closed
@@ -1585,7 +1603,12 @@ impl Layout {
             return false;
         }
         let scrolls = |idx: u32| self.style.computed(dom, dom.id_of(idx)).is_some_and(|c| c.scroll_container);
-        scrolls(idx) && scrolls(parent) && self.layout_box(dom, el).is_some()
+        let clips = |idx: u32| {
+            self.style
+                .computed(dom, dom.id_of(idx))
+                .is_some_and(|c| c.overflow_x_clips || c.overflow_y_clips)
+        };
+        scrolls(idx) && clips(parent) && self.layout_box(dom, el).is_some()
     }
 
     /// What `el`'s scroll offsets and `scroll*()` methods are (CSSOM View "Element.scrollTop",
@@ -1657,9 +1680,19 @@ impl Layout {
                     return content_scroll.max(content_client).max(text.unwrap_or(0.0));
                 }
             }
+            let floor = if self.style.stylo_style(dom, el).is_some_and(|style| {
+                style.slow_clone_display().inside() == style::values::specified::box_::DisplayInside::Table
+            }) {
+                self.client_axis(dom, el, axis)
+            } else {
+                match axis {
+                    Axis::Width => b.client_width,
+                    Axis::Height => b.client_height,
+                }
+            };
             match axis {
-                Axis::Width => b.scroll_width.max(b.client_width).max(text.unwrap_or(0.0)),
-                Axis::Height => b.scroll_height.max(b.client_height).max(text.unwrap_or(0.0)),
+                Axis::Width => b.scroll_width.max(floor).max(text.unwrap_or(0.0)),
+                Axis::Height => b.scroll_height.max(floor).max(text.unwrap_or(0.0)),
             }
         })
     }
@@ -1952,6 +1985,11 @@ impl Layout {
 
     fn client_border(&self, dom: &Dom, el: NodeId, side: usize) -> f64 {
         if !self.is_visible(dom, el) {
+            return 0.0;
+        }
+        if self.style.stylo_style(dom, el).is_some_and(|style| {
+            style.slow_clone_display().inside() == style::values::specified::box_::DisplayInside::Table
+        }) {
             return 0.0;
         }
         // (In the element's own CSS px: less its effective `zoom`.)
@@ -8670,6 +8708,15 @@ fn flat_parent_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
             .filter(|&frag| dom.is_shadow_root(frag).unwrap_or(false))
             .and_then(|root| dom.fragment_host(root).ok().flatten()),
     }
+}
+
+fn is_unslotted_light_child(dom: &Dom, node: NodeId) -> bool {
+    dom.flat_tree_slot(node).is_none()
+        && dom
+            .parent_element(node)
+            .ok()
+            .flatten()
+            .is_some_and(|parent| dom.shadow_root(parent).ok().flatten().is_some())
 }
 
 /// pyro: `root` and its descendants in flat tree order: a shadow host's children are its shadow

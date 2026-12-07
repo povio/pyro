@@ -667,6 +667,9 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
     pub text_box_trim: TextBoxTrim,
     /// pyro: whether aligned line snapping keeps this span as its own item (e.g. an inside `::marker`).
     pub separate_snap: bool,
+    /// pyro: whether this style belongs to a `display: contents` element (its direct text acts as
+    /// direct content of its enclosing box under the quirks-mode line-height quirk).
+    pub is_contents: bool,
 }
 
 /// pyro: a font metric a span's content area can end at (CSS Inline 3 `<text-edge>`).
@@ -765,6 +768,7 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
             annotation_space: AnnotationSpace::default(),
             text_box_trim: TextBoxTrim::default(),
             separate_snap: false,
+            is_contents: false,
         }
     }
 }

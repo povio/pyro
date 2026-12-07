@@ -505,7 +505,7 @@ pub(super) fn prepare_subgrid_items<Tree: LayoutGridContainer>(
         let item = &mut items[index];
         item.excluded = subgrid;
         stretch_subgrid_item(item, subgrid);
-        collect_virtual_items(tree, node, &context, area, subgrid, Rect::ZERO, parent, maps, items, true);
+        collect_virtual_items(tree, node, &context, area, subgrid, Rect::ZERO, parent, maps, items, Size { width: true, height: true });
     }
 }
 
@@ -529,8 +529,9 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
     parent: &SubgridParent<'_, Tree::CustomIdent>,
     maps: InBothAbsAxis<AxisMap>,
     out: &mut Vec<GridItem>,
-    // pyro: whether `node` is a child of the sizing grid (not a nested subgrid)
-    top_level: bool,
+    // pyro: per sizing-grid axis (`width`: horizontal, `height`: vertical), whether items here and in nested
+    // subgrids participate in the sizing grid's baseline alignment
+    allow_baseline: Size<bool>,
 ) {
     // An orthogonal subgrid's own axes are the sizing grid's swapped
     let orthogonal = maps.horizontal.own != AbsoluteAxis::Horizontal;
@@ -559,10 +560,33 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
         AbsoluteAxis::Horizontal => (extra.left, extra.right) = if rtl { (end, start) } else { (start, end) },
         AbsoluteAxis::Vertical => (extra.top, extra.bottom) = (start, end),
     };
+    // `node`'s own edge/gap extra at `lines` in `node`'s subgridded axes (without outer subgrid `edge_extra`)
+    let own_extra = |lines: &InBothAbsAxis<Line<OriginZeroLine>>| {
+        let mut own = Rect::ZERO;
+        for axis in [AbsoluteAxis::Horizontal, AbsoluteAxis::Vertical] {
+            let own_axis = maps.get(axis).own;
+            let Some(sub) = context.axis(own_axis).filter(|_| sizing.get_abs(axis)) else { continue };
+            let count = sub.track_count as i16;
+            let line = lines.get(own_axis);
+            let (start, end) = if sub.reversed { (count - line.end.0, count - line.start.0) } else { (line.start.0, line.end.0) };
+            let half_gap_difference = (sub.gap - parent.gap.get_abs(axis)) / 2.0;
+            let (mbp_start, mbp_end) = mbp_edges.get_abs(axis);
+            set_extra(
+                &mut own,
+                axis,
+                if start == 0 { mbp_start } else { half_gap_difference },
+                if end == count { mbp_end } else { half_gap_difference },
+            );
+        }
+        own
+    };
     for mut item in items {
         let local = InBothAbsAxis { horizontal: item.column, vertical: item.row };
         item.subgrid_owner = Some(node);
         item.owner_lines = Size { width: item.column, height: item.row };
+        item.baseline_owner = Some(node);
+        item.baseline_owner_lines = item.owner_lines;
+        item.baseline_owner_extra = own_extra(&local);
         let mut extra = Rect::ZERO;
         for axis in [AbsoluteAxis::Horizontal, AbsoluteAxis::Vertical] {
             let own = maps.get(axis).own;
@@ -603,10 +627,10 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
             // this grid's writing mode already, as its style)
             core::mem::swap(&mut item.align_self, &mut item.justify_self);
         }
-        if !top_level || maps.vertical.reversed {
+        if !allow_baseline.height {
             item.align_self = no_baseline(item.align_self);
         }
-        if !top_level || maps.horizontal.reversed {
+        if !allow_baseline.width {
             item.justify_self = no_baseline(item.justify_self);
         }
         let mut excluded = Size { width: !sizing.width, height: !sizing.height };
@@ -625,7 +649,7 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
             let nested_maps = axis_maps(&tree.get_grid_child_style(item.node));
             let mapped_area = InBothAbsAxis { horizontal: item.column, vertical: item.row };
             let nested_context = child_context(tree, item.node, nested, mapped_area, &nested_parent, nested_maps);
-            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, false);
+            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, Size { width: false, height: false });
             stretch_subgrid_item(&mut item, nested);
             excluded.width |= nested.width;
             excluded.height |= nested.height;
@@ -662,14 +686,14 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
             }
             let mapped_area = InBothAbsAxis { horizontal: item.column, vertical: item.row };
             let before = out.len();
-            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, false);
+            collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, allow_baseline);
+            let shift = |lines: Line<OriginZeroLine>, by: OriginZeroLine| Line {
+                start: OriginZeroLine(lines.start.0 + by.0),
+                end: OriginZeroLine(lines.end.0 + by.0),
+            };
             // pyro: a nested subgrid in both its axes has no tracks of its own: its items belong to this subgrid's
             // tracks, at its lines here (`resolve_standalone_heights`; WPT css-grid `subgrid/standalone-axis-size-013`)
             if item.subgrid.width && item.subgrid.height && !relative.horizontal.reversed && !relative.vertical.reversed {
-                let shift = |lines: Line<OriginZeroLine>, by: OriginZeroLine| Line {
-                    start: OriginZeroLine(lines.start.0 + by.0),
-                    end: OriginZeroLine(lines.end.0 + by.0),
-                };
                 for virtual_item in &mut out[before..] {
                     if virtual_item.subgrid_owner == Some(item.node) {
                         virtual_item.subgrid_owner = Some(node);
@@ -678,6 +702,32 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
                             height: shift(virtual_item.owner_lines.height, local.vertical.start),
                         };
                     }
+                }
+            }
+            for virtual_item in &mut out[before..] {
+                if virtual_item.baseline_owner == Some(item.node) {
+                    let map_axis = |axis: AbsoluteAxis| {
+                        if !nested.get_abs(axis) {
+                            return local.get(axis);
+                        }
+                        let s2_own = nested_maps.get(axis).own;
+                        let lines = virtual_item.baseline_owner_lines.get_abs(s2_own);
+                        let (s, e) = if relative.get(axis).reversed {
+                            let count = nested_context.axis(s2_own).map_or(0, |s| s.track_count as i16);
+                            (OriginZeroLine(count - lines.end.0), OriginZeroLine(count - lines.start.0))
+                        } else {
+                            (lines.start, lines.end)
+                        };
+                        shift(Line { start: s, end: e }, local.get(axis).start)
+                    };
+                    let mapped_width = map_axis(AbsoluteAxis::Horizontal);
+                    let mapped_height = map_axis(AbsoluteAxis::Vertical);
+                    virtual_item.baseline_owner = Some(node);
+                    virtual_item.baseline_owner_lines = Size { width: mapped_width, height: mapped_height };
+                    virtual_item.baseline_owner_extra = own_extra(&InBothAbsAxis {
+                        horizontal: mapped_width,
+                        vertical: mapped_height,
+                    });
                 }
             }
             stretch_subgrid_item(&mut item, nested);
@@ -1193,7 +1243,7 @@ pub(super) fn record_subgrid_baselines<Tree: LayoutGridContainer>(
     axis: AbstractAxis,
     synthesis: f32,
 ) {
-    let mut owners: Vec<NodeId> = items.iter().filter_map(|item| item.subgrid_owner).collect();
+    let mut owners: Vec<NodeId> = items.iter().filter_map(|item| item.baseline_owner).collect();
     owners.sort_unstable_by_key(|owner| u64::from(*owner));
     owners.dedup();
     for owner in owners {
@@ -1202,20 +1252,20 @@ pub(super) fn record_subgrid_baselines<Tree: LayoutGridContainer>(
             AbstractAxis::Inline => AbsoluteAxis::Horizontal,
             AbstractAxis::Block => AbsoluteAxis::Vertical,
         });
-        // (Orthogonal or reversed subgrids are not mapped.)
-        let Some(sub) = context.axis_mut(own_axis).as_mut().filter(|sub| !sub.reversed) else { continue };
+        let Some(sub) = context.axis_mut(own_axis).as_mut() else { continue };
         let mut baselines: Vec<[Option<f32>; 2]> = (0..=sub.track_count).map(|_| [None, None]).collect();
-        for item in items.iter().filter(|item| item.subgrid_owner == Some(owner) && item.participates_in_baseline_alignment_in(axis)) {
-            let lines = item.owner_lines.get_abs(own_axis);
+        for item in items.iter().filter(|item| item.baseline_owner == Some(owner) && item.participates_in_baseline_alignment_in(axis)) {
+            let lines = item.baseline_owner_lines.get_abs(own_axis);
             let is_end = item.baseline_group_is_end(axis);
             let Some(distance) = item.baseline_distance else { continue };
-            let line = if is_end { lines.end.0 } else { lines.start.0 };
+            let is_end_in_owner = if sub.reversed { !is_end } else { is_end };
+            let line = if is_end_in_owner { lines.end.0 } else { lines.start.0 };
             let Some(slot) = usize::try_from(line).ok().and_then(|line| baselines.get_mut(line)) else { continue };
-            let slot = &mut slot[is_end as usize];
+            let slot = &mut slot[is_end_in_owner as usize];
             *slot = Some(slot.map_or(distance, |other: f32| other.max(distance)));
         }
         let baselines = baselines.iter().any(|line| line[0].is_some() || line[1].is_some()).then_some(baselines);
-        let synthesis = baselines.is_some().then_some(synthesis);
+        let synthesis = baselines.is_some().then_some(if sub.reversed { 1.0 - synthesis } else { synthesis });
         if sub.baselines != baselines || sub.baseline_synthesis != synthesis {
             sub.baselines = baselines;
             sub.baseline_synthesis = synthesis;
