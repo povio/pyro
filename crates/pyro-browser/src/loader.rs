@@ -706,10 +706,18 @@ impl ResourceLoader for NetLoader {
             }
             if request.kind == ResourceKind::Document {
                 req.top_level_site = pyro_net::cookies::partition_key(&req.url);
+                req.pool_partition = req.top_level_site.clone().or_else(|| Some(format!("opaque-page:{}", request.page.0)));
             } else {
                 // Nested navigations use their embedding document. Other
                 // resources use the initiating document's complete frame chain.
                 req.top_level_site = document.as_ref().and_then(|d| d.cookie_partition_key());
+                req.pool_partition = document.as_ref().map(|d| {
+                    if d.has_opaque_origin() || d.main_world_realm().is_some_and(|r| r.origin().is_none()) {
+                        d.origin_key()
+                    } else {
+                        d.cookie_partition_key().unwrap_or_else(|| format!("opaque:{}", d.storage_top_id()))
+                    }
+                });
                 req.cross_site_ancestor = document.is_none_or(|d| d.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite);
             }
         }

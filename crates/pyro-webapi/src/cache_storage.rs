@@ -794,13 +794,13 @@ pub(crate) fn caches<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s
     if page.is_disposed() {
         return Err(JsError::ContextDestroyed);
     }
-    let Some(origin) = crate::storage::tuple_origin(s, page) else {
-        return Err(JsError::dom(
-            "SecurityError",
-            "Failed to read the 'caches' property: Cache storage is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag.",
-        ));
+    // `[SecureContext]`: opaque origins (e.g. sandboxed iframes on HTTPS) still
+    // expose `CacheStorage`, whose operations reject with `SecurityError`.
+    let trustworthy = match crate::storage::tuple_origin(s, page) {
+        Some(origin) => pyro_net::Url::parse(&origin).is_ok_and(|u| pyro_net::is_potentially_trustworthy_url(&u)),
+        None => page.document_url_parsed().is_some_and(|u| pyro_net::is_potentially_trustworthy_url(&u)),
     };
-    if !pyro_net::Url::parse(&origin).is_ok_and(|u| pyro_net::is_potentially_trustworthy_url(&u)) {
+    if !trustworthy {
         return Ok(s.undefined());
     }
     module(s, page)?.get_atom("caches")

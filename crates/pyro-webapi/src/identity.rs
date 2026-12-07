@@ -248,6 +248,11 @@ impl PageDom {
     }
     pub(crate) fn apply_request_defaults(&self, request: &mut Request) {
         request.top_level_site = self.cookie_partition_key();
+        request.pool_partition = if self.has_opaque_origin() || self.main_world_realm().is_some_and(|r| r.origin().is_none()) {
+            Some(self.origin_key())
+        } else {
+            self.cookie_partition_key().or_else(|| Some(format!("opaque:{}", self.storage_top_id())))
+        };
         request.cross_site_ancestor = self.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite;
         let cookie_blocking = self.cookie_blocking();
         let ch_meta = self.client_hints_meta();

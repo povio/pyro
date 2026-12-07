@@ -277,6 +277,8 @@ pub struct PageDom {
     pub(crate) workers: RefCell<Vec<Rc<crate::worker::WorkerInner>>>,
     /// This document as a service worker client, once it is one.
     pub(crate) sw_client: RefCell<Option<Rc<crate::service_worker::ClientInner>>>,
+    /// Monotonic focus sequence updated whenever this document (or a descendant frame) receives focus.
+    sw_focus_seq: Cell<u64>,
     /// A service worker controls this document: its requests go there
     /// (`service_worker::route`). The one test uncontrolled requests pay.
     pub(crate) sw_controlled: Cell<bool>,
@@ -1421,6 +1423,7 @@ impl PageDom {
             this: this.clone(),
             frame_sized: Cell::new(false),
             sw_client: RefCell::new(None),
+            sw_focus_seq: Cell::new(0),
             sw_controlled: Cell::new(false),
             sw_controller_epoch: Cell::new(0),
             nested_frame: Cell::new(false),
@@ -1787,6 +1790,14 @@ impl PageDom {
         }
     }
     /// The id of this document's top-level document (itself for one), see `storage_top`.
+    pub fn set_sw_focus_seq(&self, seq: u64) {
+        self.sw_focus_seq.set(seq);
+    }
+
+    pub fn sw_focus_seq(&self) -> u64 {
+        self.sw_focus_seq.get()
+    }
+
     pub fn storage_top_id(&self) -> u64 {
         self.storage_top.get().or(self.storage_top_root.get()).unwrap_or(self.id)
     }
