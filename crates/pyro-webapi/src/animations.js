@@ -3471,18 +3471,24 @@
       a.autoAlign = true;
       a.startTime = null;
       a.holdTime = null;
+      const savedProgress = a.unresolvedProgress;
+      a.unresolvedProgress = null;
       if (previous === 'running' || previous === 'finished') {
         if (a.pending === null) a.ready = deferred();
         cancelPending(a);
         schedulePending(a, 'play');
-      } else if (previous === 'paused' && progress !== null) {
-        a.holdTime = progress * endOf(a);
+      } else if (previous === 'paused') {
+        const p = savedProgress !== null && savedProgress !== undefined ? savedProgress : progress;
+        if (p !== null) a.holdTime = p * endOf(a);
       }
     } else if (progress !== null) {
+      a.unresolvedProgress = next === null ? progress : null;
       a.autoAlign = false;
       a.alignedStart = false;
       if (a.startTime !== null) a.holdTime = null;
       silentlySetCurrentTime(a, progress * endOf(a));
+    } else {
+      a.unresolvedProgress = null;
     }
     track(a);
     updateFinished(a, false, false);
