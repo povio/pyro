@@ -2304,6 +2304,13 @@ impl JsClass for WorkerGlobalScope {
             "BackgroundFetchManager",
             "BackgroundFetchRegistration",
             "BackgroundFetchRecord",
+            "MIDIInputMap",
+            "MIDIOutputMap",
+            "MIDIPort",
+            "MIDIInput",
+            "MIDIOutput",
+            "MIDIConnectionEvent",
+            "ContentIndex",
         );
         def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
     }
@@ -2447,7 +2454,8 @@ impl JsClass for ServiceWorkerGlobalScope {
             "onpaymentrequest" => "paymentrequest",
             "onsync" => "sync",
             "onpush" => "push",
-            "onpushsubscriptionchange" => "pushsubscriptionchange"
+            "onpushsubscriptionchange" => "pushsubscriptionchange",
+            "oncontentdelete" => "contentdelete"
         );
         handlers!("oninstall" => "install", "onactivate" => "activate", "onfetch" => "fetch",
             "onmessage" => "message", "onmessageerror" => "messageerror");

@@ -624,6 +624,27 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation()))
     })?;
     native.set_atom("hasActivation", has_activation.value())?;
+    let consume_activation = s.function("consumeActivation", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        let ok = page.has_transient_activation();
+        if ok {
+            page.consume_transient_activation();
+        }
+        Ok(s.boolean(ok))
+    })?;
+    native.set_atom("consumeActivation", consume_activation.value())?;
+    let base_url = s.function("baseURL", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        let url = page
+            .dom
+            .borrow()
+            .document_base_url(page.document())
+            .ok()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        Ok(s.string(&url))
+    })?;
+    native.set_atom("baseURL", base_url.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature`; a refusal is
     // also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {

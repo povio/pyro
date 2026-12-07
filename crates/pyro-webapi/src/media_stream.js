@@ -1166,6 +1166,7 @@
 
   // ---- Device enumeration and getUserMedia() --------------------------------------------------
   const exposed = { audioinput: false, videoinput: false, audiooutput: false };
+  const exposedOutputs = new Set();
   class MediaDeviceInfo {
     constructor(t, info) {
       if (t !== token) throw illegal('MediaDeviceInfo');
@@ -1199,18 +1200,50 @@
   const enumerate = () => {
     if (!native.fakeDevices()) return [];
     const list = devices_();
+    const allowOutput = native.policy('speaker-selection');
     const out = [];
     const seenKind = {};
     for (const d of list) {
-      if (exposed[d.kind]) {
-        out.push(new (d.kind === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(token, { deviceId: deviceId(d), kind: d.kind, label: d.label, groupId: groupId(d), device: d }));
-      } else if (!seenKind[d.kind]) {
+      if (d.kind === 'audiooutput' && !allowOutput) continue;
+      const id = deviceId(d);
+      const isExposed = d.kind === 'audiooutput'
+        ? (exposed.audiooutput || exposedOutputs.has(id))
+        : exposed[d.kind];
+      if (isExposed) {
+        out.push(new (d.kind === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(token, { deviceId: id, kind: d.kind, label: d.label, groupId: groupId(d), device: d }));
+      } else if (!seenKind[d.kind] && !(d.kind === 'audiooutput' && exposedOutputs.size > 0)) {
         // Before a successful getUserMedia() for the kind: one entry without identifying data.
         seenKind[d.kind] = true;
         out.push(new (d.kind === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(token, { deviceId: '', kind: d.kind, label: '', groupId: '', device: d }));
       }
     }
     return out;
+  };
+  const selectAudioOutput = (options = {}) => {
+    if (options !== undefined && options !== null && typeof options !== 'object') {
+      throw new TypeErrorC("Failed to execute 'selectAudioOutput' on 'MediaDevices': The provided value is not of type 'AudioOutputOptions'.");
+    }
+    if (!native.policy('speaker-selection')) {
+      throw new DOMExceptionC("Access to the feature 'speaker-selection' is disallowed by permissions policy.", 'NotAllowedError');
+    }
+    if (!native.consumeActivation()) {
+      throw new DOMExceptionC("Failed to execute 'selectAudioOutput' on 'MediaDevices': User activation is required.", 'InvalidStateError');
+    }
+    if (!native.fakeDevices()) {
+      throw new DOMExceptionC('No audio output device available.', 'NotFoundError');
+    }
+    const outputs = devices_().filter((d) => d.kind === 'audiooutput');
+    if (!outputs.length) {
+      throw new DOMExceptionC('No audio output device available.', 'NotFoundError');
+    }
+    const reqId = options != null && options.deviceId !== undefined ? String(options.deviceId) : '';
+    const picked = reqId !== '' ? outputs.find((d) => deviceId(d) === reqId) : outputs[0];
+    if (!picked) {
+      throw new DOMExceptionC('The requested audio output device was not found.', 'NotFoundError');
+    }
+    const id = deviceId(picked);
+    exposedOutputs.add(id);
+    return new MediaDeviceInfo(token, { deviceId: id, kind: picked.kind, label: picked.label, groupId: groupId(picked), device: picked });
   };
   // The ids `enumerateDevices()` currently gives the audio outputs (none until a device kind was exposed),
   // for Web Audio's `sinkId` validation.
@@ -1221,8 +1254,14 @@
   const mediaSinkId = (el) => mediaSinks.get(el) || '';
   const mediaSetSinkId = (el, sinkId) => {
     const id = `${sinkId}`;
+    if (!native.policy('speaker-selection')) {
+      return PromiseC.reject(new DOMExceptionC("Access to the feature 'speaker-selection' is disallowed by permissions policy.", 'NotAllowedError'));
+    }
     if (id !== '' && !outputDeviceIds().includes(id)) {
       return PromiseC.reject(new DOMExceptionC('The device was not found.', 'NotFoundError'));
+    }
+    if (id === mediaSinkId(el)) {
+      return PromiseC.resolve(undefined);
     }
     return new PromiseC((resolve) => setTimeoutC(() => { mediaSinks.set(el, id); resolve(); }, 0));
   };
@@ -2199,7 +2238,7 @@
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
     CaptureController, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
     MediaStreamTrackProcessor, MediaStreamTrackGenerator,
-    captureCanvas, captureElement, getUserMedia, enumerate, supportedConstraints, streamInfo, attachElement,
+    captureCanvas, captureElement, getUserMedia, enumerate, selectAudioOutput, supportedConstraints, streamInfo, attachElement,
     makeTrack, trackSource, outputDeviceIds, mediaSinkId, mediaSetSinkId,
   };
 });

@@ -60,6 +60,14 @@
         return reject(e);
       }
     }
+    selectAudioOutput(options = {}) {
+      try {
+        check(this, 'selectAudioOutput');
+        return resolve(native.stream('selectAudioOutput', options));
+      } catch (e) {
+        return reject(e);
+      }
+    }
     setCaptureHandleConfig(config = {}) {
       if (!devices.has(this)) throw new TypeErrorC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': Illegal invocation");
       if (globalThis.top !== globalThis) {

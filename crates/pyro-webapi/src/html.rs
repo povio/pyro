@@ -2977,6 +2977,12 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_bool!(def, "readOnly", "readonly");
     reflect_bool!(def, "required", "required");
     reflect_bool!(def, "multiple", "multiple");
+    reflect_bool!(def, "webkitdirectory", "webkitdirectory");
+    def.getter("webkitEntries", |s, _n| {
+        let arr = s.array(&[])?.value();
+        let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
+        freeze.as_object().expect("Object.freeze").call(None, &[arr])
+    });
     reflect_bool!(def, "formNoValidate", "formnovalidate");
     reflect_bool!(def, "alpha", "alpha");
     reflect_enum!(def, "colorSpace", "colorspace", COLOR_SPACE);
@@ -3154,6 +3160,12 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     reflect_bool!(def, "disabled", "disabled");
     reflect_bool!(def, "required", "required");
     reflect_bool!(def, "multiple", "multiple");
+    reflect_bool!(def, "webkitdirectory", "webkitdirectory");
+    def.getter("webkitEntries", |s, _n| {
+        let arr = s.array(&[])?.value();
+        let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
+        freeze.as_object().expect("Object.freeze").call(None, &[arr])
+    });
     reflect_ulong!(def, "size", "size", 0);
     def.getter("form", form_value);
     def.getter("type", |s, n| {

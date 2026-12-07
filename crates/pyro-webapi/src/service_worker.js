@@ -444,6 +444,31 @@
       }
       return d.paymentManager;
     }
+    get index() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.index');
+      if (!d.index) {
+        d.index = native.makeContentIndex({
+          scope: d.scope,
+          baseURL: globalThis.location ? globalThis.location.href : d.scope,
+          add(entry) {
+            if (!d.active) {
+              return PromiseC.reject(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': No active registration available."));
+            }
+            native.contentIndexAdd(d.id, entry.id, JSON.stringify(entry));
+            return PromiseC.resolve(undefined);
+          },
+          delete(id) {
+            native.contentIndexDelete(d.id, id);
+            return PromiseC.resolve(undefined);
+          },
+          getAll() {
+            return PromiseC.resolve(JSON.parse(native.contentIndexGetAll(d.id)));
+          },
+        });
+      }
+      return d.index;
+    }
     update() {
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
@@ -512,6 +537,7 @@
     }
   }
   defineProperty(ServiceWorkerRegistration.prototype, 'cookies', { enumerable: true });
+  defineProperty(ServiceWorkerRegistration.prototype, 'index', { enumerable: true });
   tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
   handler(ServiceWorkerRegistration, 'updatefound');
 

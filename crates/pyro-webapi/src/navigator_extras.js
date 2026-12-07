@@ -720,14 +720,14 @@
 
   // WebIDL: operations and attributes of an interface are enumerable properties of its prototype, and an interface
   // without a constructor operation has an interface object of length 0 (these classes take a private token).
-  const enumerate = (C) => {
+  const enumerate = (C, length = 0) => {
     for (const k of O.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
       const d = O.getOwnPropertyDescriptor(C.prototype, k);
       d.enumerable = true;
       defineProperty(C.prototype, k, d);
     }
-    defineProperty(C, 'length', { value: 0, configurable: true });
+    defineProperty(C, 'length', { value: length, configurable: true });
   };
   // An `on<type>` EventHandler attribute of an EventTarget of this module; `records` maps each instance to
   // its `{ handler, installed }`. The accessors are made with computed names so they read `get on<type>`.
@@ -2185,14 +2185,539 @@
   enumerate(PermissionStatus);
 
   // The navigator's [SameObject] members, made when first read.
+  // Audio Session API (https://w3c.github.io/audio-session/)
+  const AUDIO_SESSION_TYPES = ['auto', 'playback', 'transient', 'transient-solo', 'ambient', 'play-and-record'];
+  const audioSessionData = new WeakMap();
+  class AudioSession extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('AudioSession');
+      super();
+      ownTag(this, 'AudioSession');
+      audioSessionData.set(this, { type: 'auto', state: 'inactive' });
+    }
+    get type() {
+      const s = audioSessionData.get(this);
+      if (!s) throw illegalOp('type', 'AudioSession');
+      return s.type;
+    }
+    set type(v) {
+      const s = audioSessionData.get(this);
+      if (!s) throw illegalOp('type', 'AudioSession');
+      const next = String(v);
+      if (AUDIO_SESSION_TYPES.includes(next)) s.type = next;
+    }
+    get state() {
+      const s = audioSessionData.get(this);
+      if (!s) throw illegalOp('state', 'AudioSession');
+      return s.state;
+    }
+  }
+  speechHandler(AudioSession.prototype, 'statechange', audioSessionData, 'AudioSession');
+  enumerate(AudioSession);
+  tag(AudioSession, 'AudioSession');
+
+  // Web Share API (https://w3c.github.io/web-share/)
+  const URLC = URL;
+  const FileC = File;
+  function convertShareData(data) {
+    if (data !== undefined && data !== null && typeof data !== 'object') {
+      throw new TypeErrorC("Failed to execute share operation on 'Navigator': The provided value is not of type 'ShareData'.");
+    }
+    const d = data == null ? {} : data;
+    let files;
+    if (d.files !== undefined) {
+      if (d.files === null || typeof d.files !== 'object' || typeof d.files[Symbol.iterator] !== 'function') {
+        throw new TypeErrorC("Failed to read the 'files' property from 'ShareData': The provided value cannot be converted to a sequence.");
+      }
+      files = [];
+      for (const item of d.files) {
+        if (!(item instanceof FileC)) {
+          throw new TypeErrorC("Failed to read the 'files' property from 'ShareData': Failed to convert value to 'File'.");
+        }
+        files.push(item);
+      }
+    }
+    const title = d.title === undefined ? undefined : String(d.title);
+    const text = d.text === undefined ? undefined : String(d.text);
+    const url = d.url === undefined ? undefined : String(d.url);
+    return { files, title, text, url };
+  }
+  function isValidShareData(s) {
+    const hasFiles = s.files !== undefined && s.files.length > 0;
+    if (!hasFiles && s.title === undefined && s.text === undefined && s.url === undefined) {
+      return false;
+    }
+    if (s.url !== undefined) {
+      let parsed;
+      try {
+        parsed = new URLC(s.url, native.baseURL());
+      } catch (_) {
+        return false;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    }
+    if (hasFiles) {
+      let total = 0;
+      for (const f of s.files) {
+        total += f.size;
+        if (total > 50 * 1024 * 1024) return false;
+      }
+    }
+    return true;
+  }
+  const canShare = (data = {}) => {
+    const s = convertShareData(data);
+    if (!native.active() || !native.policy('web-share')) return false;
+    return isValidShareData(s);
+  };
+  let sharePending = false;
+  const share = (data = {}) => {
+    let s;
+    try {
+      s = convertShareData(data);
+    } catch (e) {
+      return rejected(e);
+    }
+    if (!native.active()) {
+      return rejected(new DOMExceptionC("Failed to execute 'share' on 'Navigator': Document is not fully active.", 'InvalidStateError'));
+    }
+    if (!native.policy('web-share')) {
+      return rejected(new DOMExceptionC("Access to the feature 'web-share' is disallowed by permissions policy.", 'NotAllowedError'));
+    }
+    if (sharePending) {
+      return rejected(new DOMExceptionC("Failed to execute 'share' on 'Navigator': An earlier share has not yet completed.", 'InvalidStateError'));
+    }
+    if (!native.consumeActivation()) {
+      return rejected(new DOMExceptionC("Failed to execute 'share' on 'Navigator': Must be handling a user gesture to perform a share request.", 'NotAllowedError'));
+    }
+    if (!isValidShareData(s)) {
+      return rejected(new TypeErrorC("Failed to execute 'share' on 'Navigator': Invalid share data."));
+    }
+    sharePending = true;
+    return new PromiseC((resolve) => {
+      globalThis.setTimeout(() => {
+        sharePending = false;
+        resolve(undefined);
+      }, 0);
+    });
+  };
+
+  // File and Directory Entries API (https://wicg.github.io/entries-api/)
+  const fsData = new WeakMap();
+  const fsEntryData = new WeakMap();
+  const fsReaderData = new WeakMap();
+  const queueCb = (cb, arg) => {
+    if (typeof cb === 'function') globalThis.setTimeout(() => cb(arg), 0);
+  };
+  class FileSystem {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('FileSystem');
+      ownTag(this, 'FileSystem');
+      fsData.set(this, { name: args[1], root: args[2] });
+    }
+    get name() {
+      const d = fsData.get(this);
+      if (!d) throw illegalOp('name', 'FileSystem');
+      return d.name;
+    }
+    get root() {
+      const d = fsData.get(this);
+      if (!d) throw illegalOp('root', 'FileSystem');
+      return d.root;
+    }
+  }
+  enumerate(FileSystem);
+  tag(FileSystem, 'FileSystem');
+
+  class FileSystemEntry {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('FileSystemEntry');
+      fsEntryData.set(this, args[1]);
+    }
+    get isFile() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('isFile', 'FileSystemEntry');
+      return d.isFile;
+    }
+    get isDirectory() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('isDirectory', 'FileSystemEntry');
+      return !d.isFile;
+    }
+    get name() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('name', 'FileSystemEntry');
+      return d.name;
+    }
+    get fullPath() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('fullPath', 'FileSystemEntry');
+      return d.fullPath;
+    }
+    get filesystem() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('filesystem', 'FileSystemEntry');
+      return d.filesystem;
+    }
+    getParent(successCallback = undefined, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('getParent', 'FileSystemEntry');
+      queueCb(successCallback, d.parent || d.filesystem.root);
+    }
+  }
+  enumerate(FileSystemEntry);
+  tag(FileSystemEntry, 'FileSystemEntry');
+
+  class FileSystemFileEntry extends FileSystemEntry {
+    file(successCallback, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d || !d.isFile) throw illegalOp('file', 'FileSystemFileEntry');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'file' on 'FileSystemFileEntry': 1 argument required, but only 0 present.");
+      queueCb(successCallback, d.file);
+    }
+  }
+  enumerate(FileSystemFileEntry);
+  tag(FileSystemFileEntry, 'FileSystemFileEntry');
+
+  class FileSystemDirectoryReader {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('FileSystemDirectoryReader');
+      ownTag(this, 'FileSystemDirectoryReader');
+      fsReaderData.set(this, { entries: args[1] || [], read: false, reading: false });
+    }
+    readEntries(successCallback, errorCallback = undefined) {
+      const d = fsReaderData.get(this);
+      if (!d) throw illegalOp('readEntries', 'FileSystemDirectoryReader');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'readEntries' on 'FileSystemDirectoryReader': 1 argument required, but only 0 present.");
+      if (d.reading) {
+        queueCb(errorCallback, new DOMExceptionC("Failed to execute 'readEntries' on 'FileSystemDirectoryReader': A read is already in progress.", 'InvalidStateError'));
+        return;
+      }
+      d.reading = true;
+      const batch = d.read ? [] : d.entries.slice();
+      d.read = true;
+      globalThis.setTimeout(() => {
+        d.reading = false;
+        if (typeof successCallback === 'function') successCallback(batch);
+      }, 0);
+    }
+  }
+  enumerate(FileSystemDirectoryReader);
+  tag(FileSystemDirectoryReader, 'FileSystemDirectoryReader');
+
+  class FileSystemDirectoryEntry extends FileSystemEntry {
+    createReader() {
+      const d = fsEntryData.get(this);
+      if (!d || d.isFile) throw illegalOp('createReader', 'FileSystemDirectoryEntry');
+      return new FileSystemDirectoryReader(token, d.children || []);
+    }
+    getFile(path = null, options = {}, successCallback = undefined, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d || d.isFile) throw illegalOp('getFile', 'FileSystemDirectoryEntry');
+      const name = path == null ? '' : String(path);
+      const found = (d.children || []).find((c) => c.isFile && (c.name === name || c.fullPath === name));
+      if (found) {
+        queueCb(successCallback, found);
+      } else if (options && options.create) {
+        const file = new FileC([], name);
+        const child = new FileSystemFileEntry(token, { isFile: true, name, fullPath: '/' + name, filesystem: d.filesystem, parent: this, file });
+        d.children.push(child);
+        queueCb(successCallback, child);
+      } else {
+        queueCb(errorCallback, new DOMExceptionC('File not found.', 'NotFoundError'));
+      }
+    }
+    getDirectory(path = null, options = {}, successCallback = undefined, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d || d.isFile) throw illegalOp('getDirectory', 'FileSystemDirectoryEntry');
+      const name = path == null ? '' : String(path);
+      if (name === '/' || name === '.' || name === '') {
+        queueCb(successCallback, this);
+        return;
+      }
+      const found = (d.children || []).find((c) => c.isDirectory && (c.name === name || c.fullPath === name));
+      if (found) {
+        queueCb(successCallback, found);
+      } else if (options && options.create) {
+        const child = new FileSystemDirectoryEntry(token, { isFile: false, name, fullPath: '/' + name, filesystem: d.filesystem, parent: this, children: [] });
+        d.children.push(child);
+        queueCb(successCallback, child);
+      } else {
+        queueCb(errorCallback, new DOMExceptionC('Directory not found.', 'NotFoundError'));
+      }
+    }
+  }
+  enumerate(FileSystemDirectoryEntry);
+  tag(FileSystemDirectoryEntry, 'FileSystemDirectoryEntry');
+
+  const makeFileSystemEntry = (file) => {
+    if (!(file instanceof FileC)) return null;
+    const rootInfo = { isFile: false, name: '', fullPath: '/', filesystem: null, parent: null, children: [] };
+    const root = new FileSystemDirectoryEntry(token, rootInfo);
+    const fs = new FileSystem(token, 'isolated', root);
+    rootInfo.filesystem = fs;
+    rootInfo.parent = root;
+    const entry = new FileSystemFileEntry(token, {
+      isFile: true,
+      name: file.name,
+      fullPath: '/' + file.name,
+      filesystem: fs,
+      parent: root,
+      file,
+    });
+    rootInfo.children.push(entry);
+    return entry;
+  };
+
+  // Content Index API (https://wicg.github.io/content-index/)
+  const CONTENT_CATEGORIES = ['', 'homepage', 'article', 'video', 'audio'];
+  const contentIndexData = new WeakMap();
+  class ContentIndex {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('ContentIndex');
+      ownTag(this, 'ContentIndex');
+      contentIndexData.set(this, args[1]);
+    }
+    add(description) {
+      const ops = contentIndexData.get(this);
+      if (!ops) return rejected(illegalOp('add', 'ContentIndex'));
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': 1 argument required, but only 0 present."));
+      }
+      if (description == null || typeof description !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': The provided value is not of type 'ContentDescription'."));
+      }
+      for (const field of ['id', 'title', 'description', 'url']) {
+        if (description[field] === undefined) {
+          return rejected(new TypeErrorC(`Failed to execute 'add' on 'ContentIndex': Failed to read the '${field}' property from 'ContentDescription': Required member is undefined.`));
+        }
+      }
+      const id = String(description.id);
+      const title = String(description.title);
+      const descText = String(description.description);
+      const rawUrl = String(description.url);
+      if (!id || !title || !descText || !rawUrl) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': ID, title, description and url must be non-empty."));
+      }
+      const category = description.category === undefined ? '' : String(description.category);
+      if (!CONTENT_CATEGORIES.includes(category)) {
+        return rejected(new TypeErrorC(`Failed to execute 'add' on 'ContentIndex': The provided value '${category}' is not a valid enum value of type ContentCategory.`));
+      }
+      let resolvedUrl;
+      try {
+        resolvedUrl = new URLC(rawUrl, ops.baseURL);
+      } catch (_) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid URL."));
+      }
+      const scopeUrl = new URLC(ops.scope);
+      if (resolvedUrl.origin !== scopeUrl.origin || !resolvedUrl.href.startsWith(scopeUrl.href)) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': URL must be within service worker scope."));
+      }
+      const icons = [];
+      if (description.icons !== undefined) {
+        if (description.icons === null || typeof description.icons !== 'object' || typeof description.icons[Symbol.iterator] !== 'function') {
+          return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Failed to read the 'icons' property from 'ContentDescription': The provided value cannot be converted to a sequence."));
+        }
+        for (const icon of description.icons) {
+          if (icon == null || typeof icon !== 'object') {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid ImageResource."));
+          }
+          if (icon.src === undefined) {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Failed to read the 'src' property from 'ImageResource': Required member is undefined."));
+          }
+          const src = String(icon.src);
+          let iconUrl;
+          try {
+            iconUrl = new URLC(src, ops.baseURL);
+          } catch (_) {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid icon URL."));
+          }
+          if (iconUrl.protocol !== 'http:' && iconUrl.protocol !== 'https:' && iconUrl.protocol !== 'data:' && iconUrl.protocol !== 'blob:') {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid icon URL scheme."));
+          }
+          const entry = { src };
+          if (icon.sizes !== undefined) entry.sizes = String(icon.sizes);
+          if (icon.type !== undefined) entry.type = String(icon.type);
+          icons.push(entry);
+        }
+      }
+      return ops.add({ id, title, description: descText, category, icons, url: rawUrl });
+    }
+    delete(id) {
+      const ops = contentIndexData.get(this);
+      if (!ops) return rejected(illegalOp('delete', 'ContentIndex'));
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'delete' on 'ContentIndex': 1 argument required, but only 0 present."));
+      }
+      return ops.delete(String(id));
+    }
+    getAll() {
+      const ops = contentIndexData.get(this);
+      if (!ops) return rejected(illegalOp('getAll', 'ContentIndex'));
+      return ops.getAll();
+    }
+  }
+  enumerate(ContentIndex);
+  tag(ContentIndex, 'ContentIndex');
+  const makeContentIndex = (ops) => new ContentIndex(token, ops);
+
   // Web MIDI API (https://webaudio.github.io/web-midi-api/)
+  function makeReadonlyMapLike(name) {
+    const data = new WeakMap();
+    const of = (self, what) => {
+      const m = data.get(self);
+      if (m === undefined) throw illegalOp(what, name);
+      return m;
+    };
+    class C {
+      constructor(t, entries) {
+        if (t !== token) throw illegal(name);
+        data.set(this, new MapC(entries));
+      }
+      get size() { return of(this, 'size').size; }
+      entries() { return of(this, 'entries').entries(); }
+      keys() { return of(this, 'keys').keys(); }
+      values() { return of(this, 'values').values(); }
+      forEach(callback, thisArg = undefined) {
+        const m = of(this, 'forEach');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'forEach' on '${name}': 1 argument required, but only 0 present.`);
+        if (typeof callback !== 'function') throw new TypeErrorC(`Failed to execute 'forEach' on '${name}': The callback provided as parameter 1 is not a function.`);
+        for (const [k, v] of m) callback.call(thisArg, v, k, this);
+      }
+      get(key) {
+        const m = of(this, 'get');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'get' on '${name}': 1 argument required, but only 0 present.`);
+        return m.get(`${key}`);
+      }
+      has(key) {
+        const m = of(this, 'has');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'has' on '${name}': 1 argument required, but only 0 present.`);
+        return m.has(`${key}`);
+      }
+    }
+    defineProperty(C.prototype, Symbol.iterator, { value: C.prototype.entries, writable: true, configurable: true });
+    defineProperty(C, 'name', { value: name, configurable: true });
+    enumerate(C);
+    tag(C, name);
+    return C;
+  }
+  const MIDIInputMap = makeReadonlyMapLike('MIDIInputMap');
+  const MIDIOutputMap = makeReadonlyMapLike('MIDIOutputMap');
+
+  const midiPortData = new WeakMap();
+  class MIDIPort extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIPort');
+      super();
+      midiPortData.set(this, args[1]);
+    }
+    get id() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('id', 'MIDIPort');
+      return d.id;
+    }
+    get manufacturer() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('manufacturer', 'MIDIPort');
+      return d.manufacturer;
+    }
+    get name() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('name', 'MIDIPort');
+      return d.name;
+    }
+    get type() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('type', 'MIDIPort');
+      return d.type;
+    }
+    get version() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('version', 'MIDIPort');
+      return d.version;
+    }
+    get state() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('state', 'MIDIPort');
+      return d.state;
+    }
+    get connection() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('connection', 'MIDIPort');
+      return d.connection;
+    }
+    open() {
+      const d = midiPortData.get(this);
+      if (!d) return rejected(illegalOp('open', 'MIDIPort'));
+      d.connection = 'open';
+      return resolved(this);
+    }
+    close() {
+      const d = midiPortData.get(this);
+      if (!d) return rejected(illegalOp('close', 'MIDIPort'));
+      d.connection = 'closed';
+      return resolved(this);
+    }
+  }
+  speechHandler(MIDIPort.prototype, 'statechange', midiPortData, 'MIDIPort');
+  enumerate(MIDIPort);
+  tag(MIDIPort, 'MIDIPort');
+
+  class MIDIInput extends MIDIPort {}
+  speechHandler(MIDIInput.prototype, 'midimessage', midiPortData, 'MIDIInput');
+  enumerate(MIDIInput);
+  tag(MIDIInput, 'MIDIInput');
+
+  class MIDIOutput extends MIDIPort {
+    send(data, timestamp = 0) {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('send', 'MIDIOutput');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'send' on 'MIDIOutput': 1 argument required, but only 0 present.");
+      void data;
+      void timestamp;
+    }
+    clear() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('clear', 'MIDIOutput');
+    }
+  }
+  enumerate(MIDIOutput);
+  tag(MIDIOutput, 'MIDIOutput');
+
+  const midiConnEventData = new WeakMap();
+  class MIDIConnectionEvent extends EventC {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': 1 argument required, but only 0 present.");
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': The provided value is not of type 'MIDIConnectionEventInit'.");
+      }
+      let port = null;
+      if (init != null && init.port !== undefined && init.port !== null) {
+        if (!midiPortData.has(init.port)) {
+          throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': Failed to read the 'port' property from 'MIDIConnectionEventInit': Failed to convert value to 'MIDIPort'.");
+        }
+        port = init.port;
+      }
+      super(type, init);
+      ownTag(this, 'MIDIConnectionEvent');
+      midiConnEventData.set(this, { port });
+    }
+    get port() {
+      const s = midiConnEventData.get(this);
+      if (!s) throw illegalOp('port', 'MIDIConnectionEvent');
+      return s.port;
+    }
+  }
+  enumerate(MIDIConnectionEvent, 1);
+  tag(MIDIConnectionEvent, 'MIDIConnectionEvent');
+
   const midiAccessData = new WeakMap();
   class MIDIAccess extends EventTargetC {
     constructor(...args) {
       if (args[0] !== token) throw illegal('MIDIAccess');
       super();
       ownTag(this, 'MIDIAccess');
-      midiAccessData.set(this, { inputs: new Map(), outputs: new Map(), sysexEnabled: !!args[1] });
+      midiAccessData.set(this, { inputs: new MIDIInputMap(token), outputs: new MIDIOutputMap(token), sysexEnabled: !!args[1] });
     }
     get inputs() {
       const s = midiAccessData.get(this);
@@ -2242,7 +2767,7 @@
       return s.data;
     }
   }
-  enumerate(MIDIMessageEvent);
+  enumerate(MIDIMessageEvent, 1);
   tag(MIDIMessageEvent, 'MIDIMessageEvent');
 
   const requestMIDIAccess = (options = undefined) => {
@@ -2271,6 +2796,7 @@
   let serial = null;
   let hid = null;
   let managed = null;
+  let audioSessionInst = null;
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -2282,6 +2808,26 @@
     permissions: new Permissions(token),
     clipboard: clipboardInstance,
     fireClipboardChange,
+    get audioSession() {
+      return audioSessionInst ??= new AudioSession(token);
+    },
+    AudioSession,
+    canShare,
+    share,
+    FileSystem,
+    FileSystemEntry,
+    FileSystemFileEntry,
+    FileSystemDirectoryEntry,
+    FileSystemDirectoryReader,
+    makeFileSystemEntry,
+    ContentIndex,
+    makeContentIndex,
+    MIDIInputMap,
+    MIDIOutputMap,
+    MIDIPort,
+    MIDIInput,
+    MIDIOutput,
+    MIDIConnectionEvent,
     get keyboard() {
       return keyboard ??= new Keyboard(token);
     },

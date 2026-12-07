@@ -127,6 +127,9 @@ pub(crate) enum QueryKind {
     ShowNotification { title: String, tag: String, options_json: String },
     GetNotifications { tag: String },
     CloseNotification(u64),
+    ContentIndexAdd { id: String, json: String },
+    ContentIndexDelete { id: String },
+    ContentIndexGetAll,
     NavigateClient { client: String, url: String },
     Navigate { client_id: String, url: String },
 }
@@ -557,6 +560,8 @@ pub(crate) struct Registration {
     /// Persistent notifications shown on this registration (`showNotification` / `getNotifications`),
     /// shared across all windows/iframes of the registration and preserved across reloads.
     notifications: RefCell<Vec<StoredNotification>>,
+    /// Content Index entries registered on this registration (`registration.index`).
+    content_index: RefCell<Vec<(String, String)>>,
 }
 
 struct StoredNotification {
@@ -1634,6 +1639,15 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             registration.notifications.borrow_mut().retain(|n| n.id != nid);
             Ok(String::new())
         }
+        QueryKind::ContentIndexAdd { id, json } => {
+            content_index_add(&registration, id, json);
+            Ok(String::new())
+        }
+        QueryKind::ContentIndexDelete { id } => {
+            content_index_delete(&registration, &id);
+            Ok(String::new())
+        }
+        QueryKind::ContentIndexGetAll => Ok(content_index_get_all(&registration)),
         QueryKind::Navigate { .. } => reply_error("TypeError", "Navigation is not supported."),
     }
 }
@@ -2171,6 +2185,7 @@ fn register(
                 preload_header: RefCell::new("true".to_owned()),
                 last_worker_update: Cell::new(None),
                 notifications: RefCell::new(Vec::new()),
+                content_index: RefCell::new(Vec::new()),
             });
             registry.registrations.borrow_mut().push(registration.clone());
             registration
@@ -2774,6 +2789,29 @@ fn same_origin_registration(page: &Rc<PageDom>, id: u64) -> Option<Rc<Registrati
     page.context_services().service_workers.by_id(id).filter(|r| r.shares_storage(&client))
 }
 
+fn content_index_add(reg: &Rc<Registration>, id: String, json: String) {
+    let mut list = reg.content_index.borrow_mut();
+    if let Some(existing) = list.iter_mut().find(|(k, _)| *k == id) {
+        existing.1 = json;
+    } else {
+        list.push((id, json));
+    }
+}
+
+fn content_index_delete(reg: &Rc<Registration>, id: &str) {
+    reg.content_index.borrow_mut().retain(|(k, _)| k != id);
+}
+
+fn content_index_get_all(reg: &Rc<Registration>) -> String {
+    let out: Vec<serde_json::Value> = reg
+        .content_index
+        .borrow()
+        .iter()
+        .filter_map(|(_, json)| serde_json::from_str(json).ok())
+        .collect();
+    serde_json::Value::Array(out).to_string()
+}
+
 fn existing<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Object<'s>>> {
     let holder = crate::worker_scope::module_holder(s, page)?;
     Ok(s.get_hidden(holder, KEY)?.and_then(|v| v.as_object()))
@@ -3093,6 +3131,37 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("clearNotifications", clear_notifs.value())?;
+    native.set_atom("makeContentIndex", crate::navigator_extras::member(s, &page, "makeContentIndex")?)?;
+    let ci_add = s.function("contentIndexAdd", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let id = a.get(1).to_string()?;
+        let json = a.get(2).to_string()?;
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            content_index_add(&reg, id, json);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("contentIndexAdd", ci_add.value())?;
+    let ci_del = s.function("contentIndexDelete", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let id = a.get(1).to_string()?;
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            content_index_delete(&reg, &id);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("contentIndexDelete", ci_del.value())?;
+    let ci_all = s.function("contentIndexGetAll", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let json = same_origin_registration(&page, reg_id)
+            .map(|reg| content_index_get_all(&reg))
+            .unwrap_or_else(|| "[]".to_owned());
+        Ok(s.string(&json))
+    })?;
+    native.set_atom("contentIndexGetAll", ci_all.value())?;
     let initial = s.object();
     let controller = client.as_ref().and_then(|c| c.controller.borrow().clone());
     initial.set_atom("controller", controller.map_or_else(|| s.null(), |v| s.string(&v.json())))?;
