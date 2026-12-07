@@ -493,12 +493,7 @@ pub fn compute_replaced_layout(
                         height: width / ratio,
                     }
                 } else {
-                    // Contain within the default object size
-                    let scale = (default_size.width / ratio).min(default_size.height);
-                    Size {
-                        width: scale * ratio,
-                        height: scale,
-                    }
+                    Size::ZERO
                 }
             }
             None => default_size,

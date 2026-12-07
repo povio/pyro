@@ -444,6 +444,7 @@ fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>
     // The element focus leaves for nothing is the sequential focus navigation starting point.
     if related.is_none() {
         page.sequential_start.set(Some(el));
+        page.sequential_start_column.set(None);
     }
     let held = page.space_target.take().is_some();
     if page.dom.borrow().activated(doc) == Some(el) && (held || space_clickable(&page.dom.borrow(), el)) {
@@ -566,6 +567,7 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
             dom.queue_focus_reset(doc);
             if prev_anchor.is_some() {
                 page.sequential_start.set(prev_anchor);
+                page.sequential_start_column.set(None);
             }
         }
     }
@@ -2400,6 +2402,7 @@ fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId)
     if let Some((owner, true)) = marker {
         page.pointer_modality.set(true);
         page.sequential_start.set(None);
+        page.sequential_start_column.set(None);
         focus_element_with_options(page, owner, true);
         let focused = page.dom.borrow().focused(doc).ok().flatten() == Some(owner);
         if focused {
@@ -2415,6 +2418,7 @@ fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId)
     if matches!(button, Some((_, true))) {
         page.pointer_modality.set(true);
         page.sequential_start.set(None);
+        page.sequential_start_column.set(None);
         focus_element_with_options(page, target, true);
         return page.dom.borrow().focused(doc).ok().flatten() == Some(target);
     }
@@ -3829,6 +3833,7 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
         // text directive scrolled to (still in the document) is where the Tab starts from.
         let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
+        let start_col = page.sequential_start_column.take().filter(|&(n, _)| dom.is_connected(n).unwrap_or(false));
         let current = dom.focused(doc).ok().flatten().or(start);
         let owner_of = |n: NodeId| dom.focusgroup_owner_of(n).map(|(o, _)| o);
         let leaving = current.and_then(owner_of);
@@ -3850,7 +3855,37 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
             owner
         };
         let passing = leaving.or(popover_exit);
-        let mut next = step(current);
+        let mut next = if current.is_none() && !backward {
+            if let Some((col_container, col_idx)) = start_col {
+                let is_descendant = |node: NodeId| -> bool {
+                    let mut cur = flat_parent_element(&dom, node);
+                    while let Some(p) = cur {
+                        if p == col_container {
+                            return true;
+                        }
+                        cur = flat_parent_element(&dom, p);
+                    }
+                    false
+                };
+                let mut cand = step(Some(col_container));
+                let mut guard = 0usize;
+                while let Some(c) = cand {
+                    if !is_descendant(c) || guard > 100_000 {
+                        break;
+                    }
+                    if layout.node_starts_in_column(&dom, col_container, c).is_some_and(|col| col >= col_idx) {
+                        break;
+                    }
+                    guard += 1;
+                    cand = step(Some(c));
+                }
+                cand
+            } else {
+                step(current)
+            }
+        } else {
+            step(current)
+        };
         // Tab from an item that keeps the arrow keys goes to the adjacent
         // item of its focusgroup, the way out of it. An element past the
         // group (another focusgroup's item included) is reached as from any
@@ -5126,6 +5161,7 @@ fn dispatch_mouse_inner(
                     Some(f) => {
                         page.pointer_modality.set(true);
                         page.sequential_start.set(None);
+                        page.sequential_start_column.set(None);
                         // A mouse focus is a click, not interest (`interest::focus_changed`).
                         crate::interest::pointer_focus(page, |page| focus_element_with_options(page, f, true))
                     }
@@ -5146,6 +5182,7 @@ fn dispatch_mouse_inner(
                         // that cannot take focus moves it there, so Tab goes on from the clicked
                         // node (after the blur, whose own starting point it replaces).
                         page.sequential_start.set(Some(target));
+                        page.sequential_start_column.set(None);
                     }
                 }
             }
@@ -5336,7 +5373,16 @@ fn dispatch_mouse_inner(
                         Some((origin, delta)) => {
                             page.layout.borrow_mut().activate_scroll_button(&page.dom.borrow(), origin, delta)
                         }
-                        None => page.layout.borrow_mut().activate_scroll_marker_at(&page.dom.borrow(), (m.x, m.y)),
+                        None => {
+                            let marker_target = page.layout().scroll_marker_target_at(&page.dom.borrow(), (m.x, m.y));
+                            if let Some((container, Some(col_idx))) = marker_target {
+                                if page.dom.borrow().focused(page.document()).ok().flatten().is_none() {
+                                    page.sequential_start.set(None);
+                                    page.sequential_start_column.set(Some((container, col_idx)));
+                                }
+                            }
+                            page.layout.borrow_mut().activate_scroll_marker_at(&page.dom.borrow(), (m.x, m.y))
+                        }
                     };
                     for scrolled in moved {
                         let node = match scrolled {

@@ -54,6 +54,9 @@ pub(in super::super) struct GridItem {
     pub min_size_keyword: Size<Dimension>,
     /// The item's max_size style
     pub max_size: Size<LengthPercentageAuto>,
+    /// pyro: its `max-width`/`max-height` when they are `min-content` or `max-content`
+    /// ([`GridItemStyle::grid_max_size_keyword`]).
+    pub max_size_keyword: Size<Dimension>,
     /// The item's aspect_ratio style
     pub aspect_ratio: Option<f32>,
     /// The item's padding style
@@ -195,6 +198,7 @@ impl GridItem {
             min_size: style.min_size(),
             min_size_keyword: style.grid_min_size_keyword(),
             max_size: style.max_size(),
+            max_size_keyword: style.grid_max_size_keyword(),
             aspect_ratio: style.aspect_ratio(),
             padding: style.padding(),
             border: style.border(),
@@ -541,11 +545,20 @@ impl GridItem {
         if let Some(width) = keyword_min_width(tree, self.node, self.min_size_keyword.width, grid_area_size) {
             min_size.width = min_size.width.maybe_max(Some(width)).or(Some(width));
         }
-        let max_size = self
+        if let Some(height) = keyword_size(tree, self.node, self.min_size_keyword.height, crate::geometry::AbsoluteAxis::Vertical, grid_area_size) {
+            min_size.height = min_size.height.maybe_max(Some(height)).or(Some(height));
+        }
+        let mut max_size = self
             .max_size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment);
+        if let Some(width) = keyword_size(tree, self.node, self.max_size_keyword.width, crate::geometry::AbsoluteAxis::Horizontal, grid_area_size) {
+            max_size.width = max_size.width.maybe_min(Some(width)).or(Some(width));
+        }
+        if let Some(height) = keyword_size(tree, self.node, self.max_size_keyword.height, crate::geometry::AbsoluteAxis::Vertical, grid_area_size) {
+            max_size.height = max_size.height.maybe_min(Some(height)).or(Some(height));
+        }
 
         let grid_area_minus_item_margins_size = grid_area_size.maybe_sub(margins).maybe_max(Size::ZERO);
 
@@ -956,15 +969,25 @@ impl GridItem {
                 // browser does (https://github.com/w3c/csswg-drafts/issues/6348).
                 let min_size = self.min_size.get(axis);
                 let max_size = self.max_size.get(axis);
-                if min_size.is_auto() && max_size.is_auto() {
+                let min_kw = self.min_size_keyword.get(axis);
+                let max_kw = self.max_size_keyword.get(axis);
+                let has_kw = min_kw.is_sizing_keyword() || max_kw.is_sizing_keyword();
+                if min_size.is_auto() && max_size.is_auto() && !has_kw {
                     return size;
                 }
                 let basis = grid_area_size.get(axis);
                 let max_size_basis = if self.is_replaced { basis.or(Some(0.0)) } else { basis };
                 let adjustment = box_sizing_adjustment.get(axis);
-                let min_size = min_size.maybe_resolve(basis, |val, basis| tree.calc(val, basis));
-                let max_size = max_size.maybe_resolve(max_size_basis, |val, basis| tree.calc(val, basis));
-                size.maybe_clamp(min_size.maybe_add(adjustment), max_size.maybe_add(adjustment))
+                let mut min_size = min_size.maybe_resolve(basis, |val, basis| tree.calc(val, basis)).maybe_add(adjustment);
+                let mut max_size = max_size.maybe_resolve(max_size_basis, |val, basis| tree.calc(val, basis)).maybe_add(adjustment);
+                let abs_axis = axis.as_abs_naive();
+                if let Some(kw_min) = keyword_size(tree, self.node, min_kw, abs_axis, grid_area_size) {
+                    min_size = min_size.maybe_max(Some(kw_min)).or(Some(kw_min));
+                }
+                if let Some(kw_max) = keyword_size(tree, self.node, max_kw, abs_axis, grid_area_size) {
+                    max_size = max_size.maybe_min(Some(kw_max)).or(Some(kw_max));
+                }
+                size.maybe_clamp(min_size, max_size)
             })
             .or_else(|| {
                 // A preferred size that is a sizing keyword other than `stretch` does not behave as auto,
@@ -1090,6 +1113,16 @@ pub(in crate::compute::grid) fn keyword_min_width(
     keyword: Dimension,
     parent_size: Size<Option<f32>>,
 ) -> Option<f32> {
+    keyword_size(tree, node, keyword, crate::geometry::AbsoluteAxis::Horizontal, parent_size)
+}
+
+pub(in crate::compute::grid) fn keyword_size(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    keyword: Dimension,
+    axis: crate::geometry::AbsoluteAxis,
+    parent_size: Size<Option<f32>>,
+) -> Option<f32> {
     let available = if keyword.0.is_max_content() {
         AvailableSpace::MaxContent
     } else if keyword.0.is_min_content() {
@@ -1097,13 +1130,17 @@ pub(in crate::compute::grid) fn keyword_min_width(
     } else {
         return None;
     };
+    let available_space = match axis {
+        crate::geometry::AbsoluteAxis::Horizontal => Size { width: available, height: AvailableSpace::MaxContent },
+        crate::geometry::AbsoluteAxis::Vertical => Size { width: AvailableSpace::MaxContent, height: available },
+    };
     Some(tree.measure_child_size(
         node,
         Size::NONE,
         parent_size,
-        Size { width: available, height: AvailableSpace::MaxContent },
+        available_space,
         SizingMode::ContentSize,
-        crate::geometry::AbsoluteAxis::Horizontal,
+        axis,
         Line::FALSE,
     ))
 }

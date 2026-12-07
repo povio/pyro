@@ -1845,12 +1845,24 @@ impl Layout {
         let sticky = self.sticky_map(dom);
         let (kx, ky) = self.sticky_shift_in(dom, &sticky, el);
         // Transforms move neither box (CSSOM View: offsets are in layout coordinates).
-        let origin = |b: &LayoutBox| b.layout_origin.map_or((b.rect.x, b.rect.y), |[x, y]| (x, y));
-        let (bx, by) = origin(&b);
+        // When a box is split into fragments (columns/lines), CSSOM View reports the first
+        // fragment's border-box origin rather than the bounding union's min corner.
+        let origin = |id: NodeId, b: &LayoutBox| {
+            if let Some([x, y]) = b.layout_origin {
+                return (x, y);
+            }
+            if let Some(q) = self.box_quads(dom, id) {
+                if let Some(first) = q.fragments.first() {
+                    return (first[0], first[1]);
+                }
+            }
+            (b.rect.x, b.rect.y)
+        };
+        let (bx, by) = origin(el, &b);
         match parent.and_then(|p| Some((p, self.layout_box(dom, p)?))) {
             Some((parent, p)) => {
                 let (px, py) = self.sticky_shift_in(dom, &sticky, parent);
-                let (ox, oy) = origin(&p);
+                let (ox, oy) = origin(parent, &p);
                 (bx + kx - ox - px - p.border[LEFT], by + ky - oy - py - p.border[TOP])
             }
             None => (bx + kx, by + ky),
@@ -4000,6 +4012,33 @@ impl Layout {
             {
                 continue;
             }
+            if geometry.has_fragments {
+                let b_rect = result.boxes[&el].rect;
+                let fragments = geometry
+                    .fragments
+                    .entry(el)
+                    .or_insert_with(|| {
+                        let source = self.external.as_ref()?;
+                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
+                        let (dx, dy) = (r.x - b_rect.x, r.y - b_rect.y);
+                        Some(
+                            pieces
+                                .iter()
+                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
+                                .collect(),
+                        )
+                    })
+                    .clone();
+                if let Some(frags) = fragments {
+                    for frag in &*frags {
+                        if !frag.x.is_nan() && !frag.y.is_nan() && frag.width >= 0.0 && frag.height >= 0.0 {
+                            els.push(el);
+                            rects.push(*frag);
+                        }
+                    }
+                    continue;
+                }
+            }
             els.push(el);
             rects.push(r);
             if r.width == 0.0 || r.height == 0.0 {
@@ -4208,9 +4247,36 @@ impl Layout {
                 continue;
             }
             let r = self.hit_test_client_rect(dom, result, el, geometry);
+            // A box split into fragments (columns, repeated table headers/footers) is hit in one
+            // of them; repeated sections can fall outside `b.rect`, so resolve fragments first.
+            let fragments = if geometry.has_fragments {
+                geometry
+                    .fragments
+                    .entry(el)
+                    .or_insert_with(|| {
+                        let source = self.external.as_ref()?;
+                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
+                        let (dx, dy) = (r.x - b.rect.x, r.y - b.rect.y);
+                        Some(
+                            pieces
+                                .iter()
+                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
+                                .collect(),
+                        )
+                    })
+                    .clone()
+            } else {
+                None
+            };
             // (Nor is a box a line clamp discarded: `ExternalBox::hidden`.)
-            let hit = inside(&r) || ((r.width == 0.0 || r.height == 0.0)
-                && self.overflowing_text_hits(el, b.rect, r, geometry).iter().any(inside));
+            let hit = match fragments.as_ref() {
+                Some(f) => f.iter().any(|frag| inside(frag)),
+                None => {
+                    inside(&r)
+                        || ((r.width == 0.0 || r.height == 0.0)
+                            && self.overflowing_text_hits(el, b.rect, r, geometry).iter().any(inside))
+                }
+            };
             if b.hidden || !hit || !self.is_visible(dom, el) {
                 continue;
             }
@@ -4225,28 +4291,6 @@ impl Layout {
             // is never hit: Chrome's elementFromPoint answers the cell or table under it.
             if self.style.computed(dom, el).is_some_and(|c| c.box_kind == crate::style::BoxKind::TableColumn) {
                 continue;
-            }
-            // A box split into fragments (columns) is hit in one of them: its rect is their union.
-            if geometry.has_fragments {
-                let fragments = geometry
-                    .fragments
-                    .entry(el)
-                    .or_insert_with(|| {
-                        let source = self.external.as_ref()?;
-                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
-                        // Moved as the union is (scroll and sticky offsets, the window scroll).
-                        let (dx, dy) = (r.x - b.rect.x, r.y - b.rect.y);
-                        Some(
-                            pieces
-                                .iter()
-                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
-                                .collect(),
-                        )
-                    })
-                    .clone();
-                if fragments.is_some_and(|f| !f.iter().any(|f| inside(f))) {
-                    continue;
-                }
             }
             if self.is_table_row_box(dom, el) {
                 continue;
@@ -7129,6 +7173,50 @@ impl Layout {
         self.activate_marker_target(dom, &source, key, column)
     }
 
+    /// pyro: the target element and column index (if a `::column::scroll-marker`) of the
+    /// `::scroll-marker` at viewport point `point`.
+    pub fn scroll_marker_target_at(&self, dom: &Dom, point: (f64, f64)) -> Option<(NodeId, Option<u32>)> {
+        let source = self.synced_geometry_source(dom)?;
+        let doc_point = (point.0 + self.window_scroll.0 as f64, point.1 + self.window_scroll.1 as f64);
+        let (key, column) = source.scroll_marker_at(doc_point.0, doc_point.1)?;
+        Some((crate::geometry::node_of(dom, key)?, column))
+    }
+
+    /// pyro: the 0-based column ordinal in multi-column `container` where `node`'s first fragment
+    /// starts, in strip/column box coordinates.
+    pub fn node_starts_in_column(&self, dom: &Dom, container: NodeId, node: NodeId) -> Option<u32> {
+        let source = self.synced_geometry_source(dom)?;
+        let c_key = crate::snapshot::render_key(container);
+        let cols = source.column_boxes(c_key);
+        if cols.is_empty() {
+            return None;
+        }
+        let c_box = self.layout_box(dom, container)?;
+        let n_key = crate::snapshot::render_key(node);
+        let first = source
+            .element_fragments(n_key)
+            .and_then(|mut frags| (!frags.is_empty()).then(|| frags.remove(0)))
+            .or_else(|| self.layout_box(dom, node).map(|b| [b.rect.x, b.rect.y, b.rect.width, b.rect.height]))?;
+        let sx = self.scroll_left(container) as f64;
+        let sy = self.scroll_top(container) as f64;
+        let fx = first[0] - c_box.rect.x + sx;
+        let fy = first[1] - c_box.rect.y + sy;
+        let px = fx + (first[2] * 0.5).min(1.0);
+        let py = fy + (first[3] * 0.5).min(1.0);
+        if let Some(i) = cols.iter().position(|&[cx, cy, cw, ch]| px >= cx && px < cx + cw && py >= cy && py < cy + ch) {
+            return Some(i as u32);
+        }
+        cols.iter()
+            .enumerate()
+            .min_by(|(_, &[ax, ay, aw, ah]), (_, &[bx, by, bw, bh])| {
+                let dist = |v: f64, lo: f64, size: f64| {
+                    if v < lo { lo - v } else if v >= lo + size { v - (lo + size) } else { 0.0 }
+                };
+                dist(py, ay, ah).total_cmp(&dist(py, by, bh)).then_with(|| dist(px, ax, aw).total_cmp(&dist(px, bx, bw)))
+            })
+            .map(|(i, _)| i as u32)
+    }
+
     /// pyro: the scroll container whose `::scroll-marker-group` holds the marker at the client point
     /// (the group the press on it focuses), and whether the group is in tabs mode (its markers
     /// take the focus: CSS Overflow 5 § 3.1, `scroll-marker-group: tabs`).
@@ -7194,22 +7282,61 @@ impl Layout {
         let Some(index) = column else {
             return self.scroll_marker_target_into_view(dom, target);
         };
-        let Some(&[cx, _cy, cw, _ch]) = source.column_boxes(key).get(index as usize) else { return Vec::new() };
-        let value = |name: &str| self.style.computed_value(dom, target, name).unwrap_or_default();
-        let border_left = value("border-left-width").trim_end_matches("px").parse::<f64>().unwrap_or(0.0);
+        let Some(&[cx, cy, cw, ch]) = source.column_boxes(key).get(index as usize) else { return Vec::new() };
+        let mut cur = Some(target);
+        while let Some(node) = cur {
+            if self.is_root_container(dom, node) || self.is_scroll_container(dom, node) {
+                break;
+            }
+            cur = flat_parent_element(dom, node);
+        }
         let align = self.computed_pseudo_style_value(dom, target, &style::selector_parser::PseudoElement::Column, "scroll-snap-align");
-        let mut parts = align.split_whitespace();
-        let block = parts.next().unwrap_or("none").to_owned();
-        let inline = parts.next().map(str::to_owned).unwrap_or(block);
-        let width = self.client_width(dom, target) as f64;
-        let left = cx - border_left;
-        let x = match inline.as_str() {
-            "center" => left + cw / 2.0 - width / 2.0,
-            "end" => left + cw - width,
-            _ => left,
+        let align_offsets = |mode| {
+            let [align_x, align_y] = snap_alignment(&align, mode);
+            let pick = |keyword: &str| -> ScrollOffsetFn {
+                match keyword {
+                    "center" => ScrollAlign::Center,
+                    "end" => ScrollAlign::End,
+                    _ => ScrollAlign::Start,
+                }
+                .offset_fn()
+            };
+            (pick(align_x), pick(align_y))
         };
-        if self.element_scroll_to(dom, target, Some(x.round().max(0.0) as i32), None) {
-            vec![ScrollTarget::Container(target)]
+        let Some(node) = cur.filter(|&node| !self.is_root_container(dom, node)) else {
+            let mode = self.style.stylo_style(dom, target).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |s| s.writing_mode);
+            let (ox, oy) = align_offsets(mode);
+            let b = self.bounding_client_rect(dom, target);
+            let (vw, vh) = (self.inner_width() as f64, self.inner_height() as f64);
+            let left = ox(b.left() + cx, cw, vw, self.window_scroll.0 as i64);
+            let top = oy(b.top() + cy, ch, vh, self.window_scroll.1 as i64);
+            return if self.window_scroll_to(dom, left, top) {
+                vec![ScrollTarget::Viewport]
+            } else {
+                Vec::new()
+            };
+        };
+        let mode = self.style.stylo_style(dom, node).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |s| s.writing_mode);
+        let (ox, oy) = align_offsets(mode);
+        let (x, width, y, height) = if node == target {
+            (
+                cx - self.client_left(dom, node) - self.scroll_left(node) as f64,
+                cw,
+                cy - self.client_top(dom, node) - self.scroll_top(node) as f64,
+                ch,
+            )
+        } else {
+            let target_box = self.bounding_client_rect(dom, target);
+            let col_rect = Rect { x: target_box.left() + cx, y: target_box.top() + cy, width: cw, height: ch };
+            self.rect_in_scrollport(dom, node, col_rect)
+        };
+        let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
+        let alignment = RevealAlignment::logical(ScrollAlign::Start, ScrollAlign::Start);
+        let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
+        let left = ox(x - pl, width, (port_width - pl - pr).max(0.0), self.scroll_left(node) as i64);
+        let top = oy(y - pt, height, (port_height - pt - pb).max(0.0), self.scroll_top(node) as i64);
+        if self.element_scroll_to(dom, node, left, top) {
+            vec![ScrollTarget::Container(node)]
         } else {
             Vec::new()
         }

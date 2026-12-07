@@ -85,8 +85,8 @@ pub struct StickyBox {
     pub cb: Option<u64>,
 }
 
-/// A box's place in its containing block (CSS px): its location, then its CSS transform.
-pub(crate) fn placement(doc: &BaseDocument, node: &blitz_dom::Node, scale: f64) -> Affine {
+/// A box's layout place in its containing block (CSS px): its location without CSS transforms.
+fn layout_placement(doc: &BaseDocument, node: &blitz_dom::Node) -> Affine {
     let location = doc.physical_unrounded_layout(node.id).location;
     // Blitz lays out an SVG `<foreignObject>` as a root (ignoring SVG `x`/`y` and applying CSS
     // margin to `location`); its placement in its `<svg>` container is its SVG `(x, y)` only.
@@ -110,14 +110,22 @@ pub(crate) fn placement(doc: &BaseDocument, node: &blitz_dom::Node, scale: f64) 
     } else {
         (location.x as f64, location.y as f64)
     };
-    // Blitz keeps the CSS transform's translation in device px
-    // (`Node::set_transform`); this chain is in CSS px.
-    let own = node.transform().as_deref().copied().map_or(Affine::IDENTITY, |t| {
+    let delta = node.anchor_scroll_offset();
+    Affine::translate((base_x + delta.x, base_y + delta.y))
+}
+
+fn own_transform(node: &blitz_dom::Node, scale: f64) -> Affine {
+    node.transform().as_deref().copied().map_or(Affine::IDENTITY, |t| {
         let [a, b, c, d, e, f] = t.as_coeffs();
         Affine::new([a, b, c, d, e / scale, f / scale])
-    });
-    let delta = node.anchor_scroll_offset();
-    Affine::translate((base_x + delta.x, base_y + delta.y)) * own
+    })
+}
+
+/// A box's place in its containing block (CSS px): its location, then its CSS transform.
+pub(crate) fn placement(doc: &BaseDocument, node: &blitz_dom::Node, scale: f64) -> Affine {
+    // Blitz keeps the CSS transform's translation in device px
+    // (`Node::set_transform`); this chain is in CSS px.
+    layout_placement(doc, node) * own_transform(node, scale)
 }
 
 fn is_svg_foreign_object(node: &blitz_dom::Node) -> bool {
@@ -716,6 +724,17 @@ impl Geometry {
         if !any {
             return None;
         }
+        // Pure 2D translations are already exact in element/fragment rects; only non-translation
+        // 2D/3D transforms and perspective planes need inverse local-point hit testing (which in
+        // multicol would otherwise test against only the first column's transform).
+        if plane_node.is_none() {
+            if let Some((t, _, false)) = self.transform_and_planes(doc, id) {
+                let [a, b, c, d, _, _] = t.as_coeffs();
+                if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+                    return None;
+                }
+            }
+        }
         const EDGE: f64 = 1e-3;
         let l = doc.physical_unrounded_layout(id);
         let (w, h) = (l.size.width as f64, l.size.height as f64);
@@ -751,6 +770,12 @@ impl Geometry {
         self.columns_pieces(doc, id)?.into_iter().reduce(|a, b| a.union(b))
     }
 
+    /// pyro: like [`Geometry::columns_box`], including repeated hit fragments and initial-consumption
+    /// clamping, returning their union whenever at least one piece is shown.
+    pub(crate) fn columns_hit_box(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
+        self.column_rects_in(doc, id, true, false, None)?.into_iter().reduce(|a, b| a.union(b))
+    }
+
     /// pyro: the border box of `id` cut at the column breaks it spans, each piece shown in its
     /// column (document CSS px; Chromium's fragments, which `getClientRects` lists and hit
     /// testing tests one by one). `None` when no multi-column container shows it.
@@ -759,13 +784,13 @@ impl Geometry {
     }
 
     pub(crate) fn column_rects(&self, doc: &BaseDocument, id: NodeId, for_hit: bool) -> Option<Vec<Rect>> {
-        self.column_rects_in(doc, id, for_hit, None)
+        self.column_rects_in(doc, id, for_hit, for_hit, None)
     }
 
     /// [`Geometry::column_rects`] of `local` (in `id`'s own coordinates) instead of `id`'s border
     /// box: a table column or column group has no box of its own, its tracks are a rectangle of the
     /// table's (`column_track_local`).
-    fn column_rects_in(&self, doc: &BaseDocument, id: NodeId, for_hit: bool, local: Option<Rect>) -> Option<Vec<Rect>> {
+    fn column_rects_in(&self, doc: &BaseDocument, id: NodeId, for_hit: bool, only_fragmented: bool, local: Option<Rect>) -> Option<Vec<Rect>> {
         if !doc.has_multicol() {
             return None;
         }
@@ -779,12 +804,32 @@ impl Geometry {
         };
         let scale = doc.viewport().scale_f64();
         // `chain` (leaf first, up to the container's child) places a box in the container's strip.
+        // CSS Break 3 § 7: fragmentation cuts the untransformed layout flow, then pure 2D
+        // translations in `chain` shift the resulting fragments afterward.
+        let mut chain_tx = 0.0;
+        let mut chain_ty = 0.0;
+        let all_translations = chain.iter().all(|node| {
+            if node.plane_3d().is_some_and(is_projective_plane) {
+                return false;
+            }
+            let [a, b, c, d, e, f] = own_transform(node, scale).as_coeffs();
+            if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+                chain_tx += e;
+                chain_ty += f;
+                true
+            } else {
+                false
+            }
+        });
         let to_strip = |chain: &[&blitz_dom::Node]| {
             let last = chain.len() - 1;
-            let mut below = placement(doc, chain[last], scale);
+            let place = |node: &blitz_dom::Node| {
+                if all_translations { layout_placement(doc, node) } else { placement(doc, node, scale) }
+            };
+            let mut below = place(chain[last]);
             for j in (0..last).rev() {
                 let scroll = chain[j + 1].scroll_offset();
-                below = below * Affine::translate((-scroll.x, -scroll.y)) * placement(doc, chain[j], scale);
+                below = below * Affine::translate((-scroll.x, -scroll.y)) * place(chain[j]);
             }
             below
         };
@@ -831,6 +876,20 @@ impl Geometry {
                     let top = f64::from(f.top);
                     let dx = f64::from(f.offset.x);
                     out.push((Rect::new(strip.x0 + dx, top, strip.x1 + dx, top), None));
+                }
+            }
+            if for_hit {
+                for f in &columns.repeated {
+                    if f.spanner {
+                        continue;
+                    }
+                    let (y0, y1) = (strip.y0.max(f.start as f64), strip.y1.min(f.end as f64));
+                    let shows =
+                        if strip.height() > 0.0 { y1 > y0 } else { strip.y0 >= f.start as f64 && strip.y0 < f.end as f64 };
+                    if shows {
+                        let piece = Rect::new(strip.x0, y0, strip.x1, y1) + kurbo::Vec2::new(f.offset.x as f64, f.offset.y as f64);
+                        out.push((piece, (strip.height() > 0.0).then_some(y1 - y0)));
+                    }
                 }
             }
             if axes != Affine::IDENTITY {
@@ -902,8 +961,9 @@ impl Geometry {
         }
         let (t, _) = self.transform(doc, container.id)?;
         let scroll = container.scroll_offset();
-        let base = t * Affine::translate((-scroll.x, -scroll.y));
-        (restricted || if for_hit { out.len() > 1 } else { !out.is_empty() })
+        let shift = if all_translations { Affine::translate((chain_tx, chain_ty)) } else { Affine::IDENTITY };
+        let base = t * Affine::translate((-scroll.x, -scroll.y)) * shift;
+        (restricted || if only_fragmented { out.len() > 1 || (all_translations && (chain_tx != 0.0 || chain_ty != 0.0)) } else { !out.is_empty() })
             .then(|| out.into_iter().map(|(rect, _)| base.transform_rect_bbox(rect)).collect())
     }
 
@@ -1314,6 +1374,13 @@ impl Geometry {
     /// Rows have no Blitz box. Project their actual grid track instead of
     /// unioning cells, since a cell originating here may span later rows.
     fn row_track_box(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
+        if let Some(pieces) = self.row_or_group_pieces(doc, id, false) {
+            if let Some(rect) = pieces.into_iter().reduce(|a, b| a.union(b)) {
+                let table = table_of(doc, id)?;
+                let (_, fixed) = self.transform(doc, table)?;
+                return Some(LayoutBox::from_rect(rect, fixed));
+            }
+        }
         let table = table_of(doc, id)?;
         self.row_tracks_apply(doc, table)?;
         // Table/ancestor transforms are handled below. Keep the old child
@@ -1353,7 +1420,86 @@ impl Geometry {
     fn column_track_box(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
         let (table, local) = self.column_track_local(doc, id)?;
         let (transform, fixed) = self.transform(doc, table)?;
+        if let Some(pieces) = self.column_rects_in(doc, table, false, false, Some(local)) {
+            if let Some(rect) = pieces.into_iter().reduce(|a, b| a.union(b)) {
+                return Some(LayoutBox::from_rect(rect, fixed));
+            }
+        }
         Some(LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed))
+    }
+
+    /// The table of row or row group `id` and its tracks' rectangle in the table's coordinates.
+    fn row_or_group_local(&self, doc: &BaseDocument, id: NodeId) -> Option<(NodeId, Rect)> {
+        let table = table_of(doc, id)?;
+        if !self.in_layout_tree(doc, table) {
+            return None;
+        }
+        let mut ancestor = id;
+        while ancestor != table {
+            let node = doc.get_node(ancestor)?;
+            if transformed_table_part(node) {
+                return None;
+            }
+            ancestor = node.parent?;
+        }
+        let table_node = doc.get_node(table)?;
+        let wm = table_node.primary_styles()?.writing_mode;
+        let element = table_node.element_data()?;
+        let blitz_dom::node::SpecialElementData::TableRoot(context) = &element.special_data else { return None };
+        let info = context.computed_grid_info.try_borrow().ok()?;
+        let info = info.as_ref()?;
+        if info.rows.positions.len() > context.rows.len() {
+            return None;
+        }
+        let mut tracks = context
+            .rows
+            .iter()
+            .zip(&info.rows.positions)
+            .filter_map(|(row, track)| (row.node_id == id || row.group == Some(id)).then_some(track));
+        let first = tracks.next()?;
+        let last = tracks.next_back().unwrap_or(first);
+        let top = f64::from(context.grid_box.borrow().map_or(0.0, |(top, _)| top));
+        let block_start = top + f64::from(first.start.min(last.start));
+        let block_end = top + f64::from(first.end.max(last.end));
+        let columns = row_columns_extent(
+            doc,
+            table,
+            info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
+        )?;
+        let row_id = (display_inside(doc, id) == Some(DisplayInside::TableRow)).then_some(id);
+        let (gx, top_g, bottom_g) = table_gutter_base(doc, table)
+            .map(|b| row_gutters(doc, row_id, b))
+            .unwrap_or((0.0, 0.0, 0.0));
+        let offset = part_offset(doc, id);
+        let local = if wm.is_vertical() {
+            let table_size = doc.physical_unrounded_layout(table).size;
+            let (x0, x1) = if wm.is_vertical_lr() {
+                (block_start - top_g, block_end + bottom_g)
+            } else {
+                let w = f64::from(table_size.width);
+                (w - (block_end + bottom_g), w - (block_start - top_g))
+            };
+            let (y0, y1) = if wm.is_bidi_ltr() {
+                (columns.0 - gx, columns.1 + gx)
+            } else {
+                let h = f64::from(table_size.height);
+                (h - (columns.1 + gx), h - (columns.0 - gx))
+            };
+            Rect::new(x0, y0, x1, y1) + offset
+        } else {
+            Rect::new(columns.0 - gx, block_start - top_g, columns.1 + gx, block_end + bottom_g) + offset
+        };
+        Some((table, local))
+    }
+
+    /// pyro: the pieces of table row or row group `id` cut at the column breaks the table's
+    /// tracks span (or repeated in columns when `for_hit`).
+    pub(crate) fn row_or_group_pieces(&self, doc: &BaseDocument, id: NodeId, for_hit: bool) -> Option<Vec<Rect>> {
+        if !is_row_or_group(display_inside(doc, id)) {
+            return None;
+        }
+        let (table, local) = self.row_or_group_local(doc, id)?;
+        self.column_rects_in(doc, table, for_hit, for_hit, Some(local))
     }
 
     /// The table of column or column group `id` and its tracks' rectangle in the table's coordinates.
@@ -1405,7 +1551,7 @@ impl Geometry {
     /// tracks span, one box per fragment of the table (WPT css-multicol `getclientrects-005`..`-007`).
     pub(crate) fn column_track_pieces(&self, doc: &BaseDocument, id: NodeId) -> Option<Vec<Rect>> {
         let (table, local) = self.column_track_local(doc, id)?;
-        self.column_rects_in(doc, table, false, Some(local))
+        self.column_rects_in(doc, table, false, false, Some(local))
     }
 
     /// The checks of [`Geometry::row_track_box`] that depend on the table
@@ -1429,7 +1575,21 @@ impl Geometry {
     /// when a child is not such a row (the generic union applies); the
     /// result is otherwise what the generic union would be.
     fn group_rows_union(&self, doc: &BaseDocument, group: NodeId) -> Option<Option<Rect>> {
+        if let Some(pieces) = self.row_or_group_pieces(doc, group, false) {
+            return Some(pieces.into_iter().reduce(|a, b| a.union(b)));
+        }
         let table = table_of(doc, group)?;
+        let has_anonymous_row = {
+            let element = doc.get_node(table)?.element_data()?;
+            let blitz_dom::node::SpecialElementData::TableRoot(context) = &element.special_data else { return None };
+            let node = doc.get_node(group)?;
+            context.rows.iter().any(|row| row.group == Some(group) && !node.children.contains(&row.node_id))
+        };
+        if has_anonymous_row {
+            let (table, local) = self.row_or_group_local(doc, group)?;
+            let (transform, _) = self.transform(doc, table)?;
+            return Some(Some(transform.transform_rect_bbox(local)));
+        }
         self.row_tracks_apply(doc, table)?;
         let node = doc.get_node(group)?;
         if transformed_table_part(node) || node.parent != Some(table) {
@@ -1826,9 +1986,16 @@ impl Geometry {
         let side = |v: &style::values::computed::LengthPercentage| {
             v.resolve(style::values::computed::Length::new(0.0)).px() as f64
         };
-        if matches!(display_inside(doc, id), Some(DisplayInside::TableColumn | DisplayInside::TableColumnGroup)) {
+        if matches!(display_inside(doc, id), Some(DisplayInside::TableColumn | DisplayInside::TableColumnGroup))
+            || is_row_or_group(display_inside(doc, id))
+        {
             let e = self.element_box(doc, id)?;
-            let pieces = self.column_track_pieces(doc, id).filter(|p| p.len() > 1);
+            let pieces = if is_row_or_group(display_inside(doc, id)) {
+                self.row_or_group_pieces(doc, id, false)
+            } else {
+                self.column_track_pieces(doc, id)
+            }
+            .filter(|p| p.len() > 1);
             return Some(BoxQuads {
                 border: quad(Affine::IDENTITY, e.rect()),
                 transformed: false,
@@ -1905,6 +2072,8 @@ impl Geometry {
             // pyro: a box split by column breaks has a quad per piece.
             let pieces = if matches!(display_inside(doc, id), Some(DisplayInside::TableColumn | DisplayInside::TableColumnGroup)) {
                 self.column_track_pieces(doc, id)
+            } else if is_row_or_group(display_inside(doc, id)) {
+                self.row_or_group_pieces(doc, id, false)
             } else {
                 self.columns_pieces(doc, id)
             }

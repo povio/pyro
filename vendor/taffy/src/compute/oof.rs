@@ -720,6 +720,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
 
     let is_replaced = child_style.is_replaced();
     let is_table = child_style.is_table();
+    let is_block = child_style.is_block();
     let item_direction = child_style.direction();
     // Taffy only supports the `horizontal-tb` writing mode, so only the inline axis can be reversed.
     // `auto` (`None`) behaves as `normal` for absolutely positioned boxes: it does not defer to the
@@ -921,7 +922,14 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
                             height: available,
                         },
                     },
-                    SizingMode::ContentSize,
+                    // pyro: when resolving `min-height`/`max-height` content keywords on an abspos
+                    // block with a definite preferred height (`height: 0px` or `500px`), its
+                    // percentage-height children resolve against that preferred height (CSSWG #11387).
+                    if is_block && axis == AbsoluteAxis::Vertical && !is_replaced && !is_table && known.height.is_some() {
+                        SizingMode::InherentSize
+                    } else {
+                        SizingMode::ContentSize
+                    },
                     axis,
                     Line::FALSE,
                 )),

@@ -553,6 +553,9 @@ pub struct PageDom {
     /// The node a text directive scrolled to: where the next Tab starts from when nothing is
     /// focused (HTML "sequential focus navigation starting point").
     pub(crate) sequential_start: Cell<Option<NodeId>>,
+    /// Column sequential focus starting point (`(multicol, column_index)`) set on
+    /// activating a `::column::scroll-marker`.
+    pub(crate) sequential_start_column: Cell<Option<(NodeId, u32)>>,
     /// Undo/redo steps of user edits (`crate::edit_commands`).
     pub(crate) undo: RefCell<crate::edit_commands::UndoHistory>,
     /// Values set by a formatting command on a collapsed selection.
@@ -1557,6 +1560,7 @@ impl PageDom {
             target_text: RefCell::new(Vec::new()),
             pending_fragment: RefCell::new(None),
             sequential_start: Cell::new(None),
+            sequential_start_column: Cell::new(None),
             undo: RefCell::new(Default::default()),
             typing_values: Default::default(),
             script_parser: RefCell::new(None),
@@ -1961,6 +1965,7 @@ impl PageDom {
     /// reset): with nothing focused, the next Tab starts from the top of the document.
     pub fn clear_sequential_focus_start(&self) {
         self.sequential_start.set(None);
+        self.sequential_start_column.set(None);
     }
 
     /// HTML "fully active", as far as script of the document can tell: the
@@ -2157,6 +2162,7 @@ impl PageDom {
         self.pre_paint_render.take();
         self.pending_fragment.take();
         self.sequential_start.take();
+        self.sequential_start_column.take();
         self.opaque_storage.clear();
         self.revoke_blob_urls();
         drop(self.reflected_url_base.take());
