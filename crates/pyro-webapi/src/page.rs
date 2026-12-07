@@ -96,6 +96,8 @@ pub struct PageDom {
     /// SVG `<use>` elements with an instance, and a fingerprint of what each
     /// mirrors (`svg_use`).
     pub(crate) use_hosts: RefCell<Vec<(NodeId, u64)>>,
+    /// HTML `<form>` past names map: `(form -> (name -> element))`.
+    pub(crate) form_past_names: RefCell<rustc_hash::FxHashMap<NodeId, rustc_hash::FxHashMap<String, NodeId>>>,
     /// [`PageDom::detach`] ran (`dispose` sets it too).
     detached: Cell<bool>,
     /// The document is a child frame's initial about:blank one, whose Window
@@ -1457,6 +1459,7 @@ impl PageDom {
             id: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
             disposed: Cell::new(false),
             use_hosts: RefCell::new(Vec::new()),
+            form_past_names: RefCell::default(),
             detached: Cell::new(false),
             reusable_window: Cell::new(false),
             blank_requested: Cell::new(false),

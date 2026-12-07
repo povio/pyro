@@ -3497,13 +3497,17 @@ pub(crate) fn element_sheet<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'
     if n.page().dom.borrow().node_type(n.id).js()? == pyro_dom::NodeType::ProcessingInstruction {
         return if pi_sheet_loaded(n.page(), n.id) { sheet_object(s, n.page(), n.id) } else { Ok(s.null()) };
     }
-    // pyro: a link with the `disabled` attribute has no sheet, at once (Chrome); enabled again, it
-    // gets a new one (the loader loads it again: a new response, a new sheet object).
-    let disabled_link = {
+    // pyro: a `<link>` only has a sheet when it has `rel="stylesheet"` (and if `alternate`, a
+    // non-empty `title`), and is not disabled (disabled links have no sheet in Chrome).
+    let no_link_sheet = {
         let dom = n.page().dom.borrow();
-        dom.element(n.id).is_ok_and(|e| e.is_html() && &*e.name.local == "link" && e.attr("disabled").is_some())
+        dom.element(n.id).is_ok_and(|e| {
+            e.is_html()
+                && &*e.name.local == "link"
+                && (e.attr("disabled").is_some() || !link_has_stylesheet_rel(e.attr("rel"), e.attr("title")))
+        })
     };
-    if disabled_link {
+    if no_link_sheet {
         return Ok(s.null());
     }
     // pyro: a `<style>` whose type is not CSS has no sheet (HTML "update a style block").
@@ -3516,6 +3520,21 @@ pub(crate) fn element_sheet<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'
         return Ok(s.null());
     }
     sheet_object(s, n.page(), n.id)
+}
+
+/// Whether an HTML `<link>` element's `rel` (and `title` when `alternate`) makes it a stylesheet link.
+fn link_has_stylesheet_rel(rel: Option<&str>, title: Option<&str>) -> bool {
+    let Some(rel) = rel else { return false };
+    let mut is_stylesheet = false;
+    let mut is_alternate = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("stylesheet") {
+            is_stylesheet = true;
+        } else if token.eq_ignore_ascii_case("alternate") {
+            is_alternate = true;
+        }
+    }
+    is_stylesheet && (!is_alternate || title.is_some_and(|t| !t.is_empty()))
 }
 
 /// Whether `node`, an `xml-stylesheet` processing instruction linking CSS, has its sheet: the
@@ -3570,9 +3589,7 @@ impl StyleSheetList {
                     }
                     "link" => {
                         e.is_html()
-                            && e.attr("rel").is_some_and(|rel| {
-                                rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
-                            })
+                            && link_has_stylesheet_rel(e.attr("rel"), e.attr("title"))
                             // pyro: a disabled link has no sheet (Chrome).
                             && e.attr("disabled").is_none()
                     }

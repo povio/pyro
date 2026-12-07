@@ -237,11 +237,32 @@ pub(crate) fn form_named<'s>(s: &Scope<'s>, page: &PageDom, form: NodeId, name: 
     if name.is_empty() {
         return Ok(None);
     }
-    let candidates = form_candidates(page, &page.dom.borrow(), form, name);
+    let dom = page.dom.borrow();
+    let candidates = form_candidates(page, &dom, form, name);
     match candidates[..] {
-        [] => Ok(None),
-        [one] => Ok(Some(wrap_node(s, page, one)?.value())),
+        [] => {
+            let past = page.form_past_names.borrow().get(&form).and_then(|m| m.get(name).copied());
+            let Some(el) = past else { return Ok(None) };
+            let still_in_form = shared_members(page, &dom, form, &CollectionKind::FormElements).contains(&el)
+                || (dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
+                    && shared_members(page, &dom, form, &CollectionKind::TagName("img".to_owned())).contains(&el));
+            if still_in_form {
+                drop(dom);
+                Ok(Some(wrap_node(s, page, el)?.value()))
+            } else {
+                if let Some(m) = page.form_past_names.borrow_mut().get_mut(&form) {
+                    m.remove(name);
+                }
+                Ok(None)
+            }
+        }
+        [one] => {
+            drop(dom);
+            page.form_past_names.borrow_mut().entry(form).or_default().insert(name.to_owned(), one);
+            Ok(Some(wrap_node(s, page, one)?.value()))
+        }
         _ => {
+            drop(dom);
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hash::hash(name, &mut hasher);
             let base = coll_identity(page, 12, form);
