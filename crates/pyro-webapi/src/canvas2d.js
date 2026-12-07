@@ -10,9 +10,6 @@
   const TypeErrorC = TypeError;
   const RangeErrorC = RangeError;
   const DOMExceptionC = DOMException;
-  const EventTargetC = EventTarget;
-  const ocListen = EventTargetC.prototype.addEventListener;
-  const ocUnlisten = EventTargetC.prototype.removeEventListener;
   const NumberC = Number;
   const MathC = Math;
   const isFinite = NumberC.isFinite;
@@ -27,6 +24,8 @@
   const parseStopColor = natives.parseStopColor;
   const EventTargetC = globalThis.EventTarget;
   const addEventListenerF = EventTargetC.prototype.addEventListener;
+  const ocListen = addEventListenerF;
+  const ocUnlisten = EventTargetC.prototype.removeEventListener;
   const apply = Reflect.apply;
 
   function illegal() { return new TypeErrorC('Illegal constructor'); }

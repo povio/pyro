@@ -1003,7 +1003,6 @@
       const t = arguments[0];
       if (t !== token) throw illegal('Navigation');
       super();
-      navigations.add(this);
       ownTag(this, 'Navigation');
     }
     entries() {
