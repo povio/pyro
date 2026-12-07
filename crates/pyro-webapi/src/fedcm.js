@@ -211,11 +211,24 @@
 
   class NavigatorLogin {
     constructor(...args) { if (args[0] !== token) throw illegal('NavigatorLogin'); }
-    setStatus(status) {
+    setStatus(status, options) {
       try {
         if (!(this instanceof NavigatorLogin)) throw invocation();
         if (arguments.length < 1) throw typeError("Failed to execute 'setStatus' on 'NavigatorLogin': 1 argument required, but only 0 present.");
         const s = enumOf(status, ['logged-in', 'logged-out'], 'LoginStatus');
+        if (options !== undefined && options !== null) {
+          const opts = dict(options, 'LoginStatusOptions');
+          if (opts.accounts !== undefined) {
+            for (const acc of sequence(opts.accounts, 'accounts')) {
+              const a = dict(acc, 'IdentityProviderAccount');
+              usv(required(a.id, 'id'));
+              usv(required(a.name, 'name'));
+              usv(required(a.email, 'email'));
+              if (a.picture !== undefined) usv(a.picture);
+              if (a.given_name !== undefined) usv(a.given_name);
+            }
+          }
+        }
         native.setStatus(s === 'logged-in');
         return resolve(undefined);
       } catch (e) {

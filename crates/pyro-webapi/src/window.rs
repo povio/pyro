@@ -230,7 +230,6 @@ where
         |s, w, value| replace_window_attribute(s, w.page(), "clientInformation", value),
     );
     def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
-    def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
     // `[LegacyWindowAlias=webkitURL]` on URL (URL spec "URL class"): a second name for the same interface
     // object, Window only. Like the interface objects below it is a data property of the global (writable,
     // configurable, not enumerable) made on first read, so nothing is paid until a page asks for it.
@@ -261,6 +260,7 @@ where
         )+};
     }
     extras_interface!(
+        "Notification",
         "Keyboard",
         "KeyboardLayoutMap",
         "VirtualKeyboard",
@@ -281,6 +281,9 @@ where
         "Serial",
         "SerialPort",
         "HID",
+        "HIDDevice",
+        "HIDConnectionEvent",
+        "HIDInputReportEvent",
         "MIDIAccess",
         "MIDIMessageEvent",
         "NavigatorManagedData",
@@ -984,6 +987,7 @@ impl JsClass for Navigator {
         def.getter("wakeLock", |s, p| crate::wake_lock::wake_lock(s, p));
         def.getter("login", |s, p| crate::fedcm::login(s, p));
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
+        def.getter("audioSession", |s, p| crate::audio_session::audio_session(s, p));
         def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
         def.getter("usb", |s, p| crate::usb::usb(s, p));
         def.getter("serial", |s, p| crate::navigator_extras::member(s, p, "serial"));
@@ -1030,6 +1034,8 @@ impl JsClass for Navigator {
             resolve.call(Some(promise), &[arr])
         });
         def.promise_method("install", 0, |s, p, a| navigator_install(s, p, &a));
+        def.method("canShare", 0, |s, p, a| crate::web_share::can_share(s, p, &a));
+        def.promise_method("share", 0, |s, p, a| crate::web_share::share(s, p, &a));
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
@@ -1650,6 +1656,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
     engine.register::<DevicePosture>();
+    engine.register::<crate::audio_session::AudioSession>();
 }
 
 /// `window.open(url, target, features)`. A new browsing context opens as a

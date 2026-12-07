@@ -51,6 +51,9 @@ const GLOBALS: &[&str] = &[
     "Serial",
     "SerialPort",
     "HID",
+    "HIDDevice",
+    "HIDConnectionEvent",
+    "HIDInputReportEvent",
     "NavigatorManagedData",
     "PushManager",
     "PushSubscription",
@@ -77,7 +80,7 @@ const GLOBALS: &[&str] = &[
     "IdleDetector",
     "EyeDropper",
     "USB", "USBConnectionEvent", "USBDevice", "USBConfiguration", "USBInterface", "USBAlternateInterface", "USBEndpoint", "USBInTransferResult", "USBOutTransferResult", "USBIsochronousInTransferPacket", "USBIsochronousInTransferResult", "USBIsochronousOutTransferPacket", "USBIsochronousOutTransferResult",
-    "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "Magnetometer", "AmbientLightSensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
+    "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "Magnetometer", "UncalibratedMagnetometer", "AmbientLightSensor", "ProximitySensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
     "MIDIAccess", "MIDIMessageEvent",
     // `[SecureContext] readonly attribute CacheStorage caches`: absent rather than an accessor
     // reading undefined, so a page's own `var caches = ...` (fetch/api/request/request-init-001)
@@ -87,7 +90,7 @@ const GLOBALS: &[&str] = &[
     "WebTransport", "WebTransportError", "WebTransportBidirectionalStream", "WebTransportDatagramDuplexStream", "WebTransportSendStream", "WebTransportReceiveStream", "WebTransportSendGroup", "WebTransportDatagramsWritable",
 ];
 /// `Navigator` members that exist only in a secure context.
-const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "requestMIDIAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
+const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "requestMIDIAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps", "share", "canShare"];
 
 /// A secure context (HTML): the document and every ancestor document are potentially trustworthy,
 /// as the embedder reports it (`PageHooks::is_secure_context`); without one, the realm's origin or the

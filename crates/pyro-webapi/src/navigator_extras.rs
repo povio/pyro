@@ -739,6 +739,9 @@ fn clipboard_writable(page: &PageDom) -> bool {
 }
 
 pub(crate) fn permission_state(page: &PageDom, name: &str) -> PermissionSetting {
+    if name == "notifications" && page.hooks().is_some_and(|h| !h.autofocus_same_origin_ancestors()) {
+        return PermissionSetting::Denied;
+    }
     if name == "storage-access" {
         // What `query()` reports: a denial is hidden behind "prompt" (Storage Access API, privacy).
         return match crate::storage_access::permission(page) {
