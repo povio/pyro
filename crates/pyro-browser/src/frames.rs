@@ -1612,6 +1612,7 @@ impl FrameHost {
         if let Some(id) = key.child {
             // The proxies stay valid for whoever holds them (they reach the removed frame's last
             // document or a shield); only the frame's list of them goes.
+            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame.id.0);
             self.window_proxies.borrow_mut().remove(&id);
             let removed = self.children.borrow_mut().remove(&id);
             if let Some(state) = removed {
@@ -2410,7 +2411,9 @@ impl FrameHost {
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
         // HTML `parent`/`top`: null once the window's navigable is gone (its container, or an
         // ancestor's, was removed: `detach` dropped the frame and its descendants).
-        if self.with_frame(key, |_| ()).is_none() || self.container_removed(key) {
+        if self.with_frame(key, |_| ()).is_none()
+            || (self.container_removed(key) && !self.page_dom(key).is_some_and(|d| d.in_unload()))
+        {
             return Ok(s.null());
         }
         self.window_value(s, key, if top { self.page.into() } else { self.parent_key(key) })

@@ -479,11 +479,13 @@ fn construct<'s>(
         headers = list.pairs();
         spellings = list.spellings();
     }
-    // The "request" guard: forbidden request headers are dropped; "no-cors"
-    // keeps only CORS-safelisted ones.
-    headers.retain(|(name, value)| !crate::fetch::forbidden_request_header(name, value));
-    if fields.mode == "no-cors" {
-        headers.retain(|(name, value)| crate::headers::no_cors_safelisted(name, value));
+    // The "request" guard runs when constructing a fresh request or when `init` is non-empty
+    // (`new Request(event.request)` keeps browser-added headers such as `Range` intact).
+    if input_request.is_none() || has_init {
+        headers.retain(|(name, value)| !crate::fetch::forbidden_request_header(name, value));
+        if fields.mode == "no-cors" {
+            headers.retain(|(name, value)| crate::headers::no_cors_safelisted(name, value));
+        }
     }
     // A script's ReadableStream that becomes the body (init's, or the input Request's).
     let mut stream_body: Option<Value<'s>> = None;
@@ -741,7 +743,12 @@ fn wrap<'s>(
     let headers = s.wrap::<Headers>(headers, None)?;
     s.set_hidden(wrapper, HEADERS, headers.value())?;
     let signal = match signal {
-        Some(v) => v,
+        Some(v) => {
+            let sig = crate::abort::new_signal(s)?;
+            let list = s.array(&[v])?;
+            crate::abort::link_dependents(s, sig, list, 1)?;
+            sig.value()
+        }
         None => crate::abort::new_signal(s)?.value(),
     };
     s.set_hidden(wrapper, SIGNAL, signal)?;
@@ -770,7 +777,8 @@ fn body_stream<'s>(s: &Scope<'s>, d: &RequestData) -> JsResult<Value<'s>> {
     d.source_made.set(true);
     let read = source.get_atom("read")?;
     let cancel = source.get_atom("cancel")?;
-    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel])?;
+    let set_error = source.get_atom("setError")?;
+    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel, set_error])?;
     if d.used.get() {
         // text()/json()/... or fetch() already read the body: its stream is unusable.
         crate::streams::helper(s, &page, "markConsumed", &[stream])?;

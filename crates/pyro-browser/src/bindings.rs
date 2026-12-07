@@ -255,6 +255,15 @@ impl PageHooks for Hooks {
         self.frames.upgrade().is_some_and(|host| host.is_focused(self.page, &self.loader))
     }
 
+    fn ancestor_origins(&self) -> Vec<String> {
+        self.frames
+            .upgrade()
+            .filter(|host| host.matches(self.page, &self.loader))
+            .and_then(|host| host.nav(self.page))
+            .map(|nav| nav.ancestor_origins())
+            .unwrap_or_default()
+    }
+
     fn window_has_focus(&self) -> bool {
         self.frames.upgrade().is_some_and(|host| host.document_has_focus(self.page, &self.loader))
     }

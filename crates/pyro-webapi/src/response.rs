@@ -214,7 +214,8 @@ fn body_stream<'s>(s: &Scope<'s>, d: &ResponseData) -> JsResult<Value<'s>> {
     d.source_made.set(true);
     let read = source.get_atom("read")?;
     let cancel = source.get_atom("cancel")?;
-    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel])?;
+    let set_error = source.get_atom("setError")?;
+    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel, set_error])?;
     if d.used.get() {
         // text()/json()/... already read the body: its stream is unusable.
         crate::streams::helper(s, &page, "markConsumed", &[stream])?;
@@ -573,7 +574,10 @@ pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
         redirected: redirected_of(&d),
         corp: corp_header(response, s),
         body_used: d.used.get() || stream_state(s, &d).map(|(_, disturbed)| disturbed).unwrap_or(false),
-        internal_head: internal_head(s, response),
+        internal_head: internal_head(s, response).or_else(|| {
+            (d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque)
+                .then(|| (d.head.status.as_u16(), Vec::new()))
+        }),
     })
 }
 
@@ -949,6 +953,10 @@ impl JsClass for BodySource {
             let deferred = s.deferred()?;
             deferred.resolve(s, s.undefined())?;
             Ok(deferred.promise.get(s))
+        });
+        def.method("setError", 1, |s, d, a| {
+            d.state.set_error_cb(s, a.get(0));
+            Ok(s.undefined())
         });
     }
 }

@@ -649,7 +649,16 @@ impl Shared {
         }
         if let Some(origin) = &req.origin {
             if cors_cross || !matches!(req.method, Method::GET | Method::HEAD) {
-                let value = if origin_tainted { "null" } else { origin.as_str() };
+                let value = if origin_tainted
+                    || (req.mode != RequestMode::Cors
+                        && (req.referrer_policy == crate::referrer::ReferrerPolicy::NoReferrer
+                            || (req.referrer_policy == crate::referrer::ReferrerPolicy::SameOrigin
+                                && !same_origin)))
+                {
+                    "null"
+                } else {
+                    origin.as_str()
+                };
                 if let Ok(v) = HeaderValue::from_str(value) {
                     h.insert(header::ORIGIN, v);
                 }

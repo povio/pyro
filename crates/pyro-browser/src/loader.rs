@@ -801,6 +801,9 @@ impl ResourceLoader for NetLoader {
         if let Some(Purpose::Navigation { reload, history, prerender, user_activated }) = &request.purpose {
             req.is_reload_navigation = *reload;
             req.is_history_navigation = *history;
+            if *reload {
+                req.cache = pyro_net::CacheMode::NoCache;
+            }
             req.user_activated = *user_activated;
             if *prerender {
                 req.headers.insert(
@@ -831,7 +834,7 @@ impl ResourceLoader for NetLoader {
                         || (d.main_frame.owner.is_none()
                             && browser.page(request.page).and_then(|p| p.popup_sandbox).is_some_and(|f| f.downloads_blocked))
                 });
-        if let Some(start) = part.map(|p| p.start).filter(|&s| s > 0) {
+        if let Some(start) = part.map(|p| p.start) {
             if let Ok(value) = pyro_net::http::HeaderValue::from_str(&format!("bytes={start}-")) {
                 req.headers.insert(pyro_net::http::header::RANGE, value);
             }
