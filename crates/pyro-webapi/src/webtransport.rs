@@ -26,7 +26,7 @@ use crate::window::WindowHost;
 const KEY: &str = "lpWebTransport";
 
 /// The interface names of this module; each is an accessor on the global until its first read.
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
     "WebTransport",
     "WebTransportError",
     "WebTransportBidirectionalStream",
@@ -35,6 +35,7 @@ const NAMES: [&str; 8] = [
     "WebTransportReceiveStream",
     "WebTransportSendGroup",
     "WebTransportDatagramsWritable",
+    "WebTransportWriter",
 ];
 
 macro_rules! lazy_globals {
@@ -70,6 +71,11 @@ macro_rules! lazy_globals {
             "WebTransportDatagramsWritable",
             |s, _| global(s, "WebTransportDatagramsWritable"),
             |s, _, value| replace(s, "WebTransportDatagramsWritable", value),
+        );
+        $def.global_value_accessor(
+            "WebTransportWriter",
+            |s, _| global(s, "WebTransportWriter"),
+            |s, _, value| replace(s, "WebTransportWriter", value),
         );
     };
 }

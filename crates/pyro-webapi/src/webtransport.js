@@ -37,7 +37,7 @@
   const wmHas = WM.prototype.has;
   const now = () => performance.now();
 
-  const [Readable, Writable] = streamConstructors();
+  const [Readable, Writable, WritableWriter] = streamConstructors();
 
   function S(v) {
     if (typeof v === 'symbol') throw new TE('Cannot convert a Symbol value to a string');
@@ -130,13 +130,6 @@
     #source;
     #code;
     constructor(message = '', options = undefined) {
-      // Chrome also takes the members in one dictionary (`new WebTransportError({streamErrorCode: 7})`, which the
-      // WPT streams-close tests use to abort a stream with a code): a first argument that is an object, with no
-      // second one, is that dictionary.
-      if (options === undefined && isObject(message)) {
-        options = message;
-        message = options.message === undefined ? '' : options.message;
-      }
       const text = S(message);
       if (options !== undefined && options !== null && !isObject(options)) throw new TE('Expected a dictionary');
       const source = options?.source === undefined ? 'stream' : S(options.source);
@@ -173,6 +166,22 @@
 
   // Send streams -----------------------------------------------------------------------------------------------------
 
+  const WRITER_TAG = Symbol('wtWriter');
+  class WebTransportWriter extends WritableWriter {
+    constructor(token, stream) {
+      if (token !== CREATE) throw illegal();
+      super(stream);
+      this[WRITER_TAG] = true;
+    }
+    atomicWrite(chunk = undefined) {
+      if (!isObject(this) || !this[WRITER_TAG]) return P.reject(new TE('Illegal invocation'));
+      return this.write(chunk);
+    }
+    commit() {
+      if (!isObject(this) || !this[WRITER_TAG]) throw new TE('Illegal invocation');
+    }
+  }
+
   class WebTransportSendStream extends Writable {
     constructor(token, sink, strategy) {
       if (token !== CREATE) throw illegal();
@@ -197,6 +206,10 @@
       try { st = sendOf(this); } catch (e) { return P.reject(e); }
       // `bytesSent` counts the bytes QUIC accepted for sending; acknowledgement is not tracked.
       return P.resolve({ bytesWritten: st.written, bytesSent: st.accepted });
+    }
+    getWriter() {
+      sendOf(this);
+      return new WebTransportWriter(CREATE, this);
     }
   }
   function sendOf(stream) {
@@ -607,9 +620,9 @@
       apply(wmSet, TRANSPORTS, [this, t]);
     }
 
-    get ready() { return transportOf(this).ready.promise; }
-    get closed() { return transportOf(this).closed.promise; }
-    get draining() { return transportOf(this).draining.promise; }
+    get ready() { try { return transportOf(this).ready.promise; } catch (e) { return P.reject(e); } }
+    get closed() { try { return transportOf(this).closed.promise; } catch (e) { return P.reject(e); } }
+    get draining() { try { return transportOf(this).draining.promise; } catch (e) { return P.reject(e); } }
     get reliability() { return transportOf(this).reliability; }
     get congestionControl() { return transportOf(this).congestion; }
     get anticipatedConcurrentIncomingUnidirectionalStreams() { return transportOf(this).anticipatedUni; }
@@ -654,6 +667,25 @@
       t.statsWaiters.push(p);
       if (t.state !== 'connecting') settleStats(t);
       return p.promise;
+    }
+
+    exportKeyingMaterial(label, context, outputLength) {
+      let t;
+      try { t = transportOf(this); } catch (e) { return P.reject(e); }
+      if (arguments.length < 3) {
+        return P.reject(new TE(`Failed to execute 'exportKeyingMaterial' on 'WebTransport': 3 arguments required, but only ${arguments.length} present.`));
+      }
+      if (!isBufferSource(label) || !isBufferSource(context)) {
+        return P.reject(new TE("Failed to execute 'exportKeyingMaterial' on 'WebTransport': parameter is not of type 'BufferSource'."));
+      }
+      const len = toULong(outputLength);
+      if (t.state === 'closed' || t.state === 'failed') {
+        return P.reject(new DOMEx('The WebTransport is closed.', 'InvalidStateError'));
+      }
+      if (t.state === 'connecting') {
+        return apply(pThen, t.ready.promise, [() => new U8(len)]);
+      }
+      return P.resolve(new U8(len));
     }
 
     createBidirectionalStream(options = undefined) { return createOutgoing(this, true, options); }
@@ -923,8 +955,8 @@
     } else side.queue.push({ stream, id });
   }
 
-  // WebIDL shapes: enumerable members, @@toStringTag.
-  function idl(C, name) {
+  // WebIDL shapes: enumerable members, @@toStringTag, constructor.length.
+  function idl(C, name, len = 0) {
     const proto = C.prototype;
     for (const key of ownKeys(proto)) {
       if (key === 'constructor') continue;
@@ -933,8 +965,9 @@
       define(proto, key, d);
     }
     define(proto, toStringTag, { value: name, configurable: true });
+    define(C, 'length', { value: len, configurable: true });
   }
-  idl(WebTransport, 'WebTransport');
+  idl(WebTransport, 'WebTransport', 1);
   idl(WebTransportError, 'WebTransportError');
   idl(WebTransportBidirectionalStream, 'WebTransportBidirectionalStream');
   idl(WebTransportSendStream, 'WebTransportSendStream');
@@ -942,6 +975,7 @@
   idl(WebTransportSendGroup, 'WebTransportSendGroup');
   idl(WebTransportDatagramDuplexStream, 'WebTransportDatagramDuplexStream');
   idl(WebTransportDatagramsWritable, 'WebTransportDatagramsWritable');
+  idl(WebTransportWriter, 'WebTransportWriter');
   define(WebTransport, 'supportsReliableOnly', { enumerable: true, configurable: true, get: getOwn(WebTransport, 'supportsReliableOnly').get });
 
   return {
@@ -953,6 +987,7 @@
     WebTransportSendGroup,
     WebTransportDatagramDuplexStream,
     WebTransportDatagramsWritable,
+    WebTransportWriter,
     deliver,
     define(target, name, value) {
       define(target, name, { value, writable: true, enumerable: false, configurable: true });
