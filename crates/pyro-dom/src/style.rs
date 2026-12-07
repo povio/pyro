@@ -2551,28 +2551,33 @@ impl StyleEngine {
         // Stylo blockifies as it computes; match common Display values directly
         // to avoid PropertyId parsing and computed_value_to_string formatting.
         let style = self.stylo_style(dom, el)?;
-        use style::values::specified::box_::Display as D;
-        let fast = match style.get_box().display {
-            D::Block => Some("block"),
-            D::Inline => Some("inline"),
-            D::InlineBlock => Some("inline-block"),
-            D::None => Some("none"),
-            D::Flex => Some("flex"),
-            D::InlineFlex => Some("inline-flex"),
-            D::Grid => Some("grid"),
-            D::InlineGrid => Some("inline-grid"),
-            D::Table => Some("table"),
-            D::TableRowGroup => Some("table-row-group"),
-            D::TableHeaderGroup => Some("table-header-group"),
-            D::TableFooterGroup => Some("table-footer-group"),
-            D::TableRow => Some("table-row"),
-            D::TableCell => Some("table-cell"),
-            D::TableColumn => Some("table-column"),
-            D::TableColumnGroup => Some("table-column-group"),
-            D::TableCaption => Some("table-caption"),
-            D::Contents => Some("contents"),
-            D::FlowRoot => Some("flow-root"),
-            _ => None,
+        use style::values::specified::box_::{Display as D, DisplayInside};
+        let box_style = style.get_box();
+        let fast = if box_style.original_display.inside() == DisplayInside::WebkitBox {
+            None
+        } else {
+            match box_style.display {
+                D::Block => Some("block"),
+                D::Inline => Some("inline"),
+                D::InlineBlock => Some("inline-block"),
+                D::None => Some("none"),
+                D::Flex => Some("flex"),
+                D::InlineFlex => Some("inline-flex"),
+                D::Grid => Some("grid"),
+                D::InlineGrid => Some("inline-grid"),
+                D::Table => Some("table"),
+                D::TableRowGroup => Some("table-row-group"),
+                D::TableHeaderGroup => Some("table-header-group"),
+                D::TableFooterGroup => Some("table-footer-group"),
+                D::TableRow => Some("table-row"),
+                D::TableCell => Some("table-cell"),
+                D::TableColumn => Some("table-column"),
+                D::TableColumnGroup => Some("table-column-group"),
+                D::TableCaption => Some("table-caption"),
+                D::Contents => Some("contents"),
+                D::FlowRoot => Some("flow-root"),
+                _ => None,
+            }
         };
         match fast {
             Some(s) => Some(s.into()),

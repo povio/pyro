@@ -1737,6 +1737,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.transition_pseudo_used_size(self.page, key, pseudo, property))
     }
 
+    fn marker_used_size(&self, key: u64, property: &str) -> Option<String> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.marker_used_size(self.page, key, property))
+    }
+
     fn may_have_generated_before_after(&self) -> bool {
         RENDERER.with(|r| {
             r.try_borrow()

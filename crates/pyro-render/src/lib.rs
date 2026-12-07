@@ -4586,6 +4586,72 @@ impl Renderer {
         m.doc.transition_box_used_size(m.node(key)?, pseudo, property)
     }
 
+    /// The used `width` / `height` of an outside `::marker` box of the list item keyed `key`
+    /// (`ListItemLayoutPosition::Outside`; CSS Pseudo-Elements 4 / WPT `marker-computed-size`).
+    pub fn marker_used_size(&self, page: u64, key: u64, property: &str) -> Option<String> {
+        use blitz_dom::node::{ListItemLayoutPosition, Marker};
+        use style::values::generics::counters::{Content, ContentItem};
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        let item = m.doc.get_node(id)?.element_data()?.list_item_data.as_deref()?;
+        let marker_style = m.doc.pseudo_element_style(id, &style::selector_parser::PseudoElement::Marker, true);
+        if marker_style
+            .as_ref()
+            .is_some_and(|s| matches!(s.get_counters().content, Content::None))
+        {
+            return None;
+        }
+        let ListItemLayoutPosition::Outside(ref layout) = item.position else {
+            return None;
+        };
+        let scale = layout.scale().max(1e-6);
+        let descent = layout
+            .lines()
+            .next()
+            .map_or(0.0, |line| {
+                let lm = line.metrics();
+                (lm.line_height - lm.baseline).max(0.0) / scale
+            });
+        let mixed_items = marker_style.as_ref().and_then(|ms| {
+            let Content::Items(items) = &ms.get_counters().content else { return None };
+            let active = &items.items[..items.alt_start.min(items.items.len())];
+            active
+                .iter()
+                .any(|it| matches!(it, ContentItem::Image(_)))
+                .then_some((ms, active))
+        });
+        let (w, h) = if let Some((ms, active)) = mixed_items {
+            let mut text = String::new();
+            let mut img_w = 0.0_f32;
+            let mut img_h_max = 0.0_f32;
+            for it in active {
+                match it {
+                    ContentItem::String(s) => text.push_str(s),
+                    ContentItem::Image(img) => {
+                        let (iw, ih) = marker_content_image_size(&m.doc, &item.marker, img)?;
+                        img_w += iw;
+                        img_h_max = img_h_max.max(ih);
+                    }
+                    _ => {}
+                }
+            }
+            let text_w = if text.is_empty() {
+                0.0
+            } else {
+                measure_marker_text_width(layout, ms, scale, &text)
+            };
+            (text_w + img_w, (img_h_max + descent).max(layout.height() / scale))
+        } else {
+            match item.marker {
+                Marker::Image { width, height } => (width, (height + descent).max(layout.height() / scale)),
+                Marker::Char(_) | Marker::String(_) => (layout.full_width() / scale, layout.height() / scale),
+            }
+        };
+        let px = if property == "width" { w } else { h };
+        px.is_finite()
+            .then(|| format!("{}px", pyro_dom::computed::fmt_num(f64::from(px))))
+    }
+
     /// `false` while no element of `page`'s persistent document has been
     /// styled with a generated `::before` / `::after`: then
     /// [`Renderer::element_pseudo_style`] with `generated_only` answers
@@ -8211,6 +8277,88 @@ fn is_xml_svg_snapshot(html: &str) -> bool {
     }
     rest.starts_with("<svg")
         && rest.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+}
+
+/// Natural CSS-pixel `(width, height)` of an image item in a `::marker` `content` list.
+fn marker_content_image_size(
+    doc: &blitz_dom::BaseDocument,
+    marker: &blitz_dom::node::Marker,
+    img: &style::values::computed::Image,
+) -> Option<(f32, f32)> {
+    use blitz_dom::node::{ImageData, Marker, Status};
+    use style::url::ComputedUrl;
+    use style::values::computed::Image;
+    let url = match img {
+        Image::Url(ComputedUrl::Valid(url, _)) => url.as_str(),
+        _ => {
+            return match *marker {
+                Marker::Image { width, height } => Some((width, height)),
+                _ => None,
+            };
+        }
+    };
+    let image_size = |data: &ImageData| match data {
+        ImageData::Raster(r) => {
+            let (dx, dy) = r.shown_density(false);
+            Some((r.width as f32 / dx, r.height as f32 / dy))
+        }
+        ImageData::Svg(s) => Some((s.tree.size().width(), s.tree.size().height())),
+        ImageData::None => None,
+    };
+    let mut stack = vec![doc.root_node().id];
+    while let Some(nid) = stack.pop() {
+        let Some(node) = doc.get_node(nid) else { continue };
+        stack.extend(node.children.iter().copied());
+        stack.extend(node.before());
+        stack.extend(node.after());
+        let Some(el) = node.element_data() else { continue };
+        for res in el
+            .list_style_images
+            .iter()
+            .chain(el.background_images.iter())
+            .flatten()
+        {
+            if matches!(res.status, Status::Ok) && res.url.as_str() == url {
+                if let Some(size) = image_size(&res.image) {
+                    return Some(size);
+                }
+            }
+        }
+        if el.content_image.as_ref().is_some_and(|(cu, _)| cu == url) {
+            if let Some(size) = el.image_data().and_then(image_size) {
+                return Some(size);
+            }
+        }
+    }
+    match *marker {
+        Marker::Image { width, height } => Some((width, height)),
+        _ => None,
+    }
+}
+
+/// CSS-pixel advance width of `text` in a `::marker` whose `content` mixes strings and images.
+fn measure_marker_text_width(
+    layout: &parley::Layout<blitz_dom::node::TextBrush>,
+    style: &style::properties::ComputedValues,
+    scale: f32,
+    text: &str,
+) -> f32 {
+    let Some(font_data) = layout
+        .lines()
+        .next()
+        .and_then(|l| l.runs().next())
+        .map(|r| r.font().data.clone())
+    else {
+        return 0.0;
+    };
+    let mut fcx = blitz_dom::build_single_font_ctx(font_data.as_ref());
+    let mut lcx = parley::LayoutContext::<blitz_dom::node::TextBrush>::new();
+    let mut builder = lcx.ranged_builder(&mut fcx, text, scale, false);
+    builder.push_default(parley::StyleProperty::FontSize(
+        style.get_font().font_size.computed_size().px(),
+    ));
+    let built = builder.build(text);
+    built.calculate_content_widths().max / scale
 }
 
 #[cfg(test)]

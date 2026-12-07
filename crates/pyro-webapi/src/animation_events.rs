@@ -320,6 +320,8 @@ impl State {
             || dom.inline_transitions_seen()
             || self.rules(dom, style).animates()
             || self.inline_animations(dom, style, doc)
+            || self.transitions.try_borrow().map_or(true, |t| !t.is_empty())
+            || self.animations.try_borrow().map_or(true, |a| !a.is_empty())
     }
     /// Whether a `style` attribute asks for an animation of an existing
     /// `@keyframes` rule (no sheet rule declares one): the page times it too,
@@ -340,6 +342,7 @@ impl State {
             || self.listed.get()
             || dom.inline_transitions_seen()
             || self.rules(dom, style).animates()
+            || self.transitions.try_borrow().map_or(true, |t| !t.is_empty())
     }
     fn bump(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
@@ -2322,7 +2325,7 @@ fn start_transitions_of(
             // current value, and none starts when that already is the after-change value (the
             // running one is canceled; css-transitions-1 §3).
             let mut from = before.clone();
-            if let Some((id, sample)) = interrupted_value(state, el, pseudo, longhand, now_ms, style.app_units_per_device_pixel()) {
+            if let Some((id, sample)) = interrupted_value(state, el, pseudo, longhand, now, now_ms, style.app_units_per_device_pixel()) {
                 if pyro_dom::animation::same_computed_value(longhand, &sample, now) {
                     starting.ended.insert(id);
                     continue;
@@ -2471,6 +2474,7 @@ fn interrupted_value(
     el: NodeId,
     pseudo: Option<PseudoElement>,
     longhand: &str,
+    now: &StyleSnapshot,
     now_ms: f64,
     au_per_dev_px: i32,
 ) -> Option<(u64, StyleSnapshot)> {
@@ -2479,6 +2483,11 @@ fn interrupted_value(
         t.el == el && t.pseudo == pseudo && t.name == longhand && t.live.get() && !t.ended.get()
     })?;
     let (from, to) = known.styles.as_ref()?;
+    if pyro_dom::animation::physical_property(longhand, to)
+        != pyro_dom::animation::physical_property(longhand, now)
+    {
+        return None;
+    }
     let (portion, original) = crate::animation_frame::interrupted_transition(state, known, now_ms)?;
     if !original {
         return None;

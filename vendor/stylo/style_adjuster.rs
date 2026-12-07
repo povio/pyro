@@ -212,7 +212,13 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             return;
         }
         let vertical = box_style.slow_clone__webkit_box_orient() == BoxOrient::Vertical;
-        let clamps = vertical && !box_style.slow_clone_line_clamp().is_none();
+        let clamps = vertical
+            && (!box_style.slow_clone_line_clamp().is_none()
+                || matches!(
+                    box_style.slow_clone_continue_(),
+                    crate::values::computed::Continue::Collapse
+                        | crate::values::computed::Continue::Discard
+                ));
         let new_display = match (clamps, block) {
             (true, true) => Display::FlowRoot,
             (true, false) => Display::InlineBlock,
