@@ -15,8 +15,8 @@ fn units_and_spread_method_reflect_as_animated_enumerations() {
               const clip = document.createElementNS(ns, "clipPath");
               const out = [clip instanceof SVGClipPathElement, clip.clipPathUnits === clip.clipPathUnits, clip.clipPathUnits.baseVal];
               clip.setAttribute("clipPathUnits", "objectBoundingBox");
-              out.push(clip.clipPathUnits.baseVal, clip.clipPathUnits.animVal);
-              clip.clipPathUnits.baseVal = SVGClipPathElement.SVG_UNIT_TYPE_USERSPACEONUSE;
+              out.push(clip.clipPathUnits.baseVal, clip.clipPathUnits.animVal, SVGClipPathElement.SVG_UNIT_TYPE_USERSPACEONUSE === undefined);
+              clip.clipPathUnits.baseVal = SVGUnitTypes.SVG_UNIT_TYPE_USERSPACEONUSE;
               out.push(clip.getAttribute("clipPathUnits"));
               try { clip.clipPathUnits.baseVal = 0; out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
               const mask = document.createElementNS(ns, "mask");
@@ -29,7 +29,7 @@ fn units_and_spread_method_reflect_as_animated_enumerations() {
               return out.join("|");
             })()"#
         ),
-        "true|true|1|2|2|userSpaceOnUse|TypeError|2|1|true|1|repeat|2"
+        "true|true|1|2|2|true|userSpaceOnUse|TypeError|2|1|true|1|repeat|2"
     );
 }
 
