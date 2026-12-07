@@ -632,9 +632,6 @@ impl Handle {
         if let Some(name) = new_name {
             validate_name(name)?;
         }
-        if self.kind != Kind::File {
-            return Err(Error::WrongKind);
-        }
         if directory.is_some_and(|dir| dir.kind != Kind::Directory || !Arc::ptr_eq(&dir.tree, &self.tree)) {
             return Err(Error::InvalidModification);
         }
@@ -642,19 +639,36 @@ impl Handle {
         tree.active()?;
         let source = lock(&self.path).clone();
         tree.check_reservation(&source)?;
-        if tree.file_mut(&source)?.lock.is_some() {
-            return Err(Error::Locked);
+        match self.kind {
+            Kind::File => {
+                if tree.file_mut(&source)?.lock.is_some() {
+                    return Err(Error::Locked);
+                }
+            }
+            Kind::Directory => {
+                tree.dir_mut(&source)?;
+                for (_, entry) in tree.entries.range(source.clone()..).take_while(|(k, _)| k.starts_with(&source)) {
+                    if matches!(&entry.data, Data::File(file) if file.lock.is_some()) {
+                        return Err(Error::Locked);
+                    }
+                }
+            }
         }
         let (old_name, old_parent) = source.split_last().ok_or(Error::InvalidModification)?;
         let mut target = directory.map_or_else(|| old_parent.to_vec(), |dir| lock(&dir.path).clone());
+        if self.kind == Kind::Directory && target.starts_with(&source) {
+            return Err(Error::InvalidModification);
+        }
         tree.dir_mut(&target)?;
         target.push(new_name.unwrap_or(old_name).to_owned());
         tree.check_reservation(&target)?;
-        if let Some(entry) = tree.entries.get(&target) {
-            match &entry.data {
-                Data::Directory(_) => return Err(Error::InvalidModification),
-                Data::File(file) if file.lock.is_some() => return Err(Error::Locked),
-                Data::File(_) => {}
+        if source != target {
+            if let Some(entry) = tree.entries.get(&target) {
+                match (&self.kind, &entry.data) {
+                    (Kind::Directory, _) | (_, Data::Directory(_)) => return Err(Error::InvalidModification),
+                    (Kind::File, Data::File(file)) if file.lock.is_some() => return Err(Error::Locked),
+                    (Kind::File, Data::File(_)) => {}
+                }
             }
         }
         let plan = Plan::Move { source, target, locator: self.path.clone() };
@@ -802,17 +816,30 @@ impl Mutation {
                 }
             }
             Plan::Move { source, target, locator } if source != target => {
-                let (old_name, old_parent) = source.split_last().expect("files have a parent");
-                let (new_name, new_parent) = target.split_last().expect("files have a parent");
+                let (old_name, old_parent) = source.split_last().expect("entries have a parent");
+                let (new_name, new_parent) = target.split_last().expect("entries have a parent");
                 if let Some(Entry { data: Data::File(previous), .. }) = tree.entries.get(&target) {
                     tree.charge(previous.bytes.len() as u64 + FILE_ENTRY_OVERHEAD, 0)?;
                 }
                 tree.dir_mut(old_parent)?.remove(old_name);
                 tree.dir_mut(new_parent)?.insert(new_name.clone());
-                let file = tree.entries.remove(&source).expect("reserved source exists");
-                let kind = file.kind();
-                if let Some(Entry { data: Data::File(previous), .. }) = tree.entries.insert(target.clone(), file) {
-                    tree.used -= previous.bytes.len() as u64;
+                let keys: Vec<Path> = tree
+                    .entries
+                    .range(source.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&source))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut kind = Kind::File;
+                for (i, key) in keys.into_iter().enumerate() {
+                    let entry = tree.entries.remove(&key).expect("reserved source exists");
+                    if i == 0 {
+                        kind = entry.kind();
+                    }
+                    let mut new_key = target.clone();
+                    new_key.extend_from_slice(&key[source.len()..]);
+                    if let Some(Entry { data: Data::File(previous), .. }) = tree.entries.insert(new_key, entry) {
+                        tree.used -= previous.bytes.len() as u64;
+                    }
                 }
                 *lock(&locator) = target.clone();
                 notifications = tree.collect_move_notifications(&self.tree, &self.origin, &source, &target, kind);

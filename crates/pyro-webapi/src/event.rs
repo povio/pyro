@@ -2113,9 +2113,10 @@ impl JsClass for GamepadEvent {
     }
 }
 
-fn fill_gamepad<'s>(_: &Scope<'s>, _: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_gamepad<'s>(s: &Scope<'s>, _: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
     if let Some(o) = init {
-        if !o.get_atom("gamepad")?.is_nullish() {
+        let gp = o.get_atom("gamepad")?;
+        if !gp.is_nullish() && s.unwrap::<crate::gamepad::Gamepad>(gp).is_none() {
             return Err(JsError::Type(
                 "Failed to construct 'GamepadEvent': Failed to read the 'gamepad' property from 'GamepadEventInit': Failed to convert value to 'Gamepad'."
                     .into(),

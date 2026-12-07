@@ -293,11 +293,6 @@ where
         "SerialPort",
         "HID",
         "Notification",
-        "Gamepad",
-        "GamepadButton",
-        "GamepadEvent",
-        "GamepadHapticActuator",
-        "GamepadPose",
         "HIDDevice",
         "HIDConnectionEvent",
         "HIDInputReportEvent",
@@ -1066,7 +1061,6 @@ impl JsClass for Navigator {
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
         // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
         def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
-        def.method("getGamepads", 0, |s, _p, _a| Ok(s.array(&[])?.value()));
         def.promise_method("setAppBadge", 0, |s, p, a| {
             let res = set_app_badge(s, a);
             if res.is_ok() && !p.is_fully_active() {
@@ -1157,6 +1151,18 @@ impl JsClass for Navigator {
         });
         def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
         def.promise_method("requestMIDIAccess", 0, |s, p, a| call_extras_method(s, p, "requestMIDIAccess", a));
+        def.method("getGamepads", 0, |s, p, _a| {
+            if !p.is_fully_active() {
+                return Ok(s.array(&[])?.value());
+            }
+            if !crate::permissions_policy::check_feature(s, p, "gamepad") {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "Failed to execute 'getGamepads' on 'Navigator': Access to the feature \"gamepad\" is disallowed by permissions policy.",
+                ));
+            }
+            Ok(s.array(&[])?.value())
+        });
     }
 }
 
@@ -2079,6 +2085,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<ScreenOrientation>();
     engine.register::<DevicePosture>();
     engine.register::<crate::audio_session::AudioSession>();
+    crate::gamepad::register(engine);
 }
 
 /// `window.open(url, target, features)`. A new browsing context opens as a

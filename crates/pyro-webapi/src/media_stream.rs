@@ -39,6 +39,7 @@ where
         "MediaStreamTrackAudioStats",
         "ImageCapture",
         "CaptureController",
+        "CapturedMouseEvent",
         "CropTarget",
         "RestrictionTarget",
         "BrowserCaptureMediaStreamTrack",

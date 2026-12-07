@@ -59,15 +59,14 @@
   // `onfoo` event handler attributes: one listener per object, added when the first function is set.
   const handlerState = new WeakMap();
   const handler = (cls, type, check) => {
-    O.defineProperty(cls.prototype, 'on' + type, {
-      configurable: true,
-      enumerable: true,
-      get() {
+    const name = 'on' + type;
+    const desc = O.getOwnPropertyDescriptor({
+      get [name]() {
         check(this);
         const h = handlerState.get(this);
         return (h && h[type] && h[type].cb) || null;
       },
-      set(f) {
+      set [name](f) {
         check(this);
         let all = handlerState.get(this);
         if (!all) handlerState.set(this, (all = {}));
@@ -83,7 +82,8 @@
           });
         }
       },
-    });
+    }, name);
+    O.defineProperty(cls.prototype, name, desc);
   };
 
   const uuid = () => {
@@ -1434,7 +1434,50 @@
       if (c.state !== 'unbound') c.focusSet = true;
     }
   }
+  handler(CaptureController, 'capturedmousechange', (c) => controllerOf(c, 'oncapturedmousechange'));
   idl(CaptureController, 'CaptureController');
+
+  const capturedMouseEvents = new WeakMap();
+  const parseSurfaceCoord = (v, name) => {
+    if (v === undefined) return -1;
+    const n = Number(v);
+    if (!Number.isFinite(n)) {
+      throw new RangeError(`Failed to construct 'CapturedMouseEvent': The '${name}' value is outside [-1, 2147483647].`);
+    }
+    const trunc = MathC.trunc(n);
+    if (trunc < -1 || trunc > 2147483647) {
+      throw new RangeError(`Failed to construct 'CapturedMouseEvent': The '${name}' value (${trunc}) is outside [-1, 2147483647].`);
+    }
+    return trunc === 0 ? 0 : trunc;
+  };
+  class CapturedMouseEvent extends EventC {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to construct 'CapturedMouseEvent': 1 argument required, but only 0 present.");
+      }
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'CapturedMouseEvent': The provided value is not of type 'CapturedMouseEventInit'.");
+      }
+      const surfaceX = parseSurfaceCoord(init != null ? init.surfaceX : undefined, 'surfaceX');
+      const surfaceY = parseSurfaceCoord(init != null ? init.surfaceY : undefined, 'surfaceY');
+      if ((surfaceX === -1) !== (surfaceY === -1)) {
+        throw new RangeError("Failed to construct 'CapturedMouseEvent': Both 'surfaceX' and 'surfaceY' must be -1 or both must be non-negative.");
+      }
+      super(type, init == null ? undefined : init);
+      capturedMouseEvents.set(this, { surfaceX, surfaceY });
+    }
+    get surfaceX() {
+      const st = capturedMouseEvents.get(this);
+      if (!st) throw invocation('surfaceX', 'CapturedMouseEvent');
+      return st.surfaceX;
+    }
+    get surfaceY() {
+      const st = capturedMouseEvents.get(this);
+      if (!st) throw invocation('surfaceY', 'CapturedMouseEvent');
+      return st.surfaceY;
+    }
+  }
+  idl(CapturedMouseEvent, 'CapturedMouseEvent');
 
   // CropTarget (Region Capture) and RestrictionTarget (Element Capture): opaque tokens naming an element.
   const regionTargets = new WeakMap(); // token -> element
@@ -2480,7 +2523,7 @@
     MediaStream, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStreamTrack, OverconstrainedError,
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
-    CaptureController, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
+    CaptureController, CapturedMouseEvent, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
     MediaStreamTrackProcessor, MediaStreamTrackGenerator, VideoTrackGenerator,
     exportTrack, importTrack,
     captureCanvas, captureElement, getUserMedia, enumerate, selectAudioOutput, supportedConstraints, streamInfo, attachElement,
