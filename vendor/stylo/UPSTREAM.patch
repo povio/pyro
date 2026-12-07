@@ -474,7 +474,7 @@ diff -ruN a/color/convert.rs b/color/convert.rs
      fn to_gamma_encoded(from: &ColorComponents) -> ColorComponents {
 diff -ruN a/color/mix.rs b/color/mix.rs
 --- a/color/mix.rs	2026-11-11 19:55:57
-+++ b/color/mix.rs	2026-12-03 21:10:45
++++ b/color/mix.rs	2026-12-07 22:52:54
 @@ -20,10 +20,12 @@
      Clone,
      Copy,
@@ -566,7 +566,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
              result.into_srgb_legacy()
          } else {
              result
-@@ -201,11 +221,16 @@
+@@ -201,11 +221,12 @@
      let mut alpha_multiplier = 1.0;
      if normalize {
          // https://drafts.csswg.org/css-color-5/#color-mix-percent-norm
@@ -576,18 +576,31 @@ diff -ruN a/color/mix.rs b/color/mix.rs
 -            return finalize(AbsoluteColor::TRANSPARENT_BLACK.to_color_space(interpolation.space));
 -        }
 -        if (sum - 1.0).abs() > f32::EPSILON {
-+            // pyro: percentages that sum to zero mix the colors equally into a fully transparent
-+            // result (css-color-5 "normalize mix percentages": the alpha multiplier is the sum).
-+            let equal = 1.0 / items.len() as f64;
-+            for item in items.iter_mut() {
-+                item.weight = equal;
-+            }
++            // pyro: percentages that sum to zero yield a zero alpha multiplier
++            // (css-color-5 "normalize mix percentages").
 +            alpha_multiplier = 0.0;
 +        } else if (sum - 1.0).abs() > f64::from(f32::EPSILON) {
              weight_scale = 1.0 / sum;
              if sum < 1.0 {
                  alpha_multiplier = sum;
-@@ -244,7 +269,7 @@
+@@ -221,13 +242,11 @@
+     for item in rest {
+         let weight = item.weight * weight_scale;
+         let combined = accumulated_weight + weight;
+-        if combined == 0.0 {
+-            // If both are 0, this fold doesn't contribute anything to the result.
+-            continue;
+-        }
+         let right = convert_for_mix(&item.color, interpolation.space);
+ 
+-        let (left_weight, right_weight) = if normalize {
++        let (left_weight, right_weight) = if combined == 0.0 {
++            (0.5, 0.5)
++        } else if normalize {
+             (accumulated_weight / combined, weight / combined)
+         } else {
+             (accumulated_weight, weight)
+@@ -244,7 +263,7 @@
      }
  
      let components = accumulated_color.raw_components();
@@ -596,7 +609,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
  
      // FIXME: In rare cases we end up with 0.999995 in the alpha channel,
      //        so we reduce the precision to avoid serializing to
-@@ -298,81 +323,44 @@
+@@ -298,81 +317,44 @@
  }
  
  impl AbsoluteColor {
@@ -609,11 +622,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
 -
 -        if source.color_space == self.color_space {
 -            return;
-+    pub(super) fn convert_with_missing(&self, target: ColorSpace) -> AbsoluteColor {
-+        let mut converted = self.to_color_space(target);
-+        if self.color_space == target || !self.flags.intersects(ColorFlags::NONE_FLAGS) {
-+            return converted;
-         }
+-        }
 -
 -        // Reds             r, x
 -        // Greens           g, y
@@ -641,7 +650,11 @@ diff -ruN a/color/mix.rs b/color/mix.rs
 -            && matches!(self.color_space, S::Hsl | S::Lch | S::Oklch)
 -        {
 -            self.flags |= source.flags & F::C1_IS_NONE;
--        }
++    pub(super) fn convert_with_missing(&self, target: ColorSpace) -> AbsoluteColor {
++        let mut converted = self.to_color_space(target);
++        if self.color_space == target || !self.flags.intersects(ColorFlags::NONE_FLAGS) {
++            return converted;
+         }
 -
 -        // Hue              H
 -        if matches!(source.color_space, S::Hsl | S::Hwb) {
@@ -706,7 +719,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
      hue_interpolation: HueInterpolationMethod,
  ) -> AbsoluteColor {
      debug_assert!(right.color_space == left.color_space);
-@@ -405,20 +393,18 @@
+@@ -405,20 +387,18 @@
  }
  
  fn convert_for_mix(color: &AbsoluteColor, color_space: ColorSpace) -> AbsoluteColor {
@@ -732,7 +745,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
  }
  
  // Normalize hue into [0, 360)
-@@ -491,13 +477,13 @@
+@@ -491,13 +471,13 @@
  
  fn interpolate_hue(
      mut left: f32,
@@ -749,7 +762,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
  }
  
  struct InterpolatedAlpha {
-@@ -506,22 +492,22 @@
+@@ -506,22 +486,22 @@
      /// The adjusted right alpha value.
      right: f32,
      /// The interpolated alpha value.
@@ -776,7 +789,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
              InterpolatedAlpha {
                  left,
                  right,
-@@ -532,13 +518,13 @@
+@@ -532,13 +512,13 @@
          ComponentMixOutcome::UseLeft => InterpolatedAlpha {
              left,
              right: left,
@@ -792,7 +805,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
              is_none: false,
          },
          ComponentMixOutcome::None => InterpolatedAlpha {
-@@ -559,9 +545,9 @@
+@@ -559,9 +539,9 @@
  
  fn interpolate_premultiplied(
      left: &[f32; 4],
@@ -804,7 +817,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
      hue_index: Option<usize>,
      hue_interpolation: HueInterpolationMethod,
      outcomes: &[ComponentMixOutcome; 4],
-@@ -597,11 +583,11 @@
+@@ -597,11 +577,11 @@
                          alpha.right,
                      );
  
@@ -818,7 +831,7 @@ diff -ruN a/color/mix.rs b/color/mix.rs
                  };
              },
              ComponentMixOutcome::UseLeft | ComponentMixOutcome::UseRight => {
-@@ -639,7 +625,7 @@
+@@ -639,7 +619,7 @@
              },
          }
      }
@@ -6881,11 +6894,13 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-12-07 10:48:38
-@@ -231,6 +231,60 @@
++++ b/properties/shorthands.rs	2026-12-07 23:00:14
+@@ -229,8 +229,62 @@
+             BorderRadius::serialize_rects(widths, heights, dest)
+         }
      }
- }
- 
++}
++
 +macro_rules! border_side_radius_shorthand {
 +    ($mod_name:ident, $first:ident, $second:ident) => {
 +        pub mod $mod_name {
@@ -6929,8 +6944,8 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +        }
 +    };
-+}
-+
+ }
+ 
 +border_side_radius_shorthand!(border_top_radius, border_top_left_radius, border_top_right_radius);
 +border_side_radius_shorthand!(border_right_radius, border_top_right_radius, border_bottom_right_radius);
 +border_side_radius_shorthand!(border_bottom_radius, border_bottom_left_radius, border_bottom_right_radius);
@@ -6943,10 +6958,14 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod corner_shape {
      pub use crate::properties::generated::shorthands::corner_shape::*;
  
-@@ -269,6 +323,390 @@
-     }
- }
- 
+@@ -265,8 +319,392 @@
+                 self.corner_bottom_left_shape,
+             )
+             .to_css(dest)
++        }
++    }
++}
++
 +pub mod corner {
 +    pub use crate::properties::generated::shorthands::corner::*;
 +
@@ -7263,7 +7282,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                continue;
 +            }
 +            break;
-+        }
+         }
 +        if !any {
 +            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
 +        }
@@ -7275,7 +7294,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +           mask_border_source: source,
 +           mask_border_width: width,
 +        })
-+    }
+     }
 +
 +    impl<'a> ToCss for LonghandsToSerialize<'a> {
 +        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
@@ -7329,11 +7348,9 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            Ok(())
 +        }
 +    }
-+}
-+
- pub mod border_image {
-     pub use crate::properties::generated::shorthands::border_image::*;
+ }
  
+ pub mod border_image {
 @@ -542,7 +980,6 @@
      }
  }
@@ -7402,17 +7419,17 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          let values = autos + column_count.iter().len() + column_width.iter().len();
          if values == 0 || values > 2 {
 -            Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
-+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-+        }
-+        // pyro: css-multicol-2 `columns: <'column-width'> || <'column-count'> [ / <'column-height'> ]`.
-+        let column_height = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
-+            Some(column_height::parse(context, input)?)
-         } else {
+-        } else {
 -            Ok(expanded! {
 -                column_count: unwrap_or_initial!(column_count),
 -                column_width: unwrap_or_initial!(column_width),
 -            })
--        }
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
++        // pyro: css-multicol-2 `columns: <'column-width'> || <'column-count'> [ / <'column-height'> ]`.
++        let column_height = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
++            Some(column_height::parse(context, input)?)
++        } else {
 +            None
 +        };
 +        Ok(expanded! {
@@ -7460,13 +7477,12 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 -#[cfg(feature = "gecko")]
 -pub mod column_rule {
 -    pub use crate::properties::generated::shorthands::column_rule::*;
-+use crate::values::generics::column::{RuleEntry, RuleList};
-+use specified::column::{RuleColor, RuleWidth, RuleStyle};
- 
+-
 -    use super::*;
 -    use crate::properties::longhands::column_rule_color;
 -    use crate::properties::longhands::{column_rule_style, column_rule_width};
-+struct GapRule(specified::BorderSideWidth, specified::BorderStyle, specified::Color);
++use crate::values::generics::column::{RuleEntry, RuleList};
++use specified::column::{RuleColor, RuleWidth, RuleStyle};
  
 -    pub fn parse_value(
 -        context: &ParserContext,
@@ -7492,6 +7508,8 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 -            column_rule_style: unwrap_or_initial!(column_rule_style),
 -            column_rule_color: unwrap_or_initial!(column_rule_color),
 -        })
++struct GapRule(specified::BorderSideWidth, specified::BorderStyle, specified::Color);
++
 +impl Parse for GapRule {
 +    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 +        parse_border(context, input).map(|(width, style, color)| Self(width, style, color))
@@ -7916,7 +7934,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod animation_range {
      pub use crate::properties::generated::shorthands::animation_range::*;
  
-@@ -1868,13 +2586,416 @@
+@@ -1868,7 +2586,410 @@
                  if !can_omit_end {
                      dest.write_char(' ')?;
                      end.to_css(dest)?;
@@ -8031,7 +8049,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            for (i, (start, end)) in std::iter::zip(starts.iter(), ends.iter()).enumerate() {
 +                if i != 0 {
 +                    dest.write_str(", ")?;
-                 }
++                }
 +                super::serialize_trigger_range_value(&start.0, dest, 0.0)?;
 +                let can_omit_end = (start.0.name == end.0.name
 +                    && super::trigger_range_lp_equals_percentage(&end.0.lp, 1.0))
@@ -8040,12 +8058,12 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                    dest.write_char(' ')?;
 +                    super::serialize_trigger_range_value(&end.0, dest, 1.0)?;
 +                }
-             }
-             Ok(())
-         }
-     }
- }
- 
++            }
++            Ok(())
++        }
++    }
++}
++
 +// pyro: `timeline-trigger-active-range`: like `animation-range`, with `auto` (the initial end) as
 +// what an omitted end stands for after `auto`, `normal` or a bare length-percentage.
 +pub mod timeline_trigger_active_range {
@@ -8261,7 +8279,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            for i in 0..len {
 +                if i != 0 {
 +                    dest.write_str(", ")?;
-+                }
+                 }
 +                let name = &names[i];
 +                let source = &sources[i];
 +                let activation_start = &activation_starts[i];
@@ -8324,15 +8342,9 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                        active_end.to_css(dest)?;
 +                    }
 +                }
-+            }
-+            Ok(())
-+        }
-+    }
-+}
-+
- pub mod transition {
-     pub use crate::properties::generated::shorthands::transition::*;
- 
+             }
+             Ok(())
+         }
 @@ -2092,7 +3213,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
@@ -8370,7 +8382,38 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
              if !writer.has_written() {
                  self.outline_style.to_css(dest)?;
-@@ -2455,7 +3584,7 @@
+@@ -2304,6 +3433,8 @@
+             }
+             if let Some(bg_origin) = origin {
+                 background_origin.push(bg_origin);
++            } else if matches!(clip, Some(Clip::BorderArea | Clip::BorderAreaText)) {
++                background_origin.push(Origin::BorderBox);
+             } else {
+                 background_origin
+                     .push(background_origin::single_value::get_initial_specified_value());
+@@ -2407,7 +3538,12 @@
+                     writer.item(attachment)?;
+                 }
+ 
+-                if *origin != Origin::PaddingBox || *clip != Clip::BorderBox {
++                if matches!(*clip, Clip::BorderArea | Clip::BorderAreaText) {
++                    if *origin != Origin::BorderBox {
++                        writer.item(origin)?;
++                    }
++                    writer.item(clip)?;
++                } else if *origin != Origin::PaddingBox || *clip != Clip::BorderBox {
+                     writer.item(origin)?;
+                     if *clip != From::from(*origin) {
+                         writer.item(clip)?;
+@@ -2416,6 +3552,7 @@
+ 
+                 if i == len - 1
+                     && *self.background_color != background_color::get_initial_specified_value()
++                    && *self.background_color != Color::transparent()
+                 {
+                     writer.item(self.background_color)?;
+                 }
+@@ -2455,7 +3592,7 @@
          let mut variant_caps = None;
          let mut weight = None;
          let mut width = None;
@@ -8379,7 +8422,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              return Ok(Longhands {
                  font_family: font_family::SpecifiedValue::system_font(sys),
                  font_size: font_size::SpecifiedValue::system_font(sys),
-@@ -2555,12 +3684,6 @@
+@@ -2555,12 +3692,6 @@
          where
              W: fmt::Write,
          {
@@ -8392,20 +8435,20 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2635,6 +3758,12 @@
-                 return Ok(());
+@@ -2633,6 +3764,12 @@
              }
- 
+             if self.font_feature_settings != &font_feature_settings::get_initial_specified_value() {
+                 return Ok(());
++            }
++
 +            match self.check_system() {
 +                CheckSystemResult::AllSystem(sys) if self.font_variant_caps == &font_variant_caps::get_initial_specified_value() => return sys.to_css(dest),
 +                CheckSystemResult::AllSystem(_) | CheckSystemResult::SomeSystem => return Ok(()),
 +                CheckSystemResult::None => {},
-+            }
-+
+             }
+ 
              let font_width = match self.font_width {
-                 FontWidth::Keyword(kw) => *kw,
-                 FontWidth::Width(percentage) => {
-@@ -2700,7 +3829,7 @@
+@@ -2700,7 +3837,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
                          Some(s) => {
@@ -8414,7 +8457,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                              sys = Some(s);
                          },
                          None => {
-@@ -3399,8 +4528,9 @@
+@@ -3399,8 +4536,9 @@
                      dest.write_str(", ")?;
                  }
  
@@ -8426,7 +8469,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  let has_timing_function = !self.animation_timing_function.0[i].is_ease();
                  let has_delay = !self.animation_delay.0[i].is_zero();
                  let has_iteration_count = !self.animation_iteration_count.0[i].is_one();
-@@ -3455,6 +4585,10 @@
+@@ -3455,6 +4593,10 @@
      pub use crate::properties::generated::shorthands::mask::*;
  
      use super::*;
@@ -8437,7 +8480,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      use crate::parser::Parse;
      use crate::properties::longhands::{
          mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
-@@ -3581,6 +4715,12 @@
+@@ -3581,6 +4723,12 @@
             mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
             mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
             mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
@@ -8450,7 +8493,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -3594,6 +4734,15 @@
+@@ -3594,6 +4742,15 @@
              use style_traits::values::SequenceWriter;
  
              let len = self.mask_image.0.len();
@@ -8466,7 +8509,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3682,18 +4831,8 @@
+@@ -3682,18 +4839,8 @@
                      writer.item(repeat)?;
                  }
  
@@ -26669,7 +26712,7 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
          context: &ParserContext,
 diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 --- a/values/specified/color.rs	2026-11-11 19:55:57
-+++ b/values/specified/color.rs	2026-12-07 13:57:01
++++ b/values/specified/color.rs	2026-12-07 22:52:43
 @@ -72,12 +72,6 @@
                      percentage = try_parse_percentage(input);
                  }
@@ -26727,10 +26770,12 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
                  }
              };
  
-@@ -177,6 +168,58 @@
+@@ -175,6 +166,58 @@
+             self.color.to_css(dest)
+         }
      }
- }
- 
++}
++
 +/// `<blend-mode>` accepted by `color-layers()`.
 +/// https://drafts.csswg.org/css-color-6/#color-layers
 +#[derive(
@@ -26781,11 +26826,9 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +    Color,
 +    /// `luminosity`
 +    Luminosity,
-+}
-+
+ }
+ 
  /// Specified color value
- #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
- pub enum Color {
 @@ -195,6 +238,8 @@
      LightDark(Box<GenericLightDark<Self>>),
      /// The contrast-color function.
@@ -26916,7 +26959,20 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          }
      }
  
-@@ -841,6 +972,11 @@
+@@ -724,8 +855,10 @@
+     /// Returns transparent value.
+     #[inline]
+     pub fn transparent() -> Self {
+-        // We should probably set authored to "transparent", but maybe it doesn't matter.
+-        Self::from_absolute_color(AbsoluteColor::TRANSPARENT_BLACK)
++        Color::Absolute(Box::new(Absolute {
++            color: AbsoluteColor::TRANSPARENT_BLACK,
++            authored: Some("transparent".into()),
++        }))
+     }
+ 
+     /// Create a color from an [`AbsoluteColor`].
+@@ -841,6 +974,11 @@
                  ) {
                      $color.components.0 = normalize($color.components.0);
                  }
@@ -26928,7 +26984,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  
                  // Computed RGB and XYZ components can not be NaN.
                  if !$color.is_legacy_syntax() && $color.color_space.is_rgb_or_xyz_like() {
-@@ -859,7 +995,15 @@
+@@ -859,7 +997,15 @@
                  ComputedColor::Absolute(color)
              },
              Color::ColorFunction(ref color_function) => {
@@ -26945,7 +27001,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              },
              Color::LightDark(ref ld) => ld.compute(context.ok_or(())?),
              Color::ColorMix(ref mix) => {
-@@ -891,6 +1035,29 @@
+@@ -891,6 +1037,29 @@
                      ComputedColor::ContrastColor(Box::new(computed))
                  }
              },
@@ -26975,7 +27031,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              Color::System(system) => system.compute(context.ok_or(())?),
              Color::MozInheritFromBody => {
                  ComputedColor::Absolute(context.ok_or(())?.device().body_text_color())
-@@ -928,6 +1095,19 @@
+@@ -928,6 +1097,19 @@
              ComputedColor::ContrastColor(ref c) => {
                  Self::ContrastColor(Box::new(ToComputedValue::from_computed_value(&**c)))
              },
@@ -26995,7 +27051,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          }
      }
  }
-@@ -965,13 +1145,22 @@
+@@ -965,13 +1147,22 @@
  /// keyword to the parent color instead of self's color.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
  pub struct ColorPropertyValue(pub Color);
@@ -27019,7 +27075,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          self.0
              .to_computed_value(context)
              .resolve_to_absolute(current_color)
-@@ -995,9 +1184,20 @@
+@@ -995,9 +1186,20 @@
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
  
@@ -27041,7 +27097,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
      }
  }
  
-@@ -1184,6 +1384,8 @@
+@@ -1184,6 +1386,8 @@
      Auto,
      /// Respect specified colors.
      None,
@@ -27050,10 +27106,11 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  }
  
  /// Possible values for the forced-colors media query.
-@@ -1205,4 +1407,118 @@
+@@ -1204,5 +1408,119 @@
+     /// Returns whether forced-colors is active for this page.
      pub fn is_active(self) -> bool {
          matches!(self, Self::Active)
-     }
++    }
 +}
 +
 +/// The three contributions in a computed dynamic range limit, in CSS serialization order.
@@ -27066,7 +27123,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +    Constrained,
 +    /// The unrestricted peak.
 +    NoLimit,
- }
++}
 +
 +impl DynamicRangeLevel {
 +    pub(crate) const ORDER: [Self; 3] = [Self::Standard, Self::Constrained, Self::NoLimit];
@@ -27100,8 +27157,8 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +            })?;
 +            Ok(Self::Mix(items.into_boxed_slice()))
 +        })
-+    }
-+}
+     }
+ }
 +
 +impl ToCss for DynamicRangeLimit {
 +    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {

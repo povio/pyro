@@ -87,19 +87,25 @@ pub enum Composite {
     Luminosity,
     /// Porter-Duff clear (Fa = 0, Fb = 0).
     Clear,
+    /// Porter-Duff destination (Fa = 0, Fb = 1).
+    Destination,
+    /// Porter-Duff plus-lighter (clamped sum).
+    PlusLighter,
 }
 
 impl Composite {
-    pub const ALL: [(&'static str, Composite); 27] = [
+    pub const ALL: [(&'static str, Composite); 29] = [
         ("source-over", Composite::SourceOver),
         ("source-in", Composite::SourceIn),
         ("source-out", Composite::SourceOut),
         ("source-atop", Composite::SourceAtop),
+        ("destination", Composite::Destination),
         ("destination-over", Composite::DestinationOver),
         ("destination-in", Composite::DestinationIn),
         ("destination-out", Composite::DestinationOut),
         ("destination-atop", Composite::DestinationAtop),
         ("lighter", Composite::Lighter),
+        ("plus-lighter", Composite::PlusLighter),
         ("copy", Composite::Copy),
         ("xor", Composite::Xor),
         ("multiply", Composite::Multiply),

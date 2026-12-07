@@ -3433,6 +3433,8 @@ pub mod background {
             }
             if let Some(bg_origin) = origin {
                 background_origin.push(bg_origin);
+            } else if matches!(clip, Some(Clip::BorderArea | Clip::BorderAreaText)) {
+                background_origin.push(Origin::BorderBox);
             } else {
                 background_origin
                     .push(background_origin::single_value::get_initial_specified_value());
@@ -3536,7 +3538,12 @@ pub mod background {
                     writer.item(attachment)?;
                 }
 
-                if *origin != Origin::PaddingBox || *clip != Clip::BorderBox {
+                if matches!(*clip, Clip::BorderArea | Clip::BorderAreaText) {
+                    if *origin != Origin::BorderBox {
+                        writer.item(origin)?;
+                    }
+                    writer.item(clip)?;
+                } else if *origin != Origin::PaddingBox || *clip != Clip::BorderBox {
                     writer.item(origin)?;
                     if *clip != From::from(*origin) {
                         writer.item(clip)?;
@@ -3545,6 +3552,7 @@ pub mod background {
 
                 if i == len - 1
                     && *self.background_color != background_color::get_initial_specified_value()
+                    && *self.background_color != Color::transparent()
                 {
                     writer.item(self.background_color)?;
                 }

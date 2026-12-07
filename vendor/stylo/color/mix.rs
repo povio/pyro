@@ -223,12 +223,8 @@ pub fn mix_many(
         // https://drafts.csswg.org/css-color-5/#color-mix-percent-norm
         let sum: f64 = items.iter().map(|item| item.weight).sum();
         if sum == 0.0 {
-            // pyro: percentages that sum to zero mix the colors equally into a fully transparent
-            // result (css-color-5 "normalize mix percentages": the alpha multiplier is the sum).
-            let equal = 1.0 / items.len() as f64;
-            for item in items.iter_mut() {
-                item.weight = equal;
-            }
+            // pyro: percentages that sum to zero yield a zero alpha multiplier
+            // (css-color-5 "normalize mix percentages").
             alpha_multiplier = 0.0;
         } else if (sum - 1.0).abs() > f64::from(f32::EPSILON) {
             weight_scale = 1.0 / sum;
@@ -246,13 +242,11 @@ pub fn mix_many(
     for item in rest {
         let weight = item.weight * weight_scale;
         let combined = accumulated_weight + weight;
-        if combined == 0.0 {
-            // If both are 0, this fold doesn't contribute anything to the result.
-            continue;
-        }
         let right = convert_for_mix(&item.color, interpolation.space);
 
-        let (left_weight, right_weight) = if normalize {
+        let (left_weight, right_weight) = if combined == 0.0 {
+            (0.5, 0.5)
+        } else if normalize {
             (accumulated_weight / combined, weight / combined)
         } else {
             (accumulated_weight, weight)
