@@ -252,6 +252,7 @@ impl PortInner {
     }
 
     fn close(&self) {
+        self.detached.set(true);
         if self.closed.replace(true) {
             return;
         }
