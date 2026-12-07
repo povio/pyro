@@ -783,6 +783,24 @@ impl PolicyList {
         outcome
     }
 
+    /// CSP `webrtc` directive: allows WebRTC connections only when every policy with an explicit
+    /// `webrtc` directive specifies `'allow'` (other tokens such as `'block'` or unrecognized
+    /// expressions block and report a violation; `default-src` never applies).
+    pub fn check_webrtc(&self) -> CheckOutcome {
+        let mut outcome = CheckOutcome::default();
+        for policy in &self.policies {
+            let Some(directive) = policy.directive("webrtc") else { continue };
+            if directive.value.len() == 1 && directive.value[0].eq_ignore_ascii_case("'allow'") {
+                continue;
+            }
+            outcome.violations.push(self.violation(policy, directive, "webrtc", "", "", ""));
+            if policy.disposition == Disposition::Enforce {
+                outcome.blocked = true;
+            }
+        }
+        outcome
+    }
+
     fn violation(
         &self,
         policy: &Policy,

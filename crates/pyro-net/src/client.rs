@@ -2746,6 +2746,9 @@ impl Io {
             if let Some(value) = self.proxy_for(url).and_then(|p| p.authorization()) {
                 headers.insert(header::PROXY_AUTHORIZATION, value);
             }
+            if !headers.contains_key(header::CONNECTION) {
+                headers.insert(header::CONNECTION, http::HeaderValue::from_static("keep-alive"));
+            }
         }
         // User information is never part of the request target.
         let stripped;

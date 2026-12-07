@@ -1005,7 +1005,10 @@ impl Browser {
                 finish(b, result, key)
             }
         };
-        if url.starts_with("blob:") {
+        let preloaded_blob = url.starts_with("blob:")
+            && bindings.blob_url(&url).is_none()
+            && self.doc(page).is_some_and(|d| d.preloads.has_fetched_url(&url));
+        if url.starts_with("blob:") && !preloaded_blob {
             let result = bindings
                 .blob_url(&url)
                 .map(|(bytes, mime)| Resource {

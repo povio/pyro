@@ -676,6 +676,7 @@ impl Xhr {
         let context = page.request_context();
         request.frame_id = context.frame_id;
         request.loader_id = context.loader_id;
+        let no_author_headers = request.headers.is_empty();
         page.apply_request_defaults(&mut request);
         request.max_body = Some(limits.max_body_bytes);
         // CSP `connect-src`: a blocked request fails as a network error (the client's).
@@ -714,17 +715,141 @@ impl Xhr {
                 return Ok(());
             }
         }
-        let page_id = page.id();
-        let sink: pyro_net::ResponseSink =
-            Box::new(move |event| delivery::receive(&wire, page_id, id, &poster, limits, event));
-        let sink = crate::resource_timing::timed_sink(
-            &page,
-            crate::resource_timing::Initiator::XmlHttpRequest,
-            &request.url,
-            false,
-            sink,
-        );
-        crate::service_worker::route(&page, &net, id, request, sink);
+        fn start_fetch(
+            page: Rc<PageDom>,
+            net: pyro_net::NetClient,
+            id: RequestId,
+            limits: XhrLimits,
+            request: Request,
+            wire: Arc<Mutex<Delivery>>,
+            poster: RemotePoster,
+        ) {
+            let page_id = page.id();
+            let sink: pyro_net::ResponseSink =
+                Box::new(move |event| delivery::receive(&wire, page_id, id, &poster, limits, event));
+            let sink = crate::resource_timing::timed_sink(
+                &page,
+                crate::resource_timing::Initiator::XmlHttpRequest,
+                &request.url,
+                false,
+                sink,
+            );
+            crate::service_worker::route(&page, &net, id, request, sink);
+        }
+        let can_claim = no_author_headers
+            && request.method == Method::GET
+            && request.body.is_none()
+            && !request.csp.as_ref().is_some_and(|c| c.blocks_request());
+        if can_claim {
+            let same_origin = pyro_net::Url::parse(&doc_url)
+                .ok()
+                .is_some_and(|u| u.origin() == request.url.origin());
+            let claim_req = crate::page::PreloadClaimRequest {
+                url: request.url.to_string(),
+                destination: pyro_net::csp::RequestDest::Empty,
+                crossorigin: (request.credentials == Credentials::Include).then(|| "use-credentials".to_owned()),
+                credentials: request.credentials,
+                referrer: request.referrer.as_ref().map(|u| u.to_string()),
+                referrer_policy: request.referrer_policy,
+                integrity: None,
+                csp: request.csp.clone(),
+            };
+            let state = Rc::new(RefCell::new(Some((page.clone(), net, request, wire, poster))));
+            let state_cb = state.clone();
+            if page.claim_preload_resource(
+                claim_req,
+                Box::new(move |claimed| {
+                    let Some((page, net, request, wire, poster)) = state_cb.borrow_mut().take() else {
+                        return;
+                    };
+                    if wire.lock().unwrap().closed {
+                        return;
+                    }
+                    match claimed {
+                        None => start_fetch(page, net, id, limits, request, wire, poster),
+                        Some(Ok(resp)) => {
+                            let page_id = page.id();
+                            if resp.opaque || (!same_origin && !resp.cors_same_origin) {
+                                delivery::receive(
+                                    &wire,
+                                    page_id,
+                                    id,
+                                    &poster,
+                                    limits,
+                                    pyro_net::ResponseEvent::Failed(NetError::Cors(
+                                        "preload response failed CORS check".into(),
+                                    )),
+                                );
+                                return;
+                            }
+                            let mut headers = pyro_net::http::HeaderMap::new();
+                            if !resp.mime.is_empty() {
+                                let ct = match &resp.charset {
+                                    Some(cs) if !cs.is_empty() => format!("{}; charset={cs}", resp.mime),
+                                    _ => resp.mime.clone(),
+                                };
+                                if let Ok(val) = pyro_net::http::HeaderValue::from_str(&ct) {
+                                    headers.insert(pyro_net::http::header::CONTENT_TYPE, val);
+                                }
+                            }
+                            let status =
+                                pyro_net::http::StatusCode::from_u16(resp.status).unwrap_or(pyro_net::http::StatusCode::OK);
+                            let head = pyro_net::ResponseHead {
+                                url: pyro_net::Url::parse(&resp.url).unwrap_or_else(|_| request.url.clone()),
+                                status,
+                                status_text: status.canonical_reason().unwrap_or("").to_owned(),
+                                headers,
+                                mime: resp.mime,
+                                charset: resp.charset,
+                                redirected: resp.url != request.url.as_str(),
+                                from_cache: true,
+                                from_prefetch_cache: false,
+                                kind: if resp.cors_same_origin {
+                                    pyro_net::ResponseKind::Cors
+                                } else {
+                                    pyro_net::ResponseKind::Basic
+                                },
+                                remote_addr: None,
+                                protocol: pyro_net::http::Version::HTTP_11,
+                                timing: Default::default(),
+                            };
+                            let body_len = resp.body.len() as u64;
+                            delivery::receive(&wire, page_id, id, &poster, limits, pyro_net::ResponseEvent::Response(head));
+                            if !resp.body.is_empty() {
+                                delivery::receive(
+                                    &wire,
+                                    page_id,
+                                    id,
+                                    &poster,
+                                    limits,
+                                    pyro_net::ResponseEvent::Data(Bytes::from(resp.body)),
+                                );
+                            }
+                            delivery::receive(&wire, page_id, id, &poster, limits, pyro_net::ResponseEvent::Finished {
+                                encoded_len: body_len,
+                                decoded_len: body_len,
+                            });
+                        }
+                        Some(Err(err)) => {
+                            let page_id = page.id();
+                            let net_err = if err.starts_with(pyro_net::csp::BLOCKED_BY_CSP) {
+                                NetError::Blocked(err)
+                            } else {
+                                NetError::Other(err)
+                            };
+                            delivery::receive(&wire, page_id, id, &poster, limits, pyro_net::ResponseEvent::Failed(net_err));
+                        }
+                    }
+                }),
+            ) {
+                return Ok(());
+            }
+            if let Some((page, net, request, wire, poster)) = state.borrow_mut().take() {
+                start_fetch(page, net, id, limits, request, wire, poster);
+            }
+            return Ok(());
+        }
+        start_fetch(page, net, id, limits, request, wire, poster);
         Ok(())
     }
     /// The synchronous flag of `send()`: parks this thread until the I/O thread

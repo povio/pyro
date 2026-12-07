@@ -729,7 +729,14 @@ impl ResourceLoader for NetLoader {
             // share it): a navigation resolves it (a frame's only within its embedding
             // document's top-level site), any other fetch only for a document of the URL's
             // origin and top-level site; else it fails as a revoked URL.
-            req.blob = blob_body(browser, &request, req.url.as_str());
+            req.blob = blob_body(browser, &request, req.url.as_str()).or_else(|| {
+                let frame = request
+                    .frame_id
+                    .as_deref()
+                    .and_then(|id| browser.page(request.page)?.frames.key_of(id))?;
+                let (bytes, mime) = browser.doc(frame)?.preloads.pending_blob(req.url.as_str())?;
+                Some(pyro_net::BlobBody { bytes, mime })
+            });
         }
         if !matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
             req.origin = Some(
@@ -793,6 +800,8 @@ impl ResourceLoader for NetLoader {
                     req.headers.insert(pyro_net::http::HeaderName::from_static("sec-speculation-tags"), value);
                 }
             }
+        } else if request.kind == ResourceKind::Prefetch {
+            req.headers.insert(pyro_net::http::HeaderName::from_static("sec-purpose"), pyro_net::http::HeaderValue::from_static("prefetch"));
         }
         let prefetch_head = match &request.purpose {
             Some(Purpose::Prefetch { head, .. }) => Some(head.clone()),
@@ -2315,7 +2324,7 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
     })
 }
 
-fn csp_request_for(request: &FetchRequest, url: url::Url, dest: pyro_net::csp::RequestDest) -> pyro_net::csp::CspRequest {
+pub(crate) fn csp_request_for(request: &FetchRequest, url: url::Url, dest: pyro_net::csp::RequestDest) -> pyro_net::csp::CspRequest {
     let mut check = pyro_net::csp::CspRequest::new(url, dest);
     check.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
     check.is_track = request.kind == ResourceKind::Track;
@@ -2369,7 +2378,13 @@ impl Browser {
         let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return Some(done) };
         let Ok(url) = url::Url::parse(&request.url) else { return Some(done) };
         let mut check = csp_request_for(request, url, dest);
-        check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, false);
+        let parser_inserted = request.kind != ResourceKind::ModuleScript
+            && bindings
+                .dom
+                .borrow()
+                .element(el)
+                .is_ok_and(|e| e.flags & pyro_dom::node::element_flags::PARSER_INSERTED != 0);
+        check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, parser_inserted);
         match pyro_webapi::csp::check_request(&bindings, check, None) {
             Ok(None) => Some(done),
             Ok(Some(guard)) => {
@@ -3193,12 +3208,13 @@ impl ModuleFetcher for PageModuleFetcher {
                     ..ScriptFetch::default()
                 };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
-            } else if ty != ModuleType::JavaScript || opts.credentials.is_some() {
+            } else if opts.credentials.is_some() {
                 let opts = ScriptFetch { module: Some(ty), ..opts };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
             } else {
                 // A modulepreload of this URL already fetched (or is fetching) it
-                // as a JavaScript module.
+                // as this module type.
+                let opts = ScriptFetch { module: Some(ty), ..opts };
                 b.fetch_imported_module(page, url, opts, Box::new(complete));
             }
         });
@@ -4506,6 +4522,16 @@ impl Browser {
         if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) || !is_local_scheme(url) {
             return self.local_scheme_csp(page, url);
         }
+        // HTML / Fetch: a `blob:` URL's policy container comes from the environment that created it
+        // (its blob URL entry's creator), rather than a same-origin initiator that later navigates to it.
+        if url.starts_with("blob:") {
+            if let Some(creator) = blob_creator(self, page.page, url)
+                .and_then(|(host, key)| host.page_dom(key))
+                .map(|dom| pyro_webapi::csp::InheritedCsp::of(&dom))
+            {
+                return Some(creator);
+            }
+        }
         if !url.starts_with("about:srcdoc") {
             let from = opts
                 .initiator_csp
@@ -5632,7 +5658,7 @@ impl Browser {
             // document's module map, `<script type="module" src="...">` reuses that entry without
             // starting a new fetch or running a second `script-src` check (which would fail
             // `'strict-dynamic'` on a parser-inserted `<script>`).
-            let already_preloaded = self.doc(page).is_some_and(|d| d.preloads.has_module(&url));
+            let already_preloaded = self.doc(page).is_some_and(|d| d.preloads.has_module(&url, ModuleType::JavaScript));
             let guard = if already_preloaded {
                 None
             } else {

@@ -386,6 +386,9 @@ pub struct PageDom {
     /// context's blob URL store, `ContextServices::blob_urls`); revocation, document
     /// replacement and disposal drop them.
     pub(crate) blob_urls: RefCell<FxHashMap<String, crate::url::BlobUrlEntry>>,
+    /// Snapshot of `blob:` URLs attached to `<link rel=preload|modulepreload|prefetch>` before
+    /// `URL.revokeObjectURL` can clear them synchronously in the same JS turn.
+    preload_blobs: RefCell<FxHashMap<(NodeId, String), (bytes::Bytes, String)>>,
     /// `document.referrer` and the `Referrer-Policy` header of the document's
     /// response, set by the embedder at commit (`crate::fetch`).
     pub(crate) referrer: crate::fetch::DocumentReferrer,
@@ -851,6 +854,31 @@ pub struct MediaResponse {
     pub clean: bool,
 }
 
+/// A fetch-like request from `FontFace` or `XMLHttpRequest` asking to claim a `<link rel=preload>`.
+#[derive(Clone, Debug)]
+pub struct PreloadClaimRequest {
+    pub url: String,
+    pub destination: pyro_net::csp::RequestDest,
+    pub crossorigin: Option<String>,
+    pub credentials: pyro_net::Credentials,
+    pub referrer: Option<String>,
+    pub referrer_policy: pyro_net::ReferrerPolicy,
+    pub integrity: Option<String>,
+    pub csp: Option<std::sync::Arc<pyro_net::csp::RequestCsp>>,
+}
+
+/// A claimed preload's response payload returned via [`PageHooks::claim_preload_resource`].
+#[derive(Clone, Debug)]
+pub struct PreloadClaimResponse {
+    pub url: String,
+    pub status: u16,
+    pub mime: String,
+    pub charset: Option<String>,
+    pub body: Vec<u8>,
+    pub cors_same_origin: bool,
+    pub opaque: bool,
+}
+
 /// A media fetch in flight: dropping it cancels the request.
 pub type MediaFetchHandle = Box<dyn std::any::Any>;
 
@@ -1132,6 +1160,17 @@ pub trait PageHooks {
     /// The document's media elements stopped delaying its load event
     /// (`PageDom::media_delays_load` turned false): check it again.
     fn media_load_delay_released(&self) {}
+    /// Attempts to claim a matching `<link rel=preload>` resource for `FontFace` or `XMLHttpRequest`.
+    /// Returns `true` when `done` will be invoked asynchronously with `Some(Ok/Err)` (claimed) or
+    /// `None` (no matching preload); returns `false` when claiming is unsupported synchronously.
+    fn claim_preload_resource(
+        &self,
+        _request: PreloadClaimRequest,
+        done: Box<dyn FnOnce(Option<Result<PreloadClaimResponse, String>>)>,
+    ) -> bool {
+        let _ = done;
+        false
+    }
     /// Runs an animation frame of the document soon (its
     /// `requestVideoFrameCallback` callbacks run with it,
     /// [`crate::media::run_video_frame_callbacks`]).
@@ -1489,6 +1528,7 @@ impl PageDom {
             pip_peer: RefCell::new(std::rc::Weak::new()),
             outgoing_messages: std::cell::Cell::new(0),
             blob_urls: RefCell::new(FxHashMap::default()),
+            preload_blobs: RefCell::new(FxHashMap::default()),
             referrer: Default::default(),
             last_modified: std::cell::Cell::new(None),
             reflected_url_base: RefCell::new(None),
@@ -1808,6 +1848,12 @@ impl PageDom {
             return None;
         }
         Some((entry.bytes, entry.mime))
+    }
+
+    /// Takes a `blob:` URL entry captured synchronously when `<link rel=preload|modulepreload|prefetch>`
+    /// was connected or updated, before a subsequent `URL.revokeObjectURL` in the same JS turn.
+    pub fn take_preload_blob(&self, node: NodeId, url: &str) -> Option<(bytes::Bytes, String)> {
+        self.preload_blobs.borrow_mut().remove(&(node, url.to_owned()))
     }
 
     /// `PageDom::id` of the document that created the live blob URL `url` of the context's store (a
@@ -2699,7 +2745,40 @@ impl PageDom {
         crate::media::flush(self, &self.this);
         // Synchronously register/remove `<script type="webbundle">` rules so a `fetch()` in the
         // same JS turn right after `append()`/`remove()` sees the updated bundle set immediately.
+        // Synchronously snapshot `blob:` URLs on connected `<link rel=preload|modulepreload|prefetch>`
+        // elements before a subsequent `URL.revokeObjectURL` in the same JS turn clears them.
         if self.dom.try_borrow().is_ok_and(|d| d.has_resource_events()) {
+            let preload_pending = self.dom.borrow().peek_preload_events(self.document());
+            for (node, removed) in preload_pending {
+                if removed {
+                    self.preload_blobs.borrow_mut().retain(|(n, _), _| *n != node);
+                    continue;
+                }
+                let href = {
+                    let dom = self.dom.borrow();
+                    if !dom.is_connected(node).unwrap_or(false) {
+                        None
+                    } else {
+                        let rel = dom.get_attribute(node, "rel").ok().flatten().unwrap_or_default();
+                        let relevant = rel.split_ascii_whitespace().any(|t| {
+                            t.eq_ignore_ascii_case("preload")
+                                || t.eq_ignore_ascii_case("modulepreload")
+                                || t.eq_ignore_ascii_case("prefetch")
+                        });
+                        relevant
+                            .then(|| dom.get_attribute(node, "href").ok().flatten().map(|h| crate::html::resolve_url(&dom, node, h.trim())))
+                            .flatten()
+                    }
+                };
+                if let Some(resolved) = href.filter(|u| u.starts_with("blob:")) {
+                    if let Some(entry) = self.blob_url(&resolved) {
+                        let mut blobs = self.preload_blobs.borrow_mut();
+                        if blobs.len() < 128 {
+                            blobs.insert((node, resolved), entry);
+                        }
+                    }
+                }
+            }
             let pending = self.dom.borrow().peek_web_bundle_events(self.document());
             if !pending.is_empty() {
                 let base_str = self
@@ -2728,6 +2807,11 @@ impl PageDom {
                         }
                     }
                 }
+            }
+        }
+        if self.dom.try_borrow().is_ok_and(|d| d.has_pending_resource_hook()) {
+            if let Ok(mut dom) = self.dom.try_borrow_mut() {
+                dom.clear_pending_resource_hook();
             }
         }
         if self.is_disposed() || self.flushing_iframes.replace(true) {
@@ -4079,6 +4163,14 @@ impl PageDom {
     }
     pub(crate) fn hooks(&self) -> Option<Rc<dyn PageHooks>> {
         self.hooks.borrow().clone()
+    }
+    /// [`PageHooks::claim_preload_resource`].
+    pub(crate) fn claim_preload_resource(
+        &self,
+        request: PreloadClaimRequest,
+        done: Box<dyn FnOnce(Option<Result<PreloadClaimResponse, String>>)>,
+    ) -> bool {
+        self.hooks().is_some_and(|h| h.claim_preload_resource(request, done))
     }
     /// The page's main-world realm: the earliest live realm without a world
     /// name (isolated worlds are named).

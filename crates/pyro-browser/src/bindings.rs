@@ -381,6 +381,98 @@ impl PageHooks for Hooks {
         });
     }
 
+    fn claim_preload_resource(
+        &self,
+        request: pyro_webapi::PreloadClaimRequest,
+        done: Box<dyn FnOnce(Option<Result<pyro_webapi::PreloadClaimResponse, String>>)>,
+    ) -> bool {
+        let page = self.page;
+        let loader = self.loader.clone();
+        self.sched.post(TaskSource::Networking, move |b| {
+            let Some(frame) = b
+                .doc(page)
+                .filter(|p| p.main_frame.loader_id == loader)
+                .map(|p| p.main_frame.clone())
+            else {
+                done(None);
+                return;
+            };
+            let kind = match request.destination {
+                pyro_net::csp::RequestDest::Font => crate::ResourceKind::Font,
+                _ => crate::ResourceKind::Fetch,
+            };
+            let fetch_req = crate::FetchRequest {
+                csp: request.csp,
+                required_csp: None,
+                required_connection_allowlist: None,
+                initiator_origin: None,
+                purpose: None,
+                parser_priority: false,
+                render_blocking: false,
+                credentials: Some(request.credentials),
+                post: None,
+                url: request.url,
+                kind,
+                page: page.page,
+                referrer: request.referrer,
+                referrer_policy: Some(request.referrer_policy),
+                frame_id: Some(frame.id.0),
+                loader_id: Some(frame.loader_id.0),
+                crossorigin: request.crossorigin.clone(),
+                initiator: None,
+                module: None,
+                part: None,
+                accept_signature: None,
+                ch_width: None,
+                integrity: request.integrity,
+            };
+            let done_cell = Rc::new(std::cell::RefCell::new(Some(done)));
+            let make_completion = || -> crate::loader::FetchDone {
+                let done_cb = done_cell.clone();
+                Box::new(move |_, res| {
+                    let Some(done) = done_cb.borrow_mut().take() else { return };
+                    match res {
+                        Ok(r) => done(Some(Ok(pyro_webapi::PreloadClaimResponse {
+                            url: r.url,
+                            status: r.status,
+                            mime: r.mime,
+                            charset: r.charset,
+                            body: r.body.as_ref().clone(),
+                            cors_same_origin: r.cors_same_origin,
+                            opaque: r.opaque,
+                        }))),
+                        Err(e) => done(Some(Err(e))),
+                    }
+                })
+            };
+            let retry_anonymous = kind == crate::ResourceKind::Fetch
+                && fetch_req.crossorigin.is_none()
+                && request.credentials == pyro_net::Credentials::SameOrigin;
+            match b.claim_preload(page, &fetch_req, make_completion()) {
+                Ok(Some(cancel)) => cancel.disarm(),
+                Ok(None) => {}
+                Err(_) if retry_anonymous => {
+                    let anon_req = crate::FetchRequest { crossorigin: Some("anonymous".to_owned()), ..fetch_req };
+                    match b.claim_preload(page, &anon_req, make_completion()) {
+                        Ok(Some(cancel)) => cancel.disarm(),
+                        Ok(None) => {}
+                        Err(_) => {
+                            if let Some(done) = done_cell.borrow_mut().take() {
+                                done(None);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    if let Some(done) = done_cell.borrow_mut().take() {
+                        done(None);
+                    }
+                }
+            }
+        });
+        true
+    }
+
     fn navigate(&self, request: NavigationRequest) {
         self.start_navigation(request, None);
     }
@@ -1895,6 +1987,10 @@ fn permissions_policy_in(
     } else {
         Some(crate::loader::origin_of(url)).filter(|o| o != "null")
     };
+    let sandbox_src_matches = container
+        .sandbox_src_url
+        .as_deref()
+        .is_none_or(|src| src == url.split('#').next().unwrap_or(url));
     let container_arg = Container {
         allowfullscreen: container.allowfullscreen,
         allowpaymentrequest: container.allowpaymentrequest,
@@ -1902,7 +1998,7 @@ fn permissions_policy_in(
         parent_origin: parent_origin.as_deref(),
         declared_origin: container.declared_origin.as_deref(),
         sandboxed: container.sandboxed,
-        sandbox_src_origin: container.sandbox_src_origin.as_deref(),
+        sandbox_src_origin: container.sandbox_src_origin.as_deref().filter(|_| sandbox_src_matches),
         child_precursor: child_precursor.as_deref(),
         opaque_src: container.opaque_src,
     };

@@ -46,8 +46,11 @@ pub(crate) struct Preloads {
     /// URLs already preloaded in this document (dedup duplicate `<link rel=preload>`
     /// ResourceTiming entries when e.g. `head.innerHTML += ...` re-parses `<head>`).
     seen_urls: std::collections::HashSet<String>,
-    /// Module sources fetched (or being fetched) by preload or import: URL → source.
-    modules: HashMap<String, ModuleEntry>,
+    /// Module sources fetched (or being fetched) by preload or import: (URL, module type) → source.
+    modules: HashMap<(String, pyro_js::ModuleType), ModuleEntry>,
+    /// `blob:` URL entries captured synchronously when `<link rel=preload|modulepreload|prefetch>`
+    /// was inserted, only held for the synchronous `build_request` call inside `preload_event`.
+    pending_blobs: HashMap<String, (bytes::Bytes, String)>,
     /// The fetch options of scripts for the modules they import (HTML "descendant script fetch
     /// options"), by script URL or inline module script identity.
     module_options: HashMap<String, ModuleFetchOptions>,
@@ -628,8 +631,16 @@ impl Preloads {
         std::mem::take(&mut self.pending_import_maps)
     }
 
-    pub(crate) fn has_module(&self, url: &str) -> bool {
-        self.modules.contains_key(url)
+    pub(crate) fn has_module(&self, url: &str, module: pyro_js::ModuleType) -> bool {
+        self.modules.contains_key(&(url.to_owned(), module))
+    }
+
+    pub(crate) fn has_fetched_url(&self, url: &str) -> bool {
+        self.fetched_urls.contains_key(url)
+    }
+
+    pub(crate) fn pending_blob(&self, url: &str) -> Option<(bytes::Bytes, String)> {
+        self.pending_blobs.get(url).cloned()
     }
 
     /// HTML "fetch a single module script": a module response's `Referrer-Policy` becomes the
@@ -675,20 +686,24 @@ impl Browser {
         // the module map already holds. A preload that was fetched, or one that carried a valid hash, is
         // not the importer's metadata, so the policy is asked here, before the map is read.
         let mut opts = opts;
+        let module_type = opts.module.unwrap_or(pyro_js::ModuleType::JavaScript);
+        let key = (url.clone(), module_type);
         let document = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
-        if let Some(bindings) = document {
-            let metadata = opts.integrity.as_deref().unwrap_or_default();
-            let in_map = self.doc(page).is_some_and(|d| d.preloads.modules.contains_key(&url));
-            if pyro_webapi::integrity_policy::blocks_import(&bindings, &url, metadata, in_map) {
-                let error = format!(
-                    "Integrity Policy: the module '{url}' has no valid integrity metadata and was blocked."
-                );
-                self.scheduler().post(TaskSource::Networking, move |b| waiter(b, Err(error)));
-                return;
+        if !matches!(module_type, pyro_js::ModuleType::Json | pyro_js::ModuleType::Css) {
+            if let Some(bindings) = document {
+                let metadata = opts.integrity.as_deref().unwrap_or_default();
+                let in_map = self.doc(page).is_some_and(|d| d.preloads.modules.contains_key(&key));
+                if pyro_webapi::integrity_policy::blocks_import(&bindings, &url, metadata, in_map) {
+                    let error = format!(
+                        "Integrity Policy: the module '{url}' has no valid integrity metadata and was blocked."
+                    );
+                    self.scheduler().post(TaskSource::Networking, move |b| waiter(b, Err(error)));
+                    return;
+                }
+                opts.integrity_policy_checked = true;
             }
-            opts.integrity_policy_checked = true;
         }
-        let Some(waiter) = self.preloaded_module_for(page, &url, waiter, true) else { return };
+        let Some(waiter) = self.preloaded_module_for(page, &key, waiter, true) else { return };
         let Some(mut doc) = self.doc_mut(page) else {
             self.fetch_script(page, url, ResourceKind::ModuleScript, opts, waiter);
             return;
@@ -696,7 +711,7 @@ impl Browser {
         let bindings = doc.main_frame.page_dom.clone();
         let document = bindings.as_ref().map(|bindings| bindings.document());
         let loader = doc.main_frame.loader_id.clone();
-        doc.preloads.modules.insert(url.clone(), ModuleEntry::Pending(Vec::new()));
+        doc.preloads.modules.insert(key.clone(), ModuleEntry::Pending(Vec::new()));
         drop(doc);
         self.fetch_script(page, url.clone(), ResourceKind::ModuleScript, opts, move |browser, result| {
             if browser.doc(page).is_none_or(|doc| doc.main_frame.loader_id != loader)
@@ -708,14 +723,14 @@ impl Browser {
                 return;
             }
             if let Some(mut doc) = browser.doc_mut(page) {
-                match doc.preloads.modules.get_mut(&url) {
+                match doc.preloads.modules.get_mut(&key) {
                     Some(ModuleEntry::Pending(waiters)) => waiters.insert(0, (waiter, true)),
                     _ => {
-                        doc.preloads.modules.insert(url.clone(), ModuleEntry::Pending(vec![(waiter, true)]));
+                        doc.preloads.modules.insert(key.clone(), ModuleEntry::Pending(vec![(waiter, true)]));
                     }
                 }
             }
-            browser.module_preloaded(page, &url, result);
+            browser.module_preloaded(page, &key, result);
         });
     }
 
@@ -726,12 +741,12 @@ impl Browser {
     fn preloaded_module_for(
         &mut self,
         page: FrameKey,
-        url: &str,
+        key: &(String, pyro_js::ModuleType),
         waiter: ModuleWaiter,
         import: bool,
     ) -> Option<ModuleWaiter> {
         let Some(mut doc) = self.doc_mut(page) else { return Some(waiter) };
-        let source = match doc.preloads.modules.get_mut(url) {
+        let source = match doc.preloads.modules.get_mut(key) {
             Some(ModuleEntry::Pending(waiters)) => {
                 waiters.push((waiter, import));
                 return None;
@@ -754,12 +769,12 @@ impl Browser {
 
     /// A modulepreload's fetch finished: wake what waited for it, and keep
     /// the source for an import when none took it.
-    fn module_preloaded(&mut self, page: FrameKey, url: &str, result: Result<String, String>) {
+    fn module_preloaded(&mut self, page: FrameKey, key: &(String, pyro_js::ModuleType), result: Result<String, String>) {
         let Some(mut doc) = self.doc_mut(page) else { return };
-        let (key, waiters) = match doc.preloads.modules.remove_entry(url) {
+        let (key, waiters) = match doc.preloads.modules.remove_entry(key) {
             Some((key, ModuleEntry::Pending(waiters))) => (key, waiters),
             Some((key, ModuleEntry::Done(_) | ModuleEntry::Imported)) => (key, Vec::new()),
-            None => (url.to_owned(), Vec::new()),
+            None => (key.clone(), Vec::new()),
         };
         let last_import = waiters.iter().rposition(|(_, import)| *import);
         // What the importers get: the last one the source itself, the
@@ -813,8 +828,14 @@ impl Browser {
                         preload && !module && attr("as").is_some_and(|a| a.eq_ignore_ascii_case("image"));
                     let srcset = attr("imagesrcset").filter(|_| image_preload).and_then(|s| image_source(&s, attr("imagesizes").as_deref(), &bindings.viewport(), attr("href").as_deref()));
                     let href = srcset.or_else(|| attr("href")).filter(|v| !v.trim().is_empty())?;
-                    let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| frame.base_url.clone());
-                    let url = url::Url::parse(&base).ok()?.join(href.trim()).ok()?.to_string();
+                    let resolved = pyro_webapi::html::resolve_url(&dom, node, href.trim());
+                    let url = url::Url::parse(&resolved)
+                        .ok()
+                        .or_else(|| {
+                            let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| frame.base_url.clone());
+                            url::Url::parse(&base).ok()?.join(href.trim()).ok()
+                        })?
+                        .to_string();
                     let kind = if module {
                         ResourceKind::ModuleScript
                     } else if icon && !preload && !prefetch && !manifest && !dictionary {
@@ -866,7 +887,7 @@ impl Browser {
         };
         // What the link fetched: a dictionary's CORS settings are part of it (another one
         // fetches again), and a preload's `as` destination triggers a new fetch if changed.
-        let fetched = if dictionary { format!("{url} {crossorigin:?}") } else { format!("{kind:?}:{url}") };
+        let fetched = if dictionary { format!("{url} {crossorigin:?}") } else { format!("{kind:?}:{module_type:?}:{url}") };
         if current.as_deref() == Some(fetched.as_str()) {
             return;
         }
@@ -897,13 +918,20 @@ impl Browser {
             Some(Some(ty)) => Some(ty),
             None => None,
         };
+        let taken_blob = url.starts_with("blob:").then(|| bindings.take_preload_blob(node, &url)).flatten();
         if kind == ResourceKind::Prefetch {
+            if let (Some(blob), Some(mut doc)) = (taken_blob, self.doc_mut(page)) {
+                doc.preloads.pending_blobs.insert(url.clone(), blob);
+            }
             let referrer = frame.navigation_referrer();
             let target = PrefetchTarget { node, hold, bindings, crossorigin, referrer_policy, referrer, prefetch_dest };
             if dictionary {
-                self.dictionary_link(page, &frame, url, target);
+                self.dictionary_link(page, &frame, url.clone(), target);
             } else {
-                self.prefetch_link(page, &frame, url, target);
+                self.prefetch_link(page, &frame, url.clone(), target);
+            }
+            if let Some(mut doc) = self.doc_mut(page) {
+                doc.preloads.pending_blobs.remove(&url);
             }
             return;
         }
@@ -931,6 +959,8 @@ impl Browser {
         if module {
             // The same module already preloaded (or preloading) in this
             // document: the link gets its event from that fetch.
+            let mod_ty = module_type.unwrap_or(pyro_js::ModuleType::JavaScript);
+            let key = (url.clone(), mod_ty);
             let (hold, bindings) = (hold.clone(), bindings.clone());
             let waiter: ModuleWaiter = Box::new(move |_: &mut Browser, result: Result<String, String>| {
                 let _hold = hold;
@@ -939,16 +969,17 @@ impl Browser {
                 }
                 pyro_webapi::lifecycle::resource_loaded(&bindings, node, result.is_ok());
             });
-            match self.preloaded_module_for(page, &url, waiter, false) {
+            match self.preloaded_module_for(page, &key, waiter, false) {
                 None => return,
                 Some(waiter) => {
                     if let Some(mut doc) = self.doc_mut(page) {
-                        doc.preloads.modules.insert(url.clone(), ModuleEntry::Pending(vec![(waiter, false)]));
+                        doc.preloads.modules.insert(key, ModuleEntry::Pending(vec![(waiter, false)]));
                     }
                 }
             }
         }
         let finish_url = url.clone();
+        let finish_mod_ty = module_type.unwrap_or(pyro_js::ModuleType::JavaScript);
         let cors = module || crossorigin.is_some();
         let req_integrity = integrity.clone();
         let outcome_kind = kind;
@@ -960,7 +991,7 @@ impl Browser {
             }
             if module {
                 // The link's own event comes through its waiter.
-                b.module_preloaded(page, &finish_url, result);
+                b.module_preloaded(page, &(finish_url, finish_mod_ty), result);
             } else {
                 pyro_webapi::lifecycle::resource_loaded(&bindings, node, result.is_ok());
             }
@@ -999,10 +1030,22 @@ impl Browser {
             ch_width: None,
             integrity: req_integrity,
         };
+        let blob_key = taken_blob.as_ref().map(|_| request.url.clone());
+        if let (Some(blob), Some(url_key), Some(mut doc)) = (taken_blob, blob_key.as_ref(), self.doc_mut(page)) {
+            doc.preloads.pending_blobs.insert(url_key.clone(), blob);
+        }
         // CSP for the preload's destination, with the link's nonce.
-        let Some(finish) = self.element_csp_check(page, &mut request, node, Box::new(finish)) else { return };
+        let Some(finish) = self.element_csp_check(page, &mut request, node, Box::new(finish)) else {
+            if let (Some(url_key), Some(mut doc)) = (blob_key, self.doc_mut(page)) {
+                doc.preloads.pending_blobs.remove(&url_key);
+            }
+            return;
+        };
         if let Some(cancel) = self.fetch_preload(page, &resource_loader, request, finish) {
             cancel.disarm();
+        }
+        if let (Some(url_key), Some(mut doc)) = (blob_key, self.doc_mut(page)) {
+            doc.preloads.pending_blobs.remove(&url_key);
         }
     }
 
@@ -1020,7 +1063,11 @@ impl Browser {
         // face) request through the document's loader; a fetch is requested by script.
         let kept = matches!(
             request.kind,
-            ResourceKind::Script | ResourceKind::Stylesheet | ResourceKind::Image | ResourceKind::Font
+            ResourceKind::Script
+                | ResourceKind::Stylesheet
+                | ResourceKind::Image
+                | ResourceKind::Font
+                | ResourceKind::Fetch
         );
         let shape = if kept && !self.preload_governed(page, &request) { crate::speculate::Shape::of(self, &request) } else { None };
         let Some(shape) = shape else { return self.fetch_document_resource(page, loader, request, finish) };
@@ -1094,10 +1141,8 @@ impl Browser {
         if list.has_allowlist() || pyro_webapi::csp::rewrites_requests(&bindings) {
             return true;
         }
-        let Some(effective) = crate::loader::csp_dest(request).and_then(pyro_net::csp::effective_directive) else {
-            return false;
-        };
-        list.policies.iter().any(|policy| policy.directive_for(effective).is_some())
+        request.kind == ResourceKind::Script
+            && list.policies.iter().any(|p| p.directive("script-src-elem").is_some() || p.directive("script-src").is_some())
     }
 
     /// A preload fetch completed: the request that took it gets the response, else it is kept
@@ -1135,7 +1180,7 @@ impl Browser {
                     doc.preloads.fetched_bytes += r.body.len();
                     slot.borrow_mut().result = Some(Ok(r.clone()));
                 }
-                Err(e) if listed && !consumed => {
+                Err(e) if listed && !consumed && !e.starts_with(pyro_net::csp::BLOCKED_BY_CSP) => {
                     slot.borrow_mut().result = Some(Err(e.clone()));
                 }
                 _ if listed => doc.preloads.remove_fetched_slot(&slot),
@@ -1181,9 +1226,56 @@ impl Browser {
         // If this is an Early Hints preload and the final document has CSP, check whether the
         // document's CSP actually blocks the request: if allowed, consume the Early Hints preload;
         // if blocked, fall through to the normal loader so CSP blocks and reports the violation.
-        if slot.borrow().early_hints && governed && self.early_hints_csp_blocks(page, request) {
+        if slot.borrow().early_hints && self.early_hints_csp_blocks(page, request) {
             return Err(done);
         }
+        let own_guard = if request.csp.is_none() {
+            if let (Some(dest), Some(bindings), Ok(url)) = (
+                crate::loader::csp_dest(request),
+                self.doc(page).and_then(|p| p.main_frame.page_dom.clone()),
+                url::Url::parse(&request.url),
+            ) {
+                let check = crate::loader::csp_request_for(request, url, dest);
+                match pyro_webapi::csp::check_request(&bindings, check, None) {
+                    Ok(guard) => guard.map(|g| (bindings, g)),
+                    Err(_) => {
+                        let error = format!("{} {}", pyro_net::csp::BLOCKED_BY_CSP, request.url);
+                        self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                        return Ok(None);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let done: crate::loader::FetchDone = if let Some((bindings, guard)) = own_guard {
+            Box::new(move |b: &mut Browser, mut result: Result<crate::Resource, String>| {
+                if let Ok(ref resource) = result {
+                    if let Ok(resp_url) = url::Url::parse(&resource.url) {
+                        if !guard.allows_response(&resp_url) {
+                            result = Err(format!("{} {}", pyro_net::csp::BLOCKED_BY_CSP, resource.url));
+                        }
+                    }
+                }
+                pyro_webapi::csp::report_guard(&bindings, Some(&guard), None);
+                done(b, result)
+            })
+        } else if let Some(guard) = request.csp.clone() {
+            Box::new(move |b: &mut Browser, mut result: Result<crate::Resource, String>| {
+                if let Ok(ref resource) = result {
+                    if let Ok(resp_url) = url::Url::parse(&resource.url) {
+                        if !guard.allows_response(&resp_url) {
+                            result = Err(format!("{} {}", pyro_net::csp::BLOCKED_BY_CSP, resource.url));
+                        }
+                    }
+                }
+                done(b, result)
+            })
+        } else {
+            done
+        };
         let Some(mut doc) = self.doc_mut(page) else { return Err(done) };
         if slot.borrow().consumed {
             return Err(done);
@@ -1340,15 +1432,17 @@ impl Browser {
                 }
             }
             if link.kind == ResourceKind::ModuleScript {
+                let mod_ty = link.module.unwrap_or(pyro_js::ModuleType::JavaScript);
+                let mod_key = (url.clone(), mod_ty);
                 {
                     let mut b = bundle.borrow_mut();
-                    if b.preloads.modules.contains_key(&url) {
+                    if b.preloads.modules.contains_key(&mod_key) {
                         continue;
                     }
-                    b.preloads.modules.insert(url.clone(), ModuleEntry::Pending(Vec::new()));
+                    b.preloads.modules.insert(mod_key.clone(), ModuleEntry::Pending(Vec::new()));
                 }
                 let bundle_cb = bundle.clone();
-                let finish_url = url.clone();
+                let finish_key = mod_key;
                 let integrity = link.integrity.clone();
                 let lid = loader_id.clone();
                 let done: crate::loader::FetchDone = Box::new(move |b: &mut Browser, mut result| {
@@ -1368,21 +1462,21 @@ impl Browser {
                         result,
                         integrity.as_deref(),
                         true,
-                        Some(link.module.unwrap_or(pyro_js::ModuleType::JavaScript)),
+                        Some(mod_ty),
                         ResourceKind::ModuleScript,
                     );
                     if bundle_cb.borrow().committed_dom.is_some() {
                         if b.doc(frame_key).is_some_and(|d| d.main_frame.loader_id.0 == lid) {
-                            b.module_preloaded(frame_key, &finish_url, outcome);
+                            b.module_preloaded(frame_key, &finish_key, outcome);
                         }
                     } else {
                         let mut bd = bundle_cb.borrow_mut();
                         match outcome {
                             Ok(source) => {
-                                bd.preloads.modules.insert(finish_url, ModuleEntry::Done(source));
+                                bd.preloads.modules.insert(finish_key, ModuleEntry::Done(source));
                             }
                             Err(_) => {
-                                bd.preloads.modules.remove(&finish_url);
+                                bd.preloads.modules.remove(&finish_key);
                             }
                         }
                     }
@@ -1793,22 +1887,23 @@ impl Browser {
         integrity: Option<String>,
         module: pyro_js::ModuleType,
     ) -> Option<crate::loader::FetchDone> {
+        let key = (url.to_owned(), module);
         {
             let mut doc = self.doc_mut(page)?;
-            if doc.preloads.modules.contains_key(url) {
+            if doc.preloads.modules.contains_key(&key) {
                 return None;
             }
-            doc.preloads.modules.insert(url.to_owned(), ModuleEntry::Pending(Vec::new()));
+            doc.preloads.modules.insert(key.clone(), ModuleEntry::Pending(Vec::new()));
         }
         let loader = frame.loader_id.clone();
-        let finish_url = url.to_owned();
+        let finish_key = key;
         Some(Box::new(move |b: &mut Browser, result: Result<crate::Resource, String>| {
             // A module preload is a CORS request: SRI needs no opaque response check beyond it.
             let result = preload_outcome(b, page, result, integrity.as_deref(), true, Some(module), ResourceKind::ModuleScript);
             if b.doc(page).is_none_or(|d| d.main_frame.loader_id != loader) {
                 return;
             }
-            b.module_preloaded(page, &finish_url, result);
+            b.module_preloaded(page, &finish_key, result);
         }))
     }
 

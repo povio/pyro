@@ -1724,6 +1724,9 @@ pub(crate) struct FullscreenContainer {
     /// For a sandboxed container, the origin its `src` (`'src'` in `allow`) names, which its opaque
     /// documents are matched against by the origin they were loaded from.
     pub sandbox_src_origin: Option<String>,
+    /// For a sandboxed container with `src` or `srcdoc`, the URL that initial `'src'` delegation applies to
+    /// (subsequent navigations inside the sandboxed frame get a distinct opaque origin and do not inherit `'src'`).
+    pub sandbox_src_url: Option<String>,
     /// Permissions Policy "declared origin": opaque (`None`) for a `sandbox` without
     /// `allow-same-origin`; the container document's origin with `srcdoc` or without `src`; else the
     /// origin of the `src` URL, resolved against the container document.
@@ -1746,23 +1749,33 @@ pub(crate) fn fullscreen_container(dom: &pyro_dom::Dom, owner: NodeId, parent_or
     let parent_origin = || parent_origin.map(str::to_owned);
     let sandboxed = attr("sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin")));
     let mut opaque_src = false;
+    let mut src_url = None;
     let declared_origin = if attr("srcdoc").is_some() {
+        src_url = Some("about:srcdoc".to_owned());
         parent_origin()
     } else {
         match attr("src").filter(|v| !v.trim().is_empty()) {
             Some(src) => {
-                let parsed = url::Url::parse(&pyro_webapi::html::resolve_url(dom, owner, &src)).ok();
+                let mut parsed = url::Url::parse(&pyro_webapi::html::resolve_url(dom, owner, &src)).ok();
                 let origin = parsed.as_ref().and_then(tuple);
                 if parsed.is_some() && origin.is_none() {
                     opaque_src = true;
                 }
+                src_url = parsed.as_mut().map(|u| {
+                    u.set_fragment(None);
+                    u.to_string()
+                });
                 origin
             }
             None => parent_origin(),
         }
     };
     // A sandboxed container's declared origin is opaque; what its `src` names is kept for `'src'`.
-    let (declared_origin, sandbox_src_origin) = if sandboxed { (None, declared_origin) } else { (declared_origin, None) };
+    let (declared_origin, sandbox_src_origin, sandbox_src_url) = if sandboxed {
+        (None, declared_origin, src_url)
+    } else {
+        (declared_origin, None, None)
+    };
     FullscreenContainer {
         allowfullscreen: attr("allowfullscreen").is_some(),
         allowpaymentrequest: attr("allowpaymentrequest").is_some(),
@@ -1770,6 +1783,7 @@ pub(crate) fn fullscreen_container(dom: &pyro_dom::Dom, owner: NodeId, parent_or
         src: attr("src"),
         sandboxed,
         sandbox_src_origin,
+        sandbox_src_url,
         declared_origin,
         credentialless: attr("credentialless").is_some(),
         opaque_src,
