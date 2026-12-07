@@ -423,6 +423,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // setStreamFrame(el, width, height, rgba): the frame of the element's srcObject stream (media.rs).
     let frame = s.function("setStreamFrame", |s, _, a| crate::media::set_stream_frame(s, a.get(0), a.get(1), a.get(2), a.get(3)))?;
     native.set_atom("setStreamFrame", frame.value())?;
+    let end_stream = s.function("endStreamElement", |s, _, a| crate::media::end_stream_element(s, a.get(0)))?;
+    native.set_atom("endStreamElement", end_stream.value())?;
     // displayFrame(element | null): the page painted for a display capture (`getDisplayMedia()`).
     let display = s.function("displayFrame", |s, _, a| display_frame(s, a.get(0)))?;
     native.set_atom("displayFrame", display.value())?;

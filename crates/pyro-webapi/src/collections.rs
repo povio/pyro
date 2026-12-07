@@ -3635,7 +3635,7 @@ pub struct DomStringList;
 
 impl JsClass for DomStringList {
     const NAME: &'static str = "DOMStringList";
-    type Data = Vec<String>;
+    type Data = Vec<crate::util::DomText>;
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
@@ -3644,21 +3644,25 @@ impl JsClass for DomStringList {
             a.require(1, "DOMStringList.item")?;
             let index = to_u32(a.get(0))? as usize;
             Ok(match list.get(index) {
-                Some(item) => s.string(item),
+                Some(item) => item.to_value(s),
                 None => s.null(),
             })
         });
         def.pure_method("contains", 1, |s, list, a| {
             a.require(1, "DOMStringList.contains")?;
-            let target = dom_string(a.get(0))?;
+            let target = crate::util::DomText::from_value(a.get(0))?;
             Ok(s.boolean(list.iter().any(|item| item == &target)))
         });
-        def.indexed(|s, list, index| Ok(list.get(index as usize).map(|item| s.string(item))));
+        def.indexed(|s, list, index| Ok(list.get(index as usize).map(|item| item.to_value(s))));
         def.indexed_iterator();
     }
 }
 
 pub fn dom_string_list<'s>(s: &Scope<'s>, items: Vec<String>) -> JsResult<Value<'s>> {
+    dom_string_list_text(s, items.into_iter().map(crate::util::DomText::Utf8).collect())
+}
+
+pub fn dom_string_list_text<'s>(s: &Scope<'s>, items: Vec<crate::util::DomText>) -> JsResult<Value<'s>> {
     Ok(s.wrap::<DomStringList>(items, None)?.value())
 }
 

@@ -664,6 +664,7 @@
     if (!byUser) fire(st.object, new EventC('ended'));
     // Processors reading the track close their streams.
     if (st.watchers) for (const f of st.watchers.splice(0)) f();
+    checkElementStreams();
   };
 
   class MediaStreamTrackEvent extends EventC {
@@ -943,6 +944,7 @@
     if (st.tracks.includes(track)) return;
     st.tracks.push(track);
     fire(stream, new MediaStreamTrackEvent('addtrack', { track }));
+    checkElementStreams();
   };
   const uaRemoveTrack = (stream, track) => {
     const st = streams.get(stream);
@@ -950,6 +952,7 @@
     if (i < 0) return;
     st.tracks.splice(i, 1);
     fire(stream, new MediaStreamTrackEvent('removetrack', { track }));
+    checkElementStreams();
   };
   class MediaStream extends EventTargetC {
     constructor(arg = undefined) {
@@ -985,12 +988,16 @@
       const st = streamOf(this, 'addTrack');
       if (!isTrack(track)) throw new TypeErrorC("Failed to execute 'addTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.");
       addUnique(st, track);
+      checkElementStreams();
     }
     removeTrack(track) {
       const st = streamOf(this, 'removeTrack');
       if (!isTrack(track)) throw new TypeErrorC("Failed to execute 'removeTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.");
       const i = st.tracks.indexOf(track);
-      if (i >= 0) st.tracks.splice(i, 1);
+      if (i >= 0) {
+        st.tracks.splice(i, 1);
+        checkElementStreams();
+      }
     }
     clone() {
       const st = streamOf(this, 'clone');
@@ -1400,13 +1407,10 @@
     const audio = kindDict(constraints.audio, 'audio');
     const video = kindDict(constraints.video, 'video');
     if (!audio && !video) throw new TypeErrorC("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested");
-    // Permissions Policy (`microphone` for audio, `camera` for video): refused before any device lookup.
-    const microphone = audio ? native.policy('microphone') : true;
-    const camera = video ? native.policy('camera') : true;
+    // Permissions Policy (`microphone` for audio, `camera` for video) and user permission state.
+    const microphone = audio ? native.policy('microphone') && native.permission('microphone') !== 'denied' : true;
+    const camera = video ? native.policy('camera') && native.permission('camera') !== 'denied' : true;
     if (!microphone || !camera) throw new DOMExceptionC('Permission denied', 'NotAllowedError');
-    if ((audio && native.permission('microphone') === 'denied') || (video && native.permission('camera') === 'denied')) {
-      throw new DOMExceptionC('Permission denied', 'NotAllowedError');
-    }
     if (!native.fakeDevices()) throw new DOMExceptionC('Requested device not found', 'NotFoundError');
     const list = devices_();
     const picked = [];
@@ -2456,17 +2460,50 @@
     const rec = attached.get(e.currentTarget);
     if (rec && !rec.busy) pumpFrames(e.currentTarget, rec);
   };
-  const attachElement = (el, stream) => {
-    if (!isStream(stream)) return;
+  const elementStreams = new Set(); // active { el, stream, isVideo, fired, dead }
+  const isStreamEndedForElement = (stream, isVideo) => {
+    const info = streamInfo(stream);
+    if (!info) return true;
+    return isVideo ? (info[0] + info[1] === 0) : (info[0] === 0);
+  };
+  const checkElementStreams = () => {
+    if (!elementStreams.size) return;
+    for (const rec of elementStreams) {
+      let cur = null;
+      try {
+        cur = rec.el.srcObject;
+      } catch (e) {
+        /* detached realm */
+      }
+      if (rec.dead || cur !== rec.stream || !native.active()) {
+        elementStreams.delete(rec);
+        continue;
+      }
+      if (!rec.fired && isStreamEndedForElement(rec.stream, rec.isVideo)) {
+        rec.fired = true;
+        elementStreams.delete(rec);
+        native.endStreamElement(rec.el);
+      }
+    }
+  };
+  const attachElement = (el, stream, wantVideo = true) => {
     const old = attached.get(el);
-    if (old) old.dead = true;
-    else {
+    if (old) {
+      old.dead = true;
+      elementStreams.delete(old);
+    }
+    if (!isStream(stream)) {
+      attached.delete(el);
+      return;
+    }
+    if (!old) {
       el.addEventListener('play', resumeFrames);
       el.addEventListener('playing', resumeFrames);
     }
-    const rec = { stream, have: false, busy: false, dead: false };
+    const rec = { stream, el, isVideo: !!wantVideo, have: false, busy: false, fired: false, dead: false };
     attached.set(el, rec);
-    pumpFrames(el, rec);
+    elementStreams.add(rec);
+    if (rec.isVideo) pumpFrames(el, rec);
   };
 
   // Info for HTMLMediaElement.srcObject (media.rs): [audio tracks, video tracks, width, height] of

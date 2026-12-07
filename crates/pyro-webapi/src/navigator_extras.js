@@ -879,7 +879,7 @@
       if (d.tag !== '' && notificationsByTag.get(d.tag) === this) {
         notificationsByTag.delete(d.tag);
       }
-      if (d.shown || d.granted) queueTask(() => this.dispatchEvent(new EventC('close')));
+      if (d.shown || d.granted || notificationPermission() === 'granted') queueTask(() => this.dispatchEvent(new EventC('close')));
     }
     get actions() {
       const d = notificationData.get(this);

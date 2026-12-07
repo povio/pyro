@@ -728,7 +728,7 @@
     }
     get objectStoreNames() {
       const x = this.#x;
-      return x.upgrade ? sortedList(x.conn.meta.keys()) : new DOMStringList(token, x.scope.slice());
+      return sortedList(x.upgrade ? x.conn.meta.keys() : x.scope);
     }
     get mode() {
       return this.#x.mode;
