@@ -586,6 +586,7 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "page-margin-safety",
     "page-orientation",
     "paint-order",
+    "path-length",
     "perspective",
     "perspective-origin",
     "place-content",

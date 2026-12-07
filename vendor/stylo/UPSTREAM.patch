@@ -21129,7 +21129,7 @@ diff -ruN a/values/computed/position.rs b/values/computed/position.rs
      //
 diff -ruN a/values/computed/svg.rs b/values/computed/svg.rs
 --- a/values/computed/svg.rs	2026-11-11 19:55:57
-+++ b/values/computed/svg.rs	2026-12-06 23:15:20
++++ b/values/computed/svg.rs	2026-12-08 00:10:52
 @@ -19,6 +19,9 @@
  /// Computed SVG Paint value
  pub type SVGPaint = generic::GenericSVGPaint<Color, ComputedUrl>;
@@ -21145,9 +21145,9 @@ diff -ruN a/values/computed/svg.rs b/values/computed/svg.rs
      }
  }
 +
-+/// `none | <length [0,∞]> | <number [0,∞]>`
++/// `none | <length [0,∞]>`
 +pub type SVGPathLength =
-+    generic::GenericSVGPathLength<crate::values::computed::NonNegativeLengthOrNumber>;
++    generic::GenericSVGPathLength<crate::values::computed::NonNegativeLength>;
 diff -ruN a/values/computed/text.rs b/values/computed/text.rs
 --- a/values/computed/text.rs	2026-11-11 19:55:57
 +++ b/values/computed/text.rs	2026-12-05 11:02:39
@@ -30086,7 +30086,7 @@ diff -ruN a/values/specified/random.rs b/values/specified/random.rs
  }
 diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 --- a/values/specified/svg.rs	2026-11-11 19:55:57
-+++ b/values/specified/svg.rs	2026-12-07 22:53:58
++++ b/values/specified/svg.rs	2026-12-08 00:10:52
 @@ -13,7 +13,8 @@
  use crate::values::specified::SVGPathData;
  use crate::values::specified::color::Color;
@@ -30264,9 +30264,9 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
  /// <opacity-value> | context-fill-opacity | context-stroke-opacity
  pub type SVGOpacity = generic::SVGOpacity<Opacity>;
  
-+/// `none | <length [0,∞]> | <number [0,∞]>`
++/// `none | <length [0,∞]>`
 +pub type SVGPathLength =
-+    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLengthOrNumber>;
++    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLength>;
 +
  /// The specified value for a single CSS paint-order property.
  #[repr(u8)]

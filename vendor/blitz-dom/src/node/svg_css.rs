@@ -1682,16 +1682,14 @@ fn shape_length(data: &ElementData) -> Option<f64> {
 /// ("a scaling factor of infinity"). `None` without a valid (not negative) one, or when the
 /// shape's length is not known.
 fn path_length_scale(data: &ElementData, style: Option<&ComputedValues>) -> Option<f64> {
-    use style::values::generics::length::GenericLengthOrNumber;
     use style::values::generics::svg::GenericSVGPathLength;
 
     let css_declared = style.and_then(|s| match s.get_svg().path_length {
         GenericSVGPathLength::None => None,
-        GenericSVGPathLength::Value(GenericLengthOrNumber::Length(l)) => {
+        GenericSVGPathLength::Value(l) => {
             let zoom = f64::from(s.effective_zoom.value());
             Some(f64::from(l.0.px()) / zoom)
         }
-        GenericSVGPathLength::Value(GenericLengthOrNumber::Number(n)) => Some(f64::from(n.0)),
     });
     let declared: f64 = css_declared
         .or_else(|| {

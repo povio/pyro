@@ -844,7 +844,10 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
         Some(href) => dom.get_element_by_id(doc, href.trim().strip_prefix('#')?).ok().flatten()?,
         None => dom.parent(id).ok().flatten().filter(|p| dom.element(*p).is_ok())?,
     };
-    let property = attr("attributeName")?.trim();
+    let property = match attr("attributeName")?.trim() {
+        "pathLength" => "path-length",
+        p => p,
+    };
     if property.is_empty() {
         return None;
     }
@@ -1495,6 +1498,7 @@ fn is_smil_length_property(name: &str) -> bool {
             | "r"
             | "stroke-width"
             | "stroke-dashoffset"
+            | "path-length"
             | "font-size"
             | "letter-spacing"
             | "word-spacing"
