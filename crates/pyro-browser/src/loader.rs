@@ -3249,10 +3249,7 @@ impl ModuleFetcher for PageModuleFetcher {
                     ..ScriptFetch::default()
                 };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
-            } else if ty == ModuleType::Css && opts.credentials.is_none() {
-                let opts = ScriptFetch { module: Some(ty), ..opts };
-                b.fetch_imported_module(page, url, opts, Box::new(complete));
-            } else if ty != ModuleType::JavaScript || opts.credentials.is_some() {
+            } else if opts.credentials.is_some() {
                 let opts = ScriptFetch { module: Some(ty), ..opts };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
             } else {

@@ -3701,13 +3701,16 @@ impl Io {
             let protocol = resp.version();
             // A connection opened for this request reports its phases; the
             // request went out once it was ready.
-            let connection = resp
-                .extensions()
-                .get::<crate::timing::ConnInfo>()
+            let conn_info = resp.extensions().get::<crate::timing::ConnInfo>();
+            let connection = conn_info
                 .map(crate::timing::ConnInfo::timing)
                 .filter(|c| c.start >= request_start);
+            let mut first_byte = None;
             crate::timing::note(|t| {
-                t.response_start = Some(Instant::now());
+                if protocol != Version::HTTP_2 && t.first_interim_response_start.is_none() {
+                    first_byte = conn_info.and_then(|c| c.0.take_response_byte()).filter(|&b| b >= request_start);
+                }
+                t.response_start = Some(first_byte.unwrap_or_else(Instant::now));
                 t.connection = connection;
                 t.request_start = Some(connection.map_or(request_start, |c| c.end.max(request_start)));
             });
