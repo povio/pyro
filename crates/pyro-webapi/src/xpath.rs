@@ -295,16 +295,30 @@ fn compile(s: &Scope<'_>, source: &str, resolver: Value<'_>) -> JsResult<Compile
     if !resolver.is_nullish() {
         let not_resolver = || JsError::Type("The resolver is not an XPathNSResolver.".into());
         let obj = resolver.as_object().ok_or_else(not_resolver)?;
+        let report_target = s.object_realm(obj);
         for p in prefixes {
             let arg = s.string(&p);
-            let uri = if obj.is_function() {
-                obj.call(None, &[arg])?
-            } else {
-                let f = obj.get_atom("lookupNamespaceURI")?;
-                let f = f.as_object().filter(|f| f.is_function()).ok_or_else(not_resolver)?;
-                f.call(Some(obj), &[arg])?
-            };
-            bound.push((p, opt_dom_string(uri)?));
+            let res: JsResult<Option<String>> = (|| {
+                let uri = if obj.is_function() {
+                    obj.call(None, &[arg])?
+                } else {
+                    let f = obj.get_atom("lookupNamespaceURI")?;
+                    let f = f.as_object().filter(|f| f.is_function()).ok_or_else(not_resolver)?;
+                    f.call(Some(obj), &[arg])?
+                };
+                opt_dom_string(uri)
+            })();
+            match res {
+                Ok(uri) => bound.push((p, uri)),
+                Err(err) => {
+                    if let Some(target_scope) = report_target.as_ref().and_then(|r| r.scope().ok()) {
+                        target_scope.report_exception(&err);
+                    } else {
+                        s.report_exception(&err);
+                    }
+                    bound.push((p, None));
+                }
+            }
         }
     }
     expr.resolve_namespaces(|p| bound.iter().find(|(k, _)| k == p).and_then(|(_, v)| v.clone())).map_err(xpath_err)?;
