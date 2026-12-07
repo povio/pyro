@@ -35,6 +35,8 @@
   const EventTargetC = EventTarget;
   const MathC = Math;
   const setTimeoutC = setTimeout;
+  const SymbolIterator = Symbol.iterator;
+  const apply = Reflect.apply;
   // (A page may have removed or replaced the global before this module is first used.)
   const queueMicrotaskC = typeof queueMicrotask === 'function' ? queueMicrotask : (f) => { PromiseC.resolve().then(f); };
   const perfNow = () => native.now();
@@ -60,30 +62,30 @@
   const handlerState = new WeakMap();
   const handler = (cls, type, check) => {
     const name = 'on' + type;
-    const desc = O.getOwnPropertyDescriptor({
-      get [name]() {
-        check(this);
-        const h = handlerState.get(this);
-        return (h && h[type] && h[type].cb) || null;
-      },
-      set [name](f) {
-        check(this);
-        let all = handlerState.get(this);
-        if (!all) handlerState.set(this, (all = {}));
-        const rec = all[type] || (all[type] = { cb: null, added: false });
-        rec.cb = typeof f === 'function' || (f !== null && typeof f === 'object') ? f : null;
-        if (rec.cb && !rec.added) {
-          rec.added = true;
-          const self = this;
-          this.addEventListener(type, function (e) {
-            const cb = rec.cb;
-            if (typeof cb === 'function') return cb.call(self, e);
-            return undefined;
-          });
-        }
-      },
-    }, name);
-    O.defineProperty(cls.prototype, name, desc);
+    const getter = function () {
+      check(this);
+      const h = handlerState.get(this);
+      return (h && h[type] && h[type].cb) || null;
+    };
+    const setter = function (f) {
+      check(this);
+      let all = handlerState.get(this);
+      if (!all) handlerState.set(this, (all = {}));
+      const rec = all[type] || (all[type] = { cb: null, added: false });
+      rec.cb = typeof f === 'function' || (f !== null && typeof f === 'object') ? f : null;
+      if (rec.cb && !rec.added) {
+        rec.added = true;
+        const self = this;
+        this.addEventListener(type, function (e) {
+          const cb = rec.cb;
+          if (typeof cb === 'function') return cb.call(self, e);
+          return undefined;
+        });
+      }
+    };
+    O.defineProperty(getter, 'name', { value: 'get ' + name, configurable: true });
+    O.defineProperty(setter, 'name', { value: 'set ' + name, configurable: true });
+    O.defineProperty(cls.prototype, name, { configurable: true, enumerable: true, get: getter, set: setter });
   };
 
   const uuid = () => {
@@ -339,11 +341,11 @@
   const NATIVE_FPS = 20;
   const AUDIO_RATE = 48000;
   const devices_ = () => [
-    { kind: 'videoinput', id: 'fake_device_0', label: 'fake_device_0', group: 'fake_group_video_0', facing: 'user' },
-    { kind: 'videoinput', id: 'fake_device_1', label: 'fake_device_1', group: 'fake_group_video_1', facing: 'environment' },
     { kind: 'audioinput', id: 'default', label: 'Default - Fake Audio Input', group: 'fake_group_audio_0' },
     { kind: 'audioinput', id: 'fake_audio_input_1', label: 'Fake Audio Input 1', group: 'fake_group_audio_1' },
     { kind: 'audioinput', id: 'fake_audio_input_2', label: 'Fake Audio Input 2', group: 'fake_group_audio_2' },
+    { kind: 'videoinput', id: 'fake_device_0', label: 'fake_device_0', group: 'fake_group_video_0', facing: 'user' },
+    { kind: 'videoinput', id: 'fake_device_1', label: 'fake_device_1', group: 'fake_group_video_1', facing: 'environment' },
     { kind: 'audiooutput', id: 'default', label: 'Default - Fake Audio Output', group: 'fake_group_audio_0' },
     { kind: 'audiooutput', id: 'fake_audio_output_1', label: 'Fake Audio Output 1', group: 'fake_group_audio_1' },
   ];
@@ -1237,6 +1239,46 @@
     return i;
   };
   idl(MediaDeviceInfo, 'MediaDeviceInfo');
+  O.defineProperty(MediaDeviceInfo, 'length', { value: 0, configurable: true });
+  const deviceChangeData = new WeakMap();
+  class DeviceChangeEvent extends EventC {
+    constructor(type, init = {}) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'DeviceChangeEvent': 1 argument required, but only 0 present.");
+      if (init !== undefined && init !== null && !isObj(init)) {
+        throw new TypeErrorC("Failed to construct 'DeviceChangeEvent': The provided value is not of type 'DeviceChangeEventInit'.");
+      }
+      const d = init || {};
+      const list = [];
+      if (d.devices !== undefined) {
+        if (!isObj(d.devices) || typeof d.devices[SymbolIterator] !== 'function') {
+          throw new TypeErrorC("Failed to construct 'DeviceChangeEvent': Failed to read the 'devices' property from 'DeviceChangeEventInit': The provided value cannot be converted to a sequence.");
+        }
+        const it = apply(d.devices[SymbolIterator], d.devices, []);
+        for (let step = it.next(); !step.done; step = it.next()) {
+          if (!infoOf.has(step.value)) {
+            throw new TypeErrorC("Failed to construct 'DeviceChangeEvent': Failed to read the 'devices' property from 'DeviceChangeEventInit': Failed to convert value to 'MediaDeviceInfo'.");
+          }
+          list.push(step.value);
+        }
+      }
+      super(String(type), d);
+      deviceChangeData.set(this, {
+        devices: O.freeze(list),
+        userInsertedDevices: O.freeze([]),
+      });
+    }
+    get devices() {
+      const st = deviceChangeData.get(this);
+      if (!st) throw invocation('devices', 'DeviceChangeEvent');
+      return st.devices;
+    }
+    get userInsertedDevices() {
+      const st = deviceChangeData.get(this);
+      if (!st) throw invocation('userInsertedDevices', 'DeviceChangeEvent');
+      return st.userInsertedDevices;
+    }
+  }
+  idl(DeviceChangeEvent, 'DeviceChangeEvent');
   class InputDeviceInfo extends MediaDeviceInfo {
     getCapabilities() {
       const i = infoFor(this, 'getCapabilities');
@@ -1260,10 +1302,10 @@
         : exposed[d.kind];
       if (isExposed) {
         out.push(new (d.kind === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(token, { deviceId: id, kind: d.kind, label: d.label, groupId: groupId(d), device: d }));
-      } else if (!seenKind[d.kind] && !(d.kind === 'audiooutput' && exposedOutputs.size > 0)) {
-        // Before a successful getUserMedia() for the kind: one entry without identifying data.
+      } else if (d.kind !== 'audiooutput' && !seenKind[d.kind]) {
+        // Before a successful getUserMedia() for an input kind: one entry without identifying data.
         seenKind[d.kind] = true;
-        out.push(new (d.kind === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(token, { deviceId: '', kind: d.kind, label: '', groupId: '', device: d }));
+        out.push(new InputDeviceInfo(token, { deviceId: '', kind: d.kind, label: '', groupId: '', device: d }));
       }
     }
     return out;
@@ -2522,7 +2564,7 @@
     setTrackMuted: (track, muted) => { const st = tracks.get(track); if (st) setMuted(st, muted); },
     MediaStream, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStreamTrack, OverconstrainedError,
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
-    MediaDeviceInfo, InputDeviceInfo, ImageCapture,
+    MediaDeviceInfo, DeviceChangeEvent, InputDeviceInfo, ImageCapture,
     CaptureController, CapturedMouseEvent, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
     MediaStreamTrackProcessor, MediaStreamTrackGenerator, VideoTrackGenerator,
     exportTrack, importTrack,

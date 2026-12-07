@@ -784,7 +784,8 @@ fn media_devices_list_no_device() {
     assert_eq!(env.eval("mediaDone"), "true|true|[object MediaDevices]|[]|NotFoundError|TypeError|function|true");
 }
 
-/// With the embedder's fake devices: one entry per kind without identifying data before any capture, and a
+/// With the embedder's fake devices: one entry per capture input kind (audioinput before videoinput, no
+/// unexposed audiooutput) without identifying data before any capture, and a
 /// getUserMedia() that does not read the page's `performance` (this window has none, as a page may have deleted
 /// or replaced its own: the module's clock is the document's, read natively) and then lists the camera by id.
 #[test]
@@ -809,7 +810,7 @@ fn media_devices_with_the_fake_devices_list_per_kind_and_capture() {
     env.until("globalThis.fakeDone !== undefined");
     assert_eq!(
         env.eval("fakeDone"),
-        "undefined|videoinput:\"\",audioinput:\"\",audiooutput:\"\"|1|live|2"
+        "undefined|audioinput:\"\",videoinput:\"\"|1|live|2"
     );
 }
 

@@ -29,7 +29,8 @@
     }
     enumerateDevices() {
       try {
-        check(this, 'enumerateDevices');
+        if (!devices.has(this)) throw new TypeErrorC("Failed to execute 'enumerateDevices' on 'MediaDevices': Illegal invocation");
+        if (!native.active()) return new PromiseC(() => {});
         return resolve(native.whenActivated(() => native.stream('enumerate')));
       } catch (e) {
         return reject(e);
@@ -107,20 +108,28 @@
         }
       }
     }
-    get ondevicechange() {
-      return handlers.get(this) ?? null;
-    }
-    set ondevicechange(f) {
-      const old = handlers.get(this);
-      if (old) this.removeEventListener('devicechange', old);
-      if (typeof f === 'function' || (f !== null && typeof f === 'object')) {
-        handlers.set(this, f);
-        this.addEventListener('devicechange', f);
-      } else {
-        handlers.delete(this);
-      }
-    }
   }
+  const ondevicechangeGet = function () {
+    if (!devices.has(this)) throw new TypeErrorC("Failed to read the 'ondevicechange' property from 'MediaDevices': Illegal invocation");
+    return handlers.get(this) ?? null;
+  };
+  const ondevicechangeSet = function (f) {
+    if (!devices.has(this)) throw new TypeErrorC("Failed to set the 'ondevicechange' property from 'MediaDevices': Illegal invocation");
+    const old = handlers.get(this);
+    if (old) this.removeEventListener('devicechange', old);
+    if (typeof f === 'function' || (f !== null && typeof f === 'object')) {
+      handlers.set(this, f);
+      this.addEventListener('devicechange', f);
+    } else {
+      handlers.delete(this);
+    }
+  };
+  O.defineProperty(ondevicechangeGet, 'name', { value: 'get ondevicechange', configurable: true });
+  O.defineProperty(ondevicechangeSet, 'name', { value: 'set ondevicechange', configurable: true });
+  O.defineProperty(MediaDevices.prototype, 'ondevicechange', {
+    configurable: true, enumerable: true, get: ondevicechangeGet, set: ondevicechangeSet,
+  });
+  O.defineProperty(MediaDevices, 'length', { value: 0, configurable: true });
   O.defineProperty(MediaDevices.prototype, Symbol.toStringTag, { value: 'MediaDevices', configurable: true });
   for (const k of O.getOwnPropertyNames(MediaDevices.prototype)) {
     if (k === 'constructor') continue;

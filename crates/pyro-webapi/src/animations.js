@@ -463,7 +463,7 @@
     return n;
   };
   const compositeValue = v => {
-    if (v === undefined || v === null || v === 'auto') return 'auto';
+    if (v === undefined || v === 'auto') return 'auto';
     const s = String(v);
     if (!COMPOSITES.includes(s)) throw new TypeError(`'${s}' is not a valid value for composite`);
     return s;

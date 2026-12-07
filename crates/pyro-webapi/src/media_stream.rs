@@ -33,6 +33,7 @@ where
         "MediaStream",
         "MediaStreamTrack",
         "MediaStreamTrackEvent",
+        "DeviceChangeEvent",
         "CanvasCaptureMediaStreamTrack",
         "OverconstrainedError",
         "MediaStreamTrackVideoStats",
