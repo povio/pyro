@@ -195,6 +195,62 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
     let right_item = if dom.parent(last).ok()? == Some(outer) { dom.next_sibling(last).ok()? } else { None };
     let middle = alignment::split_edge(dom, parent, first, false, points)?;
     alignment::split_edge(dom, parent, last, true, points)?;
+    let middle_tag = editing::local(dom, middle);
+    let is_ws_text = |dom: &pyro_dom::Dom, id: NodeId| {
+        editing::is_text(dom, id)
+            && dom.char_data(id).is_ok_and(|s| s.chars().all(char::is_whitespace))
+    };
+    let left = dom.prev_sibling(middle).ok().flatten();
+    let right = dom.next_sibling(middle).ok().flatten();
+    for (side, is_left) in [(left, true), (right, false)] {
+        let Some(side) = side else { continue };
+        if editing::local(dom, side) != middle_tag || (!list(dom, side) && !is_indent(dom, side)) {
+            continue;
+        }
+        let kids: Vec<_> = dom.children(side).ok()?.collect();
+        if kids.is_empty() {
+            continue;
+        }
+        if kids.iter().all(|&c| is_ws_text(dom, c)) {
+            unwrap(dom, side, points)?;
+            continue;
+        }
+        if !list(dom, side) {
+            continue;
+        }
+        if is_left {
+            while let Some(ws) = dom.children(side).ok().and_then(|it| it.last()) {
+                if !is_ws_text(dom, ws) {
+                    break;
+                }
+                let side_len = dom.child_count(side).ok()?;
+                let mid_idx = dom.index_in_parent(middle).ok()?;
+                dom.insert_before(parent, ws, Some(middle)).ok()?;
+                for (node, off) in points.iter_mut() {
+                    if *node == side && *off >= side_len {
+                        *off -= 1;
+                    } else if *node == parent && *off >= mid_idx {
+                        *off += 1;
+                    }
+                }
+            }
+        } else {
+            while let Some(ws) = dom.children(side).ok().and_then(|mut it| it.next()) {
+                if !is_ws_text(dom, ws) {
+                    break;
+                }
+                let right_idx = dom.index_in_parent(side).ok()?;
+                dom.insert_before(parent, ws, Some(side)).ok()?;
+                for (node, off) in points.iter_mut() {
+                    if *node == side && *off > 0 {
+                        *off -= 1;
+                    } else if *node == parent && *off >= right_idx {
+                        *off += 1;
+                    }
+                }
+            }
+        }
+    }
     for (p, offset) in points.iter_mut().zip(offsets) {
         if let Some(offset) = offset {
             *p = (middle, offset);
@@ -244,7 +300,16 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
             let separator = dom.document_data(dom.node_document(parent).ok()?).ok()?.default_paragraph_separator;
             for n in items {
                 if editing::local(dom, n) == "li" {
-                    rename(dom, n, separator, points)?;
+                    let block_only = dom.child_count(n).ok().is_some_and(|c| c > 0)
+                        && dom.children(n).ok()?.all(|c| {
+                            editing::is_block(dom, c)
+                                || matches!(editing::local(dom, c).as_str(), "xmp" | "listing" | "address" | "article" | "aside" | "figure" | "figcaption" | "main" | "nav")
+                        });
+                    if block_only {
+                        unwrap(dom, n, points)?;
+                    } else {
+                        rename(dom, n, separator, points)?;
+                    }
                 }
             }
         }
