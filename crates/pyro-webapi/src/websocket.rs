@@ -297,7 +297,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.array(&[streams.get_atom("ReadableStream")?, streams.get_atom("WritableStream")?])?.value())
     })?;
     natives.set_atom("streamConstructors", constructors.value())?;
-    // connect(object, url, protocols, stream?, signal?) -> [key, URL, origin].
+    // connect(object, url, protocols, stream?, signal?, targetAddressSpace?) -> [key, URL, origin].
     // Stream key 0 means already aborted; -1 means no owner task route.
     let connect = s.function("connect", |s, _this, a| {
         let page = page_of(s)?;
@@ -312,6 +312,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 .ok_or_else(|| JsError::Type("Expected an AbortSignal.".into()))?)
         } else {
             None
+        };
+        let target_address_space = if a.get(5).is_undefined() {
+            None
+        } else {
+            pyro_net::IpAddressSpace::parse(&a.get(5).to_string()?)
         };
         let input = a.get(1).to_string()?;
         let url = parse_url(&page, &input)?;
@@ -384,11 +389,12 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         // could not be established (`error`, then `close`), with no exception.
         let csp = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::WebSocket);
         let csp_blocked = crate::csp::check_request(&page, csp, None).is_err();
+        let target_mismatch = target_address_space.is_some_and(|expected| pyro_net::ip_address_space_of(&http_url) != expected);
         let lna_blocked = !crate::fetch::lna_allowed(&page, &url);
         let net = page.net.borrow().clone();
         page.add_bfcache_blocking_reason("websocket");
         match (net, poster) {
-            (Some(net), Some(poster)) if !insecure && !csp_blocked && !lna_blocked => {
+            (Some(net), Some(poster)) if !insecure && !csp_blocked && !target_mismatch && !lna_blocked => {
                 let mut defaults = Request::get(http_url, Destination::WebSocket);
                 page.apply_request_defaults(&mut defaults);
                 let request = WebSocketRequest {

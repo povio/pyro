@@ -17,7 +17,7 @@ impl std::fmt::Display for RequestId {
 }
 
 /// Fetch "destination" / CDP resource type.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     Document,
     Iframe,
@@ -383,6 +383,14 @@ pub struct Request {
     pub is_history_navigation: bool,
     /// True for a user-activated document navigation (`Sec-Fetch-User: ?1`).
     pub user_activated: bool,
+    /// True once a cross-origin redirect tainted `Origin` to serialize as `"null"`.
+    pub origin_tainted: bool,
+    /// True when a service worker's `fetch(event.request)` relays a top-level document
+    /// navigation (`Sec-Fetch-Dest: empty`, but SameSite cookies still treat it as top-level).
+    pub is_top_level_navigation: bool,
+    /// Cumulative `Sec-Fetch-Site` floor carried across external navigation hops (service worker
+    /// routing splits hops across `NetClient::fetch` calls).
+    pub initial_site: crate::referrer::FetchSite,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -531,7 +539,7 @@ impl Request {
             body: None,
             destination,
             mode,
-            credentials: Credentials::SameOrigin,
+            credentials: if mode == RequestMode::Navigate { Credentials::Include } else { Credentials::SameOrigin },
             redirect: RedirectMode::Follow,
             origin: None,
             top_level_site: None,
@@ -559,7 +567,35 @@ impl Request {
             is_reload_navigation: false,
             is_history_navigation: false,
             user_activated: false,
+            origin_tainted: false,
+            is_top_level_navigation: false,
+            initial_site: crate::referrer::FetchSite::None,
         }
+    }
+
+    /// Computes this hop's `Sec-Fetch-Site` from `origin` / `referrer` / `initiator_origin`.
+    pub fn hop_site(&self) -> crate::referrer::FetchSite {
+        if self.destination == Destination::WebIdentity && self.cross_site_ancestor {
+            return crate::referrer::FetchSite::CrossSite;
+        }
+        match (&self.origin, &self.referrer, &self.initiator_origin) {
+            (Some(origin), _, _) => {
+                let origin_url = Url::parse(origin).ok();
+                crate::referrer::FetchSite::of(origin_url.as_ref(), &self.url)
+            }
+            (None, Some(referrer), _) => crate::referrer::FetchSite::of(Some(referrer), &self.url),
+            (None, None, Some(init)) => {
+                let init_url = Url::parse(init).ok();
+                crate::referrer::FetchSite::of(init_url.as_ref(), &self.url)
+            }
+            (None, None, None) => crate::referrer::FetchSite::None,
+        }
+    }
+
+    /// Records the current hop's `FetchSite` into `initial_site` before updating `url`/`referrer`
+    /// for a redirect hop.
+    pub fn record_hop_site(&mut self) {
+        self.initial_site = self.initial_site.max(self.hop_site());
     }
 }
 

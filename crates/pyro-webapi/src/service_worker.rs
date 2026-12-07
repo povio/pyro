@@ -207,11 +207,13 @@ pub struct Registry {
     /// Navigations a worker handled: (frame id, the id reserved for the
     /// client the navigation creates, its `resultingClientId`). Taken when
     /// the frame's next document is created.
-    reserved: RefCell<Vec<(String, String)>>,
+    /// Navigation-reserved client ids by frame id, with the reserved origin:
+    /// a same-origin navigation keeps its reserved `resultingClientId` even if
+    /// its final URL falls outside any registration's scope.
+    reserved: RefCell<Vec<(String, url::Origin, String)>>,
     /// Documents created while the context had no registration (or none that covers them), with
-    /// their creation URL: every document is a client, made when a worker first asks for the
-    /// clients (`live_clients`: `claim`, `matchAll`, `get`).
-    unregistered: RefCell<Vec<(Weak<PageDom>, pyro_net::Url)>>,
+    /// their creation URL and optional preserved client id.
+    unregistered: RefCell<Vec<(Weak<PageDom>, pyro_net::Url, Option<String>)>>,
     /// The dedicated and shared workers of this context's documents (browser thread): clients too.
     worker_clients: RefCell<Vec<Weak<WorkerClient>>>,
     /// In a worker's own context (its thread): the link its requests take to the service worker that
@@ -230,9 +232,9 @@ impl Registry {
     fn live_clients(&self) -> Vec<Rc<ClientInner>> {
         // The documents that were created before a registration covered them are clients too,
         // with the URL they were created with.
-        for (page, url) in self.unregistered.take() {
+        for (page, url, reserved_id) in self.unregistered.take() {
             if let Some(page) = page.upgrade().filter(|p| !p.is_disposed()) {
-                client_made(&page, None, Some(&url));
+                client_made(&page, reserved_id, Some(&url));
             }
         }
         let mut clients = self.clients.borrow_mut();
@@ -276,31 +278,32 @@ impl Registry {
     }
 
     /// Reserves the id of the client a navigation of `frame` creates.
-    fn reserve(&self, frame: &str) -> String {
+    fn reserve(&self, frame: &str, origin: url::Origin) -> String {
         let id = random_id();
         let mut reserved = self.reserved.borrow_mut();
-        reserved.retain(|(f, _)| f != frame);
+        reserved.retain(|(f, _, _)| f != frame);
         // Navigations that never made a document (failed, downloads) leave
         // theirs behind; a frame's next navigation replaces its own.
         if reserved.len() >= MAX_RESERVED {
             reserved.remove(0);
         }
-        reserved.push((frame.to_owned(), id.clone()));
+        reserved.push((frame.to_owned(), origin, id.clone()));
         id
     }
 
     /// The client a navigation of `frame` creates has the id `id` (a redirect hop that the same
     /// origin's worker handles keeps the id the navigation's earlier hop reserved).
-    fn reserve_as(&self, frame: &str, id: &str) {
+    fn reserve_as(&self, frame: &str, origin: url::Origin, id: &str) {
         let mut reserved = self.reserved.borrow_mut();
-        reserved.retain(|(f, _)| f != frame);
-        reserved.push((frame.to_owned(), id.to_owned()));
+        reserved.retain(|(f, _, _)| f != frame);
+        reserved.push((frame.to_owned(), origin, id.to_owned()));
     }
 
-    fn take_reserved(&self, frame: &str) -> Option<String> {
+    fn take_reserved(&self, frame: &str) -> Option<(url::Origin, String)> {
         let mut reserved = self.reserved.borrow_mut();
-        let i = reserved.iter().position(|(f, _)| f == frame)?;
-        Some(reserved.swap_remove(i).1)
+        let i = reserved.iter().position(|(f, _, _)| f == frame)?;
+        let (_, origin, id) = reserved.swap_remove(i);
+        Some((origin, id))
     }
 
     fn by_id(&self, id: u64) -> Option<Rc<Registration>> {
@@ -969,6 +972,9 @@ pub(crate) fn document_created(page: &Rc<PageDom>) {
     if !matches!(url.scheme(), "http" | "https") {
         return;
     }
+    let reserved_id = reserved
+        .as_ref()
+        .and_then(|(orig, id)| (*orig == url.origin()).then(|| id.clone()));
     let active = if none_yet {
         None
     } else {
@@ -982,18 +988,18 @@ pub(crate) fn document_created(page: &Rc<PageDom>) {
             PENDING_NAVIGATES.with(|list| list.borrow().iter().any(|n| n.frame_id == fid))
         });
         if has_pending_nav {
-            client_made(page, reserved, Some(&url));
+            client_made(page, reserved_id, Some(&url));
             return;
         }
         // Not controlled, but still a client: made when the clients are first asked for.
         let mut unregistered = registry.unregistered.borrow_mut();
         if unregistered.len() >= 256 {
-            unregistered.retain(|(page, _)| page.strong_count() > 0);
+            unregistered.retain(|(page, _, _)| page.strong_count() > 0);
         }
-        unregistered.push((Rc::downgrade(page), url));
+        unregistered.push((Rc::downgrade(page), url, reserved_id));
         return;
     };
-    if let Some(client) = client_with_id(page, reserved) {
+    if let Some(client) = client_with_id(page, reserved_id) {
         set_controller(&client, Some(active));
     }
 }
@@ -1204,10 +1210,10 @@ impl LoadRoute {
 
     /// A redirect hop of a navigation within the origin of the hop before it creates the same
     /// client: its `resultingClientId` is `id`, and the document that commits is that client.
-    pub fn keep_resulting_client(&mut self, services: &ContextServices, id: &str, frame: Option<&str>) {
+    pub fn keep_resulting_client(&mut self, services: &ContextServices, id: &str, frame: Option<&str>, origin: &url::Origin) {
         self.resulting_client_id = id.to_owned();
         if let Some(frame) = frame {
-            services.service_workers.reserve_as(frame, id);
+            services.service_workers.reserve_as(frame, origin.clone(), id);
         }
     }
 }
@@ -1218,13 +1224,6 @@ impl LoadRoute {
     pub fn for_prefetch(mut self, initiator: &Rc<PageDom>) -> Self {
         self.client_id = client_id(initiator).unwrap_or_default();
         self.resulting_client_id = String::new();
-        self
-    }
-
-    /// Sets `FetchEvent.clientId` to the initiating document's client id while keeping
-    /// `resultingClientId` intact (for top-level navigations from an existing document).
-    pub fn with_initiator_client(mut self, initiator: &Rc<PageDom>) -> Self {
-        self.client_id = client_id(initiator).unwrap_or_default();
         self
     }
 }
@@ -1330,7 +1329,7 @@ pub fn navigation_route(services: &ContextServices, request: &Request) -> Option
     let preload = (registration.preload_enabled.get() && request.method == pyro_net::http::Method::GET && request.mode == RequestMode::Navigate)
         .then(|| registration.preload_header.borrow().clone());
     let resulting_client_id = match request.frame_id.as_deref() {
-        Some(frame) => registry.reserve(frame),
+        Some(frame) => registry.reserve(frame, request.url.origin()),
         None => random_id(),
     };
     Some(LoadRoute { version, client_id: String::new(), resulting_client_id, preload })

@@ -529,6 +529,7 @@ impl Shared {
         // pyro: the hop is same-origin and the response's tainting is "basic" (no hop of a no-cors
         // request went to another origin): Fetch includes credentials for "same-origin" then only.
         same_origin: bool,
+        origin_tainted: bool,
     ) -> HeaderMap {
         // Read under the lock: the settings are a header map and strings a
         // request would otherwise copy to read them once.
@@ -648,7 +649,8 @@ impl Shared {
         }
         if let Some(origin) = &req.origin {
             if cors_cross || !matches!(req.method, Method::GET | Method::HEAD) {
-                if let Ok(v) = HeaderValue::from_str(origin) {
+                let value = if origin_tainted { "null" } else { origin.as_str() };
+                if let Ok(v) = HeaderValue::from_str(value) {
                     h.insert(header::ORIGIN, v);
                 }
             }
@@ -683,7 +685,7 @@ impl Shared {
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
         let send_cookies = includes_credentials(req.hop_credentials(same_origin), same_origin);
         if send_cookies && !req.cross_site_prefetch && !h.contains_key(header::COOKIE) && !cookies_blocked(req, &req.url) {
-            let (ctx, ancestor) = cookie_site_context(req, origin_url);
+            let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
             let cookie = {
                 let mut jar = jar_of(req, cookies).lock().unwrap();
                 if jar.is_empty() {
@@ -735,7 +737,7 @@ impl Shared {
 // Each top-level navigation hop selects the destination's partition. An
 // iframe or subresource retains the outermost document's site on redirects.
 fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'a, str>> {
-    if request.destination == Destination::Document {
+    if is_top_level_cookie_request(request) {
         crate::cookies::partition_key(url).map(Cow::Owned)
     } else {
         request.top_level_site.as_deref().map(Cow::Borrowed)
@@ -775,12 +777,22 @@ fn cookies_blocked(request: &Request, url: &Url) -> bool {
 /// The SameSite context a request's cookies are chosen in, and whether it runs below a cross-site
 /// ancestor (the partition test): shared by the `Cookie` header and Device Bound Session
 /// Credentials' "is a bound cookie missing from this request".
-fn cookie_site_context(req: &Request, origin_url: Option<&Url>) -> (SiteContext, bool) {
-    let top = matches!(req.destination, Destination::Document);
+fn is_top_level_cookie_request(req: &Request) -> bool {
+    req.destination == Destination::Document || req.is_top_level_navigation
+}
+
+fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (SiteContext, bool) {
+    let top = is_top_level_cookie_request(req);
     let safe = matches!(req.method, Method::GET | Method::HEAD);
     let ancestor = cookie_partition_cross_site(req, &req.url);
     let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
         SiteContext::CrossSite
+    } else if site == FetchSite::CrossSite {
+        if top && safe {
+            SiteContext::CrossSiteTopLevelSafe
+        } else {
+            SiteContext::CrossSite
+        }
     } else if req.mode == RequestMode::Navigate && req.origin.is_none() {
         SiteContext::SameSite
     } else if req.origin.is_some() && origin_url.is_none() {
@@ -796,7 +808,7 @@ fn cookie_site_context(req: &Request, origin_url: Option<&Url>) -> (SiteContext,
 }
 
 fn cookie_partition_cross_site(request: &Request, url: &Url) -> bool {
-    request.destination != Destination::Document
+    !is_top_level_cookie_request(request)
         && (request.cross_site_ancestor || request.top_level_site.as_deref().is_some_and(|top| {
             crate::cookies::partition_key(url).as_deref() != Some(top)
         }))
@@ -806,7 +818,7 @@ fn cookie_partition_cross_site(request: &Request, url: &Url) -> bool {
 /// even when initiated cross-site and using an unsafe method. Subresource
 /// responses remain subject to the request's site-for-cookies.
 fn response_cookie_site(request: &Request, url: &Url) -> SiteContext {
-    if request.destination == Destination::Document {
+    if is_top_level_cookie_request(request) {
         return SiteContext::SameSite;
     }
     if cookie_partition_cross_site(request, url) {
@@ -1399,6 +1411,7 @@ impl LocalPause {
             cors_cross,
             site,
             same_origin,
+            req.origin_tainted,
         );
         shared.cache_mode(&req, &mut headers);
         let info = || RequestInfo {
@@ -2906,9 +2919,9 @@ impl Io {
         // request's initiator (Fetch Metadata, the `file:` check).
         let mut referrer = crate::referrer::ReferrerChain::new(req.referrer.clone(), req.referrer_policy);
         // `Sec-Fetch-Site`: the most cross-site relation of the chain so far.
-        let mut site = FetchSite::None;
+        let mut site = req.initial_site;
         let mut redirect_response: Option<ResponseHead> = None;
-        let mut tainted = false; // cross-origin redirect in cors mode => Origin "null"
+        let mut tainted = req.origin_tainted; // cross-origin redirect in cors or non-safe mode => Origin "null"
         // pyro: Fetch "response tainting" of a no-cors request: "opaque" from the first hop to
         // another origin on, a later same-origin hop included (a redirect back does not clear it).
         let mut no_cors_opaque = false;
@@ -2977,6 +2990,7 @@ impl Io {
                         cors_cross,
                         site,
                         basic_tainting,
+                        tainted,
                     ),
                     None,
                 ),
@@ -2991,7 +3005,7 @@ impl Io {
                 && req.defaults.ephemeral_cookies.is_none()
                 && !req.headers.contains_key(header::COOKIE)
                 && !cookies_blocked(&req, &req.url)
-                && self.dbsc_refresh_hop(&req, origin_url.as_ref()).await
+                && self.dbsc_refresh_hop(&req, origin_url.as_ref(), site).await
             {
                 let fresh = self.shared.build_headers(
                     &self.cookies,
@@ -3001,6 +3015,7 @@ impl Io {
                     cors_cross,
                     site,
                     basic_tainting,
+                    tainted,
                 );
                 match fresh.get(header::COOKIE) {
                     Some(v) => {
@@ -3741,6 +3756,7 @@ impl Io {
             corp_check(&req, &url, &resp_headers)?;
             // Redirects.
             // Fetch's redirect statuses: 300, 304, 305 and 306 are ordinary responses.
+            let mut manual_opaque_redirect = false;
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 // Fetch "HTTP fetch": the CORS check covers a redirect response too, and runs
                 // before the redirect mode is looked at (a manual redirect is checked as well).
@@ -3748,27 +3764,37 @@ impl Io {
                     cors::cors_check(&resp_headers, req.origin.as_deref().unwrap_or("null"), req.credentials)
                         .map_err(NetError::Cors)?;
                 }
-                // A redirect with an explicit lifetime is stored (its body is not).
-                if let Some(sent) = sent.as_ref() {
-                    let mut cache = self.shared.cache.lock().unwrap();
-                    if cache.storable(status, &resp_headers, sent, cache_mode) {
-                        cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol, 0);
+                // The redirect mode decides with a `Location`, or for `manual` without one delivers an
+                // opaqueredirect with its body kept internally (unavailable to script, usable by SW).
+                if resp_headers.contains_key(header::LOCATION) {
+                    // A redirect with an explicit lifetime is stored (its body is not).
+                    if let Some(sent) = sent.as_ref() {
+                        let mut cache = self.shared.cache.lock().unwrap();
+                        if cache.storable(status, &resp_headers, sent, cache_mode) {
+                            cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol, 0);
+                        }
+                    }
+                    match req.redirect {
+                        RedirectMode::Error => return Err(NetError::RedirectNotAllowed),
+                        RedirectMode::Manual => {
+                            crate::timing::note_timing_allow(&url, &resp_headers, timing_origin.as_deref());
+                            drop(resp.into_body().collect().await);
+                            drop(permit);
+                            let head = self
+                                .head(&url, status, resp_headers, ResponseKind::OpaqueRedirect, redirects > 0)
+                                .over(protocol);
+                            return self.finish_empty(id, &req, sink, head);
+                        }
+                        RedirectMode::Follow => {}
+                    }
+                } else {
+                    match req.redirect {
+                        RedirectMode::Error => return Err(NetError::RedirectNotAllowed),
+                        RedirectMode::Manual => manual_opaque_redirect = true,
+                        RedirectMode::Follow => {}
                     }
                 }
-                // The redirect mode decides with or without a `Location`: only "follow" needs one.
-                match req.redirect {
-                    RedirectMode::Error => return Err(NetError::RedirectNotAllowed),
-                    RedirectMode::Manual => {
-                        crate::timing::note_timing_allow(&url, &resp_headers, timing_origin.as_deref());
-                        drop(resp.into_body().collect().await);
-                        drop(permit);
-                        let head = self
-                            .head(&url, status, resp_headers, ResponseKind::OpaqueRedirect, redirects > 0)
-                            .over(protocol);
-                        return self.finish_empty(id, &req, sink, head);
-                    }
-                    RedirectMode::Follow => {}
-                }
+                if !manual_opaque_redirect {
                 if let Some(loc) = resp_headers.get(header::LOCATION).map(|v| location_text(v.as_bytes())) {
                     let mut target = url.join(&loc).map_err(|_| NetError::InvalidUrl)?;
                     // Fetch "HTTP-redirect fetch": a Location without a fragment keeps the
@@ -3889,7 +3915,7 @@ impl Io {
                         }
                         req.headers.remove(header::AUTHORIZATION);
                         req.headers.remove(header::COOKIE);
-                        if cors_cross {
+                        if cors_cross || (!same_origin && !matches!(req.method, Method::GET | Method::HEAD)) {
                             tainted = true;
                         }
                     }
@@ -3901,9 +3927,12 @@ impl Io {
                     redirect_response = Some(head);
                     continue;
                 }
+                }
             }
 
-            let kind = if cors_cross {
+            let kind = if manual_opaque_redirect {
+                ResponseKind::OpaqueRedirect
+            } else if cors_cross {
                 cors::cors_check(&resp_headers, req.origin.as_deref().unwrap_or("null"), req.credentials)
                     .map_err(NetError::Cors)?;
                 ResponseKind::Cors
@@ -3981,7 +4010,7 @@ impl Io {
                 }
                 clears.push((url.origin().ascii_serialization(), Instant::now()));
             }
-            let registration = (!matches!(kind, ResponseKind::Opaque)
+            let registration = (!matches!(kind, ResponseKind::Opaque | ResponseKind::OpaqueRedirect)
                 && status == StatusCode::OK
                 && method == Method::GET
                 && !req.headers.contains_key(header::RANGE)
@@ -5103,7 +5132,7 @@ impl NetClient {
         }
         let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
         let site = hop_site(req, origin_url.as_ref());
-        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true);
+        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true, req.origin_tainted);
         let now = shared.now();
         shared.emit(NetEvent::RequestWillBeSent {
             id,

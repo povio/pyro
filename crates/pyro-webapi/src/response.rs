@@ -531,6 +531,7 @@ pub(crate) struct Snapshot {
     pub inner_status: u16,
     pub inner_vary_all: bool,
     pub timing_allow_failed: bool,
+    pub internal_head: Option<(u16, Vec<(String, String)>)>,
 }
 impl Snapshot {
     pub(crate) fn ok(&self) -> bool {
@@ -572,6 +573,7 @@ pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
         redirected: redirected_of(&d),
         corp: corp_header(response, s),
         body_used: d.used.get() || stream_state(s, &d).map(|(_, disturbed)| disturbed).unwrap_or(false),
+        internal_head: internal_head(s, response),
     })
 }
 
@@ -632,7 +634,7 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         headers,
         url: url_of(&d).to_owned(),
         source: network_source(response, s),
-        opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
+        opaque_with_bytes: d.origin == Origin::Network && opaque(d.head.kind) && !d.body.no_bytes(),
         redirected: redirected_of(&d),
         internal_mime: d.native_headers.then(|| (d.head.mime.clone(), d.head.charset.clone())),
         timing_allow_failed: d.head.timing.timing_allow_failed,
@@ -702,7 +704,7 @@ pub(crate) fn read_for_cache(s: &Scope<'_>, response: Value<'_>, done: ChunksDon
 pub(crate) fn read_opaque_for_relay(s: &Scope<'_>, response: Value<'_>, done: ChunksDone) -> bool {
     let Some(data) = s.unwrap::<Response>(response) else { return false };
     // No retained bytes (a body-less opaque response): the ordinary path answers head and end.
-    if data.origin != Origin::Network || data.head.kind != ResponseKind::Opaque || data.body.no_bytes() {
+    if data.origin != Origin::Network || !opaque(data.head.kind) || data.body.no_bytes() {
         return false;
     }
     // `read` ends with the release of a consumer; this read is not the Response's own.
@@ -782,6 +784,23 @@ pub(crate) fn stored<'s>(
     timing_allow_failed: bool,
     body: Option<Vec<Bytes>>,
 ) -> JsResult<Value<'s>> {
+    stored_with_internal_head(s, corp, kind, url, status, status_text, headers, redirected, timing_allow_failed, body, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stored_with_internal_head<'s>(
+    s: &Scope<'s>,
+    corp: Option<&str>,
+    kind: &str,
+    url: &str,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    redirected: bool,
+    timing_allow_failed: bool,
+    body: Option<Vec<Bytes>>,
+    internal_head: Option<&(u16, Vec<(String, String)>)>,
+) -> JsResult<Value<'s>> {
     let (origin, kind) = match kind {
         "default" => (Origin::Script, ResponseKind::Basic),
         "error" => (Origin::Error, ResponseKind::Basic),
@@ -791,14 +810,38 @@ pub(crate) fn stored<'s>(
         _ => (Origin::Network, ResponseKind::Basic),
     };
     let mime = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
-    let mut head = ResponseHead {
+    let (head_status, mut head_headers, head_mime, head_charset) = if let Some((istatus, iheaders)) = internal_head {
+        let mut map = pyro_net::http::HeaderMap::new();
+        for (name, value) in iheaders {
+            if let (Ok(name), Ok(value)) = (
+                pyro_net::http::HeaderName::from_bytes(name.as_bytes()),
+                pyro_net::http::HeaderValue::from_str(value),
+            ) {
+                map.append(name, value);
+            }
+        }
+        let (imime, icharset) = map
+            .get(pyro_net::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(pyro_net::parse_content_type)
+            .unwrap_or_default();
+        (*istatus, map, imime, icharset)
+    } else {
+        (status, Default::default(), mime.clone().unwrap_or_default(), None)
+    };
+    // A filtered response hides its `Cross-Origin-Resource-Policy` from script, but the cache keeps it
+    // for the embedder policy check of a later `match` (and of a `put` of the response again).
+    if let Some(corp) = corp.and_then(|c| pyro_net::http::HeaderValue::from_str(c).ok()) {
+        head_headers.insert(pyro_net::http::HeaderName::from_static("cross-origin-resource-policy"), corp);
+    }
+    let head = ResponseHead {
         url: pyro_net::Url::parse(url).unwrap_or_else(|_| pyro_net::Url::parse("about:blank").expect("static URL")),
         // Opaque and error responses read 0 through their kind and origin.
-        status: pyro_net::http::StatusCode::from_u16(status).unwrap_or(pyro_net::http::StatusCode::OK),
+        status: pyro_net::http::StatusCode::from_u16(head_status).unwrap_or(pyro_net::http::StatusCode::OK),
         status_text,
-        headers: Default::default(),
-        mime: mime.clone().unwrap_or_default(),
-        charset: None,
+        headers: head_headers,
+        mime: head_mime,
+        charset: head_charset,
         redirected,
         from_cache: false,
         from_prefetch_cache: false,
@@ -807,13 +850,8 @@ pub(crate) fn stored<'s>(
         protocol: pyro_net::http::Version::HTTP_11,
         timing: pyro_net::NetTiming { timing_allow_failed, ..Default::default() },
     };
-    // A filtered response hides its `Cross-Origin-Resource-Policy` from script, but the cache keeps it
-    // for the embedder policy check of a later `match` (and of a `put` of the response again).
-    if let Some(corp) = corp.and_then(|c| pyro_net::http::HeaderValue::from_str(c).ok()) {
-        head.headers.insert(pyro_net::http::HeaderName::from_static("cross-origin-resource-policy"), corp);
-    }
     let body = crate::fetch::Body::constructed_chunks(s, body, mime.unwrap_or_default());
-    if origin == Origin::Network && kind == ResponseKind::Opaque {
+    if origin == Origin::Network && opaque(kind) {
         body.mark_opaque();
     }
     let headers = HeadersData::from_pairs(headers, origin != Origin::Script);

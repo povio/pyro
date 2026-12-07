@@ -76,6 +76,8 @@ pub(crate) struct Preloads {
     /// script executes so adjacent maps can be merged into one JSC registration with properly
     /// sorted scopes.
     pending_import_maps: Vec<(String, String)>,
+    /// In-flight HTTP `Link:` header fetches (`rel=stylesheet` / `rel=icon`) that delay `load`.
+    pub(crate) pending_headers: usize,
 }
 
 /// A preload's response for the one request that takes it ([`Browser::fetch_preload`]).
@@ -252,6 +254,30 @@ pub(crate) fn preload_destination(as_: Option<&str>) -> Option<ResourceKind> {
     DESTINATIONS.iter().find(|(keyword, _)| as_.eq_ignore_ascii_case(keyword)).map(|&(_, kind)| kind)
 }
 
+/// The `Sec-Fetch-Dest` destination a `<link rel=prefetch>`'s `as` attribute names, if supported.
+fn prefetch_destination(as_: Option<&str>) -> Option<pyro_net::Destination> {
+    let as_ = as_?.trim();
+    const DESTINATIONS: [(&str, pyro_net::Destination); 16] = [
+        ("audio", pyro_net::Destination::Audio),
+        ("audioworklet", pyro_net::Destination::AudioWorklet),
+        ("document", pyro_net::Destination::Document),
+        ("embed", pyro_net::Destination::Embed),
+        ("fetch", pyro_net::Destination::Fetch),
+        ("font", pyro_net::Destination::Font),
+        ("image", pyro_net::Destination::Image),
+        ("object", pyro_net::Destination::Object),
+        ("paintworklet", pyro_net::Destination::PaintWorklet),
+        ("script", pyro_net::Destination::Script),
+        ("serviceworker", pyro_net::Destination::ServiceWorker),
+        ("sharedworker", pyro_net::Destination::SharedWorker),
+        ("style", pyro_net::Destination::Style),
+        ("track", pyro_net::Destination::Track),
+        ("video", pyro_net::Destination::Video),
+        ("worker", pyro_net::Destination::Worker),
+    ];
+    DESTINATIONS.iter().find(|(keyword, _)| as_.eq_ignore_ascii_case(keyword)).map(|&(_, dest)| dest)
+}
+
 /// HTML "preload" step "If options's type is not the empty string and the user agent does not
 /// support it, then return": whether a preload of destination `kind` whose `type` attribute is
 /// `type_attr` is fetched. Only the attribute is checked (an `image/png` preload of an SVG still
@@ -326,6 +352,10 @@ pub(crate) fn link_header_fetches<'a>(values: impl Iterator<Item = &'a str>, bas
             }
         } else if has("prefetch") {
             ResourceKind::Prefetch
+        } else if has("stylesheet") {
+            ResourceKind::Stylesheet
+        } else if has("icon") {
+            ResourceKind::Icon
         } else {
             continue;
         };
@@ -693,7 +723,7 @@ impl Browser {
                     let kind = if module {
                         ResourceKind::ModuleScript
                     } else if icon && !preload && !prefetch && !manifest && !dictionary {
-                        ResourceKind::Image
+                        ResourceKind::Icon
                     } else if !preload {
                         ResourceKind::Prefetch
                     } else {
@@ -718,13 +748,16 @@ impl Browser {
                         Some(a) if a.eq_ignore_ascii_case("style") => pyro_js::ModuleType::Css,
                         _ => pyro_js::ModuleType::JavaScript,
                     });
-                    Some((url, kind, attr("crossorigin"), integrity, has_integrity_attr, referrer_policy, dictionary, module_type))
+                    let prefetch_dest = (kind == ResourceKind::Prefetch && prefetch)
+                        .then(|| prefetch_destination(attr("as").as_deref()))
+                        .flatten();
+                    Some((url, kind, attr("crossorigin"), integrity, has_integrity_attr, referrer_policy, dictionary, module_type, prefetch_dest))
                 })
                 .flatten()
         };
         let current = state.preloads.entries.get(&node).cloned();
         drop(state);
-        let Some((url, kind, crossorigin, integrity, has_integrity_attr, referrer_policy, dictionary, module_type)) = config else {
+        let Some((url, kind, crossorigin, integrity, has_integrity_attr, referrer_policy, dictionary, module_type, prefetch_dest)) = config else {
             if let Some(mut doc) = self.doc_mut(page) {
                 doc.preloads.entries.remove(&node);
             }
@@ -750,7 +783,7 @@ impl Browser {
         let doc_id = bindings.document();
         if kind == ResourceKind::Prefetch {
             let referrer = frame.navigation_referrer();
-            let target = PrefetchTarget { node, hold, bindings, crossorigin, referrer_policy, referrer };
+            let target = PrefetchTarget { node, hold, bindings, crossorigin, referrer_policy, referrer, prefetch_dest };
             if dictionary {
                 self.dictionary_link(page, &frame, url, target);
             } else {
@@ -1280,6 +1313,7 @@ struct PrefetchTarget {
     crossorigin: Option<String>,
     referrer_policy: Option<pyro_net::ReferrerPolicy>,
     referrer: Option<String>,
+    prefetch_dest: Option<pyro_net::Destination>,
 }
 
 /// A compression dictionary's request (`ResourceKind::Dictionary`).
@@ -1372,7 +1406,7 @@ impl Browser {
     /// fetch is shared between links) once the document has loaded, and the link gets `load` for
     /// any response or `error` for a network error, as a prefetch.
     fn dictionary_link(&mut self, page: FrameKey, frame: &crate::Frame, url: String, target: PrefetchTarget) {
-        let PrefetchTarget { node, hold, bindings, crossorigin, referrer_policy, referrer } = target;
+        let PrefetchTarget { node, hold, bindings, crossorigin, referrer_policy, referrer, prefetch_dest: _ } = target;
         let doc_id = bindings.document();
         let loader = frame.loader_id.clone();
         let (frame_id, loader_id) = (frame.id.0.clone(), frame.loader_id.0.clone());
@@ -1442,9 +1476,22 @@ impl Browser {
                 kind => {
                     let cors = link.crossorigin.is_some();
                     let integrity = link.integrity;
+                    let delay_load = matches!(kind, ResourceKind::Stylesheet | ResourceKind::Icon);
+                    if delay_load {
+                        if let Some(mut doc) = self.doc_mut(page) {
+                            doc.preloads.pending_headers += 1;
+                        }
+                    }
+                    let loader = frame.loader_id.clone();
                     let finish = move |b: &mut Browser, result: Result<crate::Resource, String>| {
                         // A failed integrity check is reported to the console, as the element's.
                         let _ = preload_outcome(b, page, result, integrity.as_deref(), cors, None);
+                        if delay_load {
+                            if let Some(mut doc) = b.doc_mut(page).filter(|d| d.main_frame.loader_id == loader) {
+                                doc.preloads.pending_headers = doc.preloads.pending_headers.saturating_sub(1);
+                            }
+                            b.fire_load_if_ready(page);
+                        }
                     };
                     self.fetch_header(page, &frame, &resource_loader, url, kind, link.crossorigin, link.nonce, Box::new(finish));
                 }
@@ -1634,7 +1681,7 @@ impl Browser {
     /// Prefetches `url` for the link (`<link rel=prefetch>`), or joins the document's fetch of
     /// the URL: the link gets `load` or `error` in a later task either way.
     fn prefetch_link(&mut self, page: FrameKey, frame: &crate::Frame, url: String, target: PrefetchTarget) {
-        let PrefetchTarget { node, hold, bindings, crossorigin, referrer_policy, referrer } = target;
+        let PrefetchTarget { node, hold, bindings, crossorigin, referrer_policy, referrer, prefetch_dest } = target;
         let doc_id = bindings.document();
         let event_bindings = bindings.clone();
         let waiter: PrefetchWaiter = Box::new(move |_: &mut Browser, ok: bool| {
@@ -1740,7 +1787,7 @@ impl Browser {
             required_csp: None,
             required_connection_allowlist: None,
             initiator_origin: None,
-            purpose: None,
+            purpose: prefetch_dest.map(crate::loader::Purpose::PrefetchAs),
             // Low priority: never ahead of the parser's requests.
             parser_priority: false,
             render_blocking: false,

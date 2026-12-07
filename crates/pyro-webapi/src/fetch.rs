@@ -214,12 +214,8 @@ pub(crate) fn package_body<'s>(
 ) -> JsResult<Value<'s>> {
     match kind {
         ReadKind::Blob => {
-            // Fetch "package data" gives the Blob the serialized extracted MIME type; Chrome
-            // gives it the raw Content-Type value, lowercased (FormData/URLSearchParams bodies'
-            // `boundary=` spacing and `UTF-8` stay as written). Chrome's: WPT
-            // fetch/api/response/response-consume.html passes in Chrome 158, whose
-            // fetch/content-type/response.window.html fails the rows that want the extraction.
-            let mime = headers.and_then(headers::HeadersData::content_type_lowercase).unwrap_or_default();
+            // Fetch "package data": extract the MIME type from Content-Type and serialize it.
+            let mime = headers.and_then(headers::HeadersData::mime_type).map(|m| m.to_string()).unwrap_or_default();
             Ok(s.wrap::<crate::file::Blob>(
                 crate::file::BlobData { bytes: Bytes::from(bytes), mime, file: None },
                 None,
@@ -527,7 +523,8 @@ fn split_header_values(value: &str) -> impl Iterator<Item = &str> {
 /// serialization. Collect the complete parameter value before validating it:
 /// a quoted string may span semicolons and have ignored text after its quote.
 fn parse_body_mime(value: &str) -> Option<Mime> {
-    let (essence, mut rest) = value.trim_matches([' ', '\t', '\r', '\n']).split_once(';').unwrap_or((value, ""));
+    let trimmed = value.trim_matches([' ', '\t', '\r', '\n']);
+    let (essence, mut rest) = trimmed.split_once(';').unwrap_or((trimmed, ""));
     let mut mime: Mime = essence.parse().ok()?;
     while !rest.is_empty() {
         rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -696,15 +693,14 @@ pub(crate) fn parse_request<'s>(
         "same-origin" => RequestMode::SameOrigin,
         "no-cors" => RequestMode::NoCors,
         // A navigation request a service worker got (`fetch(event.request)`):
-        // it stays one with no init, and becomes same-origin with one.
+        // it stays navigate with no init (`Sec-Fetch-Dest: empty`, while preserving
+        // top-level cookie attribution), and becomes same-origin with one.
         "navigate" if request_input.as_ref().is_some_and(|r| r.mode == "navigate")
             && string_option(s, init, "mode", "")?.is_empty() =>
         {
             if init.is_nullish() {
-                request.destination = match request_input.as_ref().map(|r| r.destination.as_str()) {
-                    Some("iframe") => Destination::Iframe,
-                    _ => Destination::Document,
-                };
+                request.is_top_level_navigation =
+                    request_input.as_ref().is_some_and(|r| r.destination == "document");
                 RequestMode::Navigate
             } else {
                 RequestMode::SameOrigin
@@ -813,9 +809,12 @@ pub(crate) fn parse_request<'s>(
             request.headers.remove(name);
         }
     }
-    // Referrer: init, else the Request input's, else "client" (the document).
+    // Referrer: init, else an inherited Request input's, else "client" (the document).
     let referrer = match option(s, init, "referrer")? {
-        v if v.is_undefined() => request_input.as_ref().map_or_else(|| "client".to_owned(), |r| r.referrer.clone()),
+        v if v.is_undefined() => request_input
+            .as_ref()
+            .filter(|_| inherited)
+            .map_or_else(|| "client".to_owned(), |r| r.referrer.clone()),
         v => crate::request::parse_referrer(page, &dom_string(v)?).map_err(JsError::type_error)?,
     };
     request.referrer = match referrer.as_str() {
@@ -824,7 +823,11 @@ pub(crate) fn parse_request<'s>(
         url => pyro_net::Url::parse(url).ok(),
     };
     let policy = match option(s, init, "referrerPolicy")? {
-        v if v.is_undefined() => request_input.as_ref().map(|r| r.referrer_policy.clone()).unwrap_or_default(),
+        v if v.is_undefined() => request_input
+            .as_ref()
+            .filter(|_| inherited)
+            .map(|r| r.referrer_policy.clone())
+            .unwrap_or_default(),
         v => {
             let policy = dom_string(v)?;
             crate::request::check_referrer_policy(&policy).map_err(JsError::type_error)?;
@@ -920,14 +923,21 @@ pub(crate) fn parse_request<'s>(
         }
         Some(Persistent::new(s, signal))
     };
-    request.origin = Some(s.realm().origin().unwrap_or_else(|| {
-        page.document_url_parsed().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "null".into())
-    }));
-    // A navigation request script re-issues (a service worker's `fetch(event.request)`) is started by that script:
-    // the net layer takes a navigation's initiator from `initiator_origin` alone (Device Bound Session Credentials'
-    // allowed refresh initiators), and without one it would count as the browser's own.
-    if matches!(request.destination, Destination::Document | Destination::Iframe) {
-        request.initiator_origin = request.origin.clone();
+    if let Some(r) = request_input.as_ref().filter(|r| inherited && r.preserved_origin.is_some()) {
+        request.origin = r.preserved_origin.as_ref().expect("checked").clone();
+        request.initiator_origin = r.preserved_initiator_origin.clone();
+        request.initial_site = r.initial_site;
+        request.origin_tainted = r.origin_tainted;
+    } else {
+        request.origin = Some(s.realm().origin().unwrap_or_else(|| {
+            page.document_url_parsed().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "null".into())
+        }));
+        // A navigation request script re-issues (a service worker's `fetch(event.request)`) is started by that script:
+        // the net layer takes a navigation's initiator from `initiator_origin` alone (Device Bound Session Credentials'
+        // allowed refresh initiators), and without one it would count as the browser's own.
+        if matches!(request.destination, Destination::Document | Destination::Iframe) {
+            request.initiator_origin = request.origin.clone();
+        }
     }
     let context = page.fetch_state.context.borrow();
     request.frame_id = context.frame_id.clone();
@@ -1206,6 +1216,11 @@ fn fetch_call<'s>(
         if !lna_allowed(&page, &request.url) {
             return Err(JsError::Type("Failed to fetch".into()));
         }
+        if matches!(request.url.scheme(), "http" | "https")
+            && request.url.port_or_known_default().is_some_and(pyro_net::is_bad_port)
+        {
+            return Err(JsError::Type("Failed to fetch".into()));
+        }
         // CSP `connect-src` (a request the engine makes through `fetch` for another destination
         // is checked as one: a worklet's module, `script-src-elem`; a FontFace's source,
         // `font-src`); blocked, a network error.
@@ -1378,9 +1393,8 @@ fn receive(
             ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
             ResponseEvent::Response(head) => {
                 wire.frontier.response = true;
-                let opaque = head.kind == pyro_net::ResponseKind::Opaque;
-                wire.null_body |= head.kind == pyro_net::ResponseKind::OpaqueRedirect
-                    || matches!(head.status.as_u16(), 204 | 205 | 304)
+                let opaque = matches!(head.kind, pyro_net::ResponseKind::Opaque | pyro_net::ResponseKind::OpaqueRedirect);
+                wire.null_body |= matches!(head.status.as_u16(), 204 | 205 | 304)
                     || (opaque && !wire.keep_opaque);
                 wire.opaque = opaque && !wire.null_body;
                 wire.head = Some(Box::new(head));
