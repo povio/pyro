@@ -39,6 +39,10 @@ pub enum IframeChange {
     /// A `<meta name=referrer>` or `<meta http-equiv=default-style>` became connected:
     /// its post-insertion steps run in tree order with sibling `<script>` elements.
     Meta,
+    /// A declarative WebMCP `<form toolname=...>` or one of its controls was added, removed, or mutated.
+    WebMcpDirty,
+    /// An active declarative WebMCP `<form>` (awaiting manual submission) was removed or lost required tool attrs.
+    WebMcpFormRemoved,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IframeEvent {
@@ -217,10 +221,36 @@ impl Dom {
         e.attr_local(&local_name!("name")).is_some_and(|v| v.eq_ignore_ascii_case("referrer"))
             || e.attr_local(&local_name!("http-equiv")).is_some_and(|v| v.eq_ignore_ascii_case("default-style"))
     }
+    pub(crate) fn is_webmcp_form_idx(&self, idx: u32) -> bool {
+        self.n(idx).element().is_some_and(|e| {
+            e.is_html()
+                && e.name.local == local_name!("form")
+                && e.attr_local(&markup5ever::LocalName::from("toolname")).is_some()
+        })
+    }
+    fn is_webmcp_control_or_option(&self, idx: u32) -> bool {
+        self.n(idx).element().is_some_and(|e| {
+            e.is_html()
+                && matches!(
+                    &*e.name.local,
+                    "form" | "input" | "select" | "textarea" | "option" | "optgroup"
+                )
+        })
+    }
+    fn inside_html_form_idx(&self, mut idx: u32) -> bool {
+        while idx != NIL {
+            if self.n(idx).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("form")) {
+                return true;
+            }
+            idx = self.n(idx).parent;
+        }
+        false
+    }
     /// The iframes and preparable scripts of `root`'s subtree in
     /// shadow-including tree order: the order of their post-connection steps.
-    fn post_connection_subtree(&self, root: u32) -> Vec<(u32, IframeChange)> {
+    fn post_connection_subtree(&mut self, root: u32) -> Vec<(u32, IframeChange)> {
         let mut found = Vec::new();
+        let mut dirty_webmcp = false;
         let mut idx = root;
         while idx != NIL {
             if self.iframe_element(idx) {
@@ -232,7 +262,16 @@ impl Dom {
             } else if self.post_insertion_meta(idx) {
                 found.push((idx, IframeChange::Meta));
             }
+            if self.is_webmcp_form_idx(idx) {
+                self.tool_forms_seen = true;
+                dirty_webmcp = true;
+            } else if self.tool_forms_seen && (self.is_webmcp_control_or_option(idx) || self.inside_html_form_idx(idx)) {
+                dirty_webmcp = true;
+            }
             idx = self.next_shadow_including(idx, root);
+        }
+        if dirty_webmcp {
+            found.push((root, IframeChange::WebMcpDirty));
         }
         found
     }
@@ -254,6 +293,16 @@ impl Dom {
     /// `iframes_after_insert` for a node without children or shadow root
     /// (`resources_after_parser_insert`): the node's own kind decides first.
     pub(crate) fn iframe_after_parser_insert(&mut self, idx: u32) {
+        if self.is_webmcp_form_idx(idx) {
+            self.tool_forms_seen = true;
+            if let Some(document) = self.iframe_document(idx) {
+                self.iframe_event(document, idx, IframeChange::WebMcpDirty);
+            }
+        } else if self.tool_forms_seen && (self.is_webmcp_control_or_option(idx) || self.inside_html_form_idx(idx)) {
+            if let Some(document) = self.iframe_document(idx) {
+                self.iframe_event(document, idx, IframeChange::WebMcpDirty);
+            }
+        }
         let change = if self.iframe_element(idx) {
             IframeChange::Connected
         } else if self.preparable_script(idx) {
@@ -299,7 +348,43 @@ impl Dom {
         }
     }
     pub(crate) fn iframes_before_remove(&mut self, idx: u32) {
-        if !self.iframe_seen || !self.is_connected_idx(idx) {
+        if !self.is_connected_idx(idx) {
+            return;
+        }
+        if !self.top_layer.tool_forms.is_empty() {
+            if let Some(document) = self.iframe_document(idx) {
+                let mut removed_forms = Vec::new();
+                let mut cur = idx;
+                while cur != NIL {
+                    if self.is_tool_form_active_idx(cur) {
+                        removed_forms.push(cur);
+                    }
+                    cur = self.next_shadow_including(cur, idx);
+                }
+                for f in removed_forms {
+                    self.iframe_event(document, f, IframeChange::WebMcpFormRemoved);
+                }
+            }
+        }
+        if self.tool_forms_seen {
+            let mut cur = idx;
+            let mut touched = self.inside_html_form_idx(idx);
+            if !touched {
+                while cur != NIL {
+                    if self.is_webmcp_control_or_option(cur) {
+                        touched = true;
+                        break;
+                    }
+                    cur = self.next_shadow_including(cur, idx);
+                }
+            }
+            if touched {
+                if let Some(document) = self.iframe_document(idx) {
+                    self.iframe_event(document, idx, IframeChange::WebMcpDirty);
+                }
+            }
+        }
+        if !self.iframe_seen {
             return;
         }
         let frames = self.iframe_subtree(idx);
@@ -312,6 +397,43 @@ impl Dom {
         }
     }
     pub(crate) fn iframes_after_attr(&mut self, idx: u32, local: &str) {
+        if local == "toolname" && self.n(idx).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("form")) {
+            self.tool_forms_seen = true;
+        }
+        if self.is_tool_form_active_idx(idx) && matches!(local, "toolname" | "tooldescription") {
+            let missing = self.n(idx).element().is_some_and(|e| {
+                e.attr_local(&markup5ever::LocalName::from("toolname")).is_none_or(str::is_empty)
+                    || e.attr_local(&markup5ever::LocalName::from("tooldescription")).is_none_or(str::is_empty)
+            });
+            if missing {
+                if let Some(document) = self.iframe_document(idx) {
+                    self.iframe_event(document, idx, IframeChange::WebMcpFormRemoved);
+                }
+            }
+        }
+        if self.tool_forms_seen
+            && self.is_connected_idx(idx)
+            && self.is_webmcp_control_or_option(idx)
+            && matches!(
+                local,
+                "toolname"
+                    | "tooldescription"
+                    | "tooltitle"
+                    | "toolautosubmit"
+                    | "name"
+                    | "type"
+                    | "required"
+                    | "multiple"
+                    | "toolparamdescription"
+                    | "value"
+                    | "form"
+                    | "disabled"
+            )
+        {
+            if let Some(document) = self.iframe_document(idx) {
+                self.iframe_event(document, idx, IframeChange::WebMcpDirty);
+            }
+        }
         if let Some(url_attribute) = self.n(idx).element().filter(|e| is_object_or_embed(e)).map(resource_attribute) {
             // HTML "the object element" / "the embed element": a change of the resource's URL or
             // type runs the steps again, so a child navigable may come or go.

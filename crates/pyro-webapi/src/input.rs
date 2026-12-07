@@ -1859,6 +1859,9 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     if guarded && !page.begin_submit(form) {
         return;
     }
+    if !request {
+        crate::webmcp::on_js_form_submit(page, form);
+    }
     let proceed = if request {
         let novalidate = {
             let dom = page.dom.borrow();
@@ -1876,11 +1879,24 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
             let ev = EventCore::trusted(page, EventInterface::SubmitEvent, "submit", true, true);
             // Composed, as Chrome fires it (WPT SubmitEvent.window: submit from a shadow tree).
             ev.state.borrow_mut().composed = true;
-            ev.fields.borrow_mut().submitter = submitter.and_then(|s| key_of(page, s));
-            match key_of(page, form) {
+            let tool_uuid = crate::webmcp::on_submit_begin(page, form, submitter);
+            {
+                let mut fields = ev.fields.borrow_mut();
+                fields.submitter = submitter.and_then(|s| key_of(page, s));
+                if let Some(uuid) = tool_uuid {
+                    fields.agent_invoked = true;
+                    fields.tool_exec_uuid = Some(uuid);
+                }
+            }
+            let ok = match key_of(page, form) {
                 Some(k) => fire(page, k, &ev),
                 None => false,
+            };
+            if let Some(uuid) = tool_uuid {
+                let responded = ev.fields.borrow().tool_responded;
+                crate::webmcp::on_submit_end(page, form, uuid, ok, responded);
             }
+            ok
         }
     } else {
         true
@@ -1915,6 +1931,7 @@ fn reset_form_with(page: &Rc<PageDom>, form: NodeId, backup_queue: bool) {
     if !fire_simple(page, form, "reset", true, true) {
         return;
     }
+    crate::webmcp::on_form_reset(page, form);
     // The form's resettable elements: those it owns anywhere in its tree
     // (`form=` associates controls outside it), and the options of its
     // selects.

@@ -685,8 +685,34 @@ impl crate::document::BaseDocument {
         if !generated_only && *pseudo == style::selector_parser::PseudoElement::Backdrop {
             return self.backdrop_style(node_id);
         }
-        let base = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)?;
+        let idx_before_after = match *pseudo {
+            style::selector_parser::PseudoElement::Before => Some(0usize),
+            style::selector_parser::PseudoElement::After => Some(1usize),
+            _ => None,
+        };
+        let eager_stored = !generated_only
+            && idx_before_after.is_some()
+            && self
+                .nodes
+                .get(node_id)
+                .and_then(|n| n.try_stylo_element_data().and_then(|d| d.get()))
+                .is_some_and(|d| d.styles.pseudos.get(pseudo).is_some());
+        let base_opt = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false);
         let node = self.nodes.get(node_id)?;
+        if !generated_only && let Some(idx) = idx_before_after && !eager_stored {
+            if let Some((anim, trans)) = node
+                .element_data()
+                .map(|e| (&e.sampled_pseudos[idx].0, &e.sampled_pseudos[idx].1))
+                .filter(|(a, t)| a.is_some() || t.is_some())
+            {
+                if let Some(primary) = node.primary_styles() {
+                    return self
+                        .cascade_pseudo_effects(node, pseudo, &primary, base_opt.as_ref(), anim.as_ref(), trans.as_ref())
+                        .or(base_opt);
+                }
+            }
+        }
+        let base = base_opt?;
         if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
             let (anim, trans) = node
                 .element_data()
@@ -1564,6 +1590,8 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Granted => self.element_state().contains(style::selector_parser::GRANTED),
             NonTSPseudoClass::XrOverlay => self.element_state().contains(style::selector_parser::XR_OVERLAY),
             NonTSPseudoClass::AnimatedImage => self.element_state().contains(style::selector_parser::ANIMATED_IMAGE),
+            NonTSPseudoClass::ToolFormActive => self.element_state().contains(style::selector_parser::TOOL_FORM_ACTIVE),
+            NonTSPseudoClass::ToolSubmitActive => self.element_state().contains(style::selector_parser::TOOL_SUBMIT_ACTIVE),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)

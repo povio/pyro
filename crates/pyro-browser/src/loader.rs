@@ -7441,7 +7441,7 @@ impl Browser {
 fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi::PageDom>>, url: &str, reported_error: Rc<dyn Fn()>) {
     // Long Animation Frames: the module's evaluation (and the microtasks after it) is one entry.
     let _span = bindings.map(|dom| {
-        pyro_webapi::perf::script::ScriptSpan::begin(
+        pyro_webapi::perf::script::ScriptSpan::begin_always(
             dom,
             scope,
             pyro_webapi::perf::script::ScriptKind::ModuleScript,

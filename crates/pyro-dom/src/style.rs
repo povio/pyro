@@ -1493,7 +1493,10 @@ impl StyleEngine {
         }
         self.before_recalc(dom);
         self.external_syncing.set(true);
+        let started = std::time::Instant::now();
         source.sync_styles(dom, self);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        crate::layout::record_sync_style_micros(elapsed_us);
         self.external_syncing.set(false);
         self.engine_synced(dom);
         Some(stamp)

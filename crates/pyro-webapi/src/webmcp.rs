@@ -28,12 +28,28 @@ struct PendingExecution {
     tool_name: String,
     caller_realm: WeakRealm,
     completion_cb: Persistent,
+    aborted: bool,
+}
+
+struct FormExecState {
+    page: Weak<PageDom>,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    autosubmit: bool,
+    submitting: bool,
+    responded: bool,
+    js_submitted: bool,
+    ignored_unrelated: bool,
 }
 
 thread_local! {
     static NEXT_UUID: Cell<u64> = const { Cell::new(1) };
     static PENDING_EXECUTIONS: RefCell<FxHashMap<u64, PendingExecution>> = RefCell::new(FxHashMap::default());
     static PAGES_BY_ID: RefCell<FxHashMap<u64, Weak<PageDom>>> = RefCell::new(FxHashMap::default());
+    static ACTIVE_FORM_TOOLS: RefCell<FxHashMap<(u64, NodeId), u64>> = RefCell::new(FxHashMap::default());
+    static FORM_EXEC_STATES: RefCell<FxHashMap<u64, FormExecState>> = RefCell::new(FxHashMap::default());
+    static DECLARATIVE_SYNC_QUEUED: RefCell<rustc_hash::FxHashSet<u64>> = RefCell::new(rustc_hash::FxHashSet::default());
+    static DIRTY_DECL_FORMS: RefCell<FxHashMap<u64, Vec<NodeId>>> = RefCell::new(FxHashMap::default());
 }
 
 fn remember_page(page: &Rc<PageDom>) {
@@ -217,6 +233,220 @@ fn existing_mc<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> Option<Value<'s>> {
     s.get_hidden(doc_obj, "lpModelContext").ok().flatten()
 }
 
+fn ensure_mc<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> Option<Value<'s>> {
+    let doc_obj = crate::node::wrap_node(s, page, page.document()).ok()?;
+    let val = doc_obj.value();
+    let obj = val.as_object()?;
+    if let Ok(Some(mc)) = s.get_hidden(obj, "lpModelContext") {
+        return Some(mc);
+    }
+    remember_page(page);
+    let mc = MODULE.helper(s, page, "createModelContext", &[val]).ok()?;
+    let _ = s.set_hidden(obj, "lpModelContext", mc);
+    Some(mc)
+}
+
+/// Syncs declarative `<form toolname=...>` tools on `page`, creating `ModelContext` if needed.
+fn sync_declarative_for_page(page: &Rc<PageDom>) {
+    if page.is_disposed() || !page.is_fully_active() {
+        return;
+    }
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(ts) = realm.scope() else { return };
+    let Some(mc) = (if page.dom.borrow().tool_forms_seen {
+        ensure_mc(&ts, page)
+    } else {
+        existing_mc(&ts, page)
+    }) else {
+        return;
+    };
+    let dirty_nodes = DIRTY_DECL_FORMS.with(|m| m.borrow_mut().remove(&page.id())).unwrap_or_default();
+    let Ok(Some(module)) = MODULE.existing(&ts, page) else { return };
+    if !dirty_nodes.is_empty() {
+        if let Ok(Some(clear_fn)) = module.get("_clearRejectedForm").map(|v| v.as_object()) {
+            for node in dirty_nodes {
+                if let Ok(obj) = crate::node::wrap_node(&ts, page, node) {
+                    let _ = clear_fn.call(None, &[mc, obj.value()]);
+                }
+            }
+        }
+    }
+    if let Ok(Some(f)) = module.get("_syncDeclarativeTools").map(|v| v.as_object()) {
+        let _ = f.call(None, &[mc]);
+    }
+}
+
+/// Notes that `node` (or an ancestor `<form>`) changed in a WebMCP-relevant way and schedules sync.
+pub(crate) fn note_declarative_dirty(page: &Rc<PageDom>, node: NodeId) {
+    if page.is_disposed() || !page.is_fully_active() {
+        return;
+    }
+    let dirty_form = {
+        let dom = page.dom.borrow();
+        let mut cur = Some(node);
+        let mut found = node;
+        while let Some(id) = cur {
+            if let Ok(el) = dom.element(id) {
+                if el.is_html() && &*el.name.local == "form" {
+                    found = id;
+                    break;
+                }
+            }
+            cur = dom.parent(id).ok().flatten();
+        }
+        found
+    };
+    DIRTY_DECL_FORMS.with(|m| {
+        m.borrow_mut().entry(page.id()).or_default().push(dirty_form);
+    });
+    schedule_declarative_sync(page);
+}
+
+/// Schedules a coalesced task on `page` to scan and sync declarative `<form toolname=...>` tools.
+pub(crate) fn schedule_declarative_sync(page: &Rc<PageDom>) {
+    if page.is_disposed() || !page.is_fully_active() {
+        return;
+    }
+    remember_page(page);
+    let id = page.id();
+    let inserted = DECLARATIVE_SYNC_QUEUED.with(|set| set.borrow_mut().insert(id));
+    if !inserted {
+        return;
+    }
+    let weak = Rc::downgrade(page);
+    page.post_task(Box::new(move || {
+        DECLARATIVE_SYNC_QUEUED.with(|set| {
+            set.borrow_mut().remove(&id);
+        });
+        let Some(page) = weak.upgrade() else { return };
+        sync_declarative_for_page(&page);
+    }));
+}
+
+fn clear_form_exec(uuid: u64) {
+    let Some(st) = FORM_EXEC_STATES.with(|m| m.borrow_mut().remove(&uuid)) else {
+        return;
+    };
+    if let Some(page) = st.page.upgrade() {
+        ACTIVE_FORM_TOOLS.with(|m| {
+            if m.borrow().get(&(page.id(), st.form)) == Some(&uuid) {
+                m.borrow_mut().remove(&(page.id(), st.form));
+            }
+        });
+        if !page.is_disposed() {
+            page.dom.borrow_mut().set_tool_active(st.form, st.submitter, false);
+        }
+    }
+}
+
+/// Cancels an active pre-submission declarative execution when its `<form>` is removed or mutated.
+pub(crate) fn on_declarative_form_removed(page: &Rc<PageDom>, form: NodeId) {
+    let page_id = page.id();
+    let Some(uuid) = ACTIVE_FORM_TOOLS.with(|m| m.borrow().get(&(page_id, form)).copied()) else {
+        return;
+    };
+    let in_flight_submit = FORM_EXEC_STATES.with(|m| {
+        m.borrow()
+            .get(&uuid)
+            .is_some_and(|st| st.submitting || st.responded)
+    });
+    if in_flight_submit {
+        return;
+    }
+    ACTIVE_FORM_TOOLS.with(|m| m.borrow_mut().remove(&(page_id, form)));
+    if let Some(st) = FORM_EXEC_STATES.with(|m| m.borrow_mut().remove(&uuid)) {
+        if !page.is_disposed() {
+            page.dom.borrow_mut().set_tool_active(st.form, st.submitter, false);
+        }
+    }
+    let tool_name = PENDING_EXECUTIONS
+        .with(|m| m.borrow().get(&uuid).map(|ex| ex.tool_name.clone()))
+        .unwrap_or_default();
+    let page_clone = Rc::clone(page);
+    page.post_task(Box::new(move || {
+        cancel_on_target(&page_clone, uuid, &tool_name);
+    }));
+    complete_execution(uuid, None, Some("AbortError"));
+}
+
+/// Cancels an active pre-submission declarative execution when `form.reset()` runs.
+pub(crate) fn on_form_reset(page: &Rc<PageDom>, form: NodeId) {
+    on_declarative_form_removed(page, form);
+}
+
+/// Marks a declarative tool execution when `submit` is dispatched on `form`.
+pub(crate) fn on_submit_begin(_page: &PageDom, form: NodeId, submitter: Option<NodeId>) -> Option<u64> {
+    let page_id = _page.id();
+    let uuid = ACTIVE_FORM_TOOLS.with(|m| m.borrow().get(&(page_id, form)).copied())?;
+    FORM_EXEC_STATES.with(|m| {
+        if let Some(st) = m.borrow_mut().get_mut(&uuid) {
+            st.responded = false;
+            st.js_submitted = false;
+            st.ignored_unrelated = !st.autosubmit && submitter != st.submitter;
+            if !st.ignored_unrelated {
+                st.submitting = true;
+            }
+        }
+    });
+    Some(uuid)
+}
+
+/// Records that `form.submit()` was invoked inside the active `submit` handler.
+pub(crate) fn on_js_form_submit(page: &PageDom, form: NodeId) {
+    let page_id = page.id();
+    if let Some(uuid) = ACTIVE_FORM_TOOLS.with(|m| m.borrow().get(&(page_id, form)).copied()) {
+        FORM_EXEC_STATES.with(|m| {
+            if let Some(st) = m.borrow_mut().get_mut(&uuid) {
+                st.js_submitted = true;
+            }
+        });
+    }
+}
+
+/// Handles `SubmitEvent.respondWith(value)` on an active declarative execution.
+pub(crate) fn declarative_respond_with<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    uuid: u64,
+    value: Value<'s>,
+) -> JsResult<()> {
+    let ignored = FORM_EXEC_STATES.with(|m| {
+        if let Some(st) = m.borrow_mut().get_mut(&uuid) {
+            if st.ignored_unrelated {
+                return true;
+            }
+            st.responded = true;
+        }
+        false
+    });
+    if ignored {
+        return Ok(());
+    }
+    let Some(mc) = existing_mc(s, page) else {
+        return Ok(());
+    };
+    let _ = MODULE.helper(s, page, "_handleRespondWith", &[mc, s.number(uuid as f64), value])?;
+    Ok(())
+}
+
+/// Finishes `submit` dispatch on a declarative tool form.
+pub(crate) fn on_submit_end(_page: &Rc<PageDom>, _form: NodeId, uuid: u64, proceed: bool, responded: bool) {
+    let (js_submitted, ignored_unrelated) = FORM_EXEC_STATES
+        .with(|m| m.borrow().get(&uuid).map_or((false, false), |st| (st.js_submitted, st.ignored_unrelated)));
+    if ignored_unrelated {
+        return;
+    }
+    clear_form_exec(uuid);
+    if responded {
+        return;
+    }
+    if proceed || js_submitted {
+        complete_execution(uuid, None, None);
+    } else {
+        complete_execution(uuid, None, Some("OperationError"));
+    }
+}
+
 fn string_array(val: Value<'_>) -> Vec<String> {
     let Some(obj) = val.as_object() else { return Vec::new() };
     let Ok(len_val) = obj.get_atom("length") else { return Vec::new() };
@@ -311,6 +541,24 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             if !page.is_fully_active() {
                 return Ok(s.null());
             }
+            if let Some(entry) = pyro_js::entry_realm() {
+                if let Ok(es) = entry.scope() {
+                    if let Ok(caller_page) = crate::target::page_of(&es) {
+                        if caller_page.id() != page.id() {
+                            if let Ok(Some(proxy)) = crate::popup::popup_window_proxy(&es, &caller_page, &page) {
+                                return Ok(s.rehome(proxy));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(caller_page) = crate::target::page_of(s) {
+                if caller_page.id() != page.id() {
+                    if let Ok(Some(proxy)) = crate::popup::popup_window_proxy(s, &caller_page, &page) {
+                        return Ok(proxy);
+                    }
+                }
+            }
             let Some(realm) = page.main_world_realm() else { return Ok(s.null()) };
             let Ok(ts) = realm.scope() else { return Ok(s.null()) };
             let global = ts.global().value();
@@ -397,6 +645,96 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     )?;
 
     native.set_atom(
+        "scriptingEnabled",
+        s.function("scriptingEnabled", |s, _, a| {
+            let enabled = doc_of(s, a.get(0)).is_some_and(|(p, _)| !p.scripting_disabled());
+            Ok(s.boolean(enabled))
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
+        "setToolActive",
+        s.function("setToolActive", |s, _, a| {
+            if let Some((page, form_id)) = doc_of(s, a.get(0)) {
+                let sub_id = doc_of(s, a.get(1)).map(|(_, id)| id);
+                let active = a.get(2).to_bool();
+                if !page.is_disposed() {
+                    page.dom.borrow_mut().set_tool_active(form_id, sub_id, active);
+                }
+            }
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
+        "registerFormExecution",
+        s.function("registerFormExecution", |s, _, a| {
+            let Some((page, form_id)) = doc_of(s, a.get(0)) else {
+                return Ok(s.undefined());
+            };
+            let submitter = doc_of(s, a.get(1)).map(|(_, id)| id);
+            let uuid = a.get(2).to_number().unwrap_or(0.0) as u64;
+            let autosubmit = a.get(3).to_bool();
+            let page_id = page.id();
+            ACTIVE_FORM_TOOLS.with(|m| m.borrow_mut().insert((page_id, form_id), uuid));
+            FORM_EXEC_STATES.with(|m| {
+                m.borrow_mut().insert(
+                    uuid,
+                    FormExecState {
+                        page: Rc::downgrade(&page),
+                        form: form_id,
+                        submitter,
+                        autosubmit,
+                        submitting: false,
+                        responded: false,
+                        js_submitted: false,
+                        ignored_unrelated: false,
+                    },
+                );
+            });
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
+        "clearFormExecution",
+        s.function("clearFormExecution", |s, _, a| {
+            let uuid = a.get(0).to_number().unwrap_or(0.0) as u64;
+            clear_form_exec(uuid);
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
+        "agentSubmitForm",
+        s.function("agentSubmitForm", |s, _, a| {
+            if let Some((page, form_id)) = doc_of(s, a.get(0)) {
+                let sub_id = doc_of(s, a.get(1)).map(|(_, id)| id);
+                crate::input::submit_form(&page, form_id, sub_id, true);
+            }
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
+        "completeLocalExecution",
+        s.function("completeLocalExecution", |s, _, a| {
+            let uuid = a.get(0).to_number().unwrap_or(0.0) as u64;
+            let result = a.get(1).as_string().map(|st| st.to_owned());
+            let err = a.get(2).as_string().map(|st| st.to_owned());
+            clear_form_exec(uuid);
+            complete_execution(uuid, result, err.as_deref());
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
         "collectTools",
         s.function("collectTools", |s, _, a| {
             let Some((caller_page, caller_id)) = doc_of(s, a.get(0)) else {
@@ -428,6 +766,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
 
                 let Some(realm) = target.main_world_realm() else { continue };
                 let Ok(ts) = realm.scope() else { continue };
+                if target.dom.borrow().tool_forms_seen {
+                    if let Some(mc) = ensure_mc(&ts, &target) {
+                        if let Ok(Some(module)) = MODULE.existing(&ts, &target) {
+                            if let Ok(Some(sync_fn)) = module.get("_syncDeclarativeTools").map(|v| v.as_object()) {
+                                let _ = sync_fn.call(None, &[mc]);
+                            }
+                        }
+                    }
+                }
                 let Ok(Some(module)) = MODULE.existing(&ts, &target) else { continue };
                 let Some(mc) = existing_mc(&ts, &target) else { continue };
                 let Ok(Some(export_fn)) = module.get("_exportTools").map(|v| v.as_object()) else { continue };
@@ -513,6 +860,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 tool_name,
                 caller_realm: s.realm().downgrade(),
                 completion_cb: Persistent::new(s, a.get(5)),
+                aborted: false,
             };
             PENDING_EXECUTIONS.with(|m| m.borrow_mut().insert(uuid, exec));
 
@@ -576,18 +924,26 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         "cancelExecution",
         s.function("cancelExecution", |s, _, a| {
             let uuid = a.get(0).to_number().unwrap_or(0.0) as u64;
-            let Some(ex) = PENDING_EXECUTIONS.with(|m| m.borrow_mut().remove(&uuid)) else {
+            let info = PENDING_EXECUTIONS.with(|m| {
+                let mut map = m.borrow_mut();
+                let ex = map.get_mut(&uuid)?;
+                ex.aborted = true;
+                Some((ex.target_page.clone(), ex.tool_name.clone()))
+            });
+            let Some((weak_target, tool_name)) = info else {
                 return Ok(s.undefined());
             };
-            let Some(target_page) = ex.target_page.upgrade() else {
+            let Some(target_page) = weak_target.upgrade() else {
+                PENDING_EXECUTIONS.with(|m| m.borrow_mut().remove(&uuid));
                 return Ok(s.undefined());
             };
             if target_page.is_disposed() {
+                PENDING_EXECUTIONS.with(|m| m.borrow_mut().remove(&uuid));
                 return Ok(s.undefined());
             }
-            let tool_name = ex.tool_name;
             let target_clone = Rc::clone(&target_page);
             target_page.post_task(Box::new(move || {
+                PENDING_EXECUTIONS.with(|m| m.borrow_mut().remove(&uuid));
                 cancel_on_target(&target_clone, uuid, &tool_name);
             }));
             Ok(s.undefined())

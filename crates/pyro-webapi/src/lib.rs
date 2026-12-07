@@ -513,6 +513,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.keep_value("rtc primitives", helpers.get_atom("rtcPrimitives")?);
     // The pristine intrinsics every lazily made module gets as its second argument (lazy_module.rs).
     scope.keep_value(lazy_module::INTRINSICS, helpers.get_atom("intrinsics")?);
+    scope.keep_value("anim group classes", helpers.get_atom("animGroupClasses")?);
     file::install(scope, helpers.get_atom("blobParts")?)?;
     mutation_observer::install(scope, &page, helpers.get_atom("mutationOptions")?)?;
     intersection_observer::install(scope, &page, helpers.get_atom("intersection")?)?;

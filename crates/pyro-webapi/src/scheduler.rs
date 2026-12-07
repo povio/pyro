@@ -258,6 +258,14 @@ fn run(page: &Rc<PageDom>, id: u64) {
     // promise; disconnect the abort algorithm before assimilating its result.
     // The scheduling state stays current through the microtask checkpoint
     // that ends the frame.
+    let cb_obj = task.callback.as_ref().and_then(|c| c.get(&s).as_object());
+    let _span = crate::perf::script::ScriptSpan::begin(
+        &page,
+        &s,
+        crate::perf::script::ScriptKind::UserCallback,
+        crate::perf::script::Invoker::Fixed("SchedulerPostTaskCallback"),
+        cb_obj,
+    );
     let frame = page.web_tasks.with_state(Some(state), || {
         s.in_script_frame(move |s| {
             let value = match task.callback.as_ref() {

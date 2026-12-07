@@ -1050,6 +1050,9 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn sync(&self, dom: &Dom, layout: &Layout) {
+        if pyro_dom::layout::style_layout_timing() {
+            pyro_render::blitz_set_style_layout_timing(true);
+        }
         let t = profile::on().then(Instant::now);
         self.sync_inner(dom, layout.style(), false);
         if let Some(t) = t {
@@ -1128,11 +1131,18 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn sync_styles(&self, dom: &Dom, style: &StyleEngine) {
+        if pyro_dom::layout::style_layout_timing() {
+            pyro_render::blitz_set_style_layout_timing(true);
+        }
         let t = profile::on().then(Instant::now);
         self.sync_inner(dom, style, true);
         if let Some(t) = t {
             profile::add(0, t.elapsed());
         }
+    }
+
+    fn style_and_layout_nanos(&self) -> (u64, u64) {
+        pyro_render::blitz_style_and_layout_nanos()
     }
 
     fn resolved_style_value(&self, key: u64, property: &str) -> Option<String> {

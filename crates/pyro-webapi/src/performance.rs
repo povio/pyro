@@ -899,6 +899,51 @@ pub fn observer_module<'s>(
     })?;
     natives.set_atom("dropped", dropped_of.value())?;
     let weak = Rc::downgrade(&page_rc);
+    let queue_deliver = s.function("queueDeliver", move |s, _this, a| {
+        let Some(page) = weak.upgrade() else { return Ok(s.undefined()) };
+        if page.is_disposed() {
+            return Ok(s.undefined());
+        }
+        let cb = Persistent::new(s, a.get(0));
+        let realm = s.realm().downgrade();
+        let page_clone = Rc::clone(&page);
+        page.post_task(Box::new(move || {
+            if page_clone.is_disposed() {
+                return;
+            }
+            let Some(realm) = realm.upgrade() else { return };
+            let Ok(s) = realm.scope() else { return };
+            if let Some(f) = cb.get(&s).as_object() {
+                if let Err(e) = f.call(None, &[]) {
+                    s.report_exception(&e);
+                }
+            }
+        }));
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("queueDeliver", queue_deliver.value())?;
+    let weak = Rc::downgrade(&page_rc);
+    let invoke_cb = s.function("invokeCallback", move |s, _this, a| {
+        let Some(cb) = a.get(3).as_object() else { return Ok(s.undefined()) };
+        let observer = a.get(0);
+        let list = a.get(1);
+        let options = a.get(2);
+        if let Some(page) = weak.upgrade() {
+            let _span = crate::perf::script::ScriptSpan::begin_always(
+                &page,
+                s,
+                crate::perf::script::ScriptKind::UserCallback,
+                crate::perf::script::Invoker::Fixed("PerformanceObserverCallback"),
+                Some(cb),
+            );
+            cb.call(observer.as_object(), &[list, observer, options])?;
+        } else {
+            cb.call(observer.as_object(), &[list, observer, options])?;
+        }
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("invokeCallback", invoke_cb.value())?;
+    let weak = Rc::downgrade(&page_rc);
     let observing = s.function("observing", move |s, _this, a| {
         let Some(page) = weak.upgrade() else { return Ok(s.undefined()) };
         // The types, joined by commas (entry type names have none).
@@ -1089,6 +1134,43 @@ impl JsClass for WorkerPerformance {
             Ok(promise)
         });
     }
+}
+
+/// `performance.bind(callback, thisArg, ...args)` (`user-entry-point` LoAF attribution).
+pub fn bind_callback<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    a.require(1, "Performance.bind")?;
+    let Some(cb) = a.get(0).as_object().filter(|f| f.is_function()) else {
+        return Err(JsError::Type(
+            "Failed to execute 'bind' on 'Performance': parameter 1 is not of type 'Function'.".into(),
+        ));
+    };
+    let cb = Persistent::new(s, cb.value());
+    let this_arg = a.opt(1).map(|v| Persistent::new(s, v));
+    let mut preset = Vec::new();
+    for i in 2..a.len() {
+        preset.push(Persistent::new(s, a.get(i)));
+    }
+    let page = Rc::downgrade(page);
+    let wrapped = s.function("bound", move |s, _this, call_args| {
+        let Some(cb_obj) = cb.get(s).as_object() else {
+            return Ok(s.undefined());
+        };
+        let this_obj = this_arg.as_ref().and_then(|t| t.get(s).as_object());
+        let mut args = Vec::with_capacity(preset.len() + call_args.len());
+        for p in &preset {
+            args.push(p.get(s));
+        }
+        for i in 0..call_args.len() {
+            args.push(call_args.get(i));
+        }
+        if let Some(page) = page.upgrade() {
+            let _span = crate::perf::script::ScriptSpan::begin_user_entry_point(&page, s, Some(cb_obj));
+            cb_obj.call(this_obj, &args)
+        } else {
+            cb_obj.call(this_obj, &args)
+        }
+    })?;
+    Ok(wrapped.value())
 }
 
 /// Identity of a worker realm's `performance` when its target has none.

@@ -4276,6 +4276,10 @@ pub mod phase_profile {
         static NS: Cell<[u64; 9]> = const { Cell::new([0; 9]) };
     }
     static TIMING: AtomicBool = AtomicBool::new(false);
+    static STYLE_LAYOUT_TIMING: AtomicBool = AtomicBool::new(false);
+    std::thread_local! {
+        static STYLE_LAYOUT_NS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
     /// Turns the phase timers on or off for the whole process.
     pub fn set_timing(on: bool) {
         TIMING.store(on, Ordering::Relaxed);
@@ -4284,20 +4288,40 @@ pub mod phase_profile {
     pub fn timing() -> bool {
         TIMING.load(Ordering::Relaxed)
     }
+    /// Turns lightweight cumulative style/layout nanosecond tracking on or off.
+    pub fn set_style_layout_timing(on: bool) {
+        STYLE_LAYOUT_TIMING.store(on, Ordering::Relaxed);
+    }
+    /// Cumulative `(style_nanos, layout_nanos)` measured in `resolve` on this thread.
+    pub fn style_and_layout_nanos() -> (u64, u64) {
+        STYLE_LAYOUT_NS.with(|p| p.get())
+    }
     /// The start of a `resolve`'s first phase, when timing is on.
     pub(crate) fn start() -> Option<Instant> {
-        timing().then(Instant::now)
+        (TIMING.load(Ordering::Relaxed) || STYLE_LAYOUT_TIMING.load(Ordering::Relaxed)).then(Instant::now)
     }
     pub(crate) fn mark(i: usize, t: &mut Option<Instant>) {
         let Some(t) = t else { return };
         let now = Instant::now();
         let d = (now - *t).as_nanos() as u64;
         *t = now;
-        NS.with(|ns| {
-            let mut v = ns.get();
-            v[i] += d;
-            ns.set(v);
-        });
+        if STYLE_LAYOUT_TIMING.load(Ordering::Relaxed) {
+            STYLE_LAYOUT_NS.with(|p| {
+                let (s, l) = p.get();
+                if i == 0 {
+                    p.set((s.saturating_add(d), l));
+                } else {
+                    p.set((s, l.saturating_add(d)));
+                }
+            });
+        }
+        if TIMING.load(Ordering::Relaxed) {
+            NS.with(|ns| {
+                let mut v = ns.get();
+                v[i] += d;
+                ns.set(v);
+            });
+        }
     }
     std::thread_local! {
         static REBUILDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };

@@ -374,7 +374,9 @@ impl Dom {
         // pass and walk.
         if self.subtree_has_one_element_at_most(node) {
             self.details_after_insert(node);
-            if (self.iframe_seen || self.is_html_meta(node)) && self.is_connected_idx(node) {
+            if (self.iframe_seen || self.tool_forms_seen || self.is_html_meta(node) || self.is_webmcp_form_idx(node))
+                && self.is_connected_idx(node)
+            {
                 self.iframe_after_parser_insert(node);
             }
             self.media_after_insert(node);

@@ -2805,6 +2805,16 @@ impl PageDom {
                             crate::html::permission_element_connected(&page, event.node);
                         }
                     }
+                    IframeChange::WebMcpDirty => {
+                        if let Some(page) = self.this.upgrade() {
+                            crate::webmcp::note_declarative_dirty(&page, event.node);
+                        }
+                    }
+                    IframeChange::WebMcpFormRemoved => {
+                        if let Some(page) = self.this.upgrade() {
+                            crate::webmcp::on_declarative_form_removed(&page, event.node);
+                        }
+                    }
                     _ => (),
                 }
             }
