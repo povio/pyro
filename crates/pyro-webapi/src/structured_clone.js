@@ -60,7 +60,7 @@
     // the buffer by up to 8 bytes and back (at its maximum, it counts as tracking).
     const abResize = AB.prototype.resize, typedByteLength = getter(typedProto, 'byteLength');
     function tracksLength(view, buffer, offset, viewBytes) {
-        if (!call(abResizable, buffer)) return false;
+        if (call(objectTag, buffer) !== '[object ArrayBuffer]' || !call(abResizable, buffer)) return false;
         const length = call(abLength, buffer), before = call(viewBytes, view);
         const room = call(abMax, buffer) - length;
         if (length - offset - before >= 8 || length - offset - before < 0) return false;
@@ -169,7 +169,7 @@
                         }
                         // A VideoFrame (video_frame.js): a frame sharing its resource, the
                         // original closed once the whole value cloned.
-                        if (call(objectTag, entry) === '[object VideoFrame]') {
+                        if (ordinary && call(objectTag, entry) === '[object VideoFrame]') {
                             const frame = later(() => videoFrameCopy(entry, clusterBound));
                             if (frame === null) continue;
                             call(mapSet, memory, [entry, frame]);
@@ -190,7 +190,7 @@
                         }
                         // A stream: its new stream, over new ports that the
                         // original is piped into once the whole value cloned.
-                        const stream = host(entry, 5);
+                        const stream = ordinary ? host(entry, 5) : undefined;
                         if (stream !== undefined) {
                             call(mapSet, memory, [entry, stream[0]]);
                             if (!piped) piped = [];

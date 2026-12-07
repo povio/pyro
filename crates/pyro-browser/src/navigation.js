@@ -50,7 +50,19 @@
   // `EventTarget.prototype.dispatchEvent`, which untrusts them.
   const dispatch = (target, event) => native.dispatchTrusted(target, event);
   const illegal = (name) => new TypeErrorC(`Failed to construct '${name}': Illegal constructor`);
-  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const getOwnPropertyNames = O.getOwnPropertyNames;
+  const getOwnPropertyDescriptor = O.getOwnPropertyDescriptor;
+  const tag = (C, name) => {
+    for (const key of getOwnPropertyNames(C.prototype)) {
+      if (key === 'constructor') continue;
+      const desc = getOwnPropertyDescriptor(C.prototype, key);
+      if (desc.get) defineProperty(desc.get, 'name', { value: `get ${key}`, configurable: true });
+      if (desc.set) defineProperty(desc.set, 'name', { value: `set ${key}`, configurable: true });
+      desc.enumerable = true;
+      defineProperty(C.prototype, key, desc);
+    }
+    defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  };
   const ownTag = (o, name) => defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
   const webidl = (C, name) => {
     for (const proto of [C.prototype, C]) {
@@ -89,24 +101,29 @@
   // Event handler attributes (`onnavigate`, ...) over one listener each.
   const handlerAttributes = (C, types, store) => {
     for (const type of types) {
-      defineProperty(C.prototype, 'on' + type, {
-        get() {
-          const d = store(this);
-          if (d === undefined) throw new TypeErrorC('Illegal invocation');
-          return d.handlers[type] ?? null;
-        },
-        set(value) {
-          const d = store(this);
-          if (d === undefined) throw new TypeErrorC('Illegal invocation');
-          const had = d.handlers[type] !== undefined;
-          d.handlers[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
-          if (!had) {
-            addListener.call(this, type, (e) => {
-              const h = d.handlers[type];
-              if (typeof h === 'function') return h.call(this, e);
-            });
-          }
-        },
+      const prop = 'on' + type;
+      const get = function () {
+        const d = store(this);
+        if (d === undefined) throw new TypeErrorC('Illegal invocation');
+        return d.handlers[type] ?? null;
+      };
+      const set = function (value) {
+        const d = store(this);
+        if (d === undefined) throw new TypeErrorC('Illegal invocation');
+        const had = d.handlers[type] !== undefined;
+        d.handlers[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
+        if (!had) {
+          addListener.call(this, type, (e) => {
+            const h = d.handlers[type];
+            if (typeof h === 'function') return h.call(this, e);
+          });
+        }
+      };
+      defineProperty(get, 'name', { value: `get ${prop}`, configurable: true });
+      defineProperty(set, 'name', { value: `set ${prop}`, configurable: true });
+      defineProperty(C.prototype, prop, {
+        get,
+        set,
         enumerable: true,
         configurable: true,
       });
@@ -986,6 +1003,7 @@
       const t = arguments[0];
       if (t !== token) throw illegal('Navigation');
       super();
+      navigations.add(this);
       ownTag(this, 'Navigation');
     }
     entries() {
@@ -1033,7 +1051,7 @@
       dispatch(this, new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: null, from }));
     }
     navigate(url, options = undefined) {
-      navOf(this);
+      if (this !== navigation) return rejectedResult(new TypeErrorC('Illegal invocation'));
       if (arguments.length === 0) {
         return rejectedResult(new TypeErrorC("Failed to execute 'navigate' on 'Navigation': 1 argument required, but only 0 present."));
       }
@@ -1066,7 +1084,7 @@
       return start(replace ? 'replace' : 'push', target, options.info, state, history === 'push');
     }
     reload(options = undefined) {
-      navOf(this);
+      if (this !== navigation) return rejectedResult(new TypeErrorC('Illegal invocation'));
       options = options ?? {};
       let state;
       try {
@@ -1083,14 +1101,14 @@
       return start('reload', location.href, options.info, state);
     }
     traverseTo(key, options = undefined) {
-      navOf(this);
+      if (this !== navigation) return rejectedResult(new TypeErrorC('Illegal invocation'));
       if (arguments.length === 0) {
         return rejectedResult(new TypeErrorC("Failed to execute 'traverseTo' on 'Navigation': 1 argument required, but only 0 present."));
       }
       return traverse(String(key), (options ?? {}).info);
     }
     back(options = undefined) {
-      navOf(this);
+      if (this !== navigation) return rejectedResult(new TypeErrorC('Illegal invocation'));
       if (!native.active()) return rejectedResult(invalidState("Failed to execute 'back' on 'Navigation': The document is not fully active."));
       if (native.inUnload()) return unloading('back');
       const { index, list } = snapshot();
@@ -1098,7 +1116,7 @@
       return traverse(list[index - 1].key, (options ?? {}).info);
     }
     forward(options = undefined) {
-      navOf(this);
+      if (this !== navigation) return rejectedResult(new TypeErrorC('Illegal invocation'));
       if (!native.active()) return rejectedResult(invalidState("Failed to execute 'forward' on 'Navigation': The document is not fully active."));
       if (native.inUnload()) return unloading('forward');
       const { index, list } = snapshot();

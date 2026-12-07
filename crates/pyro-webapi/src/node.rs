@@ -1291,6 +1291,7 @@ fn define_document_unforgeables<'s>(s: &Scope<'s>, page: &PageDom, wrapper: Obje
                 let len_desc = s.object();
                 len_desc.set_prototype(s.null());
                 len_desc.set_atom("value", s.number(1.0))?;
+                len_desc.set_atom("configurable", s.boolean(true))?;
                 let _ = define.call(None, &[raw_set.value(), s.string("length"), len_desc.value()]);
             }
             let set = raw_set;

@@ -2382,8 +2382,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
         },
     );
     def.static_method("supports", 1, |s, a| {
-        a.require(1, "HTMLScriptElement.supports")?;
-        let t = dom_string(a.get(0))?;
+        let t = arg_string(&a, 0, "HTMLScriptElement.supports")?;
         Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap" | "webbundle") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
     });
 });
@@ -2781,8 +2780,7 @@ fn define_validation<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.method("checkValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, false))));
     def.method("reportValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, true))));
     def.method("setCustomValidity", 1, |s, n, a| {
-        a.require(1, "setCustomValidity")?;
-        crate::validity::set_custom(n.page(), n.id, dom_string(a.get(0))?);
+        crate::validity::set_custom(n.page(), n.id, arg_string(&a, 0, "setCustomValidity")?);
         Ok(s.undefined())
     });
 }
@@ -2901,12 +2899,12 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     );
     def.method("setSelectionRange", 2, |s, n, a| {
         a.require(2, "setSelectionRange")?;
-        if !has_selection(n) {
-            return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
-        }
         let arg0 = to_u32(a.get(0))?;
         let arg1 = to_u32(a.get(1))?;
         let direction = if a.get(2).is_undefined() { None } else { selection_direction(&dom_string(a.get(2))?) };
+        if !has_selection(n) {
+            return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
+        }
         let before = selection_state(n);
         {
             let mut dom = n.page().dom.borrow_mut();
@@ -3294,8 +3292,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
         }
     });
     def.pure_method("namedItem", 1, |s, n, a| {
-        a.require(1, "HTMLSelectElement.namedItem")?;
-        let name = dom_string(a.get(0))?;
+        let name = arg_string(&a, 0, "HTMLSelectElement.namedItem")?;
         // HTMLCollection's namedItem: the empty string names nothing.
         if name.is_empty() {
             return Ok(s.null());

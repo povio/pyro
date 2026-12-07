@@ -2461,6 +2461,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         internal_pause(&page, n.id);
         Ok(s.undefined())
     });
+    def.method("getStartDate", 0, |s, _n, _a| Ok(s.date(f64::NAN)?.value()));
     def.pure_method("canPlayType", 1, |s, _n, a| {
         a.require(1, "HTMLMediaElement.canPlayType")?;
         let ty = dom_string(a.get(0))?;
