@@ -2255,6 +2255,88 @@ fn selected_style_target(page: &PageDom, dom: &Dom, host: NodeId, start: Point, 
     selected_inline_wrapper(dom, block, first.0, first, last).map(|w| (first.0, w))
 }
 
+fn merge_across_body(
+    page: &PageDom,
+    dom: &mut Dom,
+    host: NodeId,
+    body: NodeId,
+    first: NodeId,
+    second: NodeId,
+    from: Point,
+    to: Point,
+) -> Option<Point> {
+    let from_in_body = from.0 == body || dom.contains(body, from.0).unwrap_or(false);
+    let to_in_body = to.0 == body || dom.contains(body, to.0).unwrap_or(false);
+    if from_in_body == to_in_body {
+        return None;
+    }
+    let is_placeholder = |dom: &Dom, node: NodeId| {
+        placeholder_block_in(page, dom, node)
+            || (node == body && dom.children(body).ok().is_some_and(|cs| {
+                let kids: Vec<_> = cs.collect();
+                let non_empty: Vec<_> = kids.into_iter().filter(|&k| !(is_text(dom, k) && len(dom, k) == 0)).collect();
+                non_empty.is_empty() || matches!(non_empty.as_slice(), &[br] if local(dom, br) == "br")
+            }))
+    };
+    if from_in_body {
+        if first != host {
+            return None;
+        }
+        // `<body>` precedes an outside block (e.g. `<div>`): merge the block into `<body>`.
+        if is_placeholder(dom, body) {
+            let old: Vec<NodeId> = dom.children(body).ok()?.collect();
+            for c in old {
+                let _ = dom.remove_child(body, c);
+            }
+            let kids: Vec<NodeId> = dom.children(second).ok()?.collect();
+            for k in kids {
+                dom.append_child(body, k).ok()?;
+            }
+            if let Ok(Some(p)) = dom.parent(second) {
+                let _ = dom.remove_child(p, second);
+            }
+            whitespace::after_join(page, dom, host, (body, 0));
+            return Some(deep_forward(dom, (body, 0)));
+        }
+        let kids: Vec<NodeId> = dom.children(second).ok()?.collect();
+        for k in kids {
+            dom.append_child(body, k).ok()?;
+        }
+        if let Ok(Some(p)) = dom.parent(second) {
+            let _ = dom.remove_child(p, second);
+        }
+        whitespace::after_join(page, dom, host, from);
+        return Some(if dom.is_connected(from.0).unwrap_or(false) { from } else { (body, len(dom, body)) });
+    }
+    // Outside block (`first`) precedes `<body>` or a block inside `<body>` (`dest`):
+    // prepend `first`'s contents into `dest` so `<body>` stays intact.
+    let dest = if second == host { body } else { second };
+    if first == host || dest == first || dom.contains(first, dest).unwrap_or(false) {
+        return None;
+    }
+    if is_placeholder(dom, dest) {
+        let old: Vec<NodeId> = dom.children(dest).ok()?.collect();
+        for c in old {
+            let _ = dom.remove_child(dest, c);
+        }
+    }
+    let anchor = dom.first_child(dest).ok()?;
+    let kids: Vec<NodeId> = dom.children(first).ok()?.collect();
+    for k in kids {
+        dom.insert_before(dest, k, anchor).ok()?;
+    }
+    if let Ok(Some(p)) = dom.parent(first) {
+        let _ = dom.remove_child(p, first);
+    }
+    let seam = if dom.is_connected(from.0).unwrap_or(false) {
+        from
+    } else {
+        deep_backward(dom, anchor.map_or((dest, len(dom, dest)), |a| (dest, dom.index_in_parent(a).unwrap_or(0))))
+    };
+    whitespace::after_join(page, dom, host, seam);
+    Some(seam)
+}
+
 /// Merge the blocks selected by the planner. In particular, retain any
 /// hidden sibling that was skipped when resolving the visible target.
 fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Point) -> Option<Point> {
@@ -2262,6 +2344,11 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
     let second = layout_block_of(page, dom, to.0, host);
     if first == second {
         return None;
+    }
+    if let Some(body) = dom.body(page.document()).ok().flatten().filter(|&b| b != host && dom.contains(host, b).unwrap_or(false)) {
+        if let Some(caret) = merge_across_body(page, dom, host, body, first, second, from, to) {
+            return Some(caret);
+        }
     }
     if second == host {
         let mut top = first;
@@ -2965,9 +3052,19 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     });
     let Some(caret) = point.or_else(|| paragraph_point(dom, host, caret)) else { return caret };
 
-    // Content that is text only (a `<script>` or `<style>` in the head of a designMode
-    // document) gets a linefeed, as in browsers: no element goes into it.
+    // Content that is text only (a `<title>`, `<script>`, or `<style>` in a
+    // designMode/html-editable document) gets a linefeed (two at the end of a
+    // preformatted text-only element so the final empty line is visible).
     if in_text_only_element(dom, caret.0) {
+        let at_end = if !is_text(dom, caret.0) {
+            caret.1 == len(dom, caret.0)
+        } else {
+            caret.1 == len(dom, caret.0) && dom.next_sibling(caret.0).ok().flatten().is_none()
+        };
+        if at_end && crate::edit_commands::newlines_significant_in(page, dom, caret.0) {
+            let after = insert_at(dom, caret, "\n\n");
+            return (after.0, after.1.saturating_sub(1));
+        }
         return insert_at(dom, caret, "\n");
     }
     let Ok(doc) = dom.node_document(host) else {
@@ -3383,6 +3480,80 @@ pub(crate) fn step(dom: &Dom, host: NodeId, p: Point, forward: bool) -> Point {
         }
         None => p,
     }
+}
+
+fn prev_char_in_inline(page: &PageDom, dom: &Dom, host: NodeId, (mut node, mut off): Point) -> Option<(Point, bool)> {
+    let is_cws = |c: u16| matches!(c, 0x20 | 0x09 | 0x0A | 0x0D);
+    let node_host = editing_host(dom, node);
+    loop {
+        if is_text(dom, node) && off > 0 {
+            let units: Vec<u16> = dom.char_data(node).ok()?.encode_utf16().collect();
+            let idx = (off as usize).min(units.len());
+            if idx > 0 {
+                let cws = is_cws(units[idx - 1]) && whitespace::collapses(page, dom, node);
+                return Some(((node, (idx - 1) as u32), cws));
+            }
+        }
+        let t = adjacent_text(dom, node, host, false)?;
+        if editing_host(dom, t) != node_host || block_of(dom, t, host) != block_of(dom, node, host) || br_between(dom, host, t, node) {
+            return None;
+        }
+        node = t;
+        off = len(dom, t);
+    }
+}
+
+fn next_char_in_inline(page: &PageDom, dom: &Dom, host: NodeId, (mut node, mut off): Point) -> Option<(Point, bool)> {
+    let is_cws = |c: u16| matches!(c, 0x20 | 0x09 | 0x0A | 0x0D);
+    let node_host = editing_host(dom, node);
+    loop {
+        if is_text(dom, node) {
+            let units: Vec<u16> = dom.char_data(node).ok()?.encode_utf16().collect();
+            let idx = off as usize;
+            if idx < units.len() {
+                let cws = is_cws(units[idx]) && whitespace::collapses(page, dom, node);
+                return Some(((node, (idx + 1) as u32), cws));
+            }
+        }
+        let t = adjacent_text(dom, node, host, true)?;
+        if editing_host(dom, t) != node_host || block_of(dom, t, host) != block_of(dom, node, host) || br_between(dom, host, node, t) {
+            return None;
+        }
+        node = t;
+        off = 0;
+    }
+}
+
+/// Step one rendered character, skipping zero-width collapsed whitespace across inline boundaries.
+pub(crate) fn step_rendered(page: &PageDom, dom: &Dom, host: NodeId, orig: Point, forward: bool) -> Point {
+    if !is_text(dom, orig.0) {
+        return step(dom, host, orig, forward);
+    }
+    let mut p = orig;
+    if forward {
+        while let Some((after, true)) = next_char_in_inline(page, dom, host, p) {
+            let at_line_start_or_after_ws = match prev_char_in_inline(page, dom, host, p) {
+                None => true,
+                Some((_, prev_cws)) => prev_cws,
+            };
+            if !at_line_start_or_after_ws {
+                break;
+            }
+            p = after;
+        }
+    } else {
+        while let Some((before, true)) = prev_char_in_inline(page, dom, host, p) {
+            let at_line_start_or_after_ws = match prev_char_in_inline(page, dom, host, before) {
+                None => true,
+                Some((_, prev_cws)) => prev_cws,
+            };
+            if !at_line_start_or_after_ws {
+                break;
+            }
+            p = before;
+        }
+    }
+    step(dom, host, p, forward)
 }
 
 /// Deletes [start, end) in `host` as one edit of `input_type` (word and
