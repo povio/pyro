@@ -138,6 +138,21 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
         })
     }
 
+    fn clamp_out_of_range_mix_weights() -> bool {
+        true
+    }
+
+    fn as_percentage_hint(&self) -> Option<Optional<NumericBaseType>> {
+        match *self {
+            Self::Percentage(ref p) => Some(p.hint),
+            _ => None,
+        }
+    }
+
+    fn new_percentage(value: f32, hint: Optional<NumericBaseType>) -> Option<Self> {
+        Some(Self::Percentage(CalcPercentageLeaf::new(value, hint)))
+    }
+
     fn compare(&self, other: &Self) -> Option<std::cmp::Ordering> {
         use self::ComputedLeaf::*;
         if std::mem::discriminant(self) != std::mem::discriminant(other) {

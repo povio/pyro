@@ -1365,7 +1365,7 @@ pub mod white_space {
     pub use crate::properties::generated::shorthands::white_space::*;
 
     use super::*;
-    use crate::properties::longhands::{text_wrap_mode, white_space_collapse};
+    use crate::properties::longhands::{text_wrap_mode, white_space_collapse, white_space_trim};
 
     pub fn parse_value(
         context: &ParserContext,
@@ -1373,6 +1373,7 @@ pub mod white_space {
     ) -> Result<Longhands, ParseError> {
         use text_wrap_mode::computed_value::T as Wrap;
         use white_space_collapse::computed_value::T as Collapse;
+        use white_space_trim::computed_value::T as Trim;
 
         fn parse_special_shorthands(input: &mut Parser) -> Result<Longhands, ParseError> {
             let (mode, collapse) = try_match_ident_ignore_ascii_case! { input,
@@ -1384,6 +1385,7 @@ pub mod white_space {
             Ok(expanded! {
                 text_wrap_mode: mode,
                 white_space_collapse: collapse,
+                white_space_trim: Trim::NONE,
             })
         }
 
@@ -1393,12 +1395,14 @@ pub mod white_space {
 
         let mut wrap = None;
         let mut collapse = None;
+        let mut trim = None;
         let mut parsed = 0;
 
         loop {
             parsed += 1;
             try_parse_one!(context, input, wrap, text_wrap_mode::parse);
             try_parse_one!(context, input, collapse, white_space_collapse::parse);
+            try_parse_one!(context, input, trim, white_space_trim::parse);
             parsed -= 1;
             break;
         }
@@ -1410,6 +1414,7 @@ pub mod white_space {
         Ok(expanded! {
             text_wrap_mode: unwrap_or_initial!(text_wrap_mode, wrap),
             white_space_collapse: unwrap_or_initial!(white_space_collapse, collapse),
+            white_space_trim: unwrap_or_initial!(white_space_trim, trim),
         })
     }
 
@@ -1420,19 +1425,22 @@ pub mod white_space {
         {
             use text_wrap_mode::computed_value::T as Wrap;
             use white_space_collapse::computed_value::T as Collapse;
+            use white_space_trim::computed_value::T as Trim;
 
-            match *self.text_wrap_mode {
-                Wrap::Wrap => match *self.white_space_collapse {
-                    Collapse::Collapse => return dest.write_str("normal"),
-                    Collapse::Preserve => return dest.write_str("pre-wrap"),
-                    Collapse::PreserveBreaks => return dest.write_str("pre-line"),
-                    _ => (),
-                },
-                Wrap::Nowrap => {
-                    if let Collapse::Preserve = *self.white_space_collapse {
-                        return dest.write_str("pre");
-                    }
-                },
+            if *self.white_space_trim == Trim::NONE {
+                match *self.text_wrap_mode {
+                    Wrap::Wrap => match *self.white_space_collapse {
+                        Collapse::Collapse => return dest.write_str("normal"),
+                        Collapse::Preserve => return dest.write_str("pre-wrap"),
+                        Collapse::PreserveBreaks => return dest.write_str("pre-line"),
+                        _ => (),
+                    },
+                    Wrap::Nowrap => {
+                        if let Collapse::Preserve = *self.white_space_collapse {
+                            return dest.write_str("pre");
+                        }
+                    },
+                }
             }
 
             let mut has_value = false;
@@ -1446,6 +1454,14 @@ pub mod white_space {
                     dest.write_char(' ')?;
                 }
                 self.text_wrap_mode.to_css(dest)?;
+                has_value = true;
+            }
+
+            if *self.white_space_trim != Trim::NONE {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.white_space_trim.to_css(dest)?;
             }
 
             Ok(())
@@ -1457,10 +1473,98 @@ pub mod white_space {
             // Collect keywords from our longhands.
             text_wrap_mode::SpecifiedValue::collect_completion_keywords(f);
             white_space_collapse::SpecifiedValue::collect_completion_keywords(f);
+            white_space_trim::SpecifiedValue::collect_completion_keywords(f);
 
             // Add the special values supported only by the shorthand
             // (see parse_special_shorthands() above).
             f(&["normal", "pre", "pre-wrap", "pre-line"])
+        }
+    }
+}
+
+pub mod block_step {
+    pub use crate::properties::generated::shorthands::block_step::*;
+
+    use super::*;
+    use crate::properties::longhands::{
+        block_step_align, block_step_insert, block_step_round, block_step_size,
+    };
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let mut size = None;
+        let mut insert = None;
+        let mut align = None;
+        let mut round = None;
+        let mut parsed = 0;
+
+        loop {
+            parsed += 1;
+            try_parse_one!(context, input, size, block_step_size::parse);
+            try_parse_one!(context, input, insert, block_step_insert::parse);
+            try_parse_one!(context, input, align, block_step_align::parse);
+            try_parse_one!(context, input, round, block_step_round::parse);
+            parsed -= 1;
+            break;
+        }
+
+        if parsed == 0 {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+
+        Ok(expanded! {
+            block_step_size: unwrap_or_initial!(block_step_size, size),
+            block_step_insert: unwrap_or_initial!(block_step_insert, insert),
+            block_step_align: unwrap_or_initial!(block_step_align, align),
+            block_step_round: unwrap_or_initial!(block_step_round, round),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            use block_step_align::computed_value::T as Align;
+            use block_step_insert::computed_value::T as Insert;
+            use block_step_round::computed_value::T as Round;
+
+            let size_is_default = matches!(*self.block_step_size, block_step_size::SpecifiedValue::None);
+            let insert_is_default = *self.block_step_insert == Insert::MarginBox;
+            let align_is_default = *self.block_step_align == Align::Auto;
+            let round_is_default = *self.block_step_round == Round::Up;
+            if size_is_default && insert_is_default && align_is_default && round_is_default {
+                return dest.write_str("none");
+            }
+
+            let mut has_value = false;
+            if !size_is_default {
+                self.block_step_size.to_css(dest)?;
+                has_value = true;
+            }
+            if !insert_is_default {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.block_step_insert.to_css(dest)?;
+                has_value = true;
+            }
+            if !align_is_default {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.block_step_align.to_css(dest)?;
+                has_value = true;
+            }
+            if !round_is_default {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.block_step_round.to_css(dest)?;
+            }
+            Ok(())
         }
     }
 }

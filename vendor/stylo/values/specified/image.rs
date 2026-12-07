@@ -20,8 +20,9 @@ use crate::values::generics::image::{
 };
 use crate::values::generics::image::{GradientFlags, PaintWorklet};
 use crate::values::generics::position::Position as GenericPosition;
-use crate::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
-use crate::values::specified::position::{Position, PositionComponent, Side};
+use crate::values::specified::position::{
+    HorizontalPositionKeyword, Position, PositionComponent, Side, VerticalPositionKeyword,
+};
 use crate::values::specified::url::SpecifiedUrl;
 use crate::values::specified::{
     Angle, AngleOrPercentage, Color, Length, LengthPercentage, NonNegativeLength,

@@ -385,10 +385,16 @@ impl<S: Side> ToComputedValue for PositionComponent<S> {
         match *self {
             PositionComponent::Center => ComputedLengthPercentage::new_percent(Percentage(0.5)),
             PositionComponent::Side(ref keyword, None) => {
-                let p = Percentage(if keyword.is_start_in(wm) { 0. } else { 1. });
+                let p = Percentage(if keyword.is_start_in_writing_mode(wm) {
+                    0.
+                } else {
+                    1.
+                });
                 ComputedLengthPercentage::new_percent(p)
             },
-            PositionComponent::Side(ref keyword, Some(ref length)) if !keyword.is_start_in(wm) => {
+            PositionComponent::Side(ref keyword, Some(ref length))
+                if !keyword.is_start_in_writing_mode(wm) =>
+            {
                 let length = length.to_computed_value(context);
                 // We represent `<end-side> <length>` as `calc(100% - <length>)`.
                 ComputedLengthPercentage::hundred_percent_minus(length, AllowedNumericType::All)
@@ -1618,9 +1624,9 @@ pub trait Side {
     /// Returns whether this side is the start side in default writing mode.
     fn is_start(&self) -> bool;
 
-    /// Returns whether this side is the start side in the given writing mode.
+    /// Returns whether this side resolves to the physical start side in `writing_mode`.
     #[inline]
-    fn is_start_in(&self, _wm: WritingMode) -> bool {
+    fn is_start_in_writing_mode(&self, _writing_mode: WritingMode) -> bool {
         self.is_start()
     }
 }
@@ -1661,22 +1667,21 @@ impl Side for PositionHorizontalKeyword {
     }
 
     #[inline]
-    fn is_start_in(&self, wm: WritingMode) -> bool {
+    fn is_start_in_writing_mode(&self, writing_mode: WritingMode) -> bool {
         match *self {
             Self::Left => true,
             Self::Right => false,
-            Self::XStart => {
-                if wm.is_horizontal() {
-                    wm.is_bidi_ltr()
+            Self::XStart | Self::XEnd => {
+                let start_side = if writing_mode.is_vertical() {
+                    writing_mode.block_start_physical_side()
                 } else {
-                    wm.is_vertical_lr()
-                }
-            },
-            Self::XEnd => {
-                if wm.is_horizontal() {
-                    !wm.is_bidi_ltr()
+                    writing_mode.inline_start_physical_side()
+                };
+                let x_start_is_left = start_side == PhysicalSide::Left;
+                if *self == Self::XStart {
+                    x_start_is_left
                 } else {
-                    !wm.is_vertical_lr()
+                    !x_start_is_left
                 }
             },
         }
@@ -1695,12 +1700,23 @@ impl Side for PositionVerticalKeyword {
     }
 
     #[inline]
-    fn is_start_in(&self, wm: WritingMode) -> bool {
+    fn is_start_in_writing_mode(&self, writing_mode: WritingMode) -> bool {
         match *self {
             Self::Top => true,
             Self::Bottom => false,
-            Self::YStart => wm.is_horizontal() || wm.is_inline_tb(),
-            Self::YEnd => !wm.is_horizontal() && !wm.is_inline_tb(),
+            Self::YStart | Self::YEnd => {
+                let start_side = if writing_mode.is_vertical() {
+                    writing_mode.inline_start_physical_side()
+                } else {
+                    writing_mode.block_start_physical_side()
+                };
+                let y_start_is_top = start_side == PhysicalSide::Top;
+                if *self == Self::YStart {
+                    y_start_is_top
+                } else {
+                    !y_start_is_top
+                }
+            },
         }
     }
 }

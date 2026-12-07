@@ -359,6 +359,16 @@ sub_properties = ["contain-intrinsic-width", "contain-intrinsic-height"]
 spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
 kind = "two_properties"
 
+[min-size]
+sub_properties = ["min-width", "min-height"]
+spec = "https://drafts.csswg.org/css-sizing-4/#sizing-properties"
+kind = "two_properties"
+
+[max-size]
+sub_properties = ["max-width", "max-height"]
+spec = "https://drafts.csswg.org/css-sizing-4/#sizing-properties"
+kind = "two_properties"
+
 [flex-flow]
 sub_properties = ["flex-direction", "flex-wrap"]
 spec = "https://drafts.csswg.org/css-flexbox/#flex-flow-property"
@@ -820,9 +830,13 @@ sub_properties = ["text-wrap-mode", "text-wrap-style"]
 spec = "https://www.w3.org/TR/css-text-4/#text-wrap"
 
 [white-space]
-sub_properties = ["text-wrap-mode", "white-space-collapse"]
+sub_properties = ["text-wrap-mode", "white-space-collapse", "white-space-trim"]
 spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
 derive_value_info = false
+
+[block-step]
+sub_properties = ["block-step-size", "block-step-insert", "block-step-align", "block-step-round"]
+spec = "https://drafts.csswg.org/css-rhythm/#block-step"
 
 [-webkit-text-stroke]
 sub_properties = ["-webkit-text-stroke-width", "-webkit-text-stroke-color"]

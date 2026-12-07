@@ -15,8 +15,9 @@ use crate::values::DashedIdent;
 use crate::values::computed::{self, ToComputedValue};
 use crate::values::generics::Optional;
 use crate::values::generics::calc::{
-    self as generic, CalcNodeLeaf, CalcType, GenericAnchorFunctionFallback, GenericRandomFunction,
-    MinMaxOp, ModRemOp, ProgressClampingMode, RoundingStrategy, SimplificationResult, SortKey,
+    self as generic, CalcNodeLeaf, CalcType, GenericAnchorFunctionFallback, GenericCalcMixItem,
+    GenericRandomFunction, MinMaxOp, ModRemOp, ProgressClampingMode, RoundingStrategy,
+    SimplificationResult, SortKey,
 };
 use crate::values::generics::length::GenericAnchorSizeFunction;
 use crate::values::generics::position::{
@@ -94,6 +95,9 @@ pub enum MathFunction {
     /// `sibling-index()`: https://drafts.csswg.org/css-values-5/#funcdef-sibling-index
     #[strum(serialize = "sibling-index")]
     SiblingIndex,
+    /// `calc-mix()`: https://drafts.csswg.org/css-values-5/#calc-mix
+    #[strum(serialize = "calc-mix")]
+    CalcMix,
 }
 
 impl MathFunction {
@@ -501,6 +505,17 @@ impl generic::CalcNodeLeaf for Leaf {
             CalcType::Resolution => Self::Resolution(NoCalcResolution::from_dppx(value)),
             CalcType::Percentage => Self::Percentage(CalcPercentageLeaf::new(value, percent_hint)),
         })
+    }
+
+    fn as_percentage_hint(&self) -> Option<Optional<NumericBaseType>> {
+        match *self {
+            Self::Percentage(ref p) => Some(p.hint),
+            _ => None,
+        }
+    }
+
+    fn new_percentage(value: f32, hint: Optional<NumericBaseType>) -> Option<Self> {
+        Some(Self::Percentage(CalcPercentageLeaf::new(value, hint)))
     }
 
     fn compare(&self, other: &Self) -> Option<cmp::Ordering> {
@@ -1311,6 +1326,38 @@ impl CalcNode {
                         MathFunction::SiblingIndex => TreeCountingFunction::SiblingIndex,
                         _ => unsafe { debug_unreachable!("We just checked!") },
                     })))
+                },
+                MathFunction::CalcMix => {
+                    use crate::values::specified::Percentage;
+                    let items = input.parse_comma_separated(|input| {
+                        let value = Self::parse_argument(context, input, flags)?;
+                        let (weight, weight_is_calc) = if let Ok(p) =
+                            input.try_parse(|i| Percentage::parse_zero_to_a_hundred(context, i))
+                        {
+                            let (node, is_calc) = p.into_calc_node_and_is_calc();
+                            (Optional::Some(Box::new(node)), is_calc)
+                        } else {
+                            (Optional::None, false)
+                        };
+                        Ok(GenericCalcMixItem {
+                            value: Box::new(value),
+                            weight,
+                            weight_is_calc,
+                        })
+                    })?;
+                    let err = || ParseError::custom(StyleParseErrorKind::UnspecifiedError);
+                    let mut ty = items
+                        .first()
+                        .ok_or_else(err)?
+                        .value
+                        .numeric_type()
+                        .map_err(|()| err())?;
+                    for item in items.iter().skip(1) {
+                        let item_ty = item.value.numeric_type().map_err(|()| err())?;
+                        ty = NumericType::add_two_types(&ty, &item_ty).map_err(|()| err())?;
+                    }
+                    let _ = ty.as_calc_type().map_err(|()| err())?;
+                    Ok(Self::CalcMix(items.into()))
                 },
             }
         })
