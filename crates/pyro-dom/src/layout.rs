@@ -7961,6 +7961,32 @@ impl Layout {
         self.style.css_content_in(dom, el, Some(pseudo), chrome).unwrap_or_default()
     }
 
+    /// Whether `el` is an HTML replaced element or form control that generates no box for
+    /// pseudo-elements (`pseudo == true`) or for child elements (`pseudo == false`).
+    /// `<input type="checkbox|radio">` with `appearance: none` is non-replaced (WPT `pseudo-replaced-elements`).
+    fn is_replaced_or_control_element(&self, dom: &Dom, el: NodeId, pseudo: bool) -> bool {
+        let Ok(e) = dom.element(el) else { return false };
+        if !e.is_html() {
+            return false;
+        }
+        match &*e.name.local {
+            "input" => {
+                let checkbox_or_radio = matches!(
+                    dom.input_type_idx(el.index()),
+                    crate::forms::InputType::Checkbox | crate::forms::InputType::Radio
+                );
+                !(checkbox_or_radio
+                    && self.style.stylo_style(dom, el).is_some_and(|s| {
+                        matches!(s.get_box().get_appearance(), style::computed_values::appearance::T::None)
+                    }))
+            }
+            "textarea" | "video" | "audio" | "img" | "embed" | "iframe" | "progress" | "meter" | "br" | "hr"
+            | "wbr" => true,
+            "select" | "button" | "canvas" | "object" => pseudo,
+            _ => false,
+        }
+    }
+
     /// `getComputedStyle(el, pseudo).getPropertyValue(name)`: the computed
     /// value in the pseudo-element's style (Stylo's, from the layout
     /// engine). A `::before` / `::after` no rule generates reads `content:
@@ -8057,32 +8083,38 @@ impl Layout {
         // `auto`-sized `display: inline-block` pseudo-element; WPT css-conditional
         // `container-queries/counters-flex-circular` reads it). One that generates no box, or an
         // inline one, keeps its computed value, where the engine reports no used size.
+        let is_marker = *pseudo == style::selector_parser::PseudoElement::Marker;
         if matches!(&*name, "width" | "height") && !value.ends_with("px") && !self.style.style_overridden() && {
             use style::values::specified::box_::{DisplayInside, DisplayOutside};
             let display = style.get_box().display;
-            // (A box of its own: not `display: none` or `contents`, nor a plain inline; and on an element
-            // whose pseudo-elements the engine makes no box for, a replaced element or form control:
-            // WPT css-pseudo `pseudo-replaced-elements`, cssom `getComputedStyle-pseudo`.)
+            // (A box of its own: not `display: none` or `contents`, nor a plain inline unless an
+            // outside `::marker`; and not on an element whose pseudo-elements the engine makes no
+            // box for, a replaced element or form control: WPT css-pseudo `pseudo-replaced-elements`,
+            // `marker-computed-size`, cssom `getComputedStyle-pseudo`.)
             !display.is_none()
                 && !display.is_contents()
-                && !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow)
-                && dom.element(el).is_ok_and(|e| {
-                    e.is_html()
-                        && !matches!(
-                            &*e.name.local,
-                            "input" | "textarea" | "select" | "button" | "video" | "audio" | "canvas" | "img" | "object" | "embed"
-                                | "iframe" | "progress" | "meter" | "br" | "hr" | "wbr"
-                        )
-                })
+                && (is_marker || !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow))
+                && dom.element(el).is_ok_and(|e| e.is_html())
+                && !self.is_replaced_or_control_element(dom, el, true)
         } {
-            let key = match pseudo {
-                style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
-                style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
-                _ => None,
-            };
-            let used = key.zip(self.synced_geometry_source(dom)).and_then(|(key, source)| source.resolved_style_value(key, &name));
-            if let Some(used) = used.filter(|used| used.ends_with("px")) {
-                return used;
+            if is_marker {
+                if let Some(used) = self
+                    .synced_geometry_source(dom)
+                    .and_then(|source| source.marker_used_size(crate::snapshot::render_key(el), &name))
+                    .filter(|used| used.ends_with("px"))
+                {
+                    return used;
+                }
+            } else {
+                let key = match pseudo {
+                    style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
+                    style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
+                    _ => None,
+                };
+                let used = key.zip(self.synced_geometry_source(dom)).and_then(|(key, source)| source.resolved_style_value(key, &name));
+                if let Some(used) = used.filter(|used| used.ends_with("px")) {
+                    return used;
+                }
             }
         }
         // A view-transition pseudo-element whose size is `auto` (`::view-transition` fills the
@@ -8347,11 +8379,15 @@ impl Layout {
             if self.computed(dom, el).display_contents {
                 return declared.unwrap_or_else(|| "auto".into());
             }
-            // Descendants of an element replaced via CSS `content: <image>` generate no box (css-content-3).
+            // Descendants of a replaced element (via CSS `content: <image>` or HTML replaced/void
+            // controls/media) generate no box (css-content-3, css-pseudo `pseudo-replaced-elements`).
             {
                 use style::values::generics::counters::{Content, ContentItem};
                 let mut cur = dom.parent_element(el).ok().flatten();
                 while let Some(anc) = cur {
+                    if self.is_replaced_or_control_element(dom, anc, false) {
+                        return declared.unwrap_or_else(|| "auto".into());
+                    }
                     if let Some(anc_style) = self.style.stylo_style(dom, anc) {
                         if matches!(
                             &anc_style.get_counters().content,
@@ -8626,7 +8662,14 @@ impl Layout {
                     unrendered = self.style.has_display_none(dom, dom.id_of(a));
                     ancestor = crate::style::flat_tree_parent_element(dom, a);
                 }
-                (!item || out_of_flow || unrendered).then(|| "0px".into())
+                let has_aspect_ratio = self.style.stylo_style(dom, el).is_some_and(|s| {
+                    !matches!(
+                        s.get_position().aspect_ratio.ratio,
+                        style::values::generics::position::PreferredRatio::None
+                    )
+                });
+                let preserves_auto = !unrendered && ((item && !out_of_flow) || has_aspect_ratio);
+                (!preserves_auto).then(|| "0px".into())
             }
             "top" | "bottom" | "left" | "right" if value == "auto" || value.contains('%') || value.contains("anchor(") || value.contains("anchor-size(") || self.has_position_try_fallbacks(dom, el) => {
                 self.resolved_inset(dom, el, name, value, position()).or_else(|| clamp_layout_units(value))

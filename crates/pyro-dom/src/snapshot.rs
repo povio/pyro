@@ -257,6 +257,24 @@ pub fn render_key(id: NodeId) -> u64 {
     ((id.generation() as u64) << 32) | id.index() as u64
 }
 
+/// Whether an HTML element's own DOM children are omitted from the render tree (`render_walk_from`, `render_delta`).
+fn is_childless_html(local: &str) -> bool {
+    matches!(local, "noscript" | "template" | "video" | "audio" | "geolocation" | "install" | "usermedia" | "camera" | "microphone")
+}
+
+impl Dom {
+    /// Whether a void HTML element omits script-added children from the render tree.
+    /// `<input type="checkbox|radio">` keeps children so `appearance: none` can generate boxes.
+    fn is_omitted_void_html(&self, n: u32, local: &str) -> bool {
+        matches!(local, "img" | "br" | "wbr" | "embed")
+            || (local == "input"
+                && !matches!(
+                    self.input_type_idx(n),
+                    crate::forms::InputType::Checkbox | crate::forms::InputType::Radio
+                ))
+    }
+}
+
 /// pyro: the render key of `id`'s `::before` (`pseudo` 1) or `::after` (2) box: the element's
 /// with the pseudo-element in its two top bits (which generations never reach).
 pub fn pseudo_render_key(id: NodeId, pseudo: u8) -> u64 {
@@ -773,7 +791,7 @@ impl Dom {
                     // structural selectors; the UA sheet gives them `display: none`.
                     // pyro: a permission element draws its own label, not its children
                     // (WPT html/semantics/permission-element).
-                    let childless = html && matches!(local, "noscript" | "template" | "geolocation" | "install" | "usermedia" | "camera" | "microphone");
+                    let childless = html && is_childless_html(local);
                     // pyro: a script element is in the tree, without its text: it counts for
                     // sibling and structural selectors, and `script { display: block }` boxes
                     // render (WPT CSS2 `content-072`, `-090`, `-138`).
@@ -1067,7 +1085,7 @@ impl Dom {
                         && is_void(local)
                         && (!sink.preserves_void_children()
                             || self.n(n).first_child == NIL
-                            || matches!(local, "img" | "input" | "br" | "wbr" | "embed"));
+                            || self.is_omitted_void_html(n, local));
                     sink.open(render_key(id), &tag, &e.name, &attrs, mark == Some(n), void);
                     if single {
                         return;
@@ -1250,7 +1268,7 @@ impl Dom {
                 }
                 if let NodeKind::Element(e) = &self.n(i).kind {
                     let local: &str = &e.name.local;
-                    if e.is_html() && matches!(local, "script" | "noscript" | "template" | "iframe" | "frame" | "geolocation" | "install" | "usermedia" | "camera" | "microphone") {
+                    if e.is_html() && (is_childless_html(local) || self.is_omitted_void_html(i, local) || matches!(local, "script" | "iframe" | "frame")) {
                         return Ok(false);
                     }
                     if e.is_html() && matches!(local, "style" | "textarea" | "link" | "slot") {
@@ -1373,10 +1391,10 @@ impl Dom {
             let is_frame = matches!(&self.n(i).kind, NodeKind::Element(e)
                 if e.is_html() && (matches!(&*e.name.local, "iframe" | "frame")
                     || (matches!(&*e.name.local, "object" | "embed") && self.frame_documents.contains_key(&i))));
-            // A script's, noscript's or template's own attributes (`dir`, `class`): the element,
-            // which is rendered though its content is not.
+            // A script's, noscript's, template's or childless replaced/void element's own attributes
+            // (`dir`, `class`): the element, which is rendered though its content is not.
             let is_childless = matches!(&self.n(i).kind, NodeKind::Element(e)
-                if (e.is_html() && matches!(&*e.name.local, "script" | "noscript" | "template" | "geolocation" | "install" | "usermedia" | "camera" | "microphone"))
+                if (e.is_html() && (is_childless_html(&e.name.local) || self.is_omitted_void_html(i, &e.name.local) || &*e.name.local == "script"))
                     || (e.name.ns == ns!(svg) && &*e.name.local == "script"));
             let own_attributes = is_style || is_frame || is_childless || textarea_attributes.get(&i) == Some(&true);
             let place =

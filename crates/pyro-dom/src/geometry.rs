@@ -1383,6 +1383,11 @@ pub trait GeometrySource {
     ) -> Option<String> {
         None
     }
+    /// The used `width` / `height` of an outside `::marker` pseudo-element of the list item keyed
+    /// `key` (`None`: no list-item marker box, so the computed value answers).
+    fn marker_used_size(&self, _key: u64, _property: &str) -> Option<String> {
+        None
+    }
 }
 
 /// An element's boxes (document coordinates; viewport ones inside a fixed
