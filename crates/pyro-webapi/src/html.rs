@@ -760,7 +760,6 @@ pub enum ElClass {
     Directory,
     Param,
     Track,
-    SelectedContent,
     Geolocation,
     Install,
     UserMedia,
@@ -997,7 +996,6 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "dir" => Directory,
         "param" => Param,
         "track" => Track,
-        "selectedcontent" => SelectedContent,
         // Permission elements (WICG PEPC, tentative).
         "geolocation" => Geolocation,
         "install" => Install,
@@ -1087,7 +1085,6 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         Directory => s.wrap::<HtmlDirectoryElement>(d, k),
         Param => s.wrap::<HtmlParamElement>(d, k),
         Track => s.wrap::<HtmlTrackElement>(d, k),
-        SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
         Geolocation => s.wrap::<HtmlGeolocationElement>(d, k),
         Install => s.wrap::<HtmlInstallElement>(d, k),
         UserMedia => s.wrap::<HtmlUserMediaElement>(d, k),
@@ -1315,7 +1312,6 @@ pub fn interface_name(class: ElClass) -> &'static str {
         Directory => HtmlDirectoryElement::NAME,
         Param => HtmlParamElement::NAME,
         Track => HtmlTrackElement::NAME,
-        SelectedContent => HtmlSelectedContentElement::NAME,
         Geolocation => HtmlGeolocationElement::NAME,
         Install => HtmlInstallElement::NAME,
         UserMedia => HtmlUserMediaElement::NAME,
@@ -1484,7 +1480,6 @@ pub(crate) fn wrap_new_html_element<'s>(
         Directory => crate::node::wrap_new_node::<HtmlDirectoryElement>(s, page, el, new_target),
         Param => crate::node::wrap_new_node::<HtmlParamElement>(s, page, el, new_target),
         Track => crate::node::wrap_new_node::<HtmlTrackElement>(s, page, el, new_target),
-        SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
         Geolocation => crate::node::wrap_new_node::<HtmlGeolocationElement>(s, page, el, new_target),
         Install => crate::node::wrap_new_node::<HtmlInstallElement>(s, page, el, new_target),
         UserMedia => crate::node::wrap_new_node::<HtmlUserMediaElement>(s, page, el, new_target),
@@ -4523,7 +4518,6 @@ simple_class!(HtmlTrackElement, "HTMLTrackElement", HtmlElement, |def| {
     reflect_str!(def, "label", "label");
     reflect_bool!(def, "default", "default");
 });
-simple_class!(HtmlSelectedContentElement, "HTMLSelectedContentElement", HtmlElement, |_def| {});
 
 // Permission elements (WICG "Page Embedded Permission Control", tentative): `<geolocation>`,
 // `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt: a
@@ -6843,7 +6837,6 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlDirectoryElement>();
     engine.register::<HtmlParamElement>();
     engine.register::<HtmlTrackElement>();
-    engine.register::<HtmlSelectedContentElement>();
     engine.register::<HtmlGeolocationElement>();
     engine.register::<HtmlInstallElement>();
     engine.register::<HtmlUserMediaElement>();
