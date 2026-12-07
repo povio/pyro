@@ -1181,31 +1181,7 @@ pub(crate) const SPEC_STRIDE: usize = 3;
 pub(crate) fn is_eager_dom_interface(name: &str) -> bool {
     matches!(
         name,
-        "EventTarget"
-            | "Node"
-            | "CharacterData"
-            | "Text"
-            | "Comment"
-            | "Document"
-            | "DocumentFragment"
-            | "ShadowRoot"
-            | "Element"
-            | "HTMLElement"
-            | "SVGElement"
-            | "HTMLInputElement"
-            | "HTMLButtonElement"
-            | "HTMLSelectElement"
-            | "HTMLTextAreaElement"
-            | "HTMLLabelElement"
-            | "HTMLFormElement"
-            | "HTMLOptionElement"
-            | "HTMLSlotElement"
-            | "HTMLStyleElement"
-            | "HTMLScriptElement"
-            | "HTMLAnchorElement"
-            | "HTMLIFrameElement"
-            | "DOMRectReadOnly"
-            | "DOMRect"
+        "EventTarget" | "Node" | "Document" | "Element" | "HTMLElement" | "Text"
     )
 }
 
@@ -1249,6 +1225,10 @@ impl ClassRegistry {
 
     pub fn id_of_type(&self, class: TypeId) -> Option<ClassId> {
         self.by_type.get(&class).copied()
+    }
+
+    pub fn id_of_name(&self, name: &str) -> Option<ClassId> {
+        self.classes.iter().position(|c| c.name == name).map(|i| i as ClassId)
     }
 
     pub fn release_all(&mut self) {

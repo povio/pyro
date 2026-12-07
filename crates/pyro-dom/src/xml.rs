@@ -1017,12 +1017,17 @@ impl Load {
                 None => (document, document),
             };
             let (is_element, script) = match &node.kind {
-                NodeKind::Element(e) => (
-                    true,
-                    owner == document
-                        && (e.is_html() || &*e.name.ns == "http://www.w3.org/2000/svg")
-                        && &*e.name.local == "script",
-                ),
+                NodeKind::Element(e) => {
+                    if e.attrs.iter().any(|a| a.name.ns == markup5ever::ns!() && matches!(&*a.name.local, "elementtiming" | "containertiming")) {
+                        dom.timing_attr_seen = true;
+                    }
+                    (
+                        true,
+                        owner == document
+                            && (e.is_html() || &*e.name.ns == "http://www.w3.org/2000/svg")
+                            && &*e.name.local == "script",
+                    )
+                }
                 _ => (false, false),
             };
             let mut kind = node.kind;
@@ -1137,6 +1142,8 @@ fn new_document(dom: &mut Dom, url: &str, content_type: &str) -> NodeId {
 /// its template contents, a fragment in the inert document (HTML "parsing
 /// XHTML documents"); templates in other namespaces keep their children.
 fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
+    let mut track_iframe = false;
+    let mut track_resource = false;
     let is_template = match &kind {
         NodeKind::Element(e) if e.is_html() => {
             // `<base>` elements make `document_base_url` look for one.
@@ -1155,12 +1162,20 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
             }
             match &*e.name.local {
                 "select" => dom.select_seen = true,
-                "iframe" | "frame" | "object" | "embed" => dom.iframe_seen = true,
+                "iframe" | "frame" | "object" | "embed" => {
+                    dom.iframe_seen = true;
+                    track_iframe = true;
+                }
                 "script" => {
                     dom.iframe_seen = true;
                     dom.removal_resource_seen = true;
+                    track_iframe = true;
+                    track_resource = true;
                 }
-                "style" | "link" => dom.removal_resource_seen = true,
+                "style" | "link" => {
+                    dom.removal_resource_seen = true;
+                    track_resource = true;
+                }
                 _ => {}
             }
             &*e.name.local == "template"
@@ -1174,8 +1189,13 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
                     "script" => {
                         dom.iframe_seen = true;
                         dom.removal_resource_seen = true;
+                        track_iframe = true;
+                        track_resource = true;
                     }
-                    "style" => dom.removal_resource_seen = true,
+                    "style" => {
+                        dom.removal_resource_seen = true;
+                        track_resource = true;
+                    }
                     _ => {}
                 }
             }
@@ -1184,12 +1204,14 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
         NodeKind::ProcessingInstruction(pi) => {
             if &*pi.target == "xml-stylesheet" {
                 dom.removal_resource_seen = true;
+                track_resource = true;
             }
             false
         }
         _ => false,
     };
     let id = dom.alloc_raw(kind, owner);
+    dom.track_removal_node(id, track_iframe, track_resource);
     if !is_template {
         return (id, id);
     }

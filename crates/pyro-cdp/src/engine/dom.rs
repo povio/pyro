@@ -590,12 +590,16 @@ impl EngineHost {
                         return Err(CdpError::server("Node does not have a layout object"));
                     }
                     let layout = page.layout();
-                    let rect = layout
-                        .client_rect(&dom, node)
-                        .ok_or_else(|| CdpError::server("Node does not have a layout object"))?;
                     let quads = matches!(action, "getBoxModel" | "getContentQuads")
                         .then(|| layout.box_quads(&dom, node))
                         .flatten();
+                    let rect = if quads.is_some() {
+                        pyro_dom::layout::Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+                    } else {
+                        layout
+                            .client_rect(&dom, node)
+                            .ok_or_else(|| CdpError::server("Node does not have a layout object"))?
+                    };
                     (rect, quads)
                 };
                 // Quantize local layout geometry before projecting it through

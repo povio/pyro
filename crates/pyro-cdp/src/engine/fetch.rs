@@ -347,6 +347,9 @@ impl EngineHost {
     }
 
     pub(super) fn flush_fetch(&mut self) {
+        if !self.contexts.values().any(|c| c.fetch.is_some()) {
+            return;
+        }
         let queues: Vec<_> = self.contexts.iter().filter_map(|(key, c)| c.fetch.clone().map(|q| (*key, q))).collect();
         for (context, queue) in queues {
             for _ in 0..256 {

@@ -828,6 +828,8 @@ impl<A: DomAccess> Sink<A> {
         d.base_seen |= name.local == local_name!("base");
         let is_details = name.local == local_name!("details") && name.ns == markup5ever::ns!(html);
         let is_style = name.local == local_name!("style") && name.ns == markup5ever::ns!(html);
+        let mut track_iframe = false;
+        let mut track_resource = false;
         match name.local {
             local_name!("audio") | local_name!("video") | local_name!("track") => d.media_seen = true,
             local_name!("canvas") => {
@@ -841,13 +843,17 @@ impl<A: DomAccess> Sink<A> {
             local_name!("input") => d.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 d.iframe_seen = true;
+                track_iframe = true;
             }
             local_name!("script") => {
                 d.iframe_seen = true;
                 d.removal_resource_seen = true;
+                track_iframe = true;
+                track_resource = true;
             }
             local_name!("style") | local_name!("link") => {
                 d.removal_resource_seen = true;
+                track_resource = true;
             }
             local_name!("animate") if name.ns == markup5ever::ns!(svg) => d.smil_seen = true,
             _ if name.ns == markup5ever::ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => d.smil_seen = true,
@@ -873,6 +879,9 @@ impl<A: DomAccess> Sink<A> {
                 .map(|a| html5ever::LocalName::from(&*a.value));
         }
         el.set_parser_needs_registry(true);
+        if attrs.iter().any(|a| a.name.ns == ns!() && matches!(&*a.name.local, "elementtiming" | "containertiming")) {
+            d.timing_attr_seen = true;
+        }
         el.set_attrs(
             attrs.into_iter().map(|a| crate::node::Attr { name: a.name, value: (&*a.value).into() }).collect(),
         );
@@ -894,6 +903,7 @@ impl<A: DomAccess> Sink<A> {
             el.flags |= crate::node::element_flags::STYLE_PARSING;
         }
         let i = d.alloc_raw(NodeKind::Element(Box::new(el)), owner);
+        d.track_removal_node(i, track_iframe, track_resource);
         if template {
             let inert = d.inert_doc_for_pub(owner);
             let frag = d.alloc_raw(NodeKind::Fragment(FragmentData::new(i, None, 0)), inert);

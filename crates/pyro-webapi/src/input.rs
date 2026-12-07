@@ -38,6 +38,13 @@ pub fn queue_simple(page: &Rc<PageDom>, node: NodeId, ty: &'static str, bubbles:
     }));
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum InputEventOutcome {
+    Unheard,
+    Allowed,
+    Canceled,
+}
+
 fn fire_input_event(
     page: &Rc<PageDom>,
     node: NodeId,
@@ -46,9 +53,20 @@ fn fire_input_event(
     data: Option<&str>,
     cancelable: bool,
 ) -> bool {
-    let Some(key) = key_of(page, node) else { return true };
+    fire_input_event_outcome(page, node, ty, input_type, data, cancelable) != InputEventOutcome::Canceled
+}
+
+fn fire_input_event_outcome(
+    page: &Rc<PageDom>,
+    node: NodeId,
+    ty: &str,
+    input_type: &str,
+    data: Option<&str>,
+    cancelable: bool,
+) -> InputEventOutcome {
+    let Some(key) = key_of(page, node) else { return InputEventOutcome::Unheard };
     if crate::target::unheard_input(page, ty, key, cancelable, None) {
-        return true;
+        return InputEventOutcome::Unheard;
     }
     let ev = EventCore::trusted(page, EventInterface::InputEvent, ty, true, cancelable);
     {
@@ -56,20 +74,32 @@ fn fire_input_event(
         f.input_type = input_type.to_owned();
         f.data = data.map(str::to_owned);
     }
-    fire(page, key, &ev)
+    if fire(page, key, &ev) {
+        InputEventOutcome::Allowed
+    } else {
+        InputEventOutcome::Canceled
+    }
 }
 
 pub(crate) fn fire_text_input(page: &Rc<PageDom>, node: NodeId, text: &str) -> bool {
-    let Some(key) = key_of(page, node) else { return true };
+    fire_text_input_outcome(page, node, text) != InputEventOutcome::Canceled
+}
+
+fn fire_text_input_outcome(page: &Rc<PageDom>, node: NodeId, text: &str) -> InputEventOutcome {
+    let Some(key) = key_of(page, node) else { return InputEventOutcome::Unheard };
     if crate::target::unheard_input(page, "textInput", key, true, None) {
-        return true;
+        return InputEventOutcome::Unheard;
     }
     let ev = EventCore::trusted(page, EventInterface::TextEvent, "textInput", true, true);
     {
         let mut f = ev.fields.borrow_mut();
         f.data = Some(text.to_owned());
     }
-    fire(page, key, &ev)
+    if fire(page, key, &ev) {
+        InputEventOutcome::Allowed
+    } else {
+        InputEventOutcome::Canceled
+    }
 }
 
 fn fire_focus_event(page: &Rc<PageDom>, node: NodeId, ty: &str, bubbles: bool, related: Option<NodeId>) {
@@ -339,11 +369,14 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     }
     adopt_transition(page, token);
     let doc = page.document();
-    if !live_element(page, doc, el) || !can_focus(page, el) {
+    if !live_element(page, doc, el) {
         return;
     }
     let prev = page.dom.borrow().focused(doc).ok().flatten();
     if prev == Some(el) {
+        return;
+    }
+    if !can_focus(page, el) {
         return;
     }
     // Focus entering or leaving a child document reports no relatedTarget.
@@ -432,9 +465,24 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
 
 /// Sets the element being activated (`:active`); restyles only when a sheet
 /// depends on `:active` (none does unless the page's own CSS uses it).
+fn has_select_ancestor(dom: &pyro_dom::Dom, mut el: Option<NodeId>) -> bool {
+    while let Some(c) = el {
+        if dom.element(c).is_ok_and(|e| e.is_html() && &*e.name.local == "select") {
+            return true;
+        }
+        el = dom.parent_element(c).ok().flatten();
+    }
+    false
+}
+
 fn set_active(page: &PageDom, doc: NodeId, el: Option<NodeId>) {
-    let restyle = page.layout.try_borrow().map_or(true, |l| l.style().active_styled());
-    let _ = page.dom.borrow_mut().set_activated(doc, el, restyle);
+    let mut restyle = page.layout.try_borrow().map_or(true, |l| l.style().active_styled());
+    let mut dom = page.dom.borrow_mut();
+    if !restyle {
+        let prev = dom.activated(doc);
+        restyle = has_select_ancestor(&dom, prev) || has_select_ancestor(&dom, el);
+    }
+    let _ = dom.set_activated(doc, el, restyle);
 }
 
 fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>, token: &FocusTransition) {
@@ -2094,8 +2142,13 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 // it on the matching keyup (Blink KeyboardClickableInputTypeView).
                 page.space_target.set(Some(target));
                 // Only the control itself is `:active`, not its ancestors (a press makes the chain).
-                let restyle = page.layout.try_borrow().map_or(true, |l| l.style().active_styled());
-                let _ = page.dom.borrow_mut().set_activated_alone(doc, Some(target), restyle);
+                let mut restyle = page.layout.try_borrow().map_or(true, |l| l.style().active_styled());
+                let mut dom = page.dom.borrow_mut();
+                if !restyle {
+                    let prev = dom.activated(doc);
+                    restyle = has_select_ancestor(&dom, prev) || has_select_ancestor(&dom, Some(target));
+                }
+                let _ = dom.set_activated_alone(doc, Some(target), restyle);
             }
             // A focusgroup's arrow, Home and End keys move focus before the editing commands the
             // key carries (`moveRight`, ...) are run: those only act in editable content, which
@@ -2391,12 +2444,8 @@ fn scroll_marker_key_action(page: &Rc<PageDom>, target: NodeId, key: &str) -> bo
 /// Overflow 5 § 2.2, § 3.2; WPT css-overflow `scroll-marker-activation-retains-focus`,
 /// `scroll-button-focus-active-element`). Whether the press took the focus, which it then does
 /// not take elsewhere.
-fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId) -> bool {
+fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId, marker: Option<(NodeId, bool)>) -> bool {
     let doc = page.document();
-    let marker = {
-        let dom = page.dom.borrow();
-        page.layout().scroll_marker_group_at(&dom, (m.x, m.y))
-    };
     if let Some((owner, true)) = marker {
         page.pointer_modality.set(true);
         page.sequential_start.set(None);
@@ -2760,6 +2809,9 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
 fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
     let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
+        if !dom.has_select_elements() {
+            return;
+        }
         let mut cur = Some(target);
         let mut option = None;
         while let Some(n) = cur {
@@ -3722,19 +3774,23 @@ fn insert_text_at(page: &Rc<PageDom>, el: NodeId, text: &str) {
     let input_type = if text == "\n" { "insertLineBreak" } else { "insertText" };
     let data = (text != "\n").then_some(text);
     let doc = page.document();
-    if !fire_input_event(page, el, "beforeinput", input_type, data, true)
-        || page.document() != doc
-        || !accepts_keyboard(page)
-        || !live_rendered_element(page, doc, el)
-    {
-        return;
+    match fire_input_event_outcome(page, el, "beforeinput", input_type, data, true) {
+        InputEventOutcome::Canceled => return,
+        InputEventOutcome::Allowed
+            if page.document() != doc || !accepts_keyboard(page) || !live_rendered_element(page, doc, el) =>
+        {
+            return;
+        }
+        InputEventOutcome::Unheard | InputEventOutcome::Allowed => {}
     }
-    if !fire_text_input(page, el, text)
-        || page.document() != doc
-        || !accepts_keyboard(page)
-        || !live_rendered_element(page, doc, el)
-    {
-        return;
+    match fire_text_input_outcome(page, el, text) {
+        InputEventOutcome::Canceled => return,
+        InputEventOutcome::Allowed
+            if page.document() != doc || !accepts_keyboard(page) || !live_rendered_element(page, doc, el) =>
+        {
+            return;
+        }
+        InputEventOutcome::Unheard | InputEventOutcome::Allowed => {}
     }
     crate::edit_commands::record_control_edit(page, el, input_type);
     let changed = page.dom.borrow_mut().insert_text(el, text).unwrap_or(false);
@@ -4134,6 +4190,41 @@ pub(crate) fn mouse_event(
 /// it was canceled. An event nobody listens for (`crate::target::unheard`)
 /// is not made: its dispatch would run nothing, and the default actions
 /// around it are the caller's either way.
+fn fire_mouse_outcome(
+    page: &Rc<PageDom>,
+    target: TargetKey,
+    iface: EventInterface,
+    ty: &str,
+    m: &MouseInput,
+    cancelable: bool,
+    hit: Option<pyro_dom::geometry::GeneratedHit>,
+) -> InputEventOutcome {
+    if crate::target::unheard_input(page, ty, target, cancelable, None) {
+        return InputEventOutcome::Unheard;
+    }
+    // A trusted mousedown, mouseup or dblclick is not dispatched at a disabled form control; at a
+    // child of one it stops below the control.
+    let mut stop = None;
+    if iface == EventInterface::MouseEvent && matches!(ty, "mousedown" | "mouseup" | "dblclick") {
+        let node = page.dom.borrow().key_node(target);
+        if let Some(node) = node {
+            if let Some(control) = disabled_control_of(page, node) {
+                if control == node {
+                    return InputEventOutcome::Allowed;
+                }
+                stop = key_of(page, control);
+            }
+        }
+    }
+    let ev = mouse_event(page, iface, ty, m, cancelable);
+    ev.fields.borrow_mut().pseudo_hit = hit.map(|hit| (target, hit));
+    if crate::target::fire_with(page, target, stop, &ev, &mut |_| {}) {
+        InputEventOutcome::Allowed
+    } else {
+        InputEventOutcome::Canceled
+    }
+}
+
 fn fire_mouse(
     page: &Rc<PageDom>,
     target: TargetKey,
@@ -4143,24 +4234,7 @@ fn fire_mouse(
     cancelable: bool,
     hit: Option<pyro_dom::geometry::GeneratedHit>,
 ) -> bool {
-    if crate::target::unheard_input(page, ty, target, cancelable, None) { return true; }
-    // A trusted mousedown, mouseup or dblclick is not dispatched at a disabled form control; at a
-    // child of one it stops below the control.
-    let mut stop = None;
-    if iface == EventInterface::MouseEvent && matches!(ty, "mousedown" | "mouseup" | "dblclick") {
-        let node = page.dom.borrow().key_node(target);
-        if let Some(node) = node {
-            if let Some(control) = disabled_control_of(page, node) {
-                if control == node {
-                    return true;
-                }
-                stop = key_of(page, control);
-            }
-        }
-    }
-    let ev = mouse_event(page, iface, ty, m, cancelable);
-    ev.fields.borrow_mut().pseudo_hit = hit.map(|hit| (target, hit));
-    crate::target::fire_with(page, target, stop, &ev, &mut |_| {})
+    fire_mouse_outcome(page, target, iface, ty, m, cancelable, hit) != InputEventOutcome::Canceled
 }
 
 /// The trusted `pointermove` of a mouse. `button` is `None` for a plain move (`button` -1) and
@@ -4989,22 +5063,32 @@ fn dispatch_mouse_inner(
             // `active-observable`: right and middle presses too).
             set_active(page, page.document(), Some(target));
             note_link_pointer_down(page, target);
+            let mut press_js_ran = chorded;
             let pd = if chorded {
                 fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo);
                 // A pointermove cannot suppress the compatibility mouse events; a canceled
                 // pointerdown of the first button keeps suppressing them for the whole chord.
                 !page.compat_mouse_suppressed.get()
+            } else if touch.is_some() {
+                true
             } else {
-                touch.is_some() || fire_mouse(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo)
+                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo);
+                press_js_ran |= out != InputEventOutcome::Unheard;
+                out != InputEventOutcome::Canceled
             };
             // A press whose target a `pointerdown` listener removed is not part of a light dismiss
             // (Chromium records the popover under the press after the event, and the node is gone).
-            if touch.is_none() && !chorded && !page.dom.borrow().is_connected(target).unwrap_or(false) {
+            if touch.is_none() && !chorded && press_js_ran && !page.dom.borrow().is_connected(target).unwrap_or(false) {
                 crate::popover::light_dismiss_void(page);
             }
-            let (target, tkey) = live_target(page, target, tkey);
-            let md = !pd
-                || fire_mouse(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo);
+            let (target, tkey) = if press_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
+            let md = if !pd {
+                false
+            } else {
+                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo);
+                press_js_ran |= out != InputEventOutcome::Unheard;
+                out != InputEventOutcome::Canceled
+            };
             if !chorded {
                 page.compat_mouse_suppressed.set(!pd);
             }
@@ -5038,11 +5122,11 @@ fn dispatch_mouse_inner(
             // pyro: a press on a `::scroll-marker` or `::scroll-button()` (the mousedown went to its
             // originating element) takes the focus by its own rules and selects no text; a marker
             // clears the selection.
-            let marker_press = m.button == MouseButton::Left
-                && pd
-                && md
-                && page.layout().scroll_marker_group_at(&page.dom.borrow(), (m.x, m.y)).is_some();
-            let pseudo_focused = m.button == MouseButton::Left && pd && md && scroll_pseudo_press_focus(page, m, target);
+            let marker = (m.button == MouseButton::Left && pd && md)
+                .then(|| page.layout().scroll_marker_group_at(&page.dom.borrow(), (m.x, m.y)))
+                .flatten();
+            let marker_press = marker.is_some();
+            let pseudo_focused = m.button == MouseButton::Left && pd && md && scroll_pseudo_press_focus(page, m, target, marker);
             if marker_press {
                 crate::editing::clear_selection(page);
             }
@@ -5055,7 +5139,7 @@ fn dispatch_mouse_inner(
             // (Blink hit-tests the press position when the drag starts, not the event's target): a
             // listener that moves the pressed node out of its draggable ancestor leaves the ancestor
             // the source (WPT html/editing/dnd/platform/mousedown-move-inner-when-dragging-*).
-            let drag_hit = if locked.is_none() && !page.is_disposed() {
+            let drag_hit = if press_js_ran && locked.is_none() && !page.is_disposed() {
                 pointer_target(page, m.x, m.y, true).unwrap_or(target)
             } else {
                 target
@@ -5254,10 +5338,12 @@ fn dispatch_mouse_inner(
             if !chorded {
                 set_active(page, page.document(), None);
             }
+            let mut release_js_ran = chorded;
             if chorded {
                 fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo);
             } else if touch.is_none() {
-                fire_mouse(page, tkey, EventInterface::PointerEvent, "pointerup", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerup", m, true, pseudo);
+                release_js_ran |= out != InputEventOutcome::Unheard;
                 // Implicit release right after pointerup: lostpointercapture
                 // before the compatibility mouseup and the click.
                 let mut c = page.mouse_capture.get();
@@ -5266,16 +5352,22 @@ fn dispatch_mouse_inner(
                 page.mouse_capture.set(c);
                 crate::pointer_capture::process_pending_capture(page, m);
             }
-            let (target, tkey) = live_target(page, target, tkey);
+            let (target, tkey) = if release_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
             // Only a canceled pointerdown holds back the mouseup (an app's
             // pointerup handler that calls preventDefault does not).
             // (No mouseup, no mouseup default handling: nor a pick.)
             let suppressed = if chorded { page.compat_mouse_suppressed.get() } else { page.compat_mouse_suppressed.replace(false) };
-            let mouseup_ok = !suppressed && fire_mouse(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo);
+            let mouseup_ok = if suppressed {
+                false
+            } else {
+                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo);
+                release_js_ran |= out != InputEventOutcome::Unheard;
+                out != InputEventOutcome::Canceled
+            };
             // Light dismiss runs once `mouseup` was dispatched, before the click (Chromium; WPT
             // popovers light-dismiss-event-ordering), whatever the listeners did to the event.
             if m.button != MouseButton::Right && locked.is_none() {
-                let (target, _) = live_target(page, target, tkey);
+                let (target, _) = if release_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
                 let dismiss_target = touch_capture.unwrap_or(target);
                 crate::popover::light_dismiss(page, dismiss_target, m.x, m.y, false);
             }

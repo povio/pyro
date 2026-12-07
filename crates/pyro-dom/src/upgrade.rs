@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 pub(crate) struct UpgradeQueue {
     /// Some window defined a custom element: until then no insertion walks a
     /// subtree looking for candidates.
-    enabled: bool,
+    pub(crate) enabled: bool,
     /// Preserve reaction order across parser creations and connected insertions.
     queued: Vec<UpgradeCandidate>,
     // Includes reactions currently being dispatched, because a constructor

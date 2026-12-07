@@ -67,6 +67,9 @@ mod screencast {
     pub(crate) struct Screencasts;
 
     impl Screencasts {
+        pub(super) fn is_empty(&self) -> bool {
+            true
+        }
         pub(super) fn due(&self, _browser: &pyro_browser::Browser) -> bool {
             false
         }
@@ -992,6 +995,16 @@ impl EngineHost {
     }
 
     /// Translates queued engine notifications into CDP events, in order.
+    pub fn has_pending_flush_work(&self) -> bool {
+        !self.collector.is_empty()
+            || self.network_wake.ready()
+            || self.renders.ready()
+            || !self.waiters.list.is_empty()
+            || !self.screencasts.is_empty()
+            || self.coverage.active()
+            || self.contexts.values().any(|c| c.fetch.is_some() || c.subscription.is_some())
+    }
+
     pub fn flush(&mut self) {
         self.flush_renders();
         self.service_waiters();
@@ -1897,8 +1910,16 @@ impl Host for EngineHost {
         let result = self.page_command_result(&cmd);
         // Synchronous inspector JS runs outside loop tasks. Release command
         // borrows before starting DOM resources and dispatching native events.
-        // Handle releases run no JavaScript; skip the checkpoint for them.
-        if !matches!(cmd.command.method.as_ref(), "Runtime.releaseObject" | "Runtime.releaseObjectGroup") {
+        // Read-only inspection and handle releases run no JavaScript; skip the checkpoint for them.
+        if !matches!(
+            cmd.command.method.as_ref(),
+            "Runtime.releaseObject"
+                | "Runtime.releaseObjectGroup"
+                | "DOM.describeNode"
+                | "DOM.getContentQuads"
+                | "DOM.getBoxModel"
+                | "DOM.resolveNode"
+        ) {
             self.thread.browser.checkpoint();
         }
         // Events produced while handling precede the response (Chrome order).

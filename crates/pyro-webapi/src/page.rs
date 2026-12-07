@@ -4081,7 +4081,7 @@ impl PageDom {
 
     /// Records `realm` as one of this page's (bindings installed, or a
     /// listener registered from it).
-    pub(crate) fn register_realm(&self, realm: &pyro_js::Realm) {
+    pub fn register_realm(&self, realm: &pyro_js::Realm) {
         if self.realms.borrow().contains_key(&realm.id()) {
             return;
         }

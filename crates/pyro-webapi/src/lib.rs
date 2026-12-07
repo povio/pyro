@@ -528,17 +528,6 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     fetch::install_wasm_streaming(scope, helpers.get_atom("wasmStreaming")?)?;
     structured_clone::install(scope, &page, helpers.get_atom("structuredClone")?)?;
     secure_context::hide_if_insecure(scope, &page)?;
-    // HTML agent formalism: Window's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
-    let _ = scope.eval(
-        "if (typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') { \
-         const TE = TypeError; \
-         Object.defineProperty(Atomics, 'wait', { \
-           value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); }, \
-           writable: true, enumerable: false, configurable: true \
-         }); }",
-        Some("pyro://internal/can_block.js"),
-        1,
-    );
     window::apply_compatibility_mode(scope, &page)?;
     if let Some(define) =
         scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?

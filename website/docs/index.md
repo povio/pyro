@@ -81,7 +81,7 @@ Pyro runs the entire Web Platform Tests suite (testharness, reftests, and crasht
 | **Playwright code unchanged (`@povio/pyro/wright`)** | **1×** (14.7 ms) | **2.9× slower** (41–44 ms) |
 | **Fresh signed-in connection (`--fork`)** | **~20 ms** | Full app boot per test |
 
-Numbers come from the TOS "close a position" flow in this repository's benchmarks (median of 40 runs, fresh page per test). See [Performance](/guide/performance) for the method and for what makes your own suite faster.
+Numbers come from the TOS "close a position" flow in this repository's benchmarks (median of 40 runs, fresh page per test). Explore the [interactive Benchmarks dashboard](/benchmarks/overview) or see [Performance](/guide/performance) for the method and for what makes your own suite faster.
 
 ```sh
 bun add --dev @povio/pyro          # or: npm install --save-dev @povio/pyro

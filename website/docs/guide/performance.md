@@ -1,5 +1,7 @@
 # Performance
 
+> Explore interactive charts and full scenario tables across Browser, PDF, Agents, and E2E on the [Benchmarks dashboard →](/benchmarks/overview).
+
 This page collects the measurements the project has published, says where each comes from, and explains how to measure your own suite and which levers move it. All numbers were taken on Apple silicon Macs. No Linux numbers have been published yet.
 
 ## Published measurements

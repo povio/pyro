@@ -406,7 +406,6 @@
         const P = eager ? C : lazyProxy(C, i);
         const nativeSrc = `function ${name}() { [native code] }`;
         apply(wmSet, nativeInterfaceStrings, [P, nativeSrc]);
-        if (P !== C) apply(wmSet, nativeInterfaceStrings, [C, nativeSrc]);
         if (exposed) {
           exposedValue.value = P;
           defineProperty(global, name, exposedValue);

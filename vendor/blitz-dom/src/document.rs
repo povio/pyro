@@ -4020,6 +4020,13 @@ impl BaseDocument {
         })
     }
 
+    pub fn author_style_depends_on_state(&self, state: ElementState) -> bool {
+        self.stylist.iter_origins().any(|(data, origin)| {
+            origin != Origin::UserAgent
+                && (data.has_state_dependency(state) || data.has_nth_of_state_dependency(state))
+        })
+    }
+
     /// Apply a state change (hover/focus/active/etc affecting the given [`ElementState`]
     /// bits) to a node, taking a state-only snapshot beforehand if any style rule
     /// depends on those bits.

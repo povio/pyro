@@ -446,6 +446,9 @@ impl EventCore {
         }
         let mut traced = true;
         for realm in realms {
+            if realm.is_deferred() {
+                continue;
+            }
             let Ok(s) = realm.scope() else { continue };
             if let Some(wrapper) = s.lookup_identity(self.page.event_identity(self.id)) {
                 if let Err(err) = self.trace_targets(&s, wrapper, &keys) {

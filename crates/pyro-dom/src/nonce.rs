@@ -24,7 +24,7 @@ pub struct CspPolicy {
 #[derive(Default)]
 pub(crate) struct NonceState {
     /// Documents whose response carried a Content-Security-Policy header.
-    csp_documents: FxHashSet<NodeId>,
+    pub(crate) csp_documents: FxHashSet<NodeId>,
     /// The nonce of each element whose attribute was emptied.
     hidden: FxHashMap<NodeId, Box<str>>,
     /// The policies of a document that have a Trusted Types directive (`trusted-types`,

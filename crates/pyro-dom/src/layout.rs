@@ -7146,9 +7146,14 @@ impl Layout {
     /// element scrolls into view. Returns the scrollers that moved (WPT css-overflow
     /// `column-scroll-marker-002`, `column-scroll-marker-activation-target-current`).
     pub fn activate_scroll_marker_at(&mut self, dom: &Dom, point: (f64, f64)) -> Vec<ScrollTarget> {
-        let Some(source) = self.synced_geometry_source(dom).cloned() else { return Vec::new() };
         let doc_point = (point.0 + self.window_scroll.0 as f64, point.1 + self.window_scroll.1 as f64);
-        let Some((key, column)) = source.scroll_marker_at(doc_point.0, doc_point.1) else { return Vec::new() };
+        let Some((key, column)) = self
+            .synced_geometry_source(dom)
+            .and_then(|source| source.scroll_marker_at(doc_point.0, doc_point.1))
+        else {
+            return Vec::new();
+        };
+        let Some(source) = self.synced_geometry_source(dom).cloned() else { return Vec::new() };
         self.activate_marker_target(dom, &source, key, column)
     }
 

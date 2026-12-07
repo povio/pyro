@@ -5207,7 +5207,7 @@ impl Renderer {
     /// (Stylo's state dependencies, kept as sheets are flushed). `None`:
     /// not mirrored.
     pub fn styles_depend_on_active(&self, page: u64) -> Option<bool> {
-        Some(self.mirrors.get(&page)?.doc.style_depends_on_state(style_dom::ElementState::ACTIVE))
+        Some(self.mirrors.get(&page)?.doc.author_style_depends_on_state(style_dom::ElementState::ACTIVE))
     }
 
     /// Whether any element of `page`'s document is `position: sticky`.

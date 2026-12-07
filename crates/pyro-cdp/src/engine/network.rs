@@ -45,7 +45,7 @@ impl NetworkWake {
 
 pub(super) struct NetworkContext {
     pub(super) id: ContextId,
-    subscription: Option<Arc<super::network_delivery::Inbox>>,
+    pub(super) subscription: Option<Arc<super::network_delivery::Inbox>>,
     routes: HashMap<RequestId, PageKey>,
     pub(super) fetch: Option<Arc<super::fetch::FetchQueue>>,
     /// `Pyro.run` mock rules of this context (`mocks.rs`).
@@ -702,6 +702,9 @@ impl EngineHost {
 
     pub(super) fn flush_network(&mut self) {
         self.network_wake.ready.store(false, Ordering::Release);
+        if !self.contexts.values().any(|c| c.subscription.is_some()) {
+            return;
+        }
         let contexts: Vec<_> = self.contexts.keys().copied().collect();
         for key in contexts {
             // Bound work per flush so command handling is not starved by a

@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::rc::Rc;
 
-use super::EngineHost;
-use crate::msg::{CdpError, CdpResult};
+use super::{EngineHost, Queued};
+use crate::msg::{self, CdpError, CdpResult};
 use crate::target::PageCommand;
 
 #[derive(Deserialize)]
@@ -171,7 +171,8 @@ impl EngineHost {
             }
             let enabled = cmd.command.params::<P>()?.enabled;
             self.pages.get_mut(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.intercept_drags = enabled;
-            return Ok(Some(json!({})));
+            self.collector.push(Queued::Frame(msg::empty_result_frame(cmd.command.id, Some(cmd.session_id))));
+            return Ok(None);
         }
         let page = if matches!(action, "dispatchKeyEvent" | "insertText") {
             self.thread.browser.focused_frame(native_id).and_then(|frame| frame.page_dom)
@@ -238,7 +239,8 @@ impl EngineHost {
                 let state = self.pages.get_mut(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?;
                 if kind == KeyKind::Char {
                     if std::mem::take(&mut state.suppress_next_char) {
-                        return Ok(Some(json!({})));
+                        self.collector.push(Queued::Frame(msg::empty_result_frame(cmd.command.id, Some(cmd.session_id))));
+                        return Ok(None);
                     }
                 } else {
                     state.suppress_next_char = false;
@@ -318,8 +320,15 @@ impl EngineHost {
                 // A point over an iframe goes to its document, in its own
                 // viewport coordinates (recursively); only the innermost
                 // document receives the mouse events.
-                let frames = self.frame_chain(native_id, page, p.x, p.y);
-                let Some((page, x, y, _)) = frames.last().cloned() else { return Err(CdpError::server("page is gone")) };
+                let has_child_frames = self.thread.browser.has_child_frames(native_id);
+                let mut frames_buf = Vec::new();
+                let (page, x, y) = if has_child_frames {
+                    frames_buf = self.frame_chain(native_id, page, p.x, p.y);
+                    let Some((page, x, y, _)) = frames_buf.last().cloned() else { return Err(CdpError::server("page is gone")) };
+                    (page, x, y)
+                } else {
+                    (page, p.x, p.y)
+                };
                 let mouse = MouseInput {
                     x,
                     y,
@@ -333,11 +342,15 @@ impl EngineHost {
                     ..MouseInput::default()
                 };
                 // The left press's chain of documents (see `press_chain`): set by the press, spent by the release.
-                let press_chain = self.pages.get(&cmd.page).map(|state| state.press_chain.clone()).unwrap_or_default();
+                let press_chain = if has_child_frames {
+                    self.pages.get(&cmd.page).map(|state| state.press_chain.clone()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 if p.button.as_deref() == Some("left") && matches!(kind, MouseKind::Pressed | MouseKind::Released) {
                     if let Some(state) = self.pages.get_mut(&cmd.page) {
-                        state.press_chain = if kind == MouseKind::Pressed {
-                            frames.iter().map(|(d, _, _, owner)| (d.clone(), *owner)).collect()
+                        state.press_chain = if kind == MouseKind::Pressed && has_child_frames {
+                            frames_buf.iter().map(|(d, _, _, owner)| (d.clone(), *owner)).collect()
                         } else {
                             Vec::new()
                         };
@@ -347,7 +360,17 @@ impl EngineHost {
                 // parents see it over the frame's element.
                 // (None while the engine drives a drag: Chrome sends the page no mouse or pointer events then.)
                 if kind != MouseKind::Wheel && self.pages.get(&cmd.page).is_none_or(|state| state.native_drag.is_none()) {
-                    self.update_frame_hover(cmd.page, &frames, &mouse);
+                    if has_child_frames {
+                        self.update_frame_hover(cmd.page, &frames_buf, &mouse);
+                    } else if let Some(state) = self.pages.get_mut(&cmd.page) {
+                        let same_doc = state.hover_documents.len() == 1 && Rc::ptr_eq(&state.hover_documents[0], &page);
+                        if !same_doc {
+                            let before = std::mem::replace(&mut state.hover_documents, vec![page.clone()]);
+                            for doc in before.iter().rev().filter(|d| !Rc::ptr_eq(d, &page)) {
+                                input::pointer_left_document(doc, &mouse);
+                            }
+                        }
+                    }
                 }
                 let intercept = self.pages.get(&cmd.page).is_some_and(|state| state.intercept_drags);
                 // A drag the engine drives: the pointer stream ended at its start, moves feed the
@@ -370,7 +393,8 @@ impl EngineHost {
                                 state.native_drag_over = Some(page.clone());
                             }
                         }
-                        return Ok(Some(json!({})));
+                        self.collector.push(Queued::Frame(msg::empty_result_frame(cmd.command.id, Some(cmd.session_id))));
+                        return Ok(None);
                     }
                     if source.is_disposed() || kind == MouseKind::Pressed {
                         let _ = input::dispatch_drag(&source, DragKind::Cancel, mouse.x, mouse.y, &data, mouse.modifiers);
@@ -408,7 +432,8 @@ impl EngineHost {
                             // (A drop that failed has nothing left to end.)
                             let _ = result;
                         }
-                        return Ok(Some(json!({})));
+                        self.collector.push(Queued::Frame(msg::empty_result_frame(cmd.command.id, Some(cmd.session_id))));
+                        return Ok(None);
                     }
                 }
                 // A move with the left button down may start the drag of a press that landed in another document
@@ -501,7 +526,8 @@ impl EngineHost {
         // The event's script ran in this command, not in a loop task: tell the hooks (Long Tasks,
         // Long Animation Frames) it was a task.
         self.thread.browser.direct_task_finished(started, std::time::Instant::now());
-        Ok(Some(json!({})))
+        self.collector.push(Queued::Frame(msg::empty_result_frame(cmd.command.id, Some(cmd.session_id))));
+        Ok(None)
     }
 }
 

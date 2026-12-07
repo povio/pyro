@@ -97,6 +97,9 @@ pub(super) fn forget_last() {
 /// nobody marks pays one walk per change, no layout).
 fn marks(page: &PageDom) -> (bool, bool) {
     let Ok(dom) = page.dom.try_borrow() else { return (true, true) };
+    if !dom.timing_attr_seen() {
+        return (false, false);
+    }
     let version = dom.version();
     if let Some((id, v, timed, container)) = LAST.get() {
         if id == page.id() && v == version {

@@ -1979,7 +1979,7 @@ impl Waiter {
 
 #[derive(Default)]
 pub(crate) struct Waiters {
-    list: Vec<Waiter>,
+    pub(super) list: Vec<Waiter>,
     selectors: RefCell<SelectorCache>,
     /// Last `(page, handles_issued)` proven free of active rAF loops by a completed stability frame.
     quiet_handles: Option<(Weak<PageDom>, u32)>,
