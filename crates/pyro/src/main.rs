@@ -24,6 +24,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(all(feature = "heap-profile", unix))]
 mod heap_profile;
+mod panic_info;
 
 /// The same heap, sampled (`heap_profile`).
 #[cfg(all(feature = "heap-profile", unix))]
@@ -236,6 +237,7 @@ fn raise_fd_limit() {
 }
 
 fn main() -> ExitCode {
+    panic_info::install();
     #[cfg(unix)]
     raise_fd_limit();
     #[cfg(all(pyro_pgo_training, unix))]

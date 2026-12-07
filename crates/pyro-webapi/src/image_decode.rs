@@ -11,8 +11,9 @@
 //! `decode()` is never called cost nothing here.
 use std::rc::Rc;
 
+use pyro_dom::events::TargetKey;
 use pyro_dom::NodeId;
-use pyro_js::{Deferred, JsError, JsResult, Scope, Value, WeakRealm};
+use pyro_js::{Deferred, JsError, JsResult, Persistent, Scope, Value, WeakRealm};
 
 use crate::page::PageDom;
 
@@ -116,15 +117,34 @@ impl PageDom {
     /// kept when it is removed while [`PageDom::image_loading`]. Call it
     /// after the request's `load`/`error` was dispatched.
     pub fn keep_loading_image(&self, el: NodeId, keep: bool) {
+        if keep {
+            self.kept_loading_images.borrow_mut().insert(el);
+        } else {
+            self.kept_loading_images.borrow_mut().remove(&el);
+        }
         if self.dom.borrow().is_in_active_document(el) {
             return;
         }
         if keep {
             self.keep_node(el.index());
-        } else {
+            // Worlds without an owned wrapper in `node_wrappers` (e.g. system JSC) hold the
+            // wrapper weakly in their identity map; pin it until the queued task settles.
+            let realms: Vec<_> = self.realms.borrow().values().filter_map(|w| w.upgrade()).collect();
+            for realm in realms {
+                if realm.is_deferred() || self.owned_ref(realm.id(), el.index()).is_some() {
+                    continue;
+                }
+                let Ok(s) = realm.scope() else { continue };
+                let Some(object) = s.lookup_identity(self.node_identity(el)) else { continue };
+                self.pinned
+                    .borrow_mut()
+                    .entry((realm.id(), TargetKey::Node(el.index())))
+                    .or_insert_with(|| Persistent::new(&s, object.value()));
+            }
+        } else if !self.image_loading(el) {
             self.unkeep_node(None, el.index());
             // Identity-map worlds' wrappers pinned for listeners added meanwhile.
-            let key = pyro_dom::events::TargetKey::Node(el.index());
+            let key = TargetKey::Node(el.index());
             let mut pinned = self.pinned.borrow_mut();
             if !pinned.is_empty() {
                 for realm in self.realms.borrow().keys() {
@@ -172,10 +192,11 @@ impl PageDom {
         }
     }
 
-    /// Whether `el` has an image request in flight: its wrappers stay kept
-    /// while it is not in the document.
+    /// Whether `el` has an image request in flight (or a queued `load`/`error` task):
+    /// its wrappers stay kept while it is not in the document.
     pub(crate) fn image_loading(&self, el: NodeId) -> bool {
         self.images.borrow().get(&el).is_some_and(|e| e.1)
+            || self.kept_loading_images.borrow().contains(&el)
     }
 
     /// Embedder: the `<img>`'s current request (for the `src` value `src`)
