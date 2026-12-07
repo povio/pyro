@@ -351,6 +351,7 @@ pub enum CollectionKind {
     RowCells,
     SectionRows,
     Labels,
+    MapAreas,
 }
 
 pub struct CollectionData {
@@ -389,6 +390,7 @@ fn watch(kind: &CollectionKind) -> Option<CollectionWatch> {
         CollectionKind::WindowNamed(_) | CollectionKind::DocumentNamed(_) => subtree(&["id", "name"]),
         CollectionKind::Links => subtree(&["href"]),
         CollectionKind::Anchors => subtree(&["name"]),
+        CollectionKind::MapAreas => subtree(&[]),
         _ => return None,
     })
 }
@@ -433,6 +435,7 @@ fn matches_kind(dom: &Dom, root: NodeId, id: NodeId, kind: &CollectionKind) -> b
         }
         CollectionKind::Links => html && matches!(local, "a" | "area") && e.attr("href").is_some(),
         CollectionKind::Anchors => html && local == "a" && e.attr("name").is_some(),
+        CollectionKind::MapAreas => html && local == "area",
         CollectionKind::Empty => false,
         CollectionKind::FormElements => {
             let listed = html
@@ -858,6 +861,7 @@ fn kind_slot(kind: &CollectionKind) -> Option<u64> {
         CollectionKind::SectionRows => 9,
         CollectionKind::Labels => 10,
         CollectionKind::Links => 11,
+        CollectionKind::MapAreas => 12,
         // pyro: `document.anchors` and `document.applets` are [SameObject].
         CollectionKind::Anchors => 62,
         CollectionKind::Empty => 63,

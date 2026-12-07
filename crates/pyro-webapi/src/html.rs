@@ -1902,6 +1902,9 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     }
     macro_rules! aria_enum {
         ($prop:literal, $attr:literal, $keywords:expr, $invalid:expr) => {
+            aria_enum!($prop, $attr, $keywords, None::<&str>, $invalid);
+        };
+        ($prop:literal, $attr:literal, $keywords:expr, $empty:expr, $invalid:expr) => {
             def.accessor(
                 $prop,
                 |s, n| {
@@ -1909,6 +1912,11 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
                     let Some(raw) = dom.get_attribute(n.id, $attr).js()? else {
                         return Ok(s.null());
                     };
+                    if raw.is_empty() {
+                        if let Some(v) = $empty {
+                            return Ok(s.string(v));
+                        }
+                    }
                     for &kw in $keywords {
                         if raw.eq_ignore_ascii_case(kw) {
                             return Ok(s.string(kw));
@@ -1933,36 +1941,42 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     }
     aria!("role", "role");
     aria_enum!("ariaAtomic", "aria-atomic", &["true", "false"], Some("false"));
-    aria!("ariaAutoComplete", "aria-autocomplete");
+    aria_enum!("ariaAutoComplete", "aria-autocomplete", &["inline", "list", "both", "none"], Some("none"));
     aria!("ariaBrailleLabel", "aria-braillelabel");
     aria!("ariaBrailleRoleDescription", "aria-brailleroledescription");
-    aria!("ariaBusy", "aria-busy");
+    aria_enum!("ariaBusy", "aria-busy", &["true", "false"], Some("false"));
     aria_enum!("ariaChecked", "aria-checked", &["true", "false", "mixed"], None::<&str>);
     aria!("ariaColCount", "aria-colcount");
     aria!("ariaColIndex", "aria-colindex");
     aria!("ariaColIndexText", "aria-colindextext");
     aria!("ariaColSpan", "aria-colspan");
-    aria!("ariaCurrent", "aria-current");
+    aria_enum!(
+        "ariaCurrent",
+        "aria-current",
+        &["page", "step", "location", "date", "time", "true", "false"],
+        Some("false"),
+        Some("true")
+    );
     aria!("ariaDescription", "aria-description");
-    aria!("ariaDisabled", "aria-disabled");
+    aria_enum!("ariaDisabled", "aria-disabled", &["true", "false"], Some("false"));
     aria_enum!("ariaExpanded", "aria-expanded", &["true", "false"], None::<&str>);
     aria_enum!("ariaHasPopup", "aria-haspopup", &["true", "false", "menu", "dialog", "listbox", "tree", "grid"], Some("false"));
-    aria!("ariaHidden", "aria-hidden");
-    aria!("ariaInvalid", "aria-invalid");
+    aria_enum!("ariaHidden", "aria-hidden", &["true", "false"], Some("false"));
+    aria_enum!("ariaInvalid", "aria-invalid", &["true", "false", "spelling", "grammar"], Some("false"), Some("true"));
     aria!("ariaKeyShortcuts", "aria-keyshortcuts");
     aria!("ariaLabel", "aria-label");
     aria!("ariaLevel", "aria-level");
-    aria!("ariaLive", "aria-live");
-    aria!("ariaModal", "aria-modal");
-    aria!("ariaMultiLine", "aria-multiline");
-    aria!("ariaMultiSelectable", "aria-multiselectable");
+    aria_enum!("ariaLive", "aria-live", &["polite", "assertive", "off"], Some("off"));
+    aria_enum!("ariaModal", "aria-modal", &["true", "false"], Some("false"));
+    aria_enum!("ariaMultiLine", "aria-multiline", &["true", "false"], Some("false"));
+    aria_enum!("ariaMultiSelectable", "aria-multiselectable", &["true", "false"], Some("false"));
     aria_enum!("ariaOrientation", "aria-orientation", &["horizontal", "vertical"], None::<&str>);
     aria!("ariaPlaceholder", "aria-placeholder");
     aria!("ariaPosInSet", "aria-posinset");
     aria_enum!("ariaPressed", "aria-pressed", &["true", "false", "mixed"], None::<&str>);
-    aria!("ariaReadOnly", "aria-readonly");
+    aria_enum!("ariaReadOnly", "aria-readonly", &["true", "false"], Some("false"));
     aria!("ariaRelevant", "aria-relevant");
-    aria!("ariaRequired", "aria-required");
+    aria_enum!("ariaRequired", "aria-required", &["true", "false"], Some("false"));
     aria!("ariaRoleDescription", "aria-roledescription");
     aria!("ariaRowCount", "aria-rowcount");
     aria!("ariaRowIndex", "aria-rowindex");
@@ -1970,7 +1984,7 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     aria!("ariaRowSpan", "aria-rowspan");
     aria_enum!("ariaSelected", "aria-selected", &["true", "false"], None::<&str>);
     aria!("ariaSetSize", "aria-setsize");
-    aria!("ariaSort", "aria-sort");
+    aria_enum!("ariaSort", "aria-sort", &["ascending", "descending", "other", "none"], Some("none"));
     aria!("ariaValueMax", "aria-valuemax");
     aria!("ariaValueMin", "aria-valuemin");
     aria!("ariaValueNow", "aria-valuenow");
@@ -1992,25 +2006,18 @@ impl JsClass for HtmlElement {
         reflect_enum!(def, "dir", "dir", DIR);
         reflect_str!(def, "accessKey", "accesskey");
         def.getter("accessKeyLabel", |s, n| {
-            let dom = n.page().dom.borrow();
-            let Some(ak) = dom.get_attribute(n.id, "accesskey").js()? else {
-                return Ok(s.string(""));
-            };
-            let mut chars = ak.chars();
-            let label = match (chars.next(), chars.next()) {
-                (Some(c), None) if !c.is_ascii_whitespace() => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        format!("⌃⌥{c}")
+            let label = n.page().dom.borrow().get_attribute(n.id, "accesskey").js()?.and_then(|raw| {
+                let mut tokens = raw.split_ascii_whitespace();
+                let key = tokens.next()?;
+                (tokens.next().is_none() && key.chars().count() == 1).then(|| {
+                    if cfg!(target_os = "macos") {
+                        format!("Control+Option+{key}")
+                    } else {
+                        format!("Alt+{key}")
                     }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        format!("Alt+Shift+{c}")
-                    }
-                }
-                _ => String::new(),
-            };
-            Ok(s.string(&label))
+                })
+            });
+            Ok(s.string(label.as_deref().unwrap_or("")))
         });
         reflect_enum!(def, "inputMode", "inputmode", INPUT_MODE);
         reflect_enum!(def, "enterKeyHint", "enterkeyhint", ENTER_KEY_HINT);
@@ -3086,6 +3093,8 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_ulong!(def, "hspace", "hspace", 0);
     reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_str!(def, "useMap", "usemap");
+    reflect_ulong!(def, "hspace", "hspace", 0);
+    reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_url!(def, "src", "src");
     reflect_action!(def, "formAction", "formaction");
     reflect_enum!(def, "formEnctype", "formenctype", FORM_ENCTYPE_OVERRIDE);
@@ -4411,7 +4420,7 @@ simple_class!(HtmlEmbedElement, "HTMLEmbedElement", HtmlElement, |def| {
 simple_class!(HtmlMapElement, "HTMLMapElement", HtmlElement, |def| {
     reflect_str!(def, "name", "name");
     def.getter("areas", |s, n| {
-        Ok(collections::collection(s, n.page(), n.id, CollectionKind::TagNameNs(markup5ever::ns!(html).to_string(), "area".into()))?.value())
+        Ok(crate::collections::collection(s, &n.page(), n.id, crate::collections::CollectionKind::MapAreas)?.value())
     });
 });
 simple_class!(HtmlModElement, "HTMLModElement", HtmlElement, |def| {
