@@ -540,6 +540,7 @@ impl BlitzGeometry {
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             iso_8859_8: dom.is_iso_8859_8(style.document()),
+            charset: Some(dom.charset(style.document()).to_owned()),
             quirks_mode: dom.is_quirks_mode(style.document()),
             limited_quirks_mode: dom.is_limited_quirks_mode(style.document()),
             frame_margin_width: dom.frame_margins(style.document()).0,

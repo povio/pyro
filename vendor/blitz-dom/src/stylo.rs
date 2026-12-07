@@ -3653,7 +3653,7 @@ impl Node {
             {
                 let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
                 let resolved = (!trimmed.is_empty())
-                    .then(|| url::Url::parse(&self.tree().base_url).ok()?.join(trimmed).ok())
+                    .then(|| self.tree().resolve_url_against(&self.tree().base_url, trimmed))
                     .flatten();
                 if let Some(url) = resolved {
                     let mut css = String::from("url(");

@@ -1434,6 +1434,77 @@ pub(crate) fn scroll_to<'s>(
     scroll_promise(s, page, waiter)
 }
 
+pub(crate) enum PageScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+    BlockStart,
+    BlockEnd,
+    InlineStart,
+    InlineEnd,
+}
+
+/// Executes an HTML `command` page-scroll action (`page-up`, `page-block-end`, etc.) on `target`.
+pub(crate) fn command_page_scroll(page: &Rc<PageDom>, target: NodeId, dir: PageScrollDir) {
+    use PageScrollDir::*;
+    crate::animation_events::layout_flush(page, target);
+    let role = scroll_role(page, target);
+    if role == pyro_dom::layout::ScrollRole::Nothing {
+        return;
+    }
+    let viewport = role == pyro_dom::layout::ScrollRole::Viewport;
+    let (cw, ch, wm, rtl) = {
+        let dom = page.dom.borrow();
+        if !dom.is_connected(target).unwrap_or(false) {
+            return;
+        }
+        let layout = page.layout();
+        let cw = layout.client_width(&dom, target);
+        let ch = layout.client_height(&dom, target);
+        if cw <= 0.0 && ch <= 0.0 {
+            return;
+        }
+        let wm = layout.computed_style_value(&dom, target, "writing-mode");
+        let rtl = layout.computed_style_value(&dom, target, "direction") == "rtl";
+        (cw, ch, wm, rtl)
+    };
+    let step_x = ((cw * 0.875).round() as i32).max(1);
+    let step_y = ((ch * 0.875).round() as i32).max(1);
+    let (dx, dy) = match dir {
+        Up => (None, Some(-step_y)),
+        Down => (None, Some(step_y)),
+        Left => (Some(-step_x), None),
+        Right => (Some(step_x), None),
+        BlockStart | BlockEnd => {
+            let end = matches!(dir, BlockEnd);
+            match wm.as_str() {
+                "vertical-rl" | "sideways-rl" => (Some(if end { -step_x } else { step_x }), None),
+                "vertical-lr" | "sideways-lr" => (Some(if end { step_x } else { -step_x }), None),
+                _ => (None, Some(if end { step_y } else { -step_y })),
+            }
+        }
+        InlineStart | InlineEnd => {
+            let end = matches!(dir, InlineEnd);
+            let forward = if rtl { !end } else { end };
+            match wm.as_str() {
+                "vertical-rl" | "vertical-lr" => (None, Some(if forward { step_y } else { -step_y })),
+                "sideways-lr" => (None, Some(if forward { -step_y } else { step_y })),
+                _ => (Some(if forward { step_x } else { -step_x }), None),
+            }
+        }
+    };
+    let box_target = (!viewport).then_some(target);
+    perform_scroll(page, ScrollBehavior::Auto, &[box_target], |dom, layout| {
+        let moved = if viewport {
+            layout.window_scroll_by(dom, dx, dy)
+        } else {
+            layout.element_scroll_by(dom, target, dx, dy)
+        };
+        moved.then_some(box_target).into_iter().collect()
+    });
+}
+
 pub(crate) fn scroll_get<'s>(s: &Scope<'s>, n: &NodeData, top: bool) -> JsResult<Value<'s>> {
     // Reading a scroll offset sees the current layout (clamped to it).
     crate::animation_events::layout_flush(n.page(), n.id);

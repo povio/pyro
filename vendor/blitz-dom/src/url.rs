@@ -5,6 +5,20 @@ use style::servo_arc::Arc as ServoArc;
 use style::stylesheets::UrlExtraData;
 use url::{Position, Url};
 
+pub(crate) type UrlQueryEncoder = std::sync::Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
+
+/// Resolves `raw` against `base` using `encoder` (if any) for URL query encoding.
+pub(crate) fn resolve_with_encoder(base: &Url, raw: &str, encoder: Option<&UrlQueryEncoder>) -> Option<Url> {
+    match encoder {
+        Some(enc) => {
+            let override_fn: &dyn Fn(&str) -> std::borrow::Cow<'_, [u8]> =
+                &|q| std::borrow::Cow::Owned(enc(q));
+            Url::options().base_url(Some(base)).encoding_override(Some(override_fn)).parse(raw).ok()
+        }
+        None => base.join(raw).ok(),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct DocumentUrl {
     base_url: ServoArc<Url>,
@@ -24,14 +38,18 @@ impl DocumentUrl {
     }
 
     pub(crate) fn resolve_relative(&self, raw: &str) -> Option<url::Url> {
+        self.resolve_relative_with(raw, None)
+    }
+
+    pub(crate) fn resolve_relative_with(&self, raw: &str, encoder: Option<&UrlQueryEncoder>) -> Option<url::Url> {
         // Dioxus `asset!()` paths are absolute filesystem paths when not bundled. On Windows
         // these start with a drive letter (`C:\...`), which URL parsing reads as a `c:` scheme.
         if cfg!(windows)
             && let Some(path) = windows_absolute_path_as_url_path(raw)
         {
-            return self.base_url.join(&path).ok();
+            return resolve_with_encoder(&self.base_url, &path, encoder);
         }
-        self.base_url.join(raw).ok()
+        resolve_with_encoder(&self.base_url, raw, encoder)
     }
 
     /// Returns `true` if `other` refers to the same document as this URL, i.e. it is

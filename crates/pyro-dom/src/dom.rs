@@ -2034,6 +2034,47 @@ impl Dom {
             .is_ok_and(|i| matches!(&self.n(i).kind, NodeKind::Document(d) if d.charset.eq_ignore_ascii_case("ISO-8859-8")))
     }
 
+    /// The document's character encoding label (defaults to `"UTF-8"`).
+    pub fn charset(&self, doc: NodeId) -> &'static str {
+        self.check(doc)
+            .ok()
+            .and_then(|i| match &self.n(i).kind {
+                NodeKind::Document(d) => Some(d.charset),
+                _ => None,
+            })
+            .unwrap_or("UTF-8")
+    }
+
+    /// URL query percent-encoder with numeric character references (`%26%23<dec>%3B`) for
+    /// non-UTF-8 document encodings (Encoding "get an output encoding" + URL "percent-encode after encoding").
+    pub fn url_query_encoder(charset: &str) -> Option<std::sync::Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>> {
+        if charset.is_empty() || charset.eq_ignore_ascii_case("UTF-8") {
+            return None;
+        }
+        let enc = encoding_rs::Encoding::for_label(charset.as_bytes())?.output_encoding();
+        if enc == encoding_rs::UTF_8 {
+            return None;
+        }
+        Some(std::sync::Arc::new(move |input: &str| {
+            let mut encoder = enc.new_encoder();
+            let mut out = Vec::new();
+            let mut rest = input;
+            loop {
+                let needed = encoder.max_buffer_length_from_utf8_without_replacement(rest.len()).unwrap_or(rest.len() * 4 + 8);
+                out.reserve(needed);
+                let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+                rest = &rest[read..];
+                match result {
+                    encoding_rs::EncoderResult::InputEmpty => return out,
+                    encoding_rs::EncoderResult::OutputFull => {}
+                    encoding_rs::EncoderResult::Unmappable(c) => {
+                        out.extend_from_slice(format!("%26%23{}%3B", c as u32).as_bytes());
+                    }
+                }
+            }
+        }))
+    }
+
     /// Whether `doc` is in quirks mode (not limited quirks): an HTML document whose doctype
     /// the parser found missing or legacy.
     pub fn is_quirks_mode(&self, doc: NodeId) -> bool {
