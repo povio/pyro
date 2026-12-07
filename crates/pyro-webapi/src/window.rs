@@ -231,18 +231,23 @@ where
     );
     def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
     def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
-    // `[LegacyWindowAlias=webkitURL]` on URL (URL spec "URL class"): a second name for the same interface
-    // object, Window only. Like the interface objects below it is a data property of the global (writable,
-    // configurable, not enumerable) made on first read, so nothing is paid until a page asks for it.
-    def.global_value_accessor(
-        "webkitURL",
-        |s, w| {
-            let value = s.global().get_atom("URL")?;
-            crate::lazy_module::replace(s, w.page(), "webkitURL", value)?;
-            Ok(value)
-        },
-        |s, w, v| crate::lazy_module::replace(s, w.page(), "webkitURL", v),
-    );
+    // `[LegacyWindowAlias=...]` Window-only aliases (`webkitURL` -> `URL`, `HTMLDocument` -> `Document`):
+    // data properties of the global (writable, configurable, not enumerable) made on first read.
+    macro_rules! legacy_window_alias {
+        ($alias:literal => $target:literal) => {
+            def.global_value_accessor(
+                $alias,
+                |s, w| {
+                    let value = s.global().get_atom($target)?;
+                    crate::lazy_module::replace(s, w.page(), $alias, value)?;
+                    Ok(value)
+                },
+                |s, w, v| crate::lazy_module::replace(s, w.page(), $alias, v),
+            );
+        };
+    }
+    legacy_window_alias!("webkitURL" => "URL");
+    legacy_window_alias!("HTMLDocument" => "Document");
     def.getter("Clipboard", |s, w| crate::navigator_extras::member(s, w.page(), "Clipboard"));
     // Interfaces made by navigator_extras.js (Keyboard Lock/Map, the Virtual Keyboard API, Permissions): data
     // properties of the global, made on first read (WebIDL: an interface object has no getter). `Keyboard` and
@@ -446,10 +451,14 @@ where
     crate::pip::define_globals(def);
     crate::webaudio::define_globals(def);
     crate::webnn::define_globals(def);
-    def.getter("screen", |s, w| {
-        let key = pyro_js::IdentityKey(w.page().id() | (1 << 57), 1);
-        same_object(s, w.page(), key, || s.wrap::<Screen>(w.page().clone(), Some(key)))
-    });
+    def.accessor(
+        "screen",
+        |s, w| {
+            let key = pyro_js::IdentityKey(w.page().id() | (1 << 57), 1);
+            same_object(s, w.page(), key, || s.wrap::<Screen>(w.page().clone(), Some(key)))
+        },
+        |s, w, v| replace_window_attribute(s, w.page(), "screen", v),
+    );
     def.getter("visualViewport", |s, w| {
         let key = viewport_identity(w.page(), ViewportTarget::VisualViewport);
         same_object(s, w.page(), key, || {
@@ -475,8 +484,8 @@ where
         Ok(s.boolean(find_text(w.page(), &needle, flag(1), flag(2), flag(3))))
     });
     def.method("open", 0, |s, w, a| window_open(s, w.page(), &a));
-    def.getter("innerWidth", |s, w| Ok(s.number(window_size(w.page()).0 as f64)));
-    def.getter("innerHeight", |s, w| Ok(s.number(window_size(w.page()).1 as f64)));
+    def.accessor("innerWidth", |s, w| Ok(s.number(window_size(w.page()).0 as f64)), |s, w, v| replace_window_attribute(s, w.page(), "innerWidth", v));
+    def.accessor("innerHeight", |s, w| Ok(s.number(window_size(w.page()).1 as f64)), |s, w, v| replace_window_attribute(s, w.page(), "innerHeight", v));
     // The device: the window itself under mobile emulation, as in Chrome.
     // [Replaceable] CSSOM View attributes: setting shadows with an own data property.
     def.accessor("outerWidth", |s, w| Ok(s.number(w.page().layout().device_viewport().width as f64)), |s, w, v| replace_window_attribute(s, w.page(), "outerWidth", v));

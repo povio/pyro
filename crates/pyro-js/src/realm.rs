@@ -3985,19 +3985,26 @@ fn mirror_populated(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
 /// global has them (the same functions), then the interface's other steps.
 fn copy_global_members(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
     let realm = scope.realm;
-    let names: Vec<&'static str> = {
+    let (global_own_only, names) = {
         let reg = realm.engine.classes.borrow();
         let d = &reg.classes.get(id as usize).ok_or(JsError::Type("unknown class".into()))?.def;
         // Lazily made interface objects stay on the global alone (WebIDL: not prototype members);
         // copying one would read it, which makes it.
-        d.methods.iter().map(|m| m.name).chain(d.accessors.iter().filter(|a| !a.value).map(|a| a.name)).collect()
+        let names: Vec<&'static str> = if d.global_own_only {
+            Vec::new()
+        } else {
+            d.methods.iter().map(|m| m.name).chain(d.accessors.iter().filter(|a| !a.value).map(|a| a.name)).collect()
+        };
+        (d.global_own_only, names)
     };
-    let names_array = scope.array(&[])?;
-    for (i, n) in names.iter().enumerate() {
-        names_array.set_index(i as u32, scope.string(n))?;
+    if !global_own_only {
+        let names_array = scope.array(&[])?;
+        for (i, n) in names.iter().enumerate() {
+            names_array.set_index(i as u32, scope.string(n))?;
+        }
+        let proto = realm.interface_object(scope, 0, id)?;
+        realm.helper(scope, "copyMembers")?.call(None, &[scope.global().value(), proto, names_array.value()])?;
     }
-    let proto = realm.interface_object(scope, 0, id)?;
-    realm.helper(scope, "copyMembers")?.call(None, &[scope.global().value(), proto, names_array.value()])?;
     install_members(scope, id, MemberPart::Interface)
 }
 
@@ -4128,7 +4135,10 @@ fn install_members_raw(
         }
         (
             d.methods.iter().map(|m| (m.name, m.length, m.call, m.pure)).collect::<Vec<_>>(),
-            d.accessors.iter().map(|a| (a.name, a.get, a.set, a.slot, a.enumerable, a.value)).collect::<Vec<_>>(),
+            d.accessors
+                .iter()
+                .map(|a| (a.name, a.get, a.set, a.slot, a.enumerable, a.configurable, a.value))
+                .collect::<Vec<_>>(),
             d.constants.clone(),
             d.statics.iter().map(|m| (m.name, m.length, m.call)).collect::<Vec<_>>(),
             if d.indexed_iterable {
@@ -4187,8 +4197,11 @@ fn install_members_raw(
     batch.flush()?;
     let accessor = helper("accessor")?;
     let custom = sys::spi::get().set_custom_accessor;
-    for (name, get, set, slot, enumerable, value) in accessors {
-        let attributes = if enumerable { sys::kJSPropertyAttributeNone } else { sys::kJSPropertyAttributeDontEnum };
+    for (name, get, set, slot, enumerable, configurable, value) in accessors {
+        let mut attributes = if enumerable { sys::kJSPropertyAttributeNone } else { sys::kJSPropertyAttributeDontEnum };
+        if !configurable {
+            attributes |= sys::kJSPropertyAttributeDontDelete;
+        }
         if let (Some(install), Some(slot)) = (custom, slot) {
             // A custom accessor: inline caches call the getter directly
             // (`crate::accessors`); enumerable and configurable like the
@@ -4227,9 +4240,12 @@ fn install_members_raw(
             None => undefined,
         };
         let mut args = vec![proto.value(), string(name), g.value(), st];
-        if !enumerable {
+        if !enumerable || !configurable {
             // SAFETY: as `undefined` above.
-            args.push(unsafe { Value::from_raw(ctx, sys::JSValueMakeBoolean(ctx, false)) });
+            args.push(unsafe { Value::from_raw(ctx, sys::JSValueMakeBoolean(ctx, enumerable)) });
+            if !configurable {
+                args.push(unsafe { Value::from_raw(ctx, sys::JSValueMakeBoolean(ctx, false)) });
+            }
         }
         accessor.call(None, &args)?;
     }

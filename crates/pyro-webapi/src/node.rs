@@ -257,7 +257,7 @@ fn wrap_node_kind<'s>(
             let _ = page.dom.borrow_mut().set_document_creator(id, page.document());
             let html = page.dom.borrow().document_data(id).map(|d| d.kind == DocumentKind::Html).unwrap_or(true);
             if html {
-                s.wrap::<HtmlDocument>(data, k)
+                s.wrap::<Document>(data, k)
             } else {
                 s.wrap::<XmlDocument>(data, k)
             }
@@ -2823,14 +2823,6 @@ impl JsClass for Document {
     }
 }
 
-pub struct HtmlDocument;
-impl JsClass for HtmlDocument {
-    const NAME: &'static str = "HTMLDocument";
-    type Data = NodeData;
-    type Parent = Document;
-    fn define(_def: &mut ClassDef<Self>) {}
-}
-
 pub struct XmlDocument;
 impl JsClass for XmlDocument {
     const NAME: &'static str = "XMLDocument";
@@ -2851,7 +2843,6 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<ShadowRoot>();
     engine.register::<Element>();
     engine.register::<Document>();
-    engine.register::<HtmlDocument>();
     engine.register::<XmlDocument>();
 }
 

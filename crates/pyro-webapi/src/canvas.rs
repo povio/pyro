@@ -124,8 +124,16 @@ where
         "ImageBitmap",
         "ImageBitmapRenderingContext",
         "OffscreenCanvas",
-        "createImageBitmap",
     );
+    def.method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
+}
+
+fn call_create_image_bitmap<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: Args<'s>) -> JsResult<Value<'s>> {
+    let f = MODULE.module(s, page)?.get("createImageBitmap")?;
+    let args: Vec<_> = (0..a.len()).map(|i| a.get(i)).collect();
+    f.as_object()
+        .ok_or_else(|| JsError::Type("createImageBitmap unavailable".into()))?
+        .call(None, &args)
 }
 
 /// The same names on a worker's global (no `WebKitCSSMatrix` there).
@@ -151,8 +159,8 @@ where
         "ImageBitmap",
         "ImageBitmapRenderingContext",
         "OffscreenCanvas",
-        "createImageBitmap",
     );
+    def.method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
     crate::lazy_module::lazy_globals!(
         def,
         crate::webxr::MODULE,

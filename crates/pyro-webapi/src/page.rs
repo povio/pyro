@@ -121,8 +121,9 @@ pub struct PageDom {
     /// The sandboxed `document.domain` browsing context flag (any sandbox): setting
     /// `document.domain` throws. Set by the embedder.
     document_domain_sandboxed: Cell<bool>,
-    /// Explicit domain set via `document.domain = ...` (`None` until set).
-    document_domain: RefCell<Option<String>>,
+    /// Explicit domain set via `document.domain = ...` (`None` until set);
+    /// shared (`Rc`) across documents that alias the same origin (`about:blank`, `about:srcdoc`).
+    document_domain: RefCell<Rc<RefCell<Option<String>>>>,
     /// The sandboxed forms browsing context flag (no `allow-forms`): forms submit nothing.
     /// Set by the embedder.
     forms_sandboxed: Cell<bool>,
@@ -1383,7 +1384,7 @@ impl PageDom {
             popups_sandboxed: Cell::new(false),
             navigation_sandboxed: Cell::new(false),
             document_domain_sandboxed: Cell::new(false),
-            document_domain: RefCell::new(None),
+            document_domain: RefCell::new(Rc::new(RefCell::new(None))),
             forms_sandboxed: Cell::new(false),
             storage_access_sandboxed: Cell::new(false),
             presentation_sandboxed: Cell::new(false),
@@ -2242,10 +2243,14 @@ impl PageDom {
         self.document_domain_sandboxed.get()
     }
     pub fn set_document_domain(&self, domain: String) {
-        *self.document_domain.borrow_mut() = Some(domain);
+        *self.document_domain.borrow().borrow_mut() = Some(domain);
     }
     pub fn document_domain(&self) -> Option<String> {
-        self.document_domain.borrow().clone()
+        self.document_domain.borrow().borrow().clone()
+    }
+    /// Aliases `self`'s `document.domain` cell to `creator`'s (HTML origin aliasing).
+    pub fn share_document_domain(&self, creator: &PageDom) {
+        *self.document_domain.borrow_mut() = Rc::clone(&creator.document_domain.borrow());
     }
     pub fn set_origin_keyed(&self, keyed: bool) {
         self.origin_keyed.set(keyed);

@@ -400,16 +400,19 @@
     get from() {
       return transitionData.get(this).from;
     }
+    get to() {
+      return transitionData.get(this).to;
+    }
     // HTML NavigationTransition `committed`: fulfills once the navigation committed, rejects when it
     // was aborted before.
     get committed() {
       const d = transitionData.get(this);
-      if (!d) return rejectedResult(new TypeErrorC('Illegal invocation'));
+      if (!d) return rejectedPromise(new TypeErrorC('Illegal invocation'));
       return d.committed;
     }
     get finished() {
       const d = transitionData.get(this);
-      if (!d) return rejectedResult(new TypeErrorC('Illegal invocation'));
+      if (!d) return rejectedPromise(new TypeErrorC('Illegal invocation'));
       return d.finished;
     }
   }
@@ -429,6 +432,11 @@
   };
   const newResult = () => ({ committed: deferred(), finished: deferred() });
   const apiResult = (r) => ({ committed: r.committed.promise, finished: r.finished.promise });
+  const rejectedPromise = (error) => {
+    const p = PromiseC.reject(error);
+    p.catch(() => {});
+    return p;
+  };
   const rejectedResult = (error) => {
     const r = newResult();
     r.committed.reject(error);
@@ -726,7 +734,7 @@
       o.handlers = d.handlers;
       o.transitionFinished = deferred();
       o.transitionCommitted = deferred();
-      o.transitionData = { navigationType: type, from, committed: o.transitionCommitted.promise, finished: o.transitionFinished.promise };
+      o.transitionData = { navigationType: type, from, to: destination, committed: o.transitionCommitted.promise, finished: o.transitionFinished.promise };
       o.transition = new NavigationTransition(token, o.transitionData);
       transition = o.transition;
       if (d.precommit.length > 0) {

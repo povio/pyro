@@ -4713,12 +4713,22 @@ impl Browser {
         if group_switch {
             self.view_transition_blocked_next = Some(page);
         }
+        let js_prior_dom = if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) {
+            self.doc(page).and_then(|d| d.main_frame.page_dom.clone())
+        } else {
+            None
+        };
         let committed = self.commit_document(page, opts, loader_id.clone(), &origin, history, unreachable);
         if let Some(nav) = &nav {
             nav.set_incoming_fetch(None);
         }
         committed?;
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()).ok_or(JsError::ContextDestroyed)?;
+        if let Some(prior) = js_prior_dom {
+            if !page_dom.has_opaque_origin() && prior.origin_key() == page_dom.origin_key() {
+                page_dom.share_document_domain(&prior);
+            }
+        }
         if !(200..300).contains(&resource.status) {
             page_dom.add_bfcache_blocking_reason("response-status-not-ok");
         }
@@ -4741,8 +4751,8 @@ impl Browser {
         // (`window.originAgentCluster`); a sandboxed document's origin is opaque, so it decides nothing.
         if origin != "null" && !page_dom.has_opaque_origin() {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                let requested =
-                    resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
+                let requested = resource.origin_agent_cluster
+                    && crate::window::top_level_origin_keying_secure(&host, page, &resource.url);
                 host.record_origin_keying(&origin, requested);
                 page_dom.set_origin_keyed(host.origin_keyed(&origin));
                 if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
@@ -4766,7 +4776,8 @@ impl Browser {
                             // `bindings.rs` keyed it before the COOP decision, with the old group.
                             host.enter_new_browsing_context_group();
                             if origin != "null" && !page_dom.has_opaque_origin() {
-                                let requested = resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
+                                let requested = resource.origin_agent_cluster
+                                    && crate::window::top_level_origin_keying_secure(&host, page, &resource.url);
                                 host.record_origin_keying(&origin, requested);
                             }
                             if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
@@ -4970,10 +4981,18 @@ impl Browser {
         // inherited one was set when the document was made (`bindings::create`).
         page_dom.set_permissions_policy_headers(resource.permissions_policy.as_deref());
         let coi_allowed = pyro_webapi::permissions_policy::feature_allowed(&page_dom, "cross-origin-isolated");
-        let coep_isolated = coi_allowed
-            && embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
+        let coop_coep_isolated = embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
             && self.page(page.page).is_some_and(|p| p.frames.coop_value() == CoopValue::SameOriginPlusCoep);
-        let cross_origin_isolated = secure && (coep_isolated || isolation != 0);
+        let cluster_isolated = secure && (coop_coep_isolated || isolation != 0);
+        let cross_origin_isolated = coi_allowed && cluster_isolated;
+        if cluster_isolated {
+            page_dom.set_origin_keyed(true);
+            if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
+                    page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
+                }
+            }
+        }
         page_dom.set_cross_origin_isolated(cross_origin_isolated);
         if cross_origin_isolated {
             if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {

@@ -727,6 +727,7 @@ pub enum ElClass {
     IFrame,
     Template,
     Slot,
+    SelectedContent,
     Canvas,
     Video,
     Audio,
@@ -958,6 +959,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "iframe" => IFrame,
         "template" => Template,
         "slot" => Slot,
+        "selectedcontent" => SelectedContent,
         "canvas" => Canvas,
         "video" => Video,
         "audio" => Audio,
@@ -1046,6 +1048,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         IFrame => s.wrap::<HtmlIFrameElement>(d, k),
         Template => s.wrap::<HtmlTemplateElement>(d, k),
         Slot => s.wrap::<HtmlSlotElement>(d, k),
+        SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
         Canvas => s.wrap::<HtmlCanvasElement>(d, k),
         Video => s.wrap::<HtmlVideoElement>(d, k),
         Audio => s.wrap::<HtmlAudioElement>(d, k),
@@ -1270,6 +1273,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         IFrame => HtmlIFrameElement::NAME,
         Template => HtmlTemplateElement::NAME,
         Slot => HtmlSlotElement::NAME,
+        SelectedContent => HtmlSelectedContentElement::NAME,
         Canvas => HtmlCanvasElement::NAME,
         Video => HtmlVideoElement::NAME,
         Audio => HtmlAudioElement::NAME,
@@ -1435,6 +1439,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         IFrame => crate::node::wrap_new_node::<HtmlIFrameElement>(s, page, el, new_target),
         Template => crate::node::wrap_new_node::<HtmlTemplateElement>(s, page, el, new_target),
         Slot => crate::node::wrap_new_node::<HtmlSlotElement>(s, page, el, new_target),
+        SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
         Canvas => crate::node::wrap_new_node::<HtmlCanvasElement>(s, page, el, new_target),
         Video => crate::node::wrap_new_node::<HtmlVideoElement>(s, page, el, new_target),
         Audio => crate::node::wrap_new_node::<HtmlAudioElement>(s, page, el, new_target),
@@ -4033,6 +4038,7 @@ simple_class!(HtmlSlotElement, "HTMLSlotElement", HtmlElement, |def| {
         Ok(s.undefined())
     });
 });
+simple_class!(HtmlSelectedContentElement, "HTMLSelectedContentElement", HtmlElement, |_def| {});
 simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
     // HTML-in-Canvas: a paint event in the next frame, and its handler.
     def.method("requestPaint", 0, |s, n, _a| {
@@ -5943,8 +5949,6 @@ pub(crate) fn create_event<'s>(s: &Scope<'s>, page: &Rc<PageDom>, iface: &str) -
         "deviceorientationevent" => EventInterface::DeviceOrientationEvent,
         "storageevent" => EventInterface::StorageEvent,
         "textevent" => EventInterface::TextEvent,
-        "errorevent" => EventInterface::ErrorEvent,
-        "popstateevent" => EventInterface::PopStateEvent,
         _ => return Err(JsError::dom("NotSupportedError", format!("The provided event type ('{iface}') is invalid."))),
     };
     let core = EventCore::new(page, i, "", false, false, false);
@@ -6684,6 +6688,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlIFrameElement>();
     engine.register::<HtmlTemplateElement>();
     engine.register::<HtmlSlotElement>();
+    engine.register::<HtmlSelectedContentElement>();
     engine.register::<HtmlCanvasElement>();
     engine.register::<HtmlMediaElement>();
     engine.register::<HtmlVideoElement>();
