@@ -1283,6 +1283,7 @@ impl JsClass for Selection {
                     let dom = sel.page.dom.borrow();
                     editing::inside_select(&dom, a.0) && editing::inside_select(&dom, f.0)
                 } => "none",
+                Some(_) if sel.page.selection.borrow().as_ref().is_some_and(|s| s.directionless) => "none",
                 Some((a, f)) if composed_order(&sel.page.dom.borrow(), a, f)? <= 0 => "forward",
                 Some(_) => "backward",
             }))
