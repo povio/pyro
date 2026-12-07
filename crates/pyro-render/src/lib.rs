@@ -3093,15 +3093,7 @@ impl Renderer {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let vp_changed = update_mirror_viewport(m, viewport);
         let mut fast_style_tracked: Option<(u64, usize, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
-        let has_structural = changes.iter().any(|c| {
-            matches!(
-                c,
-                pyro_dom::snapshot::FastDomChange::Remove { .. }
-                    | pyro_dom::snapshot::FastDomChange::InsertPlain { .. }
-            )
-        });
         if !vp_changed
-            && !has_structural
             && style_only
             && m.live_fb_meta.is_some()
             && !changes.is_empty()
@@ -5532,8 +5524,6 @@ impl Renderer {
                     }
                     find_safe_dirty_target(&m.doc, el_id)?
                 }
-                pyro_dom::snapshot::FastDomChange::Remove { .. }
-                | pyro_dom::snapshot::FastDomChange::InsertPlain { .. } => return None,
             };
             if tracked.iter().any(|t| t.0 == target_id) {
                 continue;

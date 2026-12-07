@@ -2009,7 +2009,30 @@ pub fn paint_viewport_capture(
         }
     }
 
-    // Full viewport paint: sync normally, paint from the single document, and record metadata.
+    // Full viewport paint: if Mirror already existed from earlier layout/rAF queries before any
+    // viewport capture ran, rebuild it once cleanly from the final DOM state so incremental-layout
+    // state from prior mutations cannot affect the first capture.
+    if let Some(source) = layout.geometry_source() {
+        if let Some(blitz) = source.as_any().downcast_ref::<BlitzGeometry>() {
+            let needs_fresh_first_paint = RENDERER.with(|r| {
+                r.try_borrow().ok().is_some_and(|r| {
+                    r.as_ref().is_some_and(|r| {
+                        r.has_mirror(blitz.page) && r.live_fb_dom_version(blitz.page).is_none()
+                    })
+                })
+            });
+            if needs_fresh_first_paint {
+                RENDERER.with(|r| {
+                    if let Ok(mut r) = r.try_borrow_mut() {
+                        if let Some(r) = r.as_mut() {
+                            r.forget_document(blitz.page);
+                        }
+                    }
+                });
+                blitz.synced.set(None);
+            }
+        }
+    }
     let source = layout.synced_geometry_source(dom)?;
     let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
     RENDERER.with(|r| {

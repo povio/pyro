@@ -1020,29 +1020,21 @@ impl Mirror {
         &mut self,
         changes: &[pyro_dom::snapshot::FastDomChange<'_>],
     ) -> Result<u32, Rebuild> {
-        use pyro_dom::snapshot::{FastDomChange, FastNodeKind};
+        use pyro_dom::snapshot::FastDomChange;
         if changes.is_empty() {
             return Ok(0);
         }
         let nonce = self.doc.snapshot_nonce();
-        let mut pending_inserts: FxHashSet<u64> = FxHashSet::default();
-        let mut pending_removes: FxHashSet<u64> = FxHashSet::default();
         // Validate every change up front so a fallback leaves the document untouched.
         for change in changes {
             match *change {
                 FastDomChange::Text { key, .. } => {
-                    if pending_removes.contains(&key) {
-                        return Err(Rebuild::Changes);
-                    }
                     let id = lookup_node(&self.dom_slots, &self.extra_nodes, key).ok_or(Rebuild::Changes)?;
                     if !self.doc.get_node(id).is_some_and(|n| n.text_data().is_some()) {
                         return Err(Rebuild::Changes);
                     }
                 }
                 FastDomChange::PlainElementAttrs { key, attrs, .. } => {
-                    if pending_removes.contains(&key) {
-                        return Err(Rebuild::Changes);
-                    }
                     let id = lookup_node(&self.dom_slots, &self.extra_nodes, key).ok_or(Rebuild::Changes)?;
                     let el = self.doc.get_node(id).and_then(|n| n.element_data()).ok_or(Rebuild::Changes)?;
                     if !el.attrs.reserved_slice().is_empty() {
@@ -1052,38 +1044,10 @@ impl Mirror {
                         return Err(Rebuild::Changes);
                     }
                 }
-                FastDomChange::Remove { key } => {
-                    pending_removes.insert(key);
-                }
-                FastDomChange::InsertPlain { parent_key, next_sibling_key, key, ref kind } => {
-                    if lookup_node(&self.dom_slots, &self.extra_nodes, key).is_some()
-                        || !pending_inserts.insert(key)
-                    {
-                        return Err(Rebuild::Changes);
-                    }
-                    let parent_ok = !pending_removes.contains(&parent_key)
-                        && (lookup_node(&self.dom_slots, &self.extra_nodes, parent_key).is_some()
-                            || pending_inserts.contains(&parent_key));
-                    if !parent_ok {
-                        return Err(Rebuild::Changes);
-                    }
-                    if let Some(nk) = next_sibling_key {
-                        let next_ok = !pending_removes.contains(&nk)
-                            && lookup_node(&self.dom_slots, &self.extra_nodes, nk).is_some();
-                        if !next_ok {
-                            return Err(Rebuild::Changes);
-                        }
-                    }
-                    if let FastNodeKind::PlainElement { attrs, .. } = kind {
-                        if attrs.iter().any(|a| is_reserved_attr(nonce, &a.name)) {
-                            return Err(Rebuild::Changes);
-                        }
-                    }
-                }
             }
         }
         let mut mutations = 0u32;
-        let Mirror { doc, keys, dom_slots, extra_nodes, .. } = self;
+        let Mirror { doc, dom_slots, extra_nodes, .. } = self;
         let mut m = doc.mutate();
         for change in changes {
             match *change {
@@ -1121,44 +1085,6 @@ impl Mirror {
                     for i in to_set {
                         let a = &attrs[i];
                         m.set_attribute(id, a.name.clone(), &a.value);
-                    }
-                    mutations += 1;
-                }
-                FastDomChange::Remove { key } => {
-                    if let Some(id) = lookup_node(dom_slots, extra_nodes, key) {
-                        let mut stack = vec![id];
-                        while let Some(nid) = stack.pop() {
-                            set_key(keys, dom_slots, extra_nodes, nid, None);
-                            if let Some(n) = m.doc.get_node(nid) {
-                                stack.extend(n.children.iter().copied());
-                            }
-                        }
-                        m.remove_and_drop_node(id);
-                        mutations += 1;
-                    }
-                }
-                FastDomChange::InsertPlain { parent_key, next_sibling_key, key, ref kind } => {
-                    let id = match kind {
-                        FastNodeKind::Text(text) => m.create_text_node(text),
-                        FastNodeKind::PlainElement { name, attrs } => {
-                            note_sprite_parts(name, attrs.iter().map(|a| (&a.name, &*a.value)));
-                            let blitz_attrs = attrs
-                                .iter()
-                                .map(|a| Attribute {
-                                    name: a.name.clone(),
-                                    value: a.value.to_string(),
-                                })
-                                .collect();
-                            m.create_element((*name).clone(), blitz_attrs)
-                        }
-                    };
-                    set_key(keys, dom_slots, extra_nodes, id, Some(key));
-                    if let Some(nk) = next_sibling_key {
-                        let next_id = lookup_node(dom_slots, extra_nodes, nk).expect("validated next sibling");
-                        m.insert_nodes_before(next_id, &[id]);
-                    } else {
-                        let parent_id = lookup_node(dom_slots, extra_nodes, parent_key).expect("validated parent");
-                        m.append_children(parent_id, &[id]);
                     }
                     mutations += 1;
                 }

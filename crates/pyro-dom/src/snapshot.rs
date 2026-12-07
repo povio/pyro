@@ -216,22 +216,9 @@ pub struct RenderHtml<'a> {
 /// avoids cloning `QualName`s, attribute `String`s, or text `String`s when every
 /// mutation since the last sync is an in-place text edit or plain-element attribute edit.
 #[derive(Clone, Copy, Debug)]
-pub enum FastNodeKind<'a> {
-    Text(&'a str),
-    PlainElement { name: &'a QualName, attrs: &'a [crate::node::Attr] },
-}
-
-#[derive(Clone, Copy, Debug)]
 pub enum FastDomChange<'a> {
     Text { key: u64, text: &'a str },
     PlainElementAttrs { key: u64, name: &'a QualName, attrs: &'a [crate::node::Attr] },
-    Remove { key: u64 },
-    InsertPlain {
-        parent_key: u64,
-        next_sibling_key: Option<u64>,
-        key: u64,
-        kind: FastNodeKind<'a>,
-    },
 }
 
 /// Changes to a [`RenderTree`] ([`Dom::render_delta`]).
@@ -1348,23 +1335,13 @@ impl Dom {
         }
         let changes = self.changes_since(since)?;
         let cap = changes.size_hint().0;
-        let mut remaining_inserts = rustc_hash::FxHashSet::<u32>::default();
-        for c in self.changes_since(since)? {
-            if let Change::Inserted(_, child) = c {
-                if self.slot_live(child) {
-                    remaining_inserts.insert(child);
-                }
-            }
-        }
         let mut out: Vec<FastDomChange<'_>> = Vec::with_capacity(cap);
         let mut seen = rustc_hash::FxHashSet::<u32>::default();
-        let mut inserted = rustc_hash::FxHashSet::<u32>::default();
-        let mut removed = rustc_hash::FxHashSet::<u32>::default();
         for c in changes {
             match c {
                 Change::Pseudo => {}
                 Change::Text(idx) => {
-                    if inserted.contains(&idx) || !seen.insert(idx) {
+                    if !seen.insert(idx) {
                         continue;
                     }
                     if !self.slot_live(idx) {
@@ -1379,7 +1356,7 @@ impl Dom {
                     out.push(FastDomChange::Text { key: render_key(self.id_of(idx)), text: text.as_str() });
                 }
                 Change::Attr(idx, _, _) => {
-                    if inserted.contains(&idx) || !seen.insert(idx) {
+                    if !seen.insert(idx) {
                         continue;
                     }
                     if !self.slot_live(idx) {
@@ -1399,103 +1376,6 @@ impl Dom {
                         name: &e.name,
                         attrs: &e.attrs,
                     });
-                }
-                Change::Removed(_, child, _) => {
-                    if !self.slot_live(child) {
-                        return None;
-                    }
-                    let mut cur = self.n(child).parent;
-                    while cur != NIL {
-                        if cur == d {
-                            return None;
-                        }
-                        cur = self.n(cur).parent;
-                    }
-                    if removed.insert(child) {
-                        out.push(FastDomChange::Remove { key: render_key(self.id_of(child)) });
-                    }
-                }
-                Change::Inserted(parent, child) => {
-                    if !self.slot_live(parent) || !self.slot_live(child) {
-                        return None;
-                    }
-                    if !inserted.insert(child) {
-                        remaining_inserts.remove(&child);
-                        continue;
-                    }
-                    if self.n(child).parent != parent {
-                        let mut cur = self.n(child).parent;
-                        while cur != NIL {
-                            if cur == d {
-                                return None;
-                            }
-                            cur = self.n(cur).parent;
-                        }
-                        remaining_inserts.remove(&child);
-                        continue;
-                    }
-                    if parent == d || !self.is_plain_fast_element(parent) {
-                        return None;
-                    }
-                    if !self.fast_ancestors_connected(d, parent)? {
-                        remaining_inserts.remove(&child);
-                        continue;
-                    }
-                    remaining_inserts.remove(&child);
-                    let mut next_sibling_key = None;
-                    let mut sib = self.n(child).next;
-                    while sib != NIL {
-                        if !remaining_inserts.contains(&sib) {
-                            match &self.n(sib).kind {
-                                NodeKind::Element(_) | NodeKind::Text(_) => {
-                                    next_sibling_key = Some(render_key(self.id_of(sib)));
-                                    break;
-                                }
-                                NodeKind::Comment(_) => {}
-                                _ => return None,
-                            }
-                        }
-                        sib = self.n(sib).next;
-                    }
-                    let parent_key = render_key(self.id_of(parent));
-                    let mut stack: Vec<(u32, u64, Option<u64>)> = vec![(child, parent_key, next_sibling_key)];
-                    while let Some((node_idx, pkey, skey)) = stack.pop() {
-                        inserted.insert(node_idx);
-                        remaining_inserts.remove(&node_idx);
-                        let key = render_key(self.id_of(node_idx));
-                        match &self.n(node_idx).kind {
-                            NodeKind::Comment(_) => continue,
-                            NodeKind::Text(text) => {
-                                out.push(FastDomChange::InsertPlain {
-                                    parent_key: pkey,
-                                    next_sibling_key: skey,
-                                    key,
-                                    kind: FastNodeKind::Text(text.as_str()),
-                                });
-                            }
-                            NodeKind::Element(e) => {
-                                if !self.is_plain_fast_element(node_idx) {
-                                    return None;
-                                }
-                                out.push(FastDomChange::InsertPlain {
-                                    parent_key: pkey,
-                                    next_sibling_key: skey,
-                                    key,
-                                    kind: FastNodeKind::PlainElement { name: &e.name, attrs: &e.attrs },
-                                });
-                                let mut kids = Vec::new();
-                                let mut c = self.n(node_idx).first_child;
-                                while c != NIL {
-                                    kids.push(c);
-                                    c = self.n(c).next;
-                                }
-                                for &k in kids.iter().rev() {
-                                    stack.push((k, key, None));
-                                }
-                            }
-                            _ => return None,
-                        }
-                    }
                 }
                 _ => return None,
             }
