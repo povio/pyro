@@ -563,6 +563,12 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
         let local = InBothAbsAxis { horizontal: item.column, vertical: item.row };
         item.subgrid_owner = Some(node);
         item.owner_lines = Size { width: item.column, height: item.row };
+        if sizing.width {
+            item.baseline_owner.width = Some((node, local.get(maps.horizontal.own)));
+        }
+        if sizing.height {
+            item.baseline_owner.height = Some((node, local.get(maps.vertical.own)));
+        }
         let mut extra = Rect::ZERO;
         for axis in [AbsoluteAxis::Horizontal, AbsoluteAxis::Vertical] {
             let own = maps.get(axis).own;
@@ -591,6 +597,9 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
         }
         item.is_virtual = true;
         item.extra_margin = extra;
+        if top_level {
+            item.baseline_owner_extra = extra;
+        }
         // pyro: the items of a subgrid that is a child of the sizing grid, in axes mapped straight onto it, take
         // part in its baseline alignment (`record_subgrid_baselines`); the others are aligned by their fallback.
         let no_baseline = |alignment: crate::style::AlignSelf| match alignment.keyword {
@@ -603,10 +612,10 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
             // this grid's writing mode already, as its style)
             core::mem::swap(&mut item.align_self, &mut item.justify_self);
         }
-        if !top_level || maps.vertical.reversed {
+        if !sizing.height {
             item.align_self = no_baseline(item.align_self);
         }
-        if !top_level || maps.horizontal.reversed {
+        if !sizing.width {
             item.justify_self = no_baseline(item.justify_self);
         }
         let mut excluded = Size { width: !sizing.width, height: !sizing.height };
@@ -663,6 +672,70 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
             let mapped_area = InBothAbsAxis { horizontal: item.column, vertical: item.row };
             let before = out.len();
             collect_virtual_items(tree, item.node, &nested_context, mapped_area, nested, extra, parent, nested_maps, out, false);
+            // Propagate baseline ownership per subgridded sizing-grid axis up to `node` so both nested
+            // single-axis and reversed subgrids participate in the sizing grid's baseline-sharing groups.
+            for ax in [AbsoluteAxis::Horizontal, AbsoluteAxis::Vertical] {
+                if !nested.get_abs(ax) {
+                    continue;
+                }
+                let local_span = local.get(maps.get(ax).own);
+                let rel_reversed = relative.get(ax).reversed;
+                for virtual_item in &mut out[before..] {
+                    if let Some((prev_owner, prev_lines)) = virtual_item.baseline_owner.get_abs(ax) {
+                        if prev_owner == item.node {
+                            let new_lines = if rel_reversed {
+                                Line {
+                                    start: OriginZeroLine(local_span.end.0 - prev_lines.end.0),
+                                    end: OriginZeroLine(local_span.end.0 - prev_lines.start.0),
+                                }
+                            } else {
+                                Line {
+                                    start: OriginZeroLine(prev_lines.start.0 + local_span.start.0),
+                                    end: OriginZeroLine(prev_lines.end.0 + local_span.start.0),
+                                }
+                            };
+                            match ax {
+                                AbsoluteAxis::Horizontal => {
+                                    virtual_item.baseline_owner.width = Some((node, new_lines));
+                                    if top_level {
+                                        if let Some(sub) = context.axis(maps.horizontal.own) {
+                                            let count = sub.track_count as i16;
+                                            let (start, end) = if sub.reversed {
+                                                (count - new_lines.end.0, count - new_lines.start.0)
+                                            } else {
+                                                (new_lines.start.0, new_lines.end.0)
+                                            };
+                                            let half_gap_difference = (sub.gap - parent.gap.width) / 2.0;
+                                            let (edge_start, edge_end) = mbp_edges.width;
+                                            let start_extra = if start == 0 { edge_start } else { half_gap_difference };
+                                            let end_extra = if end == count { edge_end } else { half_gap_difference };
+                                            set_extra(&mut virtual_item.baseline_owner_extra, AbsoluteAxis::Horizontal, start_extra, end_extra);
+                                        }
+                                    }
+                                }
+                                AbsoluteAxis::Vertical => {
+                                    virtual_item.baseline_owner.height = Some((node, new_lines));
+                                    if top_level {
+                                        if let Some(sub) = context.axis(maps.vertical.own) {
+                                            let count = sub.track_count as i16;
+                                            let (start, end) = if sub.reversed {
+                                                (count - new_lines.end.0, count - new_lines.start.0)
+                                            } else {
+                                                (new_lines.start.0, new_lines.end.0)
+                                            };
+                                            let half_gap_difference = (sub.gap - parent.gap.height) / 2.0;
+                                            let (edge_start, edge_end) = mbp_edges.height;
+                                            let start_extra = if start == 0 { edge_start } else { half_gap_difference };
+                                            let end_extra = if end == count { edge_end } else { half_gap_difference };
+                                            set_extra(&mut virtual_item.baseline_owner_extra, AbsoluteAxis::Vertical, start_extra, end_extra);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // pyro: a nested subgrid in both its axes has no tracks of its own: its items belong to this subgrid's
             // tracks, at its lines here (`resolve_standalone_heights`; WPT css-grid `subgrid/standalone-axis-size-013`)
             if item.subgrid.width && item.subgrid.height && !relative.horizontal.reversed && !relative.vertical.reversed {
@@ -1192,26 +1265,39 @@ pub(super) fn record_subgrid_baselines<Tree: LayoutGridContainer>(
     items: &[GridItem],
     axis: AbstractAxis,
     synthesis: f32,
+    direction: Direction,
 ) {
-    let mut owners: Vec<NodeId> = items.iter().filter_map(|item| item.subgrid_owner).collect();
+    let phys_axis = match axis {
+        AbstractAxis::Inline => AbsoluteAxis::Horizontal,
+        AbstractAxis::Block => AbsoluteAxis::Vertical,
+    };
+    let mut owners: Vec<NodeId> =
+        items.iter().filter_map(|item| item.baseline_owner.get_abs(phys_axis).map(|(owner, _)| owner)).collect();
     owners.sort_unstable_by_key(|owner| u64::from(*owner));
     owners.dedup();
     for owner in owners {
         let Some(mut context) = tree.subgrid_context(owner) else { continue };
-        let own_axis = tree.get_grid_child_style(owner).subgrid_axis(match axis {
-            AbstractAxis::Inline => AbsoluteAxis::Horizontal,
-            AbstractAxis::Block => AbsoluteAxis::Vertical,
-        });
-        // (Orthogonal or reversed subgrids are not mapped.)
-        let Some(sub) = context.axis_mut(own_axis).as_mut().filter(|sub| !sub.reversed) else { continue };
+        let own_axis = tree.get_grid_child_style(owner).subgrid_axis(phys_axis);
+        let Some(sub) = context.axis_mut(own_axis).as_mut() else { continue };
         let mut baselines: Vec<[Option<f32>; 2]> = (0..=sub.track_count).map(|_| [None, None]).collect();
-        for item in items.iter().filter(|item| item.subgrid_owner == Some(owner) && item.participates_in_baseline_alignment_in(axis)) {
-            let lines = item.owner_lines.get_abs(own_axis);
+        for item in items.iter().filter(|item| item.participates_in_baseline_alignment_in(axis)) {
+            let Some((item_owner, lines)) = item.baseline_owner.get_abs(phys_axis) else { continue };
+            if item_owner != owner {
+                continue;
+            }
             let is_end = item.baseline_group_is_end(axis);
-            let Some(distance) = item.baseline_distance else { continue };
-            let line = if is_end { lines.end.0 } else { lines.start.0 };
+            let sub_is_end = is_end ^ sub.reversed;
+            let Some(group_max) = item.baseline_group_max else { continue };
+            let extra = match axis {
+                AbstractAxis::Block if is_end => item.baseline_owner_extra.bottom,
+                AbstractAxis::Block => item.baseline_owner_extra.top,
+                AbstractAxis::Inline if is_end != direction.is_rtl() => item.baseline_owner_extra.right,
+                AbstractAxis::Inline => item.baseline_owner_extra.left,
+            };
+            let distance = group_max - extra;
+            let line = if sub_is_end { lines.end.0 } else { lines.start.0 };
             let Some(slot) = usize::try_from(line).ok().and_then(|line| baselines.get_mut(line)) else { continue };
-            let slot = &mut slot[is_end as usize];
+            let slot = &mut slot[sub_is_end as usize];
             *slot = Some(slot.map_or(distance, |other: f32| other.max(distance)));
         }
         let baselines = baselines.iter().any(|line| line[0].is_some() || line[1].is_some()).then_some(baselines);

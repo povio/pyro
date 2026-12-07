@@ -310,6 +310,7 @@
     }
     static {
       FF_internal.css = (face) => face.#css;
+      FF_internal.hasData = (face) => face.#data !== null;
       // Only `local()` sources: no fetch to wait for, a set loads it when it is added.
       FF_internal.localOnly = (face) => face.#status === 'unloaded' && !!face.#sources && face.#sources.every(([kind]) => kind === 'local');
       FF_internal.key = (face) => familyKey(face.#familyName);
@@ -485,16 +486,30 @@
       else if (FF_internal.localOnly(face)) face.load();
     }
 
-    #sync() {
-      if (!register && !canvasFaces) return;
+    #syncCanvas() {
+      if (!canvasFaces) return;
       const entries = [];
+      for (const face of this.#cssCache.values()) {
+        if (!FF_internal.hasData(face)) continue;
+        const entry = FF_internal.render(face);
+        if (entry) entries.push(entry);
+      }
       for (const face of this.#faces) {
         const entry = FF_internal.render(face);
         if (entry) entries.push(entry);
       }
       // pyro: canvas text draws with the set's loaded faces, a worker's too.
-      if (canvasFaces) { try { canvasFaces(entries); } catch (e) {} }
+      try { canvasFaces(entries); } catch (e) {}
+    }
+
+    #sync() {
+      this.#syncCanvas();
       if (!this.#document || !register) return;
+      const entries = [];
+      for (const face of this.#faces) {
+        const entry = FF_internal.render(face);
+        if (entry) entries.push(entry);
+      }
       try { register(entries); } catch (e) {}
     }
 
@@ -593,7 +608,10 @@
     }
     #faceDone(face, ok) {
       if (this.#loading.delete(face)) (ok ? this.#loadedFonts : this.#failedFonts).push(face);
-      if (ok && this.#faces.includes(face)) this.#sync();
+      if (ok) {
+        if (this.#faces.includes(face)) this.#sync();
+        else if (FF_internal.css(face)) this.#syncCanvas();
+      }
       this.#maybeLoaded();
     }
     #faceChanged(face) {

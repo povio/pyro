@@ -720,6 +720,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             false,
             None,
             None,
+            None,
         );
     }
     if has_subgrid_items {
@@ -769,6 +770,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     }
     // (A table laid out again sizes the rows of the items that changed from their items.)
     let mut rows_sized = table_rows.then(GridTrackVec::new);
+    let mut table_row_groups = if table_rows { tree.table_row_groups(node) } else { None };
     track_sizing_algorithm(
         tree,
         AbstractAxis::Block,
@@ -786,13 +788,16 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         table_rows,
         replay.as_ref().map(|replay| replay.affected_tracks.as_slice()),
         rows_sized.as_mut(),
+        table_row_groups.as_mut(),
     );
     // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
     rows.iter_mut().for_each(GridTrack::collapse_sized);
     if has_subgrid_items {
         subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Vertical, &rows, false, &subgrid_parent);
     }
-    let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
+    let empty_group_height: f32 =
+        table_row_groups.as_ref().map_or(0.0, |p| p.empty_group_heights.iter().sum());
+    let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>() + empty_group_height;
     // pyro: a subgrid in its columns only keeps its rows for its parent's column sizing.
     if own_subgrid.as_ref().is_some_and(|c| c.columns.is_some() && c.rows.is_none()) {
         subgrid::record_own_rows(tree, node, &rows, inner_node_size.height.unwrap_or(initial_row_sum));
@@ -968,6 +973,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             false,
             None,
             None,
+            None,
         );
         columns.iter_mut().for_each(GridTrack::collapse_sized);
         if has_subgrid_items {
@@ -981,11 +987,19 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         }
 
         // The column widths may have changed, so the items' intrinsic height contributions need to be recomputed
-        // (unless row sizing is being re-run anyway, in which case the caches have already been cleared).
-        if !rerun_row_sizing {
+        // (when row sizing wasn't already flagged, or when container height was indefinite and row tracks contain
+        // percentages / fractional flex tracks that resolve against the recomputed intrinsic container height).
+        if !rerun_row_sizing || parent_height_indefinite {
             // Note: every item must be visited (no short-circuiting) as the closure updates each item's caches
-            intrinsic_row_contribution_changed =
-                items.iter_mut().filter(|item| item.crosses_intrinsic_row && !item.excluded.height).fold(false, |any_changed, item| {
+            intrinsic_row_contribution_changed = items
+                .iter_mut()
+                .filter(|item| {
+                    !item.excluded.height
+                        && (item.crosses_intrinsic_row
+                            || (parent_height_indefinite
+                                && item.track_range_excluding_lines(AbstractAxis::Block).any(|i| rows[i].uses_percentage())))
+                })
+                .fold(false, |any_changed, item| {
                     let grid_area_size = item.grid_area_size(
                         AbstractAxis::Block,
                         &rows,
@@ -1007,7 +1021,54 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
                     any_changed | has_changed
                 });
-            rerun_row_sizing = intrinsic_row_contribution_changed;
+            if !rerun_row_sizing {
+                rerun_row_sizing = intrinsic_row_contribution_changed;
+            } else if intrinsic_row_contribution_changed {
+                // Recompute the container's intrinsic height at the new column widths (with percentage rows
+                // still indefinite) before resolving percentage / fractional-flex rows in Pass 2.
+                items.iter_mut().for_each(|item| {
+                    item.grid_area_size_cache = None;
+                    item.min_content_contribution_cache.height = None;
+                    item.max_content_contribution_cache.height = None;
+                    item.minimum_contribution_cache.height = None;
+                });
+                track_sizing_algorithm(
+                    tree,
+                    AbstractAxis::Block,
+                    inner_min_size.get(AbstractAxis::Block),
+                    inner_max_size.get(AbstractAxis::Block),
+                    align_content,
+                    justify_content,
+                    available_grid_space,
+                    inner_node_size.with(AbstractAxis::Block, None),
+                    &mut rows,
+                    &mut columns,
+                    &mut items,
+                    |track: &GridTrack, _, _| Some(track.measured_size()),
+                    baseline_params(true),
+                    table_rows,
+                    None,
+                    None,
+                    table_row_groups.as_mut(),
+                );
+                let empty_group_height: f32 =
+                    table_row_groups.as_ref().map_or(0.0, |p| p.empty_group_heights.iter().sum());
+                let updated_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>() + empty_group_height;
+                container_border_box.height = resolved_style_size
+                    .get(AbstractAxis::Block)
+                    .unwrap_or_else(|| updated_row_sum + content_box_inset.vertical_axis_sum())
+                    .maybe_clamp(min_size.height, max_size.height)
+                    .max(padding_border_size.height);
+                container_content_box.height =
+                    f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
+                inner_node_size.height = Some(container_content_box.height);
+                items.iter_mut().for_each(|item| {
+                    item.grid_area_size_cache = None;
+                    item.min_content_contribution_cache.height = None;
+                    item.max_content_contribution_cache.height = None;
+                    item.minimum_contribution_cache.height = None;
+                });
+            }
         }
     }
 
@@ -1034,6 +1095,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             table_rows,
             None,
             None,
+            table_row_groups.as_mut(),
         );
         // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
         rows.iter_mut().for_each(GridTrack::collapse_sized);
@@ -1046,7 +1108,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         || (intrinsic_row_contribution_changed && !has_percentage_row)
     {
         let final_column_sum = columns.iter().map(|track| track.base_size).sum::<f32>();
-        let final_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
+        let empty_group_height: f32 =
+            table_row_groups.as_ref().map_or(0.0, |p| p.empty_group_heights.iter().sum());
+        let final_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>() + empty_group_height;
 
         if intrinsic_column_contribution_changed && !has_percentage_column {
             container_border_box.width = resolved_style_size
@@ -1083,7 +1147,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
             }
         }
-        let rows = rows.iter().map(|track| track.base_size).sum::<f32>() + content_box_inset.vertical_axis_sum();
+        let empty_group_height: f32 =
+            table_row_groups.as_ref().map_or(0.0, |p| p.empty_group_heights.iter().sum());
+        let rows = rows.iter().map(|track| track.base_size).sum::<f32>()
+            + empty_group_height
+            + content_box_inset.vertical_axis_sum();
         if container_border_box.height < rows {
             container_border_box.height = rows;
             container_content_box.height = f32_max(0.0, rows - content_box_inset.vertical_axis_sum());
@@ -1194,7 +1262,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 parent_baselines.as_deref(),
             );
             if has_subgrid_items {
-                subgrid::record_subgrid_baselines(tree, &items, axis, synthesis.get(axis));
+                subgrid::record_subgrid_baselines(tree, &items, axis, synthesis.get(axis), direction);
             }
         }
     }
@@ -1319,11 +1387,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     extra_padding: item.content_baseline_padding,
                     end: Size {
                         width: (has_baseline_aligned_item
-                            && item.participates_in_inline_baseline_alignment()
+                            && item.baseline_participates.width
                             && !item.participates_via_content_baseline(AbstractAxis::Inline))
                         .then(|| item.baseline_group_is_end(AbstractAxis::Inline)),
                         height: (has_baseline_aligned_item
-                            && item.participates_in_baseline_alignment()
+                            && item.baseline_participates.height
                             && !item.participates_via_content_baseline(AbstractAxis::Block))
                         .then(|| item.baseline_group_is_end(AbstractAxis::Block)),
                     },
@@ -1517,6 +1585,25 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     } else {
         None
     };
+    let empty_group_boxes = table_row_groups.as_ref().map(|plan| {
+        let dom_row_count = plan.row_constrained.len().min(rows.len() / 2);
+        let mut cursor_y = rows.first().map_or(content_box_inset.top, |t| t.offset);
+        let mut out = Vec::new();
+        for (gi, group) in plan.groups.iter().enumerate() {
+            let end = group.row_end.min(dom_row_count);
+            if group.row_start < end {
+                let last = &rows[2 * (end - 1) + 1];
+                cursor_y = last.offset + last.base_size;
+            } else {
+                let h = plan.empty_group_heights.get(gi).copied().unwrap_or(0.0);
+                if let Some(dom_index) = group.dom_index {
+                    out.push((dom_index, cursor_y, h));
+                }
+                cursor_y += h;
+            }
+        }
+        out
+    });
     let mut detailed_rows =
         DetailedGridTracksInfo::from_grid_tracks_and_track_count(final_row_counts, rows, detailed_row_line_names);
     let mut detailed_columns =
@@ -1532,6 +1619,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             areas,
         },
     );
+    if let Some(boxes) = empty_group_boxes {
+        tree.store_table_empty_group_boxes(node, boxes);
+    }
 
     let oof_positioning_area =
         Some(OofPositioningArea { size: absolute_position_area, offset: absolute_position_offset });

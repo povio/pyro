@@ -1555,6 +1555,19 @@ impl Node {
                 StyloDisplay::inline()
             } else if self.element_data().is_some_and(|el| el.is_button_input()) {
                 stylo_taffy::convert::button_input_display(display)
+            } else if self
+                .element_data()
+                .is_some_and(crate::layout::replaced::is_inline_box)
+                && (matches!(
+                    display.outside(),
+                    DisplayOutside::InternalTable | DisplayOutside::TableCaption
+                ) || display.inside() == DisplayInside::Table)
+            {
+                if display.outside() == DisplayOutside::Block && display.inside() == DisplayInside::Table {
+                    StyloDisplay::Block
+                } else {
+                    StyloDisplay::inline()
+                }
             } else if self.is_fieldset() || crate::layout::multicol::uses_anonymous_content_box(self) {
                 stylo_taffy::convert::fieldset_display(display)
             } else if self.is_rendered_legend_candidate() {

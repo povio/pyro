@@ -625,6 +625,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             false,
             None,
             None,
+            None,
         );
     };
     if !sizing_items.is_empty() || track_count > 0 {
@@ -1282,12 +1283,13 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             );
         }
         if has_subgrid_items {
-            subgrid::record_subgrid_baselines(tree, &resolved_items, g_abstract, synthesis.get(g_abstract));
+            subgrid::record_subgrid_baselines(tree, &resolved_items, g_abstract, synthesis.get(g_abstract), direction);
         }
         for (lane_item, resolved) in lane_items.iter_mut().zip(resolved_items.into_iter()) {
             lane_item.item.baseline_shim = resolved.baseline_shim;
             lane_item.item.baseline_shim_block_end = resolved.baseline_shim_block_end;
             lane_item.item.baseline_shim_inline = resolved.baseline_shim_inline;
+            lane_item.item.baseline_participates = resolved.baseline_participates;
             lane_item.item.content_baseline_padding = resolved.content_baseline_padding;
             lane_item.item.crosses_flexible_column = resolved.crosses_flexible_column;
             lane_item.item.crosses_intrinsic_column = resolved.crosses_intrinsic_column;
@@ -1443,12 +1445,12 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             end: Size {
                 width: (gaxis == AbsoluteAxis::Horizontal
                     && has_baseline_aligned_item
-                    && item.participates_in_inline_baseline_alignment()
+                    && item.baseline_participates.width
                     && !item.participates_via_content_baseline(AbstractAxis::Inline))
                 .then(|| item.baseline_group_is_end(AbstractAxis::Inline)),
                 height: (gaxis == AbsoluteAxis::Vertical
                     && has_baseline_aligned_item
-                    && item.participates_in_baseline_alignment()
+                    && item.baseline_participates.height
                     && !item.participates_via_content_baseline(AbstractAxis::Block))
                 .then(|| item.baseline_group_is_end(AbstractAxis::Block)),
             },
@@ -1911,6 +1913,7 @@ fn intrinsic_auto_repetitions<Tree: LayoutGridContainer>(
         |_track: &GridTrack, parent_size: Option<f32>, _tree: &Tree| parent_size,
         None,
         false,
+        None,
         None,
         None,
     );

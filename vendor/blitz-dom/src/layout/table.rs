@@ -756,6 +756,8 @@ pub struct TableContext {
     /// background and borders) is in the table's box: its top and its height.
     pub grid_box: AtomicRefCell<Option<(f32, f32)>>,
     pub rows: Vec<TableRow>,
+    pub row_groups: Vec<TableRowGroup>,
+    pub empty_group_boxes: AtomicRefCell<Vec<(usize, f32, f32)>>,
     pub columns: Vec<TableColumn>,
     /// The percentage of each `<col>` of an auto table (0 to 1), in the columns' order.
     pub column_percents: Vec<Option<f32>>,
@@ -1863,6 +1865,23 @@ pub struct TableColumn {
     pub group: Option<NodeId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableRowGroupKind {
+    Header,
+    Body,
+    Footer,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableRowGroup {
+    pub node_id: NodeId,
+    pub kind: TableRowGroupKind,
+    pub row_start: usize,
+    pub row_count: usize,
+    pub length_height: Option<f32>,
+    pub percent_height: Option<f32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TableRow {
     // kind: TableItemKind,
@@ -1871,6 +1890,8 @@ pub struct TableRow {
     pub group: Option<NodeId>,
     /// The row's specified `height`, if it is a length
     pub height: Option<f32>,
+    /// The row's specified `height`, if it is a percentage (0.0..=1.0+)
+    pub percent_height: Option<f32>,
     /// Whether the row or any cell originating in it (and spanning only this row) has a
     /// specified length `height`. Such rows do not receive excess table height when there
     /// are unconstrained rows to receive it instead.
@@ -1882,6 +1903,23 @@ pub struct TableRow {
     /// pyro: `visibility: collapse` (the row's, or inherited from its group): the row takes no
     /// height and its cells paint nothing (CSS 2.1 §17.5.5).
     pub collapsed: bool,
+}
+
+/// pyro: specified block-size of a table row or row group in the table's writing mode (`(length, percent)`).
+fn table_block_size(node: &crate::Node, wm: WritingMode) -> (Option<f32>, Option<f32>) {
+    let raw = if wm.is_vertical() {
+        table_taffy_style(node, wm).size.height.into_raw()
+    } else {
+        let Some(size) = physical_size(node) else {
+            return (None, None);
+        };
+        size.height.into_raw()
+    };
+    match raw.tag() {
+        taffy::CompactLength::LENGTH_TAG => (Some(raw.value()), None),
+        taffy::CompactLength::PERCENT_TAG => (None, Some(raw.value())),
+        _ => (None, None),
+    }
 }
 
 /// The used width of one border side: border widths are not adjusted for
@@ -2023,6 +2061,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     let mut cells: Vec<TableCell> = Vec::new();
     let mut oof_children: Vec<(NodeId, taffy::Position, u16)> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
+    let mut row_groups: Vec<TableRowGroup> = Vec::new();
     let mut row = 0u16;
     let mut cursor = ColumnCursor::default();
 
@@ -2142,6 +2181,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
                 &mut cells,
                 &mut oof_children,
                 &mut rows,
+                &mut row_groups,
                 &mut column_sizes,
                 &mut first_cell_border,
                 &mut percent_columns,
@@ -2369,8 +2409,13 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             // In the separated borders model, `border-spacing` also applies between
             // the table border and the outermost cells, in addition to between cells.
             // pyro: none in a table without rows/columns (empty `<tr></tr>` or caption alone), as Chromium.
+            let empty_auto_grid = style.grid_template_columns.is_empty()
+                && style.size.height.into_raw().tag() == taffy::CompactLength::AUTO_TAG
+                && style.min_size.height.into_raw().tag() == taffy::CompactLength::AUTO_TAG
+                && rows.iter().all(|r| r.height.is_none())
+                && row_groups.iter().all(|g| g.length_height.is_none());
             let spacing_x = if style.grid_template_columns.is_empty() { 0.0 } else { border_spacing.width.px() };
-            let spacing_y = if rows.is_empty() { 0.0 } else { border_spacing.height.px() };
+            let spacing_y = if rows.is_empty() || empty_auto_grid { 0.0 } else { border_spacing.height.px() };
             let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
             style.padding = taffy::Rect {
                 left: style_helpers::length(padding.left + spacing_x),
@@ -2548,8 +2593,11 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         || through_contents
         || cells.iter().any(|cell| doc.nodes[cell.node_id].is_anonymous())
         || rows.iter().any(|row| doc.nodes[row.node_id].is_anonymous());
-    let incremental =
-        !generated && !has_rowspan && oof_children.is_empty() && cells_follow_rows(&rows, &cells, 0);
+    let incremental = !generated
+        && !has_rowspan
+        && oof_children.is_empty()
+        && !row_groups.iter().any(|g| g.row_count == 0)
+        && cells_follow_rows(&rows, &cells, 0);
     let cells_percent = cells.iter().filter(|cell| cell.percent_width).count();
     let baseline_cells = cells.iter().any(|cell| cell.baseline);
     for (at, cell) in cells.iter().enumerate() {
@@ -2577,6 +2625,8 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         captions,
         grid_box: AtomicRefCell::new(None),
         rows,
+        row_groups,
+        empty_group_boxes: AtomicRefCell::new(Vec::new()),
         columns,
         column_percents,
         computed_grid_info: AtomicRefCell::new(None),
@@ -2716,6 +2766,14 @@ fn group_border_kept(ctx: &TableContext, group: &crate::Node) -> bool {
         .iter()
         .find(|(id, _)| *id == group.id)
         .is_some_and(|(_, kept)| std::ptr::eq(&**kept, border) || **kept == *border)
+}
+
+fn group_height_kept(ctx: &TableContext, group: &crate::Node, wm: WritingMode) -> bool {
+    let (len, pct) = table_block_size(group, wm);
+    ctx.row_groups
+        .iter()
+        .find(|g| g.node_id == group.id)
+        .is_some_and(|g| g.length_height == len && g.percent_height == pct)
 }
 
 fn changed(node: &crate::Node) -> bool {
@@ -2989,7 +3047,7 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
         match display.inside() {
             DisplayInside::TableRowGroup => {
                 // A collapsed table resolves its borders with its row groups'.
-                if own && !group_border_kept(ctx, node) {
+                if own && (!group_border_kept(ctx, node) || !group_height_kept(ctx, node, doc.nodes[table].writing_mode())) {
                     return None;
                 }
                 if !group_changes(doc, ctx, child, own, &mut changes) {
@@ -3060,6 +3118,7 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
                 &mut cells,
                 &mut oof,
                 &mut rows,
+                &mut Vec::new(),
                 &mut columns,
                 &mut first_cell_border,
                 &mut percent_columns,
@@ -3358,6 +3417,16 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
     // pyro: a collapsed row takes its border spacing with it (taffy `Style::collapsed_rows`).
     ctx.style.collapsed_rows = collapsed_rows(doc, &ctx.rows);
     ctx.style.collapsed_columns = collapsed_columns(doc, &ctx.columns);
+    for group in &mut ctx.row_groups {
+        if let Some(start) = ctx.rows.iter().position(|r| r.group == Some(group.node_id)) {
+            let count = ctx.rows[start..].iter().take_while(|r| r.group == Some(group.node_id)).count();
+            group.row_start = start;
+            group.row_count = count;
+        } else {
+            group.row_start = ctx.rows.len();
+            group.row_count = 0;
+        }
+    }
     if boxes_changed {
         let (before, after) = (doc.nodes[table].before(), doc.nodes[table].after());
         let layout_children = before
@@ -3726,6 +3795,7 @@ fn collect_table_cells(
     cells: &mut Vec<TableCell>,
     oof_children: &mut Vec<(NodeId, taffy::Position, u16)>,
     rows: &mut Vec<TableRow>,
+    row_groups: &mut Vec<TableRowGroup>,
     columns: &mut Vec<TrackSizingFunction>,
     first_cell_border: &mut Option<ServoArc<Border>>,
     percent_columns: &mut Vec<(u16, f32, f32)>,
@@ -3764,9 +3834,26 @@ fn collect_table_cells(
         | DisplayInside::TableHeaderGroup
         | DisplayInside::TableFooterGroup
         | DisplayInside::Contents => {
+            let group_index = (display.inside() != DisplayInside::Contents).then(|| {
+                let kind = match display.inside() {
+                    DisplayInside::TableHeaderGroup => TableRowGroupKind::Header,
+                    DisplayInside::TableFooterGroup => TableRowGroupKind::Footer,
+                    _ => TableRowGroupKind::Body,
+                };
+                let (length_height, percent_height) = table_block_size(node, wm);
+                let idx = row_groups.len();
+                row_groups.push(TableRowGroup {
+                    node_id,
+                    kind,
+                    row_start: rows.len(),
+                    row_count: 0,
+                    length_height,
+                    percent_height,
+                });
+                idx
+            });
             drop_part_box(doc, node_id);
             let first_row = rows.len();
-            let first_cell = cells.len();
             if display.inside() != DisplayInside::Contents {
                 cursor.end_group();
             }
@@ -3798,6 +3885,7 @@ fn collect_table_cells(
                     cells,
                     oof_children,
                     rows,
+                    row_groups,
                     columns,
                     first_cell_border,
                     percent_columns,
@@ -3807,41 +3895,12 @@ fn collect_table_cells(
             if fixed.is_none() {
                 doc.nodes[node_id].children = own;
             }
-            if display.inside() != DisplayInside::Contents {
+            if let Some(group_index) = group_index {
                 cursor.end_group();
                 for row in &mut rows[first_row..] {
                     row.group.get_or_insert(node_id);
                 }
-                // pyro: a row group's `height` is a minimum of the rows it holds (css-tables-3 § 3.9 "computing row
-                // measures"): when they add up to less, they grow in proportion to what they ask for (a lone row
-                // takes it all). Their asking is their `height`, else their tallest single-row cell's. Known only for
-                // rows that ask something (the content of the others is laid out later), and without collapsed
-                // borders (a row's `height` covers half of them). WPT css-tables
-                // `height-distribution/computing-row-measure-0`, `-1`.
-                let group_height = (!wm.is_vertical() && border_collapse == BorderCollapse::Separate)
-                    .then(|| physical_size(&doc.nodes[node_id]))
-                    .flatten()
-                    .and_then(|size| (size.height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.height.value()));
-                if let Some(group_height) = group_height.filter(|&height| height > 0.0 && rows.len() > first_row) {
-                    let asks: Vec<f32> = (first_row..rows.len())
-                        .map(|index| {
-                            let cell_height = cells[first_cell..]
-                                .iter()
-                                .filter(|cell| cell.row as usize == index && cell.rowspan == 1)
-                                .filter_map(|cell| cell.min_height)
-                                .fold(0.0, f32::max);
-                            rows[index].height.unwrap_or(0.0).max(cell_height)
-                        })
-                        .collect();
-                    let total: f32 = asks.iter().sum();
-                    let known = asks.len() == 1 || asks.iter().all(|&ask| ask > 0.0);
-                    if known && group_height > total + 0.01 {
-                        for (row, ask) in rows[first_row..].iter_mut().zip(asks) {
-                            row.height = Some(if total > 0.0 { ask * group_height / total } else { group_height });
-                            row.is_constrained = true;
-                        }
-                    }
-                }
+                row_groups[group_index].row_count = rows.len() - first_row;
             }
         }
         DisplayInside::TableRow => {
@@ -3851,14 +3910,7 @@ fn collect_table_cells(
 
             // (Its block size in the table's writing mode: a vertical table's row is as wide as its
             // `width`; WPT css-tables `paint/col-paint-vrl-rtl`.)
-            let height = if wm.is_vertical() {
-                let size = table_taffy_style(node, wm).size;
-                (size.height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.height.value())
-            } else {
-                physical_size(node).and_then(|size| {
-                    (size.height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.height.value())
-                })
-            };
+            let (height, percent_height) = table_block_size(node, wm);
             let collapsed = node.primary_styles().is_some_and(|style| {
                 style.get_inherited_box().visibility == style::computed_values::visibility::T::Collapse
             });
@@ -3866,6 +3918,7 @@ fn collect_table_cells(
                 node_id,
                 group: None,
                 height,
+                percent_height,
                 is_constrained: height.is_some(),
                 cell_count: 0,
                 columns: 0,
@@ -3894,6 +3947,7 @@ fn collect_table_cells(
                     cells,
                     oof_children,
                     rows,
+                    row_groups,
                     columns,
                     first_cell_border,
                     percent_columns,
@@ -4597,6 +4651,70 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
         detailed_grid_info: DetailedGridInfo<Atom>,
     ) {
         *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
+    }
+
+    fn table_row_groups(&self, _node_id: taffy::NodeId) -> Option<taffy::TableRowGroupsPlan> {
+        if self.ctx.rows.is_empty() && self.ctx.row_groups.is_empty() {
+            return None;
+        }
+        let collapsed_gutter = match (self.ctx.border_collapse, &self.ctx.collapsed_edges) {
+            (BorderCollapse::Collapse, None) => self.ctx.collapse_gap.1,
+            _ => 0.0,
+        };
+        let mut groups = Vec::new();
+        let mut g_idx = 0usize;
+        let mut r = 0usize;
+        while r < self.ctx.rows.len() || g_idx < self.ctx.row_groups.len() {
+            while g_idx < self.ctx.row_groups.len() && self.ctx.row_groups[g_idx].row_start <= r {
+                let g = &self.ctx.row_groups[g_idx];
+                groups.push(taffy::TableRowGroupSpec {
+                    row_start: g.row_start,
+                    row_end: g.row_start + g.row_count,
+                    dom_index: Some(g_idx),
+                    is_tbody: g.kind == TableRowGroupKind::Body,
+                    length_height: g.length_height,
+                    percent_height: g.percent_height,
+                });
+                r = r.max(g.row_start + g.row_count);
+                g_idx += 1;
+            }
+            if r < self.ctx.rows.len() {
+                let next_group_start = self
+                    .ctx
+                    .row_groups
+                    .get(g_idx)
+                    .map_or(self.ctx.rows.len(), |g| g.row_start.min(self.ctx.rows.len()));
+                let end = (r..next_group_start)
+                    .take_while(|&idx| self.ctx.rows[idx].group.is_none())
+                    .last()
+                    .map_or(r, |last| last + 1);
+                if end > r {
+                    groups.push(taffy::TableRowGroupSpec {
+                        row_start: r,
+                        row_end: end,
+                        dom_index: None,
+                        is_tbody: true,
+                        length_height: None,
+                        percent_height: None,
+                    });
+                    r = end;
+                } else {
+                    r += 1;
+                }
+            }
+        }
+        Some(taffy::TableRowGroupsPlan {
+            groups,
+            row_constrained: self.ctx.rows.iter().map(|row| row.is_constrained).collect(),
+            row_percent_height: self.ctx.rows.iter().map(|row| row.percent_height).collect(),
+            row_collapsed: self.ctx.rows.iter().map(|row| row.collapsed).collect(),
+            collapsed_gutter,
+            empty_group_heights: Vec::new(),
+        })
+    }
+
+    fn store_table_empty_group_boxes(&mut self, _node_id: taffy::NodeId, boxes: Vec<(usize, f32, f32)>) {
+        *self.ctx.empty_group_boxes.borrow_mut() = boxes;
     }
 }
 

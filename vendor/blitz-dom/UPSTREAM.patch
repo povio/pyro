@@ -13320,8 +13320,8 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
  
              classification.all_out_of_flow = false;
 -            match display.outside() {
-+            let effective_outside = if matches!(display.outside(), DisplayOutside::InternalTable)
-+                && child.element_data().is_some_and(super::replaced::is_replaced)
++            let effective_outside = if matches!(display.outside(), DisplayOutside::InternalTable | DisplayOutside::TableCaption)
++                && child.element_data().is_some_and(super::replaced::is_inline_box)
 +            {
 +                DisplayOutside::Inline
 +            } else {
@@ -15712,8 +15712,8 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
          let display_inside = child_display.inside();
          let display_outside = if contains_block {
              DisplayOutside::Block
-+        } else if matches!(child_display.outside(), DisplayOutside::InternalTable)
-+            && doc.nodes[child_id].element_data().is_some_and(super::replaced::is_replaced)
++        } else if matches!(child_display.outside(), DisplayOutside::InternalTable | DisplayOutside::TableCaption)
++            && doc.nodes[child_id].element_data().is_some_and(super::replaced::is_inline_box)
 +        {
 +            DisplayOutside::Inline
          } else {
@@ -16097,7 +16097,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
      ) {
          let node = &mut nodes[node_id];
  
-@@ -992,50 +3478,109 @@
+@@ -992,50 +3478,112 @@
  
                  let display = node.display_style().unwrap_or(Display::inline());
  
@@ -16168,7 +16168,10 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
 -                        layout_children.push(node_id);
 +                        // pyro: a table part in an inline box is in an anonymous inline table, a box
 +                        // of the inline content once, at its first part (`table_fixup`).
-+                        match (display.outside() == DisplayOutside::InternalTable)
++                        let is_inline_replaced = nodes[node_id]
++                            .element_data()
++                            .is_some_and(super::replaced::is_inline_box);
++                        match (display.outside() == DisplayOutside::InternalTable && !is_inline_replaced)
 +                            .then(|| super::table_fixup::inline_table_of(nodes, node_id))
 +                            .flatten()
 +                        {
@@ -16177,7 +16180,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
 +                            None => layout_children.push(node_id),
 +                        }
 +                        // pyro: a table part in an inline box (`table_fixup`).
-+                        if display.outside() == DisplayOutside::InternalTable {
++                        if display.outside() == DisplayOutside::InternalTable && !is_inline_replaced {
 +                            if let Some(parent) = nodes[node_id].parent {
 +                                nodes[parent].flags.insert(NodeFlags::ENCLOSES_TABLE_PARTS);
 +                            }
@@ -57886,7 +57889,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
  }
  
  // Deliberately not `Clone`: `style` may hold raw pointers into `calc_values`.
-@@ -43,135 +746,1210 @@
+@@ -43,135 +746,1248 @@
      pub cells: Vec<TableCell>,
      /// Absolutely positioned descendants of the table's row groups and rows (and of the
      /// table itself). They take no part in the table grid.
@@ -57901,6 +57904,8 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    /// background and borders) is in the table's box: its top and its height.
 +    pub grid_box: AtomicRefCell<Option<(f32, f32)>>,
      pub rows: Vec<TableRow>,
++    pub row_groups: Vec<TableRowGroup>,
++    pub empty_group_boxes: AtomicRefCell<Vec<(usize, f32, f32)>>,
      pub columns: Vec<TableColumn>,
 +    /// The percentage of each `<col>` of an auto table (0 to 1), in the columns' order.
 +    pub column_percents: Vec<Option<f32>>,
@@ -59097,6 +59102,23 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    pub group: Option<NodeId>,
 +}
 +
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TableRowGroupKind {
++    Header,
++    Body,
++    Footer,
++}
++
++#[derive(Debug, Clone)]
++pub struct TableRowGroup {
++    pub node_id: NodeId,
++    pub kind: TableRowGroupKind,
++    pub row_start: usize,
++    pub row_count: usize,
++    pub length_height: Option<f32>,
++    pub percent_height: Option<f32>,
++}
++
 +#[derive(Debug, Clone)]
 +pub struct TableRow {
 +    // kind: TableItemKind,
@@ -59105,6 +59127,8 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    pub group: Option<NodeId>,
 +    /// The row's specified `height`, if it is a length
 +    pub height: Option<f32>,
++    /// The row's specified `height`, if it is a percentage (0.0..=1.0+)
++    pub percent_height: Option<f32>,
 +    /// Whether the row or any cell originating in it (and spanning only this row) has a
 +    /// specified length `height`. Such rows do not receive excess table height when there
 +    /// are unconstrained rows to receive it instead.
@@ -59116,6 +59140,23 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    /// pyro: `visibility: collapse` (the row's, or inherited from its group): the row takes no
 +    /// height and its cells paint nothing (CSS 2.1 §17.5.5).
 +    pub collapsed: bool,
++}
++
++/// pyro: specified block-size of a table row or row group in the table's writing mode (`(length, percent)`).
++fn table_block_size(node: &crate::Node, wm: WritingMode) -> (Option<f32>, Option<f32>) {
++    let raw = if wm.is_vertical() {
++        table_taffy_style(node, wm).size.height.into_raw()
++    } else {
++        let Some(size) = physical_size(node) else {
++            return (None, None);
++        };
++        size.height.into_raw()
++    };
++    match raw.tag() {
++        taffy::CompactLength::LENGTH_TAG => (Some(raw.value()), None),
++        taffy::CompactLength::PERCENT_TAG => (None, Some(raw.value())),
++        _ => (None, None),
++    }
 +}
 +
 +/// The used width of one border side: border widths are not adjusted for
@@ -59187,7 +59228,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      percent: f32,
      length: f32,
  ) -> TrackSizingFunction {
-@@ -193,246 +1971,1430 @@
+@@ -193,246 +2009,1461 @@
              // is kept alive by `calc_values` for as long as the TableContext exists.
              unsafe { taffy::Dimension::from_raw(taffy::CompactLength::calc(ptr)) }
          }
@@ -59245,6 +59286,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    let mut cells: Vec<TableCell> = Vec::new();
 +    let mut oof_children: Vec<(NodeId, taffy::Position, u16)> = Vec::new();
 +    let mut rows: Vec<TableRow> = Vec::new();
++    let mut row_groups: Vec<TableRowGroup> = Vec::new();
 +    let mut row = 0u16;
 +    let mut cursor = ColumnCursor::default();
 +
@@ -59364,6 +59406,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +                &mut cells,
 +                &mut oof_children,
 +                &mut rows,
++                &mut row_groups,
 +                &mut column_sizes,
 +                &mut first_cell_border,
 +                &mut percent_columns,
@@ -59591,8 +59634,13 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +            // In the separated borders model, `border-spacing` also applies between
 +            // the table border and the outermost cells, in addition to between cells.
 +            // pyro: none in a table without rows/columns (empty `<tr></tr>` or caption alone), as Chromium.
++            let empty_auto_grid = style.grid_template_columns.is_empty()
++                && style.size.height.into_raw().tag() == taffy::CompactLength::AUTO_TAG
++                && style.min_size.height.into_raw().tag() == taffy::CompactLength::AUTO_TAG
++                && rows.iter().all(|r| r.height.is_none())
++                && row_groups.iter().all(|g| g.length_height.is_none());
 +            let spacing_x = if style.grid_template_columns.is_empty() { 0.0 } else { border_spacing.width.px() };
-+            let spacing_y = if rows.is_empty() { 0.0 } else { border_spacing.height.px() };
++            let spacing_y = if rows.is_empty() || empty_auto_grid { 0.0 } else { border_spacing.height.px() };
 +            let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
 +            style.padding = taffy::Rect {
 +                left: style_helpers::length(padding.left + spacing_x),
@@ -59626,7 +59674,17 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      };
 -    calc_values.push(value);
 -    dim.into()
-+
+-}
+ 
+-pub(crate) fn build_table_context(
+-    doc: &mut BaseDocument,
+-    table_root_node_id: NodeId,
+-) -> (TableContext, Vec<NodeId>) {
+-    let mut cells: Vec<TableCell> = Vec::new();
+-    let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
+-    let mut rows: Vec<TableRow> = Vec::new();
+-    let mut row = 0u16;
+-    let mut cursor = ColumnCursor::default();
 +    if border_collapse == BorderCollapse::Collapse {
 +        style.border = taffy::Rect {
 +            left: style.gap.width,
@@ -59637,7 +59695,9 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        // pyro: a table in the collapsing border model has no padding (CSS 2.1 §17.6.2).
 +        style.padding = taffy::Rect::ZERO.map(style_helpers::length);
 +    }
-+
+ 
+-    let wm = table_wm(doc, table_root_node_id);
+-    let root_node = &mut doc.nodes[table_root_node_id];
 +    // pyro: a table whose collapsed borders are not one uniform grid has each cell keep half
 +    // of the borders around it, and the table half of its outer ones, as Chromium's boxes do.
 +    let collapse_gap = (style.gap.width.into_raw().value(), style.gap.height.into_raw().value());
@@ -59701,7 +59761,8 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +            subtract_content_box_spacing_lengths(&mut style, collapse_gap);
 +        }
 +    }
-+
+ 
+-    let children = std::mem::take(&mut root_node.children);
 +    let spacing_less = if style.box_sizing == taffy::BoxSizing::ContentBox {
 +        match border_collapse {
 +            BorderCollapse::Separate => (
@@ -59713,7 +59774,9 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    } else {
 +        (0.0, 0.0)
 +    };
-+
+ 
+-    let Some(stylo_styles) = root_node.primary_styles() else {
+-        panic!("Ignoring table because it has no styles");
 +    // pyro: a fixed table is never narrower than its columns' widths and the spacing between
 +    // them (CSS 2.1 §17.5.2.1: the greater of its `width` and that sum).
 +    if is_fixed && style.min_size.width.into_raw().tag() != taffy::CompactLength::PERCENT_TAG {
@@ -59772,8 +59835,11 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        || through_contents
 +        || cells.iter().any(|cell| doc.nodes[cell.node_id].is_anonymous())
 +        || rows.iter().any(|row| doc.nodes[row.node_id].is_anonymous());
-+    let incremental =
-+        !generated && !has_rowspan && oof_children.is_empty() && cells_follow_rows(&rows, &cells, 0);
++    let incremental = !generated
++        && !has_rowspan
++        && oof_children.is_empty()
++        && !row_groups.iter().any(|g| g.row_count == 0)
++        && cells_follow_rows(&rows, &cells, 0);
 +    let cells_percent = cells.iter().filter(|cell| cell.percent_width).count();
 +    let baseline_cells = cells.iter().any(|cell| cell.baseline);
 +    for (at, cell) in cells.iter().enumerate() {
@@ -59801,6 +59867,8 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        captions,
 +        grid_box: AtomicRefCell::new(None),
 +        rows,
++        row_groups,
++        empty_group_boxes: AtomicRefCell::new(Vec::new()),
 +        columns,
 +        column_percents,
 +        computed_grid_info: AtomicRefCell::new(None),
@@ -59824,10 +59892,20 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        placement,
 +        baseline_cells,
 +        calc_values,
-+    };
+     };
 +    BuiltTable { context, layout_children, anonymous }
 +}
-+
+ 
+-    let mut style = table_taffy_style(&stylo_styles, wm);
+-    style.item_is_table = true;
+-    // Use `dense` row-flow so that each cell scans the row from its
+-    // leftmost column for the first free track. Without `dense`,
+-    // `place_definite_secondary_axis_item` keeps a per-item secondary
+-    // cursor across rows, which means cells in later rows do not
+-    // backfill columns freed up by rowspan cells from earlier rows.
+-    style.grid_auto_flow = taffy::GridAutoFlow::RowDense;
+-    style.grid_auto_columns = Vec::new();
+-    style.grid_auto_rows = Vec::new();
 +/// Whether a collapsed table's borders are cells' and the table's own (not one uniform grid of
 +/// gutters as wide as the first cell's borders).
 +///
@@ -59839,7 +59917,11 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    }
 +    !edges.is_empty() && edges.uniform() != Some(gap) || (edges.is_empty() && gap != (0.0, 0.0))
 +}
-+
+ 
+-    // The fixed table layout algorithm only applies when the table has a non-auto width
+-    let is_fixed = match stylo_styles.clone_table_layout() {
+-        TableLayout::Fixed => !style.size.width.is_auto(),
+-        TableLayout::Auto => false,
 +/// The table's border: half of the widest collapsed border on each of its sides.
 +fn collapsed_table_border(edges: &CollapsedEdges) -> taffy::Rect<taffy::LengthPercentage> {
 +    let half_max = |it: &mut dyn Iterator<Item = f32>| it.fold(0.0f32, f32::max) / 2.0;
@@ -59852,20 +59934,12 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +            half_max(&mut (0..r).map(|i| edges.vertical_at(i, 0).width)),
 +        ])
 +        .map(style_helpers::length)
- }
- 
--pub(crate) fn build_table_context(
++}
++
 +/// Gives `cell` (in grid `area`) half of the collapsed borders around it, adding them to its
 +/// minimum sizes. Returns whether that changed the cell's box.
 +fn apply_collapsed_borders(
-     doc: &mut BaseDocument,
--    table_root_node_id: NodeId,
--) -> (TableContext, Vec<NodeId>) {
--    let mut cells: Vec<TableCell> = Vec::new();
--    let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
--    let mut rows: Vec<TableRow> = Vec::new();
--    let mut row = 0u16;
--    let mut cursor = ColumnCursor::default();
++    doc: &mut BaseDocument,
 +    cell: &mut TableCell,
 +    (r0, c0, r1, c1): (usize, usize, usize, usize),
 +    edges: &CollapsedEdges,
@@ -59891,7 +59965,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        right: style_helpers::length(right),
 +        top: style_helpers::length(top),
 +        bottom: style_helpers::length(bottom),
-+    };
+     };
 +    let min_height = match cell.height_base {
 +        Some((height, content_box)) => Some(if content_box { height + top + bottom } else { height }),
 +        None => cell.min_height_base,
@@ -59913,8 +59987,8 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    changed
 +}
  
--    let wm = table_wm(doc, table_root_node_id);
--    let root_node = &mut doc.nodes[table_root_node_id];
+-    let border_collapse = stylo_styles.clone_border_collapse();
+-    let border_spacing = stylo_styles.clone_border_spacing().0;
 +/// Whether each row's cells follow those of the rows before it in `cells` (`TableRow::cell_count`),
 +/// the rows numbered from `first`: what `update_table_context` relies on to find a row's cells.
 +fn cells_follow_rows(rows: &[TableRow], cells: &[TableCell], first: usize) -> bool {
@@ -59929,7 +60003,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    at == cells.len()
 +}
  
--    let children = std::mem::take(&mut root_node.children);
+-    drop(stylo_styles);
 +/// Rows `old` of the table, to be replaced by what `rows` (row nodes, in order) collect to.
 +struct RowChange {
 +    old: Range<usize>,
@@ -59937,9 +60011,10 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    group: Option<NodeId>,
 +}
  
--    let Some(stylo_styles) = root_node.primary_styles() else {
--        panic!("Ignoring table because it has no styles");
--    };
+-    let mut columns: Vec<TableColumn> = Vec::new();
+-    let mut column_sizes: Vec<taffy::TrackSizingFunction> = Vec::new();
+-    for child_id in children.iter().copied() {
+-        collect_columns(doc, child_id, wm, &mut columns, &mut column_sizes);
 +/// Whether the node or its subtree changed in this pass (a restyle damages a node without marking
 +/// it as having damaged descendants).
 +/// pyro: whether a row group of a collapsed table has the border its collapsed borders
@@ -59947,7 +60022,13 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +fn group_border_kept(ctx: &TableContext, group: &crate::Node) -> bool {
 +    if ctx.border_collapse != BorderCollapse::Collapse {
 +        return true;
-+    }
+     }
+-    // Percentage column widths only take effect in the fixed table layout algorithm
+-    if !is_fixed {
+-        for column in column_sizes.iter_mut() {
+-            if column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG {
+-                *column = style_helpers::auto();
+-            }
 +    let Some(styles) = group.primary_styles() else { return false };
 +    let border = styles.get_border();
 +    ctx.group_borders
@@ -59955,25 +60036,19 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        .find(|(id, _)| *id == group.id)
 +        .is_some_and(|(_, kept)| std::ptr::eq(&**kept, border) || **kept == *border)
 +}
- 
--    let mut style = table_taffy_style(&stylo_styles, wm);
--    style.item_is_table = true;
--    // Use `dense` row-flow so that each cell scans the row from its
--    // leftmost column for the first free track. Without `dense`,
--    // `place_definite_secondary_axis_item` keeps a per-item secondary
--    // cursor across rows, which means cells in later rows do not
--    // backfill columns freed up by rowspan cells from earlier rows.
--    style.grid_auto_flow = taffy::GridAutoFlow::RowDense;
--    style.grid_auto_columns = Vec::new();
--    style.grid_auto_rows = Vec::new();
++
++fn group_height_kept(ctx: &TableContext, group: &crate::Node, wm: WritingMode) -> bool {
++    let (len, pct) = table_block_size(group, wm);
++    ctx.row_groups
++        .iter()
++        .find(|g| g.node_id == group.id)
++        .is_some_and(|g| g.length_height == len && g.percent_height == pct)
++}
++
 +fn changed(node: &crate::Node) -> bool {
 +    node.flags.contains(NodeFlags::OWN_LAYOUT_DAMAGE) || node.has_damaged_descendants()
 +}
- 
--    // The fixed table layout algorithm only applies when the table has a non-auto width
--    let is_fixed = match stylo_styles.clone_table_layout() {
--        TableLayout::Fixed => !style.size.width.is_auto(),
--        TableLayout::Auto => false,
++
 +/// Whether a row needs collecting again: it, or a cell in it, changed (a mutation or a restyle of its
 +/// own that reaches layout; a cell whose colour or background changed is no change to the row).
 +/// `None`: a change the row's cells can't be told from (in a `display: contents` box).
@@ -59996,8 +60071,21 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        }
 +        if child.display_style().is_some_and(|d| d.inside() == DisplayInside::Contents) {
 +            return None;
-+        }
-+    }
+         }
+     }
+-    let mut first_cell_border: Option<ServoArc<Border>> = None;
+-    // Percentage widths set on first-row cells: (column index, percentage, padding + border)
+-    let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
+-    let mut calc_values: Vec<LengthPercentage> = Vec::new();
+-    // Header row groups are laid out before other rows, and footer row groups after
+-    let row_group_order = |doc: &BaseDocument, child_id: NodeId| -> u8 {
+-        let display = doc.nodes[child_id]
+-            .primary_styles()
+-            .map(|s| s.clone_display());
+-        match display.map(|d| d.inside()) {
+-            Some(DisplayInside::TableHeaderGroup) => 0,
+-            Some(DisplayInside::TableFooterGroup) => 2,
+-            _ => 1,
 +    Some(false)
 +}
 +
@@ -60017,7 +60105,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        let row = ctx.rows[at].node_id;
 +        if !changed(&doc.nodes[row]) {
 +            return true;
-+        }
+         }
 +        match row_changed(doc, row) {
 +            Some(true) => changes.push(RowChange { old: at..at + 1, rows: vec![row], group: Some(group) }),
 +            Some(false) => {}
@@ -60025,13 +60113,16 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        }
 +        true
      };
+-    for order in 0..3 {
+-        for child_id in children.iter().copied() {
+-            if row_group_order(doc, child_id) != order {
 +    if !own {
 +        // The same children: the rows in order, among boxes the table ignores.
 +        let mut at = g0;
 +        for &child in children.iter() {
 +            if !doc.nodes[child].is_element() {
-+                continue;
-+            }
+                 continue;
+             }
 +            if at < g1 && ctx.rows[at].node_id == child {
 +                if !single(at, changes) {
 +                    return false;
@@ -60089,9 +60180,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    }
 +    true
 +}
- 
--    let border_collapse = stylo_styles.clone_border_collapse();
--    let border_spacing = stylo_styles.clone_border_spacing().0;
++
 +/// The cells of `table` (at `at`, the fractional part of its position) whose rounding may have changed
 +/// since it was last rounded: those its grid placed since, if it sits on the pixel grid as it did then
 +/// (`None`: all).
@@ -60111,18 +60200,13 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    let cells = ctx.placed.borrow_mut().take_round(at)?;
 +    Some(cells.into_iter().filter_map(|index| ctx.cells.get(index).map(|cell| cell.node_id)).collect())
 +}
- 
--    drop(stylo_styles);
++
 +/// Whether `resolve_transforms` keeps the overflow of `ctx`'s cells between passes
 +/// (`table_cells_overflow`): a table whose layout children are its cells and pseudo-elements.
 +pub(crate) fn keeps_cells(ctx: &TableContext) -> bool {
 +    ctx.incremental && ctx.oof_children.is_empty()
 +}
- 
--    let mut columns: Vec<TableColumn> = Vec::new();
--    let mut column_sizes: Vec<taffy::TrackSizingFunction> = Vec::new();
--    for child_id in children.iter().copied() {
--        collect_columns(doc, child_id, wm, &mut columns, &mut column_sizes);
++
 +/// pyro: the layout children `resolve_layout_children` visits in `table` when the table is
 +/// neither built again nor updated (a change inside its cells): the cells damage propagation noted
 +/// as changed in layout since the grid's last layout (`TableContext::changed_cells`), and the
@@ -60135,12 +60219,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    let node = &doc.nodes[table];
 +    if !node.flags.is_table_root() {
 +        return None;
-     }
--    // Percentage column widths only take effect in the fixed table layout algorithm
--    if !is_fixed {
--        for column in column_sizes.iter_mut() {
--            if column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG {
--                *column = style_helpers::auto();
++    }
 +    let SpecialElementData::TableRoot(ctx) = &node.data.downcast_element()?.special_data else { return None };
 +    if !keeps_cells(ctx) {
 +        return None;
@@ -60247,27 +60326,13 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        if display.outside() == DisplayOutside::None || absolute {
 +            if own {
 +                return None;
-             }
++            }
 +            continue;
-         }
--    }
--    let mut first_cell_border: Option<ServoArc<Border>> = None;
--    // Percentage widths set on first-row cells: (column index, percentage, padding + border)
--    let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
--    let mut calc_values: Vec<LengthPercentage> = Vec::new();
--    // Header row groups are laid out before other rows, and footer row groups after
--    let row_group_order = |doc: &BaseDocument, child_id: NodeId| -> u8 {
--        let display = doc.nodes[child_id]
--            .primary_styles()
--            .map(|s| s.clone_display());
--        match display.map(|d| d.inside()) {
--            Some(DisplayInside::TableHeaderGroup) => 0,
--            Some(DisplayInside::TableFooterGroup) => 2,
--            _ => 1,
++        }
 +        match display.inside() {
 +            DisplayInside::TableRowGroup => {
 +                // A collapsed table resolves its borders with its row groups'.
-+                if own && !group_border_kept(ctx, node) {
++                if own && (!group_border_kept(ctx, node) || !group_height_kept(ctx, node, doc.nodes[table].writing_mode())) {
 +                    return None;
 +                }
 +                if !group_changes(doc, ctx, child, own, &mut changes) {
@@ -60289,12 +60354,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +            }
 +            DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes if !own => {}
 +            _ => return None,
-         }
--    };
--    for order in 0..3 {
--        for child_id in children.iter().copied() {
--            if row_group_order(doc, child_id) != order {
--                continue;
++        }
 +    }
 +    changes.sort_by_key(|change| (change.old.start, change.old.end));
 +    // The first row's cells give the columns their widths, and the first cell the gutters.
@@ -60330,7 +60390,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +                });
 +            if structural {
 +                return None;
-             }
++            }
              collect_table_cells(
                  doc,
 -                child_id,
@@ -60348,6 +60408,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +                &mut oof,
                  &mut rows,
 -                &mut column_sizes,
++                &mut Vec::new(),
 +                &mut columns,
                  &mut first_cell_border,
                  &mut percent_columns,
@@ -60499,8 +60560,8 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +                    placement.areas.splice(ca..cb, areas);
 +                }
 +                _ => ctx.placement = None,
-+            }
-+        }
+             }
+         }
 +        removed.extend(ctx.cells.splice(ca..cb, cells));
 +        ctx.rows.splice(a..b, rows);
 +        if !same_boxes {
@@ -60558,7 +60619,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +                for area in &mut placement.areas[at..at + row.cell_count as usize] {
 +                    area.height = taffy::Line { start: r as u16, end: r as u16 + 1 };
 +                }
-             }
++            }
 +            at += row.cell_count as usize;
 +        }
 +    }
@@ -60596,7 +60657,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        let (ca, cb) = cell_range(&ctx.cells, span.clone());
 +        for at in ca..cb.min(first_moved) {
 +            doc.nodes[ctx.cells[at].node_id].layout_data_mut().table_cell_index = at as u32;
-         }
++        }
      }
  
 -    style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
@@ -60668,11 +60729,11 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +                if area.0 < area.2 && area.1 < area.3 {
 +                    offer_box(edges, doc, cell.node_id, area, CELL_PRIORITY, &range);
 +                }
-+            }
+             }
 +            offer_rows_groups_and_table(edges, doc, table, &ctx.rows, &ctx.columns, around, &range);
 +            for cell in &ctx.cells[ca..cb] {
 +                clear_spanned(edges, cell_area(cell, ncols), &range);
-             }
++            }
 +            touched.push((ca, cb));
          }
 -        BorderCollapse::Collapse => first_cell_border
@@ -60750,6 +60811,16 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    // pyro: a collapsed row takes its border spacing with it (taffy `Style::collapsed_rows`).
 +    ctx.style.collapsed_rows = collapsed_rows(doc, &ctx.rows);
 +    ctx.style.collapsed_columns = collapsed_columns(doc, &ctx.columns);
++    for group in &mut ctx.row_groups {
++        if let Some(start) = ctx.rows.iter().position(|r| r.group == Some(group.node_id)) {
++            let count = ctx.rows[start..].iter().take_while(|r| r.group == Some(group.node_id)).count();
++            group.row_start = start;
++            group.row_count = count;
++        } else {
++            group.row_start = ctx.rows.len();
++            group.row_count = 0;
++        }
++    }
 +    if boxes_changed {
 +        let (before, after) = (doc.nodes[table].before(), doc.nodes[table].after());
 +        let layout_children = before
@@ -60811,7 +60882,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
  }
  
  /// Collect `<col>` elements (and `display: table-column` elements) along with their
-@@ -461,53 +3423,293 @@
+@@ -461,53 +3492,293 @@
                  collect_columns(doc, child_id, wm, columns, column_sizes);
              }
              doc.nodes[node_id].children = children;
@@ -61146,7 +61217,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      }
  }
  
-@@ -518,18 +3720,21 @@
+@@ -518,18 +3789,22 @@
      wm: WritingMode,
      is_fixed: bool,
      border_collapse: BorderCollapse,
@@ -61157,6 +61228,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 -    oof_children: &mut Vec<(NodeId, taffy::Position)>,
 +    oof_children: &mut Vec<(NodeId, taffy::Position, u16)>,
      rows: &mut Vec<TableRow>,
++    row_groups: &mut Vec<TableRowGroup>,
      columns: &mut Vec<TrackSizingFunction>,
      first_cell_border: &mut Option<ServoArc<Border>>,
      percent_columns: &mut Vec<(u16, f32, f32)>,
@@ -61170,7 +61242,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
          return;
      }
  
-@@ -548,7 +3753,9 @@
+@@ -548,7 +3823,9 @@
      // block rather than as part of the table grid.
      let position = node.primary_styles().unwrap().clone_position();
      if position.is_absolutely_positioned() {
@@ -61181,17 +61253,34 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
          return;
      }
  
-@@ -557,17 +3764,35 @@
+@@ -557,32 +3834,73 @@
          | DisplayInside::TableHeaderGroup
          | DisplayInside::TableFooterGroup
          | DisplayInside::Contents => {
++            let group_index = (display.inside() != DisplayInside::Contents).then(|| {
++                let kind = match display.inside() {
++                    DisplayInside::TableHeaderGroup => TableRowGroupKind::Header,
++                    DisplayInside::TableFooterGroup => TableRowGroupKind::Footer,
++                    _ => TableRowGroupKind::Body,
++                };
++                let (length_height, percent_height) = table_block_size(node, wm);
++                let idx = row_groups.len();
++                row_groups.push(TableRowGroup {
++                    node_id,
++                    kind,
++                    row_start: rows.len(),
++                    row_count: 0,
++                    length_height,
++                    percent_height,
++                });
++                idx
++            });
 +            drop_part_box(doc, node_id);
              let first_row = rows.len();
 -            let children = std::mem::take(&mut doc.nodes[node_id].children);
 -            for child_id in children.iter().copied() {
 -                doc.nodes[child_id]
 -                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-+            let first_cell = cells.len();
 +            if display.inside() != DisplayInside::Contents {
 +                cursor.end_group();
 +            }
@@ -61221,7 +61310,9 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
                      row,
                      cursor,
                      cells,
-@@ -576,13 +3801,47 @@
+                     oof_children,
+                     rows,
++                    row_groups,
                      columns,
                      first_cell_border,
                      percent_columns,
@@ -61229,48 +61320,20 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
                  );
              }
 -            doc.nodes[node_id].children = children;
+-            if display.inside() != DisplayInside::Contents {
 +            if fixed.is_none() {
 +                doc.nodes[node_id].children = own;
 +            }
-             if display.inside() != DisplayInside::Contents {
++            if let Some(group_index) = group_index {
 +                cursor.end_group();
                  for row in &mut rows[first_row..] {
                      row.group.get_or_insert(node_id);
                  }
-+                // pyro: a row group's `height` is a minimum of the rows it holds (css-tables-3 § 3.9 "computing row
-+                // measures"): when they add up to less, they grow in proportion to what they ask for (a lone row
-+                // takes it all). Their asking is their `height`, else their tallest single-row cell's. Known only for
-+                // rows that ask something (the content of the others is laid out later), and without collapsed
-+                // borders (a row's `height` covers half of them). WPT css-tables
-+                // `height-distribution/computing-row-measure-0`, `-1`.
-+                let group_height = (!wm.is_vertical() && border_collapse == BorderCollapse::Separate)
-+                    .then(|| physical_size(&doc.nodes[node_id]))
-+                    .flatten()
-+                    .and_then(|size| (size.height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.height.value()));
-+                if let Some(group_height) = group_height.filter(|&height| height > 0.0 && rows.len() > first_row) {
-+                    let asks: Vec<f32> = (first_row..rows.len())
-+                        .map(|index| {
-+                            let cell_height = cells[first_cell..]
-+                                .iter()
-+                                .filter(|cell| cell.row as usize == index && cell.rowspan == 1)
-+                                .filter_map(|cell| cell.min_height)
-+                                .fold(0.0, f32::max);
-+                            rows[index].height.unwrap_or(0.0).max(cell_height)
-+                        })
-+                        .collect();
-+                    let total: f32 = asks.iter().sum();
-+                    let known = asks.len() == 1 || asks.iter().all(|&ask| ask > 0.0);
-+                    if known && group_height > total + 0.01 {
-+                        for (row, ask) in rows[first_row..].iter_mut().zip(asks) {
-+                            row.height = Some(if total > 0.0 { ask * group_height / total } else { group_height });
-+                            row.is_constrained = true;
-+                        }
-+                    }
-+                }
++                row_groups[group_index].row_count = rows.len() - first_row;
              }
          }
          DisplayInside::TableRow => {
-@@ -590,25 +3849,46 @@
+@@ -590,51 +3908,127 @@
              *row += 1;
              cursor.start_row();
  
@@ -61279,14 +61342,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 -                (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
 +            // (Its block size in the table's writing mode: a vertical table's row is as wide as its
 +            // `width`; WPT css-tables `paint/col-paint-vrl-rtl`.)
-+            let height = if wm.is_vertical() {
-+                let size = table_taffy_style(node, wm).size;
-+                (size.height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.height.value())
-+            } else {
-+                physical_size(node).and_then(|size| {
-+                    (size.height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.height.value())
-+                })
-+            };
++            let (height, percent_height) = table_block_size(node, wm);
 +            let collapsed = node.primary_styles().is_some_and(|style| {
 +                style.get_inherited_box().visibility == style::computed_values::visibility::T::Collapse
              });
@@ -61294,6 +61350,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
                  node_id,
                  group: None,
                  height,
++                percent_height,
                  is_constrained: height.is_some(),
 +                cell_count: 0,
 +                columns: 0,
@@ -61322,7 +61379,9 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
                      row,
                      cursor,
                      cells,
-@@ -617,24 +3897,84 @@
+                     oof_children,
+                     rows,
++                    row_groups,
                      columns,
                      first_cell_border,
                      percent_columns,
@@ -61416,7 +61475,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
  
              // In the collapsed borders model the borders are laid out as gutters between
              // the cells (see the table's `gap`) rather than as part of the cells
-@@ -653,69 +3993,84 @@
+@@ -653,69 +4047,84 @@
                  style.min_size.width = style_helpers::length(0.0);
              }
  
@@ -61553,7 +61612,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
              style.grid_row = taffy::Line {
                  start: style_helpers::line(*row as i16),
                  end: style_helpers::span(rowspan),
-@@ -726,11 +4081,84 @@
+@@ -726,11 +4135,84 @@
                  }
              }
  
@@ -61638,7 +61697,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
                  style,
              });
  
-@@ -740,7 +4168,10 @@
+@@ -740,7 +4222,10 @@
          | DisplayInside::FlowRoot
          | DisplayInside::Flex
          | DisplayInside::Grid
@@ -61650,7 +61709,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
              node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
              // Probably a table caption: ignore
              // println!(
-@@ -801,7 +4232,7 @@
+@@ -801,7 +4286,7 @@
      type CustomIdent = Atom;
  
      fn get_core_container_style(&self, _node_id: taffy::NodeId) -> &taffy::Style<Atom> {
@@ -61659,7 +61718,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      }
  
      fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
-@@ -809,8 +4240,19 @@
+@@ -809,8 +4294,19 @@
      }
  
      fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
@@ -61681,7 +61740,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      }
  
      fn compute_child_layout(
-@@ -818,9 +4260,186 @@
+@@ -818,9 +4314,186 @@
          node_id: taffy::NodeId,
          inputs: taffy::tree::LayoutInput,
      ) -> taffy::LayoutOutput {
@@ -61870,7 +61929,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      }
  }
  
-@@ -843,6 +4462,135 @@
+@@ -843,6 +4516,135 @@
          &self.ctx.cells[usize::from(child_node_id)].style
      }
  
@@ -62006,10 +62065,75 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      fn set_detailed_grid_info(
          &mut self,
          _node_id: taffy::NodeId,
-@@ -851,3 +4599,682 @@
+@@ -850,4 +4652,747 @@
+     ) {
          *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
      }
- }
++
++    fn table_row_groups(&self, _node_id: taffy::NodeId) -> Option<taffy::TableRowGroupsPlan> {
++        if self.ctx.rows.is_empty() && self.ctx.row_groups.is_empty() {
++            return None;
++        }
++        let collapsed_gutter = match (self.ctx.border_collapse, &self.ctx.collapsed_edges) {
++            (BorderCollapse::Collapse, None) => self.ctx.collapse_gap.1,
++            _ => 0.0,
++        };
++        let mut groups = Vec::new();
++        let mut g_idx = 0usize;
++        let mut r = 0usize;
++        while r < self.ctx.rows.len() || g_idx < self.ctx.row_groups.len() {
++            while g_idx < self.ctx.row_groups.len() && self.ctx.row_groups[g_idx].row_start <= r {
++                let g = &self.ctx.row_groups[g_idx];
++                groups.push(taffy::TableRowGroupSpec {
++                    row_start: g.row_start,
++                    row_end: g.row_start + g.row_count,
++                    dom_index: Some(g_idx),
++                    is_tbody: g.kind == TableRowGroupKind::Body,
++                    length_height: g.length_height,
++                    percent_height: g.percent_height,
++                });
++                r = r.max(g.row_start + g.row_count);
++                g_idx += 1;
++            }
++            if r < self.ctx.rows.len() {
++                let next_group_start = self
++                    .ctx
++                    .row_groups
++                    .get(g_idx)
++                    .map_or(self.ctx.rows.len(), |g| g.row_start.min(self.ctx.rows.len()));
++                let end = (r..next_group_start)
++                    .take_while(|&idx| self.ctx.rows[idx].group.is_none())
++                    .last()
++                    .map_or(r, |last| last + 1);
++                if end > r {
++                    groups.push(taffy::TableRowGroupSpec {
++                        row_start: r,
++                        row_end: end,
++                        dom_index: None,
++                        is_tbody: true,
++                        length_height: None,
++                        percent_height: None,
++                    });
++                    r = end;
++                } else {
++                    r += 1;
++                }
++            }
++        }
++        Some(taffy::TableRowGroupsPlan {
++            groups,
++            row_constrained: self.ctx.rows.iter().map(|row| row.is_constrained).collect(),
++            row_percent_height: self.ctx.rows.iter().map(|row| row.percent_height).collect(),
++            row_collapsed: self.ctx.rows.iter().map(|row| row.collapsed).collect(),
++            collapsed_gutter,
++            empty_group_heights: Vec::new(),
++        })
++    }
++
++    fn store_table_empty_group_boxes(&mut self, _node_id: taffy::NodeId, boxes: Vec<(usize, f32, f32)>) {
++        *self.ctx.empty_group_boxes.borrow_mut() = boxes;
++    }
++}
 +
 +#[cfg(test)]
 +pub(crate) mod tests {
@@ -62688,7 +62812,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        }
 +    }
 +    sizes
-+}
+ }
 diff --git a/packages/blitz-dom/src/layout/table_fixup.rs b/packages/blitz-dom/src/layout/table_fixup.rs
 new file mode 100644
 --- /dev/null
@@ -62814,7 +62938,7 @@ new file mode 100644
 +
 +/// Whether the node is a replaced element (`img`, `canvas`, ...).
 +fn is_replaced(node: &Node) -> bool {
-+    node.data.downcast_element().is_some_and(super::replaced::is_replaced)
++    node.data.downcast_element().is_some_and(super::replaced::is_inline_box)
 +}
 +
 +/// Whether the node is an element (or pseudo-element) with `display: contents`.
@@ -72427,7 +72551,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn set_pe_by_index(&mut self, index: usize, value: Option<NodeId>) {
          let Some(data) = self.element_data_mut() else {
              return;
-@@ -478,18 +1539,86 @@
+@@ -478,18 +1539,99 @@
          }
      }
  
@@ -72448,6 +72572,19 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +                StyloDisplay::inline()
 +            } else if self.element_data().is_some_and(|el| el.is_button_input()) {
                  stylo_taffy::convert::button_input_display(display)
++            } else if self
++                .element_data()
++                .is_some_and(crate::layout::replaced::is_inline_box)
++                && (matches!(
++                    display.outside(),
++                    DisplayOutside::InternalTable | DisplayOutside::TableCaption
++                ) || display.inside() == DisplayInside::Table)
++            {
++                if display.outside() == DisplayOutside::Block && display.inside() == DisplayInside::Table {
++                    StyloDisplay::Block
++                } else {
++                    StyloDisplay::inline()
++                }
 +            } else if self.is_fieldset() || crate::layout::multicol::uses_anonymous_content_box(self) {
 +                stylo_taffy::convert::fieldset_display(display)
 +            } else if self.is_rendered_legend_candidate() {
@@ -72515,7 +72652,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          let style = self.primary_styles();
          let style = style.as_ref();
  
-@@ -514,14 +1643,35 @@
+@@ -514,14 +1656,35 @@
          }
          let display = self.display_style().unwrap_or(StyloDisplay::inline());
          match display.outside() {
@@ -72555,7 +72692,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  } else {
                      false
                  }
-@@ -537,6 +1687,26 @@
+@@ -537,6 +1700,26 @@
              .contains(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN)
      }
  
@@ -72582,7 +72719,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn is_whitespace_node(&self) -> bool {
          match &self.data {
              NodeData::Text(data) => data.content.chars().all(|c| c.is_ascii_whitespace()),
-@@ -567,7 +1737,7 @@
+@@ -567,7 +1750,7 @@
                  | WhiteSpaceCollapse::PreserveSpaces,
              ) => false,
              Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
@@ -72591,7 +72728,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
      }
  
-@@ -633,6 +1803,56 @@
+@@ -633,6 +1816,56 @@
              .is_some_and(|flag| flag.load(Ordering::Relaxed))
      }
  
@@ -72648,7 +72785,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      /// Clears the damaged_descendants flag on this node.
      pub fn unset_damaged_descendants(&self) {
          if let Some(flag) = self.damaged_descendants_flag() {
-@@ -646,9 +1866,20 @@
+@@ -646,9 +1879,20 @@
      /// The invariant is: if a node carries damage (or needs damage-phase
      /// processing such as pseudo-element style syncing), then it and all of
      /// its ancestors have `damaged_descendants` set.
@@ -72670,7 +72807,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  return;
              }
          }
-@@ -658,7 +1889,11 @@
+@@ -658,7 +1902,11 @@
              // If this ancestor already has damaged_descendants set, we can stop
              // because all further ancestors must also have it set
              if let Some(flag) = parent.damaged_descendants_flag() {
@@ -72683,7 +72820,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                      break;
                  }
              }
-@@ -666,6 +1901,55 @@
+@@ -666,6 +1914,55 @@
          }
      }
  
@@ -72739,7 +72876,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      // pub fn damage_mut(&mut self) -> Option<&mut RestyleDamage> {
      //     self.stylo_element_data
      //         .get_mut()
-@@ -761,8 +2045,8 @@
+@@ -761,8 +2058,8 @@
  
      pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>) {
          if let Some(data) = self.element_data_mut() {
@@ -72750,7 +72887,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
          self.mark_ancestors_dirty();
  
-@@ -856,20 +2140,29 @@
+@@ -856,20 +2153,29 @@
      }
  
      pub fn text_input_v_centering_offset(&self, scale: f64) -> f64 {
@@ -72789,7 +72926,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
  
          0.0
-@@ -945,6 +2238,11 @@
+@@ -945,6 +2251,11 @@
          self.downcast_element()?.attr(name)
      }
  
@@ -72801,7 +72938,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn has_attr(&self, name: impl PartialEq<LocalName>) -> bool {
          self.downcast_element()
              .is_some_and(|elem| elem.has_attr(name))
-@@ -965,11 +2263,14 @@
+@@ -965,11 +2276,14 @@
  pub struct TextNodeData {
      /// The textual content of the text node
      pub content: String,
@@ -72817,7 +72954,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  }
  
-@@ -1029,11 +2330,16 @@
+@@ -1029,11 +2343,16 @@
      }
  
      // Get the index of the current node in the parents child list
@@ -72838,7 +72975,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      // Get the nth node in the parents child list
-@@ -1061,6 +2367,11 @@
+@@ -1061,6 +2380,11 @@
          matches!(self.data, NodeData::Element { .. })
      }
  
@@ -72850,7 +72987,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn is_anonymous(&self) -> bool {
          matches!(self.data, NodeData::AnonymousBlock { .. })
      }
-@@ -1148,6 +2459,11 @@
+@@ -1148,6 +2472,11 @@
          Some(&attr.value)
      }
  
@@ -72862,7 +72999,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn primary_styles(&self) -> Option<impl Deref<Target = ServoArc<ComputedValues>>> {
          self.try_stylo_element_data()
              .and_then(|stylo| stylo.primary_styles())
-@@ -1161,35 +2477,267 @@
+@@ -1161,37 +2490,269 @@
      pub fn layout_style(&self) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'_>> {
          let styles = self
              .try_stylo_element_data()
@@ -72976,9 +73113,9 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +        match &self.data {
 +            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.layout_data().collapsed_border,
 +            _ => None,
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// pyro: rewrite the layout styles derived from the node's primary style
 +    /// ([`LayoutStyles`]). Called wherever the primary style is replaced outside the style
 +    /// traversal, and when a cell's collapsed borders change.
@@ -73132,12 +73269,14 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +            {
 +                return cid == self.id;
 +            }
-         }
++        }
 +        false
-     }
- 
++    }
++
      /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing
-@@ -1234,12 +2782,24 @@
+     /// mode of the box laying this node out). Used for the child-style getters.
+     #[cfg(feature = "writing-mode")]
+@@ -1234,12 +2795,24 @@
              .unwrap_or(stylo_taffy::WritingMode::empty())
      }
  
@@ -73165,7 +73304,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  if self.element_data().is_some_and(|el| el.is_button_input())
                      && !matches!(
                          display.inside(),
-@@ -1290,7 +2850,7 @@
+@@ -1290,7 +2863,7 @@
              }
              NodeData::Element(..) | NodeData::AnonymousBlock(..) => {
                  for child_id in self.children.iter() {
@@ -73174,7 +73313,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  }
              }
              _ => {}
-@@ -1327,8 +2887,47 @@
+@@ -1327,8 +2900,47 @@
              .unwrap_or(0)
      }
  
@@ -73223,7 +73362,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          let Some(style) = self.primary_styles() else {
              return false;
          };
-@@ -1336,7 +2935,10 @@
+@@ -1336,7 +2948,10 @@
          let position = style.clone_position();
          let has_z_index = !style.clone_z_index().is_auto();
  
@@ -73235,7 +73374,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              return true;
          }
  
-@@ -1358,10 +2960,37 @@
+@@ -1358,10 +2973,37 @@
              return true;
          }
  
@@ -73273,7 +73412,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          if style.get_box().isolation == Isolation::Isolate {
              return true;
          }
-@@ -1369,7 +2998,48 @@
+@@ -1369,7 +3011,48 @@
          if style.get_effects().mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal {
              return true;
          }
@@ -73323,7 +73462,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          false
      }
-@@ -1397,12 +3067,14 @@
+@@ -1397,12 +3080,14 @@
              return true;
          }
  
@@ -73344,7 +73483,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      /// Takes an (x, y) position (relative to the *parent's* top-left corner) and returns:
-@@ -1431,9 +3103,32 @@
+@@ -1431,9 +3116,32 @@
          y: f32,
          scale: f64,
          scrollbar: &mut Option<crate::node::ScrollbarRef>,
@@ -73377,7 +73516,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          // Don't hit on visbility:hidden elements
          if let Some(style) = self.primary_styles() {
-@@ -1500,26 +3195,56 @@
+@@ -1500,26 +3208,56 @@
              || y < overflow_rect.top() + client_y
              || y > overflow_rect.bottom() + client_y);
  
@@ -73438,7 +73577,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              return None;
          }
  
-@@ -1533,6 +3258,8 @@
+@@ -1533,6 +3271,8 @@
          {
              *scrollbar = Some(sb);
          }
@@ -73447,7 +73586,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          // Text clusters and callers of the returned coordinates work in the
          // inline root's content box, but embedded boxes store border-box
-@@ -1541,10 +3268,7 @@
+@@ -1541,10 +3281,7 @@
          // padded inline root are hit one padding down and right of where
          // they are painted.
          let content_box_offset = if self.flags.is_inline_root() {
@@ -73459,7 +73598,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          } else {
              taffy::Point { x: 0.0, y: 0.0 }
          };
-@@ -1556,30 +3280,46 @@
+@@ -1556,30 +3293,46 @@
                      let Some(child) = self.tree().get(hoisted_child.node_id) else {
                          continue;
                      };
@@ -73518,7 +73657,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                      child_x -= self.scroll_offset().x as f32;
                      child_y -= self.scroll_offset().y as f32;
                      let viewport_scroll = self.tree().viewport_scroll();
-@@ -1590,26 +3330,94 @@
+@@ -1590,26 +3343,94 @@
                  child_x -= offset.x;
                  child_y -= offset.y;
              }
@@ -73628,7 +73767,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
  
          // Inline children
-@@ -1642,6 +3450,24 @@
+@@ -1642,6 +3463,24 @@
              }
          }
  
@@ -73653,7 +73792,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          // Self (this node)
          if matches_self && !pointer_events_none {
              return Some(HitResult {
-@@ -1716,7 +3542,7 @@
+@@ -1716,7 +3555,7 @@
              return false;
          };
          if self.flags.is_inline_root()
@@ -73662,7 +73801,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          {
              return false;
          }
-@@ -1741,8 +3567,13 @@
+@@ -1741,8 +3580,13 @@
          let y = y + self.final_layout().location.y - self.scroll_offset().y as f32;
  
          // Recurse up the positioning hierarchy
@@ -73677,7 +73816,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              .unwrap_or(crate::util::Point { x, y })
      }
  
-@@ -1787,13 +3618,45 @@
+@@ -1787,13 +3631,45 @@
      ///
      /// Returns `None` for nodes that have their own layout box.
      pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
@@ -73725,7 +73864,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
          let layout = &inline_layout.layout;
          let scale = layout.scale();
-@@ -1818,8 +3681,37 @@
+@@ -1818,8 +3694,37 @@
  
          let root_layout = inline_root.unrounded_layout();
          let content_box_inset = root_layout.padding + root_layout.border;
@@ -73765,7 +73904,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
              *acc = Some(match *acc {
-@@ -1856,8 +3748,11 @@
+@@ -1856,8 +3761,11 @@
                          // typographic metrics would otherwise produce rects
                          // that clip the rendered glyphs. This matches the
                          // geometry used for text selection highlights.
@@ -73779,7 +73918,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                          union(&mut line_rect, x0, y0, x1, y1);
                      }
                      PositionedLayoutItem::InlineBox(inline_box) => {
-@@ -1877,11 +3772,46 @@
+@@ -1877,11 +3785,46 @@
                  }
              }
  
@@ -73831,7 +73970,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              })
          }))
      }
-@@ -1938,14 +3868,14 @@
+@@ -1938,14 +3881,14 @@
      /// borders and scrollbar)
      pub fn client_width(&self) -> f32 {
          let layout = self.final_layout();
