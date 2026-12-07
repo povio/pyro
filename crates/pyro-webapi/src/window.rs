@@ -414,6 +414,7 @@ where
     crate::font_access::define_globals(def);
     crate::presentation::define_globals(def);
     crate::usb::define_globals(def);
+    crate::bluetooth::define_globals(def);
     crate::media_capabilities::define_globals(def);
     crate::network_information::define_globals(def);
     crate::paint_worklet::define_globals(def);
@@ -1014,6 +1015,7 @@ impl JsClass for Navigator {
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
         def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
         def.getter("usb", |s, p| crate::usb::usb(s, p));
+        def.getter("bluetooth", |s, p| crate::bluetooth::bluetooth(s, p));
         def.getter("serial", |s, p| crate::navigator_extras::member(s, p, "serial"));
         def.getter("hid", |s, p| crate::navigator_extras::member(s, p, "hid"));
         def.getter("managed", |s, p| crate::navigator_extras::member(s, p, "managed"));

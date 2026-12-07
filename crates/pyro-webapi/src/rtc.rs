@@ -33,6 +33,7 @@ where
         "RTCPeerConnection",
         "RTCSessionDescription",
         "RTCIceCandidate",
+        "RTCIceCandidatePair",
         "RTCRtpSender",
         "RTCRtpReceiver",
         "RTCRtpTransceiver",

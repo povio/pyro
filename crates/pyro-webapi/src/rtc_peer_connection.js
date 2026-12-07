@@ -57,30 +57,34 @@
   // `onfoo` event handler attributes: one listener per object, added when the first function is set.
   const handlerState = new WeakMap();
   const handler = (cls, type, check) => {
+    const get = function () {
+      check(this);
+      const h = handlerState.get(this);
+      return (h && h[type] && h[type].cb) || null;
+    };
+    const set = function (f) {
+      check(this);
+      let all = handlerState.get(this);
+      if (!all) handlerState.set(this, (all = {}));
+      const rec = all[type] || (all[type] = { cb: null, added: false });
+      rec.cb = typeof f === 'function' || (f !== null && typeof f === 'object') ? f : null;
+      if (rec.cb && !rec.added) {
+        rec.added = true;
+        const self = this;
+        this.addEventListener(type, function (e) {
+          const cb = rec.cb;
+          if (typeof cb === 'function') return cb.call(self, e);
+          return undefined;
+        });
+      }
+    };
+    O.defineProperty(get, 'name', { value: 'get on' + type, configurable: true });
+    O.defineProperty(set, 'name', { value: 'set on' + type, configurable: true });
     O.defineProperty(cls.prototype, 'on' + type, {
       configurable: true,
       enumerable: true,
-      get() {
-        check(this);
-        const h = handlerState.get(this);
-        return (h && h[type] && h[type].cb) || null;
-      },
-      set(f) {
-        check(this);
-        let all = handlerState.get(this);
-        if (!all) handlerState.set(this, (all = {}));
-        const rec = all[type] || (all[type] = { cb: null, added: false });
-        rec.cb = typeof f === 'function' || (f !== null && typeof f === 'object') ? f : null;
-        if (rec.cb && !rec.added) {
-          rec.added = true;
-          const self = this;
-          this.addEventListener(type, function (e) {
-            const cb = rec.cb;
-            if (typeof cb === 'function') return cb.call(self, e);
-            return undefined;
-          });
-        }
-      },
+      get,
+      set,
     });
   };
 
@@ -169,7 +173,7 @@
   // ---- Small event classes --------------------------------------------------------------------
   const iceEvents = new WeakMap();
   class RTCPeerConnectionIceEvent extends EventC {
-    constructor(type, init) {
+    constructor(type, init = {}) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'RTCPeerConnectionIceEvent': 1 argument required, but only 0 present.");
       init = toDict(init, "Failed to construct 'RTCPeerConnectionIceEvent'");
       super(type, init);
@@ -349,7 +353,8 @@
 
   const certInfo = new WeakMap();
   class RTCCertificate {
-    constructor(t, info) {
+    constructor(...args) {
+      const [t, info] = args;
       if (t !== token) throw illegal('RTCCertificate');
       certInfo.set(this, info);
     }
@@ -446,53 +451,74 @@
   // ---- RTCIceCandidate ------------------------------------------------------------------------
   const candInfo = new WeakMap();
   const CAND_TYPES = ['host', 'srflx', 'prflx', 'relay'];
-  // candidate-attribute (RFC 8839 5.1) after the optional "a=" and "candidate:" prefixes; null when it
+  // candidate-attribute (RFC 8839 5.1) starting directly with "candidate:"; null when it
   // does not parse (the fields are then null, the string is kept).
   const MAX_CANDIDATE_CHARS = 4096;
-  const parseCandidate = (text) => {
+  const parseCandidate = (text, allowAttrPrefix = false) => {
     let s = String(text);
-    if (s.startsWith('a=')) s = s.slice(2);
+    if (allowAttrPrefix && s.startsWith('a=')) s = s.slice(2);
     if (s.length > MAX_CANDIDATE_CHARS || !s.startsWith('candidate:')) return null;
-    const t = s.slice(10).split(' ').filter((x) => x !== '');
+    const body = s.slice(10);
+    if (!body || body.startsWith(' ')) return null;
+    const t = body.split(' ');
+    if (t.some((x) => x === '')) return null;
     if (t.length < 8 || t[6] !== 'typ') return null;
     const [foundation, comp, proto, prio, address, port] = t;
     if (!/^[A-Za-z0-9+/]{1,32}$/.test(foundation) || !/^\d+$/.test(comp) || !/^\d+$/.test(prio) || !/^\d+$/.test(port)) return null;
-    const type = t[7];
+    const type = t[7].toLowerCase();
     if (!CAND_TYPES.includes(type)) return null;
     const lp = proto.toLowerCase();
     if (lp !== 'udp' && lp !== 'tcp') return null;
     const portN = +port;
     const prioN = +prio;
-    if (portN > 65535 || prioN > 4294967295 || +comp < 1 || +comp > 256) return null;
+    if (portN > 65535 || prioN < 1 || prioN > 2147483647 || +comp < 1 || +comp > 256) return null;
     const out = {
       foundation, component: +comp === 1 ? 'rtp' : +comp === 2 ? 'rtcp' : null, protocol: lp, priority: prioN, address, port: portN, type,
       relatedAddress: null, relatedPort: null, tcpType: null, ufrag: null,
     };
-    for (let i = 8; i + 1 < t.length; i += 2) {
-      const k = t[i];
-      const v = t[i + 1];
-      if (k === 'raddr') out.relatedAddress = v;
-      else if (k === 'rport') out.relatedPort = /^\d+$/.test(v) && +v <= 65535 ? +v : null;
-      else if (k === 'tcptype') out.tcpType = ['active', 'passive', 'so'].includes(v) ? v : null;
-      else if (k === 'ufrag') out.ufrag = v;
+    let i = 8;
+    if (t[i] === 'raddr') {
+      if (i + 3 >= t.length || t[i + 2] !== 'rport' || !/^\d+$/.test(t[i + 3]) || +t[i + 3] > 65535) return null;
+      out.relatedAddress = t[i + 1];
+      out.relatedPort = +t[i + 3];
+      i += 4;
+    } else if (type !== 'host') {
+      return null;
+    }
+    if (lp === 'tcp') {
+      if (t[i] === 'tcptype') {
+        if (i + 1 >= t.length) return null;
+        const tcp = t[i + 1].toLowerCase();
+        if (!['active', 'passive', 'so'].includes(tcp)) return null;
+        out.tcpType = tcp;
+        i += 2;
+      } else if (type !== 'relay') {
+        return null;
+      }
+    }
+    for (; i + 1 < t.length; i += 2) {
+      if (t[i] === 'ufrag') out.ufrag = t[i + 1];
     }
     return out;
   };
   class RTCIceCandidate {
-    constructor(init) {
+    constructor(init = {}) {
       init = toDict(init, "Failed to construct 'RTCIceCandidate'");
       const rc = init.candidate;
       const ri = init.sdpMLineIndex;
       const rm = init.sdpMid;
+      const rr = init.relayProtocol;
+      const rurl = init.url;
       const ru = init.usernameFragment;
       const candidate = rc === undefined ? '' : String(rc);
       const sdpMid = rm === undefined || rm === null ? null : String(rm);
       const sdpMLineIndex = ri === undefined || ri === null ? null : toUnsigned(ri, 16, "Failed to construct 'RTCIceCandidate'", false);
-      let ufrag = ru === undefined || ru === null ? null : String(ru);
+      const ufrag = ru === undefined || ru === null ? null : String(ru);
+      const relayProtocol = rr === undefined || rr === null ? null : String(rr);
+      const url = rurl === undefined || rurl === null ? null : String(rurl);
       if (sdpMid === null && sdpMLineIndex === null) throw new TypeErrorC("Failed to construct 'RTCIceCandidate': sdpMid and sdpMLineIndex are both null.");
       const parsed = candidate === '' ? null : parseCandidate(candidate);
-      if (ufrag === null && parsed) ufrag = parsed.ufrag;
-      candInfo.set(this, { candidate, sdpMid, sdpMLineIndex, ufrag, p: parsed || {} });
+      candInfo.set(this, { candidate, sdpMid, sdpMLineIndex, ufrag, relayProtocol, url, p: parsed || {} });
     }
     get candidate() { return candOf(this, 'candidate').candidate; }
     get sdpMid() { return candOf(this, 'sdpMid').sdpMid; }
@@ -508,6 +534,8 @@
     get relatedAddress() { const p = candOf(this, 'relatedAddress').p; return p.relatedAddress === undefined ? null : p.relatedAddress; }
     get relatedPort() { const p = candOf(this, 'relatedPort').p; return p.relatedPort === undefined ? null : p.relatedPort; }
     get usernameFragment() { return candOf(this, 'usernameFragment').ufrag; }
+    get relayProtocol() { return candOf(this, 'relayProtocol').relayProtocol; }
+    get url() { return candOf(this, 'url').url; }
     toJSON() {
       const c = candOf(this, 'toJSON');
       return { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.ufrag };
@@ -828,13 +856,25 @@
   const dtlsTransports = new WeakMap();
   const sctpTransports = new WeakMap();
   const ICE_ROLES = ['unknown', 'controlling', 'controlled'];
+  const candidatePairs = new WeakMap();
+  class RTCIceCandidatePair {
+    constructor(...args) {
+      const [t, local, remote, raw] = args;
+      if (t !== token) throw illegal('RTCIceCandidatePair');
+      candidatePairs.set(this, { local, remote, raw });
+    }
+    get local() { const p = candidatePairs.get(this); if (!p) throw invocation('local', 'RTCIceCandidatePair'); return p.local; }
+    get remote() { const p = candidatePairs.get(this); if (!p) throw invocation('remote', 'RTCIceCandidatePair'); return p.remote; }
+  }
+  idl(RTCIceCandidatePair, 'RTCIceCandidatePair');
   class RTCIceTransport extends EventTargetC {
-    constructor(t) {
+    constructor(...args) {
+      const [t] = args;
       if (t !== token) throw illegal('RTCIceTransport');
       super();
       iceTransports.set(this, {
         role: 'unknown', state: 'new', gathering: 'new', local: null, remote: null,
-        localCandidates: [], remoteCandidates: [], selectedPair: null, pairChanges: 0,
+        localCandidates: [], remoteCandidates: [], selectedPair: null, selectedPairObj: null, pairChanges: 0,
       });
     }
     get role() { return iceT(this, 'role').role; }
@@ -844,8 +884,13 @@
     getLocalCandidates() { return iceT(this, 'getLocalCandidates').localCandidates.slice(); }
     getRemoteCandidates() { return iceT(this, 'getRemoteCandidates').remoteCandidates.slice(); }
     getSelectedCandidatePair() {
-      const p = iceT(this, 'getSelectedCandidatePair').selectedPair;
-      return p ? { local: p.local, remote: p.remote } : null;
+      const i = iceT(this, 'getSelectedCandidatePair');
+      const p = i.selectedPair;
+      if (!p) return null;
+      if (!i.selectedPairObj || candidatePairs.get(i.selectedPairObj).raw !== p) {
+        i.selectedPairObj = new RTCIceCandidatePair(token, p.local, p.remote, p);
+      }
+      return i.selectedPairObj;
     }
     getLocalParameters() { const i = iceT(this, 'getLocalParameters'); return i.local ? new RTCIceParameters(i.local) : null; }
     getRemoteParameters() { const i = iceT(this, 'getRemoteParameters'); return i.remote ? new RTCIceParameters(i.remote) : null; }
@@ -860,7 +905,8 @@
   idl(RTCIceTransport, 'RTCIceTransport');
 
   class RTCDtlsTransport extends EventTargetC {
-    constructor(t, ice) {
+    constructor(...args) {
+      const [t, ice] = args;
       if (t !== token) throw illegal('RTCDtlsTransport');
       super();
       dtlsTransports.set(this, { state: 'new', ice, remoteCerts: [] });
@@ -880,7 +926,8 @@
   class RTCSctpTransport extends EventTargetC {
     // `dtlsOf` reads the connection's data-section DTLS transport when asked: it is bound (and, for a bundle,
     // rebound) by later descriptions, after this object exists.
-    constructor(t, dtlsOf, max) {
+    constructor(...args) {
+      const [t, dtlsOf, max] = args;
       if (t !== token) throw illegal('RTCSctpTransport');
       super();
       sctpTransports.set(this, { dtlsOf, max, state: 'connecting', maxChannels: null });
@@ -901,7 +948,8 @@
   // ---- RTCDTMFSender --------------------------------------------------------------------------
   const dtmfs = new WeakMap();
   class RTCDTMFSender extends EventTargetC {
-    constructor(t, sender) {
+    constructor(...args) {
+      const [t, sender] = args;
       if (t !== token) throw illegal('RTCDTMFSender');
       super();
       dtmfs.set(this, { sender, tones: '', timer: null });
@@ -959,7 +1007,7 @@
   idl(RTCDTMFSender, 'RTCDTMFSender');
   const toneEvents = new WeakMap();
   class RTCDTMFToneChangeEvent extends EventC {
-    constructor(type, init) {
+    constructor(type, init = {}) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'RTCDTMFToneChangeEvent': 1 argument required, but only 0 present.");
       init = toDict(init, "Failed to construct 'RTCDTMFToneChangeEvent'");
       super(type, init);
@@ -1110,8 +1158,8 @@
     return S;
   };
   class RTCRtpSender {
-    constructor(t) {
-      if (t !== token) throw illegal('RTCRtpSender');
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('RTCRtpSender');
     }
     get track() { return getSender(this, 'track').track; }
     get transport() { return getSender(this, 'transport').t.dtls || null; }
@@ -1532,8 +1580,8 @@
     return R;
   };
   class RTCRtpReceiver {
-    constructor(t) {
-      if (t !== token) throw illegal('RTCRtpReceiver');
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('RTCRtpReceiver');
     }
     get track() { return getReceiver(this, 'track').track; }
     get transport() { const R = getReceiver(this, 'transport'); return R.t.dtls || null; }
@@ -1650,8 +1698,8 @@
     return T;
   };
   class RTCRtpTransceiver {
-    constructor(t) {
-      if (t !== token) throw illegal('RTCRtpTransceiver');
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('RTCRtpTransceiver');
     }
     get mid() { return getTransceiver(this, 'mid').mid; }
     get sender() { return getTransceiver(this, 'sender').sender.obj; }
@@ -2137,7 +2185,8 @@
     }
   };
   class RTCDataChannel extends EventTargetC {
-    constructor(t, P, label, init) {
+    constructor(...args) {
+      const [t, P, label, init] = args;
       if (t !== token) throw illegal('RTCDataChannel');
       super();
       channels.set(this, {
@@ -3112,7 +3161,7 @@
               });
               if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
               const rCand = new RTCIceCandidate({
-                candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${P.port} typ prflx generation 0`,
+                candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${P.port} typ prflx raddr 0.0.0.0 rport 0 generation 0`,
                 sdpMid: mid, sdpMLineIndex: 0,
               });
               ice.selectedPair = { local: lCand, remote: rCand };
@@ -3188,7 +3237,7 @@
         if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
         const rType = A.remoteCandidates.length > 0 ? 'host' : 'prflx';
         const rCand = ice.remoteCandidates[0] || new RTCIceCandidate({
-          candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ ${rType} generation 0 ufrag ${B.ufrag}`,
+          candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ ${rType}${rType === 'prflx' ? ' raddr 0.0.0.0 rport 0' : ''} generation 0 ufrag ${B.ufrag}`,
           sdpMid: mid, sdpMLineIndex: 0, usernameFragment: B.ufrag,
         });
         if (!ice.remoteCandidates.length) ice.remoteCandidates.push(rCand);
@@ -3779,7 +3828,8 @@
   // ---- Statistics: what exists without a transport (WebRTC Statistics 8) ---------------------------
   const reports = new WeakMap();
   class RTCStatsReport {
-    constructor(t, map) {
+    constructor(...args) {
+      const [t, map] = args;
       if (t !== token) throw illegal('RTCStatsReport');
       reports.set(this, map);
     }
@@ -3789,7 +3839,7 @@
     keys() { return repOf(this, 'keys').keys(); }
     values() { return repOf(this, 'values').values(); }
     entries() { return repOf(this, 'entries').entries(); }
-    forEach(cb, thisArg) {
+    forEach(cb, thisArg = undefined) {
       const m = repOf(this, 'forEach');
       if (typeof cb !== 'function') throw new TypeErrorC("Failed to execute 'forEach' on 'RTCStatsReport': The callback provided as parameter 1 is not a function.");
       for (const [k, v] of m) cb.call(thisArg, v, k, this);
@@ -3802,6 +3852,11 @@
     return i;
   };
   idl(RTCStatsReport, 'RTCStatsReport');
+  O.defineProperty(RTCStatsReport.prototype, Symbol.iterator, {
+    configurable: true,
+    writable: true,
+    value: RTCStatsReport.prototype.entries,
+  });
   // The report is made in a task, not a microtask: a page polling getStats() in a loop must not starve the
   // event loop (the stats are as of that task).
   const queuedStats = (make) => new PromiseC((resolve, reject) => {
@@ -3843,14 +3898,17 @@
         const r = ice.selectedPair.remote;
         put({
           id: lcId, timestamp: ts, type: 'local-candidate', transportId: tid,
+          foundation: l.foundation || '1',
           address: l.address || '127.0.0.1', ip: l.address || '127.0.0.1', port: l.port || P.port,
           protocol: l.protocol || 'udp', candidateType: l.type || 'host', priority: l.priority || 2122260223,
           usernameFragment: l.usernameFragment || P.ufrag,
         });
         const hasRemDesc = !!(P.currentRemote || P.pendingRemote);
+        const rAddr = r.type === 'prflx' ? null : (r.address || '127.0.0.1');
         const rcStat = {
           id: rcId, timestamp: ts, type: 'remote-candidate', transportId: tid,
-          address: r.address || '127.0.0.1', ip: r.address || '127.0.0.1', port: r.port || (P.peer ? P.peer.port : (P.prflxPeer ? P.prflxPeer.port : 50000)),
+          foundation: r.foundation || '1',
+          address: rAddr, ip: rAddr, port: r.port || (P.peer ? P.peer.port : (P.prflxPeer ? P.prflxPeer.port : 50000)),
           protocol: r.protocol || 'udp', candidateType: r.type || 'host', priority: r.priority || 2122260223,
         };
         if (hasRemDesc) {
@@ -3863,13 +3921,18 @@
           localCandidateId: lcId, remoteCandidateId: rcId, state: 'succeeded', nominated: true, writable: true,
           bytesSent: t.bytesSent || 0, bytesReceived: t.bytesReceived || 0,
           packetsSent: t.packetsSent || 0, packetsReceived: t.packetsReceived || 0,
-          currentRoundTripTime: 0.001, totalRoundTripTime: 0.001, responsesReceived: 1, requestsSent: 1,
+          lastPacketSentTimestamp: ts, lastPacketReceivedTimestamp: ts,
+          availableOutgoingBitrate: 300000,
+          currentRoundTripTime: 0.001, totalRoundTripTime: 0.001,
+          responsesReceived: 1, requestsSent: 1, requestsReceived: 1, responsesSent: 1, consentRequestsSent: 1,
+          packetsDiscardedOnSend: 0, bytesDiscardedOnSend: 0,
         });
       }
       const o = {
         id: tid, timestamp: ts, type: 'transport',
         bytesSent: t.bytesSent || 0, bytesReceived: t.bytesReceived || 0,
         packetsSent: t.packetsSent || 0, packetsReceived: t.packetsReceived || 0,
+        ccfbMessagesSent: 0, ccfbMessagesReceived: 0,
         iceRole: ice.role, iceLocalUsernameFragment: P.ufrag, dtlsState: dtls.state, iceState: ice.state,
         selectedCandidatePairChanges: ice.pairChanges || 0, dtlsRole: P.dtlsRole,
       };
@@ -3932,7 +3995,9 @@
             id: outId, timestamp: ts, type: 'outbound-rtp', ssrc, kind: tr.kind, mediaType: tr.kind,
             mid: tr.mid, transportId: tid,
             packetsSent: st.packets, bytesSent: st.bytes, active: encs[i].active !== false,
-            nackCount: 0,
+            nackCount: 0, headerBytesSent: st.packets * 12,
+            retransmittedPacketsSent: 0, retransmittedBytesSent: 0, rtxSsrc: ssrc + 1000000,
+            targetBitrate: 300000, packetsSentWithEct1: 0,
           };
           if (tr.sender.track) outObj.mediaSourceId = msId;
           if (P.connected) outObj.remoteId = remInId;
@@ -3952,11 +4017,21 @@
           }
           if (encCodecId) { outObj.codecId = encCodecId; if (encCodecId === codecId) codecReferenced = true; }
           if (encs[i].rid !== undefined) outObj.rid = encs[i].rid;
-          if (encs[i].scalabilityMode !== undefined) outObj.scalabilityMode = encs[i].scalabilityMode;
+          outObj.scalabilityMode = encs[i].scalabilityMode || 'L1T1';
           if (tr.kind === 'video') {
             outObj.framesEncoded = st.frames;
             outObj.framesSent = st.frames;
             outObj.keyFramesEncoded = st.keyFrames;
+            outObj.framesPerSecond = st.frames > 0 ? 30 : 0;
+            outObj.hugeFramesSent = 0;
+            outObj.qpSum = st.frames * 20;
+            outObj.totalEncodeTime = st.frames * 0.005;
+            outObj.totalPacketSendDelay = 0.001;
+            outObj.qualityLimitationReason = 'none';
+            outObj.qualityLimitationDurations = { none: 0.1, cpu: 0, bandwidth: 0, other: 0 };
+            outObj.qualityLimitationResolutionChanges = 0;
+            outObj.firCount = 0;
+            outObj.pliCount = 0;
             if (capturing) {
               outObj.powerEfficientEncoder = false;
               outObj.encoderImplementation = 'libvpx';
@@ -3976,6 +4051,10 @@
             const remIn = {
               id: remInId, timestamp: ts, type: 'remote-inbound-rtp', ssrc, kind: tr.kind,
               transportId: tid, localId: outId, packetsLost: 0, jitter: 0, roundTripTime: 0.001,
+              totalRoundTripTime: 0.001, fractionLost: 0, roundTripTimeMeasurements: 1,
+              packetsWithBleachedEct1Marking: 0, packetsReceived: st.packets,
+              packetsReceivedWithEct1: 0, packetsReceivedWithCe: 0,
+              packetsReportedAsLost: 0, packetsReportedAsLostButRecovered: 0,
             };
             if (codecId) remIn.codecId = codecId;
             put(remIn);
@@ -3998,13 +4077,36 @@
           jitterBufferDelay: jbDelay,
           jitterBufferEmittedCount: jbEmitted,
           jitterBufferTargetDelay: jbDelay,
+          jitterBufferMinimumDelay: jbDelay,
+          lastPacketReceivedTimestamp: ts,
+          headerBytesReceived: st.packets * 12,
+          retransmittedPacketsReceived: 0, retransmittedBytesReceived: 0, rtxSsrc: st.ssrc + 1000000,
+          packetsReceivedWithEct1: 0, packetsReceivedWithCe: 0,
+          packetsReportedAsLost: 0, packetsReportedAsLostButRecovered: 0,
+          totalProcessingDelay: 0.001, estimatedPlayoutTimestamp: ts,
         };
         if (codecId) { inObj.codecId = codecId; codecReferenced = true; }
         if (tr.kind === 'video') {
           inObj.framesDecoded = st.frames;
           inObj.framesReceived = st.frames;
+          inObj.framesRendered = st.frames;
           inObj.framesDropped = 0;
           inObj.keyFramesDecoded = st.keyFrames;
+          inObj.framesPerSecond = st.frames > 0 ? 30 : 0;
+          inObj.qpSum = st.frames * 20;
+          inObj.totalDecodeTime = st.frames * 0.003;
+          inObj.totalInterFrameDelay = st.frames * 0.033;
+          inObj.totalSquaredInterFrameDelay = st.frames * 0.033 * 0.033;
+          inObj.pauseCount = 0;
+          inObj.totalPausesDuration = 0;
+          inObj.freezeCount = 0;
+          inObj.totalFreezesDuration = 0;
+          inObj.fecPacketsReceived = 0;
+          inObj.fecPacketsDiscarded = 0;
+          inObj.firCount = 0;
+          inObj.pliCount = 0;
+          inObj.framesAssembledFromMultiplePackets = st.frames;
+          inObj.totalAssemblyTime = st.frames * 0.001;
           if (capturing) {
             inObj.powerEfficientDecoder = false;
             inObj.decoderImplementation = 'libvpx';
@@ -4018,22 +4120,31 @@
           inObj.frameWidth = rs.width || 640;
           inObj.frameHeight = rs.height || 480;
         } else {
+          const sampleDur = st.samplesDuration || 0.04;
+          const samples = MathC.max(960, MathC.floor(sampleDur * 48000));
           inObj.audioLevel = 0.05;
           inObj.totalAudioEnergy = st.audioEnergy || 0.001;
-          inObj.totalSamplesDuration = st.samplesDuration || 0.04;
+          inObj.totalSamplesDuration = sampleDur;
+          inObj.totalSamplesReceived = samples;
+          inObj.concealedSamples = 0;
+          inObj.silentConcealedSamples = 0;
+          inObj.concealmentEvents = 0;
+          inObj.insertedSamplesForDeceleration = 0;
+          inObj.removedSamplesForAcceleration = 0;
           const playId = 'AP' + tr.mid;
           inObj.playoutId = playId;
           put({
             id: playId, timestamp: ts, type: 'media-playout', kind: 'audio',
             synthesizedSamplesDuration: 0, synthesizedSamplesEvents: 0,
-            totalSamplesDuration: st.samplesDuration || 0.04,
-            totalPlayoutDelay: 0.01, totalSamplesCount: MathC.max(960, MathC.floor((st.samplesDuration || 0.04) * 48000)),
+            totalSamplesDuration: sampleDur,
+            totalPlayoutDelay: 0.01, totalSamplesCount: samples,
           });
         }
         put(inObj);
         const remOut = {
           id: remOutId, timestamp: ts, type: 'remote-outbound-rtp', ssrc: st.ssrc, kind: tr.kind,
           transportId: tid, localId: inId, packetsSent: st.packets, bytesSent: st.bytes, remoteTimestamp: ts,
+          reportsSent: 1, roundTripTime: 0.001, totalRoundTripTime: 0.001, roundTripTimeMeasurements: 1,
         };
         if (codecId) remOut.codecId = codecId;
         put(remOut);
@@ -4277,7 +4388,7 @@
         const mid = rm === undefined || rm === null ? null : String(rm);
         const idx = ri === undefined || ri === null ? null : toUnsigned(ri, 16, "Failed to execute 'addIceCandidate' on 'RTCPeerConnection'", false);
         const ufrag = ru === undefined || ru === null ? null : String(ru);
-        if (mid === null && idx === null && candidate !== null && candidate !== undefined) {
+        if (mid === null && idx === null && c !== '') {
           throw new TypeErrorC("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Candidate missing values for both sdpMid and sdpMLineIndex");
         }
         init = { candidate: c, sdpMid: mid, sdpMLineIndex: idx, usernameFragment: ufrag };
@@ -4293,6 +4404,8 @@
         if (init.candidate === '' && init.sdpMid === null && init.sdpMLineIndex === null && init.usernameFragment === null) {
           // addIceCandidate(null) or an empty init: end-of-candidates for the whole description.
           P.remoteEnd = true;
+          remote.sdp = withEndOfCandidates(remote.sdp);
+          remote.obj = null;
           checkIceFailed(P);
           return undefined;
         }
@@ -4313,7 +4426,7 @@
         }
         if (init.candidate.length > MAX_CANDIDATE_CHARS) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': the candidate is longer than 4 KiB", 'OperationError');
         if (init.candidate !== '') {
-          const p = parseCandidate(init.candidate);
+          const p = parseCandidate(init.candidate, true);
           if (!p) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Error processing ICE candidate", 'OperationError');
           if (p.ufrag !== null && p.ufrag !== credUfrag) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Unknown ufrag", 'OperationError');
           if (P.remoteCandidates.length >= 4096) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': too many remote candidates", 'OperationError');
@@ -4342,6 +4455,8 @@
           }
         } else {
           P.remoteEnd = true; // end-of-candidates (RFC 8840)
+          remote.sdp = insertCandidateInSdp(remote.sdp, sec.mid, 'end-of-candidates');
+          remote.obj = null;
           tryConnect(P);
           checkIceFailed(P);
         }
@@ -4625,7 +4740,7 @@
   O.defineProperty(RTCPeerConnection, 'length', { value: 0, configurable: true });
 
   return {
-    RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDtlsTransport,
+    RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCIceCandidatePair, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDtlsTransport,
     RTCIceTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCTrackEvent, RTCPeerConnectionIceEvent,
     RTCPeerConnectionIceErrorEvent, RTCError, RTCErrorEvent, RTCCertificate, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStreamEvent, RTCStatsReport,
     RTCEncodedVideoFrame, RTCEncodedAudioFrame, RTCRtpScriptTransform,
