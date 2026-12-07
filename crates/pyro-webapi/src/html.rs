@@ -3811,8 +3811,6 @@ simple_class!(HtmlTableColElement, "HTMLTableColElement", HtmlElement, |def| {
     define_cell_alignment(def);
     reflect_clamped_ulong!(def, "span", "span", 1, 1, 1000);
     reflect_str!(def, "width", "width");
-    def.method("start", 0, |s, _n, _a| Ok(s.undefined()));
-    def.method("stop", 0, |s, _n, _a| Ok(s.undefined()));
 });
 
 // ----- embedded / misc --------------------------------------------------------------
@@ -4095,8 +4093,6 @@ simple_class!(HtmlHrElement, "HTMLHRElement", HtmlElement, |def| {
     reflect_bool!(def, "noShade", "noshade");
     reflect_str!(def, "size", "size");
     reflect_str!(def, "width", "width");
-    def.method("start", 0, |s, _n, _a| Ok(s.undefined()));
-    def.method("stop", 0, |s, _n, _a| Ok(s.undefined()));
 });
 simple_class!(HtmlPreElement, "HTMLPreElement", HtmlElement, |def| {
     reflect_long!(def, "width", "width", 0);
