@@ -673,7 +673,6 @@
     const rawType = d.colorType;
     const type = rawType === undefined ? 'unorm8' : `${rawType}`;
     if (type !== 'unorm8' && type !== 'float16') throw new TypeErrorC(`The provided value '${type}' is not a valid enum value of type CanvasColorType.`);
-    void !!d.desynchronized;
     const desync = !!d.desynchronized;
     const tm = dict(d.toneMapping);
     const rawMode = tm.mode;
