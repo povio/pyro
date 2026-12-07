@@ -2346,7 +2346,8 @@ fn editing_host_of(page: &PageDom, target: NodeId) -> Option<NodeId> {
         let dom = page.dom.borrow();
         if let Some(sel_host) = crate::editing::editing_host(&dom, start.0) {
             if sel_host != host
-                && dom.contains(host, sel_host).unwrap_or(false)
+                && (dom.contains(host, sel_host).unwrap_or(false)
+                    || (dom.design_mode(page.document()) && dom.contains(sel_host, host).unwrap_or(false)))
                 && crate::editing::editing_host(&dom, end.0) == Some(sel_host)
             {
                 return Some(sel_host);

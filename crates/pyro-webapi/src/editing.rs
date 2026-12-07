@@ -1371,21 +1371,18 @@ fn select_edit_range(page: &PageDom, host: NodeId, start: Point, end: Point) -> 
     }
     if in_control(start.0) || selection(page).is_some_and(|(anchor, _)| inside_select(dom, anchor.0)) { return None; }
     let (mut s, mut e) = (start, if in_control(end.0) { start } else { end });
-    // When `<html contenteditable>` is the editing host, clamp edits inside `document.body` so
-    // `<body>` and `<head>` are never removed (WPT select-all-and-delete-in-html-element).
-    if dom.element(host).is_ok_and(|el| el.is_html() && &*el.name.local == "html") {
+    // When `<html contenteditable>` is the editing host and a full-document selection spans across
+    // `<body>` (e.g. `selectAllChildren(document.documentElement)`), clamp edits inside `document.body`
+    // so `<body>` and `<head>` are never removed.
+    if s != e && dom.element(host).is_ok_and(|el| el.is_html() && &*el.name.local == "html") {
         if let Ok(Some(body)) = dom.body(page.document()) {
             let body_start = (body, 0);
             let body_end = (body, len(dom, body));
-            if crate::range::compare_boundary_points_dom(dom, s, body_start) < 0 {
+            if crate::range::compare_boundary_points_dom(dom, s, body_start) < 0
+                && crate::range::compare_boundary_points_dom(dom, e, body_end) > 0
+            {
                 s = body_start;
-            }
-            if crate::range::compare_boundary_points_dom(dom, e, body_end) > 0 {
                 e = body_end;
-            }
-            if crate::range::compare_boundary_points_dom(dom, s, e) > 0 {
-                s = body_start;
-                e = body_start;
             }
         }
     }
@@ -1869,7 +1866,9 @@ fn delete_content(
     if start != end {
         let caret = delete_range_in(page, dom, host, start, end, true);
         collapse_whitespace_only_list_item(page, dom, host, caret)
-    } else if from != to && layout_block_of(page, dom, from.0, host) == layout_block_of(page, dom, to.0, host) {
+    } else if from == to {
+        start
+    } else if layout_block_of(page, dom, from.0, host) == layout_block_of(page, dom, to.0, host) {
         delete_range_in(page, dom, host, from, to, true)
     } else {
         merge_blocks(page, dom, host, from, to).unwrap_or(start)

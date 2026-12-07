@@ -1040,10 +1040,27 @@ enum Target {
 
 fn target_of(page: &PageDom, el: NodeId) -> Target {
     let dom = page.dom.borrow();
+    if editing::is_text_entry_control(&dom, el) {
+        return Target::Control(el);
+    }
+    if let Some(doc) = dom.node_document(el).ok().filter(|&d| dom.design_mode(d)) {
+        drop(dom);
+        if let Some((start, _)) = editing::selection_range(page) {
+            let dom = page.dom.borrow();
+            if dom.node_document(start.0).ok() == Some(doc) {
+                if let Some(h) = editing::editing_host(&dom, start.0) {
+                    return Target::Host(h);
+                }
+            }
+        }
+        let dom = page.dom.borrow();
+        if let Some(h) = editing::editing_host(&dom, el) {
+            return Target::Host(h);
+        }
+        return Target::Document;
+    }
     if let Some(h) = editing::editing_host(&dom, el) {
         Target::Host(h)
-    } else if editing::is_text_entry_control(&dom, el) {
-        Target::Control(el)
     } else {
         Target::Document
     }
@@ -1567,8 +1584,9 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
             page,
             host,
             &[
-                "acronym", "b", "bdo", "big", "cite", "code", "dfn", "em", "font", "i", "ins", "kbd", "mark",
-                "nobr", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "tt", "u", "var",
+                "abbr", "acronym", "b", "bdi", "bdo", "big", "blink", "cite", "code", "dfn", "em", "font", "i",
+                "ins", "kbd", "mark", "nobr", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup",
+                "tt", "u", "var",
             ],
             "formatRemove",
         ),
@@ -2608,6 +2626,87 @@ fn clear_remaining_font(page: &PageDom, dom: &mut Dom, font: FontToggle, host: N
     Some(())
 }
 
+fn push_down_decoration(
+    dom: &mut Dom,
+    doc: NodeId,
+    anc: NodeId,
+    selected: &[NodeId],
+    input_type: &str,
+    css: bool,
+) -> Option<()> {
+    fn contains_selected(dom: &Dom, node: NodeId, selected: &[NodeId]) -> bool {
+        selected.iter().any(|&t| t == node || dom.contains(node, t).unwrap_or(false))
+    }
+    fn make_wrapper(
+        dom: &mut Dom,
+        doc: NodeId,
+        template: Option<NodeId>,
+        first_id: &mut bool,
+        input_type: &str,
+        css: bool,
+    ) -> Option<NodeId> {
+        let dec = if input_type == "formatUnderline" { "underline" } else { "line-through" };
+        if css && template.is_none() {
+            let span = dom.create_element(doc, "span").ok()?;
+            dom.set_attribute(span, "style", &format!("text-decoration: {dec};")).ok()?;
+            return Some(span);
+        }
+        if let Some(tmpl) = template {
+            let el = dom.clone_node(tmpl, false, None).ok()?;
+            if *first_id {
+                *first_id = false;
+            } else {
+                let _ = dom.remove_attribute(el, "id");
+            }
+            return Some(el);
+        }
+        let el = dom.create_element(doc, if input_type == "formatUnderline" { "u" } else { "strike" }).ok()?;
+        Some(el)
+    }
+    fn distribute(
+        dom: &mut Dom,
+        doc: NodeId,
+        container: NodeId,
+        template: Option<NodeId>,
+        selected: &[NodeId],
+        input_type: &str,
+        css: bool,
+    ) -> Option<()> {
+        let children: Vec<NodeId> = dom.children(container).ok()?.collect();
+        let mut run: Option<NodeId> = None;
+        let mut first_id = template.is_some();
+        for child in children {
+            if selected.contains(&child) {
+                run = None;
+                continue;
+            }
+            if !contains_selected(dom, child, selected) {
+                let w = match run {
+                    Some(w) => w,
+                    None => {
+                        let w = make_wrapper(dom, doc, template, &mut first_id, input_type, css)?;
+                        dom.insert_before(container, w, Some(child)).ok()?;
+                        run = Some(w);
+                        w
+                    }
+                };
+                dom.append_child(w, child).ok()?;
+                continue;
+            }
+            run = None;
+            distribute(dom, doc, child, None, selected, input_type, css)?;
+        }
+        Some(())
+    }
+    distribute(dom, doc, anc, Some(anc), selected, input_type, css)?;
+    let parent = dom.parent(anc).ok()??;
+    while let Ok(Some(child)) = dom.first_child(anc) {
+        dom.insert_before(parent, child, Some(anc)).ok()?;
+    }
+    dom.remove_child(parent, anc).ok()?;
+    Some(())
+}
+
 /// Takes the selected text out of the elements named `names` (unlink,
 /// removeFormat, toggling bold off).
 fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &str) {
@@ -2694,6 +2793,16 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     let ends = editing::deep_backward(&dom, (a, editing::len(&dom, a)));
                     let mut whole = crate::range::compare_boundary_points_dom(&dom, first, begins) <= 0
                         && crate::range::compare_boundary_points_dom(&dom, ends, last) <= 0;
+                    if !whole && matches!(input_type, "formatUnderline" | "formatStrikeThrough")
+                        && !dom.has_attribute(a, "style").unwrap_or(false)
+                        && matches!(editing::local(&dom, a).as_str(), "u" | "s" | "strike")
+                    {
+                        let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+                        if push_down_decoration(&mut dom, page.document(), a, &texts, input_type, css).is_none() {
+                            break;
+                        }
+                        continue;
+                    }
                     if !whole && t == first.0 && first.0 != last.0 && dom.contains(a, last.0).unwrap_or(false)
                         && editing::editing_host(&dom, last.0) == Some(owner)
                     {
@@ -2784,25 +2893,64 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     "formatItalic" => Some(FontToggle::Italic),
                     _ => None,
                 };
-                if input_type == "formatUnderline" && rich_node(&dom, t) {
+                if matches!(input_type, "formatUnderline" | "formatStrikeThrough") && rich_node(&dom, t) {
+                    let target_line = if input_type == "formatUnderline" { "underline" } else { "line-through" };
                     let block = editing::block_of(&dom, t, owner);
                     if block != owner {
                         let block_texts = texts_in(&dom, owner, (block, 0), (block, editing::len(&dom, block)));
-                        if !block_texts.is_empty() && block_texts.iter().all(|bt| texts.contains(bt)) {
+                        let all_selected = !block_texts.is_empty() && block_texts.iter().all(|bt| texts.contains(bt));
+                        if !block_texts.is_empty() {
                             if let Ok(Some(raw)) = dom.get_attribute(block, "style") {
                                 let mut style = pyro_dom::stylo::declarations::DeclarationBlock::parse(raw);
-                                let mut changed = false;
-                                if style.value("text-decoration").split_whitespace().any(|v| v.eq_ignore_ascii_case("underline")) {
-                                    changed |= style.remove("text-decoration");
+                                let mut had_line = false;
+                                for prop in ["text-decoration", "text-decoration-line"] {
+                                    let val = style.value(prop);
+                                    if val.split_whitespace().any(|v| v.eq_ignore_ascii_case(target_line)) {
+                                        had_line = true;
+                                        let rest: Vec<_> = val.split_whitespace()
+                                            .filter(|v| !v.eq_ignore_ascii_case(target_line))
+                                            .collect();
+                                        if rest.is_empty() {
+                                            style.remove(prop);
+                                        } else {
+                                            style.set(prop, &rest.join(" "), false);
+                                        }
+                                    }
                                 }
-                                if style.value("text-decoration-line").split_whitespace().any(|v| v.eq_ignore_ascii_case("underline")) {
-                                    changed |= style.remove("text-decoration-line");
-                                }
-                                if changed {
+                                if had_line {
                                     if style.is_empty() {
                                         let _ = dom.remove_attribute(block, "style");
                                     } else {
                                         let _ = dom.set_attribute(block, "style", &style.css_text());
+                                    }
+                                    if !all_selected {
+                                        let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+                                        let doc = page.document();
+                                        let children: Vec<NodeId> = dom.children(block).into_iter().flatten().collect();
+                                        let mut run: Option<NodeId> = None;
+                                        for child in children {
+                                            if texts.contains(&child) || texts.iter().any(|&sel| dom.contains(child, sel).unwrap_or(false)) {
+                                                run = None;
+                                                continue;
+                                            }
+                                            let w = match run {
+                                                Some(w) => w,
+                                                None => {
+                                                    let w = if css {
+                                                        let Ok(s) = dom.create_element(doc, "span") else { break };
+                                                        let _ = dom.set_attribute(s, "style", &format!("text-decoration: {target_line};"));
+                                                        s
+                                                    } else {
+                                                        let Ok(el) = dom.create_element(doc, if target_line == "underline" { "u" } else { "strike" }) else { break };
+                                                        el
+                                                    };
+                                                    let _ = dom.insert_before(block, w, Some(child));
+                                                    run = Some(w);
+                                                    w
+                                                }
+                                            };
+                                            let _ = dom.append_child(w, child);
+                                        }
                                     }
                                 }
                             }
@@ -4058,21 +4206,35 @@ fn unlist_paragraph_lines(
 /// The paragraph survives unless its entire line joins an adjacent list.
 fn listify_placeholder(page: &PageDom, dom: &mut Dom, host: NodeId, tag: &str, point: Point) -> Option<Point> {
     let (block, offset) = point;
-    if block == host || !(local_html(dom, block, "p") || local_html(dom, block, "div"))
+    let is_p = local_html(dom, block, "p");
+    if block == host || !(is_p || local_html(dom, block, "div"))
         || editing::editing_host(dom, block) != Some(host) || ancestor_named(dom, block, host, &["li"]).is_some()
     { return None; }
-    let br = dom.first_child(block).ok()??;
-    let whole = dom.child_count(block).ok()? == 1;
-    if !local_html(dom, br, "br") || !(offset == 0 || whole && offset == 1)
-        || editing::editing_host(dom, br) != Some(host) || !alignment::visible(page, dom, br) { return None; }
+    let doc = dom.node_document(block).ok()?;
+    let br_opt = dom.first_child(block).ok()?;
+    let whole = dom.child_count(block).ok()? <= 1;
+    let br = match br_opt {
+        Some(br) => {
+            if !local_html(dom, br, "br") || !(offset == 0 || whole && offset == 1)
+                || editing::editing_host(dom, br) != Some(host) || !alignment::visible(page, dom, br) { return None; }
+            Some(br)
+        }
+        None => {
+            if offset != 0 { return None; }
+            None
+        }
+    };
     let parent = dom.parent_element(block).ok()??;
     let matches = |n| whole && local_html(dom, n, tag) && editing::editing_host(dom, n) == Some(host);
     let left = dom.prev_sibling(block).ok()?.filter(|&n| matches(n));
     let right = dom.next_sibling(block).ok()?.filter(|&n| matches(n));
-    let doc = dom.node_document(block).ok()?;
     let item = dom.create_element(doc, "li").ok()?;
-    let placeholder = dom.clone_node(br, false, None).ok()?;
+    let placeholder = match br {
+        Some(br) => dom.clone_node(br, false, None).ok()?,
+        None => dom.create_element(doc, "br").ok()?,
+    };
     dom.append_child(item, placeholder).ok()?;
+    let replace_p = whole && is_p;
     if let Some(list) = right {
         let first = dom.first_child(list).ok()?;
         dom.insert_before(list, item, first).ok()?;
@@ -4086,11 +4248,17 @@ fn listify_placeholder(page: &PageDom, dom: &mut Dom, host: NodeId, tag: &str, p
         dom.append_child(list, item).ok()?;
     } else {
         let list = dom.create_element(doc, tag).ok()?;
-        dom.insert_before(block, list, Some(br)).ok()?;
+        if replace_p {
+            dom.insert_before(parent, list, Some(block)).ok()?;
+        } else {
+            dom.insert_before(block, list, br).ok()?;
+        }
         dom.append_child(list, item).ok()?;
     }
-    dom.remove_child(block, br).ok()?;
-    if left.is_some() || right.is_some() { dom.remove_child(parent, block).ok()?; }
+    if let Some(br) = br {
+        dom.remove_child(block, br).ok()?;
+    }
+    if left.is_some() || right.is_some() || replace_p { dom.remove_child(parent, block).ok()?; }
     Some((item, 0))
 }
 
