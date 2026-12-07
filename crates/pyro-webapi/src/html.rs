@@ -4202,6 +4202,9 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
     def.accessor(
         "preload",
         |s, n| {
+            if crate::media::has_stream(n.page(), n.id) {
+                return Ok(s.string("none"));
+            }
             // The empty string is a synonym of "auto"; the missing and invalid
             // value defaults are "metadata", as in Chromium.
             const PRELOAD: EnumAttr =
@@ -4210,7 +4213,13 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
             let value = dom.get_attribute(n.id, "preload").js()?;
             Ok(s.string(if value == Some("") { "auto" } else { PRELOAD.state(value) }))
         },
-        |_s, n, v| set_attr(n, "preload", &dom_string(v)?),
+        |_s, n, v| {
+            let value = dom_string(v)?;
+            if crate::media::has_stream(n.page(), n.id) {
+                return Ok(());
+            }
+            set_attr(n, "preload", &value)
+        },
     );
     crate::media::define(def);
 });

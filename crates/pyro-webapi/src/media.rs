@@ -197,6 +197,8 @@ struct MediaState {
     response_clean: bool,
     /// Raw bytes of a clean audio-bearing media resource, for `MediaElementAudioSourceNode`.
     audio_bytes: Option<Bytes>,
+    /// Official playback position timestamp frozen within a single JS entry turn for MediaStream elements.
+    stream_turn_now: Option<(u64, f64)>,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -274,6 +276,7 @@ impl Default for MediaState {
             stream_meta_wait: None,
             response_clean: true,
             audio_bytes: None,
+            stream_turn_now: None,
         }
     }
 }
@@ -840,10 +843,28 @@ fn queue_reject(page: &Rc<PageDom>, promises: Vec<(WeakRealm, Deferred)>, name: 
     page.post_task(Box::new(move || reject_all(promises, name, message)));
 }
 
+fn stream_now(page: &PageDom, node: NodeId) -> f64 {
+    let t = now(page);
+    let Some(turn) = pyro_js::script_entry_turn() else {
+        return t;
+    };
+    with(page, node, |st| {
+        if st.stream.is_some() {
+            if let Some((cached_turn, cached_t)) = st.stream_turn_now {
+                if cached_turn == turn {
+                    return cached_t;
+                }
+            }
+            st.stream_turn_now = Some((turn, t));
+        }
+        t
+    })
+}
+
 /// Stops or (re)starts the playback clock to match the element's state, and
 /// keeps exactly one timer for it while it advances.
 fn sync_clock(page: &Rc<PageDom>, node: NodeId) {
-    let t = now(page);
+    let t = stream_now(page, node);
     let (old, plan) = with(page, node, |st| {
         st.fold(t);
         let old = st.timer.take();
@@ -922,7 +943,7 @@ fn tick(page: &Rc<PageDom>, node: NodeId, serial: u32) {
 
 /// HTML: playback reached the end of the media resource.
 fn reached_end(page: &Rc<PageDom>, node: NodeId) {
-    if attr(page, node, "loop") {
+    if attr(page, node, "loop") && peek(page, node, |st| st.stream.is_none()) {
         seek(page, node, 0.0);
         return;
     }
@@ -1063,7 +1084,9 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         }
     }
     with(page, node, |st| {
-        st.rate = st.default_rate;
+        if st.stream.is_none() {
+            st.rate = st.default_rate;
+        }
         st.error = None;
         // `currentSrc` is not reset by the load algorithm: the resource selection algorithm replaces it once a
         // URL parsed (or empties it for a `srcObject`, in `select`); a load that fails keeps the old value (Chrome).
@@ -1078,6 +1101,7 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         st.stream_meta_wait = None;
         st.response_clean = true;
         st.audio_bytes = None;
+        st.stream_turn_now = None;
     });
     update_pin(page, node);
     // The show poster flag is set again: no cue stays active.
@@ -1711,6 +1735,41 @@ pub(crate) fn set_stream_frame<'s>(
     Ok(s.boolean(true))
 }
 
+pub(crate) fn has_stream(page: &PageDom, node: NodeId) -> bool {
+    peek(page, node, |st| st.stream.is_some())
+}
+
+pub(crate) fn end_stream_element<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<Value<'s>> {
+    let Some(n) = s.unwrap::<crate::node::Node>(element) else {
+        return Ok(s.boolean(false));
+    };
+    let page = n.page().clone();
+    let node = n.id;
+    let Some(generation) = with(&page, node, |st| st.stream.is_some().then_some(st.generation)) else {
+        return Ok(s.boolean(false));
+    };
+    queue(&page, node, generation, move |page| {
+        let t = now(&page);
+        let changed = with(&page, node, |st| {
+            if st.generation != generation || st.stream.is_none() {
+                return false;
+            }
+            st.fold(t);
+            let pos = st.position;
+            let changed = st.duration != pos;
+            st.duration = pos;
+            changed
+        });
+        if changed && !fire(&page, node, generation, "durationchange") {
+            return;
+        }
+        if peek(&page, node, |st| st.generation == generation && st.stream.is_some()) {
+            reached_end(&page, node);
+        }
+    });
+    Ok(s.boolean(true))
+}
+
 /// The start of a Media Fragments URI temporal dimension in `url`'s fragment (`t=[npt:]start[,end]`,
 /// name and value percent-decoded; seconds, `mm:ss` or `hh:mm:ss`, with a fraction), if any.
 fn media_fragment_start(url: &str) -> Option<f64> {
@@ -2205,6 +2264,9 @@ fn time_ranges<'s>(s: &Scope<'s>, n: &NodeData, ranges: &[(f64, f64)]) -> JsResu
 /// The whole resource once it is loaded: every byte is buffered and seekable.
 fn loaded_range(n: &NodeData, seekable: bool) -> Vec<(f64, f64)> {
     peek(n.page(), n.id, |st| {
+        if st.stream.is_some() {
+            return Vec::new();
+        }
         if let Some(m) = &st.mse {
             return if seekable { m.seekable.clone() } else { m.buffered.clone() };
         }
@@ -2219,6 +2281,9 @@ fn loaded_range(n: &NodeData, seekable: bool) -> Vec<(f64, f64)> {
 /// A rate setter's shared steps: fold the clock, set, replan, `ratechange`.
 fn set_rate(n: &NodeData, rate: f64, default: bool) {
     let page = page_rc(n);
+    if peek(&page, n.id, |st| st.stream.is_some()) {
+        return;
+    }
     let t = now(&page);
     let (changed, generation) = with(&page, n.id, |st| {
         let old = if default { st.default_rate } else { st.rate };
@@ -2269,16 +2334,16 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
     def.getter("currentSrc", |s, n| Ok(s.string(&peek(n.page(), n.id, |st| st.current_src.clone()))));
     def.getter("paused", |s, n| Ok(s.boolean(peek(n.page(), n.id, |st| st.paused))));
     def.getter("ended", |s, n| {
-        let t = now(n.page());
-        let ended = peek(n.page(), n.id, |st| st.at_end(st.position_at(t)));
-        Ok(s.boolean(ended && !attr(n.page(), n.id, "loop")))
+        let t = stream_now(n.page(), n.id);
+        let (ended, is_stream) = peek(n.page(), n.id, |st| (st.at_end(st.position_at(t)), st.stream.is_some()));
+        Ok(s.boolean(ended && (is_stream || !attr(n.page(), n.id, "loop"))))
     });
     def.getter("seeking", |s, n| Ok(s.boolean(peek(n.page(), n.id, |st| st.seeking))));
     def.getter("duration", |s, n| Ok(s.number(peek(n.page(), n.id, |st| st.duration))));
     def.getter("buffered", |s, n| time_ranges(s, n, &loaded_range(n, false)));
     def.getter("seekable", |s, n| time_ranges(s, n, &loaded_range(n, true)));
     def.getter("played", |s, n| {
-        let t = now(n.page());
+        let t = stream_now(n.page(), n.id);
         let ranges = peek(n.page(), n.id, |st| {
             let mut ranges = st.played.clone();
             if let Some((_, start)) = st.clock {
@@ -2302,7 +2367,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
     def.accessor(
         "currentTime",
         |s, n| {
-            let t = now(n.page());
+            let t = stream_now(n.page(), n.id);
             Ok(s.number(peek(n.page(), n.id, |st| {
                 if st.ready == HAVE_NOTHING {
                     st.default_start
@@ -2355,7 +2420,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
     );
     def.accessor(
         "playbackRate",
-        |s, n| Ok(s.number(peek(n.page(), n.id, |st| st.rate))),
+        |s, n| Ok(s.number(peek(n.page(), n.id, |st| if st.stream.is_some() { 1.0 } else { st.rate }))),
         |_s, n, v| {
             let rate = finite(v, "playbackRate")?;
             // Chrome's supported range; 0 pauses.
@@ -2371,7 +2436,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
     );
     def.accessor(
         "defaultPlaybackRate",
-        |s, n| Ok(s.number(peek(n.page(), n.id, |st| st.default_rate))),
+        |s, n| Ok(s.number(peek(n.page(), n.id, |st| if st.stream.is_some() { 1.0 } else { st.default_rate }))),
         |_s, n, v| {
             let rate = finite(v, "defaultPlaybackRate")?;
             set_rate(n, rate, true);
@@ -2408,6 +2473,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
             let object = (!value.is_null()).then(|| crate::file::blob_parts_of(s, value).map(|(bytes, _, _)| bytes));
             let mse_handle = (!value.is_null()).then(|| crate::media_source::mark_handle_used(s, value)).flatten();
             // A MediaStream plays the tracks it has now: [audio tracks, video tracks, width, height].
+            let is_vid = is_video(n.page(), n.id);
             let mut stream = None;
             if matches!(object, Some(None)) && mse_handle.is_none() {
                 let info = crate::media_stream::stream_helper(s, n.page(), "streamInfo", &[value])?;
@@ -2416,21 +2482,29 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
                     let (audio, video, w, h) = (num(0)?, num(1)?, num(2)? as u32, num(3)? as u32);
                     stream = Some(MediaInfo {
                         duration: f64::INFINITY,
-                        video: (video > 0.0).then_some((w, h)),
+                        video: (video > 0.0 && is_vid).then_some((w, h)),
                         audio: audio > 0.0,
                     });
                 }
             }
-            let plays_video = stream.is_some_and(|i| i.video.is_some());
-            with(n.page(), n.id, |st| {
+            let (was_stream, was_rate_diff) = with(n.page(), n.id, |st| {
+                let was_stream = st.stream.is_some();
+                let rate_diff = was_stream && st.rate != st.default_rate;
                 st.src_object = object;
                 st.stream = stream;
                 st.mse_handle = mse_handle.flatten();
+                (was_stream, rate_diff)
             });
             load(&page_rc(n), n.id);
-            // The element pulls its video track's frames, one per rendering update, while it plays.
-            if plays_video {
-                crate::media_stream::stream_helper(s, n.page(), "attachElement", &[wrapper.value(), value])?;
+            if was_rate_diff && stream.is_none() {
+                let generation = peek(n.page(), n.id, |st| st.generation);
+                queue_event(&page_rc(n), n.id, generation, "ratechange");
+            }
+            // The element pulls its video track's frames and watches track-end transitions.
+            if stream.is_some() {
+                crate::media_stream::stream_helper(s, n.page(), "attachElement", &[wrapper.value(), value, s.boolean(is_vid)])?;
+            } else if was_stream {
+                crate::media_stream::stream_helper(s, n.page(), "attachElement", &[wrapper.value(), s.null(), s.boolean(false)])?;
             }
             Ok(())
         },
@@ -2655,6 +2729,9 @@ pub(crate) fn define_video(def: &mut ClassDef<crate::html::HtmlVideoElement>) {
 
 fn set_current_time(n: &NodeData, t: f64) {
     let page = page_rc(n);
+    if peek(&page, n.id, |st| st.stream.is_some()) {
+        return;
+    }
     if peek(&page, n.id, |st| st.ready) == HAVE_NOTHING {
         // No media data: the default playback start position.
         with(&page, n.id, |st| st.default_start = t);

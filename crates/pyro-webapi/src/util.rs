@@ -246,12 +246,19 @@ pub fn null_to_empty(v: Value<'_>) -> JsResult<String> {
 }
 
 /// WebIDL `DOMString` decoded preserving lone UTF-16 surrogates when present.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomText {
     Utf8(String),
     Wtf16(Vec<u16>),
 }
 
 impl DomText {
+    pub fn to_value<'s>(&self, s: &Scope<'s>) -> Value<'s> {
+        match self {
+            Self::Utf8(text) => s.string(text),
+            Self::Wtf16(units) => s.string_utf16(units),
+        }
+    }
     pub fn from_value(v: Value<'_>) -> JsResult<Self> {
         if let Some(units) = v.string_units() {
             return Ok(match units {

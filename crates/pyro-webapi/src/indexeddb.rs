@@ -1036,10 +1036,10 @@ fn binding_natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let len = arr.get_atom("length")?.to_number()? as u32;
             items.reserve(len as usize);
             for i in 0..len {
-                items.push(crate::util::dom_string(arr.get_index(i)?)?);
+                items.push(crate::util::DomText::from_value(arr.get_index(i)?)?);
             }
         }
-        crate::collections::dom_string_list(s, items)
+        crate::collections::dom_string_list_text(s, items)
     })?;
     natives.set_atom("domStringList", dsl.value())?;
     Ok(natives)
