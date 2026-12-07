@@ -223,10 +223,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let offscreen = s.function("offscreenContext", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let (w, h) = (a.get(1).to_number()?, a.get(2).to_number()?);
-        let (space, float16, opaque) = context_settings(&a.get(4).to_string()?);
+        let settings = context_settings(&a.get(4).to_string()?);
         let lang = if a.get(5).is_string() { a.get(5).to_string()? } else { String::new() };
         let rtl = a.get(6).to_bool();
-        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16, opaque, lang, rtl)?;
+        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), settings, lang, rtl)?;
         s.set_hidden(context, OFFSCREEN, a.get(0))?;
         page.canvas_used.set(true);
         // An OffscreenCanvas of `transferControlToOffscreen`: its frames go
@@ -644,6 +644,12 @@ pub struct ContextData {
     /// Optional unclamped straight-RGBA `f32` backing for `colorType: "float16"`
     /// canvases when float16 `ImageData` / `ImageBitmap` pixels are drawn or put.
     float_pixels: RefCell<Option<Vec<f32>>>,
+    /// `toneMapping.mode === "extended"`.
+    tone_extended: bool,
+    /// `desynchronized` setting requested at context creation.
+    desynchronized: bool,
+    /// `willReadFrequently` setting requested at context creation.
+    will_read_frequently: bool,
 }
 
 /// pyro: an open layer (HTML canvas layers): what `beginLayer` saved of the state, like a
@@ -1251,21 +1257,29 @@ fn canvas_size(page: &PageDom, canvas: NodeId) -> (u32, u32) {
     (attr("width", 300), attr("height", 150))
 }
 
+#[derive(Clone, Copy)]
+struct CanvasSettings {
+    space: Space,
+    float16: bool,
+    opaque: bool,
+    tone_extended: bool,
+    desynchronized: bool,
+    will_read_frequently: bool,
+}
+
 fn new_context<'s>(
     s: &Scope<'s>,
     page: &Rc<PageDom>,
     target: Target,
     w: u32,
     h: u32,
-    space: Space,
-    float16: bool,
-    opaque: bool,
+    settings: CanvasSettings,
     inherited_lang: String,
     inherited_rtl: bool,
 ) -> JsResult<Object<'s>> {
     let mut surface = Surface::new(w, h);
     // `alpha: false`: an opaque bitmap, black until drawn on.
-    if opaque {
+    if settings.opaque {
         surface.set_opaque();
     }
     let data = ContextData {
@@ -1281,9 +1295,12 @@ fn new_context<'s>(
         path: RefCell::new(Path::default()),
         surface: Rc::new(RefCell::new(surface)),
         clean: Rc::new(Cell::new(true)),
-        space,
-        float16,
+        space: settings.space,
+        float16: settings.float16,
         float_pixels: RefCell::new(None),
+        tone_extended: settings.tone_extended,
+        desynchronized: settings.desynchronized,
+        will_read_frequently: settings.will_read_frequently,
     };
     match target {
         Target::Element(canvas) => {
@@ -1333,6 +1350,9 @@ pub(crate) fn new_paint_context<'s>(
         space: Space::Srgb,
         float16: false,
         float_pixels: RefCell::new(None),
+        tone_extended: false,
+        desynchronized: false,
+        will_read_frequently: false,
     };
     let obj = s.wrap::<PaintRenderingContext2D>(data, None)?;
     Ok((obj, surface_rc))
@@ -1420,7 +1440,7 @@ pub fn get_context<'s>(
     // CanvasRenderingContext2DSettings, converted member by member in
     // dictionary order on every call (canvas2d.js `contextSettings`); a cached
     // context ignores the result.
-    let (space, float16, opaque) = context_settings(&MODULE.helper(s, page, "contextSettings", &[settings])?.to_string()?);
+    let settings = context_settings(&MODULE.helper(s, page, "contextSettings", &[settings])?.to_string()?);
     let element = node_value(s, page, Some(canvas))?;
     let element = element.as_object().ok_or(JsError::ContextDestroyed)?;
     if let Some(existing) = s.get_hidden(element, CONTEXT_2D)? {
@@ -1430,7 +1450,7 @@ pub fn get_context<'s>(
         return Ok(s.null());
     }
     let (w, h) = canvas_size(page, canvas);
-    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16, opaque, String::new(), false)?;
+    let context = new_context(s, page, Target::Element(canvas), w, h, settings, String::new(), false)?;
     page.canvas_used.set(true);
     s.set_hidden(element, CONTEXT_2D, context.value())?;
     // The context lives on the element's wrapper, and the bitmap with it (the
@@ -1445,18 +1465,21 @@ pub fn get_context<'s>(
     Ok(context.value())
 }
 
-/// The color space, whether `colorType` is "float16" and whether the context is opaque
-/// (`alpha: false`), from canvas2d.js `contextSettings` ("display-p3", "srgb float16",
-/// "srgb opaque", ...).
-fn context_settings(settings: &str) -> (Space, bool, bool) {
+/// The parsed `CanvasRenderingContext2DSettings` from canvas2d.js `contextSettings`
+/// ("display-p3", "srgb float16", "srgb opaque tone-extended", ...).
+fn context_settings(settings: &str) -> CanvasSettings {
     let mut words = settings.split(' ');
     let space = words.next().and_then(Space::parse).unwrap_or_default();
-    let (mut float16, mut opaque) = (false, false);
+    let (mut float16, mut opaque, mut tone_extended, mut desynchronized, mut will_read_frequently) =
+        (false, false, false, false, false);
     for word in words {
         float16 |= word == "float16";
         opaque |= word == "opaque";
+        tone_extended |= word == "tone-extended";
+        desynchronized |= word == "desync";
+        will_read_frequently |= word == "will-read";
     }
-    (space, float16, opaque)
+    CanvasSettings { space, float16, opaque, tone_extended, desynchronized, will_read_frequently }
 }
 
 /// The `colorSpace` member of a settings dictionary (`default` when absent);
@@ -3777,8 +3800,11 @@ impl ContextData {
             o.set_atom("alpha", s.boolean(!c.surface.borrow().is_opaque()))?;
             o.set_atom("colorSpace", s.string(c.space.name()))?;
             o.set_atom("colorType", s.string(if c.float16 { "float16" } else { "unorm8" }))?;
-            o.set_atom("desynchronized", s.boolean(false))?;
-            o.set_atom("willReadFrequently", s.boolean(false))?;
+            o.set_atom("desynchronized", s.boolean(c.desynchronized))?;
+            let tone = s.object();
+            tone.set_atom("mode", s.string(if c.tone_extended { "extended" } else { "standard" }))?;
+            o.set_atom("toneMapping", tone.value())?;
+            o.set_atom("willReadFrequently", s.boolean(c.will_read_frequently))?;
             Ok(o.value())
         });
         def.pure_method("isContextLost", 0, |s, _c, _a| Ok(s.boolean(false)));

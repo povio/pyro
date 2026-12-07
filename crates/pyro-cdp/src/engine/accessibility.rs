@@ -26,8 +26,8 @@ use serde_json::{json, Value};
 
 use super::dom::NodeParams;
 use super::driver::{
-    ax_name_in, aria_attr, aria_true, attr, has_explicit_name, has_minimum_group_attr, id_refs, implicit_role,
-    labels, local, normalize, role_of, role_of_str, text_of,
+    ax_name_in, aria_attr, aria_true, attr, has_aria_labelledby, has_explicit_name, has_minimum_group_attr, id_refs,
+    implicit_role, labels, local, normalize, role_of, role_of_str, text_of,
 };
 use super::EngineHost;
 use crate::msg::{CdpError, CdpResult};
@@ -1031,7 +1031,7 @@ impl<'a> Builder<'a> {
             // Chromium names rows from aria-label/labelledby or title (not cell text).
             "row"
                 if aria_attr(dom, el, "aria-label").is_none()
-                    && aria_attr(dom, el, "aria-labelledby").is_none() =>
+                    && !has_aria_labelledby(dom, el) =>
             {
                 attr(dom, el, "title").map(normalize).unwrap_or_default()
             }

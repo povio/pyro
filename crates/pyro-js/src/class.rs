@@ -1251,6 +1251,10 @@ impl ClassRegistry {
         self.by_type.get(&class).copied()
     }
 
+    pub fn id_of_name(&self, name: &str) -> Option<ClassId> {
+        self.classes.iter().position(|c| c.name == name).map(|i| i as ClassId)
+    }
+
     pub fn release_all(&mut self) {
         // The JSC classes are the process's (`ClassShared`, `root_classes`).
         self.classes.clear();

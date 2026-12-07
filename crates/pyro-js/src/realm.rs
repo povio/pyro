@@ -2438,12 +2438,42 @@ impl<'s> Scope<'s> {
     ) -> JsResult<Object<'s>> {
         let id = self.class_id::<C>()?;
         populate_class(self, id)?;
-        let proto = match new_target.get("prototype")?.as_object() {
-            Some(p) => p.value(),
-            None => self.proto(id)?,
-        };
-        let proto = unsafe { Value::from_raw(self.ctx, proto.raw) };
+        let proto = self.prototype_from_constructor(new_target, C::NAME)?;
         self.make_wrapper::<C>(id, data, key, WrapperProto::Value(proto))
+    }
+
+    /// Reads `new_target.prototype`, falling back per `GetPrototypeFromConstructor`
+    /// to `fallback_class`'s prototype in `GetFunctionRealm(new_target)`.
+    pub fn prototype_from_constructor(&self, new_target: Object<'_>, fallback_class: &str) -> JsResult<Value<'s>> {
+        if let Some(p) = new_target.get_atom("prototype")?.as_object() {
+            // SAFETY: `p` lives in `self.ctx`'s VM and is rooted by JS stack/caller.
+            return Ok(unsafe { Value::from_raw(self.ctx, p.value().raw) });
+        }
+        self.fallback_prototype_for_new_target(new_target, fallback_class)
+    }
+
+    fn fallback_prototype_for_new_target(&self, new_target: Object<'_>, fallback_class: &str) -> JsResult<Value<'s>> {
+        let target_realm = self.function_realm(new_target).unwrap_or_else(|| self.realm());
+        let ts = target_realm.scope()?;
+        let id = ts
+            .realm
+            .engine
+            .classes
+            .borrow()
+            .id_of_name(fallback_class)
+            .ok_or_else(|| JsError::Type(format!("class {fallback_class} is not registered").into()))?;
+        populate_class(&ts, id)?;
+        let raw = ts.proto(id)?.raw;
+        // SAFETY: kept alive by `target_realm`'s protected prototype list.
+        Ok(unsafe { Value::from_raw(self.ctx, raw) })
+    }
+
+    /// Returns the exposed constructor object for `name` in this realm.
+    pub fn class_constructor_by_name(&self, name: &str) -> JsResult<Option<Value<'s>>> {
+        let Some(id) = self.realm.engine.classes.borrow().id_of_name(name) else {
+            return Ok(None);
+        };
+        Ok(Some(self.realm.interface_object(self, 2, id)?))
     }
 
     /// The intrinsic prototype object of class `C` in this realm (what `C.prototype` was when the
@@ -2735,6 +2765,25 @@ impl<'s> Scope<'s> {
         let proto = self.realm.object_proto.borrow();
         let Some(proto) = proto.as_ref() else { return false };
         unsafe { sys::JSObjectGetPrototype(self.ctx, o.raw) == proto.get(self).raw }
+    }
+
+    /// ECMA-262 `GetFunctionRealm`: unwraps Proxies via `get_proxy_target` and
+    /// returns the target object's creation realm.
+    pub fn function_realm(&self, object: Object<'_>) -> Option<Realm> {
+        let mut raw = object.raw;
+        if let Some(get_proxy_target) = sys::spi::get().get_proxy_target {
+            for _ in 0..64 {
+                // SAFETY: `raw` is a live JSObjectRef in this VM.
+                let target = unsafe { get_proxy_target(raw) };
+                if target.is_null() || target == raw {
+                    break;
+                }
+                raw = target;
+            }
+        }
+        // SAFETY: `raw` is a live JSObjectRef in `object.ctx`'s VM.
+        let target = unsafe { Object::from_raw(object.ctx, raw) };
+        self.object_realm(target)
     }
 
     /// The realm `object` was created in (the "associated realm" of a Web IDL
@@ -3555,8 +3604,27 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         };
         natives.set_index(i as u32, native)?;
     }
-    let result =
-        install.call(None, &[names, data.value(), natives.value(), object_proto, global.value(), populate.value()])?;
+    let global_chain = realm.global_class.map(|gid| {
+        let mut chain = vec![gid];
+        while let Some(p) = reg.classes[*chain.last().expect("non-empty") as usize].parent {
+            chain.push(p);
+        }
+        chain.reverse();
+        chain
+    });
+    let spi = sys::spi::get();
+    let immutable_chain = if spi.set_global_proxy_refuses_prevent_extensions.is_some()
+        && spi.set_named_properties_chain.is_some()
+    {
+        let ids: Vec<i32> = global_chain.iter().flatten().map(|&id| id as i32).collect();
+        scope.int32_array(&ids)?.value()
+    } else {
+        scope.int32_array(&[])?.value()
+    };
+    let result = install.call(
+        None,
+        &[names, data.value(), natives.value(), object_proto, global.value(), populate.value(), immutable_chain],
+    )?;
     let result = result.as_object().expect("installInterfaces result");
     let lists: Vec<Object<'_>> = (0..3)
         .map(|k| result.get_index(k).map(|v| v.as_object().expect("installInterfaces list")))
@@ -3590,14 +3658,6 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
             )?;
         }
     }
-    let global_chain = realm.global_class.map(|gid| {
-        let mut chain = vec![gid];
-        while let Some(p) = reg.classes[*chain.last().expect("non-empty") as usize].parent {
-            chain.push(p);
-        }
-        chain.reverse();
-        chain
-    });
     let global_name = realm.global_class.map(|gid| reg.classes[gid as usize].name);
     let global_accessors: Vec<_> = global_chain
         .iter()

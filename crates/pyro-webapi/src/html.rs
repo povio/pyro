@@ -1791,22 +1791,62 @@ fn aria_elements_frozen<'s>(
 }
 
 /// `ElementInternals` element-reference reflection (`ariaActionsElements`, etc.):
-/// stores explicit elements without mutating content attributes.
+/// stores explicit elements without mutating content attributes, validating against
+/// `el`'s shadow-including root.
+fn internals_aria_reference_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
+    matches!(
+        (dom.root_node(el, true), dom.root_node(target, true)),
+        (Ok(er), Ok(tr)) if er == tr
+    )
+}
+
+fn internals_aria_valid_elements(page: &PageDom, el: NodeId, key: &'static str) -> Option<Vec<NodeId>> {
+    let explicit = page.aria_refs.borrow().get(&(el, key)).and_then(|r| r.explicit.clone())?;
+    let dom = page.dom.borrow();
+    Some(
+        explicit
+            .into_iter()
+            .filter(|&t| dom.element(t).is_ok() && internals_aria_reference_valid(&dom, el, t))
+            .collect(),
+    )
+}
+
+fn set_internals_aria_explicit(page: &PageDom, el: NodeId, key: &'static str, elements: Option<Vec<NodeId>>) {
+    let mirrored = elements.clone();
+    page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = elements;
+    page.dom.borrow_mut().set_aria_explicit_refs(el, key, mirrored);
+}
+
+pub(crate) fn internals_aria_element_get<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+) -> JsResult<Value<'s>> {
+    let found = internals_aria_valid_elements(page, el, key).and_then(|v| v.into_iter().next());
+    node_value(s, page, found)
+}
+
+pub(crate) fn internals_aria_element_set(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+    v: Value<'_>,
+) -> JsResult<()> {
+    let elements = if v.is_null() || v.is_undefined() { None } else { Some(vec![aria_element_arg(s, v, page)?]) };
+    set_internals_aria_explicit(page, el, key, elements);
+    Ok(())
+}
+
 pub(crate) fn internals_aria_elements_get<'s>(
     s: &Scope<'s>,
     page: &Rc<PageDom>,
     el: NodeId,
     key: &'static str,
 ) -> JsResult<Value<'s>> {
-    let Some(explicit) = page.aria_refs.borrow().get(&(el, key)).and_then(|r| r.explicit.clone()) else {
+    let Some(elements) = internals_aria_valid_elements(page, el, key) else {
         return Ok(s.null());
-    };
-    let elements = {
-        let dom = page.dom.borrow();
-        explicit
-            .into_iter()
-            .filter(|&t| dom.element(t).is_ok() && aria_reference_valid(&dom, el, t))
-            .collect()
     };
     aria_elements_frozen(s, page, el, key, elements)
 }
@@ -1819,11 +1859,11 @@ pub(crate) fn internals_aria_elements_set(
     v: Value<'_>,
 ) -> JsResult<()> {
     if v.is_null() || v.is_undefined() {
-        page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = None;
+        set_internals_aria_explicit(page, el, key, None);
         return Ok(());
     }
     let elements = parse_aria_elements_list(s, page, v)?;
-    page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = Some(elements);
+    set_internals_aria_explicit(page, el, key, Some(elements));
     Ok(())
 }
 
@@ -3296,6 +3336,13 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
             Some(o) => Ok(Some(wrap_node(s, n.page(), o)?.value())),
             None => Ok(None),
         }
+    });
+    def.named_setter(|s, n, name, v| {
+        let Some(index) = collections::parse_array_index(name) else {
+            return Ok(false);
+        };
+        collections::options_set_index(s, n.page(), n.id, index, v, "HTMLSelectElement")?;
+        Ok(true)
     });
     def.pure_method("namedItem", 1, |s, n, a| {
         let name = arg_string(&a, 0, "HTMLSelectElement.namedItem")?;

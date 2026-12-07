@@ -284,6 +284,19 @@
 
   // A constructor shim over `native(newTarget, args)` (class.rs ctor_invoke),
   // named `name`; its own keys come in the order length, name, prototype.
+  // `derivedConstructor` extends `null` so JSC skips OrdinaryCreateFromConstructor
+  // before entering native code (reading `newTarget.prototype` only if and when
+  // native construction validates `newTarget`).
+  function derivedConstructor(name, native, length) {
+    const C = named(class extends null {
+      constructor(...args) {
+        return native(new.target, args);
+      }
+    }, name);
+    if (length !== 0) defineProperty(C, 'length', { value: length });
+    return C;
+  }
+
   function nativeConstructor(name, native, length) {
     const C = named(function (...args) {
       if (new.target === undefined) {
@@ -350,7 +363,7 @@
   // The realm's interface table (`installInterfaces`), for `materialize`:
   // the names, and per interface [parent or -1, constructor length, flags]
   // (class.rs `SPEC_*`).
-  let interfaceNames = null, interfaceData = null, interfaceObjectProto = null, interfaceLists = null;
+  let interfaceNames = null, interfaceData = null, interfaceObjectProto = null, interfaceLists = null, derivedClass = null;
   const SPEC_EXPOSED = 1, SPEC_CALLBACK = 2, SPEC_EAGER = 4, SPEC_STRIDE = 3;
   // [LegacyFactoryFunction]s by interface id: their `prototype` is the
   // interface prototype object, defined when it is made. No prototype: a
@@ -382,24 +395,31 @@
     // interface (NodeFilter) is not a constructor and has no `prototype`
     // property, so `instanceof` on it throws
     // (https://webidl.spec.whatwg.org/#legacy-callback-interface-object).
-    installInterfaces(names, data, natives, objectProto, global, populate) {
+    installInterfaces(names, data, natives, objectProto, global, populate, immutableIds) {
       populateClass = populate;
       interfaceNames = names.split('\n');
       interfaceData = data;
       interfaceObjectProto = objectProto;
       const protos = [], targets = [], ctors = [];
       interfaceLists = [protos, targets, ctors];
+      derivedClass = [];
+      const isImmutable = [];
+      if (immutableIds) {
+        for (let j = 0; j < immutableIds.length; j++) isImmutable[immutableIds[j]] = true;
+      }
       for (let i = 0; i < interfaceNames.length; i++) {
         const name = interfaceNames[i], k = i * SPEC_STRIDE;
         const parent = data[k], length = data[k + 1], flags = data[k + 2];
         const exposed = (flags & SPEC_EXPOSED) !== 0, callback = (flags & SPEC_CALLBACK) !== 0, eager = (flags & SPEC_EAGER) !== 0;
         const native = natives[i];
+        const useDerived = !!native && !isImmutable[i];
         const C = native
-          ? nativeConstructor(name, native, length)
+          ? (useDerived ? derivedConstructor(name, native, length) : nativeConstructor(name, native, length))
           : callback
             // Not a constructor, no `prototype` (as a method would be).
             ? named(() => { throw new TypeError('Illegal constructor'); }, name)
             : named(function () { throw new TypeError('Illegal constructor'); }, name);
+        derivedClass[i] = useDerived;
         if (!native && length !== 0) defineProperty(C, 'length', { value: length });
         if (parent >= 0) setPrototypeOf(C, ctors[parent]);
         classTargets[i] = C;
@@ -441,13 +461,22 @@
       const callback = (interfaceData[id * SPEC_STRIDE + 2] & SPEC_CALLBACK) !== 0;
       let proto = classProtos[id];
       if (proto === undefined) {
-        proto = objectCreate(parent < 0 ? interfaceObjectProto : classProtos[parent]);
+        const C = interfaceLists[1][id];
+        const parentProto = parent < 0 ? interfaceObjectProto : classProtos[parent];
+        if (!callback && derivedClass[id]) {
+          proto = C.prototype;
+          setPrototypeOf(proto, parentProto);
+        } else {
+          proto = objectCreate(parentProto);
+        }
         classProtos[id] = proto;
       }
       interfaceLists[0][id] = proto;
       const k = descriptorIndex();
       if (!callback) {
-        defineData(interfaceLists[1][id], 'prototype', fixedValues[k], proto);
+        if (!derivedClass[id]) {
+          defineData(interfaceLists[1][id], 'prototype', fixedValues[k], proto);
+        }
         const factories = factoryTargets[id];
         if (factories) for (let i = 0; i < factories.length; i++) defineData(factories[i], 'prototype', fixedValues[k], proto);
       }

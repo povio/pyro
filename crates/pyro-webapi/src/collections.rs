@@ -784,53 +784,66 @@ impl JsClass for HtmlOptionsCollection {
         // written. Other names: a visible named property stays read-only,
         // anything else becomes an own property.
         def.named_setter(|s, c, name, v| {
-            let Some(index) = name.parse::<u32>().ok().filter(|i| *i != u32::MAX && i.to_string() == name) else {
+            let Some(index) = parse_array_index(name) else {
                 return Ok(c.named(name).is_some());
             };
-            let index = index as usize;
-            // Browsers refuse to grow a select past this many options.
-            const MAX_OPTIONS: usize = 100_000;
-            let mut dom = c.root.page.dom.borrow_mut();
-            let options = dom.select_options(c.root.id).js()?;
-            if index >= MAX_OPTIONS && index >= options.len() {
-                return Ok(true);
-            }
-            if v.is_nullish() {
-                if let Some(&option) = options.get(index) {
-                    dom.remove_node(option).js()?;
-                }
-                return Ok(true);
-            }
-            let option = s
-                .unwrap::<crate::node::Node>(v)
-                .map(|n| n.id)
-                .filter(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "option"))
-                .ok_or_else(|| {
-                    JsError::Type(
-                        "Failed to set an indexed property on 'HTMLOptionsCollection': not an HTMLOptionElement."
-                            .into(),
-                    )
-                })?;
-            match options.get(index) {
-                Some(&old) => {
-                    if old != option {
-                        let parent = dom.parent(old).js()?.unwrap_or(c.root.id);
-                        dom.replace_child(parent, option, old).js()?;
-                    }
-                }
-                None => {
-                    // Options without attributes or children fill the gap.
-                    let doc = dom.node_document(c.root.id).js()?;
-                    for _ in options.len()..index {
-                        let filler = dom.create_element_ns(doc, Some("http://www.w3.org/1999/xhtml"), "option").js()?;
-                        dom.insert_before(c.root.id, filler, None).js()?;
-                    }
-                    dom.insert_before(c.root.id, option, None).js()?;
-                }
-            }
+            options_set_index(s, &c.root.page, c.root.id, index, v, "HTMLOptionsCollection")?;
             Ok(true)
         });
     }
+}
+
+pub(crate) fn parse_array_index(name: &str) -> Option<usize> {
+    name.parse::<u32>()
+        .ok()
+        .filter(|i| *i != u32::MAX && i.to_string() == name)
+        .map(|i| i as usize)
+}
+
+pub(crate) fn options_set_index(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    select: NodeId,
+    index: usize,
+    v: Value<'_>,
+    iface: &str,
+) -> JsResult<()> {
+    // Browsers refuse to grow a select past this many options.
+    const MAX_OPTIONS: usize = 100_000;
+    let mut dom = page.dom.borrow_mut();
+    let options = dom.select_options(select).js()?;
+    if index >= MAX_OPTIONS && index >= options.len() {
+        return Ok(());
+    }
+    if v.is_nullish() {
+        if let Some(&option) = options.get(index) {
+            dom.remove_node(option).js()?;
+        }
+        return Ok(());
+    }
+    let option = s
+        .unwrap::<crate::node::Node>(v)
+        .map(|n| n.id)
+        .filter(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "option"))
+        .ok_or_else(|| JsError::Type(format!("Failed to set an indexed property on '{iface}': not an HTMLOptionElement.").into()))?;
+    match options.get(index) {
+        Some(&old) => {
+            if old != option {
+                let parent = dom.parent(old).js()?.unwrap_or(select);
+                dom.replace_child(parent, option, old).js()?;
+            }
+        }
+        None => {
+            // Options without attributes or children fill the gap.
+            let doc = dom.node_document(select).js()?;
+            for _ in options.len()..index {
+                let filler = dom.create_element_ns(doc, Some("http://www.w3.org/1999/xhtml"), "option").js()?;
+                dom.insert_before(select, filler, None).js()?;
+            }
+            dom.insert_before(select, option, None).js()?;
+        }
+    }
+    Ok(())
 }
 
 fn kind_slot(kind: &CollectionKind) -> Option<u64> {

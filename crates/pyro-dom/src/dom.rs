@@ -4464,13 +4464,16 @@ impl Dom {
         let want = self.script_name_for(el, n.owner_doc, name).clone();
         match self.find_attr_named(i, name) {
             Some(k) => self.change_attr(i, k, value),
-            None => self.append_attr(i, QualName::new(None, ns!(), want), value),
+            None => self.append_attr(i, QualName::new(None, ns!(), want.clone()), value),
         }
+        self.clear_aria_explicit_refs(id, &want);
         Ok(())
     }
     /// [`Dom::remove_attribute`] for an interned name.
     pub fn remove_attribute_named(&mut self, id: NodeId, name: &ScriptName) -> DomResult<bool> {
-        let (i, _) = self.el(id)?;
+        let (i, el) = self.el(id)?;
+        let want = self.script_name_for(el, self.n(i).owner_doc, name).clone();
+        self.clear_aria_explicit_refs(id, &want);
         match self.find_attr_named(i, name) {
             Some(k) => {
                 self.remove_attr_at(i, k);
@@ -4502,10 +4505,14 @@ impl Dom {
                 self.append_attr(i, qn, value);
             }
         }
-        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
-            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == &*name));
-        }
+        self.clear_aria_explicit_refs(id, &name);
         Ok(())
+    }
+
+    fn clear_aria_explicit_refs(&mut self, id: NodeId, name: &str) {
+        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
+            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == name));
+        }
     }
 
     /// Stores or clears explicitly reflected ARIA element references for `(id, attr)`.
@@ -4903,9 +4910,7 @@ impl Dom {
     /// `removeAttribute(qualifiedName)`. Returns whether an attribute was removed.
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> DomResult<bool> {
         let (i, _) = self.el(id)?;
-        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
-            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == name));
-        }
+        self.clear_aria_explicit_refs(id, name);
         match self.find_attr_qualified(i, name) {
             Some(k) => {
                 self.remove_attr_at(i, k);
