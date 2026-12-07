@@ -80,16 +80,7 @@ impl ToCss for Color {
                 c.to_css(dest)?;
                 dest.write_char(')')
             },
-            Self::ColorLayers(ref layers) => {
-                dest.write_str("color-layers(")?;
-                for (i, layer) in layers.iter().enumerate() {
-                    if i > 0 {
-                        dest.write_str(", ")?;
-                    }
-                    layer.to_css(dest)?;
-                }
-                dest.write_char(')')
-            },
+            Self::ColorLayers(ref layers) => layers.to_css(dest),
         }
     }
 }
@@ -158,28 +149,50 @@ impl Color {
             },
             Self::ColorLayers(ref layers) => {
                 let resolved: Vec<AbsoluteColor> = layers
+                    .colors
                     .iter()
                     .map(|c| c.resolve_to_absolute(current_color))
                     .collect();
-                Self::resolve_color_layers(&resolved)
+                Self::resolve_color_layers(layers.blend_mode, &resolved)
             },
         }
     }
 
-    /// Composite `layers` (top-first) using normal sRGB source-over compositing.
-    pub fn resolve_color_layers(layers: &[AbsoluteColor]) -> AbsoluteColor {
+    /// Composite `layers` (top-first) using CSS Compositing `blend_mode` in sRGB.
+    pub fn resolve_color_layers(
+        blend_mode: crate::values::specified::Blend,
+        layers: &[AbsoluteColor],
+    ) -> AbsoluteColor {
         use crate::color::ColorSpace;
+        use crate::values::specified::Blend;
+
         let mut acc = [0.0f32; 4];
-        for color in layers.iter().rev() {
+        for (idx, color) in layers.iter().rev().enumerate() {
             let srgb = color.to_color_space(ColorSpace::Srgb);
             let [r, g, b, a] = srgb.raw_components();
-            let (r, g, b) = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
-            let a = a.clamp(0.0, 1.0);
-            let inv_a = 1.0 - a;
-            acc[0] = r * a + acc[0] * inv_a;
-            acc[1] = g * a + acc[1] * inv_a;
-            acc[2] = b * a + acc[2] * inv_a;
-            acc[3] = a + acc[3] * inv_a;
+            let cs = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+            let a_s = a.clamp(0.0, 1.0);
+            if idx == 0 || acc[3] <= 0.0 || blend_mode == Blend::Normal {
+                let inv_a = 1.0 - a_s;
+                acc[0] = cs[0] * a_s + acc[0] * inv_a;
+                acc[1] = cs[1] * a_s + acc[1] * inv_a;
+                acc[2] = cs[2] * a_s + acc[2] * inv_a;
+                acc[3] = a_s + acc[3] * inv_a;
+                continue;
+            }
+            let a_b = acc[3];
+            let cb = [
+                (acc[0] / a_b).clamp(0.0, 1.0),
+                (acc[1] / a_b).clamp(0.0, 1.0),
+                (acc[2] / a_b).clamp(0.0, 1.0),
+            ];
+            let blended = blend_srgb(blend_mode, cb, cs);
+            let inv_as = 1.0 - a_s;
+            let inv_ab = 1.0 - a_b;
+            for i in 0..3 {
+                acc[i] = a_s * a_b * blended[i] + a_s * inv_ab * cs[i] + inv_as * a_b * cb[i];
+            }
+            acc[3] = a_s + a_b * inv_as;
         }
         if acc[3] > 0.0 {
             AbsoluteColor::new(
@@ -328,4 +341,120 @@ impl crate::values::animated::Animate for DynamicRangeLimit {
 
 impl ToAnimatedZero for DynamicRangeLimit {
     fn to_animated_zero(&self) -> Result<Self, ()> { Err(()) }
+}
+
+fn blend_channel(mode: crate::values::specified::Blend, cb: f32, cs: f32) -> f32 {
+    use crate::values::specified::Blend;
+    match mode {
+        Blend::Normal | Blend::PlusLighter => cs,
+        Blend::Multiply => cb * cs,
+        Blend::Screen => cb + cs - cb * cs,
+        Blend::Overlay => blend_channel(Blend::HardLight, cs, cb),
+        Blend::Darken => cb.min(cs),
+        Blend::Lighten => cb.max(cs),
+        Blend::ColorDodge => {
+            if cb == 0.0 {
+                0.0
+            } else if cs == 1.0 {
+                1.0
+            } else {
+                (cb / (1.0 - cs)).min(1.0)
+            }
+        },
+        Blend::ColorBurn => {
+            if cb == 1.0 {
+                1.0
+            } else if cs == 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - cb) / cs).min(1.0)
+            }
+        },
+        Blend::HardLight => {
+            if cs <= 0.5 {
+                cb * (2.0 * cs)
+            } else {
+                let s = 2.0 * cs - 1.0;
+                cb + s - cb * s
+            }
+        },
+        Blend::SoftLight => {
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                let d = if cb <= 0.25 {
+                    ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                } else {
+                    cb.sqrt()
+                };
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
+        },
+        Blend::Difference => (cb - cs).abs(),
+        Blend::Exclusion => cb + cs - 2.0 * cb * cs,
+        Blend::Hue | Blend::Saturation | Blend::Color | Blend::Luminosity => cs,
+    }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 && l > n {
+        for v in &mut c {
+            *v = l + ((*v - l) * l) / (l - n);
+        }
+    }
+    if x > 1.0 && x > l {
+        for v in &mut c {
+            *v = l + ((*v - l) * (1.0 - l)) / (x - l);
+        }
+    }
+    c
+}
+
+fn set_lum(mut c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    for v in &mut c {
+        *v += d;
+    }
+    clip_color(c)
+}
+
+fn set_sat(mut c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
+    let (min_i, mid_i, max_i) = (idx[0], idx[1], idx[2]);
+    if c[max_i] > c[min_i] {
+        c[mid_i] = ((c[mid_i] - c[min_i]) * s) / (c[max_i] - c[min_i]);
+        c[max_i] = s;
+    } else {
+        c[mid_i] = 0.0;
+        c[max_i] = 0.0;
+    }
+    c[min_i] = 0.0;
+    c
+}
+
+fn blend_srgb(mode: crate::values::specified::Blend, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    use crate::values::specified::Blend;
+    match mode {
+        Blend::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        Blend::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        Blend::Color => set_lum(cs, lum(cb)),
+        Blend::Luminosity => set_lum(cb, lum(cs)),
+        _ => [
+            blend_channel(mode, cb[0], cs[0]),
+            blend_channel(mode, cb[1], cs[1]),
+            blend_channel(mode, cb[2], cs[2]),
+        ],
+    }
 }

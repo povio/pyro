@@ -539,6 +539,34 @@ pub fn same_computed_value(longhand: &str, a: &crate::timing::StyleSnapshot, b: 
     transition_endpoint_css(id, a) == transition_endpoint_css(id, b)
 }
 
+/// Whether `transition_name` refers to `longhand` directly or via logical/physical equivalence in `style`.
+pub fn property_matches(transition_name: &str, longhand: &str, style: &crate::timing::StyleSnapshot) -> bool {
+    transition_name == longhand
+        || physical_property(longhand, style)
+            .is_some_and(|phys| physical_property(transition_name, style).as_deref() == Some(phys))
+}
+
+/// Whether `longhand` can inherit from a parent in `style` (either naturally inherited,
+/// custom, or explicitly inherited via a reset-inherit flag).
+pub fn can_inherit_property(longhand: &str, style: &crate::timing::StyleSnapshot) -> bool {
+    use style::computed_value_flags::ComputedValueFlags;
+    use style::properties::PropertyDeclarationId;
+    let Some(id) = crate::stylo::property_id(longhand) else { return false };
+    match id.as_shorthand().err() {
+        Some(PropertyDeclarationId::Longhand(l)) => {
+            l.inherited() || style.flags.contains(ComputedValueFlags::INHERITS_RESET_STYLE)
+        }
+        Some(PropertyDeclarationId::Custom(_)) => true,
+        None => false,
+    }
+}
+
+/// Whether `style` uses any font-size-relative or writing-mode-relative units.
+pub fn uses_font_relative_units(style: &crate::timing::StyleSnapshot) -> bool {
+    use style::computed_value_flags::ComputedValueFlags;
+    style.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS)
+}
+
 /// Whether an interpolated transform is one Stylo defers (`interpolatematrix()`,
 /// `accumulatematrix()`: a matrix it cannot decompose), which Chromium does not interpolate.
 pub(crate) fn defers_matrix(value: &style::properties::animated_properties::AnimationValue) -> bool {

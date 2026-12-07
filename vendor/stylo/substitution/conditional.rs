@@ -30,7 +30,7 @@ impl Branch {
         context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
     ) -> (Option<IfCondition>, bool) {
         let earlier = std::mem::take(&mut context.consulted_attr_taint);
-        let substituted = context.substitute_declaration_value(&self.condition, source);
+        let substituted = context.substitute_if_condition(&self.condition, source);
         let consulted = context.consulted_attr_taint;
         context.consulted_attr_taint |= earlier;
         let Ok(substituted) = substituted else { return (None, consulted) };

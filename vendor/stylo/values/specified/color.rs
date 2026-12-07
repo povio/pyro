@@ -196,7 +196,7 @@ pub enum Color {
     /// The contrast-color function.
     ContrastColor(Box<Color>),
     /// The color-layers() function (CSS Color 6).
-    ColorLayers(Box<OwnedSlice<Color>>),
+    ColorLayers(Box<crate::values::generics::color::GenericColorLayers<Color>>),
     /// Quirksmode-only rule for inheriting color from the body
     MozInheritFromBody,
 }
@@ -608,14 +608,28 @@ impl Color {
                 if let Ok(layers) = input.try_parse(|i| {
                     i.expect_function_matching("color-layers")?;
                     i.parse_nested_block(|i| {
-                        let _ = i.try_parse(|i| {
-                            i.expect_ident_matching("normal")?;
-                            i.expect_comma()
-                        });
-                        i.parse_comma_separated(|i| Self::parse_internal(context, i, preserve_authored))
+                        let blend_mode = i
+                            .try_parse(|i| {
+                                let blend = crate::values::specified::Blend::parse(i)?;
+                                if blend == crate::values::specified::Blend::PlusLighter {
+                                    return Err(ParseError::custom(
+                                        StyleParseErrorKind::UnspecifiedError,
+                                    ));
+                                }
+                                i.expect_comma()?;
+                                Ok(blend)
+                            })
+                            .unwrap_or(crate::values::specified::Blend::Normal);
+                        let colors = i.parse_comma_separated(|i| {
+                            Self::parse_internal(context, i, preserve_authored)
+                        })?;
+                        Ok(crate::values::generics::color::GenericColorLayers {
+                            blend_mode,
+                            colors: OwnedSlice::from_slice(&colors),
+                        })
                     })
                 }) {
-                    return Ok(Color::ColorLayers(Box::new(OwnedSlice::from_slice(&layers))));
+                    return Ok(Color::ColorLayers(Box::new(layers)));
                 }
 
                 Err(e)
@@ -671,16 +685,7 @@ impl ToCss for Color {
                 c.to_css(dest)?;
                 dest.write_char(')')
             },
-            Color::ColorLayers(ref layers) => {
-                dest.write_str("color-layers(")?;
-                for (i, layer) in layers.iter().enumerate() {
-                    if i > 0 {
-                        dest.write_str(", ")?;
-                    }
-                    layer.to_css(dest)?;
-                }
-                dest.write_char(')')
-            },
+            Color::ColorLayers(ref layers) => layers.to_css(dest),
             Color::System(system) => system.to_css(dest),
             Color::MozInheritFromBody => dest.write_str("-moz-inherit-from-body"),
         }
@@ -738,6 +743,7 @@ impl Color {
                 c.honored_in_forced_colors_mode(context, allow_transparent)
             },
             Self::ColorLayers(ref layers) => layers
+                .colors
                 .iter()
                 .all(|c| c.honored_in_forced_colors_mode(context, allow_transparent)),
         }
@@ -933,8 +939,8 @@ impl Color {
                 }
             },
             Color::ColorLayers(ref layers) => {
-                let mut computed = Vec::with_capacity(layers.len());
-                for c in layers.iter() {
+                let mut computed = Vec::with_capacity(layers.colors.len());
+                for c in layers.colors.iter() {
                     computed.push(c.to_computed_color(context)?);
                 }
                 if computed.iter().all(|c| c.as_absolute().is_some()) {
@@ -942,9 +948,17 @@ impl Color {
                         .iter()
                         .map(|c| *c.as_absolute().unwrap())
                         .collect();
-                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(&abs))
+                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(
+                        layers.blend_mode,
+                        &abs,
+                    ))
                 } else {
-                    ComputedColor::ColorLayers(Box::new(OwnedSlice::from_slice(&computed)))
+                    ComputedColor::ColorLayers(Box::new(
+                        crate::values::generics::color::GenericColorLayers {
+                            blend_mode: layers.blend_mode,
+                            colors: OwnedSlice::from_slice(&computed),
+                        },
+                    ))
                 }
             },
             Color::System(system) => system.compute(context.ok_or(())?),
@@ -986,10 +1000,16 @@ impl ToComputedValue for Color {
             },
             ComputedColor::ColorLayers(ref layers) => {
                 let specified: Vec<Color> = layers
+                    .colors
                     .iter()
                     .map(ToComputedValue::from_computed_value)
                     .collect();
-                Self::ColorLayers(Box::new(OwnedSlice::from_slice(&specified)))
+                Self::ColorLayers(Box::new(
+                    crate::values::generics::color::GenericColorLayers {
+                        blend_mode: layers.blend_mode,
+                        colors: OwnedSlice::from_slice(&specified),
+                    },
+                ))
             },
         }
     }

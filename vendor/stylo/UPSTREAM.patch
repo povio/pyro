@@ -1279,7 +1279,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  }
 diff -ruN a/custom_properties.rs b/custom_properties.rs
 --- a/custom_properties.rs	2026-11-11 19:55:57
-+++ b/custom_properties.rs	2026-12-02 14:41:22
++++ b/custom_properties.rs	2026-12-07 02:51:20
 @@ -540,11 +540,14 @@
          if !context.missing_closing_characters.is_empty() {
              // Unescaped backslash at EOF in a quoted string is ignored.
@@ -1365,12 +1365,16 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
              context
                  .builder
                  .substitution_functions
-@@ -862,8 +866,9 @@
+@@ -862,8 +866,13 @@
                  .substitution_functions
                  .insert_attr(name, value);
          },
 -        SubstitutionFunctionKind::Env => unreachable!("Kind cannot be env."),
-+        SubstitutionFunctionKind::Env | SubstitutionFunctionKind::If | SubstitutionFunctionKind::Inherit => unreachable!("Only var and attr populate the substitution map."),
++        SubstitutionFunctionKind::Env
++        | SubstitutionFunctionKind::If
++        | SubstitutionFunctionKind::Inherit
++        | SubstitutionFunctionKind::RandomItem
++        | SubstitutionFunctionKind::Ident => unreachable!("Only var and attr populate the substitution map."),
      }
 +    None
  }
@@ -2488,7 +2492,7 @@ diff -ruN a/parser.rs b/parser.rs
          &mut self,
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-12-05 09:27:28
++++ b/properties/cascade.rs	2026-12-07 03:00:27
 @@ -329,6 +329,8 @@
          tree_counting_caches,
      );
@@ -2516,10 +2520,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  LonghandIdSet::late_group()
              }
          },
-@@ -476,6 +489,15 @@
+@@ -474,6 +487,15 @@
+         Appearance::Base => *box_style.get__moz_default_appearance() != Appearance::None,
+         _ => false,
      }
- }
- 
++}
++
 +/// pyro: whether the element is a select (a widget `appearance: base-select` applies to).
 +fn is_select_widget(context: &computed::Context) -> bool {
 +    use computed::Appearance;
@@ -2527,11 +2533,9 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +        context.builder.get_box().get__moz_default_appearance(),
 +        Appearance::Listbox | Appearance::Menulist
 +    )
-+}
-+
+ }
+ 
  fn tweak_when_ignoring_colors(
-     context: &computed::Context,
-     longhand_id: LonghandId,
 @@ -542,10 +564,10 @@
                  .push(PropertyDeclaration::BackgroundColor(color.into()))
          },
@@ -2760,12 +2764,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -1504,6 +1631,43 @@
-             return;
-         }
+@@ -1506,6 +1633,43 @@
          builder.mutate_font().set_font_size(new_size);
-+    }
-+
+     }
+ 
 +    /// pyro: `font-size: math` for servo (MathML Core § 3.1.2): the parent's size scaled by the
 +    /// change of `math-depth`, by the first available font's MATH script scale-downs or else
 +    /// 0.71 a level (no `script-min-size` clamping, as Blink).
@@ -2801,9 +2803,11 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            keyword_info: context.builder.get_font().slow_clone_font_size().keyword_info,
 +        };
 +        context.builder.mutate_font().set_font_size(size);
-     }
- 
++    }
++
      /// Special handling of font-size: math (used for MathML).
+     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
+     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
 @@ -1674,11 +1838,14 @@
          shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
          attribute_tracker: &mut AttributeTracker,
@@ -2913,7 +2917,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  );
                  *lowlink = cmp::min(*lowlink, arg_lowlink);
                  *self_ref |= arg_self_ref;
-@@ -2278,20 +2476,88 @@
+@@ -2278,20 +2476,102 @@
          }
  
          // FIXME: Maybe avoid visiting the same var twice if not needed?
@@ -2978,10 +2982,6 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                            let Some(test) = test else { continue };
 +                            let result = test.evaluate(&mut |predicate| {
 +                                predicate.for_each_property(&mut |name| {
-+                                    // An already guarded query evaluates to false without a var() edge.
-+                                    if context.index_map.var.get(&name).is_some_and(|&i| context.var_info[i].var.is_some()) {
-+                                        return;
-+                                    }
 +                                    visit_link(VarType::Custom(name), index, references_from_non_custom_properties,
 +                                        context, lowlink, self_ref);
 +                                });
@@ -2992,6 +2992,24 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                                break;
 +                            }
 +                        }
++                        continue;
++                    },
++                    SubstitutionFunction::RandomItem(ref function) => {
++                        let before = *early_random_count;
++                        if check_declaration_value_cycle!(function.key) {
++                            continue;
++                        }
++                        let mut replacement = context.replacement_context(property_id);
++                        replacement.early_random_count = before;
++                        let selected = function.select_item(source, &mut replacement);
++                        *early_random_count = replacement.early_random_count;
++                        if let Ok((idx, _)) = selected {
++                            queue_references!(&function.items[idx].references);
++                        }
++                        continue;
++                    },
++                    SubstitutionFunction::Ident(ref function) => {
++                        let _ = check_declaration_value_cycle!(function.value);
 +                        continue;
 +                    },
                      SubstitutionFunction::Env(ref env_fn) => {
@@ -3007,7 +3025,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  env_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2313,21 +2579,20 @@
+@@ -2313,21 +2593,20 @@
                              })
                              .is_some();
                          if !present && let Some(ref fallback) = env_fn.fallback {
@@ -3034,7 +3052,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                      .value
                                      .map(|arg| Cow::Owned(arg.into_owned()))
                              },
-@@ -2336,7 +2601,7 @@
+@@ -2336,7 +2615,7 @@
                          };
                          let Some(arg) = arg else {
                              if let Some(ref fallback) = attr_fn.fallback {
@@ -3043,7 +3061,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                              }
                              continue;
                          };
-@@ -2359,14 +2624,16 @@
+@@ -2359,14 +2638,16 @@
                              attr_fn.fallback.as_ref(),
                          )
                      },
@@ -3061,7 +3079,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  var_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2377,10 +2644,21 @@
+@@ -2377,10 +2658,21 @@
                          };
                          let Some(name) = name else {
                              if let Some(ref fallback) = var_fn.fallback {
@@ -3084,7 +3102,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                      },
                  };
-@@ -2420,7 +2698,7 @@
+@@ -2420,7 +2712,7 @@
                  }
  
                  if !primary_valid && let Some(fallback) = fallback {
@@ -3093,7 +3111,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              }
          }
-@@ -2485,6 +2763,7 @@
+@@ -2485,6 +2777,7 @@
          // of the match so we can create the corresponding nodes once we've pushed this variable.
          let mut value_non_custom_refs = ReferenceFlags::empty();
          let mut registered = false;
@@ -3101,7 +3119,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          let value = match var {
              VarType::Custom(ref name) | VarType::Attr(ref name) => {
                  let map = &context.computed_context.builder.substitution_functions;
-@@ -2506,6 +2785,11 @@
+@@ -2506,6 +2799,11 @@
                  let is_root = context.computed_context.is_root_element();
                  value_non_custom_refs = find_non_custom_references(registration, value, is_root);
                  registered = !registration.is_universal();
@@ -3113,7 +3131,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let has_dependency = value
                      .references
                      .flags
-@@ -2588,11 +2872,15 @@
+@@ -2588,11 +2886,15 @@
                  &mut lowlink,
                  &mut self_ref,
                  &mut value_non_custom_refs,
@@ -3129,7 +3147,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              if registered && !value_non_custom_refs.is_empty() {
                  value_non_custom_refs.for_each_non_custom(is_root, |r| {
                      visit_link(
-@@ -2652,6 +2940,7 @@
+@@ -2652,6 +2954,7 @@
                          &mut lowlink,
                          &mut self_ref,
                          &mut Default::default(),
@@ -3137,7 +3155,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      );
                  }
              }
-@@ -2709,14 +2998,21 @@
+@@ -2709,14 +3012,21 @@
                      };
                      // We know we're not in a loop now, perform substitution.
                      // TODO(emilio): Merge with the cycle detection loop instead?
@@ -3161,7 +3179,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              VarType::NonCustom(non_custom) => {
-@@ -2729,6 +3025,7 @@
+@@ -2729,6 +3039,7 @@
  
      let mut context = Context {
          count: 0,
@@ -3169,7 +3187,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          index_map: OrderIndexMap::default(),
          non_custom_index_map: NonCustomReferenceMap::default(),
          stack: SmallVec::new(),
-@@ -2739,6 +3036,7 @@
+@@ -2739,6 +3050,7 @@
          decls,
          cache: &mut *shorthand_cache,
          attribute_tracker: attr_tracker,
@@ -3177,7 +3195,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      };
      let mut first = true;
      let mut reset = |context: &mut Context| {
-@@ -2747,6 +3045,44 @@
+@@ -2747,6 +3059,44 @@
          }
          first = false;
      };
@@ -3222,7 +3240,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // Note that `seen` doesn't contain names inherited from our parent, but
      // those can't have variable references (since we inherit the computed
      // variables) so we don't want to spend cycles traversing them anyway.
-@@ -2782,6 +3118,50 @@
+@@ -2782,6 +3132,50 @@
              &mut lowlink,
              &mut self_ref,
              &mut Default::default(),
@@ -14857,7 +14875,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
  
 diff -ruN a/substitution/conditional.rs b/substitution/conditional.rs
 --- a/substitution/conditional.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/substitution/conditional.rs	2026-12-01 17:14:36
++++ b/substitution/conditional.rs	2026-12-07 03:00:27
 @@ -0,0 +1,126 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -14891,7 +14909,7 @@ diff -ruN a/substitution/conditional.rs b/substitution/conditional.rs
 +        context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
 +    ) -> (Option<IfCondition>, bool) {
 +        let earlier = std::mem::take(&mut context.consulted_attr_taint);
-+        let substituted = context.substitute_declaration_value(&self.condition, source);
++        let substituted = context.substitute_if_condition(&self.condition, source);
 +        let consulted = context.consulted_attr_taint;
 +        context.consulted_attr_taint |= earlier;
 +        let Ok(substituted) = substituted else { return (None, consulted) };
@@ -15420,19 +15438,112 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +        Ok(Substitution::from_value(v, tainted))
 +    }
 +}
+diff -ruN a/substitution/ident.rs b/substitution/ident.rs
+--- a/substitution/ident.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/substitution/ident.rs	2026-12-07 02:51:20
+@@ -0,0 +1,86 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! `ident()` substitution function (CSS Values 5).
++//! https://drafts.csswg.org/css-values-5/#ident
++
++use super::{
++    ArbitraryDeclarationValue, Substitution, SubstitutionParserContext,
++    SubstitutionReplacementContext,
++};
++use crate::custom_properties::VariableValue;
++use crate::derives::*;
++use crate::parser::Parse;
++use crate::values::computed::ToComputedValue;
++use crate::values::specified::Integer;
++use cssparser::{Delimiter, Parser, Token, TokenSerializationType, serialize_identifier};
++use std::borrow::Cow;
++use std::fmt::Write;
++use style_traits::{ParseError, StyleParseErrorKind};
++
++/// Parsed `ident( <declaration-value> )`.
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
++pub struct IdentFunction {
++    pub(crate) value: ArbitraryDeclarationValue,
++}
++
++impl IdentFunction {
++    pub(super) fn parse(
++        input: &mut Parser,
++        context: &mut SubstitutionParserContext,
++    ) -> Result<Self, ParseError> {
++        let start = input.position();
++        let value = ArbitraryDeclarationValue::parse_internal(
++            input,
++            context,
++            Delimiter::Comma | Delimiter::CurlyBracketBlock,
++        )?;
++        let raw = input.slice_from(start);
++        if value.is_empty() || raw.trim().is_empty() {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        Ok(Self { value })
++    }
++
++    pub(super) fn replace<'a>(
++        &'a self,
++        source: &'a VariableValue,
++        context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
++    ) -> Result<Substitution<'a>, ()> {
++        let sub = context.substitute_declaration_value(&self.value, source)?;
++        let parser_context = context.parser_context(&source.url_data);
++        let mut input = Parser::new(&sub.css);
++        let mut raw_ident = String::new();
++        let mut count = 0usize;
++        while !input.is_exhausted() {
++            if let Ok(int) = input.try_parse(|i| Integer::parse(&parser_context, i)) {
++                let _ = write!(raw_ident, "{}", int.to_computed_value(context.computed_context));
++                count += 1;
++                continue;
++            }
++            match input.next() {
++                Ok(Token::Ident(s)) | Ok(Token::QuotedString(s)) => {
++                    raw_ident.push_str(s.as_ref());
++                    count += 1;
++                },
++                _ => return Err(()),
++            }
++        }
++        if count == 0 || raw_ident.is_empty() {
++            return Err(());
++        }
++        let mut serialized = String::new();
++        serialize_identifier(&raw_ident, &mut serialized).map_err(|_| ())?;
++        Ok(Substitution::new(
++            Cow::Owned(serialized),
++            TokenSerializationType::Ident,
++            TokenSerializationType::Ident,
++            sub.attr_tainted,
++        ))
++    }
++
++    pub(super) fn for_each_unparsed_value(&self, mut f: impl FnMut(&ArbitraryDeclarationValue)) {
++        f(&self.value);
++    }
++}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-11-29 18:33:52
-@@ -7,6 +7,8 @@
++++ b/substitution/mod.rs	2026-12-07 03:00:46
+@@ -6,7 +6,11 @@
+ //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
  
  pub mod attr;
- pub mod env;
 +pub mod conditional;
+ pub mod env;
 +pub mod function;
++pub mod ident;
++pub mod random_item;
  pub mod var;
  
  use crate::custom_properties::{
-@@ -43,10 +45,14 @@
+@@ -43,10 +47,18 @@
  pub enum SubstitutionFunctionKind {
      /// CSS variable / custom property
      Var,
@@ -15444,10 +15555,14 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      Attr,
 +    /// Inline conditional value.
 +    If,
++    /// Random item selection.
++    RandomItem,
++    /// Dynamic `<custom-ident>` construction.
++    Ident,
  }
  
  /// Context for parsing an arbitrary substitution function.
-@@ -89,6 +95,14 @@
+@@ -89,6 +101,14 @@
          context: &mut SubstitutionParserContext,
          additional_delimiters: Delimiters,
      ) -> Result<Self, ParseError> {
@@ -15462,7 +15577,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let start = num::NonZeroUsize::new(
              input.position().byte_index() - context.input_start.byte_index(),
          )
-@@ -96,8 +110,11 @@
+@@ -96,8 +116,11 @@
          let mut references = References::default();
          // NOTE(emilio): Intentionally using parse_declaration_value rather than
          // parse_declaration_value_block, since that's what parse_fallback used to do.
@@ -15476,7 +15591,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let end = num::NonZeroUsize::new(
              input.position().byte_index() - context.input_start.byte_index()
                  + context.missing_closing_characters.len(),
-@@ -161,13 +178,40 @@
+@@ -161,13 +184,40 @@
      input: &mut Parser,
      context: &mut SubstitutionParserContext,
  ) -> Result<Option<ArbitraryDeclarationValue>, ParseError> {
@@ -15519,7 +15634,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          Ok(Some(fallback))
      } else {
          let state = input.state();
-@@ -200,22 +244,41 @@
+@@ -200,22 +250,41 @@
      context: &mut SubstitutionParserContext,
      references: &mut References,
  ) -> Result<(TokenSerializationType, TokenSerializationType), ParseError> {
@@ -15565,7 +15680,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
  
          macro_rules! nested {
-@@ -232,8 +295,10 @@
+@@ -232,8 +301,10 @@
                  result
              }};
          }
@@ -15578,7 +15693,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
          match *token {
              Token::Comment(_) => {
-@@ -270,12 +335,15 @@
+@@ -270,12 +341,15 @@
              },
              Token::Function(ref name) => {
                  let substitution_kind = SubstitutionFunctionKind::from_ident(name).ok();
@@ -15597,13 +15712,13 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                          input.expect_exhausted()?;
                          input_end_position = Some(input.position());
                          Ok(function)
-@@ -289,7 +357,13 @@
+@@ -289,7 +363,13 @@
                      // Bubble up flags from our nested values, so we know what we might reference
                      // from the outer scope.
                      function.for_each_unparsed_value(|value| {
 -                        references.flags |= value.references.flags
 +                        let mut flags = value.references.flags;
-+                        if matches!(function, SubstitutionFunction::If(_) | SubstitutionFunction::Inherit(_)) {
++                        if matches!(function, SubstitutionFunction::If(_) | SubstitutionFunction::Inherit(_) | SubstitutionFunction::RandomItem(_)) {
 +                            // A registered property only depends on font metrics in conditions
 +                            // that were reached and in the selected value. The graph visits those.
 +                            flags.remove(ReferenceFlags::NON_CUSTOM);
@@ -15612,10 +15727,12 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                      });
                      prev_reference_index = Some(references.refs.len());
                      references.refs.push(SubstitutionFunctionReference {
-@@ -348,6 +422,39 @@
+@@ -346,6 +426,39 @@
+         };
+     }
      Ok((first_token_type, last_token_type))
- }
- 
++}
++
 +/// `text` without the comments at its start (`leading`) and end (`trailing`), where it borders a substituted
 +/// value. Only a comment is cut: whitespace and every other token stay.
 +fn trim_comment_edges(text: &str, leading: bool, trailing: bool) -> &str {
@@ -15647,12 +15764,10 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +    let start = if leading { first.unwrap_or(text.len()) } else { 0 };
 +    let end = if trailing { last } else { text.len() };
 +    text.get(start..end).unwrap_or("")
-+}
-+
+ }
+ 
  /// An argument of a substitution function that is parsed as `T` at substitution time.
- #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
- pub enum SubstitutionArgument<T> {
-@@ -439,12 +546,18 @@
+@@ -439,12 +552,22 @@
  /// A substitution function along with the data specific to it.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
  pub enum SubstitutionFunction {
@@ -15668,10 +15783,14 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      Attr(AttrFunction),
 +    /// A conditional substitution.
 +    If(conditional::IfFunction),
++    /// A `random-item()` substitution.
++    RandomItem(random_item::RandomItemFunction),
++    /// An `ident()` substitution.
++    Ident(ident::IdentFunction),
  }
  
  impl SubstitutionFunction {
-@@ -456,7 +569,9 @@
+@@ -456,9 +579,13 @@
          context: &mut SubstitutionParserContext,
      ) -> Result<Self, ParseError> {
          Ok(match kind {
@@ -15681,17 +15800,26 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +            SubstitutionFunctionKind::Inherit => Self::Inherit(VarFunction::parse(input, context, false)?),
              SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
              SubstitutionFunctionKind::Attr => Self::Attr(AttrFunction::parse(input, context)?),
++            SubstitutionFunctionKind::RandomItem => Self::RandomItem(random_item::RandomItemFunction::parse(input, context)?),
++            SubstitutionFunctionKind::Ident => Self::Ident(ident::IdentFunction::parse(input, context)?),
          })
-@@ -466,7 +581,7 @@
+     }
+ 
+@@ -466,7 +593,12 @@
      #[inline]
      pub fn reference_flags(&self) -> ReferenceFlags {
          match self {
 -            Self::Var(..) => ReferenceFlags::VAR,
-+            Self::Custom(..) | Self::Var(..) | Self::If(..) | Self::Inherit(..) => ReferenceFlags::VAR,
++            Self::Custom(..)
++            | Self::Var(..)
++            | Self::If(..)
++            | Self::Inherit(..)
++            | Self::RandomItem(..)
++            | Self::Ident(..) => ReferenceFlags::VAR,
              Self::Env(..) => ReferenceFlags::ENV,
              Self::Attr(..) => ReferenceFlags::ATTR,
          }
-@@ -478,7 +593,10 @@
+@@ -478,9 +610,14 @@
          context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
      ) -> Result<Substitution<'a>, ()> {
          match self {
@@ -15702,8 +15830,12 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +            Self::Inherit(function) => function.replace(source, context, true),
              Self::Env(function) => function.replace(source, context),
              Self::Attr(function) => function.replace(source, context),
++            Self::RandomItem(function) => function.replace(source, context),
++            Self::Ident(function) => function.replace(source, context),
          }
-@@ -491,7 +609,9 @@
+     }
+ 
+@@ -491,9 +628,13 @@
          F: FnMut(&ArbitraryDeclarationValue),
      {
          match self {
@@ -15713,8 +15845,12 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +            Self::Var(function) | Self::Inherit(function) => function.for_each_unparsed_value(f),
              Self::Env(function) => function.for_each_unparsed_value(f),
              Self::Attr(function) => function.for_each_unparsed_value(f),
++            Self::RandomItem(function) => function.for_each_unparsed_value(f),
++            Self::Ident(function) => function.for_each_unparsed_value(f),
          }
-@@ -545,6 +665,25 @@
+     }
+ }
+@@ -545,6 +686,25 @@
  }
  
  impl ReferenceFlags {
@@ -15740,7 +15876,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      fn from_unit(value: &CowRcStr) -> Self {
          // For registered properties, any reference to font-relative dimensions
          // make it dependent on font-related properties.
-@@ -646,7 +785,7 @@
+@@ -646,7 +806,7 @@
      }
  
      #[inline(always)]
@@ -15749,7 +15885,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let mut taint = Self::default();
          taint.push(0, end);
          taint
-@@ -750,6 +889,15 @@
+@@ -750,6 +910,15 @@
      pub computed_context: &'b computed::Context<'c>,
      /// Tracks the attributes queried by `attr()`.
      pub attribute_tracker: &'b mut AttributeTracker<'t>,
@@ -15765,7 +15901,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      /// The custom properties currently being resolved, for cycle detection.
      pub seen: SmallVec<[Name; 8]>,
  }
-@@ -770,6 +918,11 @@
+@@ -770,6 +939,11 @@
              computed_context,
              attribute_tracker,
              seen: SmallVec::new(),
@@ -15777,7 +15913,79 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  
-@@ -840,8 +993,10 @@
+@@ -797,7 +971,7 @@
+         value: &'a ArbitraryDeclarationValue,
+         source: &'a VariableValue,
+     ) -> Result<Substitution<'a>, ()> {
+-        self.substitute_chunk(
++        self.substitute_chunk_with(
+             source,
+             value.start.get(),
+             value.end.get(),
+@@ -805,10 +979,54 @@
+             value.last_token_type,
+             &value.references.refs,
+             /* attr_taint */ None,
++            /* preserve_failed_in_style */ false,
+         )
+     }
+ 
++    /// Like `substitute_declaration_value`, for an `if()` condition: a failed
++    /// substitution inside a `style(...)` query feature is preserved verbatim so
++    /// `StyleFeaturePlain::matches_element` evaluates that feature to `false`
++    /// (allowing `style(not (--x: var(--y)))` to hold) rather than discarding the branch.
++    pub(crate) fn substitute_if_condition(
++        &mut self,
++        value: &'a ArbitraryDeclarationValue,
++        source: &'a VariableValue,
++    ) -> Result<Substitution<'a>, ()> {
++        self.substitute_chunk_with(
++            source,
++            value.start.get(),
++            value.end.get(),
++            value.first_token_type,
++            value.last_token_type,
++            &value.references.refs,
++            /* attr_taint */ None,
++            /* preserve_failed_in_style */ true,
++        )
++    }
++
+     fn substitute_chunk(
++        &mut self,
++        source: &'a VariableValue,
++        start: usize,
++        end: usize,
++        first_token_type: TokenSerializationType,
++        last_token_type: TokenSerializationType,
++        references: &'a [SubstitutionFunctionReference],
++        attr_taint: Option<&mut AttrTaint>,
++    ) -> Result<Substitution<'a>, ()> {
++        self.substitute_chunk_with(
++            source,
++            start,
++            end,
++            first_token_type,
++            last_token_type,
++            references,
++            attr_taint,
++            false,
++        )
++    }
++
++    fn substitute_chunk_with(
+         &mut self,
+         source: &'a VariableValue,
+         start: usize,
+@@ -817,6 +1035,7 @@
+         last_token_type: TokenSerializationType,
+         references: &'a [SubstitutionFunctionReference],
+         mut attr_taint: Option<&mut AttrTaint>,
++        preserve_failed_in_style: bool,
+     ) -> Result<Substitution<'a>, ()> {
+         if start == end {
+             // Empty string. Easy.
+@@ -840,15 +1059,29 @@
          let mut attr_tainted = false;
          for reference in references {
              if reference.start != cur_pos {
@@ -15789,15 +15997,27 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                      next_token_type,
                      reference.prev_token_type,
                      /* attr_taint */ None,
-@@ -849,6 +1004,7 @@
+                 )?;
              }
  
-             let substitution = reference.function.replace(source, self)?;
+-            let substitution = reference.function.replace(source, self)?;
++            let substitution = match reference.function.replace(source, self) {
++                Ok(sub) => sub,
++                Err(()) if preserve_failed_in_style && inside_style_query(&css[start..reference.start]) => {
++                    Substitution::new(
++                        Cow::Borrowed(&css[reference.start..reference.end]),
++                        TokenSerializationType::Ident,
++                        TokenSerializationType::Nothing,
++                        false,
++                    )
++                },
++                Err(()) => return Err(()),
++            };
 +            self.consulted_attr_taint |= substitution.attr_tainted;
  
              // Optimize the property: var(--...) case to avoid allocating at all.
              if reference.start == start && reference.end == end {
-@@ -873,7 +1029,7 @@
+@@ -873,7 +1106,7 @@
          // Push the rest of the value if needed.
          if cur_pos != end {
              substituted.push(
@@ -15806,6 +16026,177 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                  next_token_type,
                  last_token_type,
                  /* attr_taint */ None,
+@@ -932,3 +1165,61 @@
+         attr_taint,
+     })
+ }
++
++fn inside_style_query(prefix: &str) -> bool {
++    let bytes = prefix.as_bytes();
++    let mut i = 0;
++    let mut depth = 0usize;
++    let mut style_depths: SmallVec<[usize; 2]> = SmallVec::new();
++    let mut quote: Option<u8> = None;
++    let mut in_comment = false;
++    while i < bytes.len() {
++        let b = bytes[i];
++        if in_comment {
++            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
++                in_comment = false;
++                i += 2;
++                continue;
++            }
++            i += 1;
++            continue;
++        }
++        if let Some(q) = quote {
++            if b == b'\\' && i + 1 < bytes.len() {
++                i += 2;
++                continue;
++            }
++            if b == q {
++                quote = None;
++            }
++            i += 1;
++            continue;
++        }
++        match b {
++            b'/' if bytes.get(i + 1) == Some(&b'*') => {
++                in_comment = true;
++                i += 2;
++                continue;
++            }
++            b'"' | b'\'' => quote = Some(b),
++            b'(' => {
++                depth += 1;
++                if i >= 5
++                    && bytes[i - 5..i].eq_ignore_ascii_case(b"style")
++                    && (i == 5 || !(bytes[i - 6].is_ascii_alphanumeric() || bytes[i - 6] == b'-' || bytes[i - 6] == b'_'))
++                {
++                    style_depths.push(depth);
++                }
++            }
++            b')' if depth > 0 => {
++                if style_depths.last() == Some(&depth) {
++                    style_depths.pop();
++                }
++                depth -= 1;
++            }
++            _ => {}
++        }
++        i += 1;
++    }
++    !style_depths.is_empty()
++}
+diff -ruN a/substitution/random_item.rs b/substitution/random_item.rs
+--- a/substitution/random_item.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/substitution/random_item.rs	2026-12-07 03:05:41
+@@ -0,0 +1,105 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! `random-item()` substitution function (CSS Values 5).
++//! https://drafts.csswg.org/css-values-5/#funcdef-random-item
++
++use super::{
++    ArbitraryDeclarationValue, Substitution, SubstitutionParserContext,
++    SubstitutionReplacementContext,
++};
++use crate::custom_properties::VariableValue;
++use crate::derives::*;
++use crate::parser::Parse;
++use crate::values::computed::ToComputedValue;
++use crate::values::specified::random::RandomKey;
++use cssparser::{Delimiter, Parser};
++use style_traits::{ParseError, StyleParseErrorKind};
++
++/// Parsed `random-item( <declaration-value>, [ <declaration-value>? ]# )`.
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
++pub struct RandomItemFunction {
++    pub(crate) key: ArbitraryDeclarationValue,
++    pub(crate) items: Box<[ArbitraryDeclarationValue]>,
++}
++
++impl RandomItemFunction {
++    pub(super) fn parse(
++        input: &mut Parser,
++        context: &mut SubstitutionParserContext,
++    ) -> Result<Self, ParseError> {
++        let (key, key_css) =
++            ArbitraryDeclarationValue::parse_free_form(input, context, Delimiter::None, false)?;
++        if key.is_empty() || key_css.trim().is_empty() {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        input.expect_comma()?;
++        let mut items = Vec::new();
++        loop {
++            let (item, _) =
++                ArbitraryDeclarationValue::parse_free_form(input, context, Delimiter::None, false)?;
++            items.push(item);
++            if input.try_parse(|i| i.expect_comma()).is_err() {
++                break;
++            }
++        }
++        Ok(Self {
++            key,
++            items: items.into_boxed_slice(),
++        })
++    }
++
++    pub(crate) fn select_item<'a>(
++        &'a self,
++        source: &'a VariableValue,
++        context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
++    ) -> Result<(usize, bool), ()> {
++        if context.computed_context.in_container_query || context.property_id.is_none() {
++            return Err(());
++        }
++        let key_sub = context.substitute_declaration_value(&self.key, source)?;
++        let parser_context = context.parser_context(&source.url_data);
++        let mut indices =
++            crate::parser::EarlyRandomIndices::new(context.early_random_count, context.stylist);
++        indices.function_rule = context.function_frame.as_ref().map(|f| f.rule.as_ref());
++        let key_pos = context.early_random_count as usize + 1;
++        let key = parser_context
++            .with_random_scope(context.property_id, Some(&indices), |cx| {
++                cx.property_declaration_context.increment_random_count(key_pos);
++                Parser::new(&key_sub.css).parse_entirely(|i| RandomKey::parse(cx, i))
++            })
++            .map_err(|_| ())?;
++        context.early_random_count = indices.end();
++
++        let base = match key {
++            RandomKey::Fixed(n) => n.to_computed_value(context.computed_context),
++            RandomKey::CacheKey(ref ck) => context.computed_context.random_base_value(ck),
++        };
++        let clamped = f64::from(base).clamp(0.0, 1.0);
++        let idx = ((clamped * self.items.len() as f64).floor() as usize).min(self.items.len() - 1);
++        Ok((idx, key_sub.attr_tainted))
++    }
++
++    pub(super) fn replace<'a>(
++        &'a self,
++        source: &'a VariableValue,
++        context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
++    ) -> Result<Substitution<'a>, ()> {
++        let (idx, key_tainted) = self.select_item(source, context)?;
++        let chosen = &self.items[idx];
++        if chosen.is_empty() {
++            return Err(());
++        }
++        let mut out = context.substitute_declaration_value(chosen, source)?;
++        out.attr_tainted |= key_tainted;
++        Ok(out)
++    }
++
++    pub(super) fn for_each_unparsed_value(&self, mut f: impl FnMut(&ArbitraryDeclarationValue)) {
++        f(&self.key);
++        for item in &self.items {
++            f(item);
++        }
++    }
++}
 diff -ruN a/substitution/var.rs b/substitution/var.rs
 --- a/substitution/var.rs	2026-11-11 19:55:57
 +++ b/substitution/var.rs	2026-11-23 06:58:46
@@ -16641,7 +17032,7 @@ diff -ruN a/values/animated/effects.rs b/values/animated/effects.rs
 -pub type AnimatedFilter = GenericFilter<Angle, Number, Length, AnimatedSimpleShadow, Impossible>;
 diff -ruN a/values/animated/mod.rs b/values/animated/mod.rs
 --- a/values/animated/mod.rs	2026-11-11 19:55:57
-+++ b/values/animated/mod.rs	2026-11-28 22:45:51
++++ b/values/animated/mod.rs	2026-12-07 02:23:52
 @@ -195,7 +195,12 @@
  impl Animate for i32 {
      #[inline]
@@ -16656,14 +17047,16 @@ diff -ruN a/values/animated/mod.rs b/values/animated/mod.rs
      }
  }
  
-@@ -429,6 +434,7 @@
+@@ -429,7 +434,9 @@
  trivial_to_animated_value!(u32);
  trivial_to_animated_value!(usize);
  trivial_to_animated_value!(AbsoluteColor);
 +trivial_to_animated_value!(crate::values::computed::FontPalette);
  trivial_to_animated_value!(crate::values::generics::color::ColorMixFlags);
++trivial_to_animated_value!(crate::values::specified::Blend);
  // Note: This implementation is for ToAnimatedValue of ShapeSource.
  //
+ // SVGPathData uses Box<[T]>. If we want to derive ToAnimatedValue for all the
 diff -ruN a/values/animated/transform.rs b/values/animated/transform.rs
 --- a/values/animated/transform.rs	2026-11-11 19:55:57
 +++ b/values/animated/transform.rs	2026-11-28 22:45:51
@@ -17118,7 +17511,7 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
                  *value = op(*value);
 diff -ruN a/values/computed/color.rs b/values/computed/color.rs
 --- a/values/computed/color.rs	2026-11-11 19:55:57
-+++ b/values/computed/color.rs	2026-12-06 18:41:58
++++ b/values/computed/color.rs	2026-12-07 02:24:05
 @@ -5,6 +5,8 @@
  //! Computed color values.
  
@@ -17172,51 +17565,64 @@ diff -ruN a/values/computed/color.rs b/values/computed/color.rs
  /// The computed value of the `color` property.
  pub type ColorPropertyValue = AbsoluteColor;
  
-@@ -41,6 +80,16 @@
+@@ -41,6 +80,7 @@
                  c.to_css(dest)?;
                  dest.write_char(')')
              },
-+            Self::ColorLayers(ref layers) => {
-+                dest.write_str("color-layers(")?;
-+                for (i, layer) in layers.iter().enumerate() {
-+                    if i > 0 {
-+                        dest.write_str(", ")?;
-+                    }
-+                    layer.to_css(dest)?;
-+                }
-+                dest.write_char(')')
-+            },
++            Self::ColorLayers(ref layers) => layers.to_css(dest),
          }
      }
  }
-@@ -107,9 +156,44 @@
+@@ -107,9 +147,66 @@
                  let bg_color = c.resolve_to_absolute(current_color);
                  Self::resolve_contrast_color(&bg_color)
              },
 +            Self::ColorLayers(ref layers) => {
 +                let resolved: Vec<AbsoluteColor> = layers
++                    .colors
 +                    .iter()
 +                    .map(|c| c.resolve_to_absolute(current_color))
 +                    .collect();
-+                Self::resolve_color_layers(&resolved)
++                Self::resolve_color_layers(layers.blend_mode, &resolved)
 +            },
          }
      }
  
-+    /// Composite `layers` (top-first) using normal sRGB source-over compositing.
-+    pub fn resolve_color_layers(layers: &[AbsoluteColor]) -> AbsoluteColor {
++    /// Composite `layers` (top-first) using CSS Compositing `blend_mode` in sRGB.
++    pub fn resolve_color_layers(
++        blend_mode: crate::values::specified::Blend,
++        layers: &[AbsoluteColor],
++    ) -> AbsoluteColor {
 +        use crate::color::ColorSpace;
++        use crate::values::specified::Blend;
++
 +        let mut acc = [0.0f32; 4];
-+        for color in layers.iter().rev() {
++        for (idx, color) in layers.iter().rev().enumerate() {
 +            let srgb = color.to_color_space(ColorSpace::Srgb);
 +            let [r, g, b, a] = srgb.raw_components();
-+            let (r, g, b) = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
-+            let a = a.clamp(0.0, 1.0);
-+            let inv_a = 1.0 - a;
-+            acc[0] = r * a + acc[0] * inv_a;
-+            acc[1] = g * a + acc[1] * inv_a;
-+            acc[2] = b * a + acc[2] * inv_a;
-+            acc[3] = a + acc[3] * inv_a;
++            let cs = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
++            let a_s = a.clamp(0.0, 1.0);
++            if idx == 0 || acc[3] <= 0.0 || blend_mode == Blend::Normal {
++                let inv_a = 1.0 - a_s;
++                acc[0] = cs[0] * a_s + acc[0] * inv_a;
++                acc[1] = cs[1] * a_s + acc[1] * inv_a;
++                acc[2] = cs[2] * a_s + acc[2] * inv_a;
++                acc[3] = a_s + acc[3] * inv_a;
++                continue;
++            }
++            let a_b = acc[3];
++            let cb = [
++                (acc[0] / a_b).clamp(0.0, 1.0),
++                (acc[1] / a_b).clamp(0.0, 1.0),
++                (acc[2] / a_b).clamp(0.0, 1.0),
++            ];
++            let blended = blend_srgb(blend_mode, cb, cs);
++            let inv_as = 1.0 - a_s;
++            let inv_ab = 1.0 - a_b;
++            for i in 0..3 {
++                acc[i] = a_s * a_b * blended[i] + a_s * inv_ab * cs[i] + inv_as * a_b * cb[i];
++            }
++            acc[3] = a_s + a_b * inv_as;
 +        }
 +        if acc[3] > 0.0 {
 +            AbsoluteColor::new(
@@ -17234,7 +17640,7 @@ diff -ruN a/values/computed/color.rs b/values/computed/color.rs
      /// Performs the resolution of contrast-color given a background color.
      pub fn resolve_contrast_color(bg_color: &AbsoluteColor) -> AbsoluteColor {
          if Self::contrast_ratio(bg_color, &AbsoluteColor::BLACK)
-@@ -155,3 +239,93 @@
+@@ -155,3 +252,209 @@
  
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
@@ -17327,6 +17733,122 @@ diff -ruN a/values/computed/color.rs b/values/computed/color.rs
 +
 +impl ToAnimatedZero for DynamicRangeLimit {
 +    fn to_animated_zero(&self) -> Result<Self, ()> { Err(()) }
++}
++
++fn blend_channel(mode: crate::values::specified::Blend, cb: f32, cs: f32) -> f32 {
++    use crate::values::specified::Blend;
++    match mode {
++        Blend::Normal | Blend::PlusLighter => cs,
++        Blend::Multiply => cb * cs,
++        Blend::Screen => cb + cs - cb * cs,
++        Blend::Overlay => blend_channel(Blend::HardLight, cs, cb),
++        Blend::Darken => cb.min(cs),
++        Blend::Lighten => cb.max(cs),
++        Blend::ColorDodge => {
++            if cb == 0.0 {
++                0.0
++            } else if cs == 1.0 {
++                1.0
++            } else {
++                (cb / (1.0 - cs)).min(1.0)
++            }
++        },
++        Blend::ColorBurn => {
++            if cb == 1.0 {
++                1.0
++            } else if cs == 0.0 {
++                0.0
++            } else {
++                1.0 - ((1.0 - cb) / cs).min(1.0)
++            }
++        },
++        Blend::HardLight => {
++            if cs <= 0.5 {
++                cb * (2.0 * cs)
++            } else {
++                let s = 2.0 * cs - 1.0;
++                cb + s - cb * s
++            }
++        },
++        Blend::SoftLight => {
++            if cs <= 0.5 {
++                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
++            } else {
++                let d = if cb <= 0.25 {
++                    ((16.0 * cb - 12.0) * cb + 4.0) * cb
++                } else {
++                    cb.sqrt()
++                };
++                cb + (2.0 * cs - 1.0) * (d - cb)
++            }
++        },
++        Blend::Difference => (cb - cs).abs(),
++        Blend::Exclusion => cb + cs - 2.0 * cb * cs,
++        Blend::Hue | Blend::Saturation | Blend::Color | Blend::Luminosity => cs,
++    }
++}
++
++fn lum(c: [f32; 3]) -> f32 {
++    0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]
++}
++
++fn sat(c: [f32; 3]) -> f32 {
++    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
++}
++
++fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
++    let l = lum(c);
++    let n = c[0].min(c[1]).min(c[2]);
++    let x = c[0].max(c[1]).max(c[2]);
++    if n < 0.0 && l > n {
++        for v in &mut c {
++            *v = l + ((*v - l) * l) / (l - n);
++        }
++    }
++    if x > 1.0 && x > l {
++        for v in &mut c {
++            *v = l + ((*v - l) * (1.0 - l)) / (x - l);
++        }
++    }
++    c
++}
++
++fn set_lum(mut c: [f32; 3], l: f32) -> [f32; 3] {
++    let d = l - lum(c);
++    for v in &mut c {
++        *v += d;
++    }
++    clip_color(c)
++}
++
++fn set_sat(mut c: [f32; 3], s: f32) -> [f32; 3] {
++    let mut idx = [0usize, 1, 2];
++    idx.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
++    let (min_i, mid_i, max_i) = (idx[0], idx[1], idx[2]);
++    if c[max_i] > c[min_i] {
++        c[mid_i] = ((c[mid_i] - c[min_i]) * s) / (c[max_i] - c[min_i]);
++        c[max_i] = s;
++    } else {
++        c[mid_i] = 0.0;
++        c[max_i] = 0.0;
++    }
++    c[min_i] = 0.0;
++    c
++}
++
++fn blend_srgb(mode: crate::values::specified::Blend, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
++    use crate::values::specified::Blend;
++    match mode {
++        Blend::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
++        Blend::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
++        Blend::Color => set_lum(cs, lum(cb)),
++        Blend::Luminosity => set_lum(cb, lum(cs)),
++        _ => [
++            blend_channel(mode, cb[0], cs[0]),
++            blend_channel(mode, cb[1], cs[1]),
++            blend_channel(mode, cb[2], cs[2]),
++        ],
++    }
 +}
 diff -ruN a/values/computed/column.rs b/values/computed/column.rs
 --- a/values/computed/column.rs	2026-11-11 19:55:57
@@ -19330,17 +19852,66 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
 diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 --- a/values/generics/color.rs	2026-11-11 19:55:57
-+++ b/values/generics/color.rs	2026-12-03 10:29:47
-@@ -29,6 +29,8 @@
++++ b/values/generics/color.rs	2026-12-07 02:31:56
+@@ -29,8 +29,57 @@
      ColorMix(Box<GenericColorMix<Self, Percentage>>),
      /// The contrast-color() function.
      ContrastColor(Box<Self>),
 +    /// The color-layers() function (CSS Color 6).
-+    ColorLayers(Box<OwnedSlice<Self>>),
++    ColorLayers(Box<GenericColorLayers<Self>>),
++}
++
++/// A `color-layers()` function value: optional `<blend-mode>` plus top-first `<color>#`.
++#[derive(
++    Clone,
++    Debug,
++    MallocSizeOf,
++    PartialEq,
++    ToAnimatedValue,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++)]
++#[repr(C)]
++pub struct GenericColorLayers<Color> {
++    /// Blend mode applied when compositing layers (defaults to `normal`).
++    pub blend_mode: crate::values::specified::Blend,
++    /// Layer colors ordered from top to bottom.
++    pub colors: OwnedSlice<Color>,
++}
++
++impl<Color> GenericColorLayers<Color> {
++    /// Returns an iterator over the color layers (top to bottom).
++    #[inline]
++    pub fn iter(&self) -> std::slice::Iter<'_, Color> {
++        self.colors.iter()
++    }
  }
  
++impl<Color: ToCss> ToCss for GenericColorLayers<Color> {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        dest.write_str("color-layers(")?;
++        if self.blend_mode != crate::values::specified::Blend::Normal {
++            self.blend_mode.to_css(dest)?;
++            dest.write_str(", ")?;
++        }
++        for (i, layer) in self.colors.iter().enumerate() {
++            if i > 0 {
++                dest.write_str(", ")?;
++            }
++            layer.to_css(dest)?;
++        }
++        dest.write_char(')')
++    }
++}
++
  /// Flags used to modify the calculation of a color mix result.
-@@ -41,6 +43,8 @@
+ #[derive(Clone, Copy, Debug, Default, MallocSizeOf, PartialEq, ToShmem)]
+ #[repr(C)]
+@@ -41,6 +90,8 @@
          const NORMALIZE_WEIGHTS = 1 << 0;
          /// The result should always be converted to the modern color syntax.
          const RESULT_IN_MODERN_SYNTAX = 1 << 1;
@@ -19349,7 +19920,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
      }
  }
  
-@@ -240,6 +244,9 @@
+@@ -240,6 +291,9 @@
  
  /// Caret color is effectively a ColorOrAuto, but resolves `auto` to
  /// currentColor.
@@ -19359,7 +19930,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
  #[derive(
      Animate,
      Clone,
-@@ -252,22 +259,65 @@
+@@ -252,22 +306,65 @@
      ToAnimatedValue,
      ToAnimatedZero,
      ToComputedValue,
@@ -19395,7 +19966,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 +}
 +
  pub use self::GenericCaretColor as CaretColor;
-+
+ 
 +/// pyro: outline-color, `auto | <color>` (CSS UI 4): `auto` is the accent colour (else
 +/// currentcolor) of an `outline-style: auto` outline, currentcolor for the other styles.
 +#[derive(
@@ -19416,7 +19987,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 +)]
 +#[repr(transparent)]
 +pub struct GenericOutlineColor<C>(pub GenericColorOrAuto<C>);
- 
++
 +impl<C> GenericOutlineColor<C> {
 +    /// Returns the `auto` value.
 +    pub fn auto() -> Self {
@@ -22969,7 +23540,7 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
          context: &ParserContext,
 diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 --- a/values/specified/color.rs	2026-11-11 19:55:57
-+++ b/values/specified/color.rs	2026-12-03 21:12:09
++++ b/values/specified/color.rs	2026-12-07 02:28:25
 @@ -123,7 +123,7 @@
                  match missing {
                      0 => None,
@@ -22984,58 +23555,64 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
      /// The contrast-color function.
      ContrastColor(Box<Color>),
 +    /// The color-layers() function (CSS Color 6).
-+    ColorLayers(Box<OwnedSlice<Color>>),
++    ColorLayers(Box<crate::values::generics::color::GenericColorLayers<Color>>),
      /// Quirksmode-only rule for inheriting color from the body
      MozInheritFromBody,
  }
-@@ -603,6 +605,19 @@
+@@ -601,6 +603,33 @@
+                     i.parse_nested_block(|i| Self::parse_internal(context, i, preserve_authored))
+                 }) {
                      return Ok(Color::ContrastColor(Box::new(c)));
-                 }
- 
++                }
++
 +                if let Ok(layers) = input.try_parse(|i| {
 +                    i.expect_function_matching("color-layers")?;
 +                    i.parse_nested_block(|i| {
-+                        let _ = i.try_parse(|i| {
-+                            i.expect_ident_matching("normal")?;
-+                            i.expect_comma()
-+                        });
-+                        i.parse_comma_separated(|i| Self::parse_internal(context, i, preserve_authored))
++                        let blend_mode = i
++                            .try_parse(|i| {
++                                let blend = crate::values::specified::Blend::parse(i)?;
++                                if blend == crate::values::specified::Blend::PlusLighter {
++                                    return Err(ParseError::custom(
++                                        StyleParseErrorKind::UnspecifiedError,
++                                    ));
++                                }
++                                i.expect_comma()?;
++                                Ok(blend)
++                            })
++                            .unwrap_or(crate::values::specified::Blend::Normal);
++                        let colors = i.parse_comma_separated(|i| {
++                            Self::parse_internal(context, i, preserve_authored)
++                        })?;
++                        Ok(crate::values::generics::color::GenericColorLayers {
++                            blend_mode,
++                            colors: OwnedSlice::from_slice(&colors),
++                        })
 +                    })
 +                }) {
-+                    return Ok(Color::ColorLayers(Box::new(OwnedSlice::from_slice(&layers))));
-+                }
-+
++                    return Ok(Color::ColorLayers(Box::new(layers)));
+                 }
+ 
                  Err(e)
-             },
-         }
-@@ -656,6 +671,16 @@
+@@ -656,6 +685,7 @@
                  c.to_css(dest)?;
                  dest.write_char(')')
              },
-+            Color::ColorLayers(ref layers) => {
-+                dest.write_str("color-layers(")?;
-+                for (i, layer) in layers.iter().enumerate() {
-+                    if i > 0 {
-+                        dest.write_str(", ")?;
-+                    }
-+                    layer.to_css(dest)?;
-+                }
-+                dest.write_char(')')
-+            },
++            Color::ColorLayers(ref layers) => layers.to_css(dest),
              Color::System(system) => system.to_css(dest),
              Color::MozInheritFromBody => dest.write_str("-moz-inherit-from-body"),
          }
-@@ -712,6 +737,9 @@
+@@ -712,6 +742,10 @@
              Self::ContrastColor(ref c) => {
                  c.honored_in_forced_colors_mode(context, allow_transparent)
              },
 +            Self::ColorLayers(ref layers) => layers
++                .colors
 +                .iter()
 +                .all(|c| c.honored_in_forced_colors_mode(context, allow_transparent)),
          }
      }
  
-@@ -841,6 +869,11 @@
+@@ -841,6 +875,11 @@
                  ) {
                      $color.components.0 = normalize($color.components.0);
                  }
@@ -23047,7 +23624,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  
                  // Computed RGB and XYZ components can not be NaN.
                  if !$color.is_legacy_syntax() && $color.color_space.is_rgb_or_xyz_like() {
-@@ -859,7 +892,15 @@
+@@ -859,7 +898,15 @@
                  ComputedColor::Absolute(color)
              },
              Color::ColorFunction(ref color_function) => {
@@ -23064,13 +23641,13 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              },
              Color::LightDark(ref ld) => ld.compute(context.ok_or(())?),
              Color::ColorMix(ref mix) => {
-@@ -891,6 +932,21 @@
+@@ -891,6 +938,29 @@
                      ComputedColor::ContrastColor(Box::new(computed))
                  }
              },
 +            Color::ColorLayers(ref layers) => {
-+                let mut computed = Vec::with_capacity(layers.len());
-+                for c in layers.iter() {
++                let mut computed = Vec::with_capacity(layers.colors.len());
++                for c in layers.colors.iter() {
 +                    computed.push(c.to_computed_color(context)?);
 +                }
 +                if computed.iter().all(|c| c.as_absolute().is_some()) {
@@ -23078,29 +23655,43 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +                        .iter()
 +                        .map(|c| *c.as_absolute().unwrap())
 +                        .collect();
-+                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(&abs))
++                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(
++                        layers.blend_mode,
++                        &abs,
++                    ))
 +                } else {
-+                    ComputedColor::ColorLayers(Box::new(OwnedSlice::from_slice(&computed)))
++                    ComputedColor::ColorLayers(Box::new(
++                        crate::values::generics::color::GenericColorLayers {
++                            blend_mode: layers.blend_mode,
++                            colors: OwnedSlice::from_slice(&computed),
++                        },
++                    ))
 +                }
 +            },
              Color::System(system) => system.compute(context.ok_or(())?),
              Color::MozInheritFromBody => {
                  ComputedColor::Absolute(context.ok_or(())?.device().body_text_color())
-@@ -928,6 +984,13 @@
+@@ -927,6 +997,19 @@
+             },
              ComputedColor::ContrastColor(ref c) => {
                  Self::ContrastColor(Box::new(ToComputedValue::from_computed_value(&**c)))
-             },
++            },
 +            ComputedColor::ColorLayers(ref layers) => {
 +                let specified: Vec<Color> = layers
++                    .colors
 +                    .iter()
 +                    .map(ToComputedValue::from_computed_value)
 +                    .collect();
-+                Self::ColorLayers(Box::new(OwnedSlice::from_slice(&specified)))
-+            },
++                Self::ColorLayers(Box::new(
++                    crate::values::generics::color::GenericColorLayers {
++                        blend_mode: layers.blend_mode,
++                        colors: OwnedSlice::from_slice(&specified),
++                    },
++                ))
+             },
          }
      }
- }
-@@ -966,12 +1029,21 @@
+@@ -966,12 +1049,21 @@
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
  pub struct ColorPropertyValue(pub Color);
  
@@ -23123,7 +23714,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          self.0
              .to_computed_value(context)
              .resolve_to_absolute(current_color)
-@@ -995,9 +1067,20 @@
+@@ -995,9 +1087,20 @@
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
  
@@ -23145,7 +23736,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
      }
  }
  
-@@ -1184,6 +1267,8 @@
+@@ -1184,6 +1287,8 @@
      Auto,
      /// Respect specified colors.
      None,
@@ -23154,7 +23745,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  }
  
  /// Possible values for the forced-colors media query.
-@@ -1206,3 +1291,117 @@
+@@ -1206,3 +1311,117 @@
          matches!(self, Self::Active)
      }
  }
@@ -23929,7 +24520,7 @@ diff -ruN a/values/specified/grid.rs b/values/specified/grid.rs
                                      repeat_type = RepeatType::Normal // <track-size> for sure
 diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 --- a/values/specified/image.rs	2026-11-11 19:55:57
-+++ b/values/specified/image.rs	2026-12-03 10:29:47
++++ b/values/specified/image.rs	2026-12-07 02:47:18
 @@ -38,7 +38,8 @@
  
  /// Specified values for an image according to CSS-IMAGES.
@@ -23985,11 +24576,17 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
-@@ -244,7 +267,12 @@
+@@ -243,8 +266,17 @@
+         input.parse_nested_block(|input| Ok(match_ignore_ascii_case! { &function,
              #[cfg(feature = "servo")]
              "paint" => Self::PaintWorklet(Box::new(<PaintWorklet>::parse_args(context, input)?)),
-             "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_args(context, input, cors_mode, flags)?)),
+-            "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_args(context, input, cors_mode, flags)?)),
 -            "image" => Self::Image(Box::new(Color::parse(context, input)?)),
++            "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(
++                input
++                    .try_parse(|i| CrossFade::parse_args(context, i, cors_mode, flags))
++                    .or_else(|_| CrossFade::parse_webkit_args(context, input, cors_mode, flags))?,
++            )),
 +            "-webkit-cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_webkit_args(context, input, cors_mode, flags)?)),
 +            "image" => Self::Image(Box::new(Self::parse_image_args(context, input, cors_mode)?)),
 +            // pyro: `filter(<image>, <filter-value-list>)`.
@@ -23999,7 +24596,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
              "light-dark" if crate::pref!("layout.css.light-dark.images.enabled", gecko = true) => {
                  Self::LightDark(Box::new(GenericLightDark::parse_args_with(input, |input| {
                      // `none` in `light-dark()` has a special meaning.
-@@ -261,6 +289,80 @@
+@@ -261,6 +293,80 @@
  }
  
  impl Image {
@@ -24080,7 +24677,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      /// Creates an already specified image value from an already resolved URL
      /// for insertion in the cascade.
      #[cfg(feature = "servo")]
-@@ -280,6 +382,11 @@
+@@ -280,6 +386,11 @@
  
      /// Provides an alternate method for parsing that associates the URL with
      /// anonymous CORS headers.
@@ -24092,7 +24689,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      pub fn parse_with_cors_anonymous(
          context: &ParserContext,
          input: &mut Parser,
-@@ -288,7 +395,7 @@
+@@ -288,7 +399,7 @@
              context,
              input,
              CorsMode::Anonymous,
@@ -24101,7 +24698,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
          )
      }
  
-@@ -300,6 +407,37 @@
+@@ -300,6 +411,37 @@
          Self::parse_with_cors_mode(context, input, CorsMode::None, ParseImageFlags::FORBID_NONE)
      }
  
@@ -24139,10 +24736,12 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      /// Provides an alternate method for parsing, but only for urls.
      pub fn parse_only_url(
          context: &ParserContext,
-@@ -327,19 +465,57 @@
+@@ -325,21 +467,59 @@
+         let elements = crate::OwnedSlice::from(input.parse_comma_separated(|input| {
+             CrossFadeElement::parse(context, input, cors_mode, flags)
          })?);
-         Ok(Self { elements })
-     }
++        Ok(Self { elements })
++    }
 +
 +    /// Legacy `-webkit-cross-fade(<image>, <image>, <percentage> | <number>)`
 +    fn parse_webkit_args(
@@ -24182,8 +24781,8 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 +                image: CrossFadeImage::Image(img2),
 +            },
 +        ]);
-+        Ok(Self { elements })
-+    }
+         Ok(Self { elements })
+     }
  }
  
  impl CrossFadeElement {
@@ -24206,7 +24805,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      }
  
      /// <cf-image> = <percentage>? && [ <image> | <color> ]
-@@ -1347,6 +1523,35 @@
+@@ -1347,6 +1527,35 @@
      Optimizequality,
  }
  

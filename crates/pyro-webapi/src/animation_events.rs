@@ -1390,7 +1390,10 @@ fn transitions_from_changes(
 ) {
     drop_removed_hidden_roots(state, dom);
     cancel_orphaned_transitions(state, dom, style, now_ms, planned);
-    let changes = style.take_style_changes(dom);
+    let mut changes = style.take_style_changes(dom);
+    // Process ancestors before descendants so `starting` already records any
+    // transitioning ancestor before checking descendant inheritance (css-transitions-1 §3).
+    changes.sort_by_key(|(el, pseudo, _, _)| (dom_depth(dom, *el), pseudo.is_some()));
     // The elements whose used `anchor()`/`anchor-size()` px changed since the last style change
     // event, with their px then and now.
     let mut evals: FxHashMap<NodeId, ([Option<f32>; 10], [Option<f32>; 10])> =
@@ -1964,6 +1967,105 @@ fn is_ancestor(dom: &pyro_dom::Dom, ancestor: NodeId, node: NodeId) -> bool {
     false
 }
 
+fn dom_depth(dom: &pyro_dom::Dom, node: NodeId) -> usize {
+    let mut depth = 0usize;
+    let mut at = dom.parent(node).ok().flatten();
+    while let Some(p) = at {
+        depth += 1;
+        at = dom.parent(p).ok().flatten();
+    }
+    depth
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inherited_from_transitioning_ancestor(
+    state: &State,
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
+    el: NodeId,
+    pseudo: Option<PseudoElement>,
+    longhand: &str,
+    before: &StyleSnapshot,
+    now: &StyleSnapshot,
+    starting: &Starting,
+) -> bool {
+    let ancestor_transition_styles = |anc: NodeId, prop: &str| -> Option<(StyleSnapshot, StyleSnapshot)> {
+        if let Some(entries) = starting.keys.get(&(anc, None)) {
+            for (name, idx) in entries.iter().rev() {
+                let t = &starting.timelines[*idx];
+                if let Some((from, to)) = &t.styles {
+                    if t.live.get() && pyro_dom::animation::property_matches(name, prop, to) {
+                        return Some((from.clone(), to.clone()));
+                    }
+                }
+            }
+        }
+        if let Ok(running) = state.transitions.try_borrow() {
+            for known in running.iter().rev() {
+                if known.el == anc
+                    && known.pseudo.is_none()
+                    && known.live.get()
+                    && !known.ended.get()
+                    && !starting.ended.contains(&known.id)
+                    && !starting.keys.get(&(anc, None)).is_some_and(|entries| entries.iter().any(|(n, _)| n == &known.name))
+                {
+                    if let Some((from, to)) = &known.styles {
+                        if pyro_dom::animation::property_matches(&known.name, prop, to) {
+                            return Some((from.clone(), to.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let can_inherit_direct = pyro_dom::animation::can_inherit_property(longhand, now);
+    let check_font_dep = longhand != "font-size"
+        && pyro_dom::animation::uses_font_relative_units(now)
+        && !pyro_dom::animation::same_computed_value("font-size", before, now);
+    if !can_inherit_direct && !check_font_dep {
+        return false;
+    }
+
+    let root_el = dom.document_element(style.document()).ok().flatten();
+    let mut at = if pseudo.is_some() { Some(el) } else { dom.parent(el).ok().flatten() };
+    while let Some(anc) = at {
+        if can_inherit_direct {
+            if let Some((anc_from, anc_to)) = ancestor_transition_styles(anc, longhand) {
+                if pyro_dom::animation::same_computed_value(longhand, before, &anc_from)
+                    && pyro_dom::animation::same_computed_value(longhand, now, &anc_to)
+                {
+                    return true;
+                }
+            }
+        }
+        if check_font_dep {
+            if let Some((anc_from, anc_to)) = ancestor_transition_styles(anc, "font-size") {
+                if pyro_dom::animation::same_computed_value("font-size", before, &anc_from)
+                    && pyro_dom::animation::same_computed_value("font-size", now, &anc_to)
+                {
+                    let is_root = root_el == Some(anc);
+                    let sampled = style.sampled_font_style(
+                        dom,
+                        el,
+                        pseudo,
+                        longhand,
+                        Some(&anc_from),
+                        None,
+                        is_root.then_some(&anc_from),
+                    );
+                    if sampled.is_some_and(|s| pyro_dom::animation::same_computed_value(longhand, &s, before)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        at = dom.parent(anc).ok().flatten();
+    }
+    false
+}
+
 /// The transitions one style change event starts. The ones of an element
 /// and property under way are replaced in one pass over the running
 /// transitions ([`Starting::commit`]): a page whose rules transition starts
@@ -2101,6 +2203,14 @@ fn start_transitions_of(
             // A property a CSS or script animation drives does not
             // transition: its value changes with the animation's.
             if crate::animation_frame::animates(state, rules, el, pseudo, longhand, now_ms) {
+                continue;
+            }
+            // Implementations must not start a transition when the computed value changes
+            // because it is inherited (directly or indirectly via font-size) from an
+            // ancestor that is transitioning the property (css-transitions-1 §3).
+            if inherited_from_transitioning_ancestor(
+                state, dom, style, el, pseudo, longhand, before, now, starting,
+            ) {
                 continue;
             }
             // Interrupting a running transition of the property: the new one starts from its

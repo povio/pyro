@@ -866,7 +866,11 @@ pub fn substitute_references_if_needed_and_apply(
                 .substitution_functions
                 .insert_attr(name, value);
         },
-        SubstitutionFunctionKind::Env | SubstitutionFunctionKind::If | SubstitutionFunctionKind::Inherit => unreachable!("Only var and attr populate the substitution map."),
+        SubstitutionFunctionKind::Env
+        | SubstitutionFunctionKind::If
+        | SubstitutionFunctionKind::Inherit
+        | SubstitutionFunctionKind::RandomItem
+        | SubstitutionFunctionKind::Ident => unreachable!("Only var and attr populate the substitution map."),
     }
     None
 }

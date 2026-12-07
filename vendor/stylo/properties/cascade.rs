@@ -2532,10 +2532,6 @@ fn substitute_all(
                             let Some(test) = test else { continue };
                             let result = test.evaluate(&mut |predicate| {
                                 predicate.for_each_property(&mut |name| {
-                                    // An already guarded query evaluates to false without a var() edge.
-                                    if context.index_map.var.get(&name).is_some_and(|&i| context.var_info[i].var.is_some()) {
-                                        return;
-                                    }
                                     visit_link(VarType::Custom(name), index, references_from_non_custom_properties,
                                         context, lowlink, self_ref);
                                 });
@@ -2546,6 +2542,24 @@ fn substitute_all(
                                 break;
                             }
                         }
+                        continue;
+                    },
+                    SubstitutionFunction::RandomItem(ref function) => {
+                        let before = *early_random_count;
+                        if check_declaration_value_cycle!(function.key) {
+                            continue;
+                        }
+                        let mut replacement = context.replacement_context(property_id);
+                        replacement.early_random_count = before;
+                        let selected = function.select_item(source, &mut replacement);
+                        *early_random_count = replacement.early_random_count;
+                        if let Ok((idx, _)) = selected {
+                            queue_references!(&function.items[idx].references);
+                        }
+                        continue;
+                    },
+                    SubstitutionFunction::Ident(ref function) => {
+                        let _ = check_declaration_value_cycle!(function.value);
                         continue;
                     },
                     SubstitutionFunction::Env(ref env_fn) => {

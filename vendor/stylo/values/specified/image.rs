@@ -266,7 +266,11 @@ impl Image {
         input.parse_nested_block(|input| Ok(match_ignore_ascii_case! { &function,
             #[cfg(feature = "servo")]
             "paint" => Self::PaintWorklet(Box::new(<PaintWorklet>::parse_args(context, input)?)),
-            "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_args(context, input, cors_mode, flags)?)),
+            "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(
+                input
+                    .try_parse(|i| CrossFade::parse_args(context, i, cors_mode, flags))
+                    .or_else(|_| CrossFade::parse_webkit_args(context, input, cors_mode, flags))?,
+            )),
             "-webkit-cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_webkit_args(context, input, cors_mode, flags)?)),
             "image" => Self::Image(Box::new(Self::parse_image_args(context, input, cors_mode)?)),
             // pyro: `filter(<image>, <filter-value-list>)`.

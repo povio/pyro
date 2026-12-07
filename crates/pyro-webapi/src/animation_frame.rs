@@ -1285,10 +1285,22 @@ impl Source {
         let mut font_size = None;
         let mut line_height = None;
         let mut root_font_size = None;
-        let root_el = if include_font_dependencies {
-            page.dom.try_borrow().ok().and_then(|dom| dom.document_element(page.document()).ok().flatten())
-        } else {
-            None
+        let (root_el, ancestors) = {
+            let dom_ref = page.dom.try_borrow().ok();
+            let root_el = if include_font_dependencies {
+                dom_ref.as_deref().and_then(|dom| dom.document_element(page.document()).ok().flatten())
+            } else {
+                None
+            };
+            let mut ancestors = Vec::new();
+            if let Some(dom) = dom_ref.as_deref() {
+                let mut at = if pseudo.is_some() { Some(el) } else { dom.parent(el).ok().flatten() };
+                while let Some(anc) = at {
+                    ancestors.push(anc);
+                    at = dom.parent(anc).ok().flatten();
+                }
+            }
+            (root_el, ancestors)
         };
         for t in transitions.iter().rev().filter(|t| t.is_live()) {
             if t.el() == el && t.pseudo() == pseudo {
@@ -1305,6 +1317,50 @@ impl Source {
                 }
             } else if include_font_dependencies && root_el == Some(t.el()) && t.pseudo().is_none() && t.name() == "font-size" {
                 root_font_size.get_or_insert(t);
+            }
+        }
+        // Check inherited transitions from ancestors (css-transitions-1 §3: a descendant
+        // inheriting a transitioning property or font-size does not start its own transition,
+        // so getComputedStyle reflects the ancestor's interpolated value).
+        if !ancestors.is_empty() && (components.is_none() || (include_font_dependencies && font_size.is_none())) {
+            let el_style = page.try_layout().zip(page.dom.try_borrow().ok()).and_then(|(layout, dom)| {
+                match pseudo {
+                    Some(p) => layout.style().pseudo_style(&dom, el, p, true),
+                    None => layout.style().stylo_style(&dom, el),
+                }
+            });
+            if let Some(el_style) = el_style {
+                if components.is_none() && pyro_dom::animation::can_inherit_property(longhand, &el_style) {
+                    for &anc in &ancestors {
+                        if let Some(t) = transitions.iter().rev().find(|t| {
+                            t.is_live()
+                                && t.el() == anc
+                                && t.pseudo().is_none()
+                                && t.styles.as_ref().is_some_and(|(_, after)| {
+                                    pyro_dom::animation::property_matches(t.name(), longhand, after)
+                                        && pyro_dom::animation::same_computed_value(longhand, &el_style, after)
+                                })
+                        }) {
+                            return self.sample_timeline(&page, t);
+                        }
+                    }
+                }
+                if include_font_dependencies && font_size.is_none() {
+                    for &anc in &ancestors {
+                        if let Some(t) = transitions.iter().rev().find(|t| {
+                            t.is_live()
+                                && t.el() == anc
+                                && t.pseudo().is_none()
+                                && t.name() == "font-size"
+                                && t.styles.as_ref().is_some_and(|(_, after)| {
+                                    pyro_dom::animation::same_computed_value("font-size", &el_style, after)
+                                })
+                        }) {
+                            font_size = Some(t);
+                            break;
+                        }
+                    }
+                }
             }
         }
         let mut out = if font_size.is_some() || line_height.is_some() || root_font_size.is_some() {

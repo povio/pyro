@@ -6,9 +6,11 @@
 //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
 
 pub mod attr;
-pub mod env;
 pub mod conditional;
+pub mod env;
 pub mod function;
+pub mod ident;
+pub mod random_item;
 pub mod var;
 
 use crate::custom_properties::{
@@ -53,6 +55,10 @@ pub enum SubstitutionFunctionKind {
     Attr,
     /// Inline conditional value.
     If,
+    /// Random item selection.
+    RandomItem,
+    /// Dynamic `<custom-ident>` construction.
+    Ident,
 }
 
 /// Context for parsing an arbitrary substitution function.
@@ -358,7 +364,7 @@ fn parse_block_tokens<const IF_PRELUDE: bool>(
                     // from the outer scope.
                     function.for_each_unparsed_value(|value| {
                         let mut flags = value.references.flags;
-                        if matches!(function, SubstitutionFunction::If(_) | SubstitutionFunction::Inherit(_)) {
+                        if matches!(function, SubstitutionFunction::If(_) | SubstitutionFunction::Inherit(_) | SubstitutionFunction::RandomItem(_)) {
                             // A registered property only depends on font metrics in conditions
                             // that were reached and in the selected value. The graph visits those.
                             flags.remove(ReferenceFlags::NON_CUSTOM);
@@ -558,6 +564,10 @@ pub enum SubstitutionFunction {
     Attr(AttrFunction),
     /// A conditional substitution.
     If(conditional::IfFunction),
+    /// A `random-item()` substitution.
+    RandomItem(random_item::RandomItemFunction),
+    /// An `ident()` substitution.
+    Ident(ident::IdentFunction),
 }
 
 impl SubstitutionFunction {
@@ -574,6 +584,8 @@ impl SubstitutionFunction {
             SubstitutionFunctionKind::Inherit => Self::Inherit(VarFunction::parse(input, context, false)?),
             SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
             SubstitutionFunctionKind::Attr => Self::Attr(AttrFunction::parse(input, context)?),
+            SubstitutionFunctionKind::RandomItem => Self::RandomItem(random_item::RandomItemFunction::parse(input, context)?),
+            SubstitutionFunctionKind::Ident => Self::Ident(ident::IdentFunction::parse(input, context)?),
         })
     }
 
@@ -581,7 +593,12 @@ impl SubstitutionFunction {
     #[inline]
     pub fn reference_flags(&self) -> ReferenceFlags {
         match self {
-            Self::Custom(..) | Self::Var(..) | Self::If(..) | Self::Inherit(..) => ReferenceFlags::VAR,
+            Self::Custom(..)
+            | Self::Var(..)
+            | Self::If(..)
+            | Self::Inherit(..)
+            | Self::RandomItem(..)
+            | Self::Ident(..) => ReferenceFlags::VAR,
             Self::Env(..) => ReferenceFlags::ENV,
             Self::Attr(..) => ReferenceFlags::ATTR,
         }
@@ -599,6 +616,8 @@ impl SubstitutionFunction {
             Self::Inherit(function) => function.replace(source, context, true),
             Self::Env(function) => function.replace(source, context),
             Self::Attr(function) => function.replace(source, context),
+            Self::RandomItem(function) => function.replace(source, context),
+            Self::Ident(function) => function.replace(source, context),
         }
     }
 
@@ -614,6 +633,8 @@ impl SubstitutionFunction {
             Self::Var(function) | Self::Inherit(function) => function.for_each_unparsed_value(f),
             Self::Env(function) => function.for_each_unparsed_value(f),
             Self::Attr(function) => function.for_each_unparsed_value(f),
+            Self::RandomItem(function) => function.for_each_unparsed_value(f),
+            Self::Ident(function) => function.for_each_unparsed_value(f),
         }
     }
 }
@@ -950,7 +971,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         value: &'a ArbitraryDeclarationValue,
         source: &'a VariableValue,
     ) -> Result<Substitution<'a>, ()> {
-        self.substitute_chunk(
+        self.substitute_chunk_with(
             source,
             value.start.get(),
             value.end.get(),
@@ -958,6 +979,28 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             value.last_token_type,
             &value.references.refs,
             /* attr_taint */ None,
+            /* preserve_failed_in_style */ false,
+        )
+    }
+
+    /// Like `substitute_declaration_value`, for an `if()` condition: a failed
+    /// substitution inside a `style(...)` query feature is preserved verbatim so
+    /// `StyleFeaturePlain::matches_element` evaluates that feature to `false`
+    /// (allowing `style(not (--x: var(--y)))` to hold) rather than discarding the branch.
+    pub(crate) fn substitute_if_condition(
+        &mut self,
+        value: &'a ArbitraryDeclarationValue,
+        source: &'a VariableValue,
+    ) -> Result<Substitution<'a>, ()> {
+        self.substitute_chunk_with(
+            source,
+            value.start.get(),
+            value.end.get(),
+            value.first_token_type,
+            value.last_token_type,
+            &value.references.refs,
+            /* attr_taint */ None,
+            /* preserve_failed_in_style */ true,
         )
     }
 
@@ -969,7 +1012,30 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         first_token_type: TokenSerializationType,
         last_token_type: TokenSerializationType,
         references: &'a [SubstitutionFunctionReference],
+        attr_taint: Option<&mut AttrTaint>,
+    ) -> Result<Substitution<'a>, ()> {
+        self.substitute_chunk_with(
+            source,
+            start,
+            end,
+            first_token_type,
+            last_token_type,
+            references,
+            attr_taint,
+            false,
+        )
+    }
+
+    fn substitute_chunk_with(
+        &mut self,
+        source: &'a VariableValue,
+        start: usize,
+        end: usize,
+        first_token_type: TokenSerializationType,
+        last_token_type: TokenSerializationType,
+        references: &'a [SubstitutionFunctionReference],
         mut attr_taint: Option<&mut AttrTaint>,
+        preserve_failed_in_style: bool,
     ) -> Result<Substitution<'a>, ()> {
         if start == end {
             // Empty string. Easy.
@@ -1003,7 +1069,18 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
                 )?;
             }
 
-            let substitution = reference.function.replace(source, self)?;
+            let substitution = match reference.function.replace(source, self) {
+                Ok(sub) => sub,
+                Err(()) if preserve_failed_in_style && inside_style_query(&css[start..reference.start]) => {
+                    Substitution::new(
+                        Cow::Borrowed(&css[reference.start..reference.end]),
+                        TokenSerializationType::Ident,
+                        TokenSerializationType::Nothing,
+                        false,
+                    )
+                },
+                Err(()) => return Err(()),
+            };
             self.consulted_attr_taint |= substitution.attr_tainted;
 
             // Optimize the property: var(--...) case to avoid allocating at all.
@@ -1087,4 +1164,62 @@ pub fn substitute<'a>(
         css: v.css,
         attr_taint,
     })
+}
+
+fn inside_style_query(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut style_depths: SmallVec<[usize; 2]> = SmallVec::new();
+    let mut quote: Option<u8> = None;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_comment = true;
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => {
+                depth += 1;
+                if i >= 5
+                    && bytes[i - 5..i].eq_ignore_ascii_case(b"style")
+                    && (i == 5 || !(bytes[i - 6].is_ascii_alphanumeric() || bytes[i - 6] == b'-' || bytes[i - 6] == b'_'))
+                {
+                    style_depths.push(depth);
+                }
+            }
+            b')' if depth > 0 => {
+                if style_depths.last() == Some(&depth) {
+                    style_depths.pop();
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    !style_depths.is_empty()
 }

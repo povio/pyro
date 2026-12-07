@@ -30,7 +30,54 @@ pub enum GenericColor<Percentage> {
     /// The contrast-color() function.
     ContrastColor(Box<Self>),
     /// The color-layers() function (CSS Color 6).
-    ColorLayers(Box<OwnedSlice<Self>>),
+    ColorLayers(Box<GenericColorLayers<Self>>),
+}
+
+/// A `color-layers()` function value: optional `<blend-mode>` plus top-first `<color>#`.
+#[derive(
+    Clone,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    ToAnimatedValue,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[repr(C)]
+pub struct GenericColorLayers<Color> {
+    /// Blend mode applied when compositing layers (defaults to `normal`).
+    pub blend_mode: crate::values::specified::Blend,
+    /// Layer colors ordered from top to bottom.
+    pub colors: OwnedSlice<Color>,
+}
+
+impl<Color> GenericColorLayers<Color> {
+    /// Returns an iterator over the color layers (top to bottom).
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, Color> {
+        self.colors.iter()
+    }
+}
+
+impl<Color: ToCss> ToCss for GenericColorLayers<Color> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        dest.write_str("color-layers(")?;
+        if self.blend_mode != crate::values::specified::Blend::Normal {
+            self.blend_mode.to_css(dest)?;
+            dest.write_str(", ")?;
+        }
+        for (i, layer) in self.colors.iter().enumerate() {
+            if i > 0 {
+                dest.write_str(", ")?;
+            }
+            layer.to_css(dest)?;
+        }
+        dest.write_char(')')
+    }
 }
 
 /// Flags used to modify the calculation of a color mix result.
