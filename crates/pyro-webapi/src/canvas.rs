@@ -2984,7 +2984,8 @@ fn layout_text(c: &ContextData, text: &str, state: &State) -> pyro_canvas::text:
 /// family. The key names the set (no faces: plain layout); the faces are made once per key.
 pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyro_canvas::text::WebFace>>) {
     use std::hash::{Hash, Hasher};
-    const GENERIC: [&str; 11] = [
+    // Unquoted generic keywords never match `@font-face` / `FontFace`; quoted ones (e.g. `"serif"`) can.
+    const GENERIC: [&str; 13] = [
         "serif",
         "sans-serif",
         "monospace",
@@ -2992,6 +2993,8 @@ pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyr
         "fantasy",
         "system-ui",
         "math",
+        "emoji",
+        "fangsong",
         "ui-serif",
         "ui-sans-serif",
         "ui-monospace",

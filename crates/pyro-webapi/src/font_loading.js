@@ -513,7 +513,8 @@
         const entry = FF_internal.render(face);
         if (entry) entries.push(entry);
       }
-      // pyro: canvas text draws with the set's loaded faces, a worker's too.
+      // pyro: canvas text draws with the set's loaded faces (script-added and CSS-connected faces
+      // loaded via FontFace.load()), a worker's too.
       try { canvasFaces(entries); } catch (e) {}
     }
 
@@ -630,7 +631,7 @@
       this.#maybeLoaded();
     }
     #faceChanged(face) {
-      if (this.#faces.includes(face)) this.#sync();
+      if (this.#faces.includes(face) || FF_internal.css(face)) this.#sync();
     }
     static {
       setLoading = (set, face) => set.#faceLoading(face);

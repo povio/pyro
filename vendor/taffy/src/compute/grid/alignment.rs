@@ -313,14 +313,8 @@ pub(super) fn align_and_position_item(
     drop(style);
 
     let grid_area_minus_item_margins_size = Size {
-        width: (grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right)
-            - baseline.shim.left
-            - baseline.shim.right)
-            .max(0.0),
-        height: (grid_area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom)
-            - baseline.shim.top
-            - baseline.shim.bottom)
-            .max(0.0),
+        width: grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right).max(0.0),
+        height: grid_area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom).max(0.0),
     };
 
     // pyro: a `min-*`/`max-*` of `stretch` (or `-webkit-fill-available`) is the stretch-fit size: the grid

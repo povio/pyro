@@ -3082,6 +3082,17 @@ impl PageDom {
         self.sync_viewport_meta();
         self.resolve_inline_styles();
         crate::layout_worklet::install_active_host(self);
+        if let Ok(dom) = self.dom.try_borrow() {
+            let needs_discovery = self.layout.try_borrow().is_ok_and(|l| {
+                let style = l.style();
+                dom.pending_style_nodes().any(|n| !style.has_sheet(n))
+            });
+            if needs_discovery {
+                if let Ok(mut layout) = self.layout.try_borrow_mut() {
+                    layout.style_mut().discover_style_elements(&dom);
+                }
+            }
+        }
         let Ok(dom) = self.dom.try_borrow() else { return Rc::default() };
         let tree_ver = dom.tree_version();
         if self.css_font_faces_tree_version.get() != tree_ver {

@@ -54,7 +54,7 @@ pub(in super::super) struct GridItem {
     pub min_size_keyword: Size<Dimension>,
     /// The item's max_size style
     pub max_size: Size<LengthPercentageAuto>,
-    /// pyro: its `max-width`/`max-height` when they are `min-content` or `max-content`
+    /// pyro: its `max-width`/`max-height` when they are sizing keywords
     /// ([`GridItemStyle::grid_max_size_keyword`]).
     pub max_size_keyword: Size<Dimension>,
     /// The item's aspect_ratio style
@@ -571,7 +571,14 @@ impl GridItem {
         if let Some(width) = keyword_min_width(tree, self.node, self.min_size_keyword.width, grid_area_size) {
             min_size.width = min_size.width.maybe_max(Some(width)).or(Some(width));
         }
-        if let Some(height) = keyword_size(tree, self.node, self.min_size_keyword.height, crate::geometry::AbsoluteAxis::Vertical, grid_area_size) {
+        if let Some(height) = keyword_content_size(
+            tree,
+            self.node,
+            self.min_size_keyword.height,
+            crate::geometry::AbsoluteAxis::Vertical,
+            Size { width: inherent_size.width, height: None },
+            grid_area_size,
+        ) {
             min_size.height = min_size.height.maybe_max(Some(height)).or(Some(height));
         }
         let mut max_size = self
@@ -579,10 +586,24 @@ impl GridItem {
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment);
-        if let Some(width) = keyword_size(tree, self.node, self.max_size_keyword.width, crate::geometry::AbsoluteAxis::Horizontal, grid_area_size) {
+        if let Some(width) = keyword_content_size(
+            tree,
+            self.node,
+            self.max_size_keyword.width,
+            crate::geometry::AbsoluteAxis::Horizontal,
+            Size::NONE,
+            grid_area_size,
+        ) {
             max_size.width = max_size.width.maybe_min(Some(width)).or(Some(width));
         }
-        if let Some(height) = keyword_size(tree, self.node, self.max_size_keyword.height, crate::geometry::AbsoluteAxis::Vertical, grid_area_size) {
+        if let Some(height) = keyword_content_size(
+            tree,
+            self.node,
+            self.max_size_keyword.height,
+            crate::geometry::AbsoluteAxis::Vertical,
+            Size { width: inherent_size.width, height: None },
+            grid_area_size,
+        ) {
             max_size.height = max_size.height.maybe_min(Some(height)).or(Some(height));
         }
 
@@ -1130,13 +1151,14 @@ impl GridItem {
     }
 }
 
-/// pyro: the width a `min-width` of `min-content` or `max-content` gives grid item `node` (its
-/// border box's min-content or max-content width; `None` for any other value). `fit-content` is
-/// left as `auto`.
-pub(in crate::compute::grid) fn keyword_min_width(
+/// pyro: the content size a `min-content` or `max-content` sizing keyword gives grid item `node`
+/// along `axis` (`None` for any other value).
+fn keyword_content_size(
     tree: &mut impl LayoutPartialTree,
     node: NodeId,
     keyword: Dimension,
+    axis: crate::geometry::AbsoluteAxis,
+    known_dimensions: Size<Option<f32>>,
     parent_size: Size<Option<f32>>,
 ) -> Option<f32> {
     keyword_size(tree, node, keyword, crate::geometry::AbsoluteAxis::Horizontal, parent_size)
@@ -1162,11 +1184,23 @@ pub(in crate::compute::grid) fn keyword_size(
     };
     Some(tree.measure_child_size(
         node,
-        Size::NONE,
+        known_dimensions,
         parent_size,
         available_space,
         SizingMode::ContentSize,
         axis,
         Line::FALSE,
     ))
+}
+
+/// pyro: the width a `min-width` of `min-content` or `max-content` gives grid item `node` (its
+/// border box's min-content or max-content width; `None` for any other value). `fit-content` is
+/// left as `auto`.
+pub(in crate::compute::grid) fn keyword_min_width(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    keyword: Dimension,
+    parent_size: Size<Option<f32>>,
+) -> Option<f32> {
+    keyword_content_size(tree, node, keyword, crate::geometry::AbsoluteAxis::Horizontal, Size::NONE, parent_size)
 }

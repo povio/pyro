@@ -137,6 +137,7 @@ impl TextTransform {
     pub const MathAuto: Self = Self { inherit: false, case: TextTransformCase::MathAuto, full_width: false, full_size_kana: false };
 
     /// `None` for an invalid value, which drops the declaration.
+    #[allow(dead_code)]
     fn parse(value: &str) -> Option<TextTransform> {
         let t = value.trim();
         let ci = |k: &str| t.eq_ignore_ascii_case(k);
@@ -2112,6 +2113,11 @@ impl StyleEngine {
         self.sheets.iter().map(|s| s.owner).collect()
     }
 
+    /// Whether `owner` is already registered in the sheet list.
+    pub fn has_sheet(&self, owner: NodeId) -> bool {
+        self.sheets.iter().any(|s| s.owner == owner)
+    }
+
     /// Registers every connected HTML `<style>` element of the document not
     /// registered yet, in tree order, as a [`SheetSource::StyleElement`].
     pub fn discover_style_elements(&mut self, dom: &Dom) {
@@ -2124,6 +2130,7 @@ impl StyleEngine {
                     .is_some_and(|e| (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style"))
             })
             .collect();
+        let mut added = false;
         for n in found {
             if !self.sheets.iter().any(|s| s.owner == n) {
                 self.revisions += 1;
@@ -2134,9 +2141,12 @@ impl StyleEngine {
                     disabled: false,
                     disabled_at: 0,
                 });
+                added = true;
             }
         }
-        self.sheets_added();
+        if added {
+            self.sheets_added();
+        }
     }
 
     /// Opens or closes a popover (`:popover-open`), which the UA rules read.
@@ -2955,10 +2965,26 @@ fn derive_computed(
         width: size(&position.width, "width"),
         height: size(&position.height, "height"),
         pan_denied,
-        text_transform: if style.get_inherited_text().text_transform.is_empty() {
-            TextTransform::None
-        } else {
-            TextTransform::parse(&get("text-transform")).unwrap_or_default()
+        text_transform: {
+            let tt = style.get_inherited_text().text_transform;
+            if tt.is_empty() {
+                TextTransform::None
+            } else {
+                use style::values::specified::text::TextTransformCase as StyloCase;
+                let case = match tt.case() {
+                    StyloCase::None => TextTransformCase::None,
+                    StyloCase::Capitalize => TextTransformCase::Capitalize,
+                    StyloCase::Uppercase => TextTransformCase::Uppercase,
+                    StyloCase::Lowercase => TextTransformCase::Lowercase,
+                    StyloCase::MathAuto => TextTransformCase::MathAuto,
+                };
+                TextTransform {
+                    inherit: false,
+                    case,
+                    full_width: tt.contains(style::values::computed::TextTransform::FULL_WIDTH),
+                    full_size_kana: tt.contains(style::values::computed::TextTransform::FULL_SIZE_KANA),
+                }
+            }
         },
         white_space: match style.get_inherited_text().slow_clone_white_space_collapse() {
             style::computed_values::white_space_collapse::T::Collapse => WhiteSpace::Collapse,

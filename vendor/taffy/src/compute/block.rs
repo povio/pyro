@@ -1204,7 +1204,11 @@ fn compute_inner(
         // `intrinsic-percent-replaced-*`).
         let percentage_height = percentage_basis_dimensions
             .height
-            .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None })
+            .or(if inputs.sizing_mode == SizingMode::InherentSize || height_keywords.0 || height_keywords.1 {
+            size.height.maybe_max(min_size.height)
+        } else {
+            None
+        })
             // pyro: the quirky html and body (their filled height)
             .or(fill_height)
             .or(if tree.block_container_passes_percentage_height(node_id) { parent_size.height } else { None })
@@ -1257,7 +1261,11 @@ fn compute_inner(
         .height
         // pyro
         .or_else(|| ratio_height(container_outer_width))
-        .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None })
+        .or(if inputs.sizing_mode == SizingMode::InherentSize || height_keywords.0 || height_keywords.1 {
+            size.height.maybe_max(min_size.height)
+        } else {
+            None
+        })
         // pyro: the quirky html and body (their filled height)
         .or(fill_height)
         // pyro: a multi-column container's strip (the column height).
@@ -2160,7 +2168,7 @@ fn clamp_width_by_keywords(
         return width;
     }
     let mut resolve = |keyword: Dimension, basis: Option<f32>| -> Option<f32> {
-        if !resolve_stretch && keyword.is_stretch() {
+        if (!resolve_stretch || container_width.is_none()) && keyword.is_stretch() {
             return None;
         }
         let resolution = resolve_sizing_keyword(keyword, stretch_width, basis, |val, basis| tree.calc(val, basis))?;

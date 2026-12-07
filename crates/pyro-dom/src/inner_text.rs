@@ -334,7 +334,13 @@ fn full_size_kana_char(c: char) -> char {
 }
 
 /// applyTextTransform (CSS Text 3 § 2.1: full Unicode case mapping + full-width + full-size-kana).
-fn apply_text_transform(text: &str, transform: TextTransform, in_word: &mut bool, turkish: bool) -> String {
+fn apply_text_transform(
+    text: &str,
+    transform: TextTransform,
+    white_space: WhiteSpace,
+    in_word: &mut bool,
+    turkish: bool,
+) -> String {
     let cased = match transform.case {
         TextTransformCase::Uppercase => {
             if !turkish {
@@ -398,7 +404,7 @@ fn apply_text_transform(text: &str, transform: TextTransform, in_word: &mut bool
     }
     let mut out = String::with_capacity(cased.len());
     for mut c in cased.chars() {
-        if transform.full_width {
+        if transform.full_width && !(white_space != WhiteSpace::Preserve && c == ' ') {
             c = full_width_char(c);
         }
         if transform.full_size_kana {
@@ -515,7 +521,7 @@ impl Dom {
             pre_w: false,
             trim_left: true,
             white_space: style.computed(self, el).map_or(WhiteSpace::Collapse, |c| c.white_space),
-            transform: style.text_transform(self, el),
+            transform: style.text_transform_spec(self, el),
             in_word: starts_in_word,
             clip: None,
             range_started: false,
@@ -562,7 +568,7 @@ impl Dom {
             pre_w: false,
             trim_left: true,
             white_space: style.computed(self, root).map_or(WhiteSpace::Collapse, |c| c.white_space),
-            transform: style.text_transform(self, root),
+            transform: style.text_transform_spec(self, root),
             in_word: false,
             clip: Some(pieces),
             range_started: false,
@@ -611,10 +617,10 @@ impl Dom {
             }
             // `text-transform: math-auto` maps a text node that is one character: a range that
             // selects part of a longer node reads its characters as they are.
-            let math_partial = state.transform == TextTransform::MathAuto && part.len() != whole.len();
+            let math_partial = state.transform.case == TextTransformCase::MathAuto && part.len() != whole.len();
             let transform = state.transform;
             if math_partial {
-                state.transform = TextTransform::None;
+                state.transform.case = TextTransformCase::None;
             }
             write_text(part, state);
             state.transform = transform;
@@ -1044,7 +1050,7 @@ impl Dom {
 
 /// writeText (Html.zig:936-956).
 fn write_text(s: &str, state: &mut State<'_>) {
-    if state.transform == TextTransform::MathAuto {
+    if state.transform.case == TextTransformCase::MathAuto {
         let mut chars = s.chars();
         if let Some(character) = chars.next().filter(|_| chars.next().is_none()) {
             let mapped = style::values::specified::text::math_auto_char(character);
@@ -1067,7 +1073,7 @@ fn write_text(s: &str, state: &mut State<'_>) {
     let mark = state.out.len();
     write_rendered_text(s, state);
     let mut in_word = state.in_word;
-    let mapped = apply_text_transform(&state.out[mark..], state.transform, &mut in_word, state.turkish);
+    let mapped = apply_text_transform(&state.out[mark..], state.transform, state.white_space, &mut in_word, state.turkish);
     state.in_word = in_word;
     state.out.truncate(mark);
     state.out.push_str(&mapped);
