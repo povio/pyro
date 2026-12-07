@@ -55,7 +55,7 @@ pub const ENABLED: bool = true;
 
 /// A frame whose first task is more than [`GAP_MS`] before the update began is an earlier frame
 /// that never got to render (when it was short): the update starts a new one.
-const GAP_MS: f64 = 25.0;
+const GAP_MS: f64 = 10.0;
 
 /// Hidden key of the cached empty `scripts` array on an entry's wrapper.
 const SCRIPTS_KEY: &str = "lpLoafScripts";
@@ -133,14 +133,16 @@ pub(super) fn note_ui_event_processed(page: &PageDom, time_stamp: f64, processin
     st.ui_pending.push((time_stamp, processing_start, processing_end));
 }
 
-/// The `firstUIEventTimestamp` of a frame whose first task started at `task_start` and whose
-/// first script (5 ms or more) at `first_script` (infinite: none): the earliest UI event of the
-/// task whose processing ran that script (a click's listener, not the `pointerup` before it), else
-/// the earliest one at or after the script's start, else the earliest of the task.
-fn pick_first_ui(pending: &[(f64, f64, f64)], task_start: f64, first_script: f64) -> Option<f64> {
+/// The `firstUIEventTimestamp` of a frame whose first task started at `task_start`, whose
+/// rendering update began at `render_start`, and whose first script (5 ms or more) at
+/// `first_script` (infinite: none): the earliest UI event of the task before rendering whose
+/// processing ran that script (a click's listener, not the `pointerup` before it), else the
+/// earliest one at or after the script's start (before rendering), else the earliest of the task.
+fn pick_first_ui(pending: &[(f64, f64, f64)], task_start: f64, first_script: f64, render_start: f64) -> Option<f64> {
     let eps = SCRIPT_EPSILON_MS;
-    // The events processed in this task (an event's `timeStamp` may precede it: it was queued).
-    let ours = || pending.iter().filter(|(_, from, _)| *from >= task_start - eps);
+    // The events processed in this task before the rendering update (events dispatched during
+    // rendering, such as hover-update boundary events from DOM removal, are not UI input).
+    let ours = || pending.iter().filter(|(_, from, _)| *from >= task_start - eps && *from < render_start);
     let earliest = |it: &mut dyn Iterator<Item = &(f64, f64, f64)>| it.map(|(ts, ..)| *ts).reduce(f64::min);
     if first_script.is_finite() {
         // The event being processed when the script started: of several whose windows contain
@@ -276,7 +278,8 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
             kept.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
             let mut kept_starts = std::mem::take(&mut st.script_starts);
             kept_starts.retain(|t| *t >= task.start - SCRIPT_EPSILON_MS);
-            let pending = std::mem::take(&mut st.ui_pending);
+            let mut pending = std::mem::take(&mut st.ui_pending);
+            pending.retain(|(_, from, _)| *from >= task.start - SCRIPT_EPSILON_MS);
             st.discard();
             st.scripts = kept;
             st.script_starts = kept_starts;
@@ -359,7 +362,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
                     .map(|r| r.start)
                     .filter(|t| *t >= start - SCRIPT_EPSILON_MS)
                     .fold(f64::INFINITY, f64::min);
-                (start, blocking, pick_first_ui(&st.ui_pending, start, first_script))
+                (start, blocking, pick_first_ui(&st.ui_pending, start, first_script, frame.render_start))
             }
             // No task before the update that ran script: the update alone is the frame, unless
             // script ran outside any loop task since (input the embedder dispatches directly, as
@@ -376,7 +379,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
                         let excess: f64 = st.scripts.iter().filter(pre).map(|r| over(r.duration)).sum();
                         let longest = st.scripts.iter().filter(pre).map(|r| r.duration).fold(0.0, f64::max);
                         let blocking = excess - over(longest) + (longest + render - LONG_TASK_MS).max(0.0);
-                        (first, blocking, pick_first_ui(&st.ui_pending, first - SCRIPT_EPSILON_MS, first))
+                        (first, blocking, pick_first_ui(&st.ui_pending, first - SCRIPT_EPSILON_MS, first, frame.render_start))
                     }
                     None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
                 }
