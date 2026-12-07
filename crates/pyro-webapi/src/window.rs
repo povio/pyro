@@ -1889,6 +1889,7 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
         let text = dom_string(a.get(0))?;
         Ok(s.boolean(pyro_dom::stylo::supports_condition(&text)))
     })?;
+    s.set_function_length(supports, 1)?;
     o.set_atom("supports", supports.value())?;
     let escape = s.function("escape", |s, _this, a| {
         a.require(1, "CSS.escape")?;

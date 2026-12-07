@@ -4222,7 +4222,7 @@ diff -ruN a/properties/font_face_descriptors.toml b/properties/font_face_descrip
  [font-display]
 diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
 --- a/properties/helpers/animated_properties.mako.rs	2026-11-11 19:55:57
-+++ b/properties/helpers/animated_properties.mako.rs	2026-12-07 11:33:42
++++ b/properties/helpers/animated_properties.mako.rs	2026-12-07 22:38:44
 @@ -12,7 +12,9 @@
  #[cfg(feature = "gecko")] use crate::gecko_bindings::structs::NonCustomCSSPropertyId;
  use crate::properties::{
@@ -4370,7 +4370,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  impl ToAnimatedZero for ContentVisibility {
      #[inline]
      fn to_animated_zero(&self) -> Result<Self, ()> {
-@@ -727,6 +774,40 @@
+@@ -727,29 +774,49 @@
      }
  }
  
@@ -4411,18 +4411,33 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  /// <https://drafts.csswg.org/css-transitions/#animtype-rect>
  impl Animate for ClipRect {
      #[inline]
-@@ -734,7 +815,10 @@
-         use crate::values::computed::LengthOrAuto;
-         let animate_component = |this: &LengthOrAuto, other: &LengthOrAuto| {
-             let result = this.animate(other, procedure)?;
+     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+-        use crate::values::computed::LengthOrAuto;
+-        let animate_component = |this: &LengthOrAuto, other: &LengthOrAuto| {
+-            let result = this.animate(other, procedure)?;
 -            if let Procedure::Interpolate { .. } = procedure {
-+            // pyro: an `auto` component accumulates with an `auto` one (Web Animations 2, iteration
-+            // composite `accumulate`: the sum of two `auto`s is `auto`; WPT web-animations
-+            // effect-value-iteration-composite-operation, incompatible clip rects).
-+            if matches!(procedure, Procedure::Interpolate { .. } | Procedure::Accumulate { .. }) {
-                 return Ok(result);
-             }
-             if result.is_auto() {
+-                return Ok(result);
+-            }
+-            if result.is_auto() {
+-                // FIXME(emilio): Why? A couple SMIL tests fail without this,
+-                // but it seems extremely fishy.
+-                return Err(());
+-            }
+-            Ok(result)
+-        };
+-
+         Ok(ClipRect {
+-            top: animate_component(&self.top, &other.top)?,
+-            right: animate_component(&self.right, &other.right)?,
+-            bottom: animate_component(&self.bottom, &other.bottom)?,
+-            left: animate_component(&self.left, &other.left)?,
++            top: self.top.animate(&other.top, procedure)?,
++            right: self.right.animate(&other.right, procedure)?,
++            bottom: self.bottom.animate(&other.bottom, procedure)?,
++            left: self.left.animate(&other.left, procedure)?,
+         })
+     }
+ }
 diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
 --- a/properties/helpers.mako.rs	2026-11-11 19:55:57
 +++ b/properties/helpers.mako.rs	2026-11-27 22:59:03

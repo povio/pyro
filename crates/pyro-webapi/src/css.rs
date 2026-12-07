@@ -87,7 +87,6 @@ const UNPARSED: &[&str] = &[
     "-webkit-box-decoration-break",
     "-webkit-box-direction",
     "-webkit-box-flex",
-    "-webkit-box-ordinal-group",
     "-webkit-box-orient",
     "-webkit-box-pack",
     "-webkit-font-smoothing",
@@ -724,7 +723,7 @@ impl StyleData {
             }
             return Ok(());
         }
-        let value = value.trim();
+        let value = if name.starts_with("--") { value } else { value.trim() };
         if let Some(rule) = self.declaration_rule().filter(|_| !value.is_empty()) {
             let mut block = DeclarationBlock::parse_in_rule(&self.text(), rule);
             if block.set_in_rule(name, value, important, rule) == Some(true) { self.write_raw(block.source_text())?; }

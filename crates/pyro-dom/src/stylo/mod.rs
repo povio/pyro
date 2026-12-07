@@ -135,7 +135,11 @@ pub(crate) fn property_id(name: &str) -> Option<style::properties::PropertyId> {
             return id.clone();
         }
         enable_features();
-        let id = PropertyId::parse_enabled_for_all_content(name).ok();
+        let id = if name.starts_with("--") && name.bytes().any(|b| b.is_ascii_whitespace()) {
+            None
+        } else {
+            PropertyId::parse_enabled_for_all_content(name).ok()
+        };
         let mut ids = ids.borrow_mut();
         if ids.len() < 4096 {
             ids.insert(name.into(), id.clone());
@@ -443,6 +447,9 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     use style::properties::{parse_one_declaration_into, SourcePropertyDeclaration};
     use style::stylesheets::{CssRuleType, Origin};
     ensure_parse_prefs();
+    if property.starts_with("--") && property.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
     let Ok(id) = style::properties::PropertyId::parse_enabled_for_all_content(property) else {
         let lower = property.to_ascii_lowercase();
         return crate::gecko_only::handles(&lower) && !value.trim().is_empty();
