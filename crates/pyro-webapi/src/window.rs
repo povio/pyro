@@ -298,6 +298,19 @@ where
         "GamepadPose",
         "MIDIAccess",
         "MIDIMessageEvent",
+        "MIDIInputMap",
+        "MIDIOutputMap",
+        "MIDIPort",
+        "MIDIInput",
+        "MIDIOutput",
+        "MIDIConnectionEvent",
+        "AudioSession",
+        "FileSystem",
+        "FileSystemEntry",
+        "FileSystemFileEntry",
+        "FileSystemDirectoryEntry",
+        "FileSystemDirectoryReader",
+        "ContentIndex",
         "NavigatorManagedData",
         "SyncManager",
         "PeriodicSyncManager",
@@ -1094,18 +1107,28 @@ impl JsClass for Navigator {
             }
             Ok(s.boolean(p.has_sticky_activation()))
         });
+        def.getter("audioSession", |s, p| crate::navigator_extras::member(s, p, "audioSession"));
+        def.method("canShare", 0, |s, p, a| call_extras_method(s, p, "canShare", a));
+        def.promise_method("share", 0, |s, p, a| call_extras_method(s, p, "share", a));
         def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
-        def.promise_method("requestMIDIAccess", 0, |s, p, a| {
-            let func = crate::navigator_extras::member(s, p, "requestMIDIAccess")?
-                .as_object()
-                .ok_or(JsError::ContextDestroyed)?;
-            let mut args = Vec::with_capacity(a.len());
-            for i in 0..a.len() {
-                args.push(a.get(i));
-            }
-            func.call(None, &args)
-        });
+        def.promise_method("requestMIDIAccess", 0, |s, p, a| call_extras_method(s, p, "requestMIDIAccess", a));
     }
+}
+
+fn call_extras_method<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    name: &str,
+    a: pyro_js::Args<'s>,
+) -> JsResult<Value<'s>> {
+    let func = crate::navigator_extras::member(s, page, name)?
+        .as_object()
+        .ok_or(JsError::ContextDestroyed)?;
+    let mut args = Vec::with_capacity(a.len());
+    for i in 0..a.len() {
+        args.push(a.get(i));
+    }
+    func.call(None, &args)
 }
 
 /// HTML's normalize protocol handler parameters. This headless browser declines

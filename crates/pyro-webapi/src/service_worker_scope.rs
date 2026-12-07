@@ -399,6 +399,9 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             }
             "getNotifications" => QueryKind::GetNotifications { tag: a.get(1).to_string()? },
             "closeNotification" => QueryKind::CloseNotification(a.get(1).to_number()? as u64),
+            "contentIndexAdd" => QueryKind::ContentIndexAdd { id: a.get(1).to_string()?, json: a.get(2).to_string()? },
+            "contentIndexDelete" => QueryKind::ContentIndexDelete { id: a.get(1).to_string()? },
+            "contentIndexGetAll" => QueryKind::ContentIndexGetAll,
             "navigate" => QueryKind::Navigate { client_id: a.get(1).to_string()?, url: a.get(2).to_string()? },
             other => return Err(JsError::Type(format!("unknown query {other}").into())),
         };
@@ -680,6 +683,10 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("failFetch", fail.value())?;
+    native.set_atom(
+        "makeContentIndex",
+        crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makeContentIndex")?,
+    )?;
     let info = s.object();
     info.set_atom("scope", s.string(&start.scope))?;
     info.set_atom("scriptURL", s.string(&start.script_url))?;

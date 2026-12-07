@@ -2311,6 +2311,13 @@ impl JsClass for WorkerGlobalScope {
             "FaceDetector",
             "BarcodeDetector",
             "TextDetector",
+            "MIDIInputMap",
+            "MIDIOutputMap",
+            "MIDIPort",
+            "MIDIInput",
+            "MIDIOutput",
+            "MIDIConnectionEvent",
+            "ContentIndex",
         );
         def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
     }
@@ -2457,7 +2464,8 @@ impl JsClass for ServiceWorkerGlobalScope {
             "onpush" => "push",
             "onpushsubscriptionchange" => "pushsubscriptionchange",
             "onnotificationclick" => "notificationclick",
-            "onnotificationclose" => "notificationclose"
+            "onnotificationclose" => "notificationclose",
+            "oncontentdelete" => "contentdelete"
         );
         handlers!("oninstall" => "install", "onactivate" => "activate", "onfetch" => "fetch",
             "onmessage" => "message", "onmessageerror" => "messageerror");

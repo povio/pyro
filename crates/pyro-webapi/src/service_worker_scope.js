@@ -457,6 +457,28 @@
     get periodicSync() { if (this !== registration) throw illegal('ServiceWorkerRegistration.periodicSync'); return null; }
     get pushManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.pushManager'); return null; }
     get paymentManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.paymentManager'); return null; }
+    get index() {
+      if (this !== registration) throw illegal('ServiceWorkerRegistration.index');
+      if (!managers.has('index')) {
+        managers.set('index', native.makeContentIndex({
+          scope: info.scope,
+          baseURL: self.location ? self.location.href : info.scope,
+          add(entry) {
+            if (!slots.active) {
+              return PromiseC.reject(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': No active registration available."));
+            }
+            return query('contentIndexAdd', entry.id, JSON.stringify(entry)).then(() => undefined);
+          },
+          delete(id) {
+            return query('contentIndexDelete', id).then(() => undefined);
+          },
+          getAll() {
+            return query('contentIndexGetAll').then((list) => (Array.isArray(list) ? list : []));
+          },
+        }));
+      }
+      return managers.get('index');
+    }
     update() { return query('update').then(() => registration); }
     unregister() { return query('unregister'); }
     showNotification(title, options = undefined) {
@@ -539,7 +561,7 @@
       });
     }
   }
-  for (const k of ['cookies', 'backgroundFetch', 'sync', 'periodicSync', 'pushManager', 'paymentManager']) {
+  for (const k of ['cookies', 'backgroundFetch', 'sync', 'periodicSync', 'pushManager', 'paymentManager', 'index']) {
     defineProperty(ServiceWorkerRegistration.prototype, k, { enumerable: true });
   }
   tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
@@ -1011,7 +1033,25 @@
   }
   tag(NotificationEvent, 'NotificationEvent');
 
-  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent, NotificationEvent]) {
+  const contentIndexEventData = new WeakMap();
+  class ContentIndexEvent extends ExtendableEvent {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'ContentIndexEvent': 2 arguments required, but only ${arguments.length} present.`);
+      if (init == null || typeof init !== 'object') throw new TypeErrorC("Failed to construct 'ContentIndexEvent': The provided value is not of type 'ContentIndexEventInit'.");
+      if (init.id === undefined) throw new TypeErrorC("Failed to construct 'ContentIndexEvent': Failed to read the 'id' property from 'ContentIndexEventInit': Required member is undefined.");
+      super(type, init);
+      defineProperty(this, Symbol.toStringTag, { value: 'ContentIndexEvent', configurable: true });
+      contentIndexEventData.set(this, String(init.id));
+    }
+    get id() {
+      const id = contentIndexEventData.get(this);
+      if (id === undefined) throw new TypeErrorC('Illegal invocation');
+      return id;
+    }
+  }
+  tag(ContentIndexEvent, 'ContentIndexEvent');
+
+  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent, NotificationEvent, ContentIndexEvent]) {
     for (const k of Object.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
       const d = Object.getOwnPropertyDescriptor(C.prototype, k);
@@ -1028,6 +1068,7 @@
     ['BackgroundFetchEvent', BackgroundFetchEvent], ['BackgroundFetchUpdateUIEvent', BackgroundFetchUpdateUIEvent],
     ['CanMakePaymentEvent', CanMakePaymentEvent], ['PaymentRequestEvent', PaymentRequestEvent],
     ['NotificationEvent', NotificationEvent],
+    ['ContentIndexEvent', ContentIndexEvent],
   ]) {
     global(name, C);
   }
