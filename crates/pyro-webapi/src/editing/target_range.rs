@@ -29,6 +29,17 @@ pub(super) fn for_input(page: &Rc<PageDom>, host: NodeId, input_type: &str) -> O
             } else {
                 normalize_non_collapsed(page, &dom, host, start, end)
             }
+        } else if let Some((s, e)) = span_target_range(host).filter(|_| {
+            matches!(
+                input_type,
+                "deleteWordBackward"
+                    | "deleteWordForward"
+                    | "deleteSoftLineBackward"
+                    | "deleteSoftLineForward"
+                    | "deleteByCut"
+            )
+        }) {
+            (s, e)
         } else { (start, end) }
     };
     crate::range::StaticRangeData::from_points(page, start, end).ok()
@@ -157,7 +168,8 @@ fn block_edge_side(page: &PageDom, dom: &Dom, host: NodeId, mut node: NodeId, fo
                     break;
                 }
                 if is_block(dom, s) || !is_container(dom, s) {
-                    return is_block(dom, s);
+                    let tag = local(dom, s);
+                    return is_block(dom, s) || tag == "hr" || (!forward && tag == "br");
                 }
                 if let Some(child) = if forward { dom.first_child(s) } else { dom.last_child(s) }.ok().flatten() {
                     s = child;
@@ -362,6 +374,54 @@ pub(super) fn deletion_plan(
         {
             (p, p)
         } else {
+            if from.0 == to.0 && to.1 == from.1 + 1 {
+                if let Ok(Some(child)) = dom.child_at(from.0, from.1) {
+                    let tag = local(dom, child);
+                    if tag == "hr" {
+                        if backward {
+                            if from.1 > 0 && dom.child_at(from.0, from.1 - 1).ok().flatten().is_some_and(|c| local(dom, c) == "br") {
+                                from.1 -= 1;
+                            } else {
+                                let prev = editable_edge(dom, from, false);
+                                if is_text(dom, prev.0) && prev.1 == len(dom, prev.0) {
+                                    if let Some(ws) = trailing_collapsed_ws_start(page, dom, host, prev.0) {
+                                        from = (prev.0, ws);
+                                    }
+                                }
+                            }
+                            if let Some(ws) = right_ws_end {
+                                if to.0 != p.0 || to.1 <= ws {
+                                    to = (p.0, ws);
+                                }
+                            } else {
+                                let next = editable_edge(dom, to, true);
+                                if is_text(dom, next.0) && next.1 == 0 {
+                                    if let Some(ws) = leading_collapsed_ws_end(page, dom, host, next.0) {
+                                        to = (next.0, ws);
+                                    }
+                                }
+                            }
+                        }
+                    } else if tag == "br" {
+                        if backward {
+                            if let Some(ws) = right_ws_end {
+                                to = (p.0, ws);
+                            }
+                        } else {
+                            if dom.child_at(to.0, to.1).ok().flatten().is_some_and(|c| local(dom, c) == "hr") {
+                                to.1 += 1;
+                            } else {
+                                let next = editable_edge(dom, to, true);
+                                if is_text(dom, next.0) && next.1 == 0 {
+                                    if let Some(ws) = leading_collapsed_ws_end(page, dom, host, next.0) {
+                                        to = (next.0, ws);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if block_of(dom, from.0, host) != block_of(dom, to.0, host) {
                 if let Some(ws) = left_ws_start {
                     if !backward && from.0 == p.0 {
@@ -570,7 +630,21 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         } else {
             edge
         };
-        return Some(if backward { (edge, p) } else { (p, edge) });
+        let to_p = if backward {
+            let to_block = block_of(dom, p.0, host);
+            let from_block = block_of(dom, edge.0, host);
+            if to_block != host
+                && super::placeholder_block(dom, to_block)
+                && !super::placeholder_block(dom, from_block)
+            {
+                (to_block, len(dom, to_block))
+            } else {
+                p
+            }
+        } else {
+            p
+        };
+        return Some(if backward { (edge, to_p) } else { (p, edge) });
     }
     if is_text(dom, edge.0) {
         return character(dom, edge, backward);

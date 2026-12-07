@@ -568,6 +568,11 @@ pub(crate) fn edit_with(
 thread_local! {
     /// How many `document.execCommand` host commands are running ([`without_beforeinput`]).
     static SCRIPT_COMMANDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SPAN_TARGET_RANGE: std::cell::Cell<Option<(NodeId, Point, Point)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn span_target_range(host: NodeId) -> Option<(Point, Point)> {
+    SPAN_TARGET_RANGE.with(|r| r.get().and_then(|(h, s, e)| (h == host).then_some((s, e))))
 }
 
 /// Runs `f`, a script's editing command, whose edits fire `input` but no `beforeinput`
@@ -1444,6 +1449,8 @@ fn delete_content(
     if start != end {
         let caret = delete_range(dom, host, start, end, true);
         collapse_whitespace_only_list_item(page, dom, host, caret)
+    } else if from != to && block_of(dom, from.0, host) == block_of(dom, to.0, host) {
+        delete_range(dom, host, from, to, true)
     } else {
         merge_blocks(page, dom, host, from, to).unwrap_or(start)
     }
@@ -2727,6 +2734,17 @@ pub(crate) fn step(dom: &Dom, host: NodeId, p: Point, forward: bool) -> Point {
 /// Deletes [start, end) in `host` as one edit of `input_type` (word and
 /// line deletion, cut).
 pub(crate) fn delete_span(page: &Rc<PageDom>, host: NodeId, input_type: &str, start: Point, end: Point) {
+    if start == end {
+        return;
+    }
+    struct SpanGuard(Option<(NodeId, Point, Point)>);
+    impl Drop for SpanGuard {
+        fn drop(&mut self) {
+            SPAN_TARGET_RANGE.with(|r| r.set(self.0));
+        }
+    }
+    let prev = SPAN_TARGET_RANGE.with(|r| r.replace(Some((host, start, end))));
+    let _guard = SpanGuard(prev);
     edit(page, host, input_type, None, |page| {
         let mut dom = page.dom.borrow_mut();
         let caret = whitespace::delete_after_spaces(page, &mut dom, host, start, end)
