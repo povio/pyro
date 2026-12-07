@@ -1065,8 +1065,7 @@
 
   const grammarData = new WeakMap();
   class SpeechGrammar {
-    constructor(t) {
-      if (t !== token) throw illegal('SpeechGrammar');
+    constructor() {
       ownTag(this, 'SpeechGrammar');
       grammarData.set(this, { src: '', weight: 1 });
     }
@@ -1116,7 +1115,7 @@
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('addFromUri', 'SpeechGrammarList');
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'addFromUri' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
-      const g = new SpeechGrammar(token);
+      const g = new SpeechGrammar();
       g.src = String(src);
       g.weight = weight === undefined ? 1 : Number(weight);
       const idx = list.length;
@@ -1127,7 +1126,7 @@
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('addFromString', 'SpeechGrammarList');
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'addFromString' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
-      const g = new SpeechGrammar(token);
+      const g = new SpeechGrammar();
       g.src = 'data:application/xml,' + encodeURIComponent(String(string));
       g.weight = weight === undefined ? 1 : Number(weight);
       const idx = list.length;

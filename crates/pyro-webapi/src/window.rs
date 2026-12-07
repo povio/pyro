@@ -291,7 +291,6 @@ where
         "BackgroundFetchRecord",
         "SpeechGrammar",
         "SpeechGrammarList",
-        "SpeechRecognitionEvent",
         "SpeechSynthesis",
         "SpeechSynthesisVoice",
         "SpeechSynthesisUtterance",
@@ -319,6 +318,7 @@ where
     speech_recognition_global!("SpeechRecognitionAlternative");
     speech_recognition_global!("SpeechRecognitionResult");
     speech_recognition_global!("SpeechRecognitionResultList");
+    speech_recognition_global!("SpeechRecognitionEvent");
     speech_recognition_global!("SpeechRecognitionPhrase");
     def.global_getter("speechSynthesis", |s, w| crate::navigator_extras::member(s, w.page(), "speechSynthesis"));
     def.global_getter("crashReport", |s, w| {
