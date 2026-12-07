@@ -653,7 +653,20 @@ fn in_unrendered_svg_container(dom: &Dom, el: NodeId) -> bool {
             e.name.ns == markup5ever::ns!(svg)
                 && matches!(
                     &*e.name.local,
-                    "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter"
+                    "defs"
+                        | "symbol"
+                        | "clipPath"
+                        | "mask"
+                        | "marker"
+                        | "pattern"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "filter"
+                        | "desc"
+                        | "metadata"
+                        | "script"
+                        | "style"
+                        | "title"
                 )
         }) {
             return true;
@@ -2053,6 +2066,20 @@ fn key_event(page: &Rc<PageDom>, ty: &str, k: &KeyInput, char_code: u32) -> Even
 
 /// CDP `Input.dispatchKeyEvent`.
 pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
+    if matches!(kind, KeyKind::KeyDown | KeyKind::RawKeyDown | KeyKind::KeyUp) {
+        let down = !matches!(kind, KeyKind::KeyUp);
+        let mut mods = k.modifiers;
+        match k.key.as_str() {
+            "Shift" => mods.shift = down,
+            "Control" => mods.ctrl = down,
+            "Alt" => mods.alt = down,
+            "Meta" => mods.meta = down,
+            _ => {}
+        }
+        if let Some(p) = page.pointer.borrow_mut().as_mut() {
+            p.modifiers = mods;
+        }
+    }
     if !accepts_keyboard(page) {
         return;
     }
@@ -3969,6 +3996,8 @@ pub(crate) fn flat_parent_element(dom: &Dom, el: NodeId) -> Option<NodeId> {
     }
     match dom.parent(el).ok().flatten() {
         Some(p) if dom.is_shadow_root(p).unwrap_or(false) => dom.fragment_host(p).ok().flatten(),
+        // Unslotted light children of a shadow host have no flat-tree parent.
+        Some(p) if dom.shadow_root(p).ok().flatten().is_some() => None,
         Some(p) if dom.element(p).is_ok() => Some(p),
         _ => None,
     }
@@ -4163,6 +4192,42 @@ fn fire_mouse(
     crate::target::fire_with(page, target, stop, &ev, &mut |_| {})
 }
 
+/// Snapshot needed to emit compatibility mouse boundary events after `pointerrawupdate`
+/// when pointer boundary events already ran before `pointerrawupdate`.
+struct PendingMouseBoundary {
+    prev_key: Option<TargetKey>,
+    prev_connected: bool,
+    left: Vec<NodeId>,
+    tkey: TargetKey,
+    entered: Vec<NodeId>,
+}
+
+fn dispatch_mouse_boundary(page: &Rc<PageDom>, m: &MouseInput, pm: &PendingMouseBoundary) {
+    let connected = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
+    let boundary = |ty: &str, at: TargetKey, cancelable: bool, related: Option<TargetKey>| {
+        if crate::target::unheard_input(page, ty, at, cancelable, None) {
+            return;
+        }
+        let ev = mouse_event(page, EventInterface::MouseEvent, ty, m, cancelable);
+        ev.fields.borrow_mut().related_target = related;
+        fire(page, at, &ev);
+    };
+    if let Some(p) = pm.prev_key.filter(|_| pm.prev_connected) {
+        boundary("mouseout", p, true, Some(pm.tkey));
+    }
+    for &n in pm.left.iter().filter(|&&n| connected(n)) {
+        if let Some(k) = key_of(page, n) {
+            boundary("mouseleave", k, false, Some(pm.tkey));
+        }
+    }
+    boundary("mouseover", pm.tkey, true, pm.prev_key);
+    for &n in pm.entered.iter().rev().filter(|&&n| connected(n)) {
+        if let Some(k) = key_of(page, n) {
+            boundary("mouseenter", k, false, pm.prev_key);
+        }
+    }
+}
+
 /// The trusted `pointermove` of a mouse. `button` is `None` for a plain move (`button` -1) and
 /// the changed button for a chorded press or release (Pointer Events: another button going down
 /// or up while one stays down is a `pointermove` carrying that button, not a down or up).
@@ -4172,11 +4237,24 @@ fn fire_pointer_move(
     m: &MouseInput,
     button: Option<i16>,
     hit: Option<pyro_dom::geometry::GeneratedHit>,
+    locked: bool,
+    mut pending_mouse: Option<PendingMouseBoundary>,
+    skip_raw: bool,
 ) {
+    let mut target = target;
+    let mut hit = hit;
+    let mut was_captured = page.mouse_capture.get().current.is_some();
     // `pointerrawupdate` (secure contexts only) comes first, unfiltered and not cancelable, and
     // is not held back by what the pointermove's listeners do.
     for (ty, cancelable) in [("pointerrawupdate", false), ("pointermove", true)] {
-        if crate::target::unheard(page, ty) || (ty == "pointerrawupdate" && !crate::secure_context::secure_page(page)) {
+        if ty == "pointermove" {
+            if let Some(pm) = pending_mouse.take() {
+                dispatch_mouse_boundary(page, m, &pm);
+            }
+        }
+        if crate::target::unheard(page, ty)
+            || (ty == "pointerrawupdate" && (skip_raw || !crate::secure_context::secure_page(page)))
+        {
             continue;
         }
         let ev = mouse_event(page, EventInterface::PointerEvent, ty, m, cancelable);
@@ -4188,6 +4266,45 @@ fn fire_pointer_move(
             f.pseudo_hit = hit.map(|hit| (target, hit));
         }
         fire(page, target, &ev);
+        if page.is_disposed() {
+            return;
+        }
+        if ty == "pointerrawupdate" && !locked {
+            if let Some(cap) = crate::pointer_capture::capture_target(page, m) {
+                if let Some(k) = key_of(page, cap) {
+                    target = k;
+                    hit = None;
+                }
+            } else {
+                let target_node = page.dom.borrow().key_node(target);
+                let live = target_node.is_some_and(|n| {
+                    page.dom.borrow().is_connected(n).unwrap_or(false)
+                        && page.dom.borrow().node_document(n).ok() == Some(page.document())
+                        && !hover_chain(page, n).is_empty()
+                });
+                if was_captured || !live {
+                    let Some(new_node) = pointer_target(page, m.x, m.y, true) else { return };
+                    let Some(new_key) = key_of(page, new_node) else { return };
+                    let prev = page.hovered();
+                    if prev != Some(new_node) || refresh_hover_trail(page) {
+                        if let Some(next_pm) = dispatch_boundary_events_phase(page, prev, new_node, new_key, m, None, pending_mouse.is_none()) {
+                            pending_mouse = Some(next_pm);
+                        }
+                    }
+                    let new_live = page.dom.borrow().is_connected(new_node).unwrap_or(false)
+                        && !hover_chain(page, new_node).is_empty();
+                    if !new_live {
+                        return;
+                    }
+                    target = new_key;
+                    hit = None;
+                }
+            }
+            was_captured = page.mouse_capture.get().current.is_some();
+        }
+    }
+    if let Some(pm) = pending_mouse.take() {
+        dispatch_mouse_boundary(page, m, &pm);
     }
 }
 
@@ -4293,20 +4410,25 @@ pub(crate) struct HoverTrail {
 /// hovered node was removed since it became hovered.
 fn refresh_hover_trail(page: &PageDom) -> bool {
     let Some(prev) = page.hovered_raw() else { return false };
+    let (now, prev_connected) = {
+        let dom = page.dom.borrow();
+        (dom.removal_count(), dom.is_connected(prev).unwrap_or(false))
+    };
+    let prev_flat_live = prev_connected && !hover_chain(page, prev).is_empty();
     let dom = page.dom.borrow();
     let mut trail = page.hover_trail.borrow_mut();
-    let now = dom.removal_count();
-    if now == trail.mark {
+    let since = trail.mark;
+    if now == since && prev_flat_live {
         return trail.removed;
     }
-    let since = std::mem::replace(&mut trail.mark, now);
+    trail.mark = now;
     let connected = |n: NodeId| dom.is_connected(n).unwrap_or(false);
     if trail.removed {
         trail.chain.retain(|&n| connected(n));
         return true;
     }
-    let removed = dom.nodes_removed_since(since);
-    let gone = !connected(prev) || removed.as_ref().is_some_and(|r| r.contains(&prev));
+    let removed = (now != since).then(|| dom.nodes_removed_since(since)).flatten();
+    let gone = !prev_flat_live || removed.as_ref().is_some_and(|r| r.contains(&prev));
     if gone {
         trail.removed = true;
         match removed {
@@ -4321,15 +4443,26 @@ fn refresh_hover_trail(page: &PageDom) -> bool {
 /// `target` left the document in a listener: the nearest ancestor still connected, as Chrome
 /// retargets it. Only for a target that is the hovered one (its trail is known).
 fn live_target(page: &Rc<PageDom>, target: NodeId, tkey: TargetKey) -> (NodeId, TargetKey) {
-    if page.dom.borrow().is_connected(target).unwrap_or(false) || page.hovered_raw() != Some(target) {
+    let flat_live = |n: NodeId| {
+        page.dom.borrow().is_connected(n).unwrap_or(false) && !hover_chain(page, n).is_empty()
+    };
+    if flat_live(target) || page.hovered_raw() != Some(target) {
         return (target, tkey);
     }
     refresh_hover_trail(page);
     let dom = page.dom.borrow();
     let trail = page.hover_trail.borrow();
-    for &n in trail.chain.iter() {
-        if dom.is_connected(n).unwrap_or(false) && dom.element(n).is_ok() {
-            if let Some(k) = dom.node_key(n) {
+    let candidates: Vec<NodeId> = trail
+        .chain
+        .iter()
+        .copied()
+        .filter(|&n| dom.is_connected(n).unwrap_or(false) && dom.element(n).is_ok())
+        .collect();
+    drop(trail);
+    drop(dom);
+    for n in candidates {
+        if !hover_chain(page, n).is_empty() {
+            if let Some(k) = page.dom.borrow().node_key(n) {
                 return (n, k);
             }
         }
@@ -4366,6 +4499,18 @@ fn dispatch_boundary_events(
     m: &MouseInput,
     touch: Option<i32>,
 ) {
+    let _ = dispatch_boundary_events_phase(page, prev, target, tkey, m, touch, true);
+}
+
+fn dispatch_boundary_events_phase(
+    page: &Rc<PageDom>,
+    prev: Option<NodeId>,
+    target: NodeId,
+    tkey: TargetKey,
+    m: &MouseInput,
+    touch: Option<i32>,
+    fire_mouse_now: bool,
+) -> Option<PendingMouseBoundary> {
     // A `prev` removed from the document since it was hovered (also one inserted again) gets no
     // out or leave, and the ancestors that survived the removal count as already entered.
     let prev_removed = refresh_hover_trail(page);
@@ -4402,34 +4547,39 @@ fn dispatch_boundary_events(
         ev.fields.borrow_mut().related_target = related;
         fire(page, at, &ev);
     };
-    for (iface, [out, leave, over, enter]) in [
-        (EventInterface::PointerEvent, ["pointerout", "pointerleave", "pointerover", "pointerenter"]),
-        (EventInterface::MouseEvent, ["mouseout", "mouseleave", "mouseover", "mouseenter"]),
-    ] {
-        if touch.is_some() && iface == EventInterface::PointerEvent {
-            continue;
-        }
+    if touch.is_none() {
         if let Some(p) = prev_key.filter(|_| prev_connected) {
-            boundary(iface, out, p, true, Some(tkey));
+            boundary(EventInterface::PointerEvent, "pointerout", p, true, Some(tkey));
         }
         for &n in left.iter().filter(|&&n| connected(n)) {
             if let Some(k) = key_of(page, n) {
-                boundary(iface, leave, k, false, Some(tkey));
+                boundary(EventInterface::PointerEvent, "pointerleave", k, false, Some(tkey));
             }
         }
-        boundary(iface, over, tkey, true, prev_key);
+        boundary(EventInterface::PointerEvent, "pointerover", tkey, true, prev_key);
         // A node a listener removed in the meantime hears no enter.
         for &n in entered.iter().rev().filter(|&&n| connected(n)) {
             if let Some(k) = key_of(page, n) {
-                boundary(iface, enter, k, false, prev_key);
+                boundary(EventInterface::PointerEvent, "pointerenter", k, false, prev_key);
             }
         }
+    }
+    let pending_mouse = PendingMouseBoundary {
+        prev_key,
+        prev_connected,
+        left,
+        tkey,
+        entered: entered.clone(),
+    };
+    if fire_mouse_now {
+        dispatch_mouse_boundary(page, m, &pending_mouse);
     }
     // Interest invokers (`interestfor`) gain interest from what the pointer entered and lose it
     // when it left them and their targets; a touch tap is no hover.
     if touch.is_none() {
         crate::interest::hover_changed(page, &entered, Some(target));
     }
+    (!fire_mouse_now).then_some(pending_mouse)
 }
 
 /// The pointer left this document for another frame's content (CDP routes a mouse event to the innermost frame
@@ -4838,7 +4988,23 @@ pub fn dispatch_mouse_intercepting_drags(
     if kind == MouseKind::Pressed {
         page.notify_input_activation();
     }
-    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None)
+    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None, false)
+}
+
+pub fn dispatch_mouse_skip_raw(page: &Rc<PageDom>, m: &MouseInput) -> Result<(), String> {
+    dispatch_mouse_inner(page, MouseKind::Moved, m, false, None, None, true).map(|_| ())
+}
+
+pub fn mouse_has_capture(page: &PageDom) -> bool {
+    crate::pointer_capture::mouse_has_capture(page)
+}
+
+pub fn mouse_pending_capture(page: &PageDom) -> bool {
+    crate::pointer_capture::mouse_pending_capture(page)
+}
+
+pub fn flush_mouse_capture_lost(page: &Rc<PageDom>, m: &MouseInput) {
+    crate::pointer_capture::process_pending_capture(page, m);
 }
 
 /// Mouse input; `touch` (the touch's pointer id) makes it the compatibility
@@ -4851,6 +5017,7 @@ fn dispatch_mouse_inner(
     intercept_drags: bool,
     touch: Option<i32>,
     touch_capture: Option<NodeId>,
+    skip_raw: bool,
 ) -> Result<Option<DragData>, String> {
     // Pointer Lock: while an element holds the lock, it is the target of every mouse event, the position they report
     // is the frozen one, and no hover or capture applies (`crate::pointer_lock`).
@@ -4858,7 +5025,16 @@ fn dispatch_mouse_inner(
     // Empty viewport space targets the root element, as Chromium hit-tests it.
     let hit = match locked {
         Some((el, _, _)) => el,
-        None => pointer_target(page, m.x, m.y, true).ok_or_else(|| "no element at point".to_owned())?,
+        None => pointer_target(page, m.x, m.y, true)
+            .or_else(|| {
+                (touch.is_none()
+                    && (m.buttons != 0
+                        || page.mouse_capture.get().buttons_down
+                        || crate::pointer_capture::mouse_has_capture(page)))
+                .then(|| page.dom.borrow().document_element(page.document()).ok().flatten())
+                .flatten()
+            })
+            .ok_or_else(|| "no element at point".to_owned())?,
     };
     // The pointer id `setPointerCapture` accepts for this mouse-like pointer: the mouse's or the pen's.
     if touch.is_none() {
@@ -4922,6 +5098,7 @@ fn dispatch_mouse_inner(
     {
         update_hover_now(page);
     }
+    let mut pending_mouse = None;
     if matches!(kind, MouseKind::Moved | MouseKind::Pressed | MouseKind::Released) {
         // (The input as it came, also while locked: the next move's `movementX/Y` are measured from it.)
         *page.pointer.borrow_mut() = Some(m.clone());
@@ -4930,7 +5107,12 @@ fn dispatch_mouse_inner(
             let prev = page.hovered();
             // (A hovered node that was removed, even if inserted again, is entered anew.)
             if prev != Some(target) || refresh_hover_trail(page) {
-                dispatch_boundary_events(page, prev, target, tkey, m, touch);
+                let raw_active = kind == MouseKind::Moved
+                    && !skip_raw
+                    && touch.is_none()
+                    && !crate::target::unheard(page, "pointerrawupdate")
+                    && crate::secure_context::secure_page(page);
+                pending_mouse = dispatch_boundary_events_phase(page, prev, target, tkey, m, touch, !raw_active);
             }
         }
     }
@@ -4944,7 +5126,7 @@ fn dispatch_mouse_inner(
         None => m,
     };
     // A boundary listener may have removed the target (WPT mousemove_after_mouseover_target_removed).
-    let target_removed = !page.dom.borrow().is_connected(target).unwrap_or(false);
+    let target_removed = !page.dom.borrow().is_connected(target).unwrap_or(false) || hover_chain(page, target).is_empty();
     let (target, tkey) = live_target(page, target, tkey);
     match kind {
         MouseKind::Moved => {
@@ -4952,7 +5134,12 @@ fn dispatch_mouse_inner(
             // not fired (Chrome 134; WPT pointerevents/pointermove_after_pointerover_target_removed);
             // its compatibility `mousemove` goes to the nearest connected ancestor.
             if touch.is_none() && !target_removed {
-                fire_pointer_move(page, tkey, m, None, pseudo);
+                fire_pointer_move(page, tkey, m, None, pseudo, locked.is_some(), pending_mouse.take(), skip_raw);
+            } else if let Some(pm) = pending_mouse.take() {
+                dispatch_mouse_boundary(page, m, &pm);
+            }
+            if page.is_disposed() {
+                return Ok(None);
             }
             // A listener may have removed the target: the compatibility event goes to its
             // nearest ancestor still in the document, as in Chrome.
@@ -4990,7 +5177,7 @@ fn dispatch_mouse_inner(
             set_active(page, page.document(), Some(target));
             note_link_pointer_down(page, target);
             let pd = if chorded {
-                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo);
+                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo, locked.is_some(), None, false);
                 // A pointermove cannot suppress the compatibility mouse events; a canceled
                 // pointerdown of the first button keeps suppressing them for the whole chord.
                 !page.compat_mouse_suppressed.get()
@@ -5255,7 +5442,7 @@ fn dispatch_mouse_inner(
                 set_active(page, page.document(), None);
             }
             if chorded {
-                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo);
+                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo, locked.is_some(), None, false);
             } else if touch.is_none() {
                 fire_mouse(page, tkey, EventInterface::PointerEvent, "pointerup", m, true, pseudo);
                 // Implicit release right after pointerup: lostpointercapture
@@ -5287,8 +5474,9 @@ fn dispatch_mouse_inner(
             let pressed_pseudo = if chorded { None } else { page.pressed_pseudo.take() };
             // click targets the common ancestor of press and release targets;
             // under capture, the capture target (as in Chrome).
+            let click_cap = captured.or(touch_capture);
             let click_target = match pressed {
-                Some(_) if captured.is_some() => captured,
+                Some(_) if click_cap.is_some() => click_cap,
                 Some(p) if p == target => Some(target),
                 Some(p) => common_ancestor(&page.dom.borrow(), p, target),
                 None => None,
@@ -5363,7 +5551,13 @@ fn dispatch_mouse_inner(
             // 571-615): each axis scrolls the nearest container that can still
             // move, else the viewport, then `scroll` fires as a task.
             let doc = page.document();
-            if !fire_mouse(page, tkey, EventInterface::WheelEvent, "wheel", m, true, pseudo)
+            let ev = mouse_event(page, EventInterface::WheelEvent, "wheel", m, true);
+            {
+                let mut f = ev.fields.borrow_mut();
+                f.related_target = Some(tkey);
+                f.pseudo_hit = pseudo.map(|hit| (tkey, hit));
+            }
+            if !crate::target::fire(page, tkey, &ev)
                 || page.is_disposed()
                 || page.document() != doc
             {
@@ -5426,6 +5620,8 @@ struct ActiveTouch {
     /// The node the touch is "over" for boundary events: the touchstart target until pointer
     /// capture moves it to the capturing node (and back when the capture is lost).
     over: std::cell::Cell<NodeId>,
+    over_removals: std::cell::Cell<u64>,
+    over_chain: std::cell::RefCell<Vec<NodeId>>,
     /// A scroll took the touch over: no more pointer events for it.
     pointer_cancelled: bool,
 }
@@ -5620,6 +5816,9 @@ fn capture(page: &Rc<PageDom>, t: &ActiveTouch, p: &PointerState, modifiers: Mod
         // The capturing node is entered before it hears `gotpointercapture`.
         touch_hover(page, t, p, modifiers, node);
         fire_touch_pointer_at(page, node, "gotpointercapture", t, p, modifiers);
+    } else if lost.is_none() && crate::pointer_capture::touch_capture(page, t.pointer_id).is_none() {
+        let under = pointer_target(page, t.input.x, t.input.y, true).unwrap_or(t.target);
+        touch_hover(page, t, p, modifiers, under);
     }
 }
 
@@ -5627,14 +5826,41 @@ fn capture(page: &Rc<PageDom>, t: &ActiveTouch, p: &PointerState, modifiers: Mod
 /// outer, then over and enter outer to inner), as the mouse's `dispatch_boundary_events`.
 fn touch_hover(page: &Rc<PageDom>, t: &ActiveTouch, p: &PointerState, modifiers: Modifiers, to: NodeId) {
     let from = t.over.get();
-    if from == to || !page.dom.borrow().is_connected(to).unwrap_or(false) {
+    if !page.dom.borrow().is_connected(to).unwrap_or(false) {
+        return;
+    }
+    let (now_removals, from_connected) = {
+        let dom = page.dom.borrow();
+        (dom.removal_count(), dom.is_connected(from).unwrap_or(false))
+    };
+    let prev_removals = t.over_removals.get();
+    let removed = (now_removals != prev_removals)
+        .then(|| page.dom.borrow().nodes_removed_since(prev_removals))
+        .flatten();
+    let from_reappended = removed.as_ref().is_some_and(|r| r.contains(&from));
+    let from_live = from_connected && !from_reappended && !hover_chain(page, from).is_empty();
+    if from == to && from_live {
         return;
     }
     t.over.set(to);
-    let from_connected = page.dom.borrow().is_connected(from).unwrap_or(false);
-    let (left, entered) = boundary_chains(if from_connected { hover_chain(page, from) } else { Vec::new() }, hover_chain(page, to));
+    t.over_removals.set(now_removals);
+    let to_chain = hover_chain(page, to);
+    let from_chain = if from_live {
+        hover_chain(page, from)
+    } else {
+        let dom = page.dom.borrow();
+        let mut chain = t.over_chain.borrow().clone();
+        chain.retain(|&n| {
+            dom.is_connected(n).unwrap_or(false)
+                && n != from
+                && removed.as_ref().is_none_or(|r| !r.contains(&n))
+        });
+        chain
+    };
+    *t.over_chain.borrow_mut() = to_chain.clone();
+    let (left, entered) = boundary_chains(from_chain, to_chain);
     let (from_key, to_key) = (key_of(page, from), key_of(page, to));
-    if from_connected {
+    if from_live {
         if let Some(k) = from_key {
             fire(page, k, &touch_pointer_event(page, "pointerout", t, p, modifiers, to_key));
         }
@@ -5645,19 +5871,24 @@ fn touch_hover(page: &Rc<PageDom>, t: &ActiveTouch, p: &PointerState, modifiers:
         }
     }
     if let Some(k) = to_key {
-        fire(page, k, &touch_pointer_event(page, "pointerover", t, p, modifiers, from_key));
+        let rel = if from_live { from_key } else { None };
+        fire(page, k, &touch_pointer_event(page, "pointerover", t, p, modifiers, rel));
     }
     for n in entered.into_iter().rev() {
         if let Some(k) = key_of(page, n) {
-            fire(page, k, &touch_pointer_event(page, "pointerenter", t, p, modifiers, from_key));
+            let rel = if from_live { from_key } else { None };
+            fire(page, k, &touch_pointer_event(page, "pointerenter", t, p, modifiers, rel));
         }
     }
 }
 
 /// pointerover and pointerenter (outer to inner) for a touch coming down.
 fn touch_enter(page: &Rc<PageDom>, t: &ActiveTouch, p: &PointerState, modifiers: Modifiers) {
+    t.over_removals.set(page.dom.borrow().removal_count());
+    let chain = hover_chain(page, t.target);
+    *t.over_chain.borrow_mut() = chain.clone();
     fire_touch_pointer(page, "pointerover", t, p, modifiers);
-    for n in hover_chain(page, t.target).into_iter().rev() {
+    for n in chain.into_iter().rev() {
         if let Some(k) = key_of(page, n) {
             fire(page, k, &touch_pointer_event(page, "pointerenter", t, p, modifiers, None));
         }
@@ -5667,6 +5898,12 @@ fn touch_enter(page: &Rc<PageDom>, t: &ActiveTouch, p: &PointerState, modifiers:
 /// `last` (pointerup or pointercancel), then lostpointercapture,
 /// pointerout and pointerleave (inner to outer) for a touch going away.
 fn touch_leave(page: &Rc<PageDom>, last: &str, t: &mut ActiveTouch, p: &PointerState, modifiers: Modifiers) {
+    if last == "pointerup"
+        && crate::pointer_capture::touch_capture(page, t.pointer_id)
+            .is_some_and(|c| !c.pending_explicit && !c.current_explicit)
+    {
+        crate::pointer_capture::touch_release_pending(page, t.pointer_id);
+    }
     capture(page, t, p, modifiers);
     fire_touch_pointer_routed(page, last, t, p, modifiers);
     // The implicit release: no capture is pending after the last event of the touch.
@@ -6043,6 +6280,12 @@ pub fn dispatch_touch(
             }
             let state = PointerState::moved(&t.input, movement);
             capture(page, t, &state, modifiers);
+            if crate::pointer_capture::touch_capture(page, t.pointer_id)
+                .is_none_or(|c| c.pending.is_none() && c.current.is_none())
+            {
+                let under = pointer_target(page, t.input.x, t.input.y, true).unwrap_or(t.target);
+                touch_hover(page, t, &state, modifiers, under);
+            }
             if !crate::target::unheard(page, "pointerrawupdate") && crate::secure_context::secure_page(page) {
                 fire_touch_pointer_routed(page, "pointerrawupdate", t, &state, modifiers);
             }
@@ -6127,15 +6370,17 @@ pub fn dispatch_touch(
             primary: seq.active.is_empty(),
             target,
             over: std::cell::Cell::new(target),
+            over_removals: std::cell::Cell::new(page.dom.borrow().removal_count()),
+            over_chain: std::cell::RefCell::new(hover_chain(page, target)),
             pointer_cancelled: false,
         };
         seq.next_pointer_id += 1;
         let state = PointerState::pressed(&t.input);
         note_link_pointer_down(page, target);
-        // Implicit capture of the touchstart target is pending from the start of pointerdown
-        // (Pointer Events §4.1.3.2); script may override or release it there.
-        crate::pointer_capture::touch_capture_begin(page, t.pointer_id, target);
         touch_enter(page, &t, &state, modifiers);
+        // Implicit capture of the touchstart target is pending for pointerdown and subsequent events
+        // (Pointer Events §4.1.3.2), after pointerover/pointerenter; script may override or release it.
+        crate::pointer_capture::touch_capture_begin(page, t.pointer_id, target);
         if !fire_touch_pointer(page, "pointerdown", &t, &state, modifiers) {
             seq.mouse_suppressed = true;
         }
@@ -6150,6 +6395,7 @@ pub fn dispatch_touch(
         let Some(i) = seq.active.iter().position(|t| t.input.id == id) else { continue };
         let mut t = seq.active.remove(i);
         let captured_up = crate::pointer_capture::touch_capture(page, t.pointer_id)
+            .filter(|c| c.pending_explicit || c.current_explicit)
             .and_then(|c| c.pending.or(c.current));
         if !t.pointer_cancelled {
             let state = PointerState::released(&t.input);
@@ -6195,13 +6441,133 @@ pub fn dispatch_touch(
                 page.set_press_target(pointer_target(page, x, y, true));
                 page.compat_mouse_suppressed.set(true);
             } else {
-                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None);
-                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None);
+                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None, false);
+                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None, false);
             }
-            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up);
+            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up, false);
         }
     }
     Ok(())
+}
+
+/// Flushes any pending release (`lostpointercapture`) on active touches in `page`.
+pub fn flush_touch_capture_lost(
+    page: &Rc<PageDom>,
+    seq: &mut TouchSequence,
+    points_in_doc: &[TouchInput],
+    modifiers: Modifiers,
+) {
+    for t in &mut seq.active {
+        if crate::pointer_capture::touch_capture(page, t.pointer_id)
+            .is_some_and(|c| c.pending.is_none() && c.current.is_some())
+        {
+            let p = points_in_doc.iter().find(|p| p.id == t.input.id).unwrap_or(&t.input);
+            let state = PointerState::moved(p, (0.0, 0.0));
+            capture(page, t, &state, modifiers);
+        }
+    }
+}
+
+/// Whether any active touch in `seq` currently holds pending or active pointer capture in `page`.
+pub fn touch_sequence_has_capture(page: &PageDom, seq: &TouchSequence) -> bool {
+    seq.active.iter().any(|t| {
+        crate::pointer_capture::touch_capture(page, t.pointer_id)
+            .is_some_and(|c| c.pending.is_some() || c.current.is_some())
+    })
+}
+
+/// Transitions active touches from `old_doc` to `new_doc`, dispatching cross-document boundary events
+/// with origin-aware `relatedTarget` (`same_origin` exposes the node across documents; cross-origin
+/// exposes the containing `<iframe>` in the ancestor document or `null`).
+#[allow(clippy::too_many_arguments)]
+pub fn cross_frame_touch_transition(
+    old_doc: Option<&Rc<PageDom>>,
+    new_doc: &Rc<PageDom>,
+    seq: &mut TouchSequence,
+    points_in_new: &[TouchInput],
+    owner_in_old: Option<NodeId>,
+    owner_in_new: Option<NodeId>,
+    is_move: bool,
+    modifiers: Modifiers,
+) {
+    seq.doc = Some(new_doc.document());
+    seq.pan = None;
+    seq.pan_chain.clear();
+    let same_orig = old_doc.is_some_and(|od| !od.is_disposed() && crate::geometry_utils::same_origin(od, new_doc));
+    for t in &mut seq.active {
+        let pt = points_in_new
+            .iter()
+            .find(|p| p.id == t.input.id)
+            .cloned()
+            .unwrap_or_else(|| t.input.clone());
+        let Some(new_target) = pointer_target(new_doc, pt.x, pt.y, true)
+            .or_else(|| new_doc.dom.borrow().document_element(new_doc.document()).ok().flatten())
+        else {
+            continue;
+        };
+        let Some(new_key) = key_of(new_doc, new_target) else { continue };
+        let old_over = t.over.get();
+        let old_over_key = old_doc.filter(|od| !od.is_disposed()).and_then(|od| key_of(od, old_over));
+        if let Some(od) = old_doc.filter(|od| !od.is_disposed()) {
+            let old_state = PointerState::moved(&t.input, (0.0, 0.0));
+            let fire_out = |ty: &str, k: TargetKey| {
+                let ev = touch_pointer_event(od, ty, t, &old_state, modifiers, None);
+                {
+                    let mut f = ev.fields.borrow_mut();
+                    if same_orig {
+                        f.related_target_doc = Some((Rc::downgrade(new_doc), new_key));
+                    } else {
+                        f.related_target = owner_in_old.and_then(|o| key_of(od, o));
+                    }
+                }
+                fire(od, k, &ev);
+            };
+            if od.dom.borrow().is_connected(old_over).unwrap_or(false) {
+                if let Some(k) = old_over_key {
+                    fire_out("pointerout", k);
+                }
+                for n in hover_chain(od, old_over) {
+                    if let Some(k) = key_of(od, n) {
+                        fire_out("pointerleave", k);
+                    }
+                }
+            }
+            crate::pointer_capture::touch_capture_end(od, t.pointer_id);
+        }
+        t.target = new_target;
+        t.over.set(new_target);
+        t.over_removals.set(new_doc.dom.borrow().removal_count());
+        let new_chain = hover_chain(new_doc, new_target);
+        *t.over_chain.borrow_mut() = new_chain.clone();
+        let state = PointerState::moved(&pt, (0.0, 0.0));
+        let fire_in = |ty: &str, k: TargetKey| {
+            let ev = touch_pointer_event(new_doc, ty, t, &state, modifiers, None);
+            {
+                let mut f = ev.fields.borrow_mut();
+                if same_orig {
+                    if let (Some(od), Some(ok)) = (old_doc, old_over_key) {
+                        f.related_target_doc = Some((Rc::downgrade(od), ok));
+                    }
+                } else {
+                    f.related_target = owner_in_new.and_then(|o| key_of(new_doc, o));
+                }
+            }
+            fire(new_doc, k, &ev);
+        };
+        fire_in("pointerover", new_key);
+        for n in new_chain.into_iter().rev() {
+            if let Some(k) = key_of(new_doc, n) {
+                fire_in("pointerenter", k);
+            }
+        }
+        if is_move && !t.pointer_cancelled {
+            if !crate::target::unheard(new_doc, "pointerrawupdate") && crate::secure_context::secure_page(new_doc) {
+                fire_touch_pointer_at(new_doc, new_target, "pointerrawupdate", t, &state, modifiers);
+            }
+            fire_touch_pointer_at(new_doc, new_target, "pointermove", t, &state, modifiers);
+        }
+        t.input = pt;
+    }
 }
 
 // ----- native drag and drop ------------------------------------------------------
@@ -6862,7 +7228,7 @@ fn accesskey_action(page: &Rc<PageDom>, doc: NodeId, k: &KeyInput) -> bool {
     };
     let found = {
         let dom = page.dom.borrow();
-        let Ok(nodes) = dom.descendants(doc) else { return false };
+        let Ok(nodes) = dom.shadow_including_nodes(doc) else { return false };
         nodes.into_iter().find(|&id| {
             let Ok(Some(ak)) = dom.get_attribute(id, "accesskey") else { return false };
             if dom.is_disabled(id).unwrap_or(false) {
@@ -6880,6 +7246,14 @@ fn accesskey_action(page: &Rc<PageDom>, doc: NodeId, k: &KeyInput) -> bool {
     let Some(el) = found else { return false };
     page.pointer_modality.set(false);
     focus_element(page, el);
+    let ev = EventCore::trusted(page, EventInterface::PointerEvent, "click", true, true);
+    {
+        let mut f = ev.fields.borrow_mut();
+        f.pointer_id = -1;
+        f.pointer_type = String::new();
+    }
+    ev.state.borrow_mut().composed = true;
+    dispatch_with_activation(page, el, &ev);
     true
 }
 

@@ -2504,7 +2504,9 @@ impl StyleEngine {
             let mut cur = dom.check(el).ok();
             let mut plain = cur.is_some();
             while let Some(idx) = cur {
-                if dom.n(idx).element().is_some_and(|e| e.attr("style").is_some()) {
+                if dom.n(idx).element().is_some_and(|e| {
+                    e.attr("style").is_some() || (!e.is_html() && e.attr("visibility").is_some())
+                }) {
                     plain = false;
                     break;
                 }

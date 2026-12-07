@@ -456,6 +456,11 @@ impl Dom {
                         escape(out, target, true);
                         out.push('"');
                     }
+                    if let Some(sheets) = f.ids.as_deref().and_then(|s| s.adopted_stylesheets.as_deref()) {
+                        out.push_str(" shadowrootadoptedstylesheets=\"");
+                        escape(out, sheets, true);
+                        out.push('"');
+                    }
                     use crate::RegistryAssociation::{Default, Null};
                     let document_registry = self.registry_idx(self.n(sr).owner_doc);
                     if !matches!((document_registry, self.registry_idx(sr)), (Null, Null) | (Default, Default)) {

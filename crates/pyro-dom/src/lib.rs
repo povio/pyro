@@ -70,7 +70,7 @@ mod tree_scope;
 pub mod xml;
 pub mod xpath;
 
-pub use dom::{attr_name_hash, position, CollectionWatch, Dom, FrameDocument, FrameTable, ScriptName};
+pub use dom::{attr_name_hash, position, CollectionWatch, Dom, FrameDocument, FrameTable, IntrinsicDims, ScriptName};
 pub use select_query::{subtree_bits, EulerEntry, EulerWalk, WalkControl};
 pub use tree_scope::RoleId;
 pub use top_layer::{PopoverStack, PopoverType};

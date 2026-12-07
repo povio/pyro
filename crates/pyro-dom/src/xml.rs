@@ -872,6 +872,13 @@ pub fn declared_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding>
     encoding_rs::Encoding::for_label(&rest[..close])
 }
 
+/// Whether `bytes` decodes cleanly and parses as a well-formed XML document.
+pub fn is_well_formed_xml(bytes: &[u8]) -> bool {
+    let encoding = choose_encoding(bytes, None);
+    let (source, _, had_errors) = encoding.decode(bytes);
+    !had_errors && prepare(&source).is_ok()
+}
+
 /// Parses response bytes (XHR "XML response"): BOM, then the transport charset,
 /// then the XML declaration, then UTF-8. `None` for a document that is not
 /// well-formed, which includes undecodable bytes.

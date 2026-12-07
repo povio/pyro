@@ -40,6 +40,7 @@ pub fn dbsc_keys() -> std::sync::Arc<dyn pyro_net::KeyFactory> {
     std::sync::Arc::new(crypto_subtle::dbsc::SessionKeys)
 }
 pub mod css;
+pub mod css_modules;
 pub mod csp;
 pub mod custom;
 pub mod data_transfer;

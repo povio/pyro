@@ -625,6 +625,10 @@ pub struct PageDom {
     /// The constructed sheets each document or shadow root adopts
     /// (`adoptedStyleSheets`), in order; empty unless a script adopted one.
     pub(crate) adopted_sheets: RefCell<FxHashMap<NodeId, Vec<Rc<crate::css::Constructed>>>>,
+    pub(crate) import_map_rules: RefCell<crate::css_modules::ImportMapRules>,
+    pub(crate) css_module_sheets: RefCell<FxHashMap<String, Rc<crate::css::Constructed>>>,
+    pub(crate) pending_css_adopted: RefCell<FxHashMap<String, Vec<(NodeId, Rc<crate::css::Constructed>)>>>,
+    pub(crate) pending_adopted_js_sync: RefCell<Vec<NodeId>>,
     /// The CSS-connected font faces of the document as of an author sheets key (`css_font_faces`).
     css_font_faces: RefCell<Option<(pyro_dom::style::AuthorSheetsKey, Rc<Vec<pyro_dom::font_face::CssFace>>)>>,
     /// pyro: the loaded faces of this realm's `FontFaceSet` (a document's or a worker's) for
@@ -1026,6 +1030,8 @@ pub trait PageHooks {
     /// in them, of this document's origin are rendered: a frame of another origin is not painted
     /// (HTML-in-Canvas privacy), and rendering it would show how long it takes to a page.
     fn refresh_frame_documents(&self, _owners: &[NodeId]) {}
+    /// Fetches a CSS module script URL for declarative `shadowrootadoptedstylesheets`.
+    fn fetch_css_module(&self, _url: &str) {}
     /// View Transitions: refreshes all descendant frame documents (including cross-origin ones)
     /// before capturing a document's old transition state, returning any active child-frame
     /// transition frames so they are painted into the parent's old snapshot.
@@ -1586,6 +1592,10 @@ impl PageDom {
             sheet_responses: RefCell::default(),
             sheet_hrefs: RefCell::default(),
             adopted_sheets: RefCell::new(FxHashMap::default()),
+            import_map_rules: crate::css_modules::new_import_map_rules(),
+            css_module_sheets: RefCell::new(FxHashMap::default()),
+            pending_css_adopted: RefCell::new(FxHashMap::default()),
+            pending_adopted_js_sync: RefCell::new(Vec::new()),
             css_font_faces: RefCell::new(None),
             canvas_faces: RefCell::new((0, Rc::default())),
             canvas_face_cache: RefCell::new(None),
@@ -1672,7 +1682,7 @@ impl PageDom {
     pub fn set_nested_frame(&self, nested: bool) {
         self.nested_frame.set(nested);
     }
-    pub(crate) fn is_nested_frame(&self) -> bool {
+    pub fn is_nested_frame(&self) -> bool {
         self.nested_frame.get()
     }
     /// Install the origin identity committed by the frame loader, including its opaque token.

@@ -3448,6 +3448,9 @@ impl BaseDocument {
         let mut fo_escaped: Vec<taffy::NodeId> = Vec::new();
         let mut root_hoisted_from_fo = Vec::new();
         for fo in foreign_objects {
+            if state.nodes[fo].primary_styles().is_none_or(|s| s.clone_display().is_none()) {
+                continue;
+            }
             let fo = crate::taffy_node_id(fo);
             #[cfg(feature = "writing-mode")]
             {

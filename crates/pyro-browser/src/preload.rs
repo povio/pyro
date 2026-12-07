@@ -809,6 +809,20 @@ impl Browser {
                 return;
             }
             if module {
+                if module_type == Some(pyro_js::ModuleType::Css) {
+                    if let Ok(ref text) = result {
+                        let response_base = b
+                            .doc(page)
+                            .and_then(|p| p.preloads.script_response_url(&finish_url))
+                            .unwrap_or_else(|| finish_url.clone());
+                        pyro_webapi::css_modules::complete_css_module(
+                            &bindings,
+                            &finish_url,
+                            text,
+                            Some(&response_base),
+                        );
+                    }
+                }
                 // The link's own event comes through its waiter.
                 b.module_preloaded(page, &finish_url, result);
             } else {
