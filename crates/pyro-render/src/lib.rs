@@ -5784,7 +5784,9 @@ impl Renderer {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let clip = opts.clip.and_then(|k| m.node(k));
         let doc = &mut m.doc;
-        doc.clear_content_visibility_forcing();
+        if doc.clear_content_visibility_forcing() {
+            crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
+        }
         doc.commit_anchor_frame();
 
         let t = Instant::now();

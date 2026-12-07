@@ -1254,13 +1254,18 @@ impl BaseDocument {
     /// pyro: the elements queries forced to render are rendered only as relevance gives them now:
     /// called at each frame (`update_content_visibility` determines them at its next layout). The
     /// contents of `hidden` elements forced for a query are skipped again.
-    pub fn clear_content_visibility_forcing(&mut self) {
+    pub fn clear_content_visibility_forcing(&mut self) -> bool {
         use crate::node::NodeFlags;
-        for id in std::mem::take(&mut self.cv_forced) {
+        let forced = std::mem::take(&mut self.cv_forced);
+        if forced.is_empty() {
+            return false;
+        }
+        for id in forced {
             let Some(node) = self.nodes.get_mut(id) else { continue };
             node.flags.remove(NodeFlags::CV_FORCED | NodeFlags::CV_HIDDEN_FORCED);
             node.insert_damage(ALL_DAMAGE);
         }
+        true
     }
 
     /// pyro: lays out the contents of the `content-visibility: hidden` ancestors of `node` (all of
