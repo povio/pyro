@@ -539,8 +539,9 @@ impl VariableValue {
         let mut context = SubstitutionParserContext::new(parser_context, start_position);
         let (first_token_type, last_token_type) =
             parse_declaration_value(input, &mut context, &mut references, Delimiter::None)?;
-        let mut css = input
-            .slice_from(start_position)
+        let raw_slice = input.slice_from(start_position);
+        let had_raw = !raw_slice.is_empty();
+        let mut css = raw_slice
             .trim_ascii_start()
             .to_owned();
         if !context.missing_closing_characters.is_empty() {
@@ -562,7 +563,7 @@ impl VariableValue {
         css.truncate(css.trim_ascii_end().len());
         css.shrink_to_fit();
         references.refs.shrink_to_fit();
-        let preserve_whitespace = css.is_empty() && references.refs.is_empty();
+        let preserve_whitespace = had_raw && css.is_empty() && references.refs.is_empty();
 
         Ok(Self {
             css,
