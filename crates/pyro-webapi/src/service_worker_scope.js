@@ -419,7 +419,8 @@
   // -- The worker's own objects ---------------------------------------------------
   const workerData = new WeakMap();
   class ServiceWorker extends EventTargetC {
-    constructor(t, d) {
+    constructor() {
+      const [t, d] = arguments; // WebIDL: the interface object's length is 0
       if (t !== token) throw illegal('ServiceWorker');
       super();
       defineProperty(this, Symbol.toStringTag, { value: 'ServiceWorker', configurable: true });
@@ -435,6 +436,9 @@
       // Another version of this registration, through the browser thread; a redundant one is gone.
       else if (d.state !== 'redundant') native.postToVersion(d.id, message, options);
     }
+  }
+  for (const k of ['scriptURL', 'state']) {
+    defineProperty(ServiceWorker.prototype, k, { enumerable: true });
   }
   tag(ServiceWorker, 'ServiceWorker');
   const me = new ServiceWorker(token, { id: info.versionId, scriptURL: info.scriptURL, state: 'parsed' });

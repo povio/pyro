@@ -4378,20 +4378,13 @@ impl ContextData {
         // Focus rings are not drawn.
         def.method("setLineDash", 1, |s, c, a| {
             a.require(1, "CanvasRenderingContext2D.setLineDash")?;
-            let list = a.get(0).as_object().ok_or_else(|| {
-                JsError::Type(
-                    "Failed to execute 'setLineDash' on 'CanvasRenderingContext2D': The provided value cannot be converted to a sequence."
-                        .into(),
-                )
-            })?;
-            let len = list.get_atom("length")?.to_number()? as u32;
-            let mut dash = Vec::with_capacity(len.min(1024) as usize);
-            for i in 0..len {
-                let v = list.get_index(i)?.to_number()?;
-                if !v.is_finite() || v < 0.0 {
-                    return Ok(s.undefined());
-                }
-                dash.push(v);
+            let mut dash = s.convert_sequence(
+                a.get(0),
+                "Failed to execute 'setLineDash' on 'CanvasRenderingContext2D'",
+                |_s, v| v.to_number(),
+            )?;
+            if dash.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                return Ok(s.undefined());
             }
             if dash.len() % 2 == 1 {
                 dash.extend_from_within(..);

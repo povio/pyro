@@ -2437,11 +2437,6 @@ impl JsClass for DedicatedWorkerGlobalScope {
             |s, g| crate::target::event_handler(s, &g.target, "rtctransform"),
             |s, g, value| crate::target::set_event_handler(s, &g.target, "rtctransform", value),
         );
-        def.global_value_accessor(
-            "ServiceWorkerRegistration",
-            |s, g| crate::navigator_extras::global(s, &g.target.page, "ServiceWorkerRegistration"),
-            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "ServiceWorkerRegistration", value),
-        );
     }
 }
 
@@ -2468,11 +2463,6 @@ impl JsClass for SharedWorkerGlobalScope {
             "onconnect",
             |s, g| crate::target::event_handler(s, &g.target, "connect"),
             |s, g, value| crate::target::set_event_handler(s, &g.target, "connect", value),
-        );
-        def.global_value_accessor(
-            "ServiceWorkerRegistration",
-            |s, g| crate::navigator_extras::global(s, &g.target.page, "ServiceWorkerRegistration"),
-            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "ServiceWorkerRegistration", value),
         );
     }
 }
@@ -2801,6 +2791,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         // `[Exposed=(DedicatedWorker,SharedWorker,Window)]`.
         if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
             crate::pressure::install_worker(s)?;
+            crate::service_worker::install_worker_globals(s, page)?;
         }
     } else if let Some(class) = s.global().get_atom("WorkerNavigator")?.as_object() {
         if let Some(proto) = class.get_atom("prototype")?.as_object() {

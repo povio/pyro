@@ -433,6 +433,18 @@ impl<C: JsClass> ClassDef<C> {
         self
     }
 
+    /// Adds an operation on the prototype that runs in the function's own realm
+    /// (rather than switching to the receiver's realm), e.g. WebIDL `[Default] toJSON()`.
+    pub fn current_realm_method(&mut self, name: &'static str, length: u32, f: MethodFn<C>) -> &mut Self {
+        self.methods.push(MethodSpec {
+            name,
+            length,
+            call: MemberCall::new(current_realm_method_invoke::<C>, f as *const ()),
+            pure: None,
+        });
+        self
+    }
+
     /// Adds a promise-returning operation (Web IDL "create an operation function": an exception
     /// thrown by the steps of an operation whose return type is a promise becomes a promise
     /// rejected with it). That covers the receiver check too, so calling the function on another
@@ -2227,6 +2239,18 @@ unsafe fn method_invoke<C: JsClass>(
         let raw = args.raw;
         return member_in_receiver_realm(scope, realm, |s| f(s, data, Args { ctx: s.ctx, raw }).map(|v| v.raw));
     }
+    f(scope, data, args).map(|v| v.raw)
+}
+
+unsafe fn current_realm_method_invoke<C: JsClass>(
+    scope: &Scope<'_>,
+    this: sys::JSObjectRef,
+    args: Args<'_>,
+    f: *const (),
+) -> JsResult<sys::JSValueRef> {
+    let (data, _realm) = unsafe { this_data::<C>(scope, this) }?;
+    // SAFETY: stored by `ClassDef::current_realm_method` from exactly this fn-pointer type.
+    let f: MethodFn<C> = unsafe { std::mem::transmute(f) };
     f(scope, data, args).map(|v| v.raw)
 }
 

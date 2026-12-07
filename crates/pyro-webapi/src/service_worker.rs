@@ -3924,6 +3924,16 @@ where
     lazy!("ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "NavigationPreloadManager");
 }
 
+/// Exposes `[Exposed=(Window,Worker), SecureContext]` Service Worker interfaces on a
+/// secure dedicated or shared worker global.
+pub(crate) fn install_worker_globals(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
+    let m = module(s, page)?;
+    for name in ["ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "NavigationPreloadManager"] {
+        replace(s, page, name, m.get_atom(name)?)?;
+    }
+    Ok(())
+}
+
 fn replace(s: &Scope<'_>, page: &Rc<PageDom>, name: &str, value: Value<'_>) -> JsResult<()> {
     let define = page.define_properties.borrow().get(&s.realm_id()).map(|p| p.get(s));
     let define = define.and_then(|v| v.as_object()).ok_or_else(unavailable)?;
