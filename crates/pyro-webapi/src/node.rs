@@ -406,12 +406,11 @@ pub(crate) fn handler_attribute_changed(s: &Scope<'_>, n: &NodeData, name: &str,
                 (false, false, false)
             }
             Ok(e) => (
-                !dom.is_in_ua_shadow_tree(n.id)
-                    && (e.is_html()
-                        || e.namespace() == &markup5ever::ns!(svg)
-                        || (e.namespace() == &markup5ever::ns!(mathml)
-                            && name.strip_prefix("on") == Some(ty)
-                            && crate::handlers::GLOBAL.contains(&ty))),
+                e.is_html()
+                    || e.namespace() == &markup5ever::ns!(svg)
+                    || (e.namespace() == &markup5ever::ns!(mathml)
+                        && name.strip_prefix("on") == Some(ty)
+                        && crate::handlers::GLOBAL.contains(&ty)),
                 e.is_html()
                     && matches!(&*e.name.local, "body" | "frameset")
                     && crate::handlers::reflects_to_window(ty)
