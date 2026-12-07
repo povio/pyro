@@ -1492,8 +1492,17 @@ impl PageNav {
                 finish(b);
                 return;
             }
+            let source = if Rc::ptr_eq(&initiator.page, &page_dom) {
+                let Ok(scope) = realm.scope() else { finish(b); return };
+                pyro_webapi::trusted_types::javascript_url_script(&scope, &initiator.page, &source)
+            } else if let Some(init_realm) = initiator.page.main_world_realm() {
+                let Ok(init_scope) = init_realm.scope() else { finish(b); return };
+                pyro_webapi::trusted_types::javascript_url_script(&init_scope, &initiator.page, &source)
+            } else {
+                Some(source)
+            };
+            let Some(source) = source else { finish(b); return };
             let Ok(scope) = realm.scope() else { finish(b); return };
-            let Some(source) = pyro_webapi::trusted_types::javascript_url_script(&scope, &page_dom, &source) else { finish(b); return };
             // HTML "evaluate a javascript: URL": a string result replaces the document
             // (a load the container sees, as for an iframe's src).
             let started = page_dom.navigation_started();

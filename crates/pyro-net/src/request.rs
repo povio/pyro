@@ -391,6 +391,8 @@ pub struct Request {
     /// Cumulative `Sec-Fetch-Site` floor carried across external navigation hops (service worker
     /// routing splits hops across `NetClient::fetch` calls).
     pub initial_site: crate::referrer::FetchSite,
+    /// True once any hop in a multi-hop navigation redirect chain crossed sites.
+    pub cross_site_redirect: bool,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -570,12 +572,13 @@ impl Request {
             origin_tainted: false,
             is_top_level_navigation: false,
             initial_site: crate::referrer::FetchSite::None,
+            cross_site_redirect: false,
         }
     }
 
     /// Computes this hop's `Sec-Fetch-Site` from `origin` / `referrer` / `initiator_origin`.
     pub fn hop_site(&self) -> crate::referrer::FetchSite {
-        if self.destination == Destination::WebIdentity && self.cross_site_ancestor {
+        if (self.destination == Destination::WebIdentity && self.cross_site_ancestor) || self.cross_site_redirect {
             return crate::referrer::FetchSite::CrossSite;
         }
         match (&self.origin, &self.referrer, &self.initiator_origin) {
@@ -583,11 +586,11 @@ impl Request {
                 let origin_url = Url::parse(origin).ok();
                 crate::referrer::FetchSite::of(origin_url.as_ref(), &self.url)
             }
-            (None, Some(referrer), _) => crate::referrer::FetchSite::of(Some(referrer), &self.url),
-            (None, None, Some(init)) => {
+            (None, _, Some(init)) => {
                 let init_url = Url::parse(init).ok();
                 crate::referrer::FetchSite::of(init_url.as_ref(), &self.url)
             }
+            (None, Some(referrer), None) => crate::referrer::FetchSite::of(Some(referrer), &self.url),
             (None, None, None) => crate::referrer::FetchSite::None,
         }
     }

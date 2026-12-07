@@ -652,6 +652,7 @@ impl ResourceLoader for NetLoader {
         }
         if let Some(page) = browser.page(request.page) {
             req.defaults = page.request_defaults.clone();
+            req.defaults.ch_viewport = Some((page.viewport.width, page.viewport.height));
             // Mixed Content / Upgrade Insecure Requests: the requesting document's state (for a
             // nested navigation the embedding document's); a top-level navigation has none.
             if request.kind != ResourceKind::Document {
@@ -1771,7 +1772,7 @@ fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
                 // not the loader's original (a POST a 302 turned into GET stays a GET).
                 let mut inner = hops.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 inner.req.record_hop_site();
-                carry_redirect(&mut inner.req, *status, from.origin() != to.origin(), from);
+                carry_redirect(&mut inner.req, *status, from, to);
                 inner.chain.redirect(from, headers);
                 inner.req.referrer = inner.chain.referrer.clone();
                 inner.req.referrer_policy = inner.chain.policy;
@@ -1823,8 +1824,19 @@ fn redirect_location(bytes: &[u8]) -> String {
 /// (301/302) or any other non-GET/HEAD method (303) into a body-less GET, and a cross-origin hop
 /// drops `Authorization` and `Cookie`. Applied to `req`, the request the hop that got the redirect
 /// sent, so the next hop continues from that hop's method and body.
-fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCode, cross_origin: bool, from: &url::Url) {
+fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCode, from: &url::Url, to: &url::Url) {
     use pyro_net::http::{header, Method, StatusCode};
+    let cross_origin = from.origin() != to.origin();
+    let prev_cross = req
+        .origin
+        .as_deref()
+        .or(req.initiator_origin.as_deref())
+        .and_then(|o| url::Url::parse(o).ok())
+        .or_else(|| req.referrer.clone())
+        .is_some_and(|u| pyro_net::referrer::FetchSite::of(Some(&u), from) == pyro_net::referrer::FetchSite::CrossSite);
+    if prev_cross || pyro_net::referrer::FetchSite::of(Some(from), to) == pyro_net::referrer::FetchSite::CrossSite {
+        req.cross_site_redirect = true;
+    }
     if (status == StatusCode::SEE_OTHER && req.method != Method::HEAD && req.method != Method::GET)
         || (matches!(status.as_u16(), 301 | 302) && req.method == Method::POST)
     {
@@ -1892,7 +1904,7 @@ fn advance_hop(inner: &mut HopInner, head: pyro_net::ResponseHead) -> Hop {
     (inner.sink)(pyro_net::ResponseEvent::Redirect { from: from.clone(), to: target.clone(), status, headers: head.headers.clone() });
     let req = &mut inner.req;
     req.record_hop_site();
-    carry_redirect(req, status, cross_origin, &from);
+    carry_redirect(req, status, &from, &target);
     inner.chain.redirect(&from, &head.headers);
     req.referrer = inner.chain.referrer.clone();
     req.referrer_policy = inner.chain.policy;

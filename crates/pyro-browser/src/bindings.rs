@@ -1609,6 +1609,14 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 return;
             }
         }
+        let source = if let Some(init) = initiator.as_ref() {
+            let Some(init_realm) = init.page.main_world_realm() else { return };
+            let Ok(init_scope) = init_realm.scope() else { return };
+            let Some(s) = pyro_webapi::trusted_types::javascript_url_script(&init_scope, &init.page, &source) else { return };
+            s
+        } else {
+            source
+        };
         let started = target_dom.as_ref().map(|d| d.navigation_started());
         let result = realm
             .as_ref()
