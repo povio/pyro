@@ -1005,7 +1005,18 @@
   };
 
   // ---------- CSSImageValue ----------
-  // An opaque image (`url()`), as Typed OM level 1 reifies <image> values; not constructible.
+  // An opaque image (`url()` or `<gradient>`), as Typed OM level 1 reifies <image> values; not constructible.
+  const isImageValueText = (text) => {
+    if (/^url\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^()'"\s]*)\)$/i.test(text)) return true;
+    const m = /^(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.exec(text);
+    if (!m) return false;
+    let d = 1;
+    for (let i = m[0].length; i < text.length; i++) {
+      if (text[i] === '(') d++;
+      else if (text[i] === ')' && !--d) return i === text.length - 1;
+    }
+    return false;
+  };
   class CSSImageValue extends CSSStyleValue {
     constructor(...args) { if (args[0] !== ILLEGAL) throw illegal(); super(ILLEGAL, args[1]); }
   }
@@ -1376,9 +1387,9 @@
     if (UNREIFIED.has(property)) return plain(property, text);
     // A grid line's number (with or without a name) is no single numeric value.
     if (/^grid-(row|column)-(start|end)$/.test(property) && !/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(text)) return plain(property, text);
-    if (/^-?[A-Za-z_][A-Za-z0-9_-]*$/.test(text)) return NAMED_COLORS.has(text.toLowerCase()) ? plain(property, text) : new CSSKeywordValue(text);
+    if (/^(?:--[A-Za-z0-9_-]+|-?[A-Za-z_][A-Za-z0-9_-]*)$/.test(text)) return NAMED_COLORS.has(text.toLowerCase()) ? plain(property, text) : new CSSKeywordValue(text);
     if (property === 'transform') { const t = transformFrom(text); if (t) return t; }
-    if (!shorthand && /^url\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^()'"\s]*)\)$/i.test(text)) return new CSSImageValue(ILLEGAL, text);
+    if (!shorthand && isImageValueText(text)) return new CSSImageValue(ILLEGAL, text);
     const n = parseNumeric(text);
     if (n) return n;
     return plain(property, text);
@@ -1427,7 +1438,7 @@
           case 'numeric': return parseNumeric(text) ?? plain(name, text);
           case 'transform-function': return transformFrom(text)?.[0] ?? plain(name, text);
           case 'transform': return transformFrom(text) ?? plain(name, text);
-          case 'image': if (/^url\(/i.test(text)) return new CSSImageValue(ILLEGAL, text);
+          case 'image': if (isImageValueText(text)) return new CSSImageValue(ILLEGAL, text);
         }
         return plain(name, text);
       });
@@ -1629,7 +1640,7 @@
       if (which !== 0 || !isList) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values");
       if (!values.length) return;
       const current = src.get(name);
-      if (CSS_WIDE.test(current) || /var\(/i.test(current)) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Invalid type for property");
+      if (CSS_WIDE.test(current) || /var\(/i.test(current) || (current === '' && src.names().includes(name))) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Invalid type for property");
       if (values.some((v) => v instanceof CSSUnparsedValue || (typeof v === 'string' && /var\(/i.test(v)))) {
         throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Invalid type for property");
       }
@@ -1680,7 +1691,7 @@
   };
   const attributeStyleMap = (el) => declarationMap(declOf(el));
   // `element.computedStyleMap()`: the element's computed values (`getComputedStyle`).
-  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?)-(width|color)|accent-color|background-color|caret-color|column-rule-color|flood-color|lighting-color|outline-color|stop-color|text-decoration-color|text-emphasis-color|font-stretch)$/;
+  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?)-(width|color)|accent-color|background-color|caret-color|column-rule-color|fill-color|flood-color|lighting-color|outline-color|stop-color|text-decoration-color|text-emphasis-color|font-stretch)$/;
   // Standard names precede vendor-prefixed names, then custom names. Chrome orders custom
   // names by UTF-16 code unit (so `--💩`, a surrogate pair, sorts before `--豈` U+F900),
   // which is what css-typed-om's computed iterable test expects.
