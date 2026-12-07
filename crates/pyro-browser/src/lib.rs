@@ -2949,7 +2949,15 @@ impl Browser {
             if let Some((frame_id, html)) = self.srcdoc_of(page) {
                 self.cancel_pending_document(page);
                 let referrer = opts.referrer.clone().unwrap_or_default();
-                return self.begin_srcdoc(page, frame_id, html, referrer, opts.initiator_base_url, history);
+                return self.begin_srcdoc(
+                    page,
+                    frame_id,
+                    html,
+                    referrer,
+                    opts.initiator_base_url,
+                    opts.referrer_policy,
+                    history,
+                );
             }
             let loader_id = LoaderId(format!("{:032X}", self.next()));
             self.cancel_pending_document(page);

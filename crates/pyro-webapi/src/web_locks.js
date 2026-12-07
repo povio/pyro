@@ -112,19 +112,26 @@
           run(new Lock(token, name, mode));
         };
         const stolen = () => fail2(dom("Lock broken by another request with the 'steal' option.", 'AbortError'));
-        id = native.request(encode(name), mode === 'exclusive', ifAvailable, steal, grant, stolen);
-        if (id === 0) {
-          // ifAvailable and not grantable now: the callback runs with null, nothing is queued.
-          resolve().then(() => run(null));
-          return promise;
-        }
-        if (signal !== undefined && !granted) {
-          abortSteps.set(id, () => {
-            abortSteps.delete(id);
-            if (native.abort(id)) fail2(call.call(signalReason, signal));
-          });
-          native.watchAbort(signal, id);
-        }
+        const startRequest = () => {
+          if (signal !== undefined && call.call(signalAborted, signal)) {
+            fail2(call.call(signalReason, signal));
+            return;
+          }
+          id = native.request(encode(name), mode === 'exclusive', ifAvailable, steal, grant, stolen);
+          if (id === 0) {
+            // ifAvailable and not grantable now: the callback runs with null, nothing is queued.
+            resolve().then(() => run(null));
+            return;
+          }
+          if (signal !== undefined && !granted) {
+            abortSteps.set(id, () => {
+              abortSteps.delete(id);
+              if (native.abort(id)) fail2(call.call(signalReason, signal));
+            });
+            native.watchAbort(signal, id);
+          }
+        };
+        native.whenActivated(startRequest);
         return promise;
       } catch (e) {
         return reject(e);
@@ -136,9 +143,11 @@
         const state = native.state();
         if (state === 'inactive') throw dom('The document is not fully active.', 'InvalidStateError');
         if (state === 'opaque') throw dom('Access to the Locks API is denied in this context.', 'SecurityError');
-        const [held, pending] = native.query();
-        const info = ([name, mode, clientId]) => ({ name: decode(name), mode, clientId });
-        return resolve({ held: held.map(info), pending: pending.map(info) });
+        return resolve(native.whenActivated(() => {
+          const [held, pending] = native.query();
+          const info = ([name, mode, clientId]) => ({ name: decode(name), mode, clientId });
+          return { held: held.map(info), pending: pending.map(info) };
+        }));
       } catch (e) {
         return reject(e);
       }

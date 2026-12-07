@@ -394,6 +394,8 @@ pub struct PageDom {
     /// The document response's `Last-Modified` header as Unix milliseconds, set by the
     /// embedder at commit (`document.lastModified`).
     last_modified: std::cell::Cell<Option<f64>>,
+    /// The committed document response's HTTP status code (`0` for local/opaque responses).
+    document_status: std::cell::Cell<u16>,
     pub(crate) reflected_url_base: RefCell<Option<crate::html::ReflectedUrlBase>>,
     hooks: RefCell<Option<Rc<dyn PageHooks>>>,
     ready: RefCell<FxHashMap<NodeId, &'static str>>,
@@ -1494,6 +1496,7 @@ impl PageDom {
             blob_urls: RefCell::new(FxHashMap::default()),
             referrer: Default::default(),
             last_modified: std::cell::Cell::new(None),
+            document_status: std::cell::Cell::new(0),
             reflected_url_base: RefCell::new(None),
             hooks: RefCell::new(None),
             ready: RefCell::new(FxHashMap::default()),
@@ -4938,6 +4941,14 @@ impl PageDom {
     /// [`PageDom::set_last_modified`]'s time.
     pub(crate) fn last_modified(&self) -> Option<f64> {
         self.last_modified.get()
+    }
+    /// Records the committed document response's HTTP status code (`0` for non-HTTP responses).
+    pub fn set_document_status(&self, status: u16) {
+        self.document_status.set(status);
+    }
+    /// [`PageDom::set_document_status`]'s status code.
+    pub(crate) fn document_status(&self) -> u16 {
+        self.document_status.get()
     }
     /// HTMLImageElement.complete: no `src`, or the current `src` has
     /// finished loading (successfully or not). A `src` set since the last

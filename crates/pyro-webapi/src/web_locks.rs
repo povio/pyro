@@ -300,6 +300,11 @@ fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>>
         Ok(s.array(&[held, pending])?.value())
     })?;
     native.set_atom("query", query.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     Ok(native)
 }
 

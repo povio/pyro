@@ -284,6 +284,7 @@ impl Browser {
         let weak = Rc::downgrade(&bindings);
         let cors = crossorigin.is_some();
         let req_integrity = integrity.clone();
+        let policy_loader = loader.clone();
         let finish = move |b: &mut Browser, result: Result<Resource, String>| {
             let Some(bindings) = weak.upgrade() else { return };
             // SRI: a mismatching (or opaque) response is a network error.
@@ -301,6 +302,22 @@ impl Browser {
             });
             b.finish_stylesheet(page, &loader, &bindings, node, generation, result);
         };
+        if pyro_webapi::integrity_policy::blocks_style(
+            &bindings,
+            &url,
+            req_integrity.as_deref().unwrap_or_default(),
+            cors,
+        ) {
+            let err = format!(
+                "Integrity Policy: the stylesheet '{url}' has no valid integrity metadata (or is not a CORS request) and was blocked."
+            );
+            let weak_blocked = Rc::downgrade(&bindings);
+            self.scheduler().post(TaskSource::Networking, move |b| {
+                let Some(bindings) = weak_blocked.upgrade() else { return };
+                b.finish_stylesheet(page, &policy_loader, &bindings, node, generation, Err(err));
+            });
+            return;
+        }
         let Some(resource_loader) = self.loader_for(page) else {
             self.scheduler().post(TaskSource::Networking, move |b| finish(b, Err("no resource loader".into())));
             return;
@@ -740,9 +757,15 @@ impl Browser {
             // Resource Timing: subresources fetched by a cross-origin stylesheet must not be
             // exposed in the document's timeline (WPT no-entries-for-cross-origin-css-fetched*).
             initiator: {
-                let same_origin = pyro_net::Url::parse(&referrer)
-                    .and_then(|r| pyro_net::Url::parse(&frame.url).map(|d| r.origin() == d.origin()))
-                    .unwrap_or(true);
+                // Compare against `document_origin` rather than `frame.url` so `about:srcdoc`
+                // inherits its parent's tuple origin cleanly for same-origin `@import` entries.
+                let same_origin = if referrer.is_empty() || referrer.starts_with("about:") {
+                    true
+                } else {
+                    frame.origin != "null"
+                        && pyro_net::Url::parse(&referrer)
+                            .is_ok_and(|r| r.origin().ascii_serialization() == frame.origin)
+                };
                 (same_origin && first_import).then_some(pyro_webapi::resource_timing::Initiator::Css)
             },
             module: None,

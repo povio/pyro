@@ -43,6 +43,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::media_stream::stream_helper(s, &page, &name, &rest)
     })?;
     native.set_atom("stream", stream.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     Ok(native)
 }
 

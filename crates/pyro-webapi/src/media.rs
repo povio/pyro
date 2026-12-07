@@ -1336,6 +1336,17 @@ fn next_source(page: &Rc<PageDom>, node: NodeId, generation: u32) {
 
 /// HTML "resource fetch algorithm" for `resource` (from `source` in children mode).
 fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: Resource, source: Option<NodeId>) {
+    if page.is_prerendering() {
+        let page_cb = page.clone();
+        if let Some(work) = page.when_activated(Box::new(move || {
+            if !page_cb.is_disposed() && peek(&page_cb, node, |st| st.generation) == generation {
+                fetch_resource(&page_cb, node, generation, resource, source);
+            }
+        })) {
+            work();
+        }
+        return;
+    }
     if let Resource::MediaSourceHandle(bridge) = resource {
         if !mse_playback::attach_handle(page, node, generation, bridge) {
             fetched(page, node, generation, source, Seek::default(), Err(FORMAT_ERROR.into()));
@@ -2410,8 +2421,13 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
                 "Failed to execute 'setSinkId' on 'HTMLMediaElement': Access to the feature \"speaker-selection\" is disallowed by permissions policy.",
             ));
         }
-        let wrapper = node_value(s, &page, Some(n.id))?;
-        crate::media_stream::stream_helper(s, &page, "mediaSetSinkId", &[wrapper, a.get(0)])
+        let sink_id = Persistent::new(s, a.get(0));
+        let node = n.id;
+        crate::lifecycle::defer_until_activated(s, &page, move |s, page| {
+            let _keep = &sink_id;
+            let wrapper = node_value(s, page, Some(node))?;
+            crate::media_stream::stream_helper(s, page, "mediaSetSinkId", &[wrapper, sink_id.get(s)])
+        })
     });
     def.accessor(
         "onencrypted",
@@ -2553,7 +2569,13 @@ fn start_play(page: &Rc<PageDom>, node: NodeId, pending: Option<(WeakRealm, pyro
         }
     } else if ready >= HAVE_FUTURE_DATA {
         let pending = with(page, node, |st| std::mem::take(&mut st.pending_play));
-        page.post_task(Box::new(move || resolve_all(pending)));
+        if page.is_prerendering() {
+            if let Some(work) = page.when_activated(Box::new(move || resolve_all(pending))) {
+                work();
+            }
+        } else {
+            page.post_task(Box::new(move || resolve_all(pending)));
+        }
     }
 }
 

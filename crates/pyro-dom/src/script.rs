@@ -43,6 +43,8 @@ pub struct ScriptInfo {
     pub inline_text: String,
     pub crossorigin: Option<String>,
     pub integrity: Option<String>,
+    /// The `signature` content attribute (Signature-Based SRI for inline scripts).
+    pub signature: Option<String>,
     /// The `referrerpolicy` content attribute.
     pub referrerpolicy: Option<String>,
     /// The `charset` content attribute of an HTML script (a classic script's
@@ -855,6 +857,7 @@ impl Dom {
             inline_text,
             crossorigin: e.attr_local(&local_name!("crossorigin")).map(str::to_owned),
             integrity: e.attr_local(&local_name!("integrity")).map(str::to_owned),
+            signature: e.attr_local(&markup5ever::LocalName::from("signature")).map(str::to_owned),
             referrerpolicy: e.attr_local(&markup5ever::LocalName::from("referrerpolicy")).map(str::to_owned),
             charset: if svg { None } else { e.attr_local(&local_name!("charset")).map(str::to_owned) },
             node: script,

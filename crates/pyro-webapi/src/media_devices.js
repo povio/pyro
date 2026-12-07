@@ -30,7 +30,7 @@
     enumerateDevices() {
       try {
         check(this, 'enumerateDevices');
-        return resolve(native.stream('enumerate'));
+        return resolve(native.whenActivated(() => native.stream('enumerate')));
       } catch (e) {
         return reject(e);
       }
@@ -45,7 +45,7 @@
         // Constraint validation, the Permissions Policy check (camera/microphone, before any device lookup),
         // the device choice and the stream are media_stream.js's; without the embedder's fake devices it
         // rejects NotFoundError, as a machine without devices does.
-        return resolve(native.stream('getUserMedia', constraints));
+        return resolve(native.whenActivated(() => native.stream('getUserMedia', constraints)));
       } catch (e) {
         return reject(e);
       }

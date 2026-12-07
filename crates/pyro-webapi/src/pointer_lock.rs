@@ -97,6 +97,9 @@ fn check(page: &Rc<PageDom>, el: NodeId, unadjusted: bool) -> Result<(), (&'stat
     if !connected || page.is_detached() {
         return Err(("InvalidStateError", "The root document of this element is not valid for pointer lock."));
     }
+    if page.is_prerendering() {
+        return Err(("WrongDocumentError", "Cannot request pointer lock while prerendering."));
+    }
     if unadjusted {
         return Err(("NotSupportedError", "Unadjusted movement is not supported: the input has no raw device."));
     }

@@ -1318,9 +1318,27 @@ impl ResourceLoader for NetLoader {
                     let referrer_policy = pyro_net::ReferrerPolicy::from_header(
                         eh_headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
                     );
+                    let eh_allowlist = {
+                        let joined = |name: &str| {
+                            let values: Vec<&str> =
+                                eh_headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                            (!values.is_empty()).then(|| values.join(", "))
+                        };
+                        let (enforce, report_only) =
+                            (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
+                        if enforce.is_none() && report_only.is_none() {
+                            None
+                        } else {
+                            pyro_net::connection_allowlist::ConnectionPolicy::from_headers(
+                                enforce.as_deref(),
+                                report_only.as_deref(),
+                                &eh_url,
+                            )
+                        }
+                    };
                     if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
                         let _ = handle.post(move |b: &mut Browser| {
-                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy);
+                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy, eh_allowlist);
                         });
                     }
                 }
@@ -4907,6 +4925,14 @@ impl Browser {
             ),
         }
         page_dom.set_last_modified(resource.last_modified);
+        let http_status = if !error_document
+            && (resource.url.starts_with("http://") || resource.url.starts_with("https://"))
+        {
+            resource.status
+        } else {
+            0
+        };
+        page_dom.set_document_status(http_status);
         let dom = page_dom.dom.clone();
         let doc = page_dom.document();
         // A page that bypasses CSP (`Page.setBypassCSP`) records no policy, from a header or a
@@ -5512,7 +5538,14 @@ impl Browser {
         };
         // CSP: an inline script runs only if `script-src-elem` allows it (its nonce, a hash of
         // its text, 'unsafe-inline'); a blocked one is skipped, with no event.
-        if src_url.is_none() && !self.inline_script_allowed(page, &info, nonce.as_deref()) {
+        if src_url.is_none()
+            && (!self.inline_script_allowed(page, &info, nonce.as_deref())
+                || !pyro_webapi::signature_sri::inline_script_allowed(
+                    info.signature.as_deref(),
+                    info.integrity.as_deref(),
+                    &info.inline_text,
+                ))
+        {
             return;
         }
         if src_url.is_some() || ty == ScriptType::Module {
@@ -5837,9 +5870,15 @@ impl Browser {
         // JSON and CSS modules have the destinations `json` and `style`, which the policy does not block
         // (Chrome loads both under an enforced `blocked-destinations=(script)` with no report).
         let script_destination = !matches!(module, Some(ModuleType::Json | ModuleType::Css));
-        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked && script_destination) {
+        let style_destination = module == Some(ModuleType::Css);
+        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked && (script_destination || style_destination)) {
             let metadata = integrity.as_deref().unwrap_or_default();
-            if pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors) {
+            let blocked = if style_destination {
+                pyro_webapi::integrity_policy::blocks_style(bindings, &url, metadata, cors)
+            } else {
+                pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors)
+            };
+            if blocked {
                 let error = format!(
                     "Integrity Policy: the script '{url}' has no valid integrity metadata (or is not a CORS request) and was blocked."
                 );
@@ -6367,7 +6406,14 @@ impl Browser {
             }
         };
         // A script the parser did not insert: 'strict-dynamic' trusts it (prepare_inserted_script).
-        if src_url.is_none() && !self.inserted_inline_script_allowed(page, &info) {
+        if src_url.is_none()
+            && (!self.inserted_inline_script_allowed(page, &info)
+                || !pyro_webapi::signature_sri::inline_script_allowed(
+                    info.signature.as_deref(),
+                    info.integrity.as_deref(),
+                    &info.inline_text,
+                ))
+        {
             return;
         }
         match (ty, src_url) {
