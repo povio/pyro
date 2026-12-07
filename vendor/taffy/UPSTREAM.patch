@@ -14129,7 +14129,7 @@ index 18063621..b19a3444 100644
 +    }
 +}
 diff --git a/src/compute/grid/types/grid_item.rs b/src/compute/grid/types/grid_item.rs
-index 6ad11edc..1bad788f 100644
+index 6ad11edc..85328a55 100644
 --- a/src/compute/grid/types/grid_item.rs
 +++ b/src/compute/grid/types/grid_item.rs
 @@ -4,7 +4,7 @@ use crate::compute::common::sizing_keyword::{resolve_sizing_keyword, SizingKeywo
@@ -14776,7 +14776,7 @@ index 6ad11edc..1bad788f 100644
      /// Retrieve the item's minimum contribution from the cache or compute it using the provided parameters
      #[inline(always)]
      pub fn minimum_contribution_cached(
-@@ -818,7 +1143,64 @@ impl GridItem {
+@@ -818,7 +1143,65 @@ impl GridItem {
          self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
              let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size);
              self.minimum_contribution_cache.set(axis, Some(size));
@@ -14796,16 +14796,6 @@ index 6ad11edc..1bad788f 100644
 +    keyword: Dimension,
 +    axis: crate::geometry::AbsoluteAxis,
 +    known_dimensions: Size<Option<f32>>,
-+    parent_size: Size<Option<f32>>,
-+) -> Option<f32> {
-+    keyword_size(tree, node, keyword, crate::geometry::AbsoluteAxis::Horizontal, parent_size)
-+}
-+
-+pub(in crate::compute::grid) fn keyword_size(
-+    tree: &mut impl LayoutPartialTree,
-+    node: NodeId,
-+    keyword: Dimension,
-+    axis: crate::geometry::AbsoluteAxis,
 +    parent_size: Size<Option<f32>>,
 +) -> Option<f32> {
 +    let available = if keyword.0.is_max_content() {
@@ -14828,6 +14818,17 @@ index 6ad11edc..1bad788f 100644
 +        axis,
 +        Line::FALSE,
 +    ))
++}
++
++#[allow(dead_code)]
++pub(in crate::compute::grid) fn keyword_size(
++    tree: &mut impl LayoutPartialTree,
++    node: NodeId,
++    keyword: Dimension,
++    axis: crate::geometry::AbsoluteAxis,
++    parent_size: Size<Option<f32>>,
++) -> Option<f32> {
++    keyword_content_size(tree, node, keyword, axis, Size::NONE, parent_size)
 +}
 +
 +/// pyro: the width a `min-width` of `min-content` or `max-content` gives grid item `node` (its

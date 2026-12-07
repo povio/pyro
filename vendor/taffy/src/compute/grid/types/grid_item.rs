@@ -1161,16 +1161,6 @@ fn keyword_content_size(
     known_dimensions: Size<Option<f32>>,
     parent_size: Size<Option<f32>>,
 ) -> Option<f32> {
-    keyword_size(tree, node, keyword, crate::geometry::AbsoluteAxis::Horizontal, parent_size)
-}
-
-pub(in crate::compute::grid) fn keyword_size(
-    tree: &mut impl LayoutPartialTree,
-    node: NodeId,
-    keyword: Dimension,
-    axis: crate::geometry::AbsoluteAxis,
-    parent_size: Size<Option<f32>>,
-) -> Option<f32> {
     let available = if keyword.0.is_max_content() {
         AvailableSpace::MaxContent
     } else if keyword.0.is_min_content() {
@@ -1191,6 +1181,17 @@ pub(in crate::compute::grid) fn keyword_size(
         axis,
         Line::FALSE,
     ))
+}
+
+#[allow(dead_code)]
+pub(in crate::compute::grid) fn keyword_size(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    keyword: Dimension,
+    axis: crate::geometry::AbsoluteAxis,
+    parent_size: Size<Option<f32>>,
+) -> Option<f32> {
+    keyword_content_size(tree, node, keyword, axis, Size::NONE, parent_size)
 }
 
 /// pyro: the width a `min-width` of `min-content` or `max-content` gives grid item `node` (its

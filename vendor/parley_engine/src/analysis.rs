@@ -834,13 +834,6 @@ pub(crate) fn analyze_text(
         while break_all_iter.peek().is_some_and(|range| range.end <= byte_pos) {
             _ = break_all_iter.next();
         }
-        while lb_config_iter.peek().is_some_and(|(range, _)| range.end <= byte_pos) {
-            _ = lb_config_iter.next();
-        }
-        let lb_config = lb_config_iter
-            .peek()
-            .filter(|(range, _)| range.contains(&byte_pos))
-            .map(|(_, config)| config);
         let is_break_all = break_all_iter.peek().is_some_and(|range| range.contains(&byte_pos));
         let is_break_anywhere = break_anywhere_iter
             .peek()
@@ -888,7 +881,7 @@ pub(crate) fn analyze_text(
                         false => is_icu_line,
                     }
                 };
-                let loose_inseparable = lb_config.is_some_and(|c| c.line_break == LineBreak::Loose)
+                let loose_inseparable = lb_config.line_break == LineBreak::Loose
                     && matches!(ch, '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{22EF}' | '\u{FE19}')
                     && prev_char.is_some_and(|p| {
                         !matches!(
@@ -917,11 +910,10 @@ pub(crate) fn analyze_text(
                                 | '〚'
                         )
                     });
-                let cjk_suppress_pr = lb_config.is_some_and(|c| {
-                    matches!(c.line_break, LineBreak::Normal | LineBreak::Strict)
-                        && c.word_break != WordBreak::BreakAll
-                        && is_ja_zh_language(c)
-                }) && matches!(
+                let cjk_suppress_pr = (matches!(lb_config.line_break, LineBreak::Normal | LineBreak::Strict)
+                    && lb_config.word_break != WordBreak::BreakAll
+                    && (is_ja_zh_language(lb_config) || SegmenterKey::is_ja_zh(lb_config)))
+                    && matches!(
                     ch,
                     '\u{00A4}'
                         | '\u{00B1}'
