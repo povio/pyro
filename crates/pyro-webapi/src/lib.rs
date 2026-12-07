@@ -86,6 +86,7 @@ mod media_devices;
 mod media_stream;
 mod media_recorder;
 mod rtc;
+mod sframe;
 mod webxr;
 mod media_session;
 mod remote_playback;

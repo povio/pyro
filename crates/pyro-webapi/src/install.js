@@ -737,12 +737,12 @@
     const ABP = ArrayBuffer.prototype, DVP = DataView.prototype;
     const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject, DOMException_ = DOMException;
     const wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has, WeakMap_ = WeakMap;
-    const Map_ = Map, Number_ = Number, DataView_ = DataView;
+    const Map_ = Map, Number_ = Number, DataView_ = DataView, BigInt_ = BigInt;
     return freeze({
       __proto__: null,
       apply, construct: reflectConstruct,
       Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, EvalError, String: String_,
-      Number: Number_, DataView: DataView_, Map: Map_, isFinite: isFinite_, setPrototypeOf,
+      Number: Number_, BigInt: BigInt_, DataView: DataView_, Map: Map_, isFinite: isFinite_, setPrototypeOf,
       EventTarget: typeof EventTarget === 'function' ? EventTarget : undefined,
       domException: (name, message) => new DOMException_(message, name),
       defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames: Object.getOwnPropertyNames, keys: Object.keys, freeze,
@@ -754,7 +754,7 @@
       viewBuffer: getter(TAP, 'buffer'), viewOffset: getter(TAP, 'byteOffset'), viewLength: getter(TAP, 'byteLength'),
       typedTag: getter(TAP, toStringTag),
       dvBuffer: getter(DVP, 'buffer'), dvOffset: getter(DVP, 'byteOffset'), dvLength: getter(DVP, 'byteLength'),
-      u8Slice: U8P.slice,
+      u8Slice: U8P.slice, u8Set: U8P.set,
       jsonParse: JSON.parse, jsonStringify: JSON.stringify,
       promiseResolve: (value) => apply(promiseResolve, Promise_, [value]),
       promiseReject: (value) => apply(promiseReject, Promise_, [value]),
