@@ -1194,15 +1194,158 @@ impl JsClass for Screen {
     }
 }
 
-/// The screen's orientation: an emulated one wins (upstream
-/// Screen.zig:105-120); otherwise the screen never rotates and follows its
-/// dimensions. (type, angle)
+/// The screen's orientation: an active `screen.orientation.lock()` on the
+/// top-level traversable wins; next an emulated viewport orientation;
+/// otherwise the screen's natural dimensions.
 pub fn screen_orientation(p: &PageDom) -> (String, f64) {
-    match p.viewport().orientation {
-        Some(o) => (o.kind.as_str().to_owned(), f64::from(o.angle)),
-        None => {
-            let (w, h) = screen(p);
-            ((if w >= h { "landscape-primary" } else { "portrait-primary" }).to_owned(), 0.0)
+    if let Some(top_id) = orientation_top_id(p) {
+        let ctx = orientation_ctx(&p.context_services());
+        if let Some(locked) = ctx.top(top_id).borrow().locked.clone() {
+            return locked;
+        }
+    }
+    natural_orientation(p)
+}
+
+fn natural_orientation(p: &PageDom) -> (String, f64) {
+    if let Some(o) = p.viewport().orientation {
+        return (o.kind.as_str().to_owned(), f64::from(o.angle));
+    }
+    let (w, h) = screen(p);
+    ((if w >= h { "landscape-primary" } else { "portrait-primary" }).to_owned(), 0.0)
+}
+
+fn orientation_top_id(p: &PageDom) -> Option<u64> {
+    match p.container() {
+        crate::page::FrameContainer::Top => Some(p.id()),
+        crate::page::FrameContainer::Detached => None,
+        crate::page::FrameContainer::Frame(mut cur, _) => {
+            for _ in 0..64 {
+                match cur.container() {
+                    crate::page::FrameContainer::Frame(parent, _) => cur = parent,
+                    crate::page::FrameContainer::Detached => return None,
+                    crate::page::FrameContainer::Top => return Some(cur.id()),
+                }
+            }
+            None
+        }
+    }
+}
+
+fn orientation_top(p: &Rc<PageDom>) -> Option<Rc<PageDom>> {
+    let mut cur = p.clone();
+    for _ in 0..64 {
+        match cur.container() {
+            crate::page::FrameContainer::Frame(parent, _) => cur = parent,
+            crate::page::FrameContainer::Detached => return None,
+            crate::page::FrameContainer::Top => return Some(cur),
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct OrientationContext {
+    tops: std::cell::RefCell<rustc_hash::FxHashMap<u64, Rc<std::cell::RefCell<OrientationTopState>>>>,
+}
+
+#[derive(Default)]
+struct OrientationTopState {
+    locked: Option<(String, f64)>,
+    pending: Option<PendingOrientationLock>,
+    next_gen: u64,
+    pages: Vec<std::rc::Weak<PageDom>>,
+}
+
+struct PendingOrientationLock {
+    gen: u64,
+    page: std::rc::Weak<PageDom>,
+    realm: pyro_js::WeakRealm,
+    deferred: pyro_js::Deferred,
+}
+
+impl OrientationContext {
+    fn top(&self, top_id: u64) -> Rc<std::cell::RefCell<OrientationTopState>> {
+        self.tops.borrow_mut().entry(top_id).or_default().clone()
+    }
+}
+
+fn orientation_ctx(services: &crate::navigator_extras::ContextServices) -> Rc<OrientationContext> {
+    services.ext::<OrientationContext>()
+}
+
+fn reject_orientation_deferred(
+    realm: &pyro_js::WeakRealm,
+    deferred: &pyro_js::Deferred,
+    name: &'static str,
+    message: &'static str,
+) {
+    let Some(realm) = realm.upgrade() else { return };
+    let Ok(s) = realm.scope() else { return };
+    let err = JsError::dom(name, message).to_value(&s);
+    let _ = deferred.reject(&s, err);
+}
+
+fn orientation_lock_sandboxed(page: &PageDom) -> bool {
+    let mut cur_container = page.container();
+    for _ in 0..64 {
+        let crate::page::FrameContainer::Frame(parent, frame_el) = cur_container else {
+            return false;
+        };
+        if let Ok(Some(sandbox)) = parent.dom.borrow().get_attribute(frame_el, "sandbox") {
+            if !sandbox
+                .split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("allow-orientation-lock"))
+            {
+                return true;
+            }
+        }
+        cur_container = parent.container();
+    }
+    false
+}
+
+fn resolve_locked_orientation(top: &PageDom, lock: &str) -> (String, f64) {
+    let nat = natural_orientation(top).0;
+    let natural_landscape = nat == "landscape-primary";
+    match lock {
+        "portrait" | "portrait-primary" => (
+            "portrait-primary".to_owned(),
+            if natural_landscape { 90.0 } else { 0.0 },
+        ),
+        "portrait-secondary" => (
+            "portrait-secondary".to_owned(),
+            if natural_landscape { 270.0 } else { 180.0 },
+        ),
+        "landscape" | "landscape-primary" => (
+            "landscape-primary".to_owned(),
+            if natural_landscape { 0.0 } else { 90.0 },
+        ),
+        "landscape-secondary" => (
+            "landscape-secondary".to_owned(),
+            if natural_landscape { 180.0 } else { 270.0 },
+        ),
+        "natural" => natural_orientation(top),
+        _ => screen_orientation(top),
+    }
+}
+
+fn dispatch_orientation_change(state: &Rc<std::cell::RefCell<OrientationTopState>>) {
+    let pages: Vec<Rc<PageDom>> = {
+        let mut st = state.borrow_mut();
+        st.pages.retain(|w| w.strong_count() > 0);
+        st.pages.iter().filter_map(|w| w.upgrade()).filter(|p| p.is_fully_active()).collect()
+    };
+    for p in pages {
+        for target in p.viewport_targets(ViewportTarget::Orientation) {
+            let event = crate::event::EventCore::trusted(
+                &p,
+                crate::event::EventInterface::Event,
+                "change",
+                false,
+                false,
+            );
+            crate::target::fire(&p, target, &event);
         }
     }
 }
@@ -1226,6 +1369,16 @@ impl ViewportTargetData {
     fn new(page: &Rc<PageDom>, kind: ViewportTarget) -> ViewportTargetData {
         let target = EventTargetData::new(page);
         page.viewport_targets.borrow_mut().push((kind, target.key));
+        if kind == ViewportTarget::Orientation {
+            if let Some(top) = orientation_top(page) {
+                let ctx = orientation_ctx(&page.context_services());
+                let top_state = ctx.top(top.id());
+                let mut st = top_state.borrow_mut();
+                if !st.pages.iter().any(|w| w.as_ptr() == Rc::as_ptr(page)) {
+                    st.pages.push(Rc::downgrade(page));
+                }
+            }
+        }
         ViewportTargetData { target, kind }
     }
     fn page(&self) -> &Rc<PageDom> {
@@ -1238,6 +1391,28 @@ impl Drop for ViewportTargetData {
         let key = self.target.key;
         if let Ok(mut targets) = self.target.page.viewport_targets.try_borrow_mut() {
             targets.retain(|&(k, t)| !(k == self.kind && t == key));
+        }
+        if self.kind == ViewportTarget::Orientation {
+            if let Some(top) = orientation_top(&self.target.page) {
+                let ctx = orientation_ctx(&self.target.page.context_services());
+                let top_state = ctx.top(top.id());
+                let pending = {
+                    let mut st = top_state.borrow_mut();
+                    let matches = st
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.page.as_ptr() == Rc::as_ptr(&self.target.page));
+                    if matches { st.pending.take() } else { None }
+                };
+                if let Some(p) = pending {
+                    reject_orientation_deferred(
+                        &p.realm,
+                        &p.deferred,
+                        "AbortError",
+                        "Screen orientation lock was aborted because its document was unloaded.",
+                    );
+                }
+            }
         }
     }
 }
@@ -1268,11 +1443,8 @@ pub(crate) fn viewport_target_object<'s>(
 }
 
 /// `screen.orientation` (ScreenOrientation): an EventTarget whose `change`
-/// fires when its `type` or `angle` changes (an emulated orientation, or the
-/// screen size, which follows the viewport unless emulated; headless
-/// Chromium's screen does not follow viewport resizes). `type` and `angle`
-/// are live; `lock()` resolves without rotating and `unlock()` is a no-op,
-/// as in headless Chromium.
+/// fires when its `type` or `angle` changes (an emulated orientation, a
+/// `lock()`/`unlock()` transition, or the screen size unless overridden).
 pub struct ScreenOrientation;
 impl JsClass for ScreenOrientation {
     const NAME: &'static str = "ScreenOrientation";
@@ -1282,10 +1454,7 @@ impl JsClass for ScreenOrientation {
         def.upcast(|d: &ViewportTargetData| &d.target);
         def.getter("type", |s, d| Ok(s.string(&screen_orientation(d.page()).0)));
         def.getter("angle", |s, d| Ok(s.number(screen_orientation(d.page()).1)));
-        // Headless Chromium resolves lock() without rotating. `lock(OrientationLockType orientation)` is a
-        // promise operation (a bad receiver or argument rejects with a TypeError instead of throwing): the
-        // argument is required and must be one of the enum's values.
-        def.promise_method("lock", 1, |s, _d, a| {
+        def.promise_method("lock", 1, |s, d, a| {
             if a.len() == 0 {
                 return Err(JsError::Type("Failed to execute 'lock' on 'ScreenOrientation': 1 argument required, but only 0 present.".into()));
             }
@@ -1296,11 +1465,126 @@ impl JsClass for ScreenOrientation {
             ) {
                 return Err(JsError::Type(format!("Failed to execute 'lock' on 'ScreenOrientation': The provided value '{orientation}' is not a valid enum value of type OrientationLockType.").into()));
             }
+            let page = d.page();
+            if !page.is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
+            }
+            if page.is_hidden() {
+                return Err(JsError::dom("SecurityError", "Cannot lock orientation of a hidden document."));
+            }
+            if orientation_lock_sandboxed(page) {
+                return Err(JsError::dom("SecurityError", "The document is sandboxed and lacks the 'allow-orientation-lock' flag."));
+            }
+            let Some(top) = orientation_top(page) else {
+                return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
+            };
+            let ctx = orientation_ctx(&page.context_services());
+            let top_state = ctx.top(top.id());
+            let prev = {
+                let mut st = top_state.borrow_mut();
+                st.pending.take()
+            };
+            if let Some(p) = prev {
+                reject_orientation_deferred(
+                    &p.realm,
+                    &p.deferred,
+                    "AbortError",
+                    "A new orientation lock request replaced this request.",
+                );
+            }
             let deferred = s.deferred()?;
-            deferred.resolve(s, s.undefined())?;
-            Ok(deferred.promise.get(s))
+            let promise = deferred.promise.get(s);
+            let gen = {
+                let mut st = top_state.borrow_mut();
+                st.next_gen += 1;
+                let g = st.next_gen;
+                st.pending = Some(PendingOrientationLock {
+                    gen: g,
+                    page: Rc::downgrade(page),
+                    realm: s.realm().downgrade(),
+                    deferred,
+                });
+                g
+            };
+            let page_weak = Rc::downgrade(page);
+            let top_weak = Rc::downgrade(&top);
+            let top_state_weak = Rc::downgrade(&top_state);
+            top.post_task(Box::new(move || {
+                let Some(top_state) = top_state_weak.upgrade() else { return };
+                let pending = {
+                    let mut st = top_state.borrow_mut();
+                    if st.pending.as_ref().is_none_or(|p| p.gen != gen) {
+                        return;
+                    }
+                    st.pending.take()
+                };
+                let Some(pending) = pending else { return };
+                let Some(page) = page_weak.upgrade() else {
+                    reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document was unloaded.");
+                    return;
+                };
+                if !page.is_fully_active() {
+                    reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document is no longer active.");
+                    return;
+                }
+                if page.is_hidden() {
+                    reject_orientation_deferred(&pending.realm, &pending.deferred, "SecurityError", "Document became hidden.");
+                    return;
+                }
+                let Some(top) = top_weak.upgrade() else { return };
+                let old = screen_orientation(&top);
+                let next = resolve_locked_orientation(&top, &orientation);
+                top_state.borrow_mut().locked = Some(next.clone());
+                if next != old {
+                    dispatch_orientation_change(&top_state);
+                }
+                if let Some(realm) = pending.realm.upgrade() {
+                    if let Ok(s) = realm.scope() {
+                        let _ = pending.deferred.resolve(&s, s.undefined());
+                    }
+                }
+            }));
+            Ok(promise)
         });
-        def.method("unlock", 0, |s, _d, _a| Ok(s.undefined()));
+        def.method("unlock", 0, |s, d, _a| {
+            let page = d.page();
+            if !page.is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
+            }
+            if page.is_hidden() {
+                return Err(JsError::dom("SecurityError", "Cannot unlock orientation of a hidden document."));
+            }
+            if orientation_lock_sandboxed(page) {
+                return Err(JsError::dom("SecurityError", "The document is sandboxed and lacks the 'allow-orientation-lock' flag."));
+            }
+            if let Some(top) = orientation_top(page) {
+                let ctx = orientation_ctx(&page.context_services());
+                let top_state = ctx.top(top.id());
+                let old = screen_orientation(&top);
+                let prev = {
+                    let mut st = top_state.borrow_mut();
+                    st.locked = None;
+                    st.pending.take()
+                };
+                if let Some(p) = prev {
+                    reject_orientation_deferred(
+                        &p.realm,
+                        &p.deferred,
+                        "AbortError",
+                        "Screen orientation was unlocked.",
+                    );
+                }
+                if screen_orientation(&top) != old {
+                    let top_state_weak = Rc::downgrade(&top_state);
+                    top.post_task(Box::new(move || {
+                        if let Some(st) = top_state_weak.upgrade() {
+                            dispatch_orientation_change(&st);
+                        }
+                    }));
+                }
+            }
+            Ok(s.undefined())
+        });
         def.accessor(
             "onchange",
             |s, d| crate::target::event_handler(s, &d.target, "change"),

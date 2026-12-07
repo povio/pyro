@@ -77,8 +77,8 @@
     for (const cap of list) {
       const type = cap.contentType;
       const kinds = native.kinds(type);
-      // An audio entry names audio codecs alone; a video entry carries a video codec.
-      if (kind === 'audio' ? kinds !== 1 : !(kinds & 2)) continue;
+      // An audio entry names audio codecs alone; a video entry names video codecs alone.
+      if (kinds !== (kind === 'audio' ? 1 : 2)) continue;
       if (cap.robustness !== '') continue;
       if (cap.encryptionScheme !== null && !SCHEMES.includes(cap.encryptionScheme)) continue;
       out.push({ contentType: type, encryptionScheme: cap.encryptionScheme, robustness: '' });

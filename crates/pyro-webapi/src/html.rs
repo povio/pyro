@@ -1706,6 +1706,34 @@ fn reflect_aria_elements(def: &mut ClassDef<Element>) {
     aria_elements!("ariaFlowToElements", "aria-flowto");
     aria_elements!("ariaLabelledByElements", "aria-labelledby");
     aria_elements!("ariaOwnsElements", "aria-owns");
+    def.method("ariaNotify", 1, |s, _, a| aria_notify(s, a, "Element"));
+}
+
+/// Shared `ARIANotifyMixin.ariaNotify(announcement, options)` validation for `Document` and `Element`.
+pub(crate) fn aria_notify<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>, where_name: &str) -> JsResult<Value<'s>> {
+    a.require(1, &format!("{where_name}.ariaNotify"))?;
+    let _announcement = dom_string(a.get(0))?;
+    if let Some(opts) = a.opt(1) {
+        if !opts.is_undefined() && !opts.is_null() {
+            let obj = opts.as_object().ok_or_else(|| {
+                JsError::Type(
+                    format!("Failed to execute 'ariaNotify' on '{where_name}': The provided value is not of type 'AriaNotificationOptions'.")
+                        .into(),
+                )
+            })?;
+            let p = obj.get_atom("priority")?;
+            if !p.is_undefined() {
+                let s_val = dom_string(p)?;
+                if s_val != "normal" && s_val != "high" {
+                    return Err(JsError::Type(
+                        format!("Failed to execute 'ariaNotify' on '{where_name}': The provided value '{s_val}' is not a valid enum value of type AriaNotifyPriority.")
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(s.undefined())
 }
 
 /// `FrozenArray<Element>?` getter: null without the attribute (or explicit IDL elements);
