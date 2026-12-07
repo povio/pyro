@@ -230,7 +230,6 @@ where
         |s, w| navigator(s, w.page()),
         |s, w, value| replace_window_attribute(s, w.page(), "clientInformation", value),
     );
-    def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
     // `[LegacyWindowAlias=HTMLDocument]` on Document.
     def.global_value_accessor(
         "HTMLDocument",
@@ -299,6 +298,9 @@ where
         "GamepadEvent",
         "GamepadHapticActuator",
         "GamepadPose",
+        "HIDDevice",
+        "HIDConnectionEvent",
+        "HIDInputReportEvent",
         "MIDIAccess",
         "MIDIMessageEvent",
         "MIDIInputMap",
@@ -307,7 +309,6 @@ where
         "MIDIInput",
         "MIDIOutput",
         "MIDIConnectionEvent",
-        "AudioSession",
         "FileSystem",
         "FileSystemEntry",
         "FileSystemFileEntry",
@@ -1032,6 +1033,7 @@ impl JsClass for Navigator {
         def.getter("wakeLock", |s, p| crate::wake_lock::wake_lock(s, p));
         def.getter("login", |s, p| crate::fedcm::login(s, p));
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
+        def.getter("audioSession", |s, p| crate::audio_session::audio_session(s, p));
         def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
         def.getter("usb", |s, p| crate::usb::usb(s, p));
         def.getter("bluetooth", |s, p| crate::bluetooth::bluetooth(s, p));
@@ -1091,6 +1093,8 @@ impl JsClass for Navigator {
             resolve.call(Some(promise), &[arr])
         });
         def.promise_method("install", 0, |s, p, a| navigator_install(s, p, &a));
+        def.method("canShare", 0, |s, p, a| crate::web_share::can_share(s, p, &a));
+        def.promise_method("share", 0, |s, p, a| crate::web_share::share(s, p, &a));
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
@@ -1123,9 +1127,6 @@ impl JsClass for Navigator {
             }
             Ok(s.boolean(p.has_sticky_activation()))
         });
-        def.getter("audioSession", |s, p| crate::navigator_extras::member(s, p, "audioSession"));
-        def.method("canShare", 0, |s, p, a| call_extras_method(s, p, "canShare", a));
-        def.promise_method("share", 0, |s, p, a| call_extras_method(s, p, "share", a));
         def.method("getAutoplayPolicy", 1, |s, p, a| {
             if a.len() == 0 {
                 return Err(JsError::Type(
@@ -2077,6 +2078,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
     engine.register::<DevicePosture>();
+    engine.register::<crate::audio_session::AudioSession>();
 }
 
 /// `window.open(url, target, features)`. A new browsing context opens as a

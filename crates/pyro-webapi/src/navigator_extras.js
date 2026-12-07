@@ -699,9 +699,8 @@
   const notificationObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
   const apply = Reflect.apply, iteratorKey = Symbol.iterator;
   // WebIDL sequence conversion propagates a member conversion error directly.
-  // A non-persistent notification needs only the resulting list's emptiness.
-  const parseActions = value => {
-    if (value === undefined) return freeze([]);
+  const readActions = value => {
+    if (value === undefined) return [];
     if (!notificationObject(value)) throw notificationError('NotificationOptions.actions must be a sequence.');
     const iterator = apply(value[iteratorKey], value, []);
     if (!notificationObject(iterator)) throw notificationError('Invalid notification action iterator.');
@@ -710,19 +709,33 @@
     for (;;) {
       const step = apply(next, iterator, []);
       if (!notificationObject(step)) throw notificationError('Invalid notification action iterator result.');
-      if (step.done) return freeze(out);
+      if (step.done) return out;
       const item = step.value;
       if (!notificationObject(item)) throw notificationError('Invalid notification action.');
       const action = optionalString(item.action);
       if (action === undefined) throw notificationError('NotificationAction.action is required.');
-      const icon = optionalString(item.icon);
-      const nav = optionalString(item.navigate);
+      const icon = urlMember(optionalString(item.icon));
+      const navigate = urlMember(optionalString(item.navigate));
       const title = optionalString(item.title);
       if (title === undefined) throw notificationError('NotificationAction.title is required.');
-      const rec = { action, title };
-      if (icon !== undefined) rec.icon = urlMember(icon);
-      if (nav !== undefined) rec.navigate = urlMember(nav);
-      out.push(freeze(rec));
+      if (out.length < 2) {
+        const entry = { action, title };
+        if (icon !== '') entry.icon = icon;
+        if (navigate !== '') entry.navigate = navigate;
+        out.push(freeze(entry));
+      }
+    }
+  };
+  const validLang = (lang) => {
+    if (lang === '') return '';
+    // Check BCP-47 well-formedness & validity; reject unregistered singletons like -1- or -a-.
+    const beforePriv = lang.split(/-(?:x|X)(?:-|$)/)[0];
+    if (/(?:^|-)(?![tuTU](?:-|$))[0-9a-zA-Z](?:-|$)/.test(beforePriv)) return '';
+    try {
+      Intl.getCanonicalLocales(lang);
+      return lang;
+    } catch (_) {
+      return '';
     }
   };
   const isValidBcp47 = (tag) => {
@@ -784,23 +797,27 @@
         throw notificationError("The provided value is not of type 'NotificationOptions'.");
       }
       // WebIDL converts dictionary members in lexicographic order before
-      // the constructor steps.
-      const actions = parseActions(options.actions);
+      // the constructor steps, including the service-worker restriction.
+      const actions = readActions(options.actions);
       const badge = optionalString(options.badge), body = stringMember(options.body), data = options.data;
       const rawDir = options.dir, dir = rawDir === undefined ? 'auto' : `${rawDir}`;
       if (!DIRECTIONS.includes(dir)) {
         throw notificationError(`Failed to read the 'dir' property from 'NotificationOptions': The provided value '${dir}' is not a valid enum value of type NotificationDirection.`);
       }
-      const icon = optionalString(options.icon), image = optionalString(options.image);
-      const rawLang = stringMember(options.lang);
-      const lang = isValidBcp47(rawLang) ? rawLang : '';
+      const icon = optionalString(options.icon), image = optionalString(options.image), lang = validLang(stringMember(options.lang));
       const navigate = optionalString(options.navigate);
       const renotify = !!options.renotify, requireInteraction = !!options.requireInteraction;
       const rawSilent = options.silent, silent = rawSilent == null ? null : !!rawSilent;
       const tagName = stringMember(options.tag), rawTimestamp = options.timestamp;
       const timestamp = rawTimestamp === undefined ? undefined : +rawTimestamp;
+      const rawVibrate = options.vibrate;
+      const vibrate = rawVibrate === undefined ? [] :
+        (rawVibrate !== null && typeof rawVibrate === 'object' ? Array.from(rawVibrate, Number) : [Number(rawVibrate)]);
       if (native.serviceWorker) {
         throw notificationError("Use ServiceWorkerRegistration.showNotification() in a service worker.");
+      }
+      if (silent === true && vibrate.length > 0) {
+        throw notificationError('Silent notifications must not specify vibration patterns.');
       }
       if (renotify && tagName === '') {
         throw notificationError('Notifications which set the renotify flag must specify a non-empty tag.');
@@ -812,7 +829,7 @@
         title, dir, lang, body, navigate: urlMember(navigate), tag: tagName,
         image: urlMember(image), icon: urlMember(icon), badge: urlMember(badge),
         timestamp: timestamp === undefined ? DateC.now() : timestamp,
-        renotify, silent, requireInteraction, actions,
+        renotify, silent, requireInteraction, actions: freeze(actions),
         data: data === undefined ? null : native.cloneNotificationData(data),
         handlers: { click: null, show: null, error: null, close: null },
         shown: false, closed: false, granted,
@@ -853,7 +870,7 @@
     }
     close() {
       const d = notificationData.get(this);
-      if (d === undefined) throw illegalOp('close', 'Notification');
+      if (d === undefined) throw new TypeErrorC("Failed to execute 'close' on 'Notification': Illegal invocation");
       if (d.closed) return;
       d.closed = true;
       if (d.tag !== '' && notificationsByTag.get(d.tag) === this) {
@@ -879,16 +896,16 @@
     defineProperty(Notification.prototype, key, desc);
   }
   for (const type of ['click', 'show', 'error', 'close']) {
-    const attr = 'on' + type;
+    const prop = 'on' + type;
     const desc = O.getOwnPropertyDescriptor({
-      get [attr]() {
+      get [prop]() {
         const d = notificationData.get(this);
-        if (d === undefined) throw illegalOp(attr, 'Notification');
-        return d.handlers[type] ?? null;
+        if (d === undefined) throw new TypeErrorC(`Failed to read the '${prop}' property from 'Notification': Illegal invocation`);
+        return d.handlers[type];
       },
-      set [attr](v) {
+      set [prop](v) {
         const d = notificationData.get(this);
-        if (d === undefined) throw illegalOp(attr, 'Notification');
+        if (d === undefined) throw new TypeErrorC(`Failed to set the '${prop}' property from 'Notification': Illegal invocation`);
         const had = d.handlers[type] !== null;
         d.handlers[type] = typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null;
         if (!had && d.handlers[type] !== null && !d['installed_' + type]) {
@@ -899,15 +916,19 @@
           });
         }
       },
-    }, attr);
+    }, prop);
     desc.enumerable = true;
-    defineProperty(Notification.prototype, attr, desc);
+    defineProperty(Notification.prototype, prop, desc);
   }
-  for (const k of ['actions', 'close']) {
-    defineProperty(Notification.prototype, k, { enumerable: true });
+  for (const k of O.getOwnPropertyNames(Notification.prototype)) {
+    if (k === 'constructor') continue;
+    const d = O.getOwnPropertyDescriptor(Notification.prototype, k);
+    d.enumerable = true;
+    defineProperty(Notification.prototype, k, d);
   }
   for (const k of ['permission', 'maxActions', 'requestPermission']) {
-    defineProperty(Notification, k, { enumerable: true });
+    const d = O.getOwnPropertyDescriptor(Notification, k);
+    if (d) { d.enumerable = true; defineProperty(Notification, k, d); }
   }
   if (native.worker) delete Notification.requestPermission;
   tag(Notification, 'Notification');
@@ -2606,6 +2627,135 @@
   tag(Serial, 'Serial');
 
   // WebHID API (https://wicg.github.io/webhid/)
+  const hidDeviceData = new WeakMap();
+  class HIDDevice extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('HIDDevice');
+      super();
+      ownTag(this, 'HIDDevice');
+      hidDeviceData.set(this, {
+        opened: false,
+        vendorId: 0,
+        productId: 0,
+        productName: '',
+        collections: freeze([]),
+      });
+    }
+    get opened() {
+      const st = hidDeviceData.get(this);
+      if (!st) throw illegalOp('opened', 'HIDDevice');
+      return st.opened;
+    }
+    get vendorId() {
+      const st = hidDeviceData.get(this);
+      if (!st) throw illegalOp('vendorId', 'HIDDevice');
+      return st.vendorId;
+    }
+    get productId() {
+      const st = hidDeviceData.get(this);
+      if (!st) throw illegalOp('productId', 'HIDDevice');
+      return st.productId;
+    }
+    get productName() {
+      const st = hidDeviceData.get(this);
+      if (!st) throw illegalOp('productName', 'HIDDevice');
+      return st.productName;
+    }
+    get collections() {
+      const st = hidDeviceData.get(this);
+      if (!st) throw illegalOp('collections', 'HIDDevice');
+      return st.collections;
+    }
+    open() {
+      if (!hidDeviceData.has(this)) return rejected(illegalOp('open', 'HIDDevice'));
+      return rejected(new DOMExceptionC('No device.', 'NotSupportedError'));
+    }
+    close() {
+      if (!hidDeviceData.has(this)) return rejected(illegalOp('close', 'HIDDevice'));
+      return resolved(undefined);
+    }
+    forget() {
+      if (!hidDeviceData.has(this)) return rejected(illegalOp('forget', 'HIDDevice'));
+      return resolved(undefined);
+    }
+    sendReport(reportId, data) {
+      if (!hidDeviceData.has(this)) return rejected(illegalOp('sendReport', 'HIDDevice'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'sendReport' on 'HIDDevice': 2 arguments required."));
+      return rejected(new DOMExceptionC('Device not open.', 'InvalidStateError'));
+    }
+    sendFeatureReport(reportId, data) {
+      if (!hidDeviceData.has(this)) return rejected(illegalOp('sendFeatureReport', 'HIDDevice'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'sendFeatureReport' on 'HIDDevice': 2 arguments required."));
+      return rejected(new DOMExceptionC('Device not open.', 'InvalidStateError'));
+    }
+    receiveFeatureReport(reportId) {
+      if (!hidDeviceData.has(this)) return rejected(illegalOp('receiveFeatureReport', 'HIDDevice'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'receiveFeatureReport' on 'HIDDevice': 1 argument required."));
+      return rejected(new DOMExceptionC('Device not open.', 'InvalidStateError'));
+    }
+  }
+  speechHandler(HIDDevice.prototype, 'inputreport', hidDeviceData, 'HIDDevice');
+  enumerate(HIDDevice);
+  tag(HIDDevice, 'HIDDevice');
+
+  const hidConnData = new WeakMap();
+  class HIDConnectionEvent extends EventC {
+    constructor(type, eventInitDict) {
+      if (arguments.length < 2) throw new TypeErrorC("Failed to construct 'HIDConnectionEvent': 2 arguments required.");
+      if (eventInitDict === null || typeof eventInitDict !== 'object') {
+        throw new TypeErrorC("Failed to construct 'HIDConnectionEvent': parameter 2 ('eventInitDict') is not an object.");
+      }
+      if (!hidDeviceData.has(eventInitDict.device)) {
+        throw new TypeErrorC("Failed to construct 'HIDConnectionEvent': Failed to read the 'device' property from 'HIDConnectionEventInit': Failed to convert value to 'HIDDevice'.");
+      }
+      super(type, eventInitDict);
+      hidConnData.set(this, eventInitDict.device);
+    }
+    get device() {
+      const dev = hidConnData.get(this);
+      if (!dev) throw illegalOp('device', 'HIDConnectionEvent');
+      return dev;
+    }
+  }
+  enumerateProto(HIDConnectionEvent);
+  tag(HIDConnectionEvent, 'HIDConnectionEvent');
+
+  const hidInputData = new WeakMap();
+  class HIDInputReportEvent extends EventC {
+    constructor(type, eventInitDict) {
+      if (arguments.length < 2) throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': 2 arguments required.");
+      if (eventInitDict === null || typeof eventInitDict !== 'object') {
+        throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': parameter 2 ('eventInitDict') is not an object.");
+      }
+      if (!hidDeviceData.has(eventInitDict.device)) {
+        throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': Failed to read the 'device' property from 'HIDInputReportEventInit': Failed to convert value to 'HIDDevice'.");
+      }
+      if (!(eventInitDict.data instanceof DataView)) {
+        throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': Failed to read the 'data' property from 'HIDInputReportEventInit': Failed to convert value to 'DataView'.");
+      }
+      super(type, eventInitDict);
+      const reportId = (Number(eventInitDict.reportId) & 0xff) >>> 0;
+      hidInputData.set(this, { device: eventInitDict.device, reportId, data: eventInitDict.data });
+    }
+    get device() {
+      const st = hidInputData.get(this);
+      if (!st) throw illegalOp('device', 'HIDInputReportEvent');
+      return st.device;
+    }
+    get reportId() {
+      const st = hidInputData.get(this);
+      if (!st) throw illegalOp('reportId', 'HIDInputReportEvent');
+      return st.reportId;
+    }
+    get data() {
+      const st = hidInputData.get(this);
+      if (!st) throw illegalOp('data', 'HIDInputReportEvent');
+      return st.data;
+    }
+  }
+  enumerateProto(HIDInputReportEvent);
+  tag(HIDInputReportEvent, 'HIDInputReportEvent');
+
   const hidData = new WeakSet();
   class HID extends EventTargetC {
     constructor(...args) {
@@ -2634,6 +2784,9 @@
   }
   speechHandler(HID.prototype, 'connect', hidData, 'HID');
   speechHandler(HID.prototype, 'disconnect', hidData, 'HID');
+  if (native.worker) {
+    delete HID.prototype.requestDevice;
+  }
   enumerate(HID);
   tag(HID, 'HID');
 
@@ -4262,6 +4415,9 @@
     Serial,
     SerialPort,
     HID,
+    HIDDevice,
+    HIDConnectionEvent,
+    HIDInputReportEvent,
     MIDIAccess,
     MIDIMessageEvent,
     requestMIDIAccess,

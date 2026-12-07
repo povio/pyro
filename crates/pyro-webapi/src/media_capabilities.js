@@ -32,6 +32,9 @@
   // Containers whose type alone names the one codec inside.
   const IMPLIED = new Set(['audio/mpeg', 'audio/mp3', 'audio/x-mp3', 'audio/aac', 'audio/flac', 'audio/wav', 'audio/x-wav', 'audio/wave']);
 
+  const WEBRTC_VIDEO = new Set(['video/vp8', 'video/vp9', 'video/h264', 'video/av1']);
+  const WEBRTC_AUDIO = new Set(['audio/opus', 'audio/pcmu', 'audio/pcma']);
+
   // The MIME type and its codecs of a contentType, or a TypeError. `kind`: 'video' | 'audio'.
   const parseContentType = (value, kind, what, webrtc) => {
     const text = String(value);
@@ -49,7 +52,7 @@
       for (const p of params) {
         const eq = p.indexOf('=');
         const name = (eq < 0 ? p : p.slice(0, eq)).trim();
-        if (eq < 0 || !TOKEN_RE.test(name) || name.toLowerCase() === 'codecs') {
+        if (eq <= 0 || !TOKEN_RE.test(name) || name.toLowerCase() === 'codecs' || p.slice(eq + 1).trim() === '') {
           throw bad(`'${text}' has an invalid WebRTC codec parameter.`);
         }
       }
@@ -111,17 +114,13 @@
       const bitrate = ulong(required(v, 'bitrate', what, 'VideoConfiguration'), 'bitrate', what);
       const framerate = ulong(required(v, 'framerate', what, 'VideoConfiguration'), 'framerate', what);
       if (framerate <= 0) throw new TypeErrorC(`${what}: The provided framerate must be greater than zero.`);
-      if (v.hdrMetadataType !== undefined) {
-        if (webrtc) throw new TypeErrorC(`${what}: hdrMetadataType is not allowed for type webrtc.`);
-        enumOf(v.hdrMetadataType, HDR, 'HdrMetadataType', what);
-      }
-      if (v.colorGamut !== undefined) {
-        if (webrtc) throw new TypeErrorC(`${what}: colorGamut is not allowed for type webrtc.`);
-        enumOf(v.colorGamut, GAMUT, 'ColorGamut', what);
-      }
-      if (v.transferFunction !== undefined) {
-        if (webrtc) throw new TypeErrorC(`${what}: transferFunction is not allowed for type webrtc.`);
-        enumOf(v.transferFunction, TRANSFER, 'TransferFunction', what);
+      if (v.hdrMetadataType !== undefined) enumOf(v.hdrMetadataType, HDR, 'HdrMetadataType', what);
+      if (v.colorGamut !== undefined) enumOf(v.colorGamut, GAMUT, 'ColorGamut', what);
+      if (v.transferFunction !== undefined) enumOf(v.transferFunction, TRANSFER, 'TransferFunction', what);
+      if (webrtc) {
+        for (const k of ['hdrMetadataType', 'colorGamut', 'transferFunction']) {
+          if (v[k] !== undefined) throw new TypeErrorC(`${what}: ${k} is not allowed for type webrtc.`);
+        }
       }
       if (v.scalabilityMode !== undefined) String(v.scalabilityMode);
       out.parsed.video = parseContentType(contentType, 'video', what, webrtc);

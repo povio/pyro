@@ -90,6 +90,8 @@ mod rtc;
 mod sframe;
 mod webxr;
 mod media_session;
+mod audio_session;
+mod web_share;
 mod remote_playback;
 mod font_access;
 mod presentation;

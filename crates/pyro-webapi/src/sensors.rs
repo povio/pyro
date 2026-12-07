@@ -778,6 +778,7 @@ where
         "Magnetometer",
         "UncalibratedMagnetometer",
         "AmbientLightSensor",
+        "ProximitySensor",
         "OrientationSensor",
         "AbsoluteOrientationSensor",
         "RelativeOrientationSensor",

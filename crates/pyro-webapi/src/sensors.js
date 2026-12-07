@@ -307,6 +307,21 @@
     get illuminance() { return xyz(need(this, 'illuminance'), 0); }
   }
 
+  class ProximitySensor extends Sensor {
+    constructor(init = {}) {
+      const s = setup(null, 'proximity', 'proximity', [], init);
+      constructing = true;
+      super();
+      make(this, 'proximity', 'proximity', [], [], s.opts);
+    }
+    get distance() { return xyz(need(this, 'distance'), 0); }
+    get max() { return xyz(need(this, 'max'), 1); }
+    get near() {
+      const st = need(this, 'near');
+      return st.values === null ? null : Boolean(st.values[2]);
+    }
+  }
+
   const matrixOf = (q) => {
     const x = q[0], y = q[1], z = q[2], w = q[3];
     return [
@@ -402,12 +417,13 @@
   finish(Magnetometer, 'Magnetometer');
   finish(UncalibratedMagnetometer, 'UncalibratedMagnetometer');
   finish(AmbientLightSensor, 'AmbientLightSensor');
+  finish(ProximitySensor, 'ProximitySensor');
   finish(OrientationSensor, 'OrientationSensor');
   finish(AbsoluteOrientationSensor, 'AbsoluteOrientationSensor');
   finish(RelativeOrientationSensor, 'RelativeOrientationSensor');
 
   return {
     Sensor, SensorErrorEvent, Accelerometer, LinearAccelerationSensor, GravitySensor, Gyroscope,
-    Magnetometer, UncalibratedMagnetometer, AmbientLightSensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
+    Magnetometer, UncalibratedMagnetometer, AmbientLightSensor, ProximitySensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
   };
 });
