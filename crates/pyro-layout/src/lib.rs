@@ -164,7 +164,6 @@ pub fn install_with(fetchers: FetcherFactory) {
             fetcher: RefCell::new(fetchers(None)),
             loader: RefCell::new(None),
             fetchers: fetchers.clone(),
-            cached_sheets: Default::default(),
             referenced_images: Default::default(),
         }) as Rc<dyn GeometrySource>
     })));
@@ -271,9 +270,6 @@ pub struct BlitzGeometry {
     /// revision (`StyleEngine::sheet_revision`), as last synced (see
     /// [`BlitzGeometry::changed_style_sheets`]).
     sheets: RefCell<Vec<(NodeId, bool, u64)>>,
-    /// Cached linked stylesheet map `(sheet_generation, base_url, sheets)` to avoid rebuilding
-    /// `HashMap<String, String>` on every full snapshot when `sheet_generation` hasn't changed.
-    cached_sheets: RefCell<Option<(u64, String, HashMap<String, String>)>>,
     /// Styles resolved on demand for elements in `display: none` subtrees
     /// (`getComputedStyle` on a closed menu's items), by key, until the next
     /// sync: Stylo keeps none on such nodes, and resolving one matches every
@@ -541,16 +537,9 @@ impl BlitzGeometry {
         let limited_quirks_mode = dom.is_limited_quirks_mode(style.document());
         *self.snapshot_base.borrow_mut() = (base.text.clone(), location.to_owned());
         self.snapshot_quirks.set((quirks_mode, limited_quirks_mode));
-        let (_, sheet_generation, _, _) = style.observation_stamp(dom);
-        let cached = self
-            .cached_sheets
-            .borrow()
-            .as_ref()
-            .filter(|(gen, b, _)| *gen == sheet_generation && *b == base.text)
-            .map(|(_, _, s)| s.clone());
-        let sheets_cell = cached.is_none().then(|| RefCell::new(HashMap::new()));
+        let sheets = RefCell::new(HashMap::new());
         let tree = {
-            let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), sheets_cell.as_ref());
+            let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), Some(&sheets));
             let adopted = |scope: NodeId| style.adopted_sheets(scope);
             let opts = RenderHtml {
                 style_text: &style_text,
@@ -560,14 +549,7 @@ impl BlitzGeometry {
             };
             Arc::new(Tree::from(dom.render_tree(style.document(), &opts).ok()?))
         };
-        let sheets = match cached {
-            Some(s) => s,
-            None => {
-                let s = sheets_cell.map(RefCell::into_inner).unwrap_or_default();
-                *self.cached_sheets.borrow_mut() = Some((sheet_generation, base.text.clone(), s.clone()));
-                s
-            }
-        };
+        let sheets = sheets.into_inner();
         let v = style.viewport();
         let snap = Snapshot {
             raster_budget: dom.document_data(style.document()).ok()?.raster_budget.clone(),
@@ -848,9 +830,7 @@ impl BlitzGeometry {
                 }
             }
         }
-        if last.is_none_or(|(_, gen, _, _)| gen != now.1) || self.sheets.borrow().is_empty() {
-            *self.sheets.borrow_mut() = Self::sheet_hashes(dom, style);
-        }
+        *self.sheets.borrow_mut() = Self::sheet_hashes(dom, style);
         let fetcher = self.fetcher.borrow().clone();
         let has_mirror = RENDERER.with(|r| {
             r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_mirror(self.page)))
@@ -877,9 +857,7 @@ impl BlitzGeometry {
                         if let Some(t) = t {
                             SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
-                        let sheets = sheets.into_inner();
-                        *self.cached_sheets.borrow_mut() = Some((now.1, base.text.clone(), sheets.clone()));
-                        sheets
+                        sheets.into_inner()
                     };
                     if style_only {
                         r.sync_style_direct(&snap, &fetcher, &mut visit_fn).ok()
@@ -2030,6 +2008,7 @@ pub fn paint_viewport_capture(
                     }
                 });
                 blitz.synced.set(None);
+                layout.invalidate_external_sync();
             }
         }
     }
@@ -2213,7 +2192,6 @@ mod tests {
             fetcher: RefCell::new(std::sync::Arc::new(NoFetch)),
             loader: RefCell::new(None),
             fetchers: Rc::new(|_| std::sync::Arc::new(NoFetch)),
-            cached_sheets: Default::default(),
             referenced_images: Default::default(),
         };
         assert_eq!(g.base_url.borrow().text, "about:blank");

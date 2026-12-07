@@ -826,6 +826,12 @@ impl Layout {
         *self.hit_index.borrow_mut() = HitIndexState::default();
     }
 
+    /// Clears the cached external-sync stamp so the next `synced_geometry_source` call
+    /// unconditionally re-syncs the external geometry source.
+    pub fn invalidate_external_sync(&self) {
+        self.external_synced.set(None);
+    }
+
     pub fn synced_geometry_source(&self, dom: &Dom) -> Option<&Rc<dyn GeometrySource>> {
         let source = self.external.as_ref().filter(|s| s.active())?;
         let key = self.sync_key(dom);

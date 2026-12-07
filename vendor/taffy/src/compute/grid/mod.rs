@@ -533,7 +533,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 );
                 (col_counts, row_counts, None)
             }
-            None if items.is_empty() => (
+            None if items.is_empty() && own_subgrid.is_none() => (
                 TrackCounts::from_raw(0, explicit_col_count, 0),
                 TrackCounts::from_raw(0, explicit_row_count, 0),
                 None,

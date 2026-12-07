@@ -546,6 +546,10 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     only_tracks: Option<&[bool]>,
 ) {
     if items.is_empty() {
+        axis_tracks
+            .iter_mut()
+            .filter(|track| track.growth_limit == f32::INFINITY)
+            .for_each(|track| track.growth_limit = track.base_size);
         return;
     }
 
