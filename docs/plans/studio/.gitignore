@@ -1,0 +1,3 @@
+# The story videos are hosted on Robodev (videos/manifest.json lists them); they stay out of git.
+*.mp4
+*.webm

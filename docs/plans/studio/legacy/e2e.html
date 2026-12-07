@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Pyro Studio Tests</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: QA's view of the same desktop tool, calm, dense, precise
+   IDEA a test run you can scrub like a video: plan in plain words, the real app at each step, the failure and its fix
+   PICTURE the run viewer: the app frame at the current step, a filmstrip and timeline below it
+   COLOUR graphite/paper chrome as the editor; green pass, red fail, amber flaky, Pyro orange for actions
+   TYPE Inter for UI, JetBrains Mono for locators and generated code
+   LAYOUT laptop: plan library left, run viewer centre, plan steps and fix right; phone: stacked */
+:root{color-scheme:light dark;--bg:light-dark(#eceef1,#121316);--panel:light-dark(#ffffff,#1b1c20);--panel2:light-dark(#f5f6f8,#232429);--line:light-dark(#dfe2e7,#2e3036);--ink:light-dark(#16181d,#e9eaee);--mute:light-dark(#646a75,#9a9fab);--acc:#ff5a1f;--accs:light-dark(#fff0e9,#3a2116);--ok:#1f9d55;--oks:light-dark(#e6f6ec,#15301f);--bad:#d8432f;--bads:light-dark(#fdecea,#3a1a16);--warn:#b7791f;--canvas:light-dark(#e3e6ea,#0d0e10)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 Inter,system-ui,sans-serif;overflow-x:clip}
+button{font:inherit;color:inherit;cursor:pointer}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.app{height:100%;display:grid;grid-template-rows:48px 1fr;grid-template-columns:264px 1fr 330px}
+.top{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:0 max(14px,env(safe-area-inset-left,0px));background:var(--panel);border-bottom:1px solid var(--line)}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700}.logo svg{width:24px;height:24px}
+.crumb{color:var(--mute)}.crumb b{color:var(--ink);font-weight:500}
+.sp{flex:1}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:6px 11px;font-weight:500;white-space:nowrap}
+.btn:hover{background:var(--panel2)}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.ok{background:var(--ok);border-color:var(--ok);color:#fff}
+.left{background:var(--panel);border-right:1px solid var(--line);overflow:auto;padding:10px}
+.h{font-size:11px;font-weight:600;color:var(--mute);margin:12px 4px 6px;display:flex;justify-content:space-between}
+.search{border:1px solid var(--line);border-radius:7px;padding:6px 8px;color:var(--mute)}
+.fold{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:5px;cursor:pointer}
+.fold.on{background:var(--accs);color:var(--acc);font-weight:600}
+.fold span{margin-left:auto;color:var(--mute);font-size:11px}
+.plan{display:grid;grid-template-columns:12px 1fr;gap:2px 8px;padding:7px 8px;border-radius:7px;cursor:pointer;border:1px solid transparent}
+.plan:hover{background:var(--panel2)}
+.plan.on{border-color:var(--acc);background:var(--accs)}
+.plan i{width:10px;height:10px;border-radius:50%;margin-top:4px;background:var(--c)}
+.plan small{grid-column:2;color:var(--mute)}
+.draft{border:1px solid var(--line);border-radius:9px;padding:9px;background:var(--panel2);margin-top:10px}
+.draft textarea{width:100%;border:0;background:none;font:inherit;font-size:14px;color:inherit;resize:none}
+.center{display:grid;grid-template-rows:auto 1fr auto;background:var(--canvas);overflow:hidden}
+.runbar{display:flex;align-items:center;gap:10px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.runbar b{font-size:14px}
+.badge{font-size:11.5px;font-weight:600;border-radius:5px;padding:2px 7px}
+.badge.fail{background:var(--bads);color:var(--bad)}.badge.pass{background:var(--oks);color:var(--ok)}
+.stage{display:grid;place-items:center;padding:18px;overflow:hidden;position:relative}
+.frame{width:min(760px,100%);aspect-ratio:1280/760;background:#fff;border-radius:10px;box-shadow:0 1px 2px rgb(0 0 0/.12),0 0 0 1px rgb(0 0 0/.06);overflow:hidden;position:relative;color:#1d1f24}
+.vp{position:absolute;left:0;top:0;width:1280px;height:760px;transform-origin:0 0}
+.s{font:15px/1.5 Inter,sans-serif}
+.s nav{display:flex;gap:22px;align-items:center;padding:18px 32px;border-bottom:1px solid #eceef2}.s nav b{font-size:18px}.s nav a{color:#5b616d;font-size:14px}
+.s nav .av{margin-left:auto;width:30px;height:30px;border-radius:50%;background:#2f6bff;color:#fff;display:grid;place-items:center;font-size:12px;font-weight:600}
+.s h1{font-size:40px;letter-spacing:-.025em;margin:0 0 10px;line-height:1.08}
+.hero{padding:44px 32px 16px;text-align:center}.hero p{color:#5b616d;margin:0}
+.plans{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;padding:20px 32px}
+.card{border:1px solid #e3e5ea;border-radius:14px;padding:22px;display:grid;gap:10px}
+.card.pop{border:2px solid #2f6bff}
+.card h3{margin:0;font-size:16px}.pr{font-size:34px;font-weight:700}.pr small{font-size:14px;color:#7a808c;font-weight:400}
+.cta{border-radius:9px;padding:11px;background:#16181d;color:#fff;font-weight:600;text-align:center;font-size:14px}
+.card.pop .cta{background:#2f6bff}
+.co{display:grid;grid-template-columns:1.2fr 1fr;gap:28px;padding:36px 48px}
+.f{display:grid;gap:6px;margin-bottom:14px}.f label{font-size:13px;color:#5b616d}.f div{border:1px solid #d5d8de;border-radius:8px;padding:11px 12px;font-size:15px;min-height:44px}
+.sum{border:1px solid #e3e5ea;border-radius:14px;padding:22px;background:#fafbfc;display:grid;gap:10px;align-content:start}
+.toast{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;white-space:nowrap;background:#fff5f3;border:1px solid #f3c2ba;color:#a3301f;border-radius:10px;padding:12px 16px;font-weight:600;box-shadow:0 6px 18px rgb(0 0 0/.08)}
+.hit{position:absolute;border:3px solid var(--acc);border-radius:8px;z-index:3;pointer-events:none}
+.hit.bad{border-color:var(--bad)}
+.cursor{position:absolute;width:22px;height:22px;z-index:4;pointer-events:none}
+.scrub{background:var(--panel);border-top:1px solid var(--line);padding:10px 16px 12px}
+.ctrl{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.ctrl .sp2{flex:1}
+.film{display:grid;grid-template-columns:repeat(var(--n,7),minmax(0,1fr));gap:8px}
+.th{border:2px solid var(--line);border-radius:7px;overflow:hidden;cursor:pointer;background:var(--panel2)}
+.th.on{border-color:var(--acc)}
+.th.bad{border-color:var(--bad)}
+.th .mini{height:52px;position:relative;overflow:hidden;background:#fff}
+.th .mini .vp{transform:scale(.083)}
+.th small{display:flex;justify-content:space-between;padding:3px 6px;font-size:10.5px;color:var(--mute);white-space:nowrap;overflow:hidden}
+.track{position:relative;height:22px;margin-top:8px}
+.track .line{position:absolute;left:0;right:0;top:10px;height:3px;background:var(--line);border-radius:2px}
+.track .done{position:absolute;left:0;top:10px;height:3px;background:var(--acc);border-radius:2px}
+.track b{position:absolute;top:5px;cursor:help;width:12px;height:12px;border-radius:50%;background:var(--panel);border:2px solid var(--mute);transform:translateX(-50%)}
+.track b.net{border-color:#2f6bff}.track b.err{border-color:var(--bad);background:var(--bad)}
+.track input{position:absolute;inset:0;width:100%;opacity:0;cursor:pointer}
+.right{background:var(--panel);border-left:1px solid var(--line);overflow:auto;padding:12px}
+.tabs2{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:-4px -4px 10px}
+.tabs2 button{border:0;background:none;padding:8px 10px;color:var(--mute);font-weight:600;border-bottom:2px solid transparent}
+.tabs2 button.on{color:var(--ink);border-color:var(--ink)}
+.step{display:grid;grid-template-columns:22px 1fr;gap:2px 8px;padding:7px 6px;border-radius:7px;cursor:pointer}
+.step:hover{background:var(--panel2)}
+.step.on{background:var(--accs)}
+.step i{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:10.5px;font-weight:700;background:var(--oks);color:var(--ok)}
+.step.bad i{background:var(--bad);color:#fff}
+.step.todo i{background:var(--panel2);color:var(--mute)}
+.step small{grid-column:2;color:var(--mute)}
+pre{margin:0;background:var(--panel2);border-radius:8px;padding:10px;font:11.5px/1.55 "JetBrains Mono",monospace;overflow-x:auto;white-space:pre}
+.fix{border:1px solid var(--line);border-left:4px solid var(--bad);border-radius:9px;padding:10px;margin-top:10px;display:grid;gap:8px}
+.fix .who{color:var(--acc);font-weight:600}
+.acts{display:flex;gap:6px;flex-wrap:wrap}
+a{color:inherit}
+.logo{text-decoration:none;color:inherit}
+.mode{display:flex;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:2px}
+.mode a,.mode b{padding:3px 10px;border-radius:6px;font-weight:500;text-decoration:none;color:var(--mute)}
+.mode b{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--line)}
+.mode a:hover{color:var(--ink)}
+.menuwrap{position:relative}
+.menu{position:absolute;left:0;top:calc(100% + 6px);z-index:40;min-width:190px;background:var(--panel);border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 24px rgb(0 0 0/.18);padding:4px;display:grid}
+.menu.r{left:auto;right:0}
+.menu button{border:0;background:none;text-align:left;padding:7px 10px;border-radius:6px;white-space:nowrap}
+.menu button:hover{background:var(--panel2)}
+.menu button.on{font-weight:600;color:var(--acc)}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px 0;width:100%}
+.runbar .pill.file{display:block;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
+.btn.proj{font-weight:600}
+.leg{display:flex;gap:14px;align-items:center;font-size:11px;color:var(--mute);margin-top:4px;flex-wrap:wrap}
+.leg span{display:inline-flex;align-items:center;gap:5px}
+.leg i{width:9px;height:9px;border-radius:50%;border:2px solid var(--mute);background:var(--panel);display:inline-block}
+.leg i.net{border-color:#2f6bff}.leg i.err{border-color:var(--bad);background:var(--bad)}
+.seg{display:flex;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:2px}
+.seg button{border:0;background:none;padding:3px 10px;border-radius:6px;font-weight:500;color:var(--mute)}
+.seg button.on{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--line),inset 0 -2px 0 var(--acc)}
+.lnk{border:0;background:none;color:var(--mute);text-decoration:underline;padding:0;font-size:12px}
+input.search{width:100%;background:transparent;font:inherit;color:var(--ink)}
+input.search::placeholder,.draft textarea::placeholder{color:var(--mute)}
+.toast2{position:fixed;right:16px;bottom:16px;z-index:50;background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:9px;box-shadow:0 8px 24px rgb(0 0 0/.25);max-width:min(380px,calc(100vw - 32px));font-weight:500}
+.badge.flaky{background:light-dark(#fdf3e1,#33270f);color:var(--warn)}
+.badge.wait,.badge.run{background:var(--accs);color:var(--acc)}
+.badge.mute{background:var(--panel2);color:var(--mute)}
+.prog{width:110px;height:5px;background:var(--line);border-radius:3px;overflow:hidden}.prog i{display:block;height:100%;background:var(--acc);transition:width .2s}
+.hist{flex-basis:100%;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--mute);flex-wrap:wrap}
+.hist div{display:flex;gap:3px}.hist i{width:10px;height:16px;border-radius:2px;background:var(--ok);display:block}.hist i.f{background:var(--bad)}
+.plan.run i{animation:pl 1s infinite}@keyframes pl{50%{opacity:.3}}
+.plan.q{opacity:.6}
+.step{grid-template-columns:22px 1fr auto;border:1px solid transparent}
+.step small{grid-column:2/-1}
+.step.run i{background:var(--acc);color:#fff}
+.step.over{border-top:2px solid var(--acc)}.step.drag{opacity:.4}
+.step b{cursor:text;word-break:break-word}
+.step input.ed{width:100%;font:inherit;font-weight:600;border:1px solid var(--acc);border-radius:5px;padding:2px 5px;background:var(--panel);color:var(--ink)}
+.sctl{display:flex;gap:1px;opacity:.5}.step:hover .sctl{opacity:1}
+.sctl button{border:0;background:none;width:20px;height:20px;padding:0;border-radius:4px;display:grid;place-items:center;color:var(--mute)}
+.sctl button:hover{background:var(--line);color:var(--ink)}.sctl svg{width:11px;height:11px}
+.fix.warn{border-left-color:var(--warn)}.fix.acc{border-left-color:var(--acc)}
+.fld{width:100%;font:inherit;border:1px solid var(--line);border-radius:7px;padding:6px 8px;background:var(--panel);color:var(--ink);margin-bottom:6px}
+.dots::after{content:"";animation:dt 1s steps(4) infinite}@keyframes dt{0%{content:""}25%{content:"."}50%{content:".."}75%,100%{content:"..."}}
+.btn:disabled{opacity:.5;cursor:default}
+.stage{overflow:auto}
+.vps{display:flex;gap:12px;align-items:flex-start}.vps figure{margin:0}
+.vps figcaption{font-size:11.5px;color:var(--mute);margin-top:6px;white-space:nowrap}.vps .bt{color:var(--bad);font-weight:600}
+.frame2{background:#fff;border-radius:8px;box-shadow:0 1px 2px rgb(0 0 0/.12),0 0 0 1px rgb(0 0 0/.06);overflow:hidden;position:relative;color:#1d1f24}
+.frame2.bad{box-shadow:0 0 0 2px var(--bad)}
+.vp{container-type:inline-size}
+.so{width:min(420px,calc(100% - 48px));margin:56px auto;display:grid;gap:4px}
+.tbl{border:1px solid #e3e5ea;border-radius:12px;overflow:hidden}
+.mr{display:grid;grid-template-columns:40px 1.2fr 1.2fr 110px 100px;gap:12px;align-items:center;padding:14px 16px;border-bottom:1px solid #eceef2}.mr:last-child{border:0}
+.mr .a{width:34px;height:34px;border-radius:50%;background:#e9ecf3;display:grid;place-items:center;font-weight:600;font-size:12px}
+.tg{font-size:12px;border-radius:99px;padding:2px 10px;background:#e6f6ec;color:#17803f;justify-self:start}.tg.pe{background:#fff3df;color:#a76a10}
+@container (max-width:900px){.plans{grid-template-columns:1fr!important;padding:16px 20px!important}.co{grid-template-columns:1fr!important;padding:24px 20px!important}.hero{padding:28px 20px 10px!important}.s h1{font-size:30px}.s nav{gap:14px!important;padding:14px 20px!important}.s nav a:nth-of-type(n+3){display:none}.mr{grid-template-columns:34px 1fr 90px!important}.mr>:nth-child(3){display:none}.mr>:nth-child(4){display:none}}
+@media(max-width:1100px){.app{grid-template-columns:230px 1fr}.right{grid-column:1/-1}}
+@media(max-width:900px){.hint{display:none}}
+@media(max-width:760px){html,body{height:auto}.app{height:auto;grid-template-columns:1fr;grid-template-rows:auto auto auto auto}.top{flex-wrap:wrap;padding:8px 14px;gap:8px}.film{grid-template-columns:repeat(4,minmax(0,1fr))!important}.left,.right{border:0}}
+</style>
+</head><body>
+<div class="app">
+  <header class="top"><a class="logo" id="logo" href="home.html" aria-label="Pyro Studio home"></a><div class="menuwrap"><button class="btn proj" id="projBtn" aria-haspopup="true" aria-expanded="false"></button><div class="menu" id="projMenu" hidden></div></div><nav class="mode" aria-label="Studio modes"><a href="overview.html" id="overviewLink">Overview</a><a href="build.html" id="buildLink">Build</a><a href="studio.html" id="designLink">Design</a><b aria-current="page">Test</b></nav><span class="pill hint">Pyro E2E · Playwright compatible</span><span class="sp"></span><span class="pill" id="sum"></span><button class="btn" id="askBtn" title="Search and ask (Cmd K)"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:4px"><path d="M8 2.5 9.3 6.7 13.5 8 9.3 9.3 8 13.5 6.7 9.3 2.5 8 6.7 6.7z"/></svg>Ask AI</button><button class="btn" id="runAll">Run all</button><button class="btn p" id="newPlan">New plan with AI</button></header>
+  <aside class="left" id="left"></aside>
+  <main class="center"><div class="runbar" id="runbar"></div><div class="stage" id="stage"></div><div class="scrub" id="scrub"></div></main>
+  <aside class="right" id="right"></aside>
+</div>
+<script>
+(()=>{try{const q=new URLSearchParams(location.search).get('project')||localStorage.getItem('pyro-studio-current')||'acme-web';window.__PROJECT=q;addEventListener('DOMContentLoaded',()=>{document.querySelectorAll('a[href^="studio.html"]').forEach(a=>a.href='studio.html?project='+encodeURIComponent(q));document.querySelectorAll('.crumb').forEach(c=>{c.innerHTML=c.innerHTML.replace('acme-web',q.replace(/[&<>]/g,''))});document.title=q+' · Tests · Pyro Studio'})}catch(e){}})();
+
+{
+const LOGO=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M32 3c5 6 7 11 3 16-1-3-2-4-3-5-1 1-2 2-3 5-4-5-2-10 3-16z" fill="#dc1f26"/><path d="M5 28 7 4q15 2 22 15z" fill="#fff4ec"/><path d="M10 23l1.5-13q9 2 13 9z" fill="#341109"/><path d="M59 28 57 4q-15 2-22 15z" fill="#fff4ec"/><path d="M54 23l-1.5-13q-9 2-13 9z" fill="#341109"/><ellipse cx="32" cy="38" rx="29" ry="24" fill="#d9441f"/><ellipse cx="13" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="51" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="32" cy="48" rx="12.5" ry="9.5" fill="#fff4ec"/><ellipse cx="22" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><ellipse cx="42" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><circle cx="23" cy="36" r="4.3" fill="#1a0b08"/><circle cx="41" cy="36" r="4.3" fill="#1a0b08"/><path d="M27.5 43q4.5-2.8 9 0-1.5 4-4.5 4.4-3-.4-4.5-4.4z" fill="#1a0b08"/></svg>`;
+const $=id=>document.getElementById(id);
+$('logo').innerHTML=LOGO+'Pyro Studio';
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const KEY='pyro-studio-e2e-v1';
+function lsGet(){try{return localStorage.getItem(KEY)}catch(e){return null}}
+function lsSet(v){try{localStorage.setItem(KEY,v)}catch(e){}}
+function lsDel(){try{localStorage.removeItem(KEY)}catch(e){}}
+
+/* ---------- step text to Playwright mapping ---------- */
+const q=s=>String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+const slug=s=>s.toLowerCase().replace(/\b(the|a|an|page)\b/g,' ').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+const fslug=s=>s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+const unq=s=>s.trim().replace(/^["']|["']$/g,'').replace(/^the\s+/i,'');
+const cap=s=>s.charAt(0).toUpperCase()+s.slice(1);
+function gen(t){
+  t=t.trim();let m;
+  if(m=t.match(/^start\b.*?\bas (?:a |an |the )?(.+)$/i))return `await studio.state('${q(slug(m[1]))}')`;
+  if(/^start\b/i.test(t))return `await studio.state('${q(slug(t.replace(/^start\s*/i,'')))}')`;
+  if(m=t.match(/^move the clock (.+?) ahead/i))return `await page.clock.fastForward('${q(m[1])}')`;
+  if(m=t.match(/^(?:open|go to|visit)\s+(.+)$/i))return `await page.goto('/${q(m[1].split(/,?\s+then\s+/i).map(slug).filter(Boolean).join('/'))}')`;
+  if(/^reload\b/i.test(t))return 'await page.reload()';
+  if(m=t.match(/^fill(?: in)?\s+(?:the\s+)?(.+?)(?:\s+with\s+(.+))?$/i))return `await page.getByLabel('${q(unq(m[1]))}').fill('${q(m[2]?unq(m[2]):'test')}')`;
+  if(m=t.match(/^(?:see|check|expect|verify|assert)\s+(.+)$/i))return `await expect(page.getByText('${q(unq(m[1]))}')).toBeVisible()`;
+  if(m=t.match(/^(click|choose|press|tap|select|pay|confirm)\b\s*(.*)$/i)){
+    let n=unq(m[2]).replace(/\s+button\b.*$/i,'').replace(/\s+on the\s+.*$/i,'');
+    if(/^(pay|confirm)$/i.test(m[1])||!n)n=t;
+    return /link|billing|tab|plan$|toggle/i.test(n)?`await page.getByText('${q(n)}').click()`:`await page.getByRole('button',{name:'${q(n)}'}).click()`;
+  }
+  return `await studio.step('${q(t)}')`;
+}
+function kind(t){
+  if(/^(start|move the clock)/i.test(t))return 'state';
+  if(/^(open|go to|visit|reload)/i.test(t))return 'nav';
+  if(/^(see|check|expect|verify|assert)/i.test(t))return 'assert';
+  if(/^(click|choose|press|tap|pay|confirm)/i.test(t)&&/(pay|apply|send|confirm|create|save|submit|continue|invite|switch)/i.test(t))return 'net';
+  return 'act';
+}
+
+/* ---------- mock app screens ---------- */
+function app(scr){
+  const nav=`<nav><b>Acme</b><a>Product</a><a>Docs</a><a>Pricing</a><span class="av">MK</span></nav>`;
+  if(scr==='checkout')return `<div class="s">${nav}<div class="co"><div><h1 style="font-size:30px">Checkout</h1><div class="f"><label>Card number</label><div>4242 4242 4242 4242</div></div><div class="f"><label>Expiry and CVC</label><div>12 / 29 · 123</div></div><div class="cta" style="background:#2f6bff">Pay and start</div></div><div class="sum"><b>Pro plan · monthly</b><span>$29 / month</span><span style="color:#5b616d">Cancel any time</span></div></div></div>`;
+  if(scr==='signin')return `<div class="s"><nav><b>Acme</b><a>Product</a><a>Docs</a><a>Pricing</a></nav><div class="so"><h1 style="font-size:30px">Sign in</h1><div class="f"><label>Email</label><div>mk@acme.test</div></div><div class="f"><label>Password</label><div>********</div></div><div class="cta" style="background:#2f6bff">Continue</div><div style="text-align:center;color:#2f6bff;margin-top:12px">Send me a magic link</div></div></div>`;
+  if(scr==='members')return `<div class="s"><nav><b>Acme</b><a>Projects</a><a>Settings</a><a>Members</a><span class="av">MK</span></nav><div style="padding:36px 48px"><div style="display:flex;align-items:center;margin-bottom:18px"><h1 style="font-size:30px;margin:0">Members</h1><div class="cta" style="margin-left:auto;padding:10px 22px;background:#2f6bff">Invite</div></div><div class="tbl">${[['MK','Maya Kovac','mk@acme.test','Admin','Active'],['AL','Ana Lopez','ana@acme.test','Member','Active'],['BC','Bo Chen','bo@acme.test','Member','Pending']].map(r=>`<div class="mr"><span class="a">${r[0]}</span><b>${r[1]}</b><span style="color:#5b616d">${r[2]}</span><span>${r[3]}</span><span class="tg${r[4]==='Pending'?' pe':''}">${r[4]}</span></div>`).join('')}</div></div></div>`;
+  const mon=scr!=='pricing';const user=scr==='done';
+  return `<div class="s">${nav}<div class="hero"><h1>Simple pricing for every team</h1><p>Start free. Upgrade when your team grows.</p><div style="display:inline-flex;margin-top:16px;background:#f0f1f4;border-radius:99px;padding:3px"><span style="padding:6px 14px;border-radius:99px;${mon?'background:#fff;font-weight:600':''}">Monthly</span><span style="padding:6px 14px;border-radius:99px;${mon?'':'background:#fff;font-weight:600'}">Yearly · 2 months free</span></div></div><div class="plans">${[['Starter',0],['Pro',mon?29:24],['Team',mon?71:59]].map(([n,p],i)=>`<div class="card${i===1?' pop':''}"><h3>${n}</h3><div class="pr">$${p}<small> /mo</small></div><span style="color:#5b616d;font-size:14px">${['Up to 3 projects','Unlimited projects','Everything in Pro'][i]}</span><div class="cta">${i===0?(user?'Downgrade':'Current plan'):i===1?(user?'Current plan':'Start Pro trial'):'Upgrade'}</div></div>`).join('')}</div></div>`;
+}
+
+/* ---------- seed data ---------- */
+const mkS=(t,scr,ms,x)=>Object.assign({t,scr,ms,k:kind(t),c:gen(t)},x||{});
+const ST=(list)=>list.map(a=>mkS(a[0],a[1],a[2],a[3]));
+const hist=(fails)=>Array.from({length:20},(_,i)=>!fails.includes(i));
+function seed(){return[
+ {id:'p1',name:'Upgrade to Pro from pricing',folder:'Checkout',status:'fail',when:'2 min ago · 1.4 s',ran:true,file:'tests/e2e/checkout/upgrade-to-pro.spec.ts',steps:[
+  mkS('Start signed in as a Starter user','pricing',40,{c:"await studio.state('starter-user')"}),
+  mkS('Open the pricing page','pricing',180,{c:"await page.goto('/pricing')"}),
+  mkS('Switch to monthly billing','pricing-m',60,{c:"await page.getByText('Monthly').click()",hit:[498,198,114,36]}),
+  mkS('Choose the Pro plan','pricing-m',70,{c:"await page.getByRole('button',{name:'Upgrade'}).click()",hit:[468,431,345,42],bad:1,err:"No button named 'Upgrade' in the Pro card. The card now has 'Start Pro trial' (changed in PlanCard.tsx:41 by the commit 'Rename Pro button', 2 hours ago).",fixC:"await page.getByRole('button',{name:'Start Pro trial'}).click()",sug:"The button was renamed on purpose. Update the step to getByRole('button',{name:'Start Pro trial'}) and keep the plan text."}),
+  mkS('Fill in the card details','checkout',90,{c:"await page.getByLabel('Card number').fill('4242 4242 4242 4242')"}),
+  mkS('Pay','checkout',420,{c:"await page.getByRole('button',{name:'Pay and start'}).click()",k:'net'}),
+  mkS('See the Pro plan as current','done',30,{c:"await expect(page.getByText('Current plan')).toBeVisible()"})]},
+ {id:'p2',name:'Downgrade to Starter',folder:'Checkout',status:'pass',when:'2 min ago',ran:true,steps:ST([['Start signed in as a Pro user','done',40],['Open the pricing page','done',150],['Click the Downgrade button on the Starter card','done',70],['Confirm the downgrade','pricing-m',380],['See the Starter plan as current','pricing',40],['See no card on file','pricing',30]])},
+ {id:'p3',name:'Annual switch keeps credit',folder:'Checkout',status:'flaky',when:'',ran:true,hist:hist([4,11,17]),steps:ST([['Start signed in as a Pro user with credit','done',40],['Open the pricing page','done',160],['Click Yearly billing','pricing',60],['See the credit applied to the yearly price','pricing',50],['Click Switch to yearly','checkout',410],['See the renewal date moved','done',35]])},
+ {id:'p4',name:'Coupon at checkout',folder:'Checkout',status:'pass',when:'2 min ago',ran:true,steps:ST([['Start signed in as a Starter user','pricing',40],['Open the checkout page','checkout',170],['Fill in coupon code with LAUNCH20','checkout',80],['Click Apply','checkout',260],['See the total reduced by 20 percent','checkout',30]])},
+ {id:'p5',name:'Sign in with email',folder:'Auth',status:'pass',when:'2 min ago',ran:true,steps:ST([['Open the sign-in page','signin',160],['Fill in Email with mk@acme.test','signin',70],['Fill in Password with hunter2','signin',60],['Click Continue','signin',340],['See the avatar MK in the top bar','pricing',40]])},
+ {id:'p6',name:'Magic link expired',folder:'Auth',status:'pass',when:'2 min ago',ran:true,steps:ST([['Open the sign-in page','signin',150],['Click Send me a magic link','signin',280],['Move the clock 20 minutes ahead','signin',20],['Open the magic link','signin',190],['See "This link has expired"','signin',30]])},
+ {id:'p7',name:'SSO for Team plan',folder:'Auth',status:'pass',when:'2 min ago',ran:true,steps:ST([['Start signed out as a Team admin','signin',40],['Open the sign-in page','signin',150],['Fill in Email with ana@acme.test','signin',70],['Click Continue with SSO','signin',460],['See the Acme workspace members','members',50]])},
+ {id:'p8',name:'First project in under a minute',folder:'Onboarding',status:'pass',when:'2 min ago',ran:true,steps:ST([['Start signed in as a new user','pricing',40],['Open the dashboard page','pricing',200],['Click New project','members',60],['Fill in Project name with Demo','members',80],['Click Create','members',390],['See Demo in the project list','members',30]])},
+ {id:'p9',name:'Invite a teammate',folder:'Onboarding',status:'pass',when:'2 min ago',ran:true,steps:ST([['Start signed in as a Team admin','members',40],['Open Settings, then Members','members',210],['Click Invite','members',60],['Fill in Email with bo@acme.test','members',70],['Click Send invite','members',320],['See Bo Chen as pending','members',30]])},
+ {id:'p10',name:'Yearly toggle updates prices',folder:'Pricing',status:'pass',when:'2 min ago',ran:true,steps:ST([['Open the pricing page','pricing',150],['See Pro at $29 per month','pricing-m',30],['Click Yearly billing','pricing',60],['See Pro at $24 per month','pricing',30]])}
+];}
+
+const SAMPLE='A Team admin invites two people, one accepts, the other link expires';
+const SAMPLE_STEPS=[['Start signed in as a Team admin (state: team-admin)','members',''],['Open Settings, then Members','members',''],['Invite ana@acme.test and bo@acme.test','members',''],['As Ana, open the invite link and accept','done','switches profile'],['Check Ana appears as a member','members',''],['Move the clock 8 days ahead (frozen clock)','members','uses Pyro virtual time'],['As Bo, open the invite link','signin','switches profile'],['Check the link shows "This invite has expired"','signin','']];
+const DRAFTS=[
+ {re:/forgot|reset|recover/i,name:'Reset a forgotten password',steps:[['Start signed out as a guest','signin'],['Open the sign-in page','signin'],['Click Forgot password','signin'],['Fill in Email with mk@acme.test','signin'],['Click Send reset link','signin','sends a request'],['See "Check your email"','signin'],['Open the reset link','signin','uses the test mailbox'],['Fill in New password with correct-horse-9','signin'],['Click Save password','signin','sends a request'],['See "Password updated"','signin'],['Open the reset link','signin','link is single use'],['See "This link has expired"','signin','error case']]},
+ {re:/sign.?up|register|create (an? )?account|new account/i,name:'Sign up with email',steps:[['Start signed out as a guest','signin'],['Open the sign-up page','signin'],['Fill in Name with Maya Kovac','signin'],['Fill in Email with new@acme.test','signin'],['Fill in Password with correct-horse-9','signin'],['Click Create account','signin','sends a request'],['See "Welcome to Acme"','pricing'],['Open the sign-up page','signin'],['Fill in Email with mk@acme.test','signin','existing account'],['Click Create account','signin','sends a request'],['See "Email already in use"','signin','error case']]},
+ {re:/delet|remov|erase/i,name:'Remove a member',steps:[['Start signed in as a Team admin','members'],['Open Settings, then Members','members'],['Click Remove Bo Chen','members'],['Click Yes, remove','members','sends a request'],['See "Member removed"','members'],['Reload the page','members','checks persistence'],['Click Remove Maya Kovac','members','last admin'],['See "You cannot remove the last admin"','members','error case']]},
+ {re:/sign.?in|log.?in|login|magic link|\bsso\b/i,name:'Sign in with email',steps:[['Start signed out as a guest','signin'],['Open the sign-in page','signin'],['Fill in Email with mk@acme.test','signin'],['Fill in Password with hunter2','signin'],['Click Continue','signin','sends a request'],['See "MK" in the top bar','pricing'],['Open the sign-in page','signin'],['Fill in Password with wrong-password','signin','error case'],['Click Continue','signin','sends a request'],['See "Wrong email or password"','signin']]},
+ {re:/invit|team|member|colleague|teammate/i,name:'Invite a teammate',steps:[['Start signed in as a Team admin','members'],['Open Settings, then Members','members'],['Click Invite','members'],['Fill in Email with bo@acme.test','members'],['Click Send invite','members','sends a request'],['See "Pending"','members'],['Click Invite','members'],['Fill in Email with not-an-email','members','error case'],['Click Send invite','members'],['See "Enter a valid email"','members']]},
+ {re:/checkout|\bpay|upgrade|subscri|billing|\bcard\b|coupon|pricing/i,name:'Upgrade to Pro',steps:[['Start signed in as a Starter user','pricing'],['Open the pricing page','pricing'],['Click Start Pro trial','pricing-m'],['Fill in Card number with 4242 4242 4242 4242','checkout'],['Click Pay and start','checkout','sends a request'],['See "Current plan"','done'],['Open the checkout page','checkout'],['Fill in Card number with 4000 0000 0000 0002','checkout','declined test card'],['Click Pay and start','checkout','sends a request'],['See "Your card was declined"','checkout','error case']]},
+ {re:/search|find|filter/i,name:'Search and find a result',steps:[['Start signed in as a Starter user','pricing'],['Open the dashboard page','pricing'],['Fill in Search with invoice','pricing'],['Click Search','pricing','sends a request'],['See "Invoice 1042"','pricing'],['Fill in Search with zzzz','pricing','no match'],['Click Search','pricing','sends a request'],['See "No results"','pricing','error case']]},
+ {re:/profile|settings?|account|preferences|avatar/i,name:'Update profile settings',steps:[['Start signed in as a Starter user','members'],['Open Settings, then Profile','members'],['Fill in Display name with Maya K','members'],['Click Save changes','members','sends a request'],['See "Profile saved"','members'],['Reload the page','members','checks persistence'],['See "Maya K"','members'],['Fill in Email with not-an-email','members','error case'],['Click Save changes','members'],['See "Enter a valid email"','members']]}
+];
+function cleanDesc(d){return d.replace(/\s+/g,' ').trim()}
+function buildDraft(d){
+  if(d===SAMPLE)return SAMPLE_STEPS.map(([t,scr,n])=>mkS(t,scr,60+Math.round(Math.random()*160),{n:n||'draft'}));
+  const hit=DRAFTS.find(x=>x.re.test(d));
+  const L=hit?hit.steps:[['Start signed in as a Starter user','pricing'],['Open the dashboard page','pricing'],['Click Get started','members'],['Fill in Name with Test name','members'],['Click Save','members','sends a request'],['See "Saved"','members'],['Fill in Name with a duplicate name','members','error case'],['Click Save','members','sends a request'],['See "Name is already taken"','members']];
+  return L.map(([t,scr,n])=>mkS(t,scr,50+Math.round(Math.random()*180),{n:n||'draft'}));
+}
+function draftName(d){
+  if(d===SAMPLE)return 'Invite two people, one link expires';
+  const hit=DRAFTS.find(x=>x.re.test(d));
+  if(hit)return hit.name;
+  const c=cleanDesc(d);
+  return 'Plan: '+(c.length>60?c.slice(0,57).replace(/\s+\S*$/,'')+'...':c);
+}
+
+/* ---------- state ---------- */
+let plans=null;
+const S={sel:'p1',step:3,playing:false,tab:'plan',fold:'all',q:'',run:null,tok:0,ptok:0,atok:0,dtok:0,runAll:false,queue:new Set(),multi:false,dry:false,D:null,drag:-1,agent:'Claude Code'};
+function load(){
+  try{const j=JSON.parse(lsGet()||'null');if(j&&Array.isArray(j.plans)&&j.plans.length&&j.plans.every(p=>p&&Array.isArray(p.steps)&&p.steps.length)){plans=j.plans;if(plans.some(p=>p.id===j.sel))S.sel=j.sel}}catch(e){}
+  if(!plans){plans=seed();S.sel='p1'}
+}
+function save(){lsSet(JSON.stringify({plans,sel:S.sel}))}
+const curId=()=>S.dry&&S.D?'draft':S.sel;
+const cur=()=>S.dry&&S.D?S.D.plan:(plans.find(p=>p.id===S.sel)||plans[0]);
+const firstBad=p=>p.steps.findIndex(s=>s.bad);
+function sst(p,i){
+  const r=S.run&&S.run.pid===p.id?S.run:null;
+  if(r)return i<r.pos?'pass':i===r.pos?'run':'todo';
+  if(!p.ran)return 'todo';
+  const b=firstBad(p);
+  if(b<0||i<b)return 'pass';
+  return i===b?'bad':'todo';
+}
+const histFails=p=>(p.hist||[]).filter(x=>!x).length;
+function status(p){
+  if(S.queue.has(p.id))return 'queued';
+  if(S.run&&S.run.pid===p.id)return 'run';
+  return p.status;
+}
+const STC={pass:'var(--ok)',fail:'var(--bad)',flaky:'var(--warn)',wait:'var(--acc)',run:'var(--acc)',new:'var(--mute)',queued:'var(--line)'};
+function sub(p){
+  const s=status(p);
+  if(s==='queued')return 'queued';
+  if(s==='run')return 'running';
+  if(s==='flaky')return `${histFails(p)} of 20 runs failed`;
+  if(s==='wait')return 'waiting for variant';
+  if(s==='new')return p.when||'not run yet';
+  return p.when||'';
+}
+function toast(msg){
+  const t=$('t2');t.textContent=msg;t.hidden=false;clearTimeout(toast.h);toast.h=setTimeout(()=>{t.hidden=true},3200);
+}
+function cancelAll(){S.tok++;S.ptok++;S.atok++;S.dtok++;S.run=null;S.playing=false;S.runAll=false;S.queue=new Set()}
+const blocked=()=>{if(S.runAll){toast('Run all is in progress');return true}return false};
+
+/* ---------- running ---------- */
+async function runPlan(p,delay){
+  const tok=++S.tok;S.playing=false;S.ptok++;
+  for(let i=0;i<p.steps.length;i++){
+    S.run={pid:p.id,pos:i,n:p.steps.length};
+    if(curId()===p.id)S.step=i;
+    render();
+    await sleep(delay);
+    if(tok!==S.tok)return 'cancel';
+    if(p.steps[i].bad){finish(p,i);return 'fail'}
+  }
+  finish(p,-1);return 'pass';
+}
+function finish(p,b){
+  S.run=null;p.ran=true;
+  const ms=(b<0?p.steps:p.steps.slice(0,b+1)).reduce((a,s)=>a+s.ms,0);
+  const t=(ms/1000).toFixed(1)+' s';
+  if(p.hist){p.hist.shift();p.hist.push(b<0)}
+  if(b>=0){if(p.status!=='wait')p.status='fail'}else p.status=p.hist?'flaky':(p.id==='draft'?'pass':'pass');
+  p.when=(p.id==='draft'?'dry run · ':'just now · ')+t;
+  if(curId()===p.id)S.step=b>=0?b:p.steps.length-1;
+  render();
+}
+function runCur(){
+  if(blocked())return;
+  const p=cur();S.multi=false;S.step=0;runPlan(p,620);
+}
+async function runAll(){
+  if(S.runAll)return;
+  cancelAll();S.runAll=true;S.dry=false;S.multi=false;
+  const at=++S.atok;
+  S.queue=new Set(plans.map(p=>p.id));render();
+  for(const p of plans){
+    if(at!==S.atok)return;
+    S.queue.delete(p.id);S.sel=p.id;S.step=0;
+    const r=await runPlan(p,130);
+    if(r==='cancel'||at!==S.atok)return;
+    await sleep(120);
+  }
+  S.runAll=false;S.queue=new Set();
+  const f=plans.filter(p=>p.status==='fail').length;
+  S.sel='p1';S.step=Math.max(0,firstBad(plans[0]));
+  render();toast(`Run all finished: ${plans.length-f} of ${plans.length} plans passed`);
+}
+function togglePlay(){
+  if(S.run)return;
+  if(S.playing){S.playing=false;S.ptok++;render();return}
+  const p=cur();
+  if(S.step>=p.steps.length-1||sst(p,S.step)==='bad')S.step=0;
+  S.playing=true;const t=++S.ptok;render();
+  (async()=>{
+    while(S.playing&&t===S.ptok){
+      await sleep(700);
+      if(!S.playing||t!==S.ptok)return;
+      S.step++;
+      if(S.step>=p.steps.length-1||sst(p,S.step)==='bad')S.playing=false;
+      render();
+    }
+  })();
+}
+function go(d){const p=cur();S.step=Math.max(0,Math.min(p.steps.length-1,S.step+d));render()}
+function selectPlan(id){
+  if(blocked())return;
+  cancelAll();S.sel=id;S.dry=false;
+  const p=cur(),b=firstBad(p);
+  S.step=p.ran?(b>=0?b:p.steps.length-1):0;
+  render();
+}
+
+/* ---------- editing ---------- */
+function edited(p){
+  p.ran=false;p.status='new';p.when='edited · not run yet';delete p.fx;
+}
+function applyFix(p){
+  const s=p.steps.find(x=>x.bad);if(!s)return;
+  s.c=s.fixC||s.c;delete s.bad;delete s.err;p.fx=true;
+}
+function startEdit(i){
+  const row=document.querySelector(`#right [data-s="${i}"]`);if(!row)return;
+  const b=row.querySelector('b');const p=cur();
+  const inp=document.createElement('input');inp.className='ed';inp.value=p.steps[i].t;inp.setAttribute('aria-label','Step text');
+  b.replaceWith(inp);inp.focus();inp.select();
+  let done=false;
+  const commit=(ok)=>{
+    if(done)return;done=true;
+    const v=inp.value.trim();
+    if(ok&&v&&v!==p.steps[i].t){const s=p.steps[i];s.t=v;s.c=gen(v);s.k=kind(v);delete s.hit;edited(p)}
+    render();
+  };
+  inp.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();commit(true)}else if(e.key==='Escape'){e.preventDefault();commit(false)}e.stopPropagation()};
+  inp.onblur=()=>commit(true);
+  inp.onclick=e=>e.stopPropagation();
+}
+function moveStep(from,to){
+  const p=cur();if(from===to||from<0||to<0||to>=p.steps.length)return;
+  const [s]=p.steps.splice(from,1);p.steps.splice(to,0,s);
+  S.step=to;edited(p);render();
+}
+
+/* ---------- AI draft ---------- */
+async function doDraft(instant){
+  if(blocked())return;
+  const ta=$('draftT');let d=ta.value.trim();
+  if(!d){d=SAMPLE;ta.value=d}
+  cancelAll();S.dry=false;S.step=0;S.multi=false;
+  const steps=buildDraft(d),name=draftName(d);
+  const tok=S.dtok;
+  S.D={desc:d,name,folder:'Drafts',shown:instant?steps.length:0,think:!instant,plan:{id:'draft',name,folder:'Drafts',status:'new',when:'draft',ran:false,steps}};
+  S.tab='draft';render();
+  if(instant)return;
+  await sleep(750);if(tok!==S.dtok)return;
+  S.D.think=false;renderRight();
+  while(S.D&&S.D.shown<steps.length){await sleep(190);if(tok!==S.dtok||!S.D)return;S.D.shown++;renderRight()}
+}
+function dryRun(){
+  const D=S.D;if(!D||D.think||D.shown<D.plan.steps.length||blocked())return;
+  cancelAll();S.dry=true;S.multi=false;S.step=0;
+  D.plan.steps.forEach(s=>{delete s.bad;delete s.err});
+  runPlan(D.plan,420);
+}
+function savePlan(){
+  const D=S.D;if(!D)return;
+  const folder=(D.folder||'').trim()||'Drafts',name=(D.name||'').trim()||'Untitled plan';
+  const np={id:'p'+Date.now().toString(36)+Math.floor(Math.random()*99),name,folder,status:D.plan.ran&&!D.plan.steps.some(s=>s.bad)?'pass':'new',when:D.plan.ran?D.plan.when.replace('dry run','dry run'):'not run yet',ran:!!D.plan.ran,steps:D.plan.steps.map(s=>Object.assign({},s))};
+  cancelAll();
+  plans.push(np);S.D=null;S.dry=false;S.sel=np.id;S.fold='all';S.q='';$('q').value='';S.tab='plan';S.step=0;
+  render();toast(`Saved to ${folder}`);
+}
+
+/* ---------- fix flow ---------- */
+function updateTest(){
+  if(blocked())return;
+  const p=cur();applyFix(p);S.multi=false;S.step=0;toast('Step updated, running again');runPlan(p,450);
+}
+function variant(){
+  if(blocked())return;
+  const p=cur();p.status='wait';p.when='waiting for variant';
+  toast('Variant thread started: restore the "Upgrade" button name in the app');render();
+}
+function markFlaky(){
+  if(blocked())return;
+  const p=cur();p.steps.forEach(s=>{delete s.bad;delete s.err});
+  p.hist=hist([2,11,19]);p.status='flaky';p.ran=true;p.when='';S.step=p.steps.length-1;
+  toast('Moved to flaky: 3 of 20 runs failed');render();
+}
+
+/* ---------- rendering ---------- */
+function summary(){
+  const c=k=>plans.filter(p=>p.status===k).length;
+  let t=`${plans.length} plans · ${c('pass')} pass`;
+  [['fail','fail'],['flaky','flaky'],['wait','waiting'],['new','not run']].forEach(([k,l])=>{if(c(k))t+=` · ${c(k)} ${l}`});
+  if(S.runAll)t+=` · running ${plans.length-S.queue.size} of ${plans.length}`;
+  $('sum').textContent=t;
+}
+function leftShell(){
+  $('left').innerHTML=`<input class="search" id="q" type="search" aria-label="Search test plans"><div class="h">Folders</div><div id="folds"></div><div id="plist"></div><div class="draft"><b>Describe a plan</b><textarea rows="3" id="draftT" placeholder="Describe what to test in plain words, or ask AI to draft plans from flows and tours"></textarea><div class="acts"><button class="btn p" id="draftGo">Draft with AI</button><div class="seg" role="group" aria-label="AI agent"><button type="button" data-ag="Claude Code" class="on" aria-pressed="true">Claude Code</button><button type="button" data-ag="Codex" aria-pressed="false">Codex</button></div></div></div>`;
+  $('q').oninput=e=>{S.q=e.target.value;leftLists()};
+  $('draftGo').onclick=()=>doDraft(false);
+  document.querySelectorAll('.seg [data-ag]').forEach(b=>b.onclick=()=>{S.agent=b.dataset.ag;document.querySelectorAll('.seg [data-ag]').forEach(x=>{const on=x===b;x.classList.toggle('on',on);x.setAttribute('aria-pressed',on)});if(S.D)renderRight()});
+  $('folds').onclick=e=>{const f=e.target.closest('[data-f]');if(f){S.fold=f.dataset.f;leftLists()}};
+  $('plist').onclick=e=>{const f=e.target.closest('[data-p]');if(f)selectPlan(f.dataset.p)};
+}
+function leftLists(){
+  $('q').placeholder=`Search ${plans.length} test plans`;
+  const folders=[];plans.forEach(p=>{if(!folders.includes(p.folder))folders.push(p.folder)});
+  if(S.fold!=='all'&&!folders.includes(S.fold))S.fold='all';
+  $('folds').innerHTML=[['all','All plans',plans.length]].concat(folders.map(f=>[f,f,plans.filter(p=>p.folder===f).length])).map(([k,n,c])=>`<div class="fold${S.fold===k?' on':''}" data-f="${esc(k)}" role="button" tabindex="0">${esc(n)}<span>${c}</span></div>`).join('');
+  const qs=S.q.trim().toLowerCase();
+  let h='';
+  folders.forEach(f=>{
+    if(S.fold!=='all'&&S.fold!==f)return;
+    const ps=plans.filter(p=>p.folder===f&&(!qs||p.name.toLowerCase().includes(qs)));
+    if(!ps.length)return;
+    h+=`<div class="h">${esc(f)}</div>`+ps.map(p=>{const s=status(p);return `<div class="plan${p.id===curId()?' on':''}${s==='run'?' run':''}${s==='queued'?' q':''}" data-p="${esc(p.id)}" style="--c:${STC[s]||STC.new}"><i></i><b>${esc(p.name)}</b><small>${esc(sub(p))}</small></div>`}).join('');
+  });
+  if(!h)h='<div class="h">No plans match</div>';
+  $('plist').innerHTML=h;
+}
+function runbar(){
+  const p=cur(),n=p.steps.length,r=S.run&&S.run.pid===p.id?S.run:null,b=firstBad(p);
+  let cls,txt;
+  if(r){cls='run';txt=`running · step ${r.pos+1} of ${n}`}
+  else if(S.dry&&!p.ran){cls='mute';txt='dry run ready'}
+  else if(!p.ran||p.status==='new'){cls='mute';txt=S.dry?'dry run ready':'not run yet'}
+  else if(p.status==='fail'){cls='fail';txt=b>=0?`failed at step ${b+1}`:'failed'}
+  else if(p.status==='flaky'){cls='flaky';txt=`flaky · ${histFails(p)} of 20 runs failed`}
+  else if(p.status==='wait'){cls='wait';txt='waiting for variant'}
+  else{cls='pass';txt=S.dry?'dry run passed':'passed'}
+  const m=p.steps[0].c.match(/studio\.state\('([^']+)'\)/);
+  const file=p.file||`tests/e2e/${fslug(p.folder)}/${fslug(p.name)}.spec.ts`;
+  $('runbar').innerHTML=`<b>${esc(p.name)}</b><span class="badge ${cls}">${esc(txt)}</span>${r?`<span class="prog" role="progressbar" aria-valuemin="0" aria-valuemax="${n}" aria-valuenow="${r.pos}"><i style="width:${(r.pos+1)/n*100}%"></i></span>`:''}${m?`<span class="pill">state: ${esc(m[1])}</span>`:''}${S.dry?'<span class="pill">draft, not saved</span>':`<span class="pill file" title="${esc(file)}">${esc(file)}</span>`}<span class="sp"></span><button class="btn" id="rerun"${S.runAll?' disabled':''}>Run again</button><div class="menuwrap"><button class="btn" id="moreBtn" aria-haspopup="true" aria-expanded="false">More<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" style="margin-left:4px;vertical-align:-1px"><path d="M2 4l4 4 4-4"/></svg></button><div class="menu r" id="moreMenu" hidden><button id="multi">${S.multi?'Back to one viewport':'Run in 3 viewports'}</button><button id="reset">Reset demo</button></div></div>${p.hist?`<div class="hist"><span>Last 20 runs</span><div>${p.hist.map((x,i)=>`<i class="${x?'':'f'}" title="Run ${i+1}: ${x?'passed':'failed'}"></i>`).join('')}</div><span>${histFails(p)} of 20 runs failed</span></div>`:''}`;
+  $('rerun').onclick=runCur;
+  $('multi').onclick=()=>{S.multi=!S.multi;render()};
+  $('reset').onclick=resetDemo;
+  $('moreBtn').onclick=e=>{e.stopPropagation();const m=$('moreMenu');const o=m.hidden;closeMenus();m.hidden=!o;$('moreBtn').setAttribute('aria-expanded',o)};
+}
+function stage(){
+  const p=cur(),G=$('stage'),st=p.steps[Math.min(S.step,p.steps.length-1)];if(!st)return;
+  const bad=sst(p,S.step)==='bad';
+  if(S.multi){
+    const sc=Math.max(.04,(G.clientWidth-36-24)/2490);
+    G.innerHTML=`<div class="vps">${[['Mobile',390],['Tablet',820],['Desktop',1280]].map(([nm,w])=>`<figure><div class="frame2${bad?' bad':''}" style="width:${w*sc}px;height:${760*sc}px"><div class="vp" style="width:${w}px;transform:scale(${sc})">${app(st.scr)}</div></div><figcaption>${nm} ${w}${bad?' · <span class="bt">failed here</span>':' · ok'}</figcaption></figure>`).join('')}</div>`;
+    return;
+  }
+  G.innerHTML=`<div class="frame" id="fr"><div class="vp">${app(st.scr)}</div>${st.hit?`<div class="hit${bad?' bad':''}" data-h="${st.hit.join(',')}"></div>`:''}${bad?`<div class="toast" id="callout" style="font-size:13px">Step ${S.step+1} failed · locator not found</div>`:''}</div>`;
+  const fr=$('fr'),sc=fr.clientWidth/1280;fr.firstElementChild.style.transform=`scale(${sc})`;
+  const h=fr.querySelector('.hit');if(h){const [x,y,w,hh]=h.dataset.h.split(',').map(Number);h.style.cssText=`left:${x*sc}px;top:${y*sc}px;width:${w*sc}px;height:${hh*sc}px`;
+    const c=$('callout');if(c){const fh=fr.clientHeight,below=y*sc+hh*sc+10,ch=c.offsetHeight||34;c.style.transform='none';c.style.bottom='auto';c.style.left=Math.max(8,Math.min(fr.clientWidth-c.offsetWidth-8,x*sc))+'px';c.style.top=(below+ch<=fh-4?below:Math.max(8,y*sc-ch-10))+'px'}}
+}
+function fitThumbs(){document.querySelectorAll('#film .mini').forEach(m=>{const sc=m.clientWidth/1280;m.firstElementChild.style.transform=`scale(${sc})`;m.style.height=(760*sc)+'px'})}
+function scrub(){
+  const D=$('scrub'),p=cur(),n=p.steps.length;
+  if(!D.firstChild){
+    D.innerHTML='<div class="ctrl" id="ctl"></div><div class="film" id="film"></div><div class="track" id="trk"><div class="line"></div><div class="done" id="dn"></div><div id="dots"></div><input type="range" min="0" id="rng" aria-label="Scrub steps"></div><div class="leg" aria-label="Timeline legend"><span><i></i>Action</span><span><i class="net"></i>Network request</span><span><i class="err"></i>Error</span></div>';
+    $('rng').oninput=e=>{S.step=+e.target.value;render()};
+    $('ctl').onclick=e=>{const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a;if(a==='prev')go(-1);else if(a==='next')go(1);else togglePlay()};
+    $('film').onclick=e=>{const t=e.target.closest('[data-i]');if(t){S.step=+t.dataset.i;render()}};
+  }
+  let ms=0;for(let i=0;i<=S.step;i++)if(sst(p,i)==='pass'||sst(p,i)==='bad')ms+=p.steps[i].ms;
+  $('ctl').innerHTML=`<button class="btn" data-a="prev" aria-label="Previous step">◀</button><button class="btn p" data-a="play"${S.run?' disabled':''}>${S.playing?'Pause':'Play'}</button><button class="btn" data-a="next" aria-label="Next step">▶</button><span class="pill">Step ${S.step+1} of ${n}</span><span class="pill">${ms} ms</span><span class="sp2"></span><span class="pill">Speed 1x</span><span class="pill">${S.multi?'3 viewports':'Desktop 1280 · Chrome parity'}</span>`;
+  const f=$('film');f.style.setProperty('--n',n);
+  f.innerHTML=p.steps.map((s,i)=>{const st=sst(p,i);return `<div class="th${i===S.step?' on':''}${st==='bad'?' bad':''}" data-i="${i}"><div class="mini"><div class="vp">${app(s.scr)}</div></div><small><span>${i+1} · ${s.k}</span><span>${st==='pass'||st==='bad'?s.ms+' ms':'-'}</span></small></div>`}).join('');
+  fitThumbs();
+  const rng=$('rng');rng.max=Math.max(0,n-1);rng.value=S.step;
+  $('dn').style.width=(n>1?S.step/(n-1)*100:0)+'%';
+  $('dots').innerHTML=p.steps.map((s,i)=>{const bd=sst(p,i)==='bad';return `<b class="${bd?'err':s.k==='net'?'net':''}" style="left:${n>1?i/(n-1)*100:0}%" title="${esc((bd?'Error':s.k==='net'?'Network request':'Action')+' · step '+(i+1)+': '+s.t)}"></b>`}).join('');
+}
+const SVG={up:'<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 8l4-4 4 4"/></svg>',dn:'<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 4l4 4 4-4"/></svg>',x:'<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 2l8 8M10 2l-8 8"/></svg>'};
+function stepRow(p,s,i,editable,showN){
+  const st=sst(p,i);
+  const ico=st==='pass'?'✓':st==='bad'?'!':i+1;
+  const sm=st==='pass'?s.ms+' ms':st==='bad'?'failed':st==='run'?'running':(showN&&s.n?s.n:p.ran||S.run?'not reached':'not run yet');
+  return `<div class="step${i===S.step&&(p.id!=='draft'||S.dry)?' on':''}${st==='bad'?' bad':''}${st==='todo'?' todo':''}${st==='run'?' run':''}" data-s="${i}"${editable?' draggable="true"':''}><i>${ico}</i><b${editable?` data-e="${i}" title="Click to edit"`:''}>${esc(s.t)}</b>${editable?`<span class="sctl"><button data-up="${i}" aria-label="Move step up">${SVG.up}</button><button data-dn="${i}" aria-label="Move step down">${SVG.dn}</button><button data-x="${i}" aria-label="Delete step">${SVG.x}</button></span>`:''}<small>${esc(sm)}</small></div>`;
+}
+function renderRight(){
+  const R=$('right'),p=cur(),running=!!S.run,D=S.D;
+  const tabs=`<div class="tabs2">${[['plan','Plan'],['code','Code'],['draft','AI draft']].map(([k,n])=>`<button data-t="${k}" class="${S.tab===k?'on':''}">${n}</button>`).join('')}</div>`;
+  let body='';
+  if(S.tab==='plan'){
+    const b=firstBad(p);
+    let panel='';
+    if(!running&&p.ran&&b>=0&&(p.status==='fail'||p.status==='wait')){
+      const s=p.steps[b],w=p.status==='wait';
+      panel=`<div class="fix${w?' warn':''}"><b style="color:${w?'var(--warn)':'var(--bad)'}">${w?'Waiting for variant':`Step ${b+1} failed`}</b><span>${esc(s.err||'The step could not complete.')}</span>${w?'<span>A variant thread is changing the app. This plan passes again when it lands, or update the test now.</span>':`<span class="who">Claude suggests</span><span>${esc(s.sug||'Review the step, then update it or fix the app.')}</span>`}<div class="acts"><button class="btn ok" id="fixT">Update test</button>${w?'':'<button class="btn" id="fixV">Fix the app instead (variant)</button>'}<button class="btn" id="fixF">Mark flaky</button></div></div>`;
+    }else if(!running&&p.fx&&p.ran&&b<0){
+      panel=`<div class="fix" style="border-left-color:var(--ok)"><b style="color:var(--ok)">Fixed and passing</b><span>The failing step now uses the new button name. Saved as a change in ${esc(p.file||'the spec file')}.</span></div>`;
+    }
+    body=`<div style="color:var(--mute);margin-bottom:6px">Written in plain words; each step maps to one line of Playwright. Click a step to edit, drag to reorder.</div>${p.steps.map((s,i)=>stepRow(p,s,i,!running,false)).join('')}<div class="acts" style="margin-top:8px"><button class="btn" id="addS"${running?' disabled':''}>Add step</button></div>${panel}`;
+  }
+  if(S.tab==='code'){
+    body=`<pre>import { test, expect } from '@povio/pyro/test';
+
+test('${esc(q(p.name))}', async ({ page, studio }) =&gt; {
+${p.steps.map((s,i)=>`  // ${i+1}. ${esc(s.t)}\n  ${esc(s.c)};`).join('\n')}
+});</pre><div style="color:var(--mute);margin-top:8px">Runs in Pyro and in Playwright with Chromium. States come from .pyro-studio/states. Edit a step in the Plan tab and its line is regenerated here.</div>`;
+  }
+  if(S.tab==='draft'){
+    if(!D){
+      body=`<div style="color:var(--mute)">Describe a flow in the box on the left and press Draft with AI. The draft appears here, ready to dry run or save.</div>`;
+    }else{
+      const dp=D.plan,done=D.shown>=dp.steps.length&&!D.think;
+      const folders=[...new Set(plans.map(x=>x.folder).concat(['Drafts']))];
+      body=`<div style="color:var(--mute);margin-bottom:8px">From: "${esc(D.desc)}"</div>${D.think?'<div class="fix acc"><span class="who">${esc(S.agent)} is drafting<span class="dots"></span></span><span>Reading your words, the flows in .pyro-studio/flows and the app routes.</span></div>':`<input class="fld" id="dName" value="${esc(D.name)}" aria-label="Plan name"><input class="fld" id="dFold" list="dFolds" value="${esc(D.folder)}" aria-label="Folder"><datalist id="dFolds">${folders.map(f=>`<option value="${esc(f)}">`).join('')}</datalist>${dp.steps.slice(0,D.shown).map((s,i)=>stepRow(dp,s,i,false,true)).join('')}`}${done?`<div class="acts" style="margin-top:8px"><button class="btn p" id="dSave">Save plan</button><button class="btn" id="dDry"${S.run?' disabled':''}>Dry run in Pyro</button></div><div class="fix acc"><span class="who">Drafted by ${esc(S.agent)}</span><span>Review the steps, then dry run. Saving adds it to the folder above${folders.includes((D.folder||'').trim()||'Drafts')?'':' (a new folder)'}.</span></div>`:''}`;
+    }
+  }
+  R.innerHTML=tabs+body;
+  R.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{S.tab=b.dataset.t;renderRight()});
+  R.querySelectorAll('[data-s]').forEach(row=>{
+    const i=+row.dataset.s;
+    row.onclick=()=>{S.step=i;render()};
+  });
+  if(S.tab==='plan'&&!running){
+    R.querySelectorAll('[data-e]').forEach(b=>b.onclick=e=>{e.stopPropagation();const i=+b.dataset.e;S.step=i;render();startEdit(i)});
+    R.querySelectorAll('[data-up]').forEach(b=>b.onclick=e=>{e.stopPropagation();moveStep(+b.dataset.up,+b.dataset.up-1)});
+    R.querySelectorAll('[data-dn]').forEach(b=>b.onclick=e=>{e.stopPropagation();moveStep(+b.dataset.dn,+b.dataset.dn+1)});
+    R.querySelectorAll('[data-x]').forEach(b=>b.onclick=e=>{
+      e.stopPropagation();
+      if(p.steps.length<2){toast('A plan needs at least one step');return}
+      p.steps.splice(+b.dataset.x,1);S.step=Math.min(S.step,p.steps.length-1);edited(p);render();
+    });
+    R.querySelectorAll('[data-s]').forEach(row=>{
+      const i=+row.dataset.s;
+      row.ondragstart=e=>{S.drag=i;row.classList.add('drag');try{e.dataTransfer.setData('text/plain',String(i));e.dataTransfer.effectAllowed='move'}catch(x){}};
+      row.ondragend=()=>{S.drag=-1;row.classList.remove('drag')};
+      row.ondragover=e=>{if(S.drag<0)return;e.preventDefault();row.classList.add('over')};
+      row.ondragleave=()=>row.classList.remove('over');
+      row.ondrop=e=>{e.preventDefault();row.classList.remove('over');const f=S.drag;S.drag=-1;if(f>=0)moveStep(f,i)};
+    });
+    const a=$('addS');if(a)a.onclick=()=>{
+      const last=p.steps[p.steps.length-1];
+      p.steps.push(mkS('Click Continue',last.scr,70+Math.round(Math.random()*90)));
+      S.step=p.steps.length-1;edited(p);render();startEdit(S.step);
+    };
+    const f1=$('fixT');if(f1)f1.onclick=updateTest;
+    const f2=$('fixV');if(f2)f2.onclick=variant;
+    const f3=$('fixF');if(f3)f3.onclick=markFlaky;
+  }
+  const dn=$('dName');if(dn)dn.oninput=()=>{D.name=dn.value};
+  const df=$('dFold');if(df)df.oninput=()=>{D.folder=df.value};
+  const ds=$('dSave');if(ds)ds.onclick=savePlan;
+  const dd=$('dDry');if(dd)dd.onclick=dryRun;
+}
+function render(){summary();leftLists();runbar();stage();scrub();renderRight();save()}
+
+/* ---------- boot ---------- */
+const t2=document.createElement('div');t2.className='toast2';t2.id='t2';t2.hidden=true;t2.setAttribute('role','status');document.body.appendChild(t2);
+leftShell();
+load();
+/* plans drafted in Build from a card's acceptance criteria */
+const DKEY='pyro-studio-e2e-drafts:'+(window.__PROJECT||'acme-web');
+function scrOf(t){const l=t.toLowerCase();return /checkout|pay\b|card number/.test(l)?'checkout':/sign.?in|log.?in|password/.test(l)?'signin':/member|invite|team|settings|email/.test(l)?'members':/pro plan as current|current plan/.test(l)?'done':'pricing'}
+function importDrafts(){
+  let L=[];try{L=JSON.parse(localStorage.getItem(DKEY)||'[]');if(!Array.isArray(L))L=[]}catch(e){}
+  const ok=L.filter(d=>d&&d.id&&typeof d.title==='string'&&Array.isArray(d.steps)&&d.steps.length);
+  const ids=new Set(ok.map(d=>d.id));let added=[];
+  plans=plans.filter(p=>!(p.fromCard&&!ids.has(p.id)&&p.status==='new'&&!p.ran));
+  ok.forEach(d=>{if(plans.some(p=>p.id===d.id))return;
+    const np={id:d.id,name:d.title,folder:'Drafts',status:'new',when:'drafted from '+(d.cardKey||'a card')+' criteria',ran:false,fromCard:d.cardKey||'',batch:d.batch||0,
+      steps:d.steps.map(t=>mkS(String(t),scrOf(String(t)),60+Math.round(Math.random()*160),{n:'draft'}))};
+    plans.push(np);added.push(np)});
+  return {added,latest:ok.length?ok.filter(d=>(d.batch||0)===Math.max(...ok.map(x=>x.batch||0)))[0]:null};
+}
+const DR0=importDrafts();
+function route(){
+  const h=location.hash.slice(1);
+  if(h==='drafts'){const d=DR0.latest;if(d&&plans.some(p=>p.id===d.id)){S.sel=d.id;S.dry=false;S.D=null;S.step=0;S.fold='Drafts';S.tab='plan'}return}
+  if(!['fail','run','fixed','code','draft'].includes(h))return;
+  const i=plans.findIndex(p=>p.id==='p1'),fresh=seed()[0];
+  if(i>=0)plans[i]=fresh;else plans.unshift(fresh);
+  S.sel='p1';S.step=3;S.dry=false;S.D=null;
+  if(h==='run')S.step=2;
+  else if(h==='fixed'){applyFix(plans[Math.max(i,0)]);const p=cur();p.status='pass';p.when='passed just now · 1.3 s';S.step=p.steps.length-1}
+  else if(h==='code')S.tab='code';
+  else if(h==='draft'){$('draftT').value=SAMPLE;doDraft(true)}
+}
+route();
+{const p=cur();if(S.step>=p.steps.length)S.step=0}
+$('newPlan').onclick=()=>doDraft(false);
+$('runAll').onclick=runAll;
+function resetDemo(){
+  cancelAll();lsDel();plans=seed();S.sel='p1';S.step=3;S.dry=false;S.D=null;S.q='';S.fold='all';S.tab='plan';S.multi=false;
+  $('q').value='';$('draftT').value='';render();toast('Demo reset');
+}
+function closeMenus(){['projMenu','moreMenu'].forEach(i=>{const m=$(i);if(m)m.hidden=true});['projBtn','moreBtn'].forEach(i=>{const b=$(i);if(b)b.setAttribute('aria-expanded','false')})}
+document.addEventListener('click',closeMenus);
+window.addEventListener('storage',e=>{if(e.key===DKEY){const r=importDrafts();if(r.added.length){render();toast(r.added.length+' new draft'+(r.added.length>1?'s':'')+' from Build')}}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenus()});
+function initProject(){
+  let cur=window.__PROJECT||'acme-web',names=[];
+  try{const j=JSON.parse(localStorage.getItem('pyro-studio-home-v1')||'null');if(j&&Array.isArray(j.projects))names=j.projects.map(x=>x&&x.n).filter(n=>typeof n==='string'&&n)}catch(e){}
+  if(!names.includes(cur))names.unshift(cur);
+  $('projBtn').innerHTML=esc(cur)+'<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" style="margin-left:4px;vertical-align:-1px"><path d="M2 4l4 4 4-4"/></svg>';
+  $('designLink').href='studio.html?project='+encodeURIComponent(cur);document.getElementById('overviewLink').href='overview.html?project='+encodeURIComponent(cur);document.getElementById('buildLink').href='build.html?project='+encodeURIComponent(cur);
+  $('projMenu').innerHTML=names.map(n=>`<button data-pn="${esc(n)}" class="${n===cur?'on':''}">${esc(n)}</button>`).join('')+'<hr><button data-all="1">All projects</button>';
+  $('projBtn').onclick=e=>{e.stopPropagation();const m=$('projMenu');const o=m.hidden;closeMenus();m.hidden=!o;$('projBtn').setAttribute('aria-expanded',o)};
+  $('projMenu').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.all)location.href='home.html';else{try{localStorage.setItem('pyro-studio-current',b.dataset.pn)}catch(x){}location.href='e2e.html?project='+encodeURIComponent(b.dataset.pn)}};
+}
+initProject();
+document.addEventListener('keydown',e=>{
+  const t=e.target,tag=t.tagName;
+  if((tag==='INPUT'&&t.type!=='range')||tag==='TEXTAREA'||tag==='SELECT'||t.isContentEditable)return;
+  if(e.metaKey||e.ctrlKey||e.altKey)return;
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(t.type==='range')return;e.preventDefault();go(e.key==='ArrowLeft'?-1:1)}
+  else if(e.key===' '||e.code==='Space'){if(tag==='BUTTON'||tag==='A'||t.type==='range')return;e.preventDefault();togglePlay()}
+});
+/* Cmd K spotlight: Test actions, items, context and drafting */
+(window.__spotlightQ=window.__spotlightQ||[]).push(SP=>{
+  SP.configure({dictation:'Draft a test for inviting a teammate who already has an account',suggest:['t:runall','t:runcur','t:new']});
+  SP.registerActions(()=>[
+    {id:'t:runall',title:'Run all plans',hint:plans.length+' plans',run:()=>runAll()},
+    {id:'t:runcur',title:'Run this plan',hint:cur().name,run:()=>runCur()},
+    {id:'t:new',title:'New plan with AI',hint:'Draft from a description',run:()=>doDraft(false)},
+    {id:'t:play',title:S.playing?'Pause replay':'Replay steps',hint:'Space',run:()=>togglePlay()},
+    {id:'t:reset',title:'Reset the test demo',hint:'Sample plans',run:()=>resetDemo()}
+  ]);
+  SP.registerItems(()=>plans.map(p=>({id:'plan:'+p.id,kind:'test',title:p.name,hint:'Test plan · '+(p.folder||'')+' · '+status(p),kw:'test plan e2e '+(p.folder||''),run:()=>selectPlan(p.id)})));
+  SP.setContext(()=>[{label:'Plan',value:cur().name}]);
+  SP.onAsk(text=>{const q=text.toLowerCase();
+    if(/fail|broken|red|flaky/.test(q)&&!/draft|write|create|new/.test(q)){const f=plans.filter(p=>status(p)==='fail'),fl=plans.filter(p=>status(p)==='flaky');
+      return {answer:(f.length?f.length+' failing: '+f.map(p=>p.name).join(', ')+'. ':'No failing plans. ')+(fl.length?fl.length+' flaky: '+fl.map(p=>p.name).join(', ')+'.':''),done:true,action:f.length?()=>selectPlan(f[0].id):null,actionLabel:f.length?'Open '+f[0].name:''}}
+    if(/draft|write|create|new|test|plan|cover|check that/.test(q)){if(S.runAll)return {answer:'Run all is in progress. Ask again when it finishes.',done:true};
+      const d=text.replace(/^\s*(please\s+)?(draft|write|create|make|add)\s+(a\s+|an\s+|new\s+)*(e2e\s+)?(test|plan)s?\s*(plan\s*)?(for|that|to|about)?\s*/i,'').trim()||text;
+      $('draftT').value=d;doDraft(false);
+      return {answer:'Drafting "'+draftName(d)+'" from your description. Steps appear in the Draft tab; dry run it, then Save.',done:true}}
+    return null});
+});
+const ro=new ResizeObserver(()=>{stage();fitThumbs()});ro.observe($('stage'));
+render();
+}
+</script>
+</body></html>
+<script src="spotlight.js" defer></script>
+<script>/* Backend mode appears only for Robodev-linked projects */(function(){try{var p=new URLSearchParams(location.search).get('project')||localStorage.getItem('pyro-studio-current')||'acme-web';var linked=['acme-web','acme-dashboard'].indexOf(p)>=0;try{var d=JSON.parse(localStorage.getItem('pyro-studio-backend:'+p)||'null');if(d&&d.linked)linked=true}catch(e){}var n=document.querySelector('[aria-label="Studio modes"]');if(!n||!linked||/Backend/.test(n.textContent))return;var a=document.createElement('a');a.href='backend.html?project='+encodeURIComponent(p);a.textContent='Backend';a.title='Database, APIs, environments (Robodev)';n.appendChild(a)}catch(e){}})();</script>
