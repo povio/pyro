@@ -4573,7 +4573,13 @@ impl Browser {
                 return Some(creator);
             }
         }
-        if !url.starts_with("about:srcdoc") {
+        if url.starts_with("about:srcdoc") {
+            if opts.reason == crate::NavigationReason::History {
+                if let Some(csp) = opts.initiator_csp.as_ref() {
+                    return Some((**csp).clone());
+                }
+            }
+        } else {
             let from = opts
                 .initiator_csp
                 .as_ref()
@@ -5050,6 +5056,11 @@ impl Browser {
         let inherited_integrity = inherited.as_ref().and_then(|i| i.integrity_policy.clone());
         if let Some(inherited) = inherited.filter(|_| !bypass_csp && resource.header_csp.is_none()) {
             inherited.apply(&page_dom);
+        }
+        if resource.url == "about:srcdoc" && !matches!(history, HistoryHandling::Traverse) {
+            if let Some(d) = self.doc(page) {
+                d.nav.set_current_local_csp(Some(std::sync::Arc::new(pyro_webapi::csp::InheritedCsp::of(&page_dom))));
+            }
         }
         // The document's own `Connection-Allowlist` (a local-scheme document's, inherited just above,
         // stands: its resource carries none).

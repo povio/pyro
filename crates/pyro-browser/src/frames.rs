@@ -3516,7 +3516,7 @@ impl Browser {
                     .page_dom
                     .as_ref()
                     .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
-                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, None, handling).map(|_| ())
+                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, None, None, NavigationReason::InitialFrameNavigation, handling).map(|_| ())
             }
         } else {
             let has_src = src.is_some();
@@ -3902,6 +3902,8 @@ impl Browser {
         referrer: String,
         about_base_url: Option<String>,
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
+        initiator_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
+        reason: NavigationReason,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
         let loader = LoaderId(format!("{:032X}", self.next()));
@@ -3913,14 +3915,14 @@ impl Browser {
         let opts = NavigateOpts {
             post: None,
             url: "about:srcdoc".into(),
-            reason: NavigationReason::InitialFrameNavigation,
+            reason,
             cdp_request_id: None,
             referrer: Some(referrer),
             referrer_policy: None,
             // `about:srcdoc` is no request.
             initiator_origin: None,
             initiator_document: None,
-            initiator_csp: None,
+            initiator_csp,
             initiator_base_url: about_base_url,
         };
         self.emit(

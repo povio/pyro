@@ -1577,85 +1577,87 @@ impl JsClass for ScreenOrientation {
                 return Err(JsError::Type(format!("Failed to execute 'lock' on 'ScreenOrientation': The provided value '{orientation}' is not a valid enum value of type OrientationLockType.").into()));
             }
             let page = d.page();
-            if !page.is_fully_active() {
-                return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
-            }
-            if page.is_hidden() {
-                return Err(JsError::dom("SecurityError", "Cannot lock orientation of a hidden document."));
-            }
-            if orientation_lock_sandboxed(page) {
-                return Err(JsError::dom("SecurityError", "The document is sandboxed and lacks the 'allow-orientation-lock' flag."));
-            }
-            let Some(top) = orientation_top(page) else {
-                return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
-            };
-            let ctx = orientation_ctx(&page.context_services());
-            let top_state = ctx.top(top.id());
-            let prev = {
-                let mut st = top_state.borrow_mut();
-                st.pending.take()
-            };
-            if let Some(p) = prev {
-                reject_orientation_deferred(
-                    &p.realm,
-                    &p.deferred,
-                    "AbortError",
-                    "A new orientation lock request replaced this request.",
-                );
-            }
-            let deferred = s.deferred()?;
-            let promise = deferred.promise.get(s);
-            let gen = {
-                let mut st = top_state.borrow_mut();
-                st.next_gen += 1;
-                let g = st.next_gen;
-                st.pending = Some(PendingOrientationLock {
-                    gen: g,
-                    page: Rc::downgrade(page),
-                    realm: s.realm().downgrade(),
-                    deferred,
-                });
-                g
-            };
-            let page_weak = Rc::downgrade(page);
-            let top_weak = Rc::downgrade(&top);
-            let top_state_weak = Rc::downgrade(&top_state);
-            top.post_task(Box::new(move || {
-                let Some(top_state) = top_state_weak.upgrade() else { return };
-                let pending = {
-                    let mut st = top_state.borrow_mut();
-                    if st.pending.as_ref().is_none_or(|p| p.gen != gen) {
-                        return;
-                    }
-                    st.pending.take()
-                };
-                let Some(pending) = pending else { return };
-                let Some(page) = page_weak.upgrade() else {
-                    reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document was unloaded.");
-                    return;
-                };
+            crate::lifecycle::defer_until_activated(s, page, move |s, page| {
                 if !page.is_fully_active() {
-                    reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document is no longer active.");
-                    return;
+                    return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
                 }
                 if page.is_hidden() {
-                    reject_orientation_deferred(&pending.realm, &pending.deferred, "SecurityError", "Document became hidden.");
-                    return;
+                    return Err(JsError::dom("SecurityError", "Cannot lock orientation of a hidden document."));
                 }
-                let Some(top) = top_weak.upgrade() else { return };
-                let old = screen_orientation(&top);
-                let next = resolve_locked_orientation(&top, &orientation);
-                top_state.borrow_mut().locked = Some(next.clone());
-                if next != old {
-                    dispatch_orientation_change(&top_state);
+                if orientation_lock_sandboxed(page) {
+                    return Err(JsError::dom("SecurityError", "The document is sandboxed and lacks the 'allow-orientation-lock' flag."));
                 }
-                if let Some(realm) = pending.realm.upgrade() {
-                    if let Ok(s) = realm.scope() {
-                        let _ = pending.deferred.resolve(&s, s.undefined());
+                let Some(top) = orientation_top(page) else {
+                    return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
+                };
+                let ctx = orientation_ctx(&page.context_services());
+                let top_state = ctx.top(top.id());
+                let prev = {
+                    let mut st = top_state.borrow_mut();
+                    st.pending.take()
+                };
+                if let Some(p) = prev {
+                    reject_orientation_deferred(
+                        &p.realm,
+                        &p.deferred,
+                        "AbortError",
+                        "A new orientation lock request replaced this request.",
+                    );
+                }
+                let deferred = s.deferred()?;
+                let promise = deferred.promise.get(s);
+                let gen = {
+                    let mut st = top_state.borrow_mut();
+                    st.next_gen += 1;
+                    let g = st.next_gen;
+                    st.pending = Some(PendingOrientationLock {
+                        gen: g,
+                        page: Rc::downgrade(page),
+                        realm: s.realm().downgrade(),
+                        deferred,
+                    });
+                    g
+                };
+                let page_weak = Rc::downgrade(page);
+                let top_weak = Rc::downgrade(&top);
+                let top_state_weak = Rc::downgrade(&top_state);
+                top.post_task(Box::new(move || {
+                    let Some(top_state) = top_state_weak.upgrade() else { return };
+                    let pending = {
+                        let mut st = top_state.borrow_mut();
+                        if st.pending.as_ref().is_none_or(|p| p.gen != gen) {
+                            return;
+                        }
+                        st.pending.take()
+                    };
+                    let Some(pending) = pending else { return };
+                    let Some(page) = page_weak.upgrade() else {
+                        reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document was unloaded.");
+                        return;
+                    };
+                    if !page.is_fully_active() {
+                        reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document is no longer active.");
+                        return;
                     }
-                }
-            }));
-            Ok(promise)
+                    if page.is_hidden() {
+                        reject_orientation_deferred(&pending.realm, &pending.deferred, "SecurityError", "Document became hidden.");
+                        return;
+                    }
+                    let Some(top) = top_weak.upgrade() else { return };
+                    let old = screen_orientation(&top);
+                    let next = resolve_locked_orientation(&top, &orientation);
+                    top_state.borrow_mut().locked = Some(next.clone());
+                    if next != old {
+                        dispatch_orientation_change(&top_state);
+                    }
+                    if let Some(realm) = pending.realm.upgrade() {
+                        if let Ok(s) = realm.scope() {
+                            let _ = pending.deferred.resolve(&s, s.undefined());
+                        }
+                    }
+                }));
+                Ok(promise)
+            })
         });
         def.method("unlock", 0, |s, d, _a| {
             let page = d.page();

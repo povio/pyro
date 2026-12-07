@@ -2622,13 +2622,7 @@ fn nel_failure(e: &SendError) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Whether `e` is a connection that ended: the peer reset it or closed it, or hyper found it closed before the
-/// message was complete. A connect failure and a malformed response are not.
-fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
-    if e.is_connect() {
-        return false;
-    }
-    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+fn is_eof_error(mut src: Option<&(dyn std::error::Error + 'static)>) -> bool {
     while let Some(s) = src {
         if s.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message()) {
             return true;
@@ -2642,6 +2636,12 @@ fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
         src = s.source();
     }
     false
+}
+
+/// Whether `e` is a connection that ended: the peer reset it or closed it, or hyper found it closed before the
+/// message was complete. A connect failure and a malformed response are not.
+fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
+    !e.is_connect() && is_eof_error(std::error::Error::source(e))
 }
 
 /// A response head arrived: its connection has served a request (see `ConnState`).
@@ -4361,7 +4361,13 @@ impl Io {
             let (mut encoded, mut decoded) = (0u64, 0u64);
             let observed = self.shared.observed();
             while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|e| NetError::Other(e.to_string()))?;
+                let frame = frame.map_err(|e| {
+                    if is_eof_error(Some(&e)) {
+                        NetError::Incomplete { encoded, decoded, message: e.to_string() }
+                    } else {
+                        NetError::Other(e.to_string())
+                    }
+                })?;
                 let Ok(data) = frame.into_data() else { continue };
                 encoded += data.len() as u64;
                 let out = decoder.push(&data)?;

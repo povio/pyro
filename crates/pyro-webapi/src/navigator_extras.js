@@ -2625,23 +2625,27 @@
     }
     getPorts() {
       if (!serialData.has(this)) return rejected(illegalOp('getPorts', 'Serial'));
-      if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
-        return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      return resolved([]);
+      return native.whenActivated(() => {
+        if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
+          return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        return resolved([]);
+      });
     }
     requestPort(options = undefined) {
       if (!serialData.has(this)) return rejected(illegalOp('requestPort', 'Serial'));
       if (options !== undefined && options !== null && typeof options !== 'object') {
         return rejected(new TypeErrorC("Failed to execute 'requestPort' on 'Serial': parameter 1 is not an object."));
       }
-      if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
-        return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      if (!native.hasActivation()) {
-        return rejected(new DOMExceptionC("Must be handling a user gesture to show a permission request.", 'SecurityError'));
-      }
-      return rejected(new DOMExceptionC('No port selected by the user.', 'NotFoundError'));
+      return native.whenActivated(() => {
+        if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
+          return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        if (!native.hasActivation()) {
+          return rejected(new DOMExceptionC("Must be handling a user gesture to show a permission request.", 'SecurityError'));
+        }
+        return rejected(new DOMExceptionC('No port selected by the user.', 'NotFoundError'));
+      });
     }
   }
   speechHandler(Serial.prototype, 'connect', serialData, 'Serial');
@@ -2662,20 +2666,24 @@
     }
     getDevices() {
       if (!hidData.has(this)) return rejected(illegalOp('getDevices', 'HID'));
-      if (!native.hasTupleOrigin() || !native.policy('hid')) {
-        return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      return resolved([]);
+      return native.whenActivated(() => {
+        if (!native.hasTupleOrigin() || !native.policy('hid')) {
+          return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        return resolved([]);
+      });
     }
     requestDevice(options) {
       if (!hidData.has(this)) return rejected(illegalOp('requestDevice', 'HID'));
       if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
         return rejected(new TypeErrorC("Failed to execute 'requestDevice' on 'HID': 1 argument required."));
       }
-      if (!native.hasTupleOrigin() || !native.policy('hid')) {
-        return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      return resolved([]);
+      return native.whenActivated(() => {
+        if (!native.hasTupleOrigin() || !native.policy('hid')) {
+          return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        return resolved([]);
+      });
     }
   }
   speechHandler(HID.prototype, 'connect', hidData, 'HID');

@@ -979,8 +979,15 @@ fn timed_sink_with(
                         // or a dictionary that was never offered) failed after a head arrived: the
                         // entry keeps that response's fields, `contentEncoding` among them, as Chrome's
                         // does (WPT resource-timing/content-encoding). Any other failure left no response.
-                        if !matches!(error, pyro_net::NetError::Decode(_)) {
-                            report.response = None;
+                        match error {
+                            pyro_net::NetError::Incomplete { encoded, decoded, .. } => {
+                                if let Some(r) = report.response.as_mut() {
+                                    r.encoded = *encoded;
+                                    r.decoded = *decoded;
+                                }
+                            }
+                            pyro_net::NetError::Decode(_) => {}
+                            _ => report.response = None,
                         }
                         post_report(post.then_some(&poster), &inbox, page_id, report);
                     }
@@ -1058,8 +1065,15 @@ pub(crate) fn timed_sink_callback(
                 if let Some(mut report) = report.take() {
                     if *error != pyro_net::NetError::Aborted {
                         report.end = Instant::now();
-                        if !matches!(error, pyro_net::NetError::Decode(_)) {
-                            report.response = None;
+                        match error {
+                            pyro_net::NetError::Incomplete { encoded, decoded, .. } => {
+                                if let Some(r) = report.response.as_mut() {
+                                    r.encoded = *encoded;
+                                    r.decoded = *decoded;
+                                }
+                            }
+                            pyro_net::NetError::Decode(_) => {}
+                            _ => report.response = None,
                         }
                         if let Some(cb) = on_report.take() {
                             cb(report);

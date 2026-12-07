@@ -4144,6 +4144,7 @@
           return PromiseC.reject(dom(`Required feature '${String(raw)}' is not supported.`, 'NotSupportedError'));
         }
       }
+      return native.whenActivated(() => {
       if (!native.xrSpatialTrackingAllowed() && (m !== 'inline' || req.some((f) => f !== 'viewer'))) {
         return PromiseC.reject(dom("XR spatial tracking is not allowed in this document.", 'NotSupportedError'));
       }
@@ -4277,6 +4278,7 @@
         if (dev.world && enabled.has('plane-detection')) dev._syncPlanesFromWorld(dev.world);
       }
       return PromiseC.resolve(session);
+      });
     }
   }
   handler(XRSystem, 'devicechange', (o) => { if (o !== xrSingleton) throw new TypeErrorC('Illegal invocation'); return xrSystemState; });

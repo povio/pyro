@@ -193,7 +193,7 @@
       if (!native.active()) return;
       st.state = 'activating';
       const gen = ++st.gen;
-      native.post(() => begin(st, gen));
+      native.post(() => native.whenActivated(() => begin(st, gen)));
     }
     stop() {
       const st = need(this, 'stop');
