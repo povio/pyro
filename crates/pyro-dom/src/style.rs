@@ -445,6 +445,7 @@ fn consume_declaration(p: &mut Parser<'_>, src: &str, name: &str) -> Option<Decl
     let mut first: Option<usize> = None;
     let mut last: Option<Span> = None;
     let mut prev: Option<Span> = None;
+    let mut saw_ws_or_comment = false;
     loop {
         let start = p.position().byte_index();
         let Some(tok) = next_tok(p) else { break };
@@ -454,6 +455,7 @@ fn consume_declaration(p: &mut Parser<'_>, src: &str, name: &str) -> Option<Decl
         consume_block_of(p, &tok);
         let end = p.position().byte_index();
         if matches!(tok, Token::WhiteSpace(_) | Token::Comment(_)) {
+            saw_ws_or_comment = true;
             continue;
         }
         let span = Span {
@@ -466,7 +468,10 @@ fn consume_declaration(p: &mut Parser<'_>, src: &str, name: &str) -> Option<Decl
         prev = last;
         last = Some(span);
     }
-    let value_start = first?;
+    let Some(value_start) = first else {
+        return (is_custom_property(name) && saw_ws_or_comment)
+            .then(|| Declaration { name: name.to_owned(), value: " ".to_owned(), important: false });
+    };
     let last = last?;
     let mut end = last.end;
     let mut important = false;

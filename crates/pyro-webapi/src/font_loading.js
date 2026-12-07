@@ -114,6 +114,9 @@
     #data = null;      // the face's bytes once loaded (or given)
     #css = false;
     #started = false;
+    #features = null;
+    #variations = null;
+    #palettes = null;
 
     constructor(family, source, descriptors = undefined) {
       if (family === CSS_FACE) {
@@ -192,6 +195,18 @@
       this.#familyName = `${value}`;
       this.#family = serializeFamily(this.#familyName);
       this.#changed();
+    }
+    get features() {
+      FontFace.#check(this);
+      return this.#features ??= new FontFaceFeatures(INTERNAL);
+    }
+    get variations() {
+      FontFace.#check(this);
+      return this.#variations ??= new FontFaceVariations(INTERNAL);
+    }
+    get palettes() {
+      FontFace.#check(this);
+      return this.#palettes ??= new FontFacePalettes(INTERNAL);
     }
 
     get status() {
@@ -679,14 +694,134 @@
       Object.defineProperty(proto, name, desc);
     }
   };
-  enumerate(FontFace.prototype, ['family', 'status', 'loaded', 'load']);
+  const INTERNAL = Symbol('font-loading-internal');
+
+  class FontFaceFeatures {
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+    }
+  }
+
+  class FontFaceVariationAxis {
+    #name;
+    #axisTag;
+    #minimumValue;
+    #maximumValue;
+    #defaultValue;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#name = `${arguments[1] ?? ''}`;
+      this.#axisTag = `${arguments[2] ?? ''}`;
+      this.#minimumValue = +(arguments[3] ?? 0);
+      this.#maximumValue = +(arguments[4] ?? 0);
+      this.#defaultValue = +(arguments[5] ?? 0);
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #axisTag in o)) throw new TypeError('Illegal invocation');
+    }
+    get name() { FontFaceVariationAxis.#check(this); return this.#name; }
+    get axisTag() { FontFaceVariationAxis.#check(this); return this.#axisTag; }
+    get minimumValue() { FontFaceVariationAxis.#check(this); return this.#minimumValue; }
+    get maximumValue() { FontFaceVariationAxis.#check(this); return this.#maximumValue; }
+    get defaultValue() { FontFaceVariationAxis.#check(this); return this.#defaultValue; }
+  }
+
+  class FontFaceVariations {
+    #axes;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#axes = arguments[1] ? [...arguments[1]] : [];
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #axes in o)) throw new TypeError('Illegal invocation');
+    }
+    get size() { FontFaceVariations.#check(this); return this.#axes.length; }
+    has(axis) {
+      FontFaceVariations.#check(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'has' on 'FontFaceVariations': 1 argument required, but only 0 present.");
+      return this.#axes.includes(axis);
+    }
+    forEach(callback, thisArg = undefined) {
+      FontFaceVariations.#check(this);
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'FontFaceVariations': The callback provided as parameter 1 is not a function.");
+      for (const axis of this.#axes) apply(callback, thisArg, [axis, axis, this]);
+    }
+    values() { FontFaceVariations.#check(this); return this.#axes[Symbol.iterator](); }
+    keys() { FontFaceVariations.#check(this); return this.#axes[Symbol.iterator](); }
+    entries() { FontFaceVariations.#check(this); return this.#axes.map((a) => [a, a])[Symbol.iterator](); }
+  }
+  Object.defineProperty(FontFaceVariations.prototype, Symbol.iterator, {
+    value: FontFaceVariations.prototype.values, writable: true, configurable: true,
+  });
+
+  class FontFacePalette {
+    #colors;
+    #light;
+    #dark;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#colors = arguments[1] ? [...arguments[1]] : [];
+      this.#light = !!arguments[2];
+      this.#dark = !!arguments[3];
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #colors in o)) throw new TypeError('Illegal invocation');
+    }
+    get length() { FontFacePalette.#check(this); return this.#colors.length; }
+    get usableWithLightBackground() { FontFacePalette.#check(this); return this.#light; }
+    get usableWithDarkBackground() { FontFacePalette.#check(this); return this.#dark; }
+  }
+
+  class FontFacePalettes {
+    #palettes;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#palettes = arguments[1] ? [...arguments[1]] : [];
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #palettes in o)) throw new TypeError('Illegal invocation');
+    }
+    get length() { FontFacePalettes.#check(this); return this.#palettes.length; }
+  }
+
+  for (const proto of [FontFacePalette.prototype, FontFacePalettes.prototype]) {
+    for (const m of ['entries', 'keys', 'values', 'forEach']) {
+      Object.defineProperty(proto, m, { value: Array.prototype[m], enumerable: true, writable: true, configurable: true });
+    }
+    Object.defineProperty(proto, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  }
+
+  enumerate(FontFace.prototype, ['family', 'status', 'loaded', 'load', 'features', 'variations', 'palettes']);
+  enumerate(FontFaceVariationAxis.prototype, ['name', 'axisTag', 'minimumValue', 'maximumValue', 'defaultValue']);
+  enumerate(FontFaceVariations.prototype, ['size', 'has', 'forEach', 'values', 'keys', 'entries']);
+  enumerate(FontFacePalette.prototype, ['length', 'usableWithLightBackground', 'usableWithDarkBackground']);
+  enumerate(FontFacePalettes.prototype, ['length']);
   enumerate(FontFaceSet.prototype, ['size', 'has', 'add', 'delete', 'clear', 'forEach', 'values', 'keys', 'entries', 'status', 'ready', 'check', 'load', 'onloading', 'onloadingdone', 'onloadingerror']);
   enumerate(FontFaceSetLoadEvent.prototype, ['fontfaces']);
-  for (const [cls, name] of [[FontFace, 'FontFace'], [FontFaceSet, 'FontFaceSet'], [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent']]) {
+  for (const [cls, name] of [
+    [FontFace, 'FontFace'],
+    [FontFaceFeatures, 'FontFaceFeatures'],
+    [FontFaceVariationAxis, 'FontFaceVariationAxis'],
+    [FontFaceVariations, 'FontFaceVariations'],
+    [FontFacePalette, 'FontFacePalette'],
+    [FontFacePalettes, 'FontFacePalettes'],
+    [FontFaceSet, 'FontFaceSet'],
+    [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent'],
+  ]) {
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
 
   const fonts = new FontFaceSet(inWindow ? CSS_FACE : WORKER_SET);
   if (inWindow) documentSet = fonts;
-  return { FontFace, FontFaceSet, FontFaceSetLoadEvent, fonts };
+  return {
+    FontFace,
+    FontFaceFeatures,
+    FontFaceVariationAxis,
+    FontFaceVariations,
+    FontFacePalette,
+    FontFacePalettes,
+    FontFaceSet,
+    FontFaceSetLoadEvent,
+    fonts,
+  };
 });

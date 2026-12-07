@@ -158,6 +158,25 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
                 for_property: id.clone(),
                 current_longhand: None,
             };
+            if shorthand == style::properties::ShorthandId::Outline {
+                use style::properties::LonghandId;
+                let mut out = String::new();
+                for (i, longhand) in [
+                    LonghandId::OutlineWidth,
+                    LonghandId::OutlineStyle,
+                    LonghandId::OutlineColor,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let decl = style.computed_or_resolved_declaration(longhand, Some(&mut context));
+                    decl.to_css(&mut out).ok()?;
+                }
+                return Some(out);
+            }
             let declarations: Vec<_> = shorthand
                 .longhands()
                 .map(|longhand| style.computed_or_resolved_declaration(longhand, Some(&mut context)))

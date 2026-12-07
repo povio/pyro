@@ -30,7 +30,18 @@ where
     W: pyro_js::JsClass,
     W::Data: crate::window::WindowHost,
 {
-    crate::lazy_module::lazy_globals!(def, MODULE, "FontFace", "FontFaceSet", "FontFaceSetLoadEvent");
+    crate::lazy_module::lazy_globals!(
+        def,
+        MODULE,
+        "FontFace",
+        "FontFaceFeatures",
+        "FontFaceVariationAxis",
+        "FontFaceVariations",
+        "FontFacePalette",
+        "FontFacePalettes",
+        "FontFaceSet",
+        "FontFaceSetLoadEvent"
+    );
 }
 
 /// `document.fonts` / `self.fonts`: the realm's set.
