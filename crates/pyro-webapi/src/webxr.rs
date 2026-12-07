@@ -143,6 +143,9 @@ where
         "XRMediaCylinderLayer",
         "XRMediaEquirectLayer",
         "XRDOMOverlayState",
+        "XRVisibilityMaskChangeEvent",
+        "XRPermissionStatus",
+        "XRLayerEvent",
     );
     crate::lazy_module::lazy_globals!(
         def,

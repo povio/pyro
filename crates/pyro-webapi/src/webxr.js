@@ -18,6 +18,11 @@
 
   const dom = (msg, name) => new DOMException(msg, name);
   const illegal = (name) => new TypeErrorC(`Illegal constructor: ${name}`);
+  const slot = (map, self) => {
+    const st = map.get(self);
+    if (!st) throw new TypeErrorC('Illegal invocation');
+    return st;
+  };
   const idl = (ctor, name, zeroLen = false) => {
     O.defineProperty(ctor.prototype, Symbol.toStringTag, { value: name, configurable: true });
     if (zeroLen) O.defineProperty(ctor, 'length', { value: 0, configurable: true });
@@ -316,13 +321,14 @@
   idl(XRRay, 'XRRay');
 
   // ---- Events ---------------------------------------------------------------------------------
+  const xrEvents = new WeakMapC();
   class XRSessionEvent extends EventC {
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.session) throw new TypeErrorC("Failed to construct 'XRSessionEvent': session is required.");
       super(type, init);
-      this._session = init.session;
+      xrEvents.set(this, { session: init.session });
     }
-    get session() { return this._session; }
+    get session() { return slot(xrEvents, this).session; }
   }
   idl(XRSessionEvent, 'XRSessionEvent');
 
@@ -330,11 +336,10 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.frame || !init.inputSource) throw new TypeErrorC("Failed to construct 'XRInputSourceEvent': frame and inputSource are required.");
       super(type, init);
-      this._frame = init.frame;
-      this._inputSource = init.inputSource;
+      xrEvents.set(this, { frame: init.frame, inputSource: init.inputSource });
     }
-    get frame() { return this._frame; }
-    get inputSource() { return this._inputSource; }
+    get frame() { return slot(xrEvents, this).frame; }
+    get inputSource() { return slot(xrEvents, this).inputSource; }
   }
   idl(XRInputSourceEvent, 'XRInputSourceEvent');
 
@@ -342,13 +347,15 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.session || !init.added || !init.removed) throw new TypeErrorC("Failed to construct 'XRInputSourcesChangeEvent': session, added, removed are required.");
       super(type, init);
-      this._session = init.session;
-      this._added = O.freeze(Array.from(init.added));
-      this._removed = O.freeze(Array.from(init.removed));
+      xrEvents.set(this, {
+        session: init.session,
+        added: O.freeze(Array.from(init.added)),
+        removed: O.freeze(Array.from(init.removed)),
+      });
     }
-    get session() { return this._session; }
-    get added() { return this._added; }
-    get removed() { return this._removed; }
+    get session() { return slot(xrEvents, this).session; }
+    get added() { return slot(xrEvents, this).added; }
+    get removed() { return slot(xrEvents, this).removed; }
   }
   idl(XRInputSourcesChangeEvent, 'XRInputSourcesChangeEvent');
 
@@ -356,13 +363,60 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.referenceSpace) throw new TypeErrorC("Failed to construct 'XRReferenceSpaceEvent': referenceSpace is required.");
       super(type, init);
-      this._referenceSpace = init.referenceSpace;
-      this._transform = init.transform || null;
+      xrEvents.set(this, {
+        referenceSpace: init.referenceSpace,
+        transform: init.transform || null,
+      });
     }
-    get referenceSpace() { return this._referenceSpace; }
-    get transform() { return this._transform; }
+    get referenceSpace() { return slot(xrEvents, this).referenceSpace; }
+    get transform() { return slot(xrEvents, this).transform; }
   }
   idl(XRReferenceSpaceEvent, 'XRReferenceSpaceEvent');
+
+  class XRVisibilityMaskChangeEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2 || !init || !init.session || init.eye === undefined || init.index === undefined) {
+        throw new TypeErrorC("Failed to construct 'XRVisibilityMaskChangeEvent': session, eye, index are required.");
+      }
+      super(type, init);
+      xrEvents.set(this, {
+        session: init.session,
+        eye: String(init.eye),
+        index: init.index >>> 0,
+        vertices: init.vertices instanceof Float32ArrayC ? init.vertices : new Float32ArrayC(init.vertices || 0),
+        indices: init.indices instanceof Uint32Array ? init.indices : new Uint32Array(init.indices || 0),
+      });
+    }
+    get session() { return slot(xrEvents, this).session; }
+    get eye() { return slot(xrEvents, this).eye; }
+    get index() { return slot(xrEvents, this).index; }
+    get vertices() { return slot(xrEvents, this).vertices; }
+    get indices() { return slot(xrEvents, this).indices; }
+  }
+  idl(XRVisibilityMaskChangeEvent, 'XRVisibilityMaskChangeEvent');
+
+  class XRLayerEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2 || !init || !init.layer) throw new TypeErrorC("Failed to construct 'XRLayerEvent': layer is required.");
+      super(type, init);
+      xrEvents.set(this, { layer: init.layer });
+    }
+    get layer() { return slot(xrEvents, this).layer; }
+  }
+  idl(XRLayerEvent, 'XRLayerEvent');
+
+  const xrPermStatuses = new WeakMapC();
+  const BasePermStatus = typeof globalThis.PermissionStatus === 'function' ? globalThis.PermissionStatus : EventTargetC;
+  class XRPermissionStatus extends BasePermStatus {
+    constructor(t, granted = []) {
+      if (t !== token) throw illegal('XRPermissionStatus');
+      super();
+      xrPermStatuses.set(this, { granted: O.freeze(granted.slice()) });
+    }
+    get granted() { return slot(xrPermStatuses, this).granted; }
+    set granted(v) { slot(xrPermStatuses, this).granted = O.freeze(Array.from(v || []).map(String)); }
+  }
+  idl(XRPermissionStatus, 'XRPermissionStatus');
 
   // ---- Spaces ---------------------------------------------------------------------------------
   const spaces = new WeakMapC();
@@ -422,50 +476,48 @@
   idl(XRJointSpace, 'XRJointSpace');
 
   // ---- Poses, Views, Viewports ----------------------------------------------------------------
+  const xrPoses = new WeakMapC();
   class XRPose {
-    constructor(t, transform, emulatedPosition = false, linearVelocity = null, angularVelocity = null) {
+    constructor(t, transform, emulatedPosition = false, linearVelocity = null, angularVelocity = null, extra = {}) {
       if (t !== token) throw illegal('XRPose');
-      this._transform = transform;
-      this._emulatedPosition = !!emulatedPosition;
-      this._linearVelocity = linearVelocity;
-      this._angularVelocity = angularVelocity;
+      xrPoses.set(this, O.assign({
+        transform,
+        emulatedPosition: !!emulatedPosition,
+        linearVelocity,
+        angularVelocity,
+      }, extra));
     }
-    get transform() { return this._transform; }
-    get emulatedPosition() { return this._emulatedPosition; }
-    get linearVelocity() { return this._linearVelocity; }
-    get angularVelocity() { return this._angularVelocity; }
+    get transform() { return slot(xrPoses, this).transform; }
+    get emulatedPosition() { return slot(xrPoses, this).emulatedPosition; }
+    get linearVelocity() { return slot(xrPoses, this).linearVelocity; }
+    get angularVelocity() { return slot(xrPoses, this).angularVelocity; }
   }
   idl(XRPose, 'XRPose');
 
   class XRJointPose extends XRPose {
     constructor(t, transform, radius = 0.01) {
-      super(t, transform, false);
-      this._radius = radius;
+      super(t, transform, false, null, null, { radius });
     }
-    get radius() {
-      if (!O.prototype.hasOwnProperty.call(this, '_radius')) throw new TypeErrorC('Illegal invocation');
-      return this._radius;
-    }
+    get radius() { return slot(xrPoses, this).radius; }
   }
   idl(XRJointPose, 'XRJointPose');
 
   class XRViewerPose extends XRPose {
     constructor(t, transform, views, emulatedPosition = false) {
-      super(t, transform, emulatedPosition);
-      this._views = O.freeze(views);
+      super(t, transform, emulatedPosition, null, null, { views: O.freeze(views) });
     }
-    get views() { return this._views; }
+    get views() { return slot(xrPoses, this).views; }
   }
   idl(XRViewerPose, 'XRViewerPose');
 
+  const xrCameras = new WeakMapC();
   class XRCamera {
     constructor(t, width, height) {
       if (t !== token) throw illegal('XRCamera');
-      this._width = width;
-      this._height = height;
+      xrCameras.set(this, { width, height });
     }
-    get width() { return this._width; }
-    get height() { return this._height; }
+    get width() { return slot(xrCameras, this).width; }
+    get height() { return slot(xrCameras, this).height; }
   }
   idl(XRCamera, 'XRCamera');
 
@@ -475,31 +527,39 @@
       if (t !== token) throw illegal('XRView');
       xrViews.set(this, info);
     }
-    get eye() { return xrViews.get(this).eye; }
-    get projectionMatrix() { return xrViews.get(this).projectionMatrix; }
-    get transform() { return xrViews.get(this).transform; }
-    get recommendedViewportScale() { return xrViews.get(this).recommendedViewportScale; }
-    get isFirstPersonObserver() { return !!xrViews.get(this).isFirstPersonObserver; }
-    get camera() { return xrViews.get(this).camera || null; }
+    get eye() { return slot(xrViews, this).eye; }
+    get index() { return slot(xrViews, this).index ?? 0; }
+    get projectionMatrix() { return slot(xrViews, this).projectionMatrix; }
+    get transform() { return slot(xrViews, this).transform; }
+    get recommendedViewportScale() { return slot(xrViews, this).recommendedViewportScale; }
+    get isFirstPersonObserver() { return !!slot(xrViews, this).isFirstPersonObserver; }
+    get camera() { return slot(xrViews, this).camera || null; }
     requestViewportScale(scale) {
-      const st = xrViews.get(this);
-      if (scale === null || scale === undefined) { st.requestedScale = null; return; }
+      const st = slot(xrViews, this);
+      const ss = sessions.get(st.session);
+      if (scale === null || scale === undefined) {
+        st.requestedScale = null;
+        if (ss) ss.requestedViewportScale = null;
+        return;
+      }
       const n = +scale;
       if (n <= 0 || n > 1 || Number.isNaN(n)) return;
       st.requestedScale = n;
+      if (ss) ss.requestedViewportScale = n;
     }
   }
   idl(XRView, 'XRView');
 
+  const xrViewports = new WeakMapC();
   class XRViewport {
     constructor(t, x, y, width, height) {
       if (t !== token) throw illegal('XRViewport');
-      this._x = x; this._y = y; this._width = width; this._height = height;
+      xrViewports.set(this, { x, y, width, height });
     }
-    get x() { return this._x; }
-    get y() { return this._y; }
-    get width() { return this._width; }
-    get height() { return this._height; }
+    get x() { return slot(xrViewports, this).x; }
+    get y() { return slot(xrViewports, this).y; }
+    get width() { return slot(xrViewports, this).width; }
+    get height() { return slot(xrViewports, this).height; }
   }
   idl(XRViewport, 'XRViewport');
 
@@ -534,13 +594,14 @@
       if (t !== token) throw illegal('XRInputSource');
       inputSourcesMap.set(this, info);
     }
-    get handedness() { return inputSourcesMap.get(this).handedness; }
-    get targetRayMode() { return inputSourcesMap.get(this).targetRayMode; }
-    get targetRaySpace() { return inputSourcesMap.get(this).targetRaySpace; }
-    get gripSpace() { return inputSourcesMap.get(this).gripSpace; }
-    get profiles() { return inputSourcesMap.get(this).profiles; }
-    get gamepad() { return inputSourcesMap.get(this).gamepad || null; }
-    get hand() { return inputSourcesMap.get(this).hand || null; }
+    get handedness() { return slot(inputSourcesMap, this).handedness; }
+    get targetRayMode() { return slot(inputSourcesMap, this).targetRayMode; }
+    get targetRaySpace() { return slot(inputSourcesMap, this).targetRaySpace; }
+    get gripSpace() { return slot(inputSourcesMap, this).gripSpace; }
+    get profiles() { return slot(inputSourcesMap, this).profiles; }
+    get gamepad() { return slot(inputSourcesMap, this).gamepad || null; }
+    get hand() { return slot(inputSourcesMap, this).hand || null; }
+    get skipRendering() { return !!slot(inputSourcesMap, this).skipRendering; }
   }
   idl(XRInputSource, 'XRInputSource');
 
@@ -554,8 +615,8 @@
             return target._list[+prop];
           }
           if (prop === 'length') return target._list.length;
-          if (prop === Symbol.iterator) return () => target._list[Symbol.iterator]();
-          const v = Reflect.get(target, prop, target);
+          const v = Reflect.get(target, prop, receiver);
+          if (v === Array.prototype[prop]) return v;
           return typeof v === 'function' ? v.bind(target) : v;
         },
         has(target, prop) {
@@ -576,13 +637,12 @@
       });
     }
     get length() { return this._list.length; }
-    entries() { return this._list.entries(); }
-    keys() { return this._list.keys(); }
-    values() { return this._list.values(); }
-    forEach(cb, thisArg = undefined) { this._list.forEach((v, i) => cb.call(thisArg, v, i, this)); }
-    [Symbol.iterator]() { return this._list[Symbol.iterator](); }
   }
-  idl(XRInputSourceArray, 'XRInputSourceArray');
+  for (const m of ['entries', 'keys', 'values', 'forEach', Symbol.iterator]) {
+    O.defineProperty(XRInputSourceArray.prototype, m, { value: Array.prototype[m], writable: true, configurable: true, enumerable: typeof m === 'string' });
+  }
+  O.defineProperty(XRInputSourceArray.prototype, Symbol.toStringTag, { value: 'XRInputSourceArray', configurable: true });
+  O.defineProperty(XRInputSourceArray.prototype, 'length', { enumerable: true, configurable: true, get: O.getOwnPropertyDescriptor(XRInputSourceArray.prototype, 'length').get });
 
   // ---- Lightweight WebGL1 / WebGL2 Context ----------------------------------------------------
   const glContexts = new WeakMapC();
@@ -1069,6 +1129,7 @@
     isContextLost() { return glContexts.get(this).lost; }
     makeXRCompatible() {
       const st = glContexts.get(this);
+      if (!st) return PromiseC.reject(new TypeErrorC("Failed to execute 'makeXRCompatible' on 'WebGLRenderingContext': Illegal invocation"));
       if (!native.xrSpatialTrackingAllowed()) {
         return PromiseC.reject(dom("XR spatial tracking is not allowed in this document.", 'SecurityError'));
       }
@@ -2125,27 +2186,31 @@
         framebuffer: fb, framebufferWidth: w, framebufferHeight: h,
       });
     }
-    get antialias() { return webglLayers.get(this).antialias; }
-    get ignoreDepthValues() { return webglLayers.get(this).ignoreDepthValues; }
-    get fixedFoveation() { return webglLayers.get(this).fixedFoveation; }
-    set fixedFoveation(v) { webglLayers.get(this).fixedFoveation = MathC.max(0, MathC.min(1, +v || 0)); }
-    get framebuffer() { return webglLayers.get(this).framebuffer; }
-    get framebufferWidth() { return webglLayers.get(this).framebufferWidth; }
-    get framebufferHeight() { return webglLayers.get(this).framebufferHeight; }
+    get antialias() { return slot(webglLayers, this).antialias; }
+    get ignoreDepthValues() { return slot(webglLayers, this).ignoreDepthValues; }
+    get fixedFoveation() { return slot(webglLayers, this).fixedFoveation; }
+    set fixedFoveation(v) { slot(webglLayers, this).fixedFoveation = MathC.max(0, MathC.min(1, +v || 0)); }
+    get framebuffer() { return slot(webglLayers, this).framebuffer; }
+    get framebufferWidth() { return slot(webglLayers, this).framebufferWidth; }
+    get framebufferHeight() { return slot(webglLayers, this).framebufferHeight; }
     getViewport(view) {
-      const st = webglLayers.get(this);
+      const st = slot(webglLayers, this);
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getViewport' on 'XRWebGLLayer': 1 argument required.");
       const vst = xrViews.get(view);
       if (!vst || vst.session !== st.session) return null;
-      const scale = vst.requestedScale || 1.0;
+      if (vst.cachedViewportScale === undefined) {
+        vst.cachedViewportScale = vst.requestedScale ?? 1.0;
+      }
+      const scale = vst.cachedViewportScale;
       const ss = sessions.get(st.session);
       if (ss.mode === 'inline') {
-        return new XRViewport(token, 0, 0, MathC.floor(st.framebufferWidth * scale), MathC.floor(st.framebufferHeight * scale));
+        return new XRViewport(token, 0, 0, MathC.max(1, MathC.floor(st.framebufferWidth * scale)), MathC.max(1, MathC.floor(st.framebufferHeight * scale)));
       }
       const views = vst.allViews || [view];
       const n = views.length || 1;
       const idx = MathC.max(0, vst.index || 0);
-      const vw = MathC.floor((st.framebufferWidth / n) * scale);
-      const vh = MathC.floor(st.framebufferHeight * scale);
+      const vw = MathC.max(1, MathC.floor((st.framebufferWidth / n) * scale));
+      const vh = MathC.max(1, MathC.floor(st.framebufferHeight * scale));
       const vx = MathC.floor((st.framebufferWidth / n) * idx);
       return new XRViewport(token, vx, 0, vw, vh);
     }
@@ -2158,155 +2223,207 @@
     }
   }
   idl(XRWebGLLayer, 'XRWebGLLayer');
+  {
+    const d = O.getOwnPropertyDescriptor(XRWebGLLayer, 'getNativeFramebufferScaleFactor');
+    if (d) { d.enumerable = true; O.defineProperty(XRWebGLLayer, 'getNativeFramebufferScaleFactor', d); }
+  }
 
   // ---- Composition Layers & SubImages ---------------------------------------------------------
+  const compLayers = new WeakMapC();
   class XRCompositionLayer extends XRLayer {
-    constructor(t, init = {}) {
+    constructor(t, init = {}, extra = {}) {
       super(t);
-      this._layout = init.layout || 'mono';
-      this._blendTextureSourceAlpha = init.blendTextureSourceAlpha !== false;
-      this._forceMonoPresentation = !!init.forceMonoPresentation;
-      this._opacity = 1.0;
-      this._mipLevels = init.mipLevels || 1;
-      this._quality = 'default';
-      this._needsRedraw = true;
-      this._destroyed = false;
+      compLayers.set(this, O.assign({
+        layout: init.layout || 'mono',
+        blendTextureSourceAlpha: init.blendTextureSourceAlpha !== false,
+        forceMonoPresentation: !!init.forceMonoPresentation,
+        opacity: 1.0,
+        mipLevels: init.mipLevels || 1,
+        quality: 'default',
+        needsRedraw: true,
+        destroyed: false,
+        handlers: O.create(null),
+      }, extra));
     }
-    get layout() { return this._layout; }
-    get blendTextureSourceAlpha() { return this._blendTextureSourceAlpha; }
-    set blendTextureSourceAlpha(v) { this._blendTextureSourceAlpha = !!v; }
-    get forceMonoPresentation() { return this._forceMonoPresentation; }
-    set forceMonoPresentation(v) { this._forceMonoPresentation = !!v; }
-    get opacity() { return this._opacity; }
-    set opacity(v) { this._opacity = +v; }
-    get mipLevels() { return this._mipLevels; }
-    get quality() { return this._quality; }
-    set quality(v) { this._quality = String(v); }
-    get needsRedraw() { return this._needsRedraw; }
-    destroy() { this._destroyed = true; }
+    get layout() { return slot(compLayers, this).layout; }
+    get blendTextureSourceAlpha() { return slot(compLayers, this).blendTextureSourceAlpha; }
+    set blendTextureSourceAlpha(v) { slot(compLayers, this).blendTextureSourceAlpha = !!v; }
+    get forceMonoPresentation() { return slot(compLayers, this).forceMonoPresentation; }
+    set forceMonoPresentation(v) { slot(compLayers, this).forceMonoPresentation = !!v; }
+    get opacity() { return slot(compLayers, this).opacity; }
+    set opacity(v) { slot(compLayers, this).opacity = +v; }
+    get mipLevels() { return slot(compLayers, this).mipLevels; }
+    get quality() { return slot(compLayers, this).quality; }
+    set quality(v) { slot(compLayers, this).quality = String(v); }
+    get needsRedraw() { return slot(compLayers, this).needsRedraw; }
+    destroy() { slot(compLayers, this).destroyed = true; }
   }
   idl(XRCompositionLayer, 'XRCompositionLayer');
 
   class XRProjectionLayer extends XRCompositionLayer {
     constructor(t, init = {}) {
-      super(t, init);
-      this._textureWidth = init.textureWidth || 512;
-      this._textureHeight = init.textureHeight || 512;
-      this._textureArrayLength = init.textureArrayLength || 1;
-      this._ignoreDepthValues = !!init.ignoreDepthValues;
-      this._fixedFoveation = 0;
+      super(t, init, {
+        textureWidth: init.textureWidth || 512,
+        textureHeight: init.textureHeight || 512,
+        textureArrayLength: init.textureArrayLength || 1,
+        ignoreDepthValues: !!init.ignoreDepthValues,
+        fixedFoveation: 0,
+        deltaPose: null,
+      });
     }
-    get textureWidth() { return this._textureWidth; }
-    get textureHeight() { return this._textureHeight; }
-    get textureArrayLength() { return this._textureArrayLength; }
-    get ignoreDepthValues() { return this._ignoreDepthValues; }
-    get fixedFoveation() { return this._fixedFoveation; }
-    set fixedFoveation(v) { this._fixedFoveation = MathC.max(0, MathC.min(1, +v || 0)); }
+    get textureWidth() { return slot(compLayers, this).textureWidth; }
+    get textureHeight() { return slot(compLayers, this).textureHeight; }
+    get textureArrayLength() { return slot(compLayers, this).textureArrayLength; }
+    get ignoreDepthValues() { return slot(compLayers, this).ignoreDepthValues; }
+    get fixedFoveation() { return slot(compLayers, this).fixedFoveation; }
+    set fixedFoveation(v) { slot(compLayers, this).fixedFoveation = MathC.max(0, MathC.min(1, +v || 0)); }
+    get deltaPose() { return slot(compLayers, this).deltaPose; }
+    set deltaPose(v) { slot(compLayers, this).deltaPose = v || null; }
   }
   idl(XRProjectionLayer, 'XRProjectionLayer');
 
   class XRQuadLayer extends XRCompositionLayer {
     constructor(t, init = {}) {
-      super(t, init);
-      this.space = init.space || null;
-      this.transform = init.transform || new XRRigidTransform();
-      this.width = init.width === undefined ? 1.0 : +init.width;
-      this.height = init.height === undefined ? 1.0 : +init.height;
+      super(t, init, {
+        space: init.space || null,
+        transform: init.transform || new XRRigidTransform(),
+        width: init.width === undefined ? 1.0 : +init.width,
+        height: init.height === undefined ? 1.0 : +init.height,
+      });
     }
+    get space() { return slot(compLayers, this).space; }
+    set space(v) { slot(compLayers, this).space = v; }
+    get transform() { return slot(compLayers, this).transform; }
+    set transform(v) { slot(compLayers, this).transform = v; }
+    get width() { return slot(compLayers, this).width; }
+    set width(v) { slot(compLayers, this).width = +v; }
+    get height() { return slot(compLayers, this).height; }
+    set height(v) { slot(compLayers, this).height = +v; }
   }
+  handler(XRQuadLayer, 'redraw', (o) => compLayers.get(o));
   idl(XRQuadLayer, 'XRQuadLayer');
 
   class XRCylinderLayer extends XRCompositionLayer {
     constructor(t, init = {}) {
-      super(t, init);
-      this.space = init.space || null;
-      this.transform = init.transform || new XRRigidTransform();
-      this._radius = init.radius === undefined ? 2.0 : MathC.max(1e-4, +init.radius || 0);
-      this._centralAngle = init.centralAngle === undefined ? 0.78539 : MathC.min(1.9 * MathC.PI, MathC.max(1e-4, +init.centralAngle || 0));
-      this._aspectRatio = init.aspectRatio === undefined ? 2.0 : MathC.max(1e-4, +init.aspectRatio || 0);
+      super(t, init, {
+        space: init.space || null,
+        transform: init.transform || new XRRigidTransform(),
+        radius: init.radius === undefined ? 2.0 : MathC.max(1e-4, +init.radius || 0),
+        centralAngle: init.centralAngle === undefined ? 0.78539 : MathC.min(1.9 * MathC.PI, MathC.max(1e-4, +init.centralAngle || 0)),
+        aspectRatio: init.aspectRatio === undefined ? 2.0 : MathC.max(1e-4, +init.aspectRatio || 0),
+      });
     }
-    get radius() { return this._radius; }
-    set radius(v) { this._radius = MathC.max(1e-4, +v || 0); }
-    get centralAngle() { return this._centralAngle; }
-    set centralAngle(v) { this._centralAngle = MathC.min(1.9 * MathC.PI, MathC.max(1e-4, +v || 0)); }
-    get aspectRatio() { return this._aspectRatio; }
-    set aspectRatio(v) { this._aspectRatio = MathC.max(1e-4, +v || 0); }
+    get space() { return slot(compLayers, this).space; }
+    set space(v) { slot(compLayers, this).space = v; }
+    get transform() { return slot(compLayers, this).transform; }
+    set transform(v) { slot(compLayers, this).transform = v; }
+    get radius() { return slot(compLayers, this).radius; }
+    set radius(v) { slot(compLayers, this).radius = MathC.max(1e-4, +v || 0); }
+    get centralAngle() { return slot(compLayers, this).centralAngle; }
+    set centralAngle(v) { slot(compLayers, this).centralAngle = MathC.min(1.9 * MathC.PI, MathC.max(1e-4, +v || 0)); }
+    get aspectRatio() { return slot(compLayers, this).aspectRatio; }
+    set aspectRatio(v) { slot(compLayers, this).aspectRatio = MathC.max(1e-4, +v || 0); }
   }
+  handler(XRCylinderLayer, 'redraw', (o) => compLayers.get(o));
   idl(XRCylinderLayer, 'XRCylinderLayer');
 
   class XREquirectLayer extends XRCompositionLayer {
     constructor(t, init = {}) {
-      super(t, init);
-      this.space = init.space || null;
-      this.transform = init.transform || new XRRigidTransform();
-      this._radius = init.radius === undefined ? 0 : MathC.max(0, +init.radius);
-      this._centralHorizontalAngle = init.centralHorizontalAngle === undefined ? 2 * MathC.PI : MathC.max(0, MathC.min(2 * MathC.PI, +init.centralHorizontalAngle));
-      this._upperVerticalAngle = init.upperVerticalAngle === undefined ? MathC.PI / 2 : MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +init.upperVerticalAngle));
-      this._lowerVerticalAngle = init.lowerVerticalAngle === undefined ? -MathC.PI / 2 : MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +init.lowerVerticalAngle));
+      super(t, init, {
+        space: init.space || null,
+        transform: init.transform || new XRRigidTransform(),
+        radius: init.radius === undefined ? 0 : MathC.max(0, +init.radius),
+        centralHorizontalAngle: init.centralHorizontalAngle === undefined ? 2 * MathC.PI : MathC.max(0, MathC.min(2 * MathC.PI, +init.centralHorizontalAngle)),
+        upperVerticalAngle: init.upperVerticalAngle === undefined ? MathC.PI / 2 : MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +init.upperVerticalAngle)),
+        lowerVerticalAngle: init.lowerVerticalAngle === undefined ? -MathC.PI / 2 : MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +init.lowerVerticalAngle)),
+      });
     }
-    get radius() { return this._radius; }
-    set radius(v) { this._radius = MathC.max(0, +v); }
-    get centralHorizontalAngle() { return this._centralHorizontalAngle; }
-    set centralHorizontalAngle(v) { this._centralHorizontalAngle = MathC.max(0, MathC.min(2 * MathC.PI, +v)); }
-    get upperVerticalAngle() { return this._upperVerticalAngle; }
-    set upperVerticalAngle(v) { this._upperVerticalAngle = MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +v)); }
-    get lowerVerticalAngle() { return this._lowerVerticalAngle; }
-    set lowerVerticalAngle(v) { this._lowerVerticalAngle = MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +v)); }
+    get space() { return slot(compLayers, this).space; }
+    set space(v) { slot(compLayers, this).space = v; }
+    get transform() { return slot(compLayers, this).transform; }
+    set transform(v) { slot(compLayers, this).transform = v; }
+    get radius() { return slot(compLayers, this).radius; }
+    set radius(v) { slot(compLayers, this).radius = MathC.max(0, +v); }
+    get centralHorizontalAngle() { return slot(compLayers, this).centralHorizontalAngle; }
+    set centralHorizontalAngle(v) { slot(compLayers, this).centralHorizontalAngle = MathC.max(0, MathC.min(2 * MathC.PI, +v)); }
+    get upperVerticalAngle() { return slot(compLayers, this).upperVerticalAngle; }
+    set upperVerticalAngle(v) { slot(compLayers, this).upperVerticalAngle = MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +v)); }
+    get lowerVerticalAngle() { return slot(compLayers, this).lowerVerticalAngle; }
+    set lowerVerticalAngle(v) { slot(compLayers, this).lowerVerticalAngle = MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +v)); }
   }
+  handler(XREquirectLayer, 'redraw', (o) => compLayers.get(o));
   idl(XREquirectLayer, 'XREquirectLayer');
 
   class XRCubeLayer extends XRCompositionLayer {
     constructor(t, init = {}) {
-      super(t, init);
-      this.space = init.space || null;
-      this.orientation = init.orientation || new DOMPointReadOnlyC(0, 0, 0, 1);
+      super(t, init, {
+        space: init.space || null,
+        orientation: init.orientation || new DOMPointReadOnlyC(0, 0, 0, 1),
+      });
     }
+    get space() { return slot(compLayers, this).space; }
+    set space(v) { slot(compLayers, this).space = v; }
+    get orientation() { return slot(compLayers, this).orientation; }
+    set orientation(v) { slot(compLayers, this).orientation = v; }
   }
+  handler(XRCubeLayer, 'redraw', (o) => compLayers.get(o));
   idl(XRCubeLayer, 'XRCubeLayer');
 
+  const subImages = new WeakMapC();
   class XRSubImage {
-    constructor(t, viewport) { if (t !== token) throw illegal('XRSubImage'); this._viewport = viewport; }
-    get viewport() { return this._viewport; }
+    constructor(t, viewport, extra = {}) {
+      if (t !== token) throw illegal('XRSubImage');
+      subImages.set(this, O.assign({ viewport }, extra));
+    }
+    get viewport() { return slot(subImages, this).viewport; }
   }
   idl(XRSubImage, 'XRSubImage');
 
   class XRWebGLSubImage extends XRSubImage {
     constructor(t, viewport, w, h, texType = 'texture') {
-      super(t, viewport);
-      this._colorTexture = new WebGLTexture(token);
-      this._depthStencilTexture = new WebGLTexture(token);
-      this._motionVectorTexture = null;
-      this._imageIndex = texType === 'texture-array' ? 0 : null;
-      this._colorTextureWidth = w;
-      this._colorTextureHeight = h;
-      this._depthStencilTextureWidth = w;
-      this._depthStencilTextureHeight = h;
-      this._motionVectorTextureWidth = null;
-      this._motionVectorTextureHeight = null;
+      super(t, viewport, {
+        colorTexture: new WebGLTexture(token),
+        depthStencilTexture: new WebGLTexture(token),
+        motionVectorTexture: null,
+        imageIndex: texType === 'texture-array' ? 0 : null,
+        colorTextureWidth: w,
+        colorTextureHeight: h,
+        depthStencilTextureWidth: w,
+        depthStencilTextureHeight: h,
+        motionVectorTextureWidth: null,
+        motionVectorTextureHeight: null,
+      });
     }
-    get colorTexture() { return this._colorTexture; }
-    get depthStencilTexture() { return this._depthStencilTexture; }
-    get motionVectorTexture() { return this._motionVectorTexture; }
-    get imageIndex() { return this._imageIndex; }
-    get colorTextureWidth() { return this._colorTextureWidth; }
-    get colorTextureHeight() { return this._colorTextureHeight; }
-    get depthStencilTextureWidth() { return this._depthStencilTextureWidth; }
-    get depthStencilTextureHeight() { return this._depthStencilTextureHeight; }
-    get motionVectorTextureWidth() { return this._motionVectorTextureWidth; }
-    get motionVectorTextureHeight() { return this._motionVectorTextureHeight; }
+    get colorTexture() { return slot(subImages, this).colorTexture; }
+    get depthStencilTexture() { return slot(subImages, this).depthStencilTexture; }
+    get motionVectorTexture() { return slot(subImages, this).motionVectorTexture; }
+    get imageIndex() { return slot(subImages, this).imageIndex; }
+    get colorTextureWidth() { return slot(subImages, this).colorTextureWidth; }
+    get colorTextureHeight() { return slot(subImages, this).colorTextureHeight; }
+    get depthStencilTextureWidth() { return slot(subImages, this).depthStencilTextureWidth; }
+    get depthStencilTextureHeight() { return slot(subImages, this).depthStencilTextureHeight; }
+    get motionVectorTextureWidth() { return slot(subImages, this).motionVectorTextureWidth; }
+    get motionVectorTextureHeight() { return slot(subImages, this).motionVectorTextureHeight; }
   }
   idl(XRWebGLSubImage, 'XRWebGLSubImage');
 
   class XRMediaQuadLayer extends XRQuadLayer {}
   class XRMediaCylinderLayer extends XRCylinderLayer {}
   class XRMediaEquirectLayer extends XREquirectLayer {}
+  const mediaBindings = new WeakMapC();
   class XRMediaBinding {
     constructor(session) {
       if (!sessions.get(session)) throw new TypeErrorC("Failed to construct 'XRMediaBinding': invalid session.");
-      this._session = session;
+      mediaBindings.set(this, { session });
     }
-    createQuadLayer(video, init = {}) { return new XRMediaQuadLayer(token, init); }
+    createQuadLayer(video, init = {}) {
+      slot(mediaBindings, this);
+      if (arguments.length < 1) throw new TypeErrorC('video is required.');
+      return new XRMediaQuadLayer(token, init);
+    }
     createCylinderLayer(video, init = {}) {
+      slot(mediaBindings, this);
+      if (arguments.length < 1) throw new TypeErrorC('video is required.');
       const d = init || {};
       if (d.radius !== undefined && +d.radius < 0) throw new TypeErrorC('radius must be non-negative.');
       if (d.aspectRatio !== undefined && +d.aspectRatio <= 0) throw new TypeErrorC('aspectRatio must be positive.');
@@ -2315,51 +2432,58 @@
       }
       return new XRMediaCylinderLayer(token, d);
     }
-    createEquirectLayer(video, init = {}) { return new XRMediaEquirectLayer(token, init); }
+    createEquirectLayer(video, init = {}) {
+      slot(mediaBindings, this);
+      if (arguments.length < 1) throw new TypeErrorC('video is required.');
+      return new XRMediaEquirectLayer(token, init);
+    }
   }
   idl(XRMediaBinding, 'XRMediaBinding');
 
   // ---- Depth Sensing, Light Estimation, Hit Test, Anchors, Planes -----------------------------
+  const depthInfos = new WeakMapC();
   class XRDepthInformation {
     constructor(t, info) {
       if (t !== token) throw illegal('XRDepthInformation');
-      this._info = info;
+      depthInfos.set(this, info);
     }
-    get width() { return this._info.width; }
-    get height() { return this._info.height; }
-    get normDepthBufferFromNormView() { return this._info.normDepthBufferFromNormView; }
-    get rawValueToMeters() { return this._info.rawValueToMeters; }
-    get projectionMatrix() { return this._info.projectionMatrix; }
-    get transform() { return this._info.transform; }
+    get width() { return slot(depthInfos, this).width; }
+    get height() { return slot(depthInfos, this).height; }
+    get normDepthBufferFromNormView() { return slot(depthInfos, this).normDepthBufferFromNormView; }
+    get rawValueToMeters() { return slot(depthInfos, this).rawValueToMeters; }
+    get projectionMatrix() { return slot(depthInfos, this).projectionMatrix; }
+    get transform() { return slot(depthInfos, this).transform; }
   }
   idl(XRDepthInformation, 'XRDepthInformation');
 
   class XRCPUDepthInformation extends XRDepthInformation {
     constructor(t, info) { super(t, info); }
-    get data() { return this._info.data; }
+    get data() { return slot(depthInfos, this).data; }
     getDepthInMeters(x, y) {
+      const info = slot(depthInfos, this);
+      if (arguments.length < 2) throw new TypeErrorC('2 arguments required.');
       const nx = +x, ny = +y;
       if (nx < 0 || nx > 1 || ny < 0 || ny > 1 || Number.isNaN(nx) || Number.isNaN(ny)) {
         throw new RangeErrorC('Normalized coordinates must be in [0, 1].');
       }
-      const m = this._info.normDepthBufferFromNormView.matrix;
+      const m = info.normDepthBufferFromNormView.matrix;
       const bx = m[0]*nx + m[4]*ny + m[12];
       const by = m[1]*nx + m[5]*ny + m[13];
-      const col = MathC.min(this._info.width - 1, MathC.max(0, MathC.floor(bx * this._info.width)));
-      const row = MathC.min(this._info.height - 1, MathC.max(0, MathC.floor(by * this._info.height)));
-      const idx = row * this._info.width + col;
-      const dv = new DataView(this._info.data);
-      const raw = this._info.format === 'float32' ? dv.getFloat32(idx * 4, true) : dv.getUint16(idx * 2, true);
-      return raw * this._info.rawValueToMeters;
+      const col = MathC.min(info.width - 1, MathC.max(0, MathC.floor(bx * info.width)));
+      const row = MathC.min(info.height - 1, MathC.max(0, MathC.floor(by * info.height)));
+      const idx = row * info.width + col;
+      const dv = new DataView(info.data);
+      const raw = info.format === 'float32' ? dv.getFloat32(idx * 4, true) : dv.getUint16(idx * 2, true);
+      return raw * info.rawValueToMeters;
     }
   }
   idl(XRCPUDepthInformation, 'XRCPUDepthInformation');
 
   class XRWebGLDepthInformation extends XRDepthInformation {
     constructor(t, info) { super(t, info); }
-    get texture() { return this._info.texture; }
-    get textureType() { return this._info.textureType || 'texture'; }
-    get imageIndex() { return this._info.imageIndex ?? null; }
+    get texture() { return slot(depthInfos, this).texture; }
+    get textureType() { return slot(depthInfos, this).textureType || 'texture'; }
+    get imageIndex() { return slot(depthInfos, this).imageIndex ?? null; }
   }
   idl(XRWebGLDepthInformation, 'XRWebGLDepthInformation');
 
@@ -2388,22 +2512,42 @@
   }
   idl(XRLightEstimate, 'XRLightEstimate');
 
+  const xrAnchors = new WeakMapC();
   class XRAnchor {
     constructor(t, session, mat) {
       if (t !== token) throw illegal('XRAnchor');
-      this._session = session;
-      this._deleted = false;
-      this._mat = mat;
-      this._space = new XRSpace(token, { kind: 'anchor', session, anchor: this });
+      xrAnchors.set(this, {
+        session,
+        deleted: false,
+        paused: false,
+        mat,
+        space: new XRSpace(token, { kind: 'anchor', session, anchor: this }),
+        handle: null,
+      });
     }
     get anchorSpace() {
-      if (this._deleted) throw dom('Anchor has been deleted.', 'InvalidStateError');
-      return this._space;
+      const st = slot(xrAnchors, this);
+      if (st.deleted) throw dom('Anchor has been deleted.', 'InvalidStateError');
+      return st.space;
+    }
+    requestPersistentHandle() {
+      const st = xrAnchors.get(this);
+      if (!st) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (st.deleted) return PromiseC.reject(dom('Anchor has been deleted.', 'InvalidStateError'));
+      const ss = sessions.get(st.session);
+      if (!ss || ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
+      if (!ss.enabledFeatures.has('anchors')) return PromiseC.reject(dom('anchors feature not enabled.', 'NotSupportedError'));
+      if (!st.handle) {
+        st.handle = 'anchor-' + (++ss.nextAnchorId) + '-' + MathC.floor(MathC.random() * 1e9);
+        ss.persistentAnchors.set(st.handle, st.mat);
+      }
+      return PromiseC.resolve(st.handle);
     }
     delete() {
-      if (this._deleted) return;
-      this._deleted = true;
-      const ss = sessions.get(this._session);
+      const st = slot(xrAnchors, this);
+      if (st.deleted) return;
+      st.deleted = true;
+      const ss = sessions.get(st.session);
       if (ss) ss.anchors.delete(this);
     }
   }
@@ -2525,13 +2669,15 @@
   }
   idl(XRTransientInputHitTestResult, 'XRTransientInputHitTestResult');
 
+  const domOverlayStates = new WeakMapC();
   class XRDOMOverlayState {
-    constructor(t, type) { if (t !== token) throw illegal('XRDOMOverlayState'); this._type = type; }
-    get type() { return this._type; }
+    constructor(t, type) { if (t !== token) throw illegal('XRDOMOverlayState'); domOverlayStates.set(this, { type }); }
+    get type() { return slot(domOverlayStates, this).type; }
   }
   idl(XRDOMOverlayState, 'XRDOMOverlayState');
 
   // ---- XRWebGLBinding -------------------------------------------------------------------------
+  const glBindings = new WeakMapC();
   class XRWebGLBinding {
     constructor(session, context) {
       const ss = sessions.get(session);
@@ -2544,19 +2690,18 @@
       if (!gl.attrs.xrCompatible) {
         throw dom("Failed to construct 'XRWebGLBinding': WebGL context is not XR compatible.", 'InvalidStateError');
       }
-      this._session = session;
-      this._context = context;
+      glBindings.set(this, { session, context });
     }
-    get nativeProjectionScaleFactor() { return 1.0; }
-    get usesDepthValues() { return true; }
-    _checkColorFormat(d) {
-      const gl = glContexts.get(this._context);
+    get nativeProjectionScaleFactor() { slot(glBindings, this); return 1.0; }
+    get usesDepthValues() { slot(glBindings, this); return true; }
+    _checkColorFormat(wb, d) {
+      const gl = glContexts.get(wb.context);
       const WEBGL2_ONLY = [0x8058, 0x8C43, 0x8051, 0x8C41, 0x881A, 0x8814];
       if (!gl.isV2 && d.colorFormat !== undefined && WEBGL2_ONLY.includes(d.colorFormat)) {
         throw new TypeErrorC('colorFormat requires WebGL2.');
       }
       if (d.textureType === 'texture-array' && !gl.isV2) {
-        throw new TypeErrorC("textureType 'texture-array' requires WebGL2.");
+        throw dom("textureType 'texture-array' requires WebGL2.", 'InvalidStateError');
       }
       if (d.textureType !== 'texture-array' && d.layout === 'stereo') {
         d.layout = 'stereo-left-right';
@@ -2565,10 +2710,11 @@
       if (d.viewPixelHeight !== undefined && (+d.viewPixelHeight <= 0 || +d.viewPixelHeight > 4096)) throw new TypeErrorC('viewPixelHeight out of range.');
     }
     createProjectionLayer(init = {}) {
-      const ss = sessions.get(this._session);
+      const wb = slot(glBindings, this);
+      const ss = sessions.get(wb.session);
       if (ss.ended) throw dom('Session has ended.', 'InvalidStateError');
       const d = O.assign({}, init || {});
-      this._checkColorFormat(d);
+      this._checkColorFormat(wb, d);
       if (d.depthFormat === 0) d.ignoreDepthValues = true;
       const sf = d.scaleFactor === undefined ? 1.0 : MathC.max(0.2, MathC.min(2.0, +d.scaleFactor));
       d.textureWidth = MathC.round(512 * sf);
@@ -2576,10 +2722,11 @@
       return new XRProjectionLayer(token, d);
     }
     createQuadLayer(init = {}) {
+      const wb = slot(glBindings, this);
       const d = O.assign({}, init || {});
       if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRQuadLayer.");
       if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
-      this._checkColorFormat(d);
+      this._checkColorFormat(wb, d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.width !== undefined && +d.width <= 0) throw new TypeErrorC('width must be positive.');
       if (d.height !== undefined && +d.height <= 0) throw new TypeErrorC('height must be positive.');
@@ -2588,23 +2735,22 @@
       return new XRQuadLayer(token, d);
     }
     createCylinderLayer(init = {}) {
+      const wb = slot(glBindings, this);
       const d = O.assign({}, init || {});
       if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRCylinderLayer.");
       if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
-      this._checkColorFormat(d);
+      this._checkColorFormat(wb, d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
-      if (d.radius !== undefined && +d.radius <= 0) throw new TypeErrorC('radius must be positive.');
-      if (d.centralAngle !== undefined && (+d.centralAngle <= 0 || +d.centralAngle > 2 * MathC.PI)) throw new TypeErrorC('centralAngle out of range.');
-      if (d.aspectRatio !== undefined && +d.aspectRatio <= 0) throw new TypeErrorC('aspectRatio must be positive.');
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
       if (d.viewPixelHeight !== undefined && +d.viewPixelHeight <= 0) throw new TypeErrorC('viewPixelHeight must be positive.');
       return new XRCylinderLayer(token, d);
     }
     createEquirectLayer(init = {}) {
+      const wb = slot(glBindings, this);
       const d = O.assign({}, init || {});
       if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XREquirectLayer.");
       if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
-      this._checkColorFormat(d);
+      this._checkColorFormat(wb, d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius < 0) d.radius = 0;
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
@@ -2612,10 +2758,11 @@
       return new XREquirectLayer(token, d);
     }
     createCubeLayer(init = {}) {
+      const wb = slot(glBindings, this);
       const d = O.assign({}, init || {});
       if (d.layout === 'default' || d.layout === 'stereo') throw new TypeErrorC(`layout '${d.layout}' is not valid for XRCubeLayer.`);
       if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
-      this._checkColorFormat(d);
+      this._checkColorFormat(wb, d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
       if (d.viewPixelHeight !== undefined && +d.viewPixelHeight <= 0) throw new TypeErrorC('viewPixelHeight must be positive.');
@@ -2625,25 +2772,43 @@
       return new XRCubeLayer(token, d);
     }
     getSubImage(layer, frame, eye = 'none') {
+      slot(glBindings, this);
+      if (arguments.length < 2) throw new TypeErrorC('2 arguments required.');
       const f = xrFrames.get(frame);
       if (!f || !f.active) throw dom('XRFrame is not active.', 'InvalidStateError');
       const w = layer.textureWidth || 512, h = layer.textureHeight || 512;
       return new XRWebGLSubImage(token, new XRViewport(token, 0, 0, w, h), w, h);
     }
     getViewSubImage(layer, view) {
-      const w = layer.textureWidth || 512, h = layer.textureHeight || 512;
+      slot(glBindings, this);
+      if (arguments.length < 2) throw new TypeErrorC('2 arguments required.');
+      const vst = xrViews.get(view);
+      if (vst && vst.cachedViewportScale === undefined) {
+        vst.cachedViewportScale = vst.requestedScale ?? 1.0;
+      }
+      const scale = vst ? vst.cachedViewportScale : 1.0;
+      const w = MathC.max(1, MathC.floor((layer.textureWidth || 512) * scale));
+      const h = MathC.max(1, MathC.floor((layer.textureHeight || 512) * scale));
       return new XRWebGLSubImage(token, new XRViewport(token, 0, 0, w, h), w, h);
     }
     getReflectionCubeMap(lightProbe) {
-      const ss = sessions.get(this._session);
+      const wb = slot(glBindings, this);
+      if (arguments.length < 1) throw new TypeErrorC('1 argument required.');
+      const ss = sessions.get(wb.session);
       if (ss.ended) throw dom('Session has ended.', 'InvalidStateError');
       if (!ss.enabledFeatures.has('light-estimation')) throw dom('light-estimation not enabled.', 'NotSupportedError');
       return new WebGLTexture(token);
     }
+    foveateBoundTexture(target, fixedFoveation) {
+      slot(glBindings, this);
+      if (arguments.length < 2) throw new TypeErrorC('2 arguments required.');
+    }
     getDepthInformation(view) {
-      const ss = sessions.get(this._session);
+      const wb = slot(glBindings, this);
+      if (arguments.length < 1) throw new TypeErrorC('1 argument required.');
+      const ss = sessions.get(wb.session);
       const vst = xrViews.get(view);
-      if (!vst || vst.session !== this._session) throw dom('View does not belong to this session.', 'InvalidStateError');
+      if (!vst || vst.session !== wb.session) throw dom('View does not belong to this session.', 'InvalidStateError');
       if (!vst.frameActive || !vst.frameAnim) throw dom('XRFrame is not an active animation frame.', 'InvalidStateError');
       if (!ss.enabledFeatures.has('depth-sensing')) throw dom('depth-sensing not enabled.', 'NotSupportedError');
       if (ss.depthUsage !== 'gpu-optimized') throw dom('Session depth usage is not gpu-optimized.', 'InvalidStateError');
@@ -2664,7 +2829,9 @@
       });
     }
     getCameraImage(camera) {
-      const ss = sessions.get(this._session);
+      const wb = slot(glBindings, this);
+      if (arguments.length < 1) throw new TypeErrorC('1 argument required.');
+      const ss = sessions.get(wb.session);
       if (ss.ended) throw dom('Session has ended.', 'InvalidStateError');
       if (!ss.enabledFeatures.has('camera-access')) throw dom('camera-access not enabled.', 'NotSupportedError');
       return new WebGLTexture(token);
@@ -2711,8 +2878,9 @@
       return j ? j.mat : null;
     }
     if (sp.kind === 'anchor') {
-      if (sp.anchor._deleted || sp.anchor._paused) return null;
-      return sp.anchor._mat;
+      const st = xrAnchors.get(sp.anchor);
+      if (!st || st.deleted || st.paused) return null;
+      return st.mat;
     }
     if (sp.kind === 'plane') {
       return sp.plane._info.mat || matIdentity();
@@ -2884,7 +3052,7 @@
         const cam = (ss.enabledFeatures.has('camera-access') && ss.mode === 'immersive-ar' && rv.cameraResolution) ? new XRCamera(token, rv.cameraResolution.width || 640, rv.cameraResolution.height || 480) : null;
         const viewObj = new XRView(token, {
           session: f.session, eye: rv.eye, projectionMatrix: rv.projectionMatrix,
-          transform: transformFromMat(vMat), recommendedViewportScale: null, requestedScale: null,
+          transform: transformFromMat(vMat), recommendedViewportScale: 0.75, requestedScale: ss.requestedViewportScale ?? null,
           isFirstPersonObserver: rv.isFirstPersonObserver, camera: cam,
           index: i, allViews: views, depthData: rv.depthData || null,
           frameActive: true, frameAnim: f.animFrame,
@@ -2984,6 +3152,8 @@
     }
     createAnchor(pose, space) {
       const f = xrFrames.get(this);
+      if (!f) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length < 2) return PromiseC.reject(new TypeErrorC('2 arguments required.'));
       if (!f.active) return PromiseC.reject(dom('XRFrame is not active.', 'InvalidStateError'));
       const ss = sessions.get(f.session);
       if (!ss.enabledFeatures.has('anchors')) return PromiseC.reject(dom('anchors feature not enabled.', 'NotSupportedError'));
@@ -2993,11 +3163,12 @@
       const dev = ss.device;
       if (dev && dev.anchorCreationCallback) {
         const anchor = new XRAnchor(token, f.session, anchorMat);
+        const st = xrAnchors.get(anchor);
         const anchorController = {
-          setAnchorOrigin(origin) { anchor._mat = matFromFakeTransform(origin); },
-          pauseTracking() { anchor._paused = true; },
-          resumeTracking() { anchor._paused = false; },
-          stopTracking() { anchor._deleted = true; ss.anchors.delete(anchor); },
+          setAnchorOrigin(origin) { st.mat = matFromFakeTransform(origin); },
+          pauseTracking() { st.paused = true; },
+          resumeTracking() { st.paused = false; },
+          stopTracking() { st.deleted = true; ss.anchors.delete(anchor); },
         };
         return PromiseC.resolve(dev.anchorCreationCallback(pose, anchorController)).then((ok) => {
           if (ok === false) throw dom('Anchor creation rejected.', 'OperationError');
@@ -3077,20 +3248,25 @@
   idl(XRFrame, 'XRFrame');
 
   // ---- XRRenderState --------------------------------------------------------------------------
+  const renderStates = new WeakMapC();
   class XRRenderState {
     constructor(t, init) {
       if (t !== token) throw illegal('XRRenderState');
-      this._depthNear = init.depthNear;
-      this._depthFar = init.depthFar;
-      this._inlineVerticalFieldOfView = init.inlineVerticalFieldOfView;
-      this._baseLayer = init.baseLayer;
-      this._layers = O.freeze((init.layers || []).slice());
+      renderStates.set(this, {
+        depthNear: init.depthNear,
+        depthFar: init.depthFar,
+        inlineVerticalFieldOfView: init.inlineVerticalFieldOfView,
+        baseLayer: init.baseLayer,
+        layers: O.freeze((init.layers || []).slice()),
+        passthroughFullyObscured: init.passthroughFullyObscured ?? null,
+      });
     }
-    get depthNear() { return this._depthNear; }
-    get depthFar() { return this._depthFar; }
-    get inlineVerticalFieldOfView() { return this._inlineVerticalFieldOfView; }
-    get baseLayer() { return this._baseLayer; }
-    get layers() { return this._layers; }
+    get depthNear() { return slot(renderStates, this).depthNear; }
+    get depthFar() { return slot(renderStates, this).depthFar; }
+    get inlineVerticalFieldOfView() { return slot(renderStates, this).inlineVerticalFieldOfView; }
+    get baseLayer() { return slot(renderStates, this).baseLayer; }
+    get layers() { return slot(renderStates, this).layers; }
+    get passthroughFullyObscured() { return slot(renderStates, this).passthroughFullyObscured; }
   }
   idl(XRRenderState, 'XRRenderState');
 
@@ -3161,17 +3337,19 @@
       sessions.set(this, info);
       sessionsActive.add(this);
     }
-    get visibilityState() { return sessions.get(this).visibilityState; }
-    get frameRate() { return sessions.get(this).frameRate; }
-    get supportedFrameRates() { return sessions.get(this).supportedFrameRates; }
-    get renderState() { return sessions.get(this).renderState; }
-    get inputSources() { return sessions.get(this).inputSources; }
-    get environmentBlendMode() { return sessions.get(this).environmentBlendMode; }
-    get interactionMode() { return sessions.get(this).interactionMode; }
-    get domOverlayState() { return sessions.get(this).domOverlayState; }
-    get enabledFeatures() { return O.freeze(Array.from(sessions.get(this).enabledFeatures)); }
-    get maxRenderLayers() { return sessions.get(this).enabledFeatures.has('layers') ? 16 : 1; }
-    get isSystemKeyboardSupported() { return false; }
+    get visibilityState() { return slot(sessions, this).visibilityState; }
+    get frameRate() { return slot(sessions, this).frameRate; }
+    get supportedFrameRates() { return slot(sessions, this).supportedFrameRates; }
+    get renderState() { return slot(sessions, this).renderState; }
+    get inputSources() { return slot(sessions, this).inputSources; }
+    get trackedSources() { return slot(sessions, this).trackedSources; }
+    get environmentBlendMode() { return slot(sessions, this).environmentBlendMode; }
+    get interactionMode() { return slot(sessions, this).interactionMode; }
+    get domOverlayState() { return slot(sessions, this).domOverlayState; }
+    get enabledFeatures() { return O.freeze(Array.from(slot(sessions, this).enabledFeatures)); }
+    get persistentAnchors() { return O.freeze(Array.from(slot(sessions, this).persistentAnchors.keys())); }
+    get maxRenderLayers() { return slot(sessions, this).enabledFeatures.has('layers') ? 16 : 1; }
+    get isSystemKeyboardSupported() { slot(sessions, this); return false; }
     get preferredReflectionFormat() {
       const ss = sessions.get(this);
       if (!ss.enabledFeatures.has('light-estimation')) throw dom('light-estimation not enabled.', 'InvalidStateError');
@@ -3274,12 +3452,16 @@
     }
     updateTargetFrameRate(rate) {
       const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length < 1) return PromiseC.reject(new TypeErrorC('1 argument required.'));
       if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
       ss.frameRate = +rate;
       return PromiseC.resolve();
     }
     requestReferenceSpace(type) {
       const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length < 1) return PromiseC.reject(new TypeErrorC('1 argument required.'));
       if (ss.ended) return PromiseC.reject(dom("Failed to execute 'requestReferenceSpace' on 'XRSession': session has ended.", 'InvalidStateError'));
       const t = String(type);
       if (!REF_SPACE_TYPES.includes(t)) return PromiseC.reject(new TypeErrorC(`Invalid XRReferenceSpaceType '${t}'.`));
@@ -3292,7 +3474,7 @@
       return PromiseC.resolve(sp);
     }
     requestAnimationFrame(callback) {
-      const ss = sessions.get(this);
+      const ss = slot(sessions, this);
       if (ss.ended) return 0;
       if (typeof callback !== 'function') throw new TypeErrorC("Failed to execute 'requestAnimationFrame' on 'XRSession': parameter 1 is not a function.");
       const handle = ++ss.nextRafId;
@@ -3301,11 +3483,34 @@
       return handle;
     }
     cancelAnimationFrame(handle) {
+      const ss = slot(sessions, this);
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'cancelAnimationFrame' on 'XRSession': 1 argument required.");
+      ss.rafCallbacks.delete(handle);
+      if (ss.canceledRafs) ss.canceledRafs.add(handle);
+    }
+    restorePersistentAnchor(uuid) {
       const ss = sessions.get(this);
-      if (ss) {
-        ss.rafCallbacks.delete(handle);
-        if (ss.canceledRafs) ss.canceledRafs.add(handle);
-      }
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length < 1) return PromiseC.reject(new TypeErrorC('1 argument required.'));
+      if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
+      if (!ss.enabledFeatures.has('anchors')) return PromiseC.reject(dom('anchors feature not enabled.', 'NotSupportedError'));
+      const key = String(uuid);
+      const mat = ss.persistentAnchors.get(key);
+      if (!mat) return PromiseC.reject(dom('Persistent anchor not found.', 'InvalidStateError'));
+      const anchor = new XRAnchor(token, this, mat);
+      xrAnchors.get(anchor).handle = key;
+      ss.anchors.add(anchor);
+      return PromiseC.resolve(anchor);
+    }
+    deletePersistentAnchor(uuid) {
+      const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length < 1) return PromiseC.reject(new TypeErrorC('1 argument required.'));
+      if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
+      if (!ss.enabledFeatures.has('anchors')) return PromiseC.reject(dom('anchors feature not enabled.', 'NotSupportedError'));
+      const key = String(uuid);
+      if (!ss.persistentAnchors.delete(key)) return PromiseC.reject(dom('Persistent anchor not found.', 'InvalidStateError'));
+      return PromiseC.resolve();
     }
     requestHitTestSource(options) {
       const ss = sessions.get(this);
@@ -3991,6 +4196,9 @@
         frameRate: 60, supportedFrameRates: new Float32ArrayC([60]),
         renderState, pendingRenderState: null,
         inputList, inputSources,
+        trackedSources: new XRInputSourceArray(token, []),
+        requestedViewportScale: null,
+        persistentAnchors: new MapC(), nextAnchorId: 0,
         environmentBlendMode: blendMode, interactionMode, domOverlayState,
         enabledFeatures: enabled,
         depthUsage, depthDataFormat, depthType, matchDepthView, depthActive: enabled.has('depth-sensing'),
@@ -4027,7 +4235,7 @@
       return PromiseC.resolve(session);
     }
   }
-  handler(XRSystem, 'devicechange', () => xrSystemState);
+  handler(XRSystem, 'devicechange', (o) => { if (o !== xrSingleton) throw new TypeErrorC('Illegal invocation'); return xrSystemState; });
   idl(XRSystem, 'XRSystem');
 
   for (const ctor of [
@@ -4037,7 +4245,7 @@
     XRSubImage, XRWebGLSubImage, XRDepthInformation, XRCPUDepthInformation, XRWebGLDepthInformation,
     XRLightProbe, XRLightEstimate, XRAnchor, XRAnchorSet, XRPlane, XRPlaneSet,
     XRHitTestSource, XRTransientInputHitTestSource, XRHitTestResult, XRTransientInputHitTestResult,
-    XRCamera, XRHand, XRJointSpace, XRJointPose, XRDOMOverlayState,
+    XRCamera, XRHand, XRJointSpace, XRJointPose, XRDOMOverlayState, XRPermissionStatus,
   ]) {
     O.defineProperty(ctor, 'length', { value: 0, configurable: true });
   }
@@ -4051,7 +4259,8 @@
     XRSystem, XRSession, XRRenderState, XRFrame, XRSpace, XRReferenceSpace, XRBoundedReferenceSpace,
     XRView, XRViewport, XRRigidTransform, XRPose, XRViewerPose, XRInputSource, XRInputSourceArray,
     XRLayer, XRWebGLLayer, XRWebGLBinding, XRSessionEvent, XRInputSourceEvent, XRInputSourcesChangeEvent,
-    XRReferenceSpaceEvent, XRRay, XRHitTestSource, XRTransientInputHitTestSource, XRHitTestResult,
+    XRReferenceSpaceEvent, XRVisibilityMaskChangeEvent, XRLayerEvent, XRPermissionStatus,
+    XRRay, XRHitTestSource, XRTransientInputHitTestSource, XRHitTestResult,
     XRTransientInputHitTestResult, XRAnchor, XRAnchorSet, XRPlane, XRPlaneSet, XRLightProbe, XRLightEstimate,
     XRDepthInformation, XRCPUDepthInformation, XRWebGLDepthInformation, XRCamera, XRHand, XRJointSpace,
     XRJointPose, XRCompositionLayer, XRProjectionLayer, XRQuadLayer, XRCylinderLayer, XREquirectLayer,

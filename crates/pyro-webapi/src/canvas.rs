@@ -1765,6 +1765,139 @@ fn frame_canvas_snapshot<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<
     Ok(result.value())
 }
 
+/// Validates an `ImageBitmapSource` argument for Shape Detection (`FaceDetector`/`BarcodeDetector`/`TextDetector`).
+pub(crate) fn check_shape_detection_source(s: &Scope<'_>, page: &Rc<PageDom>, value: Value<'_>) -> JsResult<()> {
+    let not_source = || {
+        JsError::Type("Failed to execute 'detect': parameter 1 is not of type 'ImageBitmapSource'.".into())
+    };
+    if !value.is_object() {
+        return Err(not_source());
+    }
+    if s.unwrap::<crate::file::Blob>(value).is_some() {
+        return Err(JsError::dom("NotSupportedError", "Blob image sources are not supported."));
+    }
+    if let Some(n) = s.unwrap::<crate::node::Node>(value) {
+        let source_page = n.page().clone();
+        let (is_html, local) = {
+            let dom = source_page.dom.borrow();
+            let e = dom.element(n.id).map_err(|_| not_source())?;
+            (e.is_html(), e.name.local.to_string())
+        };
+        if !is_html && local == "image" {
+            return Err(JsError::dom("NotSupportedError", "SVGImageElement image sources are not supported."));
+        }
+        if is_html && local == "img" {
+            if !source_page.image_complete(n.id) {
+                return Err(JsError::dom("InvalidStateError", "The HTMLImageElement provided is not complete."));
+            }
+            let has_source = {
+                let dom = source_page.dom.borrow();
+                let in_picture = dom
+                    .parent(n.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| dom.element(p).ok())
+                    .is_some_and(|e| e.is_html() && &*e.name.local == "picture");
+                in_picture
+                    || ["src", "srcset"].iter().any(|name| {
+                        dom.get_attribute(n.id, name).ok().flatten().is_some_and(|v| !v.trim().is_empty())
+                    })
+            };
+            if !has_source {
+                return Err(JsError::dom("InvalidStateError", "The HTMLImageElement provided has no source."));
+            }
+            return match source_page.dom.borrow().natural_size(n.id) {
+                Some((w, h)) if w <= 0.0 || h <= 0.0 => Ok(()),
+                Some(_) => {
+                    source_page.adopt_available_image_bytes(n.id);
+                    if let Some((_, clean)) = source_page.image_pixmap_raw(n.id, false) {
+                        if !clean {
+                            return Err(JsError::dom("SecurityError", "The HTMLImageElement provided is not origin-clean."));
+                        }
+                    }
+                    Ok(())
+                }
+                None => Err(JsError::dom("InvalidStateError", "The HTMLImageElement provided is in the 'broken' state.")),
+            };
+        }
+        if is_html && local == "video" {
+            let Some((_, clean)) = crate::media::current_frame(&source_page, n.id) else {
+                return Err(JsError::dom("InvalidStateError", "The HTMLVideoElement has no current frame."));
+            };
+            if !clean {
+                return Err(JsError::dom("SecurityError", "The HTMLVideoElement provided is not origin-clean."));
+            }
+            return Ok(());
+        }
+        if is_html && local == "canvas" {
+            let (w, h) = canvas_size(&source_page, n.id);
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            if let Some(handle) = image_source(s, page, value, "detect", false, None, true)? {
+                if !handle.clean {
+                    return Err(JsError::dom("SecurityError", "The canvas image source is not origin-clean."));
+                }
+            }
+            return Ok(());
+        }
+        return Err(not_source());
+    }
+    let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)) else {
+        return Err(not_source());
+    };
+    let home = realm.scope()?;
+    let source_page = crate::target::page_of(&home)?;
+    let source = MODULE.helper(&home, &source_page, "sourceOf", &[home.rehome(value), home.boolean(true)])?;
+    if source.is_null() {
+        if let Some(module) = VIDEO_FRAMES.existing(&home, &source_page)? {
+            if let Some(source_of) = module.get("canvasSource")?.as_object() {
+                if !source_of.call(None, &[home.rehome(value), home.boolean(true)])?.is_null() {
+                    return Err(JsError::dom("NotSupportedError", "VideoFrame image sources are not supported."));
+                }
+            }
+        }
+        return Err(not_source());
+    }
+    let Some(desc) = source.as_object().filter(|_| source.is_array()) else {
+        return Err(not_source());
+    };
+    match desc.get_index(0)?.to_number()? as u32 {
+        0 => {
+            let Some(handle) = handle_of(desc.get_index(1)?)? else {
+                return Err(JsError::dom("InvalidStateError", "The ImageBitmap is closed."));
+            };
+            if !handle.clean {
+                return Err(JsError::dom("SecurityError", "The ImageBitmap provided is not origin-clean."));
+            }
+            Ok(())
+        }
+        1 => {
+            let (w, h) = (size_u32(desc.get_index(2)?.to_number()?), size_u32(desc.get_index(3)?.to_number()?));
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            if let Some(c) = home.unwrap::<OffscreenCanvasRenderingContext2D>(desc.get_index(1)?) {
+                if !c.clean.get() {
+                    return Err(JsError::dom("SecurityError", "The OffscreenCanvas provided is not origin-clean."));
+                }
+            }
+            Ok(())
+        }
+        2 => {
+            let data = desc.get_index(1)?;
+            let empty = data.as_object().is_none_or(|o| o.get_atom("byteLength").ok().and_then(|v| v.to_number().ok()).unwrap_or(0.0) == 0.0);
+            if empty {
+                return Err(JsError::dom("InvalidStateError", "The ImageData buffer has been detached."));
+            }
+            Ok(())
+        }
+        3 => Err(JsError::dom("NotSupportedError", "Blob image sources are not supported.")),
+        5 => Err(JsError::dom("NotSupportedError", "VideoFrame image sources are not supported.")),
+        _ => Err(not_source()),
+    }
+}
+
 /// An image argument's pixels: `Ok(None)` when it has none to give yet
 /// (an image still loading, a video), errors as HTML specifies.
 fn image_source(

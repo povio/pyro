@@ -221,6 +221,12 @@
       for (let i = 0; i + 1 < flat.length; i += 2) list.push([flat[i], flat[i + 1]]);
       return new TimeRanges(secret, list);
     },
+    updateTimeRanges(tr, flat) {
+      const list = ranges.get(tr);
+      if (!list) return;
+      list.length = 0;
+      for (let i = 0; i + 1 < flat.length; i += 2) list.push([flat[i], flat[i + 1]]);
+    },
     mediaError(code, message) { return new MediaError(secret, code, message); },
   };
 })

@@ -148,6 +148,7 @@
       get language() { const s=slot(tracks,this); return s.element ? attr(s.element,'srclang') ?? '' : s.language; }
       get id() { const s=slot(tracks,this); return s.element ? attr(s.element,'id') ?? '' : ''; }
       get inBandMetadataTrackDispatchType() { slot(tracks,this); return ''; }
+      get sourceBuffer() { return slot(tracks,this).sourceBuffer ?? null; }
       get mode() { return slot(tracks,this).mode; }
       set mode(v) {
         const s=slot(tracks,this); v=string(v);
@@ -272,9 +273,9 @@
     class TextTrackList extends EventTarget {
       constructor(...args) {
         const [secret, l] = args; requireToken(secret); super(); lists.set(this,l); }
-      get length() { const l=slot(lists,this); syncMedia(l.media); return l.items.length; }
+      get length() { const l=slot(lists,this); if (l.media) syncMedia(l.media); return l.items.length; }
       getTrackById(id) {
-        const l=slot(lists,this); required(arguments.length); id=string(id); syncMedia(l.media);
+        const l=slot(lists,this); required(arguments.length); id=string(id); if (l.media) syncMedia(l.media);
         return l.items.find(t=>t.id===id) ?? null;
       }
       [Symbol.iterator]() { return Array.prototype.values.call(this); }
@@ -354,6 +355,7 @@
     }
     return {
       ...cueAPI,TextTrack,TextTrackList,TextTrackCueList,TrackEvent,syncMedia,addTextTrack,elementTrack,
+      bufferList() { return new TextTrackList(token, { media: null, items: [], script: [], lastTime: 0 }); },
       localState(kind,obj) {return kind==='track' ? tracks.get(obj) : cueAPI.localState(kind,obj);},
       advancePlayback(media,normal) {
         const list=mediaLists.get(media);

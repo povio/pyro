@@ -2305,6 +2305,9 @@ impl JsClass for WorkerGlobalScope {
             "BackgroundFetchManager",
             "BackgroundFetchRegistration",
             "BackgroundFetchRecord",
+            "FaceDetector",
+            "BarcodeDetector",
+            "TextDetector",
         );
         def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
     }
@@ -2754,6 +2757,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         s.global().delete("StorageBucketManager")?;
         s.global().delete("StorageBucket")?;
         s.global().delete("NavigatorUAData")?;
+        s.global().delete("FaceDetector")?;
+        s.global().delete("BarcodeDetector")?;
+        s.global().delete("TextDetector")?;
         // `[SecureContext]` Web Crypto: an insecure worker has no `crypto.subtle`, `SubtleCrypto` or `CryptoKey`.
         crate::secure_context::hide_subtle_crypto(s)?;
     }

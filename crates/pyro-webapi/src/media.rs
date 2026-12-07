@@ -66,7 +66,7 @@ where
     W::Data: WindowHost,
 {
     crate::text_tracks::define_globals(def);
-    lazy_globals!(def, MODULE, "TimeRanges", "MediaError", "VideoPlaybackQuality", "AudioTrack", "AudioTrackList", "VideoTrack", "VideoTrackList");
+    lazy_globals!(def, MODULE, "TimeRanges", "MediaError", "VideoPlaybackQuality");
 }
 
 const NETWORK_EMPTY: u8 = 0;
@@ -167,6 +167,7 @@ struct MediaState {
     /// A `<video>`'s frames, while its resource has a video track.
     frames: Option<Box<VideoFrames>>,
     mse: Option<mse_playback::Attachment>,
+    captured_mse: Option<(String, Rc<mse_playback::Source>)>,
     /// `requestVideoFrameCallback` callbacks: handle, realm, callback.
     frame_callbacks: Vec<(u32, WeakRealm, Persistent)>,
     /// The handles of the batch being run that did not run yet: a callback cancelled by an earlier one of
@@ -259,6 +260,7 @@ impl Default for MediaState {
             show_poster: true,
             frames: None,
             mse: None,
+            captured_mse: None,
             frame_callbacks: Vec::new(),
             running_callbacks: Vec::new(),
             next_frame_callback: 1,
@@ -1069,6 +1071,7 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         st.pointer = None;
         st.show_poster = true;
         st.frames = None;
+        st.captured_mse = None;
         st.presented = None;
         st.stream_frame = None;
         st.stream_wait = None;
@@ -1091,9 +1094,24 @@ fn resource_selection(page: &Rc<PageDom>, node: NodeId) {
         set_delaying(page, node, false);
         return;
     }
+    let captured = {
+        let dom = page.dom.borrow();
+        if peek(page, node, |st| st.src_object.is_none()) {
+            dom.get_attribute(node, "src")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| resolve(page, node, s))
+                .filter(|u| u.starts_with("blob:"))
+                .and_then(|u| mse_playback::lookup(page, &u).map(|src| (u, src)))
+        } else {
+            None
+        }
+    };
     let generation = with(page, node, |st| {
         st.network = NETWORK_NO_SOURCE;
         st.awaiting_source = false;
+        st.captured_mse = captured;
         st.generation
     });
     set_delaying(page, node, true);
@@ -1338,6 +1356,12 @@ fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: R
             }
             if let Some(attached) = mse_playback::attach(page, node, generation, url) {
                 if !attached {
+                    fetched(page, node, generation, source, Seek::default(), Err(FORMAT_ERROR.into()));
+                }
+                return;
+            }
+            if let Some((_, cap)) = with(page, node, |st| st.captured_mse.take()).filter(|(u, _)| u == url) {
+                if !mse_playback::attach_source(page, node, generation, cap) {
                     fetched(page, node, generation, source, Seek::default(), Err(FORMAT_ERROR.into()));
                 }
                 return;
@@ -2107,6 +2131,10 @@ pub(crate) fn mse_time_ranges<'s>(s: &Scope<'s>, flat: Value<'s>) -> JsResult<Va
     MODULE.helper(s, &crate::target::page_of(s)?, "timeRanges", &[flat])
 }
 
+pub(crate) fn mse_update_time_ranges<'s>(s: &Scope<'s>, tr: Value<'s>, flat: Value<'s>) -> JsResult<Value<'s>> {
+    MODULE.helper(s, &crate::target::page_of(s)?, "updateTimeRanges", &[tr, flat])
+}
+
 /// What `captureStream()` (media_stream.js) can capture from a media element now: bit 0 an audio
 /// track, bit 1 a video track, bit 2 the metadata is loaded, bit 3 the video may not be read back (the
 /// response is of another origin without CORS, the same test that taints a canvas `drawImage` draws it on:
@@ -2219,8 +2247,8 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
     });
     // Remote Playback: `[SameObject] readonly attribute RemotePlayback remote` (remote_playback.js).
     def.getter("remote", |s, n| crate::remote_playback::remote(s, n));
-    def.getter_this("audioTracks", |s, n, this| MODULE.helper(s, n.page(), "audioTracks", &[this.value()]));
-    def.getter_this("videoTracks", |s, n, this| MODULE.helper(s, n.page(), "videoTracks", &[this.value()]));
+    def.getter("audioTracks", |s, n| crate::media_source::element_tracks(s, n, false));
+    def.getter("videoTracks", |s, n| crate::media_source::element_tracks(s, n, true));
     def.getter("textTracks", |s, n| crate::text_tracks::element_helper(s, n, "syncMedia", &[]));
     def.method("getStartDate", 0, |s, _n, _a| Ok(s.date(f64::NAN)?.value()));
     def.method("addTextTrack", 1, |s, n, a| {
