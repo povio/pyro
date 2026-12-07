@@ -615,8 +615,8 @@
             return target._list[+prop];
           }
           if (prop === 'length') return target._list.length;
-          if (prop === Symbol.iterator) return () => target._list[Symbol.iterator]();
-          const v = Reflect.get(target, prop, target);
+          const v = Reflect.get(target, prop, receiver);
+          if (v === Array.prototype[prop]) return v;
           return typeof v === 'function' ? v.bind(target) : v;
         },
         has(target, prop) {
