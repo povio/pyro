@@ -1022,14 +1022,14 @@ pub(crate) fn multi_click(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64, co
     let block = visual_block_of(page, caret.0, scope);
     if count >= 3 {
         let n = page.dom.borrow().child_count(block).unwrap_or(0);
-        editing::set_selection(page, (block, 0), (block, n));
+        editing::set_directionless_selection(page, (block, 0), (block, n));
         return;
     }
     let flat = Flat::build(page, block);
     let pos = flat.pos_of(&page.dom.borrow(), caret) as usize;
     let (a, b) = word_around(&flat.units, pos);
     if let (Some(a), Some(b)) = (flat.point_at(a as u32, true), flat.point_at(b as u32, false)) {
-        editing::set_selection(page, a, b);
+        editing::set_directionless_selection(page, a, b);
     }
 }
 
@@ -4382,6 +4382,13 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
         {
             let mut dom = page.dom.borrow_mut();
             let Ok(doc) = dom.node_document(host) else { return };
+            let mut norm_points = [start, end];
+            indentation::normalize_sublists_for_toggle(&mut dom, host, Some(tag), start, end, false, &mut norm_points);
+            let (start, end) = if crate::range::compare_boundary_points_dom(&dom, norm_points[0], norm_points[1]) <= 0 {
+                (norm_points[0], norm_points[1])
+            } else {
+                (norm_points[1], norm_points[0])
+            };
             if unlist_selected_lines(page, &mut dom, host, tag, start, end).is_some() {
                 drop(dom);
                 editing::set_selection(page, start, end);
@@ -4464,8 +4471,12 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
                         let start_idx = dom.index_in_parent(middle).unwrap_or(0);
                         let items: Vec<NodeId> = dom.children(middle).map(|c| c.collect()).unwrap_or_default();
                         let mut inserted = 0u32;
+                        let mut relocated_lists = Vec::new();
                         for item in items {
                             if !local_html(&dom, item, "li") {
+                                if local_html(&dom, item, "ol") || local_html(&dom, item, "ul") {
+                                    relocated_lists.push(item);
+                                }
                                 let _ = dom.insert_before(parent, item, Some(middle));
                                 inserted += 1;
                                 continue;
@@ -4491,6 +4502,40 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
                             }
                         }
                         let _ = dom.remove_child(parent, middle);
+                        let plain_list = |d: &Dom, n: NodeId, name: &str| {
+                            local_html(d, n, name) && d.attributes(n).is_ok_and(|a| a.is_empty())
+                        };
+                        for sub in relocated_lists {
+                            if !dom.is_connected(sub).unwrap_or(false) { continue; }
+                            let sub_tag = editing::local(&dom, sub);
+                            if !plain_list(&dom, sub, &sub_tag) { continue; }
+                            let mut target = sub;
+                            if let Some(left) = dom.prev_sibling(sub).ok().flatten().filter(|&n| plain_list(&dom, n, &sub_tag)) {
+                                let existing = dom.child_count(left).unwrap_or(0);
+                                let sub_idx = dom.index_in_parent(sub).unwrap_or(0);
+                                for p in &mut points {
+                                    if p.0 == sub { *p = (left, existing + p.1); }
+                                    else if p.0 == parent && p.1 > sub_idx { p.1 -= 1; }
+                                }
+                                while let Ok(Some(c)) = dom.first_child(sub) {
+                                    let _ = dom.append_child(left, c);
+                                }
+                                let _ = dom.remove_child(parent, sub);
+                                target = left;
+                            }
+                            if let Some(right) = dom.next_sibling(target).ok().flatten().filter(|&n| plain_list(&dom, n, &sub_tag)) {
+                                let existing = dom.child_count(target).unwrap_or(0);
+                                let r_idx = dom.index_in_parent(right).unwrap_or(0);
+                                for p in &mut points {
+                                    if p.0 == right { *p = (target, existing + p.1); }
+                                    else if p.0 == parent && p.1 > r_idx { p.1 -= 1; }
+                                }
+                                while let Ok(Some(c)) = dom.first_child(right) {
+                                    let _ = dom.append_child(target, c);
+                                }
+                                let _ = dom.remove_child(parent, right);
+                            }
+                        }
                         drop(dom);
                         editing::set_selection(page, points[0], points[1]);
                         return;
@@ -4886,13 +4931,21 @@ fn rich_selection(page: &PageDom, host: NodeId, _command: &str) -> bool {
     })
 }
 
-/// `styleWithCSS`/`useCSS`/`defaultParagraphSeparator` are disabled when focus
-/// is inside a non-`contenteditable` text control.
+/// `styleWithCSS`/`useCSS`/`defaultParagraphSeparator` require an editable
+/// context in the document and are disabled when focus is inside a
+/// non-`contenteditable` text control.
 fn style_or_separator_enabled(page: &PageDom) -> bool {
-    !matches!(
-        command_target(page),
-        Some(Target::Control(c)) if editing::editing_host(&page.dom.borrow(), c).is_none()
-    )
+    let target = command_target(page);
+    let dom = page.dom.borrow();
+    if matches!(target, Some(Target::Control(c)) if editing::editing_host(&dom, c).is_none()) {
+        return false;
+    }
+    if target.is_none() && editing::selection(page).is_some() {
+        let doc = page.document();
+        return dom.design_mode(doc)
+            || dom.descendants(doc).is_ok_and(|mut ds| ds.any(|n| editing::is_editable(&dom, n)));
+    }
+    true
 }
 
 /// `document.queryCommandEnabled(command)`.

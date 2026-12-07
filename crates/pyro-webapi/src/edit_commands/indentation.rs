@@ -146,6 +146,21 @@ fn split_li_mixed_blocks(dom: &mut Dom, li: NodeId, separator: &str, points: &mu
 /// `[start, end]` into separate `<li>` items and sibling sublists so outdenting
 /// preserves sublists and surrounding inline content cleanly.
 fn normalize_sublists_in(dom: &mut Dom, host: NodeId, start: Point, end: Point, increase: bool, points: &mut [Point; 2]) {
+    normalize_sublists_for_toggle(dom, host, None, start, end, increase, points);
+}
+
+/// Normalize mixed inline/sublist `<li>` items; when `toggle_tag` is `Some(t)`,
+/// items in a different-type list are split only when the selection starts inside
+/// a child sublist or extends past the `<li>`.
+pub(super) fn normalize_sublists_for_toggle(
+    dom: &mut Dom,
+    host: NodeId,
+    toggle_tag: Option<&str>,
+    start: Point,
+    end: Point,
+    increase: bool,
+    points: &mut [Point; 2],
+) {
     let Ok(all_nodes) = dom.descendants(host) else { return };
     let mut lis = Vec::new();
     for n in all_nodes.skip(1) {
@@ -153,7 +168,10 @@ fn normalize_sublists_in(dom: &mut Dom, host: NodeId, start: Point, end: Point, 
             continue;
         }
         let has_sublist = dom.children(n).ok().is_some_and(|mut cs| cs.any(|c| list(dom, c)));
-        if !has_sublist || !dom.parent_element(n).ok().flatten().is_some_and(|p| list(dom, p)) {
+        let Some(parent_el) = dom.parent_element(n).ok().flatten().filter(|&p| list(dom, p)) else {
+            continue;
+        };
+        if !has_sublist {
             continue;
         }
         if increase {
@@ -171,6 +189,18 @@ fn normalize_sublists_in(dom: &mut Dom, host: NodeId, start: Point, end: Point, 
         if crate::range::compare_boundary_points_dom(dom, (parent, idx), end) <= 0
             && crate::range::compare_boundary_points_dom(dom, start, (parent, idx + 1)) <= 0
         {
+            if let Some(target_tag) = toggle_tag {
+                if editing::local(dom, parent_el) != target_tag {
+                    let starts_in_sub = dom
+                        .children(n)
+                        .ok()
+                        .is_some_and(|mut cs| cs.any(|c| list(dom, c) && dom.contains(c, start.0).unwrap_or(false)));
+                    let spans_past = crate::range::compare_boundary_points_dom(dom, (parent, idx + 1), end) <= 0;
+                    if !starts_in_sub && !spans_past {
+                        continue;
+                    }
+                }
+            }
             lis.push(n);
         }
     }

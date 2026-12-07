@@ -48,6 +48,7 @@ pub(crate) struct DocSelection {
     /// and follow removal of a shadow host. The exposed Range stays in one tree.
     composed: Option<Rc<crate::range::RangeOwner>>,
     cross_tree: bool,
+    pub(crate) directionless: bool,
 }
 
 // ----- selection state ----------------------------------------------------------
@@ -143,6 +144,15 @@ pub(crate) fn set_adjusted_caret(page: &Rc<PageDom>, caret: Point, backward: boo
     set_selection_points(page, caret, caret, Some(backward));
 }
 
+pub(crate) fn set_directionless_selection(page: &Rc<PageDom>, anchor: Point, focus: Point) {
+    set_selection_points(page, anchor, focus, None);
+    if anchor != focus {
+        if let Some(sel) = page.selection.borrow_mut().as_mut() {
+            sel.directionless = true;
+        }
+    }
+}
+
 fn set_selection_points(page: &Rc<PageDom>, anchor: Point, focus: Point, retained_backward: Option<bool>) {
     page.last_selected_control.set(None);
     let changed = selection(page) != Some((anchor, focus));
@@ -183,7 +193,7 @@ fn set_selection_points(page: &Rc<PageDom>, anchor: Point, focus: Point, retaine
             _ => None,
         }
     };
-    let old = page.selection.replace(Some(DocSelection { range, backward, retained_backward, wrappers: Vec::new(), origin, composed, cross_tree }));
+    let old = page.selection.replace(Some(DocSelection { range, backward, retained_backward, wrappers: Vec::new(), origin, composed, cross_tree, directionless: false }));
     drop(old);
     sync_selection_hint(page);
     if changed {
@@ -205,6 +215,7 @@ pub(crate) fn retarget_selection(page:&Rc<PageDom>, anchor:Point, focus:Point) {
     current.retained_backward=None;
     current.cross_tree=false;
     current.composed=None;
+    current.directionless=false;
     if current.origin.is_some() {
         current.origin=crate::collections::NodeHold::new(page,anchor.0).ok()
             .zip(crate::collections::NodeHold::new(page,focus.0).ok());
@@ -228,6 +239,7 @@ pub(crate) fn set_selection_range(
         origin: None,
         cross_tree: false,
         composed: None,
+        directionless: false,
     };
     page.typing_values.take();
     let old = page.selection.replace(Some(selection));
