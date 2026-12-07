@@ -1001,7 +1001,7 @@ fn fill_storage<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>
     f.storage_url = get_str(Some(o), "url")?;
     let area = o.get_atom("storageArea")?;
     if !area.is_undefined() && !area.is_null() {
-        if s.unwrap::<crate::storage::Storage>(area).is_none() {
+        if !crate::storage::is_storage(s, area) {
             return Err(JsError::Type("StorageEvent: storageArea is not a Storage".into()));
         }
         f.storage_area = Some(StorageAreaRef::Object(Persistent::new(s, area)));
@@ -2715,7 +2715,7 @@ impl JsClass for StorageEvent {
             let area = a.get(7);
             let area = if area.is_undefined() || area.is_null() {
                 None
-            } else if s.unwrap::<crate::storage::Storage>(area).is_some() {
+            } else if crate::storage::is_storage(s, area) {
                 Some(StorageAreaRef::Object(Persistent::new(s, area)))
             } else {
                 return Err(JsError::Type("parameter 8 is not of type 'Storage'.".into()));

@@ -106,6 +106,118 @@
     defineProperty(iteratorPrototype, toStringTag, { __proto__: null, value: 'FormData Iterator', configurable: true });
   };
 
+  const eventCountsPopulated = (proto) => {
+    defineProperty(proto, symbolIterator, { __proto__: null, value: proto.entries, writable: true, configurable: true });
+  };
+
+  // storage: WebIDL Storage wrapper Proxy over the host Storage object (whose
+  // named property hooks lack JSC [[DefineOwnProperty]] and enumerable
+  // descriptor attributes). `storageBacking` maps both proxy and raw wrapper
+  // to the raw wrapper so Storage.prototype members accept either receiver.
+  const storageBacking = new WeakMap_();
+  const storageProxies = new WeakMap_();
+  const storagePopulated = (proto) => {
+    const lenDesc = getOwnPropertyDescriptor(proto, 'length');
+    const lenGet = lenDesc.get;
+    defineProperty(proto, 'length', {
+      __proto__: null,
+      get: named(function () {
+        const target = apply(wmGet, storageBacking, [this]);
+        return apply(lenGet, target !== undefined ? target : this, []);
+      }, 'get length'),
+      enumerable: true,
+      configurable: true,
+    });
+    const wrap = (name) => {
+      const orig = proto[name];
+      const fn = function (...args) {
+        const target = apply(wmGet, storageBacking, [this]);
+        return apply(orig, target !== undefined ? target : this, args);
+      };
+      defineProperty(fn, 'length', { __proto__: null, value: orig.length, configurable: true });
+      defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
+      defineProperty(proto, name, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true });
+    };
+    wrap('key');
+    wrap('getItem');
+    wrap('setItem');
+    wrap('removeItem');
+    wrap('clear');
+  };
+  const storageProxyFactory = (native) => {
+    const get = native.get, set = native.set, del = native.del, keys = native.keys;
+    return (real) => {
+      const existing = apply(wmGet, storageProxies, [real]);
+      if (existing !== undefined) return existing;
+      const proto = getPrototypeOf(real);
+      const proxy = new Proxy_(real, {
+        __proto__: null,
+        getPrototypeOf: () => getPrototypeOf(real),
+        setPrototypeOf: (_, p) => reflectSetPrototypeOf(real, p),
+        isExtensible: () => reflectIsExtensible(real),
+        preventExtensions: () => reflectPreventExtensions(real),
+        getOwnPropertyDescriptor(_, prop) {
+          if (typeof prop === 'symbol') return reflectGOPD(real, prop);
+          if (prop in proto) return undefined;
+          const v = get(real, prop);
+          if (v === null) return undefined;
+          return { value: v, writable: true, enumerable: true, configurable: true };
+        },
+        defineProperty(_, prop, desc) {
+          if (typeof prop === 'symbol') return reflectDefine(real, prop, desc);
+          if ('get' in desc || 'set' in desc) return false;
+          if (('configurable' in desc && !desc.configurable) || ('enumerable' in desc && !desc.enumerable) || ('writable' in desc && !desc.writable)) return false;
+          if ('value' in desc) {
+            set(real, prop, desc.value);
+          } else if (get(real, prop) === null) {
+            set(real, prop, undefined);
+          }
+          return true;
+        },
+        has(_, prop) {
+          if (typeof prop === 'symbol') return (prop in proto) || reflectHas(real, prop);
+          return (prop in proto) || get(real, prop) !== null;
+        },
+        get(_, prop, receiver) {
+          if (typeof prop === 'symbol') {
+            if (prop in proto) return reflectGet(proto, prop, receiver);
+            return reflectGet(real, prop, real);
+          }
+          if (prop in proto) return reflectGet(proto, prop, receiver);
+          const v = get(real, prop);
+          return v === null ? undefined : v;
+        },
+        set(_, prop, value) {
+          if (typeof prop === 'symbol') return reflectSet(real, prop, value, real);
+          set(real, prop, value);
+          return true;
+        },
+        deleteProperty(_, prop) {
+          if (typeof prop === 'symbol') return reflectDelete(real, prop);
+          if (prop in proto) return true;
+          del(real, prop);
+          return true;
+        },
+        ownKeys() {
+          const k = keys(real);
+          const own = ownKeys(real);
+          for (let i = 0; i < own.length; i++) {
+            if (typeof own[i] === 'symbol') apply(arrayPush, k, [own[i]]);
+          }
+          return k;
+        },
+      });
+      apply(wmSet, storageBacking, [real, real]);
+      apply(wmSet, storageBacking, [proxy, real]);
+      apply(wmSet, storageProxies, [real, proxy]);
+      return proxy;
+    };
+  };
+  const unwrapStorage = (v) => {
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return undefined;
+    return apply(wmGet, storageBacking, [v]);
+  };
+
   // headers: [helpers, the step completing Headers.prototype once its
   // members are installed].
   const headersPopulated = (proto) => {
@@ -1062,6 +1174,8 @@
     mutationOptions,
     intersection: [intersectionThresholds, freeze],
     formData: [formDataPopulated, formDataIteratorPopulated],
+    eventCountsPopulated,
+    storage: [storagePopulated, storageProxyFactory, unwrapStorage],
     headers: [headersHelpers, headersPopulated],
     urlSearchParams,
     fontFeatureMap,
