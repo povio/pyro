@@ -900,10 +900,54 @@ impl crate::document::BaseDocument {
                 author: &guard.read(),
                 ua_or_user: &guard.read(),
             };
-            // pyro: `::highlight(<name>)` rules share one map; the name must match.
+            // pyro: `::highlight(<name>)` and `::scroll-button(...)` rules share one map;
+            // the argument must match.
             let wanted = pseudo.clone();
-            let matches = move |pe: &PseudoElement| wanted.matches_transition_selector(pe)
-                || (wanted.is_highlight() && *pe == PseudoElement::Highlight(style::selector_parser::ANY_HIGHLIGHT));
+            let wm = primary.writing_mode;
+            let matches = move |pe: &PseudoElement| {
+                wanted.matches_transition_selector(pe)
+                    || (wanted.is_highlight()
+                        && *pe == PseudoElement::Highlight(style::selector_parser::ANY_HIGHLIGHT))
+                    || match wanted {
+                        PseudoElement::ScrollButtonAll => pe.is_scroll_button(),
+                        PseudoElement::ScrollButtonBlockStart => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 0, wm)
+                        }
+                        PseudoElement::ScrollButtonInlineStart => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 1, wm)
+                        }
+                        PseudoElement::ScrollButtonInlineEnd => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 2, wm)
+                        }
+                        PseudoElement::ScrollButtonBlockEnd => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 3, wm)
+                        }
+                        PseudoElement::ScrollButtonUp
+                        | PseudoElement::ScrollButtonDown
+                        | PseudoElement::ScrollButtonLeft
+                        | PseudoElement::ScrollButtonRight => {
+                            use style::logical_geometry::PhysicalSide;
+                            let side = match wanted {
+                                PseudoElement::ScrollButtonUp => PhysicalSide::Top,
+                                PseudoElement::ScrollButtonDown => PhysicalSide::Bottom,
+                                PseudoElement::ScrollButtonLeft => PhysicalSide::Left,
+                                PseudoElement::ScrollButtonRight => PhysicalSide::Right,
+                                _ => unreachable!(),
+                            };
+                            let dir = if wm.block_start_physical_side() == side {
+                                0
+                            } else if wm.inline_start_physical_side() == side {
+                                1
+                            } else if wm.inline_end_physical_side() == side {
+                                2
+                            } else {
+                                3
+                            };
+                            crate::layout::scroll_markers::scroll_button_matches(pe, dir, wm)
+                        }
+                        _ => false,
+                    }
+            };
             let lazy = self.stylist.lazily_compute_pseudo_element_style_in_tree(
                 &guards,
                 node,
@@ -911,7 +955,10 @@ impl crate::document::BaseDocument {
                 RuleInclusion::All,
                 &primary,
                 false,
-                (pseudo.is_highlight() || pseudo.transition_argument().is_some()).then_some(&matches as &dyn Fn(&PseudoElement) -> bool),
+                (pseudo.is_highlight()
+                    || pseudo.transition_argument().is_some()
+                    || pseudo.is_scroll_button())
+                .then_some(&matches as &dyn Fn(&PseudoElement) -> bool),
                 only_child,
             );
             if *pseudo == PseudoElement::Marker {
