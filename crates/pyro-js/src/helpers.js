@@ -1053,15 +1053,16 @@
       const setHref = (v) => { const l = nativeLocation(); reflectSet(l, 'href', v, l); };
       // The cross-origin Location: `href` to set, `replace()`, nothing else.
       const location = () => keep('location', () => {
+        let locProxy;
         const replace = fn((url) => { const l = nativeLocation(); apply(reflectGet(l, 'replace', l), l, [url]); }, 'replace', 1);
-        const hrefSetter = fn((v) => { setHref(v); }, 'set href', 1);
+        const hrefSetter = fn(function (v) { if (this !== locProxy) throw new TypeErrorC('Illegal invocation'); setHref(v); }, 'set href', 1);
         const describe = (k) => {
           if (k === 'replace') return data(replace, false);
           if (k === 'href') return { __proto__: null, get: undefined, set: hrefSetter, enumerable: false, configurable: true };
           if (undefinedNames(k)) return data(undefined, false);
           return deny(k);
         };
-        return new ProxyC(objectCreate(null), {
+        locProxy = new ProxyC(objectCreate(null), {
           __proto__: null,
           get(t, k, receiver) { const d = describe(k); if ('value' in d) return d.value; return deny(k); },
           set(t, k, v, receiver) { const d = describe(k); if (d.set === undefined) return deny(k); apply(d.set, receiver, [v]); return true; },
@@ -1075,11 +1076,12 @@
           isExtensible() { return true; },
           preventExtensions() { return false; },
         });
+        return locProxy;
       });
       const describe = (k) => {
         if (isIndex(k)) {
           const w = reflectGet(standIn, k, standIn);
-          return w !== undefined && w !== null ? data(w, false) : deny(k);
+          return w !== undefined && w !== null ? data(w, true) : deny(k);
         }
         if (typeof k === 'string' && METHODS[k] !== undefined) {
           return data(keep('method ' + k, () => {
@@ -1090,7 +1092,7 @@
         if (typeof k === 'string' && GETTERS[k]) {
           const pair = keep('get ' + k, () => {
             const get = fn(k === 'location' ? function () { return location(); } : function () { return reflectGet(standIn, k, standIn); }, 'get ' + k, 0);
-            const set = k === 'location' ? fn(function (v) { setHref(v); }, 'set location', 1) : undefined;
+            const set = k === 'location' ? fn(function (v) { if (this !== proxy) throw new TypeErrorC('Illegal invocation'); setHref(v); }, 'set location', 1) : undefined;
             return { __proto__: null, get, set };
           });
           return { __proto__: null, get: pair.get, set: pair.set, enumerable: false, configurable: true };

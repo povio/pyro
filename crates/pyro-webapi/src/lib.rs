@@ -539,6 +539,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.after_populate::<perf::event::EventCounts>(
         helpers.get_atom("eventCountsPopulated")?.as_object().expect("EventCounts hook"),
     )?;
+    internals::install(scope, helpers.get_atom("customStateSet")?)?;
     fetch::install(scope)?;
     fetch::install_wasm_streaming(scope, helpers.get_atom("wasmStreaming")?)?;
     structured_clone::install(scope, &page, helpers.get_atom("structuredClone")?)?;

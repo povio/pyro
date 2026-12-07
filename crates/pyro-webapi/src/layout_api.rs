@@ -117,11 +117,13 @@ pub(crate) fn range_client_rects(
                 let units: Vec<u16> = data.encode_utf16().collect();
                 let low = |i: u32| units.get(i as usize).is_some_and(|u| (0xDC00..0xE000).contains(u));
                 let high = |i: u32| i > 0 && units.get(i as usize - 1).is_some_and(|u| (0xD800..0xDC00).contains(u));
-                if from > 0 && low(from) && high(from) {
-                    from -= 1;
-                }
-                if to < len && low(to) && high(to) {
-                    to += 1;
+                if from != to {
+                    if from > 0 && low(from) && high(from) {
+                        from -= 1;
+                    }
+                    if to < len && low(to) && high(to) {
+                        to += 1;
+                    }
                 }
                 let (a, b) = (from.min(to), to.max(from));
                 let part = layout.text_range_rects(&dom, node, a, b);

@@ -364,23 +364,32 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
     let mut layout: Layout<()> = builder.build(text);
     layout.break_all_lines(None);
     let mut out = TextLayout { width: f64::from(layout.full_width()), ..TextLayout::default() };
+    // HTML Canvas 2D: fontBoundingBoxAscent/Descent and getSelectionRects() come from the
+    // first available font of the style (root span), not the glyph-fallback font of the text.
+    let root_metrics = layout.root_span_metrics();
+    if let Some(root) = root_metrics {
+        out.ascent = f64::from(root.ascent);
+        out.descent = f64::from(root.descent);
+    }
     let Some(line) = layout.lines().next() else { return out };
     let baseline = line.metrics().baseline;
     let mut first = true;
     // HTML Canvas 2D includes `letterSpacing` on every grapheme cluster; Parley only omits it at
-    // the visual end of the line (`trailing_letter_trim` on the final item), keeping inter-run gaps.
+    // the visual end of the line (`trailing_letter_trim` on the final item). Run::visual_clusters()
+    // already includes letterSpacing on every cluster, whereas layout.full_width() trimmed it once.
     let mut last_trim = 0.0f64;
-    let mut last_glyphed_cluster: Option<usize> = None;
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
         let run = glyph_run.run();
         let trailing_trim = f64::from(glyph_run.trailing_letter_trim());
         let metrics = run.font_metrics();
         if first {
-            // At the text's size: a first run of small caps is drawn smaller.
-            let scale = if run.font_size() > 0.0 { size / run.font_size() } else { 1.0 };
-            out.ascent = f64::from(metrics.ascent * scale);
-            out.descent = f64::from(metrics.descent * scale);
+            if root_metrics.is_none() {
+                // At the text's size: a first run of small caps is drawn smaller.
+                let scale = if run.font_size() > 0.0 { size / run.font_size() } else { 1.0 };
+                out.ascent = f64::from(metrics.ascent * scale);
+                out.descent = f64::from(metrics.descent * scale);
+            }
             out.baselines = base_baselines(run.font(), size).unwrap_or_default();
             first = false;
         }
@@ -405,9 +414,6 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
                 let count = cluster.glyphs().count().min(glyphs.len() - next);
                 let own = next..next + count;
                 next += count;
-                if count > 0 {
-                    last_glyphed_cluster = Some(out.clusters.len());
-                }
                 out.clusters.push(ClusterBox {
                     start: utf16[bytes.start.min(text.len())],
                     end: utf16[bytes.end.min(text.len())],
@@ -421,13 +427,12 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
                 at += advance;
             }
         }
-        last_trim = trailing_trim;
+        if glyph_run.advance() != 0.0 {
+            last_trim = trailing_trim;
+        }
         out.runs.push(TextRun { font, size: run.font_size(), coords, glyphs, skew: run.synthesis().skew() });
     }
     if last_trim != 0.0 {
-        if let Some(idx) = last_glyphed_cluster {
-            out.clusters[idx].width += last_trim;
-        }
         out.width += last_trim;
     }
     out

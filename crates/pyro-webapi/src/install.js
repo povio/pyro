@@ -16,7 +16,7 @@
   const symbolIterator = Symbol.iterator, toStringTag = Symbol.toStringTag, symbolUnscopables = Symbol.unscopables;
   const symbolHasInstance = Symbol.hasInstance, symbolIsConcatSpreadable = Symbol.isConcatSpreadable;
   const symbolToPrimitive = Symbol.toPrimitive, objectValueOf = Object.prototype.valueOf;
-  const TypeError_ = TypeError, RangeError_ = RangeError, String_ = String, isFinite_ = Number.isFinite;
+  const TypeError_ = TypeError, RangeError_ = RangeError, DOMException_ = DOMException, String_ = String, isFinite_ = Number.isFinite;
   const Number_ = Number, Boolean_ = Boolean, ArrayIsArray = Array.isArray;
   const Map_ = Map, mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapDelete = Map.prototype.delete;
   const arrayFrom = Array.from, arrayIncludes = Array.prototype.includes;
@@ -555,24 +555,45 @@
         return location;
       }
       let proxy;
-      const rebind = (fn) => (typeof fn === 'function'
-        ? new Proxy_(fn, { __proto__: null, apply: (f, thisArg, args) => apply(f, thisArg === proxy ? location : thisArg, args) })
+      const isCrossLocation = (v) => {
+        if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
+        try { reflectGOPD(v, 'ancestorOrigins'); return false; }
+        catch (e) { return e !== null && typeof e === 'object' && e.name === 'SecurityError'; }
+      };
+      const rebind = (fn, crossKind) => (typeof fn === 'function'
+        ? new Proxy_(fn, { __proto__: null, apply: (f, thisArg, args) => {
+            try { return apply(f, thisArg === proxy ? location : thisArg, args); }
+            catch (e) {
+              if (thisArg !== proxy && isCrossLocation(thisArg)) {
+                if (crossKind === 'href') {
+                  const url = args.length > 0 ? `${args[0]}` : 'undefined';
+                  reflectSet(thisArg, 'href', url, thisArg);
+                  return undefined;
+                }
+                if (crossKind === 'replace') {
+                  return apply(reflectGet(thisArg, 'replace', thisArg), thisArg, args);
+                }
+                throw new DOMException_('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');
+              }
+              throw e;
+            }
+          } })
         : fn);
       for (let i = 0; i < members.length; i += 2) {
-        const orig = members[i + 1];
+        const key = members[i], orig = members[i + 1];
         const desc = { __proto__: null, enumerable: orig.enumerable, configurable: orig.configurable };
         if ('value' in orig) {
-          desc.value = rebind(orig.value);
+          desc.value = rebind(orig.value, key === 'replace' ? 'replace' : '');
           desc.writable = orig.writable;
         } else {
-          desc.get = rebind(orig.get);
-          desc.set = rebind(orig.set);
+          desc.get = rebind(orig.get, '');
+          desc.set = rebind(orig.set, key === 'href' ? 'href' : '');
         }
-        defineProperty(location, members[i], desc);
+        defineProperty(location, key, desc);
       }
       const isCrossUndef = (k) => k === 'then' || k === toStringTag || k === symbolHasInstance || k === symbolIsConcatSpreadable;
       const crossReplace = (url) => { const fn = reflectGet(location, 'replace', location); apply(fn, location, [url]); };
-      const crossSetHref = (v) => { reflectSet(location, 'href', v, location); };
+      const crossSetHref = function (v) { if (this !== proxy) throw new TypeError_('Illegal invocation'); reflectSet(location, 'href', v, location); };
       const crossDescribe = (k) => {
         if (k === 'replace') return reflectGOPD(location, 'replace');
         if (k === 'href') return { __proto__: null, get: undefined, set: crossSetHref, enumerable: false, configurable: true };
@@ -581,20 +602,24 @@
       };
       proxy = new Proxy_(location, {
         __proto__: null,
-        get(t, k) {
+        get(t, k, receiver) {
           if (!checkOrigin()) {
             const d = crossDescribe(k);
             if ('value' in d) return d.value;
             return deny(k);
           }
-          return reflectGet(t, k, t);
+          return reflectGet(t, k, receiver === proxy ? t : receiver);
         },
-        set(t, k, v) {
+        set(t, k, v, receiver) {
           if (!checkOrigin()) {
-            if (k === 'href') { crossSetHref(v); return true; }
+            if (k === 'href') {
+              if (receiver !== proxy) throw new TypeError_('Illegal invocation');
+              apply(crossSetHref, proxy, [v]);
+              return true;
+            }
             return deny(k);
           }
-          return reflectSet(t, k, v, k === '__proto__' ? proxy : t);
+          return reflectSet(t, k, v, receiver === proxy ? (k === '__proto__' ? proxy : t) : receiver);
         },
         has(t, k) {
           if (!checkOrigin()) { crossDescribe(k); return true; }
@@ -1098,7 +1123,7 @@
     const getter = (proto, key) => getOwnPropertyDescriptor(proto, key).get;
     const AP = Array.prototype, SP = String.prototype, U8P = Uint8Array_.prototype, TAP = getPrototypeOf(U8P);
     const ABP = ArrayBuffer.prototype, DVP = DataView.prototype;
-    const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject, DOMException_ = DOMException;
+    const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject;
     const wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has, WeakMap_ = WeakMap;
     const Map_ = Map, Number_ = Number, DataView_ = DataView, BigInt_ = BigInt;
     return freeze({
@@ -1162,6 +1187,59 @@
     });
     apply(wmSet, datasetProxies, [real, proxy]);
     return proxy;
+  };
+
+  // CustomStateSet: completes CustomStateSet.prototype's setlike<DOMString>
+  // members once its interface is populated (`after_populate`).
+  const customStateSet = (states) => (proto) => {
+    const Set_ = Set, setProto = Set_.prototype;
+    const setValues = setProto.values, setEntries = setProto.entries, setAdd = setProto.add,
+      setDelete = setProto.delete, setClear = setProto.clear;
+    const nativeAdd = proto.add, nativeDelete = proto.delete, nativeClear = proto.clear, nativeHas = proto.has;
+    const mirrors = new WeakMap_();
+    const mirror = (o) => {
+      let m = apply(wmGet, mirrors, [o]);
+      if (m === undefined) {
+        m = new Set_();
+        const current = states(o);
+        for (let i = 0; i < current.length; i++) apply(setAdd, m, [current[i]]);
+        apply(wmSet, mirrors, [o, m]);
+      }
+      return m;
+    };
+    const method = (name, length, fn) => {
+      defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
+      defineProperty(fn, 'length', { __proto__: null, value: length, configurable: true });
+      defineProperty(proto, name, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true });
+      return fn;
+    };
+    method('add', 1, function (value) {
+      if (arguments.length < 1) return apply(nativeAdd, this, []);
+      value = `${value}`;
+      apply(nativeAdd, this, [value]);
+      apply(setAdd, mirror(this), [value]);
+      return this;
+    });
+    method('delete', 1, function (value) {
+      if (arguments.length < 1) return apply(nativeDelete, this, []);
+      value = `${value}`;
+      const deleted = apply(nativeDelete, this, [value]);
+      apply(setDelete, mirror(this), [value]);
+      return deleted;
+    });
+    method('clear', 0, function () {
+      apply(nativeClear, this, []);
+      apply(setClear, mirror(this), []);
+    });
+    const brand = (o) => { apply(nativeHas, o, ['']); return mirror(o); };
+    const values = method('values', 0, function () { return apply(setValues, brand(this), []); });
+    method('keys', 0, function () { return apply(setValues, brand(this), []); });
+    defineProperty(proto, symbolIterator, { __proto__: null, value: values, writable: true, configurable: true });
+    method('entries', 0, function () { return apply(setEntries, brand(this), []); });
+    method('forEach', 1, function (callback, thisArg) {
+      if (typeof callback !== 'function') throw new TypeError_('CustomStateSet.forEach: callback is not a function');
+      for (const v of apply(setValues, brand(this), [])) apply(callback, thisArg, [v, v, this]);
+    });
   };
 
   return {
@@ -1244,5 +1322,6 @@
       enumProto(SequenceEffect);
       return { __proto__: null, AnimationNodeList, GroupEffect, SequenceEffect };
     },
+    customStateSet,
   };
 }

@@ -2342,7 +2342,17 @@ impl Layout {
             let Some(rect) = covered else { continue };
             let same_line = lines.last().is_some_and(|&(prev, vertical)| {
                 vertical == run.vertical_edges
-                    && if vertical { prev.x == rect.x && prev.width == rect.width } else { prev.y == rect.y && prev.height == rect.height }
+                    && if vertical {
+                        prev.x == rect.x
+                            && prev.width == rect.width
+                            && rect.top() <= prev.bottom() + 0.05
+                            && prev.top() <= rect.bottom() + 0.05
+                    } else {
+                        prev.y == rect.y
+                            && prev.height == rect.height
+                            && rect.left() <= prev.right() + 0.05
+                            && prev.left() <= rect.right() + 0.05
+                    }
             });
             if let (true, Some((prev, _))) = (same_line, lines.last_mut()) {
                 let x = prev.left().min(rect.left());
