@@ -52,6 +52,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("accelerometer", SelfOrigin),
         ("ambient-light-sensor", SelfOrigin),
         ("autoplay", SelfOrigin),
+        ("battery", SelfOrigin),
         ("bluetooth", SelfOrigin),
         ("camera", SelfOrigin),
         // Client Hints: delegation of the hints is the Accept-CH lane's; here a header or `allow` that refuses a hint

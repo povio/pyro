@@ -570,7 +570,7 @@
       });
     }
   }
-  for (const k of ['cookies', 'backgroundFetch', 'sync', 'periodicSync', 'pushManager', 'paymentManager', 'index']) {
+  for (const k of ['cookies', 'backgroundFetch', 'sync', 'periodicSync', 'pushManager', 'paymentManager', 'index', 'showNotification', 'getNotifications']) {
     defineProperty(ServiceWorkerRegistration.prototype, k, { enumerable: true });
   }
   tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
