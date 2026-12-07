@@ -835,15 +835,15 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
 }
 
 /// Locate the element providing the caret's superscript or subscript.
-fn script_carrier(page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Option<(NodeId, &'static str)> {
-    let layout = page.layout();
+fn script_carrier(_page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Option<(NodeId, &'static str)> {
     let mut cur = dom.parent_element(node).ok().flatten();
     while let Some(el) = cur {
-        let value = layout.computed_style_value(dom, el, "vertical-align");
-        match value.as_str() {
-            "sub" => return Some((el, "sub")),
-            "super" => return Some((el, "sup")),
-            _ => {}
+        if dom.element(el).is_ok_and(|e| e.is_html()) {
+            match editing::local(dom, el).as_str() {
+                "sub" => return Some((el, "sub")),
+                "sup" => return Some((el, "sup")),
+                _ => {}
+            }
         }
         if el == host { break; }
         cur = dom.parent_element(el).ok().flatten();
@@ -904,12 +904,20 @@ pub(super) fn change_selected_script(
                 if clear_script(page, &mut dom, text, host) != Some(true)
                     || script_carrier(page, &dom, text, host).is_some_and(|(next, _)| next == carrier) { break; }
             }
+            clear_vertical_align(&mut dom, host, text);
             if !remove && selected_script(page, &dom, text, host) != Some(tag) {
                 let Ok(doc) = dom.node_document(text) else { return };
                 let Ok(Some(parent)) = dom.parent_element(text) else { return };
                 let Ok(el) = dom.create_element(doc, tag) else { return };
                 let _ = dom.insert_before(parent, el, Some(text));
                 let _ = dom.append_child(el, text);
+                let plain = |dom: &Dom, n| super::local_html(dom, n, tag) && dom.attributes(n).is_ok_and(|a| a.is_empty());
+                if let Some(left) = dom.prev_sibling(el).ok().flatten().filter(|&n| plain(&dom, n)) {
+                    super::merge_inline_siblings(&mut dom, left, el);
+                }
+                if let Some(right) = dom.next_sibling(el).ok().flatten().filter(|&n| plain(&dom, n)) {
+                    super::merge_inline_siblings(&mut dom, el, right);
+                }
             }
         }
         drop(dom);
@@ -934,19 +942,47 @@ pub(super) fn caret_script_state(page: &PageDom, point: Point, tag: &str) -> Opt
     })
 }
 
+/// Remove inline `vertical-align` declarations on inline carriers around
+/// `typed` so semantic `<sub>`/`<sup>` wraps cleanly without conflicting CSS.
+pub(super) fn clear_vertical_align(dom: &mut Dom, host: NodeId, typed: NodeId) -> Option<()> {
+    loop {
+        let mut target = None;
+        let mut cur = dom.parent_element(typed).ok().flatten();
+        while let Some(el) = cur {
+            if el == host { break; }
+            if dom.get_attribute(el, "style").ok().flatten()
+                .is_some_and(|s| !DeclarationBlock::parse(s).value("vertical-align").is_empty())
+            {
+                target = Some(el);
+                break;
+            }
+            cur = dom.parent_element(el).ok().flatten();
+        }
+        let Some(carrier) = target else { return Some(()) };
+        let parent = dom.parent_element(carrier).ok()??;
+        let mut edges = [(typed, 0), (typed, editing::len(dom, typed))];
+        let middle = super::alignment::split_edge(dom, parent, typed, false, &mut edges)?;
+        super::alignment::split_edge(dom, parent, typed, true, &mut edges);
+        let mut declarations = DeclarationBlock::parse(dom.get_attribute(middle, "style").ok()?.unwrap_or(""));
+        if declarations.remove("vertical-align") {
+            if declarations.is_empty() {
+                dom.remove_attribute(middle, "style").ok()?;
+            } else {
+                dom.set_attribute(middle, "style", &declarations.css_text()).ok()?;
+            }
+        }
+        if editing::local(dom, middle) == "span" && dom.attributes(middle).ok()?.is_empty() {
+            super::indentation::unwrap(dom, middle, &mut edges)?;
+        }
+    }
+}
+
 /// Split just the script-bearing inline at the inserted text. Preserve
 /// unrelated CSS and attributes on that portion when removing the script.
 fn clear_script(page: &PageDom, dom: &mut Dom, typed: NodeId, host: NodeId) -> Option<bool> {
     let Some((carrier, _)) = script_carrier(page, dom, typed, host) else { return Some(true) };
     let tag = editing::local(dom, carrier);
-    let authored = DeclarationBlock::parse(dom.get_attribute(carrier, "style").ok()?.unwrap_or(""));
-    // Typing can remove a semantic tag or an inline declaration. A class
-    // rule continues to style the inserted text (including the other side
-    // of a split), unless another script is explicitly applied inside it.
-    if !matches!(tag.as_str(), "sub" | "sup") && authored.value("vertical-align").is_empty() {
-        return Some(true);
-    }
-    if carrier == host || !matches!(tag.as_str(), "sub" | "sup" | "span") {
+    if carrier == host || !matches!(tag.as_str(), "sub" | "sup") {
         return Some(false);
     }
     let parent = dom.parent_element(carrier).ok()??;
@@ -1093,14 +1129,20 @@ pub(super) fn format_spaced_run(page: &Rc<PageDom>, host: NodeId, command: &str,
             ("span", "style", declarations.css_text(), kind.property(), fmt.input_type())
         }
     } else if let Some((tag, _, input)) = toggle {
-        let (property, v) = match tag {
-            "strike" => ("text-decoration-line", "line-through"),
-            "u" => ("text-decoration-line", "underline"),
-            "sub" | "sup" => ("vertical-align", if tag == "sub" { "sub" } else { "super" }),
-            _ => super::inline_css(tag).unwrap(),
+        let (emit_property, v, check_property) = match tag {
+            "strike" => ("text-decoration", "line-through", "text-decoration-line"),
+            "u" => ("text-decoration", "underline", "text-decoration-line"),
+            "sub" | "sup" => ("vertical-align", if tag == "sub" { "sub" } else { "super" }, "vertical-align"),
+            _ => {
+                let (p, v) = super::inline_css(tag).unwrap();
+                (p, v, p)
+            }
         };
-        if css { ("span", "style", format!("{property}: {v};"), property, input) }
-        else { (tag, "", String::new(), property, input) }
+        if css && !matches!(tag, "sub" | "sup") {
+            ("span", "style", format!("{emit_property}: {v};"), check_property, input)
+        } else {
+            (tag, "", String::new(), check_property, input)
+        }
     } else {
         if value.is_empty() { return false; }
         ("a", "href", value.to_owned(), "", "insertLink")

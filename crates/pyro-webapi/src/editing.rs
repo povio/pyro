@@ -968,16 +968,20 @@ fn enclosing_link(dom: &Dom, host: NodeId, mut node: NodeId) -> Option<NodeId> {
 /// Typing at the outside edge of a rendered inline link does not extend its
 /// destination. An interior caret and an anchor serving as the editor itself
 /// remain within their original text.
-fn link_typing_point(page: &PageDom, dom: &Dom, host: NodeId, point: Point) -> Point {
+fn link_typing_point(page: &PageDom, dom: &mut Dom, host: NodeId, point: Point) -> Point {
     let Some(link) = enclosing_link(dom, host, point.0) else { return point };
     let mut first = point.1 == 0;
     let mut last = point.1 == len(dom, point.0);
     let mut node = point.0;
+    let mut chain = Vec::new();
     while node != link {
         if !first && !last { return point; }
         first &= dom.prev_sibling(node).ok().flatten().is_none();
         last &= dom.next_sibling(node).ok().flatten().is_none();
         let Some(parent) = dom.parent(node).ok().flatten() else { return point };
+        if parent != link {
+            chain.push(parent);
+        }
         node = parent;
     }
     if first == last { return point; }
@@ -987,6 +991,26 @@ fn link_typing_point(page: &PageDom, dom: &Dom, host: NodeId, point: Point) -> P
         return point;
     }
     let (Ok(Some(parent)), Ok(index)) = (dom.parent(link), dom.index_in_parent(link)) else { return point };
+    if !chain.is_empty()
+        && chain.iter().all(|&el| {
+            paragraph_join::formatting_element(dom, el)
+                && dom.prev_sibling(el).ok().flatten().is_none()
+                && dom.next_sibling(el).ok().flatten().is_none()
+        })
+    {
+        let outermost = *chain.last().unwrap();
+        let innermost = *chain.first().unwrap();
+        if dom.insert_before(parent, outermost, Some(link)).is_ok() {
+            while let Ok(Some(child)) = dom.first_child(innermost) {
+                if dom.append_child(link, child).is_err() {
+                    break;
+                }
+            }
+            if dom.append_child(innermost, link).is_ok() {
+                return (innermost, usize::from(last) as u32);
+            }
+        }
+    }
     if first {
         // Prefer the preceding editable text on the same line. At the
         // start of the line retain the link parent's formatting context.
@@ -1120,7 +1144,7 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                         let Some(point) = typing_point(page, &dom, host, caret) else { return };
                         point
                     };
-                    let point = if index == 0 && !keep_link { link_typing_point(page, &dom, host, point) } else { point };
+                    let point = if index == 0 && !keep_link { link_typing_point(page, &mut dom, host, point) } else { point };
                     whitespace::consume_padding_lf(page, &mut dom, host, point);
                     let point = whitespace::trim_leading_space_for_typing(page, &mut dom, point);
                     let inserted_end = insert_at_point(&mut dom, point, part, true);
@@ -1649,20 +1673,16 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
     Some(placeholder_if_empty(dom, first).unwrap_or(seam))
 }
 
-/// Plaintext-only editability is inherited until the nearest explicit
-/// contenteditable mode, including a rich island inside a plaintext host.
-pub(crate) fn plaintext_root(dom: &Dom, mut node: NodeId) -> Option<NodeId> {
-    loop {
-        if let Ok(Some(value)) = dom.get_attribute(node, "contenteditable") {
-            if value.eq_ignore_ascii_case("plaintext-only") {
-                return Some(node);
-            }
-            if value.is_empty() || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
-                return None;
-            }
-        }
-        node = dom.parent_element(node).ok()??;
-    }
+/// Plaintext-only editability is inherited from the node's editing host:
+/// nested `contenteditable` values without an intervening `contenteditable="false"`
+/// keep the outer host's mode.
+pub(crate) fn plaintext_root(dom: &Dom, node: NodeId) -> Option<NodeId> {
+    let host = editing_host(dom, node)?;
+    dom.get_attribute(host, "contenteditable")
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"))
+        .then_some(host)
 }
 
 pub(crate) fn plaintext_at(dom: &Dom, node: NodeId) -> bool {

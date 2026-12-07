@@ -23,7 +23,7 @@ enum LineEnd {
     Boundary(Point),
 }
 
-fn formatting_element(dom: &Dom, n: NodeId) -> bool {
+pub(super) fn formatting_element(dom: &Dom, n: NodeId) -> bool {
     dom.element(n).is_ok_and(|el| el.is_html())
         && matches!(local(dom, n).as_str(), "b" | "i" | "em" | "strong" | "span" | "u" | "s" | "sub" | "sup")
 }
