@@ -333,14 +333,37 @@ fn nearest_open_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn command_invoked_popover(dom: &Dom, button: NodeId) -> Option<NodeId> {
+    if !is_html(dom, button, "button") || dom.is_disabled(button).unwrap_or(false) {
+        return None;
+    }
+    // A button with a form owner only invokes commands when its type is explicitly "button".
+    if dom.form_owner(button).ok().flatten().is_some()
+        && !dom
+            .get_attribute(button, "type")
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.eq_ignore_ascii_case("button"))
+    {
+        return None;
+    }
+    let command = dom
+        .get_attribute(button, "command")
+        .ok()
+        .flatten()
+        .and_then(command_state)?;
+    if !matches!(command, Command::TogglePopover | Command::ShowPopover | Command::HidePopover) {
+        return None;
+    }
+    command_for_element(dom, button)
+}
+
 /// HTML "nearest inclusive target popover for invoker": the showing
 /// popover a flat-tree inclusive ancestor of `node` invokes.
 fn nearest_invoked_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
     let mut cur = Some(node);
     while let Some(n) = cur {
-        let target = popover_target_with(dom, n)
-            // A disabled command button invokes nothing (as a disabled popovertarget one).
-            .or_else(|| command_for_element(dom, n).filter(|_| !dom.is_disabled(n).unwrap_or(false)));
+        let target = popover_target_with(dom, n).or_else(|| command_invoked_popover(dom, n));
         if let Some(t) = target.filter(|&t| dom.is_popover_showing(t)) {
             if matches!(popover_type(dom, t), Some(PopoverType::Auto | PopoverType::Hint)) {
                 return Some(t);

@@ -329,7 +329,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/multipage/rendering.html#form-controls */
  input,
  button,
-@@ -108,6 +327,34 @@
+@@ -108,6 +327,40 @@
      text-shadow: initial;
  }
  
@@ -350,7 +350,13 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +}
 +
 +input[type="image" i] {
-+    overflow-clip-margin: content-box;
++    overflow: clip !important;
++    overflow-clip-margin: content-box !important;
++}
++
++input[type="color" i] {
++    overflow: clip !important;
++    overflow-clip-margin: 0 !important;
 +}
 +
 +input[type="search" i] {
@@ -364,7 +370,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
     (select only has native appearance here) */
  select {
-@@ -116,22 +363,146 @@
+@@ -116,22 +369,146 @@
      line-height: initial;
  }
  
@@ -518,15 +524,16 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* Button-flavored inputs clip their contents to the border box and never
-@@ -142,6 +513,7 @@
+@@ -142,6 +519,8 @@
  input[type="reset"],
  input[type="button"] {
      overflow: clip !important;
++    overflow-clip-margin: 0 !important;
 +    white-space: pre;
  }
  
  input[type="file"] {
-@@ -150,6 +522,198 @@
+@@ -150,6 +529,198 @@
      background-color: transparent;
  }
  
@@ -725,7 +732,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/#the-fieldset-and-legend-elements */
  fieldset {
      display: block;
-@@ -169,14 +733,160 @@
+@@ -169,14 +740,160 @@
      padding-inline-end: 2px;
  }
  
@@ -887,7 +894,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* To ensure http://www.w3.org/TR/REC-html40/struct/dirlang.html#style-bidi:
   *
   * "When a block element that does not have a dir attribute is transformed to
-@@ -186,13 +896,15 @@
+@@ -186,13 +903,15 @@
   * inherited value) to the transformed element."
   *
   * and the rules in http://dev.w3.org/html5/spec/rendering.html#rendering
@@ -904,7 +911,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  caption,
  center,
  col,
-@@ -202,7 +914,6 @@
+@@ -202,7 +921,6 @@
  div,
  dl,
  dt,
@@ -912,7 +919,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  figcaption,
  figure,
  footer,
-@@ -216,7 +927,6 @@
+@@ -216,7 +934,6 @@
  header,
  hgroup,
  hr,
@@ -920,7 +927,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  legend,
  li,
  listing,
-@@ -249,15 +959,17 @@
+@@ -249,15 +966,17 @@
      unicode-bidi: isolate;
  }
  
@@ -943,7 +950,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      unicode-bidi: plaintext;
  }
  
-@@ -287,9 +999,10 @@
+@@ -287,9 +1006,10 @@
      margin: 8px;
  }
  
@@ -956,7 +963,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      display: block;
      margin-block-start: 1em;
      margin-block-end: 1em;
-@@ -367,6 +1080,42 @@
+@@ -367,6 +1087,42 @@
      margin-block-end: 2.33em;
  }
  
@@ -999,7 +1006,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  listing {
      display: block;
      font-family: -moz-fixed;
-@@ -397,15 +1146,20 @@
+@@ -397,15 +1153,20 @@
      text-indent: 0;
  }
  
@@ -1022,7 +1029,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  td[nowrap],
  th[nowrap] {
      white-space: nowrap;
-@@ -419,7 +1173,7 @@
+@@ -419,7 +1180,7 @@
       in what authors should expect */
  
  /* Put this first so 'border' and 'frame' rules can override it. */
@@ -1031,7 +1038,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-width: thin;
      border-style: hidden;
  }
-@@ -428,49 +1182,49 @@
+@@ -428,49 +1189,49 @@
        A border with a given value should, of course, pass that value
        as the border-width in pixels -> attr mapping */
  
@@ -1096,7 +1103,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-style: outset;
  }
  
-@@ -479,56 +1233,56 @@
+@@ -479,56 +1240,56 @@
  
  /* 'border' cell borders first */
  
@@ -1180,7 +1187,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -536,26 +1290,26 @@
+@@ -536,26 +1297,26 @@
  }
  
  
@@ -1215,7 +1222,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -569,6 +1323,19 @@
+@@ -569,6 +1330,19 @@
      text-align: center;
  }
  
@@ -1235,7 +1242,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  table[align="center"]>caption {
      margin-inline-start: auto;
      margin-inline-end: auto;
-@@ -762,6 +1529,17 @@
+@@ -762,6 +1536,17 @@
      text-align: match-parent;
  }
  
@@ -1253,7 +1260,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* nested lists have no top/bottom margins */
  :is(ul, ol, dir, menu, dl) ul,
  :is(ul, ol, dir, menu, dl) ol,
-@@ -807,9 +1585,8 @@
+@@ -807,9 +1592,8 @@
      display: block;
  }
  
@@ -1265,7 +1272,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  
  /* Note that we only intend for the alt content to show up if the image is
   * broken. But non-broken images/inputs will have a replaced box, and thus we
-@@ -826,22 +1603,87 @@
+@@ -826,22 +1610,87 @@
      color: blue;
  }
  
@@ -1354,7 +1361,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  spacer {
      position: static ! important;
      float: none ! important;
-@@ -851,6 +1693,33 @@
+@@ -851,6 +1700,33 @@
      user-select: none;
  }
  
@@ -1388,7 +1395,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  iframe:focus-visible,
  body:focus-visible,
  html:focus-visible {
-@@ -886,9 +1755,16 @@
+@@ -886,9 +1762,16 @@
      display: none;
  }
  
@@ -1407,7 +1414,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  iframe:fullscreen {
-@@ -897,6 +1773,34 @@
+@@ -897,6 +1780,34 @@
      padding: unset !important;
  }
  
@@ -1442,7 +1449,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* Details and summary
   * https://html.spec.whatwg.org/#the-details-and-summary-elements
   *
-@@ -916,10 +1820,15 @@
+@@ -916,10 +1827,15 @@
      list-style-type: disclosure-open;
  }
  
@@ -1462,7 +1469,16 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* media elements */
-@@ -992,12 +1901,23 @@
+@@ -935,7 +1851,7 @@
+ }
+ 
+ audio:not([controls]) {
+-    display: none !important;
++    display: none;
+ }
+ 
+ audio[controls] {
+@@ -992,12 +1908,23 @@
      height: -moz-fit-content;
  }
  
@@ -1487,7 +1503,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      position: fixed;
      overflow: auto;
      visibility: visible;
-@@ -1017,6 +1937,10 @@
+@@ -1017,6 +1944,10 @@
      display: inline-block;
      vertical-align: text-bottom;
      text-align: start;
@@ -1498,7 +1514,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  marquee:is([direction="up"], [direction="down"]) {
-@@ -1082,9 +2006,9 @@
+@@ -1082,9 +2013,9 @@
      font-size: unset;
  }
  
@@ -1510,7 +1526,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +2052,291 @@
+@@ -1128,37 +2059,291 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
@@ -1575,7 +1591,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +   the sampled transition values rank below important declarations here. */
 +dialog:modal, :popover-open {
 +    overlay: auto;
- }
++}
 +
 +:popover-open::backdrop {
 +    position: fixed;
@@ -1670,7 +1686,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +    text-align: center;
 +    user-select: none;
 +    cursor: help;
-+}
+ }
 +
 +/* HTML menu elements (<menubar>, <menulist>, <menuitem>, <submenu>) */
 +menubar {
@@ -90484,11 +90500,59 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                                  _ => unreachable!(),
                              };
                              return format_used_px(used);
-@@ -673,23 +1010,40 @@
+@@ -673,23 +1010,88 @@
                      return format_px(0.0);
                  }
              }
 -            "transform" if has_layout_box => {
++            // HTML § 15.5.1 (The input element as a text entry widget): the used
++            // value of `line-height` on a text-entry `<input>` is no smaller than
++            // `normal`.
++            "line-height"
++                if node.element_data().is_some_and(|e| {
++                    *e.name.local == local_name!("input")
++                        && !e.attr(local_name!("type")).is_some_and(|ty| {
++                            matches!(
++                                ty.to_ascii_lowercase().as_str(),
++                                "hidden"
++                                    | "checkbox"
++                                    | "radio"
++                                    | "range"
++                                    | "button"
++                                    | "submit"
++                                    | "reset"
++                                    | "image"
++                                    | "color"
++                                    | "file"
++                                    | "date"
++                                    | "datetime-local"
++                                    | "month"
++                                    | "week"
++                                    | "time"
++                                    | "number"
++                            )
++                        })
++                }) =>
++            {
++                use style::values::generics::font::GenericLineHeight;
++                let font = styles.get_font();
++                let used_px = match font.line_height {
++                    GenericLineHeight::Length(l) => l.0.px(),
++                    GenericLineHeight::Number(n) => n.0 * font.font_size.computed_size().px(),
++                    GenericLineHeight::Normal => return "normal".into(),
++                    #[allow(unreachable_patterns)]
++                    _ => return "normal".into(),
++                };
++                let mut normal_font = font.clone();
++                normal_font.line_height = GenericLineHeight::Normal;
++                let normal_px = self
++                    .stylist
++                    .device()
++                    .calc_line_height(&normal_font, styles.writing_mode, None)
++                    .0
++                    .px();
++                return format_used_px(used_px.max(normal_px));
++            }
 +            // pyro: an element that generates no box at all (`display: none`, or inside such a subtree, or not in
 +            // the document) resolves to `none`, as Chrome (measured: `display:none; transform: translate(10px, 5px)`
 +            // reads "none"; it has no LayoutObject); WPT transform-2d-getComputedStyle-001 accepts that or the matrix.
@@ -90532,7 +90596,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                      }
                  }
              }
-@@ -719,7 +1073,7 @@
+@@ -719,7 +1121,7 @@
                  parent_id = parent.parent;
                  continue;
              }

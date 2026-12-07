@@ -2611,8 +2611,14 @@ fn apply_traversal(
             asked.extend(std::iter::once(own.clone()).chain(below.into_iter().filter(|d| !Rc::ptr_eq(&own, d))));
         }
         for document in &asked {
+            document.enter_ignore_opens_during_unload();
+        }
+        for document in &asked {
             pyro_webapi::lifecycle::before_unload(document);
             document.mark_before_unload_fired(!document.is_disposed());
+        }
+        for document in &asked {
+            document.leave_ignore_opens_during_unload();
         }
     }
     if nav.state.borrow().doc_seq == current_doc && nav.state.borrow().entries.get(index) == Some(&entry) {
@@ -3377,8 +3383,15 @@ fn change_state<'s>(s: &Scope<'s>, n: &PageNav, a: pyro_js::Args<'s>, kind: Same
                     ),
                 )
             };
-            // HTML: a URL that fails to parse is a SecurityError here.
-            let target = parse_str(n, &href).map_err(|_| rejected(&href))?;
+            // HTML: encoding-parse a URL relative to the History object's relevant settings object.
+            let target = n
+                .document
+                .borrow()
+                .as_ref()
+                .map(|(dom, doc)| pyro_webapi::html::resolve_url(&dom.borrow(), *doc, &href))
+                .and_then(|resolved| Url::parse(&resolved).ok())
+                .map_or_else(|| parse_str(n, &href), Ok)
+                .map_err(|_| rejected(&href))?;
             if !current.as_ref().is_some_and(|c| same_document_url_allowed(c, &target)) || !n.origin_allows(&target) {
                 return Err(rejected(target.as_str()));
             }

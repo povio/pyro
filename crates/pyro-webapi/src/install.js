@@ -11,6 +11,7 @@
   const freeze = Object.freeze, ownKeys = Reflect.ownKeys, apply = Reflect.apply, reflectConstruct = Reflect.construct;
   const reflectGet = Reflect.get, reflectSet = Reflect.set, reflectHas = Reflect.has;
   const reflectDelete = Reflect.deleteProperty, reflectDefine = Reflect.defineProperty, reflectGOPD = Reflect.getOwnPropertyDescriptor;
+  const reflectSetPrototypeOf = Reflect.setPrototypeOf, reflectIsExtensible = Reflect.isExtensible, reflectPreventExtensions = Reflect.preventExtensions;
   const Proxy_ = Proxy, WeakMap_ = WeakMap, wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set;
   const symbolIterator = Symbol.iterator, toStringTag = Symbol.toStringTag, symbolUnscopables = Symbol.unscopables;
   const symbolHasInstance = Symbol.hasInstance, symbolIsConcatSpreadable = Symbol.isConcatSpreadable;
@@ -771,8 +772,35 @@
     });
   })();
 
+  const datasetProxies = new WeakMap_();
+  const datasetProxy = (real) => {
+    const existing = apply(wmGet, datasetProxies, [real]);
+    if (existing !== undefined) return existing;
+    const proxy = new Proxy_(create(null), {
+      __proto__: null,
+      getPrototypeOf: () => getPrototypeOf(real),
+      setPrototypeOf: (_, p) => reflectSetPrototypeOf(real, p),
+      isExtensible: () => reflectIsExtensible(real),
+      preventExtensions: () => reflectPreventExtensions(real),
+      getOwnPropertyDescriptor(_, k) {
+        const d = reflectGOPD(real, k);
+        if (d === undefined || typeof k === 'symbol') return d;
+        return { __proto__: null, value: d.value, writable: true, enumerable: true, configurable: true };
+      },
+      defineProperty: (_, k, desc) => reflectDefine(real, k, desc),
+      has: (_, k) => reflectHas(real, k),
+      get: (_, k, r) => reflectGet(real, k, r),
+      set: (_, k, v) => reflectSet(real, k, v, real),
+      deleteProperty: (_, k) => reflectDelete(real, k),
+      ownKeys: () => ownKeys(real),
+    });
+    apply(wmSet, datasetProxies, [real, proxy]);
+    return proxy;
+  };
+
   return {
     intrinsics,
+    datasetProxy,
     highlightPrimitives,
     rtcPrimitives,
     blobParts,

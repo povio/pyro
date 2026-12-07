@@ -513,6 +513,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.keep_value("highlight primitives", helpers.get_atom("highlightPrimitives")?);
     // rtc_peer_connection.js's pristine FinalizationRegistry, for the same reason.
     scope.keep_value("rtc primitives", helpers.get_atom("rtcPrimitives")?);
+    scope.keep_value("dataset proxy", helpers.get_atom("datasetProxy")?);
     // The pristine intrinsics every lazily made module gets as its second argument (lazy_module.rs).
     scope.keep_value(lazy_module::INTRINSICS, helpers.get_atom("intrinsics")?);
     file::install(scope, helpers.get_atom("blobParts")?)?;

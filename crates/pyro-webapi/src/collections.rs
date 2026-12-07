@@ -1644,11 +1644,19 @@ impl JsClass for DomStringMap {
 
 pub fn dataset<'s>(s: &Scope<'s>, page: &PageDom, id: NodeId) -> JsResult<Object<'s>> {
     let key = coll_identity(page, 21, id);
-    if let Some(o) = s.lookup_identity(key) {
-        return Ok(o);
-    }
-    let page = page_rc(s)?;
-    s.wrap::<DomStringMap>(StringMapData { el: NodeHold::new(&page, id)? }, Some(key))
+    let real = match s.lookup_identity(key) {
+        Some(o) => o,
+        None => {
+            let page = page_rc(s)?;
+            s.wrap::<DomStringMap>(StringMapData { el: NodeHold::new(&page, id)? }, Some(key))?
+        }
+    };
+    let Some(wrap) = s.kept_value("dataset proxy").and_then(|v| v.as_object()) else {
+        return Ok(real);
+    };
+    wrap.call(None, &[real.value()])?
+        .as_object()
+        .ok_or_else(|| JsError::Type("dataset proxy produced no object".into()))
 }
 
 // ----- SVGStringList -----------------------------------------------------------
