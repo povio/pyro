@@ -177,7 +177,7 @@ Notes:
 
 - Use flat sessions (`flatten: true`) and put the `sessionId` on each page command. Puppeteer and Playwright do the same.
 - `Runtime.evaluate` with `returnByValue: true` returns JSON; with `awaitPromise: true` it awaits a returned promise.
-- Cookies: `Network.setCookies` / `Network.getCookies` on a page session, or `Storage.setCookies` / `Storage.getCookies` / `Storage.clearCookies` with a `browserContextId` on the browser session. Each context has its own jar. Partitioned cookies and non-default priority are refused.
+- Cookies: `Network.setCookies` / `Network.getCookies` on a page session, or `Storage.setCookies` / `Storage.getCookies` / `Storage.clearCookies` with a `browserContextId` on the browser session. Each context has its own jar. `partitionKey` is supported; `SameParty` cookies, non-default priority and source overrides are refused.
 - `Target.createBrowserContext` accepts `proxyServer` and `proxyBypassList` for a per-context proxy.
 - The browser-level session also takes `Browser.grantPermissions`, `Browser.setDownloadBehavior` and `Security.setIgnoreCertificateErrors` (for every context).
 

@@ -1629,21 +1629,8 @@ impl Geometry {
     /// pyro: the anonymous block that lays out inline element `id` (the first, for one split
     /// around blocks), if `id` is not laid out by a DOM ancestor.
     fn anonymous_inline_root(&self, doc: &BaseDocument, id: NodeId) -> Option<NodeId> {
-        let mut child = id;
-        let mut cur = doc.get_node(id)?.parent;
-        loop {
-            let n = doc.get_node(cur?)?;
-            if n.flags.is_inline_root() {
-                return None;
-            }
-            if let Some(anon) = n.anonymous_blocks.iter().copied().find(|&a| {
-                doc.get_node(a).is_some_and(|n| n.flags.is_inline_root() && holds_child(a, &n.children, child))
-            }) {
-                return self.in_layout_tree(doc, anon).then_some(anon);
-            }
-            child = cur?;
-            cur = n.parent;
-        }
+        let (roots, is_anon) = find_inline_roots(doc, id)?;
+        is_anon.then(|| roots.into_iter().next()).flatten().filter(|&a| self.in_layout_tree(doc, a))
     }
 
     pub(crate) fn transition_inline_rect(
@@ -1692,29 +1679,8 @@ impl Geometry {
     }
 
     fn single_inline_root(&self, doc: &BaseDocument, id: NodeId) -> Option<NodeId> {
-        let mut child = id;
-        let mut cur = doc.get_node(id)?.parent;
-        loop {
-            let r = cur?;
-            let n = doc.get_node(r)?;
-            if n.flags.is_inline_root() {
-                return Some(r);
-            }
-            let anon: Vec<NodeId> = n
-                .anonymous_blocks
-                .iter()
-                .copied()
-                .filter(|&a| doc.get_node(a).is_some_and(|n| n.flags.is_inline_root() && holds_child(a, &n.children, child)))
-                .collect();
-            if anon.len() == 1 {
-                return Some(anon[0]);
-            }
-            if !anon.is_empty() {
-                return None;
-            }
-            child = r;
-            cur = n.parent;
-        }
+        let (roots, _) = find_inline_roots(doc, id)?;
+        (roots.len() == 1).then(|| roots[0])
     }
 
     pub(crate) fn inline_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
@@ -1736,30 +1702,7 @@ impl Geometry {
     /// (inline-axis margin, border and padding; its own without the margin).
     /// `None` when `id` has no inline root.
     fn inline_items(&self, doc: &BaseDocument, id: NodeId, f: &mut dyn FnMut(Affine, usize, Rect)) -> Option<()> {
-        // The nearest ancestor laying the element out inline: a DOM ancestor,
-        // or an anonymous block one wraps its inline children in. pyro: an
-        // inline box split around blocks (blitz-dom's `NodeFlags::IS_SPLIT_INLINE`)
-        // is in two: the anonymous blocks holding its head and its tail.
-        let mut child = id;
-        let mut cur = doc.get_node(id)?.parent;
-        let roots: Vec<NodeId> = loop {
-            let r = cur?;
-            let n = doc.get_node(r)?;
-            if n.flags.is_inline_root() {
-                break vec![r];
-            }
-            let anon: Vec<NodeId> = n
-                .anonymous_blocks
-                .iter()
-                .copied()
-                .filter(|&a| doc.get_node(a).is_some_and(|n| n.flags.is_inline_root() && holds_child(a, &n.children, child)))
-                .collect();
-            if !anon.is_empty() {
-                break anon;
-            }
-            child = r;
-            cur = n.parent;
-        };
+        let (roots, _) = find_inline_roots(doc, id)?;
         // Line indices go on from one root to the next.
         let mut lines = 0;
         for root_id in roots {
@@ -2578,6 +2521,41 @@ fn holds_child(owner: NodeId, children: &[NodeId], child: NodeId) -> bool {
     match hint {
         Some(i) if children.get(i) == Some(&child) => true,
         _ => children.contains(&child),
+    }
+}
+
+fn collect_anon_inline_roots(doc: &BaseDocument, owner: NodeId, targets: &[NodeId], out: &mut Vec<NodeId>) {
+    let Some(owner_node) = doc.get_node(owner) else { return };
+    for &a in &owner_node.anonymous_blocks {
+        let Some(an) = doc.get_node(a) else { continue };
+        if an.flags.is_inline_root() && targets.iter().any(|&c| holds_child(a, &an.children, c)) {
+            out.push(a);
+        } else if !an.anonymous_blocks.is_empty() {
+            collect_anon_inline_roots(doc, a, targets, out);
+        }
+    }
+}
+
+/// The inline root(s) laying out inline element `id`, and whether they are anonymous blocks.
+/// Searches nested anonymous boxes (e.g. an anonymous block inside an anonymous table cell) and
+/// intermediate DOM ancestors (e.g. a `display: table-row` or `display: contents` between `id` and
+/// the anonymous box owner).
+fn find_inline_roots(doc: &BaseDocument, id: NodeId) -> Option<(Vec<NodeId>, bool)> {
+    let mut targets = vec![id];
+    let mut cur = doc.get_node(id)?.parent;
+    loop {
+        let r = cur?;
+        let n = doc.get_node(r)?;
+        if n.flags.is_inline_root() {
+            return Some((vec![r], false));
+        }
+        let mut out = Vec::new();
+        collect_anon_inline_roots(doc, r, &targets, &mut out);
+        if !out.is_empty() {
+            return Some((out, true));
+        }
+        targets.push(r);
+        cur = n.parent;
     }
 }
 

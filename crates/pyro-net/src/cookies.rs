@@ -1003,6 +1003,24 @@ impl CookieJar {
         http_only: bool,
         same_site: SameSite,
     ) -> bool {
+        self.set_cookie_with_partition(name, value, domain, path, expires, secure, http_only, same_site, None, false)
+    }
+
+    /// Like [`Self::set_cookie`], with an optional CHIPS `partition_key` and cross-site ancestor flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_cookie_with_partition(
+        &mut self,
+        name: &str,
+        value: &str,
+        domain: &str,
+        path: &str,
+        expires: Option<f64>,
+        secure: bool,
+        http_only: bool,
+        same_site: SameSite,
+        partition_key: Option<String>,
+        partition_has_cross_site_ancestor: bool,
+    ) -> bool {
         if !valid_name_value(name, value) || expires.is_some_and(|e| !e.is_finite()) {
             return false;
         }
@@ -1027,8 +1045,8 @@ impl CookieJar {
             secure,
             http_only,
             same_site,
-            partition_key: None,
-            partition_has_cross_site_ancestor: false,
+            partition_has_cross_site_ancestor: partition_key.is_some() && partition_has_cross_site_ancestor,
+            partition_key,
             creation: self.seq,
         };
         self.store(c, Access::Http, now_secs())
@@ -1036,12 +1054,32 @@ impl CookieJar {
 
     /// Deletes unpartitioned cookies by name, optionally restricted by domain and path.
     pub fn delete(&mut self, name: &str, domain: Option<&str>, path: Option<&str>) -> usize {
+        self.delete_in_partition(name, domain, path, None, false)
+    }
+
+    /// Deletes cookies in the given partition (or unpartitioned when `partition_key` is `None`)
+    /// by name, optionally restricted by domain and path.
+    pub fn delete_in_partition(
+        &mut self,
+        name: &str,
+        domain: Option<&str>,
+        path: Option<&str>,
+        partition_key: Option<&str>,
+        has_cross_site_ancestor: bool,
+    ) -> usize {
         let mut removed = 0;
         let mut changes = Vec::new();
         let observing = !self.observers.is_empty();
         self.by_domain.retain(|d, l| {
             l.retain(|c| {
-                let matches = c.partition_key.is_none()
+                let in_partition = match partition_key {
+                    None => c.partition_key.is_none(),
+                    Some(key) => {
+                        c.partition_key.as_deref() == Some(key)
+                            && c.partition_has_cross_site_ancestor == has_cross_site_ancestor
+                    }
+                };
+                let matches = in_partition
                     && c.name == name
                     && domain.is_none_or(|x| x.trim_start_matches('.').eq_ignore_ascii_case(d))
                     && path.is_none_or(|p| c.path == p);
@@ -1645,5 +1683,72 @@ mod tests {
         assert!(!CookieBlocking::new(both, top.clone(), partition_key(&own), false, false).blocks(&own));
         assert!(!CookieBlocking::new(Arc::new(Vec::new()), top, partition_key(&own), false, false).blocks(&own));
         assert_eq!(CookieAccessRule::parse("not a url", "*", true), None);
+    }
+
+    #[test]
+    fn set_cookie_with_partition_and_delete_in_partition() {
+        let mut jar = CookieJar::new();
+        let top = "https://example.com".to_owned();
+        assert!(jar.set_cookie_with_partition(
+            "__cf_bm",
+            "unpartitioned",
+            ".example.com",
+            "/",
+            None,
+            true,
+            true,
+            SameSite::None,
+            None,
+            false,
+        ));
+        assert!(jar.set_cookie_with_partition(
+            "__cf_bm",
+            "first-party",
+            ".example.com",
+            "/",
+            None,
+            true,
+            true,
+            SameSite::None,
+            Some(top.clone()),
+            false,
+        ));
+        assert!(jar.set_cookie_with_partition(
+            "__cf_bm",
+            "cross-site",
+            ".example.com",
+            "/",
+            None,
+            true,
+            true,
+            SameSite::None,
+            Some(top.clone()),
+            true,
+        ));
+        assert_eq!(jar.len(), 3);
+
+        // Overwriting within the same partition replaces only that entry.
+        assert!(jar.set_cookie_with_partition(
+            "__cf_bm",
+            "first-party-v2",
+            ".example.com",
+            "/",
+            None,
+            true,
+            true,
+            SameSite::None,
+            Some(top.clone()),
+            false,
+        ));
+        assert_eq!(jar.len(), 3);
+        let values: Vec<_> = jar.all().into_iter().map(|c| c.value).collect();
+        assert_eq!(values, vec!["unpartitioned", "first-party-v2", "cross-site"]);
+
+        // Deleting in one partition leaves the others intact.
+        assert_eq!(jar.delete_in_partition("__cf_bm", Some("example.com"), Some("/"), Some(&top), false), 1);
+        assert_eq!(jar.len(), 2);
+        assert_eq!(jar.delete_in_partition("__cf_bm", Some("example.com"), Some("/"), Some(&top), true), 1);
+        assert_eq!(jar.len(), 1);
+        assert_eq!(jar.all()[0].value, "unpartitioned");
     }
 }
