@@ -59,7 +59,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -91,6 +91,7 @@ const MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 const KEY: &str = "lpServiceWorker";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_REGISTRY: AtomicU64 = AtomicU64::new(1);
 
 struct PendingNavigate {
     frame_id: String,
@@ -112,6 +113,8 @@ thread_local! {
     static WORKER_SW_REALM: RefCell<Option<(pyro_js::WeakRealm, Weak<PageDom>)>> = const { RefCell::new(None) };
     /// True once a worker's initial synchronous script evaluation finishes (`startMessages()`).
     static WORKER_SW_STARTED: Cell<bool> = const { Cell::new(false) };
+    /// Browser-thread contexts indexed by `Registry::id`, for nested workers to register clients.
+    static CONTEXTS: RefCell<FxHashMap<u64, Weak<ContextServices>>> = RefCell::default();
 }
 
 struct PendingClientMessage {
@@ -249,6 +252,7 @@ impl State {
 /// A browser context's registrations and clients.
 #[derive(Default)]
 pub struct Registry {
+    id: Cell<u64>,
     registrations: RefCell<Vec<Rc<Registration>>>,
     /// Registrations that were unregistered while still controlling clients or
     /// running extendable events, kept alive until they can be cleared.
@@ -266,6 +270,8 @@ pub struct Registry {
     unregistered: RefCell<Vec<(Weak<PageDom>, pyro_net::Url, Option<String>)>>,
     /// The dedicated and shared workers of this context's documents (browser thread): clients too.
     worker_clients: RefCell<Vec<Weak<WorkerClient>>>,
+    /// Browser-thread ownership of nested worker clients (whose creating `WorkerInner` lives on a worker thread).
+    owned_worker_clients: RefCell<Vec<Rc<WorkerClient>>>,
     /// In a worker's own context (its thread): the link its requests take to the service worker that
     /// controls it. The browser thread's registry has none.
     remote: RefCell<Option<Arc<ControlLink>>>,
@@ -293,6 +299,7 @@ impl Registry {
     }
 
     fn live_worker_clients(&self) -> Vec<Rc<WorkerClient>> {
+        self.owned_worker_clients.borrow_mut().retain(|c| (c.alive)());
         let mut clients = self.worker_clients.borrow_mut();
         clients.retain(|c| c.upgrade().is_some_and(|c| (c.alive)()));
         clients.iter().filter_map(Weak::upgrade).collect()
@@ -481,6 +488,14 @@ pub(crate) struct ControlLink {
     worker_poster: std::sync::Mutex<Option<crate::page::RemotePoster>>,
     /// Messages queued while the worker thread is still starting up.
     pending_messages: std::sync::Mutex<Vec<(String, String, WireMessage, crate::service_worker_scope::Queued)>>,
+    /// Owning browser-thread `Registry::id` (0 if none), plus creator client metadata for nested workers.
+    registry_id: u64,
+    partition: Option<String>,
+    site: SiteContext,
+    origin: String,
+    scope_url: String,
+    /// True while a nested worker's registration lookup on the browser thread is still in flight.
+    lookup_pending: AtomicBool,
 }
 
 /// A dedicated or shared worker as a service worker client (browser thread): `Clients` lists it
@@ -542,6 +557,20 @@ pub(crate) fn worker_client(
     let poster = page.remote_poster()?;
     let context = page.context_services();
     let registry = &context.service_workers;
+    let registry_id = if registry.id.get() != 0 {
+        registry.id.get()
+    } else {
+        let id = NEXT_REGISTRY.fetch_add(1, Ordering::Relaxed);
+        registry.id.set(id);
+        let weak_ctx = Rc::downgrade(&context);
+        CONTEXTS.with(|m| {
+            let mut m = m.borrow_mut();
+            m.retain(|_, w| w.strong_count() > 0);
+            m.insert(id, weak_ctx);
+        });
+        id
+    };
+    let scope_url = if url.scheme() == "blob" { creator.url.clone() } else { url.to_string() };
     let controller = if url.scheme() == "blob" {
         creator.controller.borrow().clone()
     } else {
@@ -558,11 +587,17 @@ pub(crate) fn worker_client(
         poster,
         worker_poster: std::sync::Mutex::new(None),
         pending_messages: std::sync::Mutex::new(Vec::new()),
+        registry_id,
+        partition: creator.partition.clone(),
+        site: creator.site,
+        origin: creator.origin.clone(),
+        scope_url: scope_url.clone(),
+        lookup_pending: AtomicBool::new(false),
     });
     let client = Rc::new(WorkerClient {
         id: link.client_id.clone(),
         url: url.to_string(),
-        scope_url: if url.scheme() == "blob" { creator.url.clone() } else { url.to_string() },
+        scope_url,
         kind,
         origin: creator.origin.clone(),
         partition: creator.partition.clone(),
@@ -575,6 +610,82 @@ pub(crate) fn worker_client(
     clients.retain(|c| c.upgrade().is_some_and(|c| (c.alive)()));
     clients.push(Rc::downgrade(&client));
     Some(client)
+}
+
+/// Registers a nested worker (`DedicatedWorker` started inside another worker) as a service
+/// worker client on the owning browser thread, returning its `ControlLink` synchronously.
+/// Requests posted through the returned link run on the browser thread's FIFO queue after the
+/// registration task completes, so script/subresource fetches see the resolved controller.
+pub(crate) fn nested_worker_client(
+    page: &PageDom,
+    url: &pyro_net::Url,
+    kind: &'static str,
+    alive: Box<dyn Fn() -> bool + Send>,
+) -> Option<Arc<ControlLink>> {
+    if !matches!(url.scheme(), "http" | "https" | "blob") {
+        return None;
+    }
+    let parent = inherited_control(page)?;
+    if parent.registry_id == 0 {
+        return Some(parent);
+    }
+    let is_blob = url.scheme() == "blob";
+    let url_str = url.to_string();
+    let scope_url = if is_blob { parent.scope_url.clone() } else { url_str.clone() };
+    let link = Arc::new(ControlLink {
+        version: AtomicU64::new(0),
+        controller_json: std::sync::Mutex::new(None),
+        client_id: random_id(),
+        creator_client_id: parent.client_id.clone(),
+        poster: parent.poster.clone(),
+        worker_poster: std::sync::Mutex::new(None),
+        pending_messages: std::sync::Mutex::new(Vec::new()),
+        registry_id: parent.registry_id,
+        partition: parent.partition.clone(),
+        site: parent.site,
+        origin: parent.origin.clone(),
+        scope_url: scope_url.clone(),
+        lookup_pending: AtomicBool::new(true),
+    });
+    let child = link.clone();
+    let parent_for_task = parent.clone();
+    (parent.poster)(Box::new(move || {
+        let context = CONTEXTS.with(|m| m.borrow().get(&parent_for_task.registry_id).and_then(Weak::upgrade));
+        if let Some(context) = context {
+            let registry = &context.service_workers;
+            let controller = if is_blob {
+                let pv = parent_for_task.version.load(Ordering::Acquire);
+                VERSIONS.with(|v| v.borrow().get(&pv).and_then(Weak::upgrade))
+            } else {
+                registry
+                    .matching(&url_str, child.partition.as_deref(), child.site)
+                    .and_then(|r| r.active.borrow().clone())
+            };
+            let controller = controller.filter(|v| v.state.get() != State::Redundant);
+            child.version.store(controller.as_ref().map_or(0, |v| v.id), Ordering::Release);
+            *child.controller_json.lock().unwrap() = controller.as_ref().map(|v| v.json());
+            let client = Rc::new(WorkerClient {
+                id: child.client_id.clone(),
+                url: url_str,
+                scope_url,
+                kind,
+                origin: child.origin.clone(),
+                partition: child.partition.clone(),
+                site: child.site,
+                alive: alive as Box<dyn Fn() -> bool>,
+                controller: RefCell::new(controller),
+                link: child.clone(),
+            });
+            let mut owned = registry.owned_worker_clients.borrow_mut();
+            owned.retain(|c| (c.alive)());
+            owned.push(client.clone());
+            let mut clients = registry.worker_clients.borrow_mut();
+            clients.retain(|c| c.upgrade().is_some_and(|c| (c.alive)()));
+            clients.push(Rc::downgrade(&client));
+        }
+        child.lookup_pending.store(false, Ordering::Release);
+    }));
+    Some(link)
 }
 
 /// The link a worker created by a worker takes over from its creator (it shares its controller);
@@ -1251,9 +1362,10 @@ pub(crate) fn route(page: &PageDom, net: &NetClient, id: RequestId, request: Req
     let link = page.context_services().service_workers.remote.borrow().clone();
     if let Some(link) = link {
         let version = link.version.load(Ordering::Acquire);
+        let pending = version == 0 && link.lookup_pending.load(Ordering::Acquire);
         let same_origin_blocked = request.mode == RequestMode::SameOrigin
             && request.origin.as_deref() != Some(request.url.origin().ascii_serialization().as_str());
-        if version != 0
+        if (version != 0 || pending)
             && !same_origin_blocked
             && !request.skip_interception
             && matches!(request.url.scheme(), "http" | "https")
@@ -1266,7 +1378,11 @@ pub(crate) fn route(page: &PageDom, net: &NetClient, id: RequestId, request: Req
                 (link.client_id.clone(), String::new())
             };
             let net = net.clone();
-            (link.poster)(Box::new(move || remote_route(version, client_id, resulting_client_id, net, id, request, sink)));
+            let link_for_route = link.clone();
+            (link.poster)(Box::new(move || {
+                let version = if version != 0 { version } else { link_for_route.version.load(Ordering::Acquire) };
+                remote_route(version, client_id, resulting_client_id, net, id, request, sink);
+            }));
             return;
         }
         net.fetch_with_id(id, request, sink);
@@ -1283,9 +1399,13 @@ pub(crate) fn route(page: &PageDom, net: &NetClient, id: RequestId, request: Req
 pub(crate) fn route_blocking(page: &PageDom, net: &NetClient, id: RequestId, request: Request, sink: ResponseSink) {
     let link = page.context_services().service_workers.remote.borrow().clone();
     match link {
-        Some(link) if link.version.load(Ordering::Acquire) != 0 && matches!(request.url.scheme(), "http" | "https") && !is_embedded_content(&request) => {
+        Some(link) if (link.version.load(Ordering::Acquire) != 0 || link.lookup_pending.load(Ordering::Acquire)) && matches!(request.url.scheme(), "http" | "https") && !is_embedded_content(&request) => {
             let (version, client_id, net) = (link.version.load(Ordering::Acquire), link.client_id.clone(), net.clone());
-            (link.poster)(Box::new(move || remote_route(version, client_id, String::new(), net, id, request, sink)));
+            let link_for_route = link.clone();
+            (link.poster)(Box::new(move || {
+                let version = if version != 0 { version } else { link_for_route.version.load(Ordering::Acquire) };
+                remote_route(version, client_id, String::new(), net, id, request, sink);
+            }));
         }
         _ => net.fetch_with_id(id, request, sink),
     }
@@ -3801,6 +3921,7 @@ fn replace(s: &Scope<'_>, page: &Rc<PageDom>, name: &str, value: Value<'_>) -> J
 pub(crate) fn thread_leftover() -> Option<&'static str> {
     VERSIONS.with(|v| v.borrow_mut().retain(|_, version| version.strong_count() > 0));
     INFLIGHT_FETCHES.with(|m| m.borrow_mut().retain(|_, v| v.strong_count() > 0));
+    CONTEXTS.with(|m| m.borrow_mut().retain(|_, w| w.strong_count() > 0));
     PENDING_CLIENT_MESSAGES.with(|m| m.borrow_mut().clear());
     if VERSIONS.with(|v| !v.borrow().is_empty()) {
         return Some("service_worker::VERSIONS");

@@ -674,7 +674,7 @@ pub(crate) struct Intercepted {
 
 pub(crate) fn intercepted<'s>(s: &Scope<'s>, r: Intercepted) -> JsResult<Value<'s>> {
     let mime = r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
-    let headers = HeadersData::from_pairs(r.headers, false).guard_request(r.mode == "no-cors");
+    let headers = HeadersData::from_pairs(r.headers, true).guard_request(r.mode == "no-cors");
     let fields = Fields {
         method: r.method,
         url: r.url,

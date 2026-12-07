@@ -551,7 +551,7 @@
     const c = new RTCIceCandidate({ candidate: '', sdpMid: mid, sdpMLineIndex: mlineIdx, usernameFragment: ufrag });
     candInfo.get(c).p = {
       foundation: '1', component: 'rtp', protocol: 'udp', priority: 2122260223,
-      address: null, port, type: 'prflx', relatedAddress: null, relatedPort: null, tcpType: null, ufrag,
+      address: null, port, type: 'prflx', relatedAddress: null, relatedPort: 0, tcpType: null, ufrag,
     };
     return c;
   };
