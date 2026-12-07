@@ -3097,7 +3097,14 @@ impl Renderer {
             return Err(RenderError::BadArea("the viewport changed".into()));
         }
         let mut fast_style_tracked: Option<(u64, usize, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
-        if style_only && m.live_fb_meta.is_some() && !changes.is_empty() && changes.len() <= 16 {
+        let has_structural = changes.iter().any(|c| {
+            matches!(
+                c,
+                pyro_dom::snapshot::FastDomChange::Remove { .. }
+                    | pyro_dom::snapshot::FastDomChange::InsertPlain { .. }
+            )
+        });
+        if !has_structural && style_only && m.live_fb_meta.is_some() && !changes.is_empty() && changes.len() <= 16 {
             let mut mutated_els = Vec::new();
             let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
             for change in changes {
@@ -5527,6 +5534,8 @@ impl Renderer {
                     }
                     find_safe_dirty_target(&m.doc, el_id)?
                 }
+                pyro_dom::snapshot::FastDomChange::Remove { .. }
+                | pyro_dom::snapshot::FastDomChange::InsertPlain { .. } => return None,
             };
             if tracked.iter().any(|t| t.0 == target_id) {
                 continue;

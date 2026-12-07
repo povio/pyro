@@ -216,9 +216,22 @@ pub struct RenderHtml<'a> {
 /// avoids cloning `QualName`s, attribute `String`s, or text `String`s when every
 /// mutation since the last sync is an in-place text edit or plain-element attribute edit.
 #[derive(Clone, Copy, Debug)]
+pub enum FastNodeKind<'a> {
+    Text(&'a str),
+    PlainElement { name: &'a QualName, attrs: &'a [crate::node::Attr] },
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum FastDomChange<'a> {
     Text { key: u64, text: &'a str },
     PlainElementAttrs { key: u64, name: &'a QualName, attrs: &'a [crate::node::Attr] },
+    Remove { key: u64 },
+    InsertPlain {
+        parent_key: u64,
+        next_sibling_key: Option<u64>,
+        key: u64,
+        kind: FastNodeKind<'a>,
+    },
 }
 
 /// Changes to a [`RenderTree`] ([`Dom::render_delta`]).
@@ -1223,6 +1236,108 @@ impl Dom {
     /// Returns `Some(changes)` when every change since `since` can be applied directly from `&Dom`
     /// without allocating `RenderDelta` / `DeltaOp` / cloned `String`s, or `None` to fall back
     /// to [`Dom::render_delta`] / [`Dom::render_tree`].
+    fn is_plain_fast_element(&self, idx: u32) -> bool {
+        let NodeKind::Element(ref e) = self.n(idx).kind else {
+            return false;
+        };
+        let html = e.is_html();
+        let svg = e.name.ns == ns!(svg);
+        let mathml = e.name.ns == ns!(mathml);
+        if !html && !svg && !mathml {
+            return false;
+        }
+        let local: &str = &e.name.local;
+        if html
+            && matches!(
+                local,
+                "input"
+                    | "textarea"
+                    | "select"
+                    | "option"
+                    | "optgroup"
+                    | "button"
+                    | "fieldset"
+                    | "form"
+                    | "output"
+                    | "progress"
+                    | "link"
+                    | "style"
+                    | "iframe"
+                    | "frame"
+                    | "object"
+                    | "embed"
+                    | "img"
+                    | "video"
+                    | "template"
+                    | "slot"
+                    | "details"
+                    | "dialog"
+            )
+        {
+            return false;
+        }
+        if svg
+            && (matches!(local, "script" | "style" | "image" | "feImage" | "use")
+                || (local == "svg" && self.svg_pans.contains_key(&idx)))
+        {
+            return false;
+        }
+        !(e.semantic_inline_style().is_some()
+            || self.style_attribute_blocked_idx(idx)
+            || self.render_states(idx).is_some()
+            || self.render_custom_states(idx).is_some()
+            || e.attrs.iter().any(|a| {
+                a.name.ns != ns!()
+                    || &*a.name.local == "dir"
+                    || &*a.name.local == "popover"
+                    || str::eq_ignore_ascii_case(&a.name.local, "srcdoc")
+                    || a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX)
+            }))
+    }
+
+    fn fast_ancestors_connected(&self, doc_idx: u32, mut cur: u32) -> Option<bool> {
+        while cur != NIL {
+            if cur == doc_idx {
+                return Some(true);
+            }
+            if self.has_auto_directionality(cur) {
+                return None;
+            }
+            if let NodeKind::Element(e) = &self.n(cur).kind {
+                let local: &str = &e.name.local;
+                if e.is_html()
+                    && matches!(
+                        local,
+                        "script"
+                            | "noscript"
+                            | "template"
+                            | "iframe"
+                            | "frame"
+                            | "style"
+                            | "textarea"
+                            | "link"
+                            | "slot"
+                            | "details"
+                            | "select"
+                            | "option"
+                            | "geolocation"
+                            | "install"
+                            | "usermedia"
+                            | "camera"
+                            | "microphone"
+                    )
+                {
+                    return None;
+                }
+                if e.name.ns == ns!(svg) && matches!(local, "script" | "style") {
+                    return None;
+                }
+            }
+            cur = self.n(cur).parent;
+        }
+        Some(false)
+    }
+
     pub fn fast_dom_changes(&self, doc: NodeId, since: u64) -> Option<Vec<FastDomChange<'_>>> {
         let d = self.check(doc).ok()?;
         if self.shadow_root_count() != 0 {
@@ -1233,13 +1348,23 @@ impl Dom {
         }
         let changes = self.changes_since(since)?;
         let cap = changes.size_hint().0;
+        let mut remaining_inserts = rustc_hash::FxHashSet::<u32>::default();
+        for c in self.changes_since(since)? {
+            if let Change::Inserted(_, child) = c {
+                if self.slot_live(child) {
+                    remaining_inserts.insert(child);
+                }
+            }
+        }
         let mut out: Vec<FastDomChange<'_>> = Vec::with_capacity(cap);
-        let mut seen: Vec<u32> = Vec::with_capacity(cap);
+        let mut seen = rustc_hash::FxHashSet::<u32>::default();
+        let mut inserted = rustc_hash::FxHashSet::<u32>::default();
+        let mut removed = rustc_hash::FxHashSet::<u32>::default();
         for c in changes {
             match c {
                 Change::Pseudo => {}
                 Change::Text(idx) => {
-                    if seen.contains(&idx) {
+                    if inserted.contains(&idx) || !seen.insert(idx) {
                         continue;
                     }
                     if !self.slot_live(idx) {
@@ -1248,57 +1373,13 @@ impl Dom {
                     let NodeKind::Text(ref text) = self.n(idx).kind else {
                         return None;
                     };
-                    // Verify connected to `d` with no special/non-rendered or auto-dir ancestor.
-                    let mut cur = self.n(idx).parent;
-                    let mut connected = false;
-                    while cur != NIL {
-                        if cur == d {
-                            connected = true;
-                            break;
-                        }
-                        if self.has_auto_directionality(cur) {
-                            return None;
-                        }
-                        if let NodeKind::Element(e) = &self.n(cur).kind {
-                            let local: &str = &e.name.local;
-                            if e.is_html()
-                                && matches!(
-                                    local,
-                                    "script"
-                                        | "noscript"
-                                        | "template"
-                                        | "iframe"
-                                        | "frame"
-                                        | "style"
-                                        | "textarea"
-                                        | "link"
-                                        | "slot"
-                                        | "details"
-                                        | "select"
-                                        | "option"
-                                        | "geolocation"
-                                        | "install"
-                                        | "usermedia"
-                                        | "camera"
-                                        | "microphone"
-                                )
-                            {
-                                return None;
-                            }
-                            if e.name.ns == ns!(svg) && matches!(local, "script" | "style") {
-                                return None;
-                            }
-                        }
-                        cur = self.n(cur).parent;
-                    }
-                    if !connected {
+                    if !self.fast_ancestors_connected(d, self.n(idx).parent)? {
                         continue;
                     }
-                    seen.push(idx);
                     out.push(FastDomChange::Text { key: render_key(self.id_of(idx)), text: text.as_str() });
                 }
                 Change::Attr(idx, _, _) => {
-                    if seen.contains(&idx) {
+                    if inserted.contains(&idx) || !seen.insert(idx) {
                         continue;
                     }
                     if !self.slot_live(idx) {
@@ -1307,113 +1388,114 @@ impl Dom {
                     let NodeKind::Element(ref e) = self.n(idx).kind else {
                         return None;
                     };
-                    let html = e.is_html();
-                    let svg = e.name.ns == ns!(svg);
-                    let mathml = e.name.ns == ns!(mathml);
-                    if !html && !svg && !mathml {
+                    if !self.is_plain_fast_element(idx) {
                         return None;
                     }
-                    let local: &str = &e.name.local;
-                    if html
-                        && matches!(
-                            local,
-                            "input"
-                                | "textarea"
-                                | "select"
-                                | "option"
-                                | "optgroup"
-                                | "button"
-                                | "fieldset"
-                                | "form"
-                                | "output"
-                                | "progress"
-                                | "link"
-                                | "style"
-                                | "iframe"
-                                | "frame"
-                                | "object"
-                                | "embed"
-                                | "img"
-                                | "video"
-                                | "template"
-                                | "slot"
-                                | "details"
-                                | "dialog"
-                        )
-                    {
-                        return None;
-                    }
-                    if svg
-                        && (matches!(local, "script" | "style" | "image" | "feImage" | "use")
-                            || (local == "svg" && self.svg_pans.contains_key(&idx)))
-                    {
-                        return None;
-                    }
-                    if e.semantic_inline_style().is_some()
-                        || self.style_attribute_blocked_idx(idx)
-                        || self.render_states(idx).is_some()
-                        || self.render_custom_states(idx).is_some()
-                        || e.attrs.iter().any(|a| {
-                            a.name.ns != ns!()
-                                || &*a.name.local == "dir"
-                                || &*a.name.local == "popover"
-                                || str::eq_ignore_ascii_case(&a.name.local, "srcdoc")
-                                || a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX)
-                        })
-                    {
-                        return None;
-                    }
-                    let mut cur = idx;
-                    let mut connected = false;
-                    while cur != NIL {
-                        if cur == d {
-                            connected = true;
-                            break;
-                        }
-                        if self.has_auto_directionality(cur) {
-                            return None;
-                        }
-                        if cur != idx {
-                            if let NodeKind::Element(pe) = &self.n(cur).kind {
-                                let pl: &str = &pe.name.local;
-                                if pe.is_html()
-                                    && matches!(
-                                        pl,
-                                        "script"
-                                            | "noscript"
-                                            | "template"
-                                            | "iframe"
-                                            | "frame"
-                                            | "style"
-                                            | "textarea"
-                                            | "link"
-                                            | "slot"
-                                            | "details"
-                                            | "geolocation"
-                                            | "install"
-                                            | "usermedia"
-                                            | "camera"
-                                            | "microphone"
-                                    )
-                                {
-                                    return None;
-                                }
-                                if pe.name.ns == ns!(svg) && matches!(pl, "script" | "style") {
-                                    return None;
-                                }
-                            }
-                        }
-                        cur = self.n(cur).parent;
-                    }
-                    if !connected {
+                    if !self.fast_ancestors_connected(d, self.n(idx).parent)? {
                         continue;
                     }
-                    seen.push(idx);
                     out.push(FastDomChange::PlainElementAttrs {
                         key: render_key(self.id_of(idx)),
                         name: &e.name,
                         attrs: &e.attrs,
                     });
+                }
+                Change::Removed(_, child, _) => {
+                    if !self.slot_live(child) {
+                        return None;
+                    }
+                    let mut cur = self.n(child).parent;
+                    while cur != NIL {
+                        if cur == d {
+                            return None;
+                        }
+                        cur = self.n(cur).parent;
+                    }
+                    if removed.insert(child) {
+                        out.push(FastDomChange::Remove { key: render_key(self.id_of(child)) });
+                    }
+                }
+                Change::Inserted(parent, child) => {
+                    if !self.slot_live(parent) || !self.slot_live(child) {
+                        return None;
+                    }
+                    if !inserted.insert(child) {
+                        remaining_inserts.remove(&child);
+                        continue;
+                    }
+                    if self.n(child).parent != parent {
+                        let mut cur = self.n(child).parent;
+                        while cur != NIL {
+                            if cur == d {
+                                return None;
+                            }
+                            cur = self.n(cur).parent;
+                        }
+                        remaining_inserts.remove(&child);
+                        continue;
+                    }
+                    if parent == d || !self.is_plain_fast_element(parent) {
+                        return None;
+                    }
+                    if !self.fast_ancestors_connected(d, parent)? {
+                        remaining_inserts.remove(&child);
+                        continue;
+                    }
+                    remaining_inserts.remove(&child);
+                    let mut next_sibling_key = None;
+                    let mut sib = self.n(child).next;
+                    while sib != NIL {
+                        if !remaining_inserts.contains(&sib) {
+                            match &self.n(sib).kind {
+                                NodeKind::Element(_) | NodeKind::Text(_) => {
+                                    next_sibling_key = Some(render_key(self.id_of(sib)));
+                                    break;
+                                }
+                                NodeKind::Comment(_) => {}
+                                _ => return None,
+                            }
+                        }
+                        sib = self.n(sib).next;
+                    }
+                    let parent_key = render_key(self.id_of(parent));
+                    let mut stack: Vec<(u32, u64, Option<u64>)> = vec![(child, parent_key, next_sibling_key)];
+                    while let Some((node_idx, pkey, skey)) = stack.pop() {
+                        inserted.insert(node_idx);
+                        remaining_inserts.remove(&node_idx);
+                        let key = render_key(self.id_of(node_idx));
+                        match &self.n(node_idx).kind {
+                            NodeKind::Comment(_) => continue,
+                            NodeKind::Text(text) => {
+                                out.push(FastDomChange::InsertPlain {
+                                    parent_key: pkey,
+                                    next_sibling_key: skey,
+                                    key,
+                                    kind: FastNodeKind::Text(text.as_str()),
+                                });
+                            }
+                            NodeKind::Element(e) => {
+                                if !self.is_plain_fast_element(node_idx) {
+                                    return None;
+                                }
+                                out.push(FastDomChange::InsertPlain {
+                                    parent_key: pkey,
+                                    next_sibling_key: skey,
+                                    key,
+                                    kind: FastNodeKind::PlainElement { name: &e.name, attrs: &e.attrs },
+                                });
+                                let mut kids = Vec::new();
+                                let mut c = self.n(node_idx).first_child;
+                                while c != NIL {
+                                    kids.push(c);
+                                    c = self.n(c).next;
+                                }
+                                for &k in kids.iter().rev() {
+                                    stack.push((k, key, None));
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
                 }
                 _ => return None,
             }

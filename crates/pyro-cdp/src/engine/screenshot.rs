@@ -705,26 +705,35 @@ impl EngineHost {
                             let layout = dom.layout();
                             let style = layout.style();
                             let fast_ops = if restyled.is_empty() && !style.has_adopted() {
-                                d.fast_dom_changes(dom.document(), l.stamp.1).map(|changes| {
+                                d.fast_dom_changes(dom.document(), l.stamp.1).and_then(|changes| {
                                     use pyro_dom::snapshot::FastDomChange;
-                                    changes
-                                        .into_iter()
-                                        .map(|c| match c {
+                                    let mut out = Vec::with_capacity(changes.len());
+                                    for c in changes {
+                                        match c {
                                             FastDomChange::Text { key, text } => {
-                                                DeltaOp::Node { key, kind: TreeKind::Text(text.to_owned()) }
+                                                out.push(DeltaOp::Node {
+                                                    key,
+                                                    kind: TreeKind::Text(text.to_owned()),
+                                                });
                                             }
-                                            FastDomChange::PlainElementAttrs { key, name, attrs } => DeltaOp::Node {
-                                                key,
-                                                kind: TreeKind::Element {
-                                                    name: name.clone(),
-                                                    attrs: attrs
-                                                        .iter()
-                                                        .map(|a| (a.name.clone(), a.value.to_string()))
-                                                        .collect(),
-                                                },
-                                            },
-                                        })
-                                        .collect::<Vec<_>>()
+                                            FastDomChange::PlainElementAttrs { key, name, attrs } => {
+                                                out.push(DeltaOp::Node {
+                                                    key,
+                                                    kind: TreeKind::Element {
+                                                        name: name.clone(),
+                                                        attrs: attrs
+                                                            .iter()
+                                                            .map(|a| (a.name.clone(), a.value.to_string()))
+                                                            .collect(),
+                                                    },
+                                                });
+                                            }
+                                            FastDomChange::Remove { .. } | FastDomChange::InsertPlain { .. } => {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                    Some(out)
                                 })
                             } else {
                                 None
