@@ -1279,8 +1279,35 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  }
 diff -ruN a/custom_properties.rs b/custom_properties.rs
 --- a/custom_properties.rs	2026-11-11 19:55:57
-+++ b/custom_properties.rs	2026-12-06 23:07:02
-@@ -540,11 +540,14 @@
++++ b/custom_properties.rs	2026-12-07 07:20:09
+@@ -77,6 +77,10 @@
+     /// information when uncomputing a style that needs to be put back into the
+     /// cascade.
+     pub explicitly_attr_tainted: bool,
++
++    /// Whether this value was authored as whitespace-only without substitutions
++    /// (`--var: ;`), whose computed value serializes as `" "` rather than `""`.
++    pub preserve_whitespace: bool,
+ }
+ 
+ trivial_to_computed_value!(VariableValue);
+@@ -457,6 +461,7 @@
+             url_data: url_data.clone(),
+             references: Default::default(),
+             explicitly_attr_tainted: false,
++            preserve_whitespace: false,
+         }
+     }
+ 
+@@ -475,6 +480,7 @@
+             last_token_type,
+             references: References::default(),
+             explicitly_attr_tainted: false,
++            preserve_whitespace: false,
+         }
+     }
+ 
+@@ -540,11 +546,14 @@
          if !context.missing_closing_characters.is_empty() {
              // Unescaped backslash at EOF in a quoted string is ignored.
              if css.ends_with("\\")
@@ -1297,7 +1324,31 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
                  css.pop();
              }
              css.push_str(&context.missing_closing_characters);
-@@ -741,7 +744,7 @@
+@@ -553,6 +562,7 @@
+         css.truncate(css.trim_ascii_end().len());
+         css.shrink_to_fit();
+         references.refs.shrink_to_fit();
++        let preserve_whitespace = css.is_empty() && references.refs.is_empty();
+ 
+         Ok(Self {
+             css,
+@@ -561,6 +571,7 @@
+             last_token_type,
+             references,
+             explicitly_attr_tainted: false,
++            preserve_whitespace,
+         })
+     }
+ 
+@@ -644,6 +655,7 @@
+             last_token_type: token_type,
+             references: Default::default(),
+             explicitly_attr_tainted: false,
++            preserve_whitespace: false,
+         }
+     }
+ 
+@@ -741,7 +753,7 @@
      stylist: &Stylist,
      context: &mut computed::Context,
      attribute_tracker: &mut AttributeTracker,
@@ -1306,7 +1357,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
      debug_assert_ne!(kind, SubstitutionFunctionKind::Env);
      let is_var = matches!(kind, SubstitutionFunctionKind::Var);
      let registration = stylist.get_custom_property_registration(name);
-@@ -752,18 +755,18 @@
+@@ -752,18 +764,18 @@
              .builder
              .substitution_functions
              .insert_var(registration, name, computed_value);
@@ -1328,7 +1379,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
  
      let Ok(substitution) = substitution else {
          if is_var {
-@@ -771,7 +774,7 @@
+@@ -771,7 +783,7 @@
          } else {
              context.builder.substitution_functions.remove_attr(name);
          }
@@ -1337,7 +1388,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
      };
  
      // If variable fallback results in a wide keyword, deal with it now.
-@@ -826,13 +829,13 @@
+@@ -826,13 +838,13 @@
                      };
                  },
              }
@@ -1353,7 +1404,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
                  url_data,
                  registration,
                  context,
-@@ -841,9 +844,10 @@
+@@ -841,9 +853,10 @@
                  Ok(v) => v,
                  Err(()) => {
                      handle_invalid_at_computed_value_time(name, registration, context);
@@ -1365,7 +1416,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
              context
                  .builder
                  .substitution_functions
-@@ -862,8 +866,13 @@
+@@ -862,8 +875,13 @@
                  .substitution_functions
                  .insert_attr(name, value);
          },
@@ -3636,8 +3687,23 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "text-emphasis-position",
 diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 --- a/properties/declaration_block.rs	2026-11-11 19:55:57
-+++ b/properties/declaration_block.rs	2026-12-07 02:04:06
-@@ -1099,6 +1099,45 @@
++++ b/properties/declaration_block.rs	2026-12-07 07:20:09
+@@ -588,6 +588,14 @@
+ 
+         if let Some((value, _importance)) = self.get(longhand_or_custom) {
+             // Step 2
++            if matches!(value, PropertyDeclaration::Custom(_)) {
++                let mut s = String::new();
++                value.to_css(&mut s)?;
++                if s.is_empty() {
++                    return std::fmt::Write::write_char(dest, ' ');
++                }
++                return std::fmt::Write::write_str(dest, &s);
++            }
+             value.to_css(dest)
+         } else {
+             // Step 3
+@@ -1099,6 +1107,45 @@
      ///
      /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
      pub fn to_css(&self, dest: &mut CssStringWriter) -> fmt::Result {
@@ -3683,7 +3749,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          let mut is_first_serialization = true; // trailing serializations should have a prepended space
  
          // Step 1 -> dest = result list
-@@ -1112,6 +1151,22 @@
+@@ -1112,6 +1159,22 @@
          // attempted to serialize appear here.
          let mut already_serialized = NonCustomPropertyIdSet::new();
  
@@ -3706,7 +3772,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          // Step 3
          'declaration_loop: for (declaration, importance) in self.declaration_importance_iter() {
              // Step 3.1
-@@ -1134,6 +1189,12 @@
+@@ -1134,6 +1197,12 @@
                  },
              };
  
@@ -3719,7 +3785,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              // Step 3.2
              if already_serialized.contains(longhand_id.into()) {
                  continue;
-@@ -1141,15 +1202,33 @@
+@@ -1141,15 +1210,33 @@
  
              // Steps 3.3 & 3.4
              for shorthand in longhand_id.shorthands() {
@@ -3753,7 +3819,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
                  {
                      // TODO(Bug 1540681): Remove when shipping line-clamp.
                      continue;
-@@ -1784,7 +1863,25 @@
+@@ -1784,7 +1871,25 @@
          state: &mut state,
      };
      let mut iter = RuleBodyParser::new(input, &mut parser);
@@ -6064,7 +6130,7 @@ diff -ruN a/properties/mod.rs b/properties/mod.rs
  }
 diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
 --- a/properties/properties.mako.rs	2026-11-11 19:55:57
-+++ b/properties/properties.mako.rs	2026-11-27 23:49:20
++++ b/properties/properties.mako.rs	2026-12-07 06:51:07
 @@ -401,6 +401,18 @@
      /// Returns whether a given rule allows a given property.
      #[inline]
@@ -6182,7 +6248,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      }
  
      /// Returns whether this style's display value is equal to contents.
-@@ -1883,16 +1946,30 @@
+@@ -1883,14 +1946,28 @@
                  writing_mode,
                  rules,
                  visited_style,
@@ -6196,8 +6262,8 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
 -            pseudo: pseudo.cloned(),
 +            pseudo: pseudo.cloned().map(Box::new),
          })
-     }
- 
++    }
++
 +    /// pyro: this style as `getComputedStyle` reports it: for a visited link and its contents,
 +    /// the visited-dependent properties unvisited (`pyro_unvisited`); `None` for any other.
 +    pub fn pyro_unvisited_view(&self) -> Option<ComputedValues> {
@@ -6209,11 +6275,9 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
 +        % endif
 +        % endfor
 +        Some(view)
-+    }
-+
+     }
+ 
      /// Get the initial computed values.
-     pub fn initial_values_with_font_override(default_font: super::style_structs::Font) -> Arc<Self> {
-         use crate::computed_value_flags::ComputedValueFlags;
 @@ -1923,6 +2000,7 @@
                  writing_mode: WritingMode::empty(),
                  rules: None,
@@ -6222,7 +6286,31 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
                  effective_zoom: crate::values::computed::Zoom::ONE,
                  flags: ComputedValueFlags::empty(),
              },
-@@ -2013,13 +2091,14 @@
+@@ -1970,10 +2048,21 @@
+                     for_property: PropertyId::Custom(name.clone()),
+                     current_longhand: None,
+                 };
+-                value
++                let s = value
+                     .clone()
+                     .to_resolved_value(&mut context)
+-                    .to_css_string()
++                    .to_css_string();
++                if s.is_empty()
++                    && matches!(
++                        value.v,
++                        crate::properties_and_values::value::ValueInner::Universal(ref v)
++                            if v.preserve_whitespace
++                    )
++                {
++                    " ".to_string()
++                } else {
++                    s
++                }
+             }
+         }
+     }
+@@ -2013,13 +2102,14 @@
                  writing_mode: self.writing_mode.clone(),
                  rules: self.rules.clone(),
                  visited_style: self.visited_style.clone(),
@@ -6238,7 +6326,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
          })
      }
  
-@@ -2028,6 +2107,7 @@
+@@ -2028,6 +2118,7 @@
          self.visited_style.as_deref()
      }
  
@@ -6246,7 +6334,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      % for style_struct in data.active_style_structs():
          /// Clone the ${style_struct.name} struct.
          #[inline]
-@@ -2212,6 +2292,9 @@
+@@ -2212,6 +2303,9 @@
      /// Whether this is the style for the root element.
      pub is_root_element: bool,
  
@@ -6256,7 +6344,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      /// The writing mode flags.
      ///
      /// TODO(emilio): Make private.
-@@ -2234,6 +2317,8 @@
+@@ -2234,6 +2328,8 @@
      /// for this element.  A element's "relevant link" is the element being
      /// matched if it is a link or the nearest ancestor link.
      pub visited_style: Option<Arc<ComputedValues>>,
@@ -6265,7 +6353,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      % for style_struct in data.active_style_structs():
          ${style_struct.ident}: StyleStructRef<'a, style_structs::${style_struct.name}>,
      % endfor
-@@ -2262,6 +2347,7 @@
+@@ -2262,6 +2358,7 @@
              rules,
              modified_reset: false,
              is_root_element,
@@ -6273,7 +6361,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              substitution_functions: crate::custom_properties::ComputedSubstitutionFunctions::default(),
              attribute_references: crate::dom::AttributeReferences::default(),
              invalid_non_custom_properties: LonghandIdSet::default(),
-@@ -2271,6 +2357,7 @@
+@@ -2271,6 +2368,7 @@
              color_scheme: inherited_style.get_inherited_ui().color_scheme_bits(),
              flags: Cell::new(flags),
              visited_style: None,
@@ -6281,7 +6369,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              % for style_struct in data.active_style_structs():
              % if style_struct.inherited:
              ${style_struct.ident}: StyleStructRef::Borrowed(inherited_style.get_${style_struct.name_lower}()),
-@@ -2307,6 +2394,7 @@
+@@ -2307,6 +2405,7 @@
              pseudo: None,
              modified_reset: false,
              is_root_element: false,
@@ -6289,7 +6377,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              rules: None,
              attribute_references: crate::dom::AttributeReferences::default(),
              substitution_functions: map,
-@@ -2317,6 +2405,7 @@
+@@ -2317,6 +2416,7 @@
              color_scheme: style_to_derive_from.get_inherited_ui().color_scheme_bits(),
              flags: Cell::new(style_to_derive_from.flags),
              visited_style: None,
@@ -6297,7 +6385,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              % for style_struct in data.active_style_structs():
              ${style_struct.ident}: StyleStructRef::Borrowed(
                  style_to_derive_from.get_${style_struct.name_lower}()
-@@ -2325,6 +2414,50 @@
+@@ -2325,6 +2425,50 @@
          }
      }
  
@@ -6348,7 +6436,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      /// Copy the reset properties from `style`.
      pub fn copy_reset_from(&mut self, style: &'a ComputedValues) {
          % for style_struct in data.active_style_structs():
-@@ -2550,7 +2683,8 @@
+@@ -2550,7 +2694,8 @@
  
      /// Turns this `StyleBuilder` into a proper `ComputedValues` instance.
      pub fn build(self) -> Arc<ComputedValues> {
@@ -6358,7 +6446,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              self.pseudo,
              self.substitution_functions.custom_properties,
              self.attribute_references,
-@@ -2562,7 +2696,13 @@
+@@ -2562,7 +2707,13 @@
              % for style_struct in data.active_style_structs():
              self.${style_struct.ident}.build(),
              % endfor
@@ -6373,7 +6461,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      }
  
      /// Get the substitution function maps if necessary.
-@@ -2769,7 +2909,8 @@
+@@ -2769,7 +2920,8 @@
  #[cfg(feature = "gecko")]
  size_of_test!(ComputedValues, 248);
  #[cfg(feature = "servo")]
@@ -13684,6 +13772,200 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +        write!(dest, "@function {}", self.text)
 +    }
 +}
+diff -ruN a/stylesheets/keyframes_rule.rs b/stylesheets/keyframes_rule.rs
+--- a/stylesheets/keyframes_rule.rs	2026-11-11 19:55:57
++++ b/stylesheets/keyframes_rule.rs	2026-12-07 05:41:31
+@@ -129,30 +129,13 @@
+     pub fn new(value: f32) -> KeyframePercentage {
+         KeyframePercentage(value)
+     }
+-
+-    fn parse(input: &mut Parser) -> Result<KeyframePercentage, ParseError> {
+-        let token = input.next()?.clone();
+-        match token {
+-            Token::Ident(ref identifier) if identifier.as_ref().eq_ignore_ascii_case("from") => {
+-                Ok(KeyframePercentage::new(0.))
+-            },
+-            Token::Ident(ref identifier) if identifier.as_ref().eq_ignore_ascii_case("to") => {
+-                Ok(KeyframePercentage::new(1.))
+-            },
+-            Token::Percentage {
+-                unit_value: percentage,
+-                ..
+-            } if (0. ..=1.).contains(&percentage) => Ok(KeyframePercentage::new(percentage)),
+-            _ => Err(ParseError::unexpected_token()),
+-        }
+-    }
+ }
+ 
+ /// A single `<keyframe-selector>`:
+ /// `<keyframe-selector> = from | to | <percentage [0,100]> | <timeline-range-name> <percentage>`
+ /// It could be a percentage, from/to, or a timeline range name together with a percentage.
+ /// https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes
+-#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, ToCss, ToShmem)]
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
+ pub struct KeyframeSelector {
+     /// The named timeline range name component of the selector. If it is omitted, we use
+     /// `TimelineRangeName::None`. Note that `TimelineRangeName::Normal` is not used for the
+@@ -161,8 +144,26 @@
+     /// The percentage component of the selector. It is a percentage or a from/to symbol, which is
+     /// converted at parse time to percentage.
+     pub percentage: KeyframePercentage,
++    /// Preserved calc() percentage when specified as a math function.
++    pub specified: Option<Percentage>,
+ }
+ 
++impl ToCss for KeyframeSelector {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        if !self.range_name.is_none() {
++            self.range_name.to_css(dest)?;
++            dest.write_char(' ')?;
++        }
++        match self.specified {
++            Some(ref p) => p.to_css(dest),
++            None => self.percentage.to_css(dest),
++        }
++    }
++}
++
+ impl KeyframeSelector {
+     /// Returns Self as a percentage.
+     fn from_percentage(percentage: KeyframePercentage) -> Self {
+@@ -170,38 +171,65 @@
+         KeyframeSelector {
+             range_name: TimelineRangeName::None,
+             percentage,
++            specified: None,
+         }
+     }
+ 
+     /// Parse a keyframe selector from CSS input.
+-    pub fn parse_internal(input: &mut Parser) -> Result<Self, ParseError> {
++    pub fn parse_internal(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        if let Ok(keyword) = input.try_parse(|i| {
++            let token = i.next()?;
++            match token {
++                Token::Ident(identifier) if identifier.eq_ignore_ascii_case("from") => Ok(0.),
++                Token::Ident(identifier) if identifier.eq_ignore_ascii_case("to") => Ok(1.),
++                _ => Err(ParseError::unexpected_token()),
++            }
++        }) {
++            return Ok(Self::from_percentage(KeyframePercentage::new(keyword)));
++        }
++
+         // `from | to | <percentage [0,100]>`
+-        if let Ok(percentage) = input.try_parse(KeyframePercentage::parse) {
+-            return Ok(Self::from_percentage(percentage));
++        if let Ok(p) = input.try_parse(|i| {
++            Percentage::parse_with_clamping_mode(
++                context,
++                i,
++                style_traits::values::specified::AllowedNumericType::ZeroToOne,
++            )
++        }) {
++            let value = p.resolve().map(|v| v.clamp(0., 1.)).unwrap_or(0.);
++            return Ok(Self {
++                range_name: TimelineRangeName::None,
++                percentage: KeyframePercentage::new(value),
++                specified: if p.is_calc() { Some(p) } else { None },
++            });
+         }
+ 
+-        // We parse the the extension of keyframe selector for scroll-driven animation.
++        // We parse the extension of keyframe selector for scroll-driven animation.
+         if !crate::pref!("layout.css.scroll-driven-animations.enabled") {
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
+ 
+         // `<timeline-range-name> <percentage>`
+         // Note that <percentage> could be out of [0,100].
++        let range_name = TimelineRangeName::parse(input)?;
++        let p = Percentage::parse(context, input)?;
++        let value = p.resolve().unwrap_or(0.);
+         Ok(Self {
+-            range_name: TimelineRangeName::parse(input)?,
+-            percentage: KeyframePercentage::new(input.expect_percentage()?),
++            range_name,
++            percentage: KeyframePercentage::new(value),
++            specified: if p.is_calc() { Some(p) } else { None },
+         })
+     }
+ }
+ 
+ impl Parse for KeyframeSelector {
+-    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+-        KeyframeSelector::parse_internal(input)
++    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        KeyframeSelector::parse_internal(context, input)
+     }
+ }
+ 
+ /// A list of `<keyframe-selector>`s.
+-#[derive(Clone, Debug, Eq, PartialEq, ToCss, ToShmem)]
++#[derive(Clone, Debug, PartialEq, ToCss, ToShmem)]
+ #[css(comma)]
+ pub struct KeyframeSelectors(#[css(iterable)] Vec<KeyframeSelector>);
+ 
+@@ -216,11 +244,35 @@
+         )
+     }
+ 
++    /// Parse the keyframe selectors from CSS input with an explicit parser context.
++    pub fn parse_with_context(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Self, ParseError> {
++        input
++            .parse_comma_separated(|i| KeyframeSelector::parse_internal(context, i))
++            .map(KeyframeSelectors)
++    }
++
+     /// Parse the keyframe selectors from CSS input.
++    #[cfg(feature = "servo")]
+     pub fn parse(input: &mut Parser) -> Result<Self, ParseError> {
+-        input
+-            .parse_comma_separated(KeyframeSelector::parse_internal)
+-            .map(KeyframeSelectors)
++        static DUMMY_URL: std::sync::OnceLock<crate::stylesheets::UrlExtraData> =
++            std::sync::OnceLock::new();
++        let url = DUMMY_URL
++            .get_or_init(|| ::url::Url::parse("about:blank").unwrap().into());
++        let context = ParserContext::new(
++            crate::stylesheets::Origin::Author,
++            url,
++            Some(CssRuleType::Keyframes),
++            ParsingMode::DEFAULT,
++            crate::context::QuirksMode::NoQuirks,
++            Cow::Owned(crate::stylesheets::Namespaces::default()),
++            None,
++            None,
++            Default::default(),
++        );
++        Self::parse_with_context(&context, input)
+     }
+ }
+ 
+@@ -583,7 +635,7 @@
+             let keyframe = keyframe.read_with(guard);
+             for selector in keyframe.selector.0.iter() {
+                 let step = KeyframesStep::new(
+-                    *selector,
++                    selector.clone(),
+                     KeyframesStepValue::Declarations {
+                         block: keyframe.block.clone(),
+                     },
+@@ -676,7 +728,7 @@
+     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Self::Prelude, ParseError> {
+         let start_position = input.position();
+         let start_location = input.current_source_location();
+-        KeyframeSelectors::parse(input).inspect_err(|e| {
++        KeyframeSelectors::parse_with_context(self.context, input).inspect_err(|e| {
+             let error = ContextualParseError::InvalidKeyframeRule(
+                 input.slice_from(start_position),
+                 e.clone(),
 diff -ruN a/stylesheets/location_rule.rs b/stylesheets/location_rule.rs
 --- a/stylesheets/location_rule.rs	1970-01-01 00:00:00.000000000 +0000
 +++ b/stylesheets/location_rule.rs	2026-12-05 22:09:43
@@ -19056,7 +19338,7 @@ diff -ruN a/values/computed/image.rs b/values/computed/image.rs
      }
 diff -ruN a/values/computed/length.rs b/values/computed/length.rs
 --- a/values/computed/length.rs	2026-11-11 19:55:57
-+++ b/values/computed/length.rs	2026-11-23 06:58:46
++++ b/values/computed/length.rs	2026-12-07 05:34:25
 @@ -453,6 +453,8 @@
  pub type NonNegativeLengthPercentageOrNormal =
      GenericLengthPercentageOrNormal<NonNegativeLengthPercentage>;
@@ -19066,10 +19348,11 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
  /// A computed `fit-tolerance` value.
  pub type FitTolerance = GenericFitTolerance<NonNegativeLengthPercentage>;
  
-@@ -462,9 +464,150 @@
+@@ -461,10 +463,178 @@
+ 
  /// A computed value for `min-width`, `min-height`, `width` or `height` property.
  pub type Size = GenericSize<NonNegativeLengthPercentage>;
- 
++
 +impl crate::values::animated::Animate for Size {
 +    fn animate(&self, other: &Self, procedure: crate::values::animated::Procedure) -> Result<Self, ()> {
 +        self.animate_size(other, procedure, false)
@@ -19100,8 +19383,35 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
 +        };
 +        wrap(NonNegative(calculation.0.substitute_size(&basis.0)))
 +    }
++    fn calc_size_depth(&self) -> usize {
++        let mut depth = 0usize;
++        let mut cur = self;
++        while let Self::CalcSizeBasis(b) = cur {
++            depth += 1;
++            cur = &b.basis;
++        }
++        if matches!(
++            cur,
++            Self::CalcSizeAuto(_)
++                | Self::CalcSizeFitContent(_)
++                | Self::CalcSizeMinContent(_)
++                | Self::CalcSizeMaxContent(_)
++                | Self::CalcSizeContent(_)
++                | Self::CalcSizeStretch(_)
++                | Self::CalcSizeAny(_)
++                | Self::CalcSizePercentage(_)
++        ) {
++            depth += 1;
++        }
++        depth
++    }
++
 +    pub(crate) fn animate_size(&self, other: &Self, procedure: crate::values::animated::Procedure, allow_keywords: bool) -> Result<Self, ()> {
 +        use crate::values::animated::Animate;
++        // csswg #10369 / calc-size-height-interpolation: reject overly deep nested calc-size interpolation.
++        if self.calc_size_depth() >= 16 || other.calc_size_depth() >= 16 {
++            return Err(());
++        }
 +        if matches!(self, Self::CalcSizeBasis(_)) || matches!(other, Self::CalcSizeBasis(_)) {
 +            return self.prepared_size().animate_size(other.prepared_size(), procedure, allow_keywords);
 +        }
@@ -19171,7 +19481,7 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
 +        }
 +    }
 +}
-+
+ 
  /// A computed value for `max-width` or `max-height` property.
  pub type MaxSize = GenericMaxSize<NonNegativeLengthPercentage>;
  
@@ -19217,7 +19527,7 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
  #[cfg(feature = "gecko")]
  use crate::{
      gecko_bindings::structs::AnchorPosResolutionParams, logical_geometry::PhysicalAxis,
-@@ -512,6 +655,7 @@
+@@ -512,6 +682,7 @@
              "Sizes should only change axes"
          );
          match self {
@@ -19225,7 +19535,7 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
              Self::FitContentFunction(lp)
              | Self::LengthPercentage(lp)
              | Self::AnchorContainingCalcFunction(lp) => {
-@@ -537,7 +681,10 @@
+@@ -537,7 +708,10 @@
              "Sizes should only change axes"
          );
          match self {
@@ -19236,7 +19546,7 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
              | Self::LengthPercentage(lp)
              | Self::AnchorContainingCalcFunction(lp) => {
                  lp.try_tactic_adjustment(old_side, new_side);
-@@ -548,7 +695,13 @@
+@@ -548,7 +722,13 @@
              | Self::MinContent
              | Self::FitContent
              | Self::WebkitFillAvailable
@@ -25920,8 +26230,108 @@ diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
                              let separator = input.expect_string()?.as_ref().to_owned().into();
 diff -ruN a/values/specified/easing.rs b/values/specified/easing.rs
 --- a/values/specified/easing.rs	2026-11-11 19:55:57
-+++ b/values/specified/easing.rs	2026-12-02 15:17:55
-@@ -81,21 +81,13 @@
++++ b/values/specified/easing.rs	2026-12-07 06:30:39
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ //! Specified types for CSS Easing functions.
++use crate::derives::*;
+ use crate::parser::{Parse, ParserContext};
+ use crate::piecewise_linear::{PiecewiseLinearFunction, PiecewiseLinearFunctionBuilder};
+ use crate::values::computed::easing::TimingFunction as ComputedTimingFunction;
+@@ -13,10 +14,62 @@
+ use crate::values::specified::{AnimationName, Integer, Number, Percentage};
+ use cssparser::{Delimiter, Parser, Token, match_ignore_ascii_case};
+ use selectors::parser::SelectorParseErrorKind;
+-use style_traits::{ParseError, StyleParseErrorKind};
++use std::fmt::{self, Write};
++use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
+ 
++/// A specified `linear()` stop preserving omitted percentages and `calc()` expressions.
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem)]
++pub struct SpecifiedLinearStop {
++    /// Output value of the stop.
++    pub output: Number,
++    /// Optional start input percentage.
++    pub input_start: Option<Percentage>,
++    /// Optional end input percentage.
++    pub input_end: Option<Percentage>,
++}
++
++/// A specified `linear()` easing function retaining specified stops for CSSOM serialization
++/// alongside its resolved [`PiecewiseLinearFunction`].
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem)]
++pub struct SpecifiedLinearFunction {
++    /// Specified stops in authored order.
++    pub stops: Vec<SpecifiedLinearStop>,
++    /// Normalized piecewise linear function used for evaluation and computed values.
++    pub computed: PiecewiseLinearFunction,
++}
++
++impl ToCss for SpecifiedLinearFunction {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        if self
++            .stops
++            .iter()
++            .any(|s| s.output.as_calc().is_some() && s.output.to_css_string().contains("NaN"))
++        {
++            return self.computed.to_css(dest);
++        }
++        for (i, stop) in self.stops.iter().enumerate() {
++            if i > 0 {
++                dest.write_str(", ")?;
++            }
++            stop.output.to_css(dest)?;
++            if let Some(ref start) = stop.input_start {
++                dest.write_char(' ')?;
++                start.to_css(dest)?;
++            }
++            if let Some(ref end) = stop.input_end {
++                dest.write_char(' ')?;
++                end.to_css(dest)?;
++            }
++        }
++        Ok(())
++    }
++}
++
+ /// A specified timing function.
+-pub type TimingFunction = GenericTimingFunction<Integer, Number, PiecewiseLinearFunction>;
++pub type TimingFunction = GenericTimingFunction<Integer, Number, SpecifiedLinearFunction>;
+ 
+ impl Parse for TimingFunction {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+@@ -57,17 +110,18 @@
+         input.expect_comma()?;
+         let y2 = Number::parse(context, input)?;
+ 
+-        // TODO(Bug 2037743) - Enable calc()-expressions that can only be resolved at
+-        // computed value time (due to relative lengths, sibling-index(), etc.).
+-        if let (Some(x1), Some(_), Some(x2), Some(_)) =
+-            (x1.resolve(), y1.resolve(), x2.resolve(), y2.resolve())
+-        {
+-            if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
++        // Only reject out-of-range non-calc x1/x2 at parse time; calc() values clamp at
++        // computed-value time and relative expressions resolve against Context.
++        if let Some(v) = x1.get() {
++            if !(0.0..=1.0).contains(&v) {
+                 return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+             }
+-        } else {
+-            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
++        if let Some(v) = x2.get() {
++            if !(0.0..=1.0).contains(&v) {
++                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++            }
++        }
+ 
+         Ok(GenericTimingFunction::CubicBezier { x1, y1, x2, y2 })
+     }
+@@ -81,20 +135,12 @@
              })
              .unwrap_or(StepPosition::End);
  
@@ -25939,18 +26349,103 @@ diff -ruN a/values/specified/easing.rs b/values/specified/easing.rs
 -        // It's not totally clear it's worth it though, and no other browser
 -        // does this.
 -        if position == StepPosition::JumpNone && num_steps <= 1 {
--            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-+        // pyro: allow calc() expressions that resolve at computed-value time
-+        // (e.g., sibling-index(), relative lengths in sign()); clamp at computed-value time.
-+        if let Some(num_steps) = steps.resolve() {
-+            // jump-none accepts a positive integer greater than 1.
-+            if position == StepPosition::JumpNone && num_steps <= 1 {
-+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-+            }
++        // jump-none rejects literal <= 1 and calc(NaN) at parse time; valid calc() values clamp at
++        // computed-value time.
++        if position == StepPosition::JumpNone
++            && (steps.get().is_some_and(|n| n <= 1)
++                || (steps.get().is_none() && steps.to_css_string().contains("NaN")))
++        {
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          Ok(GenericTimingFunction::Steps(steps, position))
+@@ -105,11 +151,11 @@
+         input: &mut Parser,
+     ) -> Result<Self, ParseError> {
+         let mut builder = PiecewiseLinearFunctionBuilder::default();
++        let mut stops = Vec::new();
+         let mut num_specified_stops = 0;
+         // Closely follows `parse_comma_separated`, but can generate multiple entries for one comma-separated entry.
+         loop {
+             input.parse_until_before(Delimiter::Comma, |i| {
+-                let builder = &mut builder;
+                 let mut input_start = i.try_parse(|i| Percentage::parse(context, i)).ok();
+                 let mut input_end = i.try_parse(|i| Percentage::parse(context, i)).ok();
+ 
+@@ -122,7 +168,7 @@
+ 
+                 // TODO(Bug 2037743) - Enable calc()-expressions that can only be resolved at
+                 // computed value time (due to relative lengths, sibling-index(), etc.).
+-                let output = match output.resolve() {
++                let resolved_output = match output.resolve() {
+                     Some(v) => v,
+                     None => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+                 };
+@@ -132,14 +178,19 @@
+ 
+                 let has_input_start = input_start.is_some();
+                 builder.push(
+-                    output,
+-                    input_start.map(|v| v.to_percentage().unwrap()),
++                    resolved_output,
++                    input_start.as_ref().map(|v| v.to_percentage().unwrap()),
+                 );
+                 num_specified_stops += 1;
+                 if input_end.is_some() {
+                     debug_assert!(has_input_start, "Input end valid but not input start?");
+-                    builder.push(output, input_end.map(|v| v.to_percentage().unwrap()));
++                    builder.push(resolved_output, input_end.as_ref().map(|v| v.to_percentage().unwrap()));
+                 }
++                stops.push(SpecifiedLinearStop {
++                    output,
++                    input_start,
++                    input_end,
++                });
+ 
+                 Ok(())
+             })?;
+@@ -156,7 +207,10 @@
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
+ 
+-        Ok(GenericTimingFunction::LinearFunction(builder.build()))
++        Ok(GenericTimingFunction::LinearFunction(SpecifiedLinearFunction {
++            stops,
++            computed: builder.build(),
++        }))
      }
-@@ -203,8 +195,15 @@
+ 
+     /// Returns true if the name matches any keyword.
+@@ -180,22 +234,20 @@
+     pub fn to_computed_value_without_context(&self) -> ComputedTimingFunction {
+         match &self {
+             GenericTimingFunction::Steps(steps, pos) => {
+-                // Resolvable value was enforced at parse time
+-                GenericTimingFunction::Steps(steps.resolve().unwrap(), *pos)
++                let min = if *pos == StepPosition::JumpNone { 2 } else { 1 };
++                GenericTimingFunction::Steps(steps.resolve().unwrap_or(min).max(min), *pos)
+             },
+             GenericTimingFunction::CubicBezier { x1, y1, x2, y2 } => {
+-                // Resolvable value was enforced at parse time
+                 GenericTimingFunction::CubicBezier {
+-                    x1: x1.resolve().unwrap(),
+-                    y1: y1.resolve().unwrap(),
+-                    x2: x2.resolve().unwrap(),
+-                    y2: y2.resolve().unwrap(),
++                    x1: x1.resolve().unwrap_or(0.0).clamp(0.0, 1.0),
++                    y1: y1.resolve().unwrap_or(0.0),
++                    x2: x2.resolve().unwrap_or(0.0).clamp(0.0, 1.0),
++                    y2: y2.resolve().unwrap_or(0.0),
+                 }
+             },
+             GenericTimingFunction::Keyword(keyword) => GenericTimingFunction::Keyword(*keyword),
+             GenericTimingFunction::LinearFunction(function) => {
+-                // Resolvable value was enforced at parse time
+-                GenericTimingFunction::LinearFunction(function.clone())
++                GenericTimingFunction::LinearFunction(function.computed.clone())
+             },
+         }
+     }
+@@ -203,8 +255,23 @@
  
  impl ToComputedValue for TimingFunction {
      type ComputedValue = ComputedTimingFunction;
@@ -25963,11 +26458,39 @@ diff -ruN a/values/specified/easing.rs b/values/specified/easing.rs
 +                let min = if *pos == StepPosition::JumpNone { 2 } else { 1 };
 +                GenericTimingFunction::Steps(n.max(min), *pos)
 +            },
++            GenericTimingFunction::CubicBezier { x1, y1, x2, y2 } => {
++                GenericTimingFunction::CubicBezier {
++                    x1: x1.to_computed_value(context).clamp(0.0, 1.0),
++                    y1: y1.to_computed_value(context),
++                    x2: x2.to_computed_value(context).clamp(0.0, 1.0),
++                    y2: y2.to_computed_value(context),
++                }
++            },
 +            _ => self.to_computed_value_without_context(),
 +        }
      }
  
      fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+@@ -218,7 +285,18 @@
+             },
+             ComputedTimingFunction::Keyword(keyword) => GenericTimingFunction::Keyword(*keyword),
+             ComputedTimingFunction::LinearFunction(function) => {
+-                GenericTimingFunction::LinearFunction(function.clone())
++                let stops = function
++                    .iter()
++                    .map(|e| SpecifiedLinearStop {
++                        output: Number::new(e.y),
++                        input_start: Some(Percentage::new(e.x)),
++                        input_end: None,
++                    })
++                    .collect();
++                GenericTimingFunction::LinearFunction(SpecifiedLinearFunction {
++                    stops,
++                    computed: function.clone(),
++                })
+             },
+         }
+     }
 diff -ruN a/values/specified/effects.rs b/values/specified/effects.rs
 --- a/values/specified/effects.rs	2026-11-11 19:55:57
 +++ b/values/specified/effects.rs	2026-12-07 00:59:21

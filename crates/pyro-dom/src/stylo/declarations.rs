@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(DeclarationBlock::parse("width: 12.3456789px").css_for_reparse(), None);
         assert_eq!(DeclarationBlock::parse("opacity: 0.123456789").css_for_reparse(), None);
         assert_eq!(DeclarationBlock::parse("animation-timing-function: steps(3, jump-start), linear(0, 0.5 50%, 1), ease").css_text(),
-            "animation-timing-function: steps(3, jump-start), linear(0 0%, 0.5 50%, 1 100%), ease;");
+            "animation-timing-function: steps(3, jump-start), linear(0, 0.5 50%, 1), ease;");
         assert_eq!(
             DeclarationBlock::parse("max-height: calc-size(fit-content, (100px + size) * 1.3 + (200px + size) * -0.3)").css_for_reparse(),
             None

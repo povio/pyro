@@ -168,9 +168,27 @@ fn serialize_inner(style: &ComputedValues, name: &str, resolve_used: bool) -> Op
                 for_property: id.clone(),
                 current_longhand: None,
             };
-            let ctx = resolve_used.then_some(&mut context);
+            let mut has_ctx = resolve_used.then_some(&mut context);
+            if shorthand == style::properties::ShorthandId::Outline {
+                use style::properties::LonghandId;
+                let mut out = String::new();
+                for (i, longhand) in [
+                    LonghandId::OutlineWidth,
+                    LonghandId::OutlineStyle,
+                    LonghandId::OutlineColor,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let decl = style.computed_or_resolved_declaration(longhand, has_ctx.as_deref_mut());
+                    decl.to_css(&mut out).ok()?;
+                }
+                return Some(out);
+            }
             let mut declarations = Vec::new();
-            let mut has_ctx = ctx;
             for longhand in shorthand.longhands() {
                 declarations.push(style.computed_or_resolved_declaration(
                     longhand,

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Specified types for CSS Easing functions.
+use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
 use crate::piecewise_linear::{PiecewiseLinearFunction, PiecewiseLinearFunctionBuilder};
 use crate::values::computed::easing::TimingFunction as ComputedTimingFunction;
@@ -13,10 +14,62 @@ use crate::values::specified::percentage::ToPercentage;
 use crate::values::specified::{AnimationName, Integer, Number, Percentage};
 use cssparser::{Delimiter, Parser, Token, match_ignore_ascii_case};
 use selectors::parser::SelectorParseErrorKind;
-use style_traits::{ParseError, StyleParseErrorKind};
+use std::fmt::{self, Write};
+use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
+
+/// A specified `linear()` stop preserving omitted percentages and `calc()` expressions.
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem)]
+pub struct SpecifiedLinearStop {
+    /// Output value of the stop.
+    pub output: Number,
+    /// Optional start input percentage.
+    pub input_start: Option<Percentage>,
+    /// Optional end input percentage.
+    pub input_end: Option<Percentage>,
+}
+
+/// A specified `linear()` easing function retaining specified stops for CSSOM serialization
+/// alongside its resolved [`PiecewiseLinearFunction`].
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem)]
+pub struct SpecifiedLinearFunction {
+    /// Specified stops in authored order.
+    pub stops: Vec<SpecifiedLinearStop>,
+    /// Normalized piecewise linear function used for evaluation and computed values.
+    pub computed: PiecewiseLinearFunction,
+}
+
+impl ToCss for SpecifiedLinearFunction {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        if self
+            .stops
+            .iter()
+            .any(|s| s.output.as_calc().is_some() && s.output.to_css_string().contains("NaN"))
+        {
+            return self.computed.to_css(dest);
+        }
+        for (i, stop) in self.stops.iter().enumerate() {
+            if i > 0 {
+                dest.write_str(", ")?;
+            }
+            stop.output.to_css(dest)?;
+            if let Some(ref start) = stop.input_start {
+                dest.write_char(' ')?;
+                start.to_css(dest)?;
+            }
+            if let Some(ref end) = stop.input_end {
+                dest.write_char(' ')?;
+                end.to_css(dest)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// A specified timing function.
-pub type TimingFunction = GenericTimingFunction<Integer, Number, PiecewiseLinearFunction>;
+pub type TimingFunction = GenericTimingFunction<Integer, Number, SpecifiedLinearFunction>;
 
 impl Parse for TimingFunction {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -57,16 +110,17 @@ impl TimingFunction {
         input.expect_comma()?;
         let y2 = Number::parse(context, input)?;
 
-        // TODO(Bug 2037743) - Enable calc()-expressions that can only be resolved at
-        // computed value time (due to relative lengths, sibling-index(), etc.).
-        if let (Some(x1), Some(_), Some(x2), Some(_)) =
-            (x1.resolve(), y1.resolve(), x2.resolve(), y2.resolve())
-        {
-            if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+        // Only reject out-of-range non-calc x1/x2 at parse time; calc() values clamp at
+        // computed-value time and relative expressions resolve against Context.
+        if let Some(v) = x1.get() {
+            if !(0.0..=1.0).contains(&v) {
                 return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
             }
-        } else {
-            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        if let Some(v) = x2.get() {
+            if !(0.0..=1.0).contains(&v) {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
         }
 
         Ok(GenericTimingFunction::CubicBezier { x1, y1, x2, y2 })
@@ -81,13 +135,13 @@ impl TimingFunction {
             })
             .unwrap_or(StepPosition::End);
 
-        // pyro: allow calc() expressions that resolve at computed-value time
-        // (e.g., sibling-index(), relative lengths in sign()); clamp at computed-value time.
-        if let Some(num_steps) = steps.resolve() {
-            // jump-none accepts a positive integer greater than 1.
-            if position == StepPosition::JumpNone && num_steps <= 1 {
-                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-            }
+        // jump-none rejects literal <= 1 and calc(NaN) at parse time; valid calc() values clamp at
+        // computed-value time.
+        if position == StepPosition::JumpNone
+            && (steps.get().is_some_and(|n| n <= 1)
+                || (steps.get().is_none() && steps.to_css_string().contains("NaN")))
+        {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
         Ok(GenericTimingFunction::Steps(steps, position))
     }
@@ -97,11 +151,11 @@ impl TimingFunction {
         input: &mut Parser,
     ) -> Result<Self, ParseError> {
         let mut builder = PiecewiseLinearFunctionBuilder::default();
+        let mut stops = Vec::new();
         let mut num_specified_stops = 0;
         // Closely follows `parse_comma_separated`, but can generate multiple entries for one comma-separated entry.
         loop {
             input.parse_until_before(Delimiter::Comma, |i| {
-                let builder = &mut builder;
                 let mut input_start = i.try_parse(|i| Percentage::parse(context, i)).ok();
                 let mut input_end = i.try_parse(|i| Percentage::parse(context, i)).ok();
 
@@ -114,7 +168,7 @@ impl TimingFunction {
 
                 // TODO(Bug 2037743) - Enable calc()-expressions that can only be resolved at
                 // computed value time (due to relative lengths, sibling-index(), etc.).
-                let output = match output.resolve() {
+                let resolved_output = match output.resolve() {
                     Some(v) => v,
                     None => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
                 };
@@ -124,14 +178,19 @@ impl TimingFunction {
 
                 let has_input_start = input_start.is_some();
                 builder.push(
-                    output,
-                    input_start.map(|v| v.to_percentage().unwrap()),
+                    resolved_output,
+                    input_start.as_ref().map(|v| v.to_percentage().unwrap()),
                 );
                 num_specified_stops += 1;
                 if input_end.is_some() {
                     debug_assert!(has_input_start, "Input end valid but not input start?");
-                    builder.push(output, input_end.map(|v| v.to_percentage().unwrap()));
+                    builder.push(resolved_output, input_end.as_ref().map(|v| v.to_percentage().unwrap()));
                 }
+                stops.push(SpecifiedLinearStop {
+                    output,
+                    input_start,
+                    input_end,
+                });
 
                 Ok(())
             })?;
@@ -148,7 +207,10 @@ impl TimingFunction {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
-        Ok(GenericTimingFunction::LinearFunction(builder.build()))
+        Ok(GenericTimingFunction::LinearFunction(SpecifiedLinearFunction {
+            stops,
+            computed: builder.build(),
+        }))
     }
 
     /// Returns true if the name matches any keyword.
@@ -172,22 +234,20 @@ impl TimingFunction {
     pub fn to_computed_value_without_context(&self) -> ComputedTimingFunction {
         match &self {
             GenericTimingFunction::Steps(steps, pos) => {
-                // Resolvable value was enforced at parse time
-                GenericTimingFunction::Steps(steps.resolve().unwrap(), *pos)
+                let min = if *pos == StepPosition::JumpNone { 2 } else { 1 };
+                GenericTimingFunction::Steps(steps.resolve().unwrap_or(min).max(min), *pos)
             },
             GenericTimingFunction::CubicBezier { x1, y1, x2, y2 } => {
-                // Resolvable value was enforced at parse time
                 GenericTimingFunction::CubicBezier {
-                    x1: x1.resolve().unwrap(),
-                    y1: y1.resolve().unwrap(),
-                    x2: x2.resolve().unwrap(),
-                    y2: y2.resolve().unwrap(),
+                    x1: x1.resolve().unwrap_or(0.0).clamp(0.0, 1.0),
+                    y1: y1.resolve().unwrap_or(0.0),
+                    x2: x2.resolve().unwrap_or(0.0).clamp(0.0, 1.0),
+                    y2: y2.resolve().unwrap_or(0.0),
                 }
             },
             GenericTimingFunction::Keyword(keyword) => GenericTimingFunction::Keyword(*keyword),
             GenericTimingFunction::LinearFunction(function) => {
-                // Resolvable value was enforced at parse time
-                GenericTimingFunction::LinearFunction(function.clone())
+                GenericTimingFunction::LinearFunction(function.computed.clone())
             },
         }
     }
@@ -201,6 +261,14 @@ impl ToComputedValue for TimingFunction {
                 let n = steps.to_computed_value(context);
                 let min = if *pos == StepPosition::JumpNone { 2 } else { 1 };
                 GenericTimingFunction::Steps(n.max(min), *pos)
+            },
+            GenericTimingFunction::CubicBezier { x1, y1, x2, y2 } => {
+                GenericTimingFunction::CubicBezier {
+                    x1: x1.to_computed_value(context).clamp(0.0, 1.0),
+                    y1: y1.to_computed_value(context),
+                    x2: x2.to_computed_value(context).clamp(0.0, 1.0),
+                    y2: y2.to_computed_value(context),
+                }
             },
             _ => self.to_computed_value_without_context(),
         }
@@ -217,7 +285,18 @@ impl ToComputedValue for TimingFunction {
             },
             ComputedTimingFunction::Keyword(keyword) => GenericTimingFunction::Keyword(*keyword),
             ComputedTimingFunction::LinearFunction(function) => {
-                GenericTimingFunction::LinearFunction(function.clone())
+                let stops = function
+                    .iter()
+                    .map(|e| SpecifiedLinearStop {
+                        output: Number::new(e.y),
+                        input_start: Some(Percentage::new(e.x)),
+                        input_end: None,
+                    })
+                    .collect();
+                GenericTimingFunction::LinearFunction(SpecifiedLinearFunction {
+                    stops,
+                    computed: function.clone(),
+                })
             },
         }
     }

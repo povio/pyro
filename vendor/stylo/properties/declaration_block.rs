@@ -588,6 +588,14 @@ impl PropertyDeclarationBlock {
 
         if let Some((value, _importance)) = self.get(longhand_or_custom) {
             // Step 2
+            if matches!(value, PropertyDeclaration::Custom(_)) {
+                let mut s = String::new();
+                value.to_css(&mut s)?;
+                if s.is_empty() {
+                    return std::fmt::Write::write_char(dest, ' ');
+                }
+                return std::fmt::Write::write_str(dest, &s);
+            }
             value.to_css(dest)
         } else {
             // Step 3

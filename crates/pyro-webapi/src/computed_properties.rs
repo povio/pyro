@@ -808,6 +808,8 @@ pub(crate) const EPUB_ALIASES: &[(&str, &str)] = &[
     ("epubTextTransform", "text-transform"),
     ("epubWordBreak", "word-break"),
     ("epubWritingMode", "writing-mode"),
+    ("fontWidth", "font-width"),
+    ("font-width", "font-width"),
 ];
 
 #[cfg(test)]

@@ -2048,10 +2048,21 @@ impl ComputedValues {
                     for_property: PropertyId::Custom(name.clone()),
                     current_longhand: None,
                 };
-                value
+                let s = value
                     .clone()
                     .to_resolved_value(&mut context)
-                    .to_css_string()
+                    .to_css_string();
+                if s.is_empty()
+                    && matches!(
+                        value.v,
+                        crate::properties_and_values::value::ValueInner::Universal(ref v)
+                            if v.preserve_whitespace
+                    )
+                {
+                    " ".to_string()
+                } else {
+                    s
+                }
             }
         }
     }

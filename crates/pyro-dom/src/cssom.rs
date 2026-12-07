@@ -345,9 +345,25 @@ fn raw_block(n: &mut Parser<'_>) -> String {
 }
 
 pub fn keyframe_selector(text: &str) -> Option<String> {
+    use style::stylesheets::{CssRuleType, Origin};
     use style::stylesheets::keyframes_rule::KeyframeSelectors;
     use style_traits::ToCss;
-    Parser::new(text).parse_entirely(KeyframeSelectors::parse).ok().map(|selectors| selectors.to_css_string())
+    let url = crate::stylo::url_data();
+    let context = style::parser::ParserContext::new(
+        Origin::Author,
+        &url,
+        Some(CssRuleType::Keyframes),
+        style_traits::ParsingMode::DEFAULT,
+        style::context::QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    Parser::new(text)
+        .parse_entirely(|i| KeyframeSelectors::parse_with_context(&context, i))
+        .ok()
+        .map(|selectors| selectors.to_css_string())
 }
 
 fn read_keyframe(parser: &mut Parser<'_>) -> Option<ParsedRule> {
