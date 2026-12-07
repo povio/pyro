@@ -179,7 +179,7 @@
                         }
                         // An ImageBitmap or OffscreenCanvas: its copy, the
                         // original detached once the whole value cloned.
-                        const canvas = later(() => host(entry, 8));
+                        const canvas = later(() => host(entry, 8, clusterBound));
                         if (canvas === null) continue;
                         if (canvas !== undefined) {
                             call(mapSet, memory, [entry, canvas]);

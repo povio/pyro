@@ -285,6 +285,9 @@ impl TransferredTrack {
 
     pub(crate) fn wrap<'s>(&self, s: &Scope<'s>) -> JsResult<Value<'s>> {
         let page = crate::target::page_of(s)?;
+        if !self.readable_in(&page) {
+            return Err(JsError::dom("DataCloneError", "MediaStreamTrack belongs to another agent cluster"));
+        }
         let (muted, ended, w, h) = {
             let g = self.source.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -410,6 +413,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, &args.get(0).to_string()?)))
     })?;
     native.set_atom("policy", policy.value())?;
+    let permission = s.function("permission", |s, _, args| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.string(crate::navigator_extras::permission_state(&page, &args.get(0).to_string()?).as_str()))
+    })?;
+    native.set_atom("permission", permission.value())?;
     let kinds = s.function("elementKinds", |s, _, a| crate::media::capture_kinds(s, a.get(0)))?;
     native.set_atom("elementKinds", kinds.value())?;
     // setStreamFrame(el, width, height, rgba): the frame of the element's srcObject stream (media.rs).
