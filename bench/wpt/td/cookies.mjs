@@ -4,7 +4,8 @@
 
 // A cookie as WebDriver reports it: `expiry` in seconds, left out for a session cookie.
 const webdriver = (c) => ({
-  name: c.name, value: c.value, path: c.path, domain: c.domain, secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite,
+  name: c.name, value: c.value, path: c.path, domain: c.domain?.replace(/^\./, '') ?? c.domain,
+  secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite,
   ...(c.expires > 0 ? { expiry: Math.floor(c.expires) } : {}),
 });
 
