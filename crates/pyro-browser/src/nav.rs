@@ -826,6 +826,13 @@ impl PageNav {
         };
         st.doc_seq += 1;
         let id = st.next_entry_id();
+        // HTML / Prerendering: navigations in a prerendering navigable always use "replace" history handling.
+        let prerendering = self.page_dom.borrow().upgrade().is_some_and(|p| p.is_prerendering());
+        let history = if prerendering && history == HistoryHandling::Push {
+            HistoryHandling::Replace
+        } else {
+            history
+        };
         // A push to the current entry's URL replaces it (HTML navigate step:
         // "url equals the active document's URL" -> replace).
         let keeps_push = self.push_same_url.take();
@@ -1365,7 +1372,8 @@ impl PageNav {
         // too).
         // pushState too (HTML "URL and history update steps": the initial about:blank document
         // makes the history handling "replace").
-        let kind = if kind != SameDocumentKind::Replace && self.state.borrow().initial {
+        let prerendering = self.page_dom.borrow().upgrade().is_some_and(|p| p.is_prerendering());
+        let kind = if kind != SameDocumentKind::Replace && (self.state.borrow().initial || prerendering) {
             SameDocumentKind::Replace
         } else {
             kind

@@ -13,6 +13,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -101,6 +102,8 @@ pub(crate) struct ConnTimes {
     dns: OnceLock<(Instant, Instant)>,
     tcp_end: OnceLock<Instant>,
     end: OnceLock<Instant>,
+    awaiting_response: AtomicBool,
+    first_response_byte: Mutex<Option<Instant>>,
 }
 
 impl ConnTimes {
@@ -111,6 +114,8 @@ impl ConnTimes {
             dns: OnceLock::new(),
             tcp_end: OnceLock::new(),
             end: OnceLock::new(),
+            awaiting_response: AtomicBool::new(false),
+            first_response_byte: Mutex::new(None),
         })
     }
     pub(crate) fn tcp_connected(&self) {
@@ -119,6 +124,23 @@ impl ConnTimes {
     /// The connection is handed to hyper (after TLS for https).
     pub(crate) fn ready(&self) {
         let _ = self.end.get_or_init(Instant::now);
+    }
+    pub(crate) fn is_awaiting_response(&self) -> bool {
+        self.end.get().is_some() && self.awaiting_response.load(Ordering::Acquire)
+    }
+    pub(crate) fn note_request_write(&self) {
+        if self.end.get().is_some() && !self.awaiting_response.swap(true, Ordering::AcqRel) {
+            *self.first_response_byte.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    pub(crate) fn note_response_read(&self) {
+        if self.end.get().is_some() && self.awaiting_response.swap(false, Ordering::AcqRel) {
+            *self.first_response_byte.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+    pub(crate) fn take_response_byte(&self) -> Option<Instant> {
+        self.awaiting_response.store(false, Ordering::Release);
+        self.first_response_byte.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
