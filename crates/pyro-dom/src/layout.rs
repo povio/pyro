@@ -8040,17 +8040,8 @@ impl Layout {
         pseudo: &style::selector_parser::PseudoElement,
         name: &str,
     ) -> String {
-        if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) {
+        if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) || !dom.in_flat_tree(el) {
             return String::new();
-        }
-        // A select has a `::picker(select)` only when it renders as a drop-down box (not `multiple`,
-        // display size 1): the picker follows the `size` and `multiple` attributes.
-        if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
-            let select = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "select");
-            let size = dom.get_attribute(el, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
-            if !select || (dom.has_attribute(el, "multiple").unwrap_or(false) && size != Some(1)) || size.is_some_and(|s| s > 1) {
-                return String::new();
-            }
         }
         if pseudo.is_scroll_marker()
             || *pseudo == style::selector_parser::PseudoElement::ScrollMarkerGroup
@@ -8227,7 +8218,7 @@ impl Layout {
         // that is disconnected, or in a document without a browsing context
         // (DOMParser, createHTMLDocument, template contents), reads "" for
         // every property.
-        if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) {
+        if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) || !dom.in_flat_tree(el) {
             return String::new();
         }
         let custom = name.starts_with("--");
