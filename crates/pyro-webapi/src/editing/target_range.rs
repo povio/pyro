@@ -371,14 +371,6 @@ pub(super) fn deletion_plan(
                         }
                     }
                 }
-            } else if collapses && !sig_nl && backward {
-                if let Ok((byte, _)) = pyro_dom::dom::utf16_range(text, p.1, 0) {
-                    let run_len = text[..byte].bytes().rev().take_while(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).count();
-                    if run_len >= 2 && text[byte - run_len..byte].contains('\n') {
-                        let from_u16 = pyro_dom::dom::utf16_len(&text[..byte - run_len]);
-                        return (normalized, Some(((p.0, from_u16), (p.0, p.1))));
-                    }
-                }
             }
             if backward {
                 if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, p.0) {
@@ -391,6 +383,17 @@ pub(super) fn deletion_plan(
                 if p.1 >= ws_start {
                     left_ws_start = Some(ws_start);
                     p.1 = len(dom, p.0);
+                }
+            }
+            if collapses && right_ws_end.is_none() && left_ws_start.is_none() {
+                if let Ok((byte, _)) = pyro_dom::dom::utf16_range(text, p.1, 0) {
+                    let before_run = text[..byte].bytes().rev().take_while(|&b| collapsible_ws_byte(b, sig_nl)).count();
+                    let after_run = text[byte..].bytes().take_while(|&b| collapsible_ws_byte(b, sig_nl)).count();
+                    if ((backward && before_run > 0) || (!backward && after_run > 0)) && before_run + after_run >= 2 {
+                        let from_u16 = pyro_dom::dom::utf16_len(&text[..byte - before_run]);
+                        let to_u16 = pyro_dom::dom::utf16_len(&text[..byte + after_run]);
+                        return (normalized, Some(((p.0, from_u16), (p.0, to_u16))));
+                    }
                 }
             }
             let (offset, span) = super::character::step(text, p.1, backward);
@@ -606,6 +609,12 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             }
             return skipped.then_some((p, p));
         };
+        if !is_text(dom, candidate) && dom.node_type(candidate).ok() != Some(NodeType::Element) {
+            skipped = true;
+            node = candidate;
+            sibling = None;
+            continue;
+        }
         if !rendered(page, dom, candidate) {
             // visibility can be overridden on descendants. Continue at a
             // visible leaf if this subtree has one; display:none cannot.
@@ -669,7 +678,23 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             }
             return Some((p, p));
         }
-        let edge = editable_edge(dom, (candidate, if backward { len(dom, candidate) } else { 0 }), !backward);
+        if is_container(dom, candidate)
+            && !is_atomic_replaced(dom, candidate)
+            && dom.child_count(candidate).ok() == Some(0)
+            && is_editable(dom, candidate)
+            && editing_host(dom, candidate) == Some(host)
+            && !matches!(local(dom, candidate).as_str(), "td" | "th" | "li" | "dt" | "dd" | "caption")
+        {
+            skipped = true;
+            node = candidate;
+            sibling = None;
+            continue;
+        }
+        let edge = if is_text(dom, candidate) || (is_container(dom, candidate) && !is_atomic_replaced(dom, candidate)) {
+            editable_edge(dom, (candidate, if backward { len(dom, candidate) } else { 0 }), !backward)
+        } else {
+            (candidate, 0)
+        };
         let collapsed_inter_block_ws = is_text(dom, edge.0)
             && layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host)
             && super::whitespace::collapses(page, dom, edge.0)
@@ -681,15 +706,16 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             sibling = None;
             continue;
         }
-        if !is_text(dom, edge.0) && is_container(dom, edge.0) {
+        if !is_text(dom, edge.0) && is_container(dom, edge.0) && !is_atomic_replaced(dom, edge.0) {
             let at = if backward { edge.1.checked_sub(1) } else { Some(edge.1) };
             let adj = at.and_then(|i| dom.child_at(edge.0, i).ok().flatten());
             let same_block = layout_block_of(page, dom, edge.0, host) == layout_block_of(page, dom, p.0, host);
             let noneditable_adj = matches!(local(dom, edge.0).as_str(), "ul" | "ol")
                 && adj.is_some_and(|c| editing_host(dom, c) != Some(host) && !is_editable(dom, c));
-            if same_block || noneditable_adj {
+            let non_element_adj = adj.is_some_and(|c| !is_text(dom, c) && dom.node_type(c).ok() != Some(NodeType::Element));
+            if same_block || noneditable_adj || non_element_adj {
                 // An inline formatting shell or list container can end at an empty child or at
-                // a non-editable/replaced child. Continue from that boundary.
+                // a non-editable/replaced/comment child. Continue from that boundary.
                 sibling = adj;
                 node = edge.0;
                 skipped = true;
@@ -731,7 +757,7 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
     if is_text(dom, edge.0) {
         return character(dom, edge, backward);
     }
-    if !is_container(dom, sibling) {
+    if !is_container(dom, sibling) || is_atomic_replaced(dom, sibling) {
         // A trailing break holding open its block is not a character. A
         // forward deletion can instead cross the next paragraph boundary.
         if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n)) {
