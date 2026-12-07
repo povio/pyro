@@ -475,11 +475,9 @@
         if (n.image) opts.image = n.image;
         if (n.icon) opts.icon = n.icon;
         if (n.badge) opts.badge = n.badge;
-        if (n.vibrate && n.vibrate.length) opts.vibrate = Array.from(n.vibrate);
-        if (n.data !== null && n.data !== undefined) {
-          try { opts.data = JSON.parse(JSON.stringify(n.data)); } catch (_) {}
-        }
-        native.addNotification(d.id, n.title, n.tag, JSON.stringify(opts));
+        if (n.navigate) opts.navigate = n.navigate;
+        if (n.actions && n.actions.length) opts.actions = Array.from(n.actions);
+        native.addNotification(d.id, n.title, n.tag, JSON.stringify(opts), n.data);
         for (const url of [n.icon, n.image, n.badge]) {
           if (url) {
             PromiseC.resolve(native.fetchImage(url, { mode: 'no-cors', credentials: 'include' })).catch(() => {});
@@ -494,7 +492,7 @@
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       const tag = filter != null && filter.tag !== undefined ? String(filter.tag) : '';
-      const stored = JSON.parse(native.listNotifications(d.id, tag));
+      const stored = native.listNotifications(d.id, tag);
       const out = stored.map((item) => {
         const n = new globalThis.Notification(item.title, item.options);
         const origClose = n.close;

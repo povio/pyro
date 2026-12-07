@@ -51,9 +51,9 @@
 
   // -- Browser-thread queries -------------------------------------------------
   const pending = new Map();
-  const query = (kind, a, b) =>
+  const query = (kind, a, b, c, d) =>
     new PromiseC((resolve, reject) => {
-      const id = native.query(kind, a, b);
+      const id = native.query(kind, a, b, c, d);
       pending.set(id, { resolve, reject });
     });
   function reply(id, ok, json, name, message) {
@@ -62,6 +62,12 @@
     pending.delete(id);
     if (ok) p.resolve(json === undefined || json === '' ? undefined : parse(json));
     else p.reject(name === 'TypeError' ? new TypeErrorC(message) : new DOMExceptionC(message, name));
+  }
+  function replyValue(id, value) {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    p.resolve(value);
   }
 
   // -- Events -------------------------------------------------------------------
@@ -473,10 +479,16 @@
       if (o.image !== undefined) opts.image = String(o.image);
       if (o.icon !== undefined) opts.icon = String(o.icon);
       if (o.badge !== undefined) opts.badge = String(o.badge);
-      if (o.data !== undefined) {
-        try { opts.data = JSON.parse(JSON.stringify(o.data)); } catch (_) {}
+      if (o.navigate !== undefined) opts.navigate = String(o.navigate);
+      if (o.actions !== undefined && typeof o.actions[Symbol.iterator] === 'function') {
+        opts.actions = Array.from(o.actions, (act) => {
+          const entry = { action: String(act.action ?? ''), title: String(act.title ?? '') };
+          if (act.icon !== undefined) entry.icon = String(act.icon);
+          if (act.navigate !== undefined) entry.navigate = String(act.navigate);
+          return entry;
+        });
       }
-      return query('showNotification', t, opts.tag, JSON.stringify(opts)).then(() => undefined);
+      return query('showNotification', t, opts.tag, JSON.stringify(opts), o.data).then(() => undefined);
     }
     getNotifications(filter = undefined) {
       if (this !== registration) return PromiseC.reject(illegal('ServiceWorkerRegistration.getNotifications'));
@@ -492,23 +504,33 @@
             dir: opts.dir ?? 'auto',
             lang: opts.lang ?? '',
             body: opts.body ?? '',
+            navigate: opts.navigate ?? '',
             tag: opts.tag ?? '',
             image: opts.image ?? '',
             icon: opts.icon ?? '',
             badge: opts.badge ?? '',
-            vibrate: O.freeze(Array.isArray(opts.vibrate) ? opts.vibrate : []),
             timestamp: opts.timestamp ?? 0,
             renotify: !!opts.renotify,
             silent: opts.silent ?? null,
             requireInteraction: !!opts.requireInteraction,
             data: opts.data === undefined ? null : opts.data,
-            actions: O.freeze([]),
+            actions: O.freeze(Array.isArray(opts.actions) ? opts.actions.map((a) => O.freeze({ ...a })) : []),
           };
           for (const k of O.keys(props)) {
             defineProperty(n, k, { value: props[k], enumerable: true, configurable: true });
           }
+          let closed = false;
           defineProperty(n, 'close', {
-            value: function close() { query('closeNotification', item.id).catch(() => {}); },
+            value: function close() {
+              if (closed) return;
+              closed = true;
+              query('closeNotification', item.id).catch(() => {});
+              queueMicrotaskC(() => {
+                const d = dispatch(new NotificationEvent('notificationclose', { notification: n }));
+                queueMicrotaskC(closeDispatch);
+                settled(d).catch(() => {});
+              });
+            },
             configurable: true,
             writable: true,
           });
@@ -970,7 +992,26 @@
   }
   tag(PaymentRequestEvent, 'PaymentRequestEvent');
 
-  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent]) {
+  const notifEventData = new WeakMap();
+  class NotificationEvent extends ExtendableEvent {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'NotificationEvent': 2 arguments required, but only ${arguments.length} present.`);
+      super(type, init);
+      if (init === null || typeof init !== 'object' || (globalThis.Notification && !(init.notification instanceof globalThis.Notification))) {
+        throw new TypeErrorC("Failed to construct 'NotificationEvent': Failed to read the 'notification' property from 'NotificationEventInit': Required member is not of type 'Notification'.");
+      }
+      defineProperty(this, Symbol.toStringTag, { value: 'NotificationEvent', configurable: true });
+      notifEventData.set(this, {
+        notification: init.notification,
+        action: init.action === undefined ? '' : String(init.action),
+      });
+    }
+    get notification() { const d = notifEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.notification; }
+    get action() { const d = notifEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.action; }
+  }
+  tag(NotificationEvent, 'NotificationEvent');
+
+  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent, NotificationEvent]) {
     for (const k of Object.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
       const d = Object.getOwnPropertyDescriptor(C.prototype, k);
@@ -986,6 +1027,7 @@
     ['NavigationPreloadManager', NavigationPreloadManager],
     ['BackgroundFetchEvent', BackgroundFetchEvent], ['BackgroundFetchUpdateUIEvent', BackgroundFetchUpdateUIEvent],
     ['CanMakePaymentEvent', CanMakePaymentEvent], ['PaymentRequestEvent', PaymentRequestEvent],
+    ['NotificationEvent', NotificationEvent],
   ]) {
     global(name, C);
   }
@@ -1011,5 +1053,6 @@
     dispatchMessage,
     dispatchMessageError,
     reply,
+    replyValue,
   };
 })
