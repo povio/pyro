@@ -37,6 +37,42 @@ fn fetch_json_headers_clone_consumption_and_correlation() {
     assert!(env.posts.load(Ordering::Relaxed) <= 2);
 }
 
+/// Fetch "package data": the Blob a body makes has the serialized MIME type "extract a MIME type" finds in the
+/// `Content-Type` values (the last parseable one, a `*/*` skipped, the charset of an earlier value of the same
+/// essence inherited); a lone value that is already one MIME type is kept as written, lowercased.
+#[test]
+fn body_blob_type_is_the_extracted_mime_type() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    env.eval(
+        r#"globalThis.result='pending';
+        const type = async (...values) => {
+          const headers = new Headers();
+          for (const v of values) headers.append('Content-Type', v);
+          return (await new Response('x', {headers}).blob()).type;
+        };
+        (async () => {
+          const out = [
+            await type('', 'text/plain'),
+            await type('text/plain', ''),
+            await type('text/html', 'text/plain'),
+            await type('text/plain;charset=gbk', 'text/plain'),
+            await type('text/plain', '*/*;charset=gbk'),
+            await type('text/html;"', 'text/plain'),
+            await type('TEXT/Plain;Charset=UTF-8'),
+            (await new Response(new URLSearchParams('a=b')).blob()).type,
+            (await new Response(new FormData()).blob()).type.replace(/boundary=.*/, 'boundary=B'),
+          ];
+          result = out.join('|');
+        })().catch(e => result = 'ERROR ' + e);"#,
+    );
+    env.until("result!=='pending'");
+    assert_eq!(
+        env.eval("result"),
+        "text/plain|text/plain|text/plain|text/plain;charset=gbk|text/plain|text/html|text/plain;charset=utf-8|application/x-www-form-urlencoded;charset=utf-8|multipart/form-data; boundary=B"
+    );
+}
+
 #[test]
 fn fetch_delivers_headers_before_body_and_abort_preserves_reason() {
     let server = Server::new();

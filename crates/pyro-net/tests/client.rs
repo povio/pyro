@@ -1547,6 +1547,29 @@ fn referrer_policy_and_fetch_metadata() {
     assert!(!lines.iter().any(|l| l.starts_with("sec-fetch-user")), "{lines:?}");
 }
 
+/// Storage Access API: `Sec-Fetch-Storage-Access: none` goes with a credentialed cross-site request, not with a
+/// same-site one, an uncredentialed one, or a top-level navigation.
+#[test]
+fn sec_fetch_storage_access_marks_credentialed_cross_site_requests() {
+    let s = start_server();
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let origin = format!("http://127.0.0.1:{}", s.port);
+    let lines_for = |host: &str, destination: Destination, credentials: Credentials| {
+        let mut req = Request::get(Url::parse(&format!("http://{host}:{}/headers", s.port)).unwrap(), destination);
+        req.origin = Some(origin.clone());
+        req.referrer = Some(Url::parse(&format!("{origin}/page")).unwrap());
+        req.mode = RequestMode::NoCors;
+        req.credentials = credentials;
+        header_lines(&c, req)
+    };
+    let sent = |lines: &[String]| has(lines, "sec-fetch-storage-access: none");
+    assert!(sent(&lines_for("localhost", Destination::Fetch, Credentials::Include)));
+    assert!(!sent(&lines_for("localhost", Destination::Iframe, Credentials::SameOrigin)), "same-origin credentials stay home");
+    assert!(!sent(&lines_for("localhost", Destination::Fetch, Credentials::Omit)));
+    assert!(!sent(&lines_for("127.0.0.1", Destination::Fetch, Credentials::Include)));
+    assert!(!sent(&lines_for("localhost", Destination::Document, Credentials::Include)));
+}
+
 /// The I/O thread wakes an observer once per turn: a response answered in
 /// one go (its head, body and end) is one wake, not one per event, and a
 /// request whose response is pending still announces itself before the
