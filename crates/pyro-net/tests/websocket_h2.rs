@@ -493,7 +493,7 @@ fn h2_websocket_sends_cookies_and_reports_set_cookie() {
 }
 
 #[test]
-fn without_the_setting_or_a_pooled_connection_websockets_use_http1() {
+fn without_the_setting_websockets_use_http1_and_a_new_connection_may_be_h2() {
     // The server speaks h2 but does not allow the extended CONNECT.
     let server = Server::start(false);
     let c = client();
@@ -507,15 +507,16 @@ fn without_the_setting_or_a_pooled_connection_websockets_use_http1() {
     assert!(matches!(next_message(&rx), WsEvent::Text(t) if t == "over http/1.1"));
     ws.close(Some(1000), String::new());
     assert!(expect_closed(&rx).0);
-    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    // The warm-up's, the WebSocket's own h2 connection (no setting: not used) and its HTTP/1.1 one.
+    assert_eq!(server.connections.load(Ordering::SeqCst), 3);
 
-    // The setting is on but nothing is pooled yet: Chrome does not open an
-    // HTTP/2 connection for a WebSocket either.
+    // The setting is on but nothing is pooled yet: the WebSocket's own new connection offers `h2` by ALPN and
+    // runs the extended CONNECT on it, which WPT's websockets/ `?wpt_flags=h2` variants need.
     let server = Server::start(true);
     let c = client();
     let (_, _ws, rx) = open(&c, request(server.port, "/echo", &[]));
     expect_open(&rx);
-    assert!(server.log()[0].starts_with("h1 /echo"), "{:?}", server.log());
+    assert!(server.log()[0].starts_with("h2 /echo"), "{:?}", server.log());
 }
 
 #[test]

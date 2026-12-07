@@ -34,11 +34,26 @@ const MAX_PREFACE: usize = 16 * 1024;
 #[derive(Debug, Default)]
 pub(crate) struct H2Session {
     connect_protocol: AtomicBool,
+    /// The server's preface frame was read (or found not to be a SETTINGS frame): `connect_protocol` is final.
+    settled: AtomicBool,
+    settled_wake: tokio::sync::Notify,
 }
 
 impl H2Session {
     pub(crate) fn connect_protocol(&self) -> bool {
         self.connect_protocol.load(Ordering::Acquire)
+    }
+
+    /// Waits for the server's first SETTINGS frame, which tells whether it allows the extended CONNECT
+    /// (RFC 8441 §3: a client must not send `:protocol` before it has seen the setting).
+    pub(crate) async fn settled(&self) {
+        loop {
+            let woken = self.settled_wake.notified();
+            if self.settled.load(Ordering::Acquire) {
+                return;
+            }
+            woken.await;
+        }
     }
 }
 
@@ -165,6 +180,8 @@ impl Probe {
     fn finish(&mut self) {
         self.done = true;
         self.buf = Vec::new();
+        self.session.settled.store(true, Ordering::Release);
+        self.session.settled_wake.notify_waiters();
     }
 }
 
@@ -216,6 +233,13 @@ pub(crate) struct ProbeStream<T> {
     inner: T,
     probe: Option<Box<Probe>>,
     state: Arc<ConnState>,
+}
+
+impl<T> ProbeStream<T> {
+    /// The HTTP/2 connection this stream carries, when it negotiated `h2`.
+    pub(crate) fn session(&self) -> Option<Arc<H2Session>> {
+        self.probe.as_ref().map(|probe| probe.session.clone())
+    }
 }
 
 impl<T: Connection> Connection for ProbeStream<T> {

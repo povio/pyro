@@ -214,10 +214,8 @@ pub(crate) fn package_body<'s>(
 ) -> JsResult<Value<'s>> {
     match kind {
         ReadKind::Blob => {
-            // Fetch "package data" gives the Blob the serialized extracted MIME type; Chrome
-            // gives it the raw Content-Type value, lowercased (FormData/URLSearchParams bodies'
-            // `boundary=` spacing and `UTF-8` stay as written).
-            let mime = headers.and_then(headers::HeadersData::content_type_lowercase).unwrap_or_default();
+            // Fetch "package data" gives the Blob the serialized extracted MIME type.
+            let mime = headers.and_then(headers::HeadersData::content_type_serialized).unwrap_or_default();
             Ok(s.wrap::<crate::file::Blob>(
                 crate::file::BlobData { bytes: Bytes::from(bytes), mime, file: None },
                 None,

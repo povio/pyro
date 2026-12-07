@@ -266,6 +266,17 @@ impl CookieBlocking {
         Self { own_site: partition_key(url), granted: true, ..self.clone() }
     }
 
+    /// `Sec-Fetch-Storage-Access` for a cross-site request to `url`: `active` when the document was
+    /// granted storage access for `url`'s site, else `none`.
+    pub fn storage_access(&self, url: &Url) -> &'static str {
+        let site = partition_key(url);
+        if self.granted && site.is_some() && site == self.own_site {
+            "active"
+        } else {
+            "none"
+        }
+    }
+
     /// Whether the unpartitioned cookies of `url` are unavailable to the document: `url` is a
     /// third party (another site than the top-level one, or the document has a cross-site
     /// ancestor), the document has no storage access grant for `url`'s site, and the last rule

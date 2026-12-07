@@ -731,6 +731,14 @@ impl Shared {
             {
                 h.insert(SEC_FETCH_USER, HeaderValue::from_static("?1"));
             }
+            // Storage Access API: a cross-site request (not a top-level navigation) that carries credentials says whether its
+            // document has storage access for the target's site.
+            if site == FetchSite::CrossSite
+                && req.destination != Destination::Document
+                && includes_credentials(req.hop_credentials(same_origin), same_origin) {
+                let access = req.defaults.cookie_blocking.as_ref().map_or("none", |b| b.storage_access(&req.url));
+                h.insert(SEC_FETCH_STORAGE_ACCESS, HeaderValue::from_static(access));
+            }
         }
         // Cookies.
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
@@ -2599,6 +2607,7 @@ impl Decoder {
 const SEC_FETCH_SITE: header::HeaderName = header::HeaderName::from_static("sec-fetch-site");
 const SEC_FETCH_MODE: header::HeaderName = header::HeaderName::from_static("sec-fetch-mode");
 const SEC_FETCH_DEST: header::HeaderName = header::HeaderName::from_static("sec-fetch-dest");
+const SEC_FETCH_STORAGE_ACCESS: header::HeaderName = header::HeaderName::from_static("sec-fetch-storage-access");
 const SEC_FETCH_USER: header::HeaderName = header::HeaderName::from_static("sec-fetch-user");
 const SEC_PURPOSE: header::HeaderName = header::HeaderName::from_static("sec-purpose");
 const SEC_SPECULATION_TAGS: header::HeaderName = header::HeaderName::from_static("sec-speculation-tags");

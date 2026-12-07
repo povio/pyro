@@ -14,14 +14,17 @@
 //! extensions, and WebSockets over HTTP/3 or cleartext HTTP/2. Redirects fail
 //! the connection, as in browsers.
 //!
-//! WebSockets over HTTP/2 (RFC 8441), as Chrome does them: when the context's
-//! pool already holds an HTTP/2 connection to a `wss:` origin whose server
-//! sent `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` ([`crate::h2_probe`]), the
-//! handshake is an extended CONNECT stream on that connection (`:protocol
-//! websocket`, answered with 200) and the frames run on the stream.
-//! Otherwise, or when that stream cannot be opened, the connection is
-//! HTTP/1.1 (a new connection that offers only `http/1.1` by ALPN). Framing,
-//! deflate, close handling, cookies and events are the same on both.
+//! WebSockets over HTTP/2 (RFC 8441): when the context's pool already holds an
+//! HTTP/2 connection to a `wss:` origin whose server sent
+//! `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` ([`crate::h2_probe`]), the handshake
+//! is an extended CONNECT stream on that connection (`:protocol websocket`,
+//! answered with 200) and the frames run on the stream. Without such a
+//! connection the WebSocket makes its own, offering `h2` and `http/1.1` by
+//! ALPN: when the server negotiates `h2` and its first SETTINGS frame allows
+//! the extended CONNECT, the handshake is a stream of that connection;
+//! otherwise (HTTP/1.1 negotiated, no setting, or a stream that cannot be
+//! opened) it is HTTP/1.1 (a connection that offers only `http/1.1`).
+//! Framing, deflate, close handling, cookies and events are the same on both.
 
 use std::time::Duration;
 
@@ -502,7 +505,9 @@ fn connect_error(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 impl Io {
-    fn ws_connector(&self) -> hyper_rustls::HttpsConnector<ProxyConnector> {
+    /// The connector for a handshake's new connection. `h2`: the TLS handshake also offers `h2` by ALPN (RFC 8441);
+    /// without it only `http/1.1` is offered, for the upgrade is an HTTP/1.1 mechanism.
+    fn ws_connector(&self, h2: bool) -> hyper_rustls::HttpsConnector<ProxyConnector> {
         let config = &self.shared.config;
         let mut tcp = HttpConnector::new_with_resolver(crate::timing::TimedResolver::new());
         tcp.set_connect_timeout(Some(config.connect_timeout));
@@ -514,12 +519,12 @@ impl Io {
         } else {
             self.shared.tls.verified()
         };
-        // HTTP/1.1 only in ALPN: the upgrade is an HTTP/1.1 mechanism.
-        hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config((*tls).clone())
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(proxy)
+        let builder = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config((*tls).clone()).https_or_http().enable_http1();
+        if h2 {
+            builder.enable_http2().wrap_connector(proxy)
+        } else {
+            builder.wrap_connector(proxy)
+        }
     }
 
     /// The handshake request's headers, Chrome's set and order. `key` is the
@@ -672,17 +677,6 @@ impl Io {
                 H2Attempt::Unavailable => {}
             }
         }
-        let key = {
-            use base64::Engine;
-            let mut nonce = [0u8; 16];
-            let _ = getrandom::fill(&mut nonce);
-            base64::engine::general_purpose::STANDARD.encode(nonce)
-        };
-        let headers = self.ws_headers(req, &http_url, Some(&key));
-        delivery.observe(|| WebSocketActivity::WillSendHandshakeRequest {
-            headers: headers.clone(),
-            wall_time: wall_time(),
-        });
         // RFC 6455 § 4.1: serialize opening handshakes per (host, port) so at most one
         // connection to the same host/port is in the CONNECTING handshake state at a time.
         let handshake_lock = {
@@ -705,8 +699,41 @@ impl Io {
         target.set_path("/");
         target.set_query(None);
         let uri: http::Uri = target.as_str().parse().map_err(|_| "Invalid URL".to_owned())?;
-        let mut connector = self.ws_connector();
+        if secure {
+            // A new connection that offers `h2`: when the server negotiates it and allows the extended CONNECT, the
+            // handshake is that stream; otherwise (HTTP/1.1 negotiated, or HTTP/2 without WebSockets) HTTP/1.1.
+            let mut connector = crate::h2_probe::ProbeConnector::new(self.ws_connector(true), Default::default());
+            let io = tower_service::Service::call(&mut connector, uri.clone()).await.map_err(|e| connect_error(&*e))?;
+            if !hyper_util::client::legacy::connect::Connection::connected(&io).is_negotiated_h2() {
+                return self.ws_handshake_h1(io, req, &http_url, delivery).await;
+            }
+            match self.ws_open_h2_new(io, req, &http_url, delivery).await {
+                H2Attempt::Opened(opened) => return Ok(opened),
+                H2Attempt::Failed(message) => return Err(message),
+                H2Attempt::Unavailable => {}
+            }
+        }
+        let mut connector = self.ws_connector(false);
         let io = tower_service::Service::call(&mut connector, uri).await.map_err(|e| connect_error(&*e))?;
+        self.ws_handshake_h1(io, req, &http_url, delivery).await
+    }
+
+    /// The HTTP/1.1 opening handshake over `io` (an upgrade).
+    async fn ws_handshake_h1<T>(&self, io: T, req: &WebSocketRequest, http_url: &Url, delivery: &Observer) -> Result<Opened, String>
+    where
+        T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let key = {
+            use base64::Engine;
+            let mut nonce = [0u8; 16];
+            let _ = getrandom::fill(&mut nonce);
+            base64::engine::general_purpose::STANDARD.encode(nonce)
+        };
+        let headers = self.ws_headers(req, http_url, Some(&key));
+        delivery.observe(|| WebSocketActivity::WillSendHandshakeRequest {
+            headers: headers.clone(),
+            wall_time: wall_time(),
+        });
         let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
             .await
             .map_err(|e| format!("Error in connection establishment: {e}"))?;
@@ -733,7 +760,6 @@ impl Io {
                 format!("Error during WebSocket handshake: {e}")
             }
         })?;
-        drop(_handshake_guard);
         let status = response.status();
         delivery.observe(|| WebSocketActivity::HandshakeResponseReceived {
             status: status.as_u16(),
@@ -762,6 +788,48 @@ impl Io {
         Ok(Opened { io: TokioIo::new(upgraded), protocol, extensions, headers: response_headers, deflate })
     }
 
+    /// The opening handshake as an extended CONNECT on a new HTTP/2 connection `io` made for it (RFC 8441): it
+    /// waits for the server's first SETTINGS frame and sends `:protocol` only when the server allows it
+    /// (`Unavailable` otherwise: the caller connects again over HTTP/1.1, as Chrome does).
+    async fn ws_open_h2_new<T>(
+        &self,
+        io: crate::h2_probe::ProbeStream<T>,
+        req: &WebSocketRequest,
+        http_url: &Url,
+        delivery: &Observer,
+    ) -> H2Attempt
+    where
+        crate::h2_probe::ProbeStream<T>: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let Some(session) = io.session() else { return H2Attempt::Unavailable };
+        let Ok(uri) = http_url.as_str().parse::<http::Uri>() else { return H2Attempt::Unavailable };
+        let Ok((mut sender, connection)) =
+            hyper::client::conn::http2::handshake::<_, _, Full<Bytes>>(hyper_util::rt::TokioExecutor::new(), io).await
+        else {
+            return H2Attempt::Unavailable;
+        };
+        tokio::task::spawn_local(async move {
+            let _ = connection.await;
+        });
+        let settled = tokio::time::timeout(self.shared.config.connect_timeout, session.settled()).await;
+        if settled.is_err() || !session.connect_protocol() {
+            return H2Attempt::Unavailable;
+        }
+        let headers = self.ws_headers(req, http_url, None);
+        let mut request = http::Request::new(Full::new(Bytes::new()));
+        *request.method_mut() = Method::CONNECT;
+        *request.uri_mut() = uri;
+        *request.version_mut() = http::Version::HTTP_2;
+        *request.headers_mut() = headers.clone();
+        request.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+        delivery.observe(|| WebSocketActivity::WillSendHandshakeRequest {
+            headers: headers.clone(),
+            wall_time: wall_time(),
+        });
+        let Ok(response) = sender.send_request(request).await else { return H2Attempt::Unavailable };
+        Self::ws_h2_response(response, req, headers, delivery).await
+    }
+
     /// The opening handshake as an extended CONNECT on a pooled HTTP/2
     /// connection (RFC 8441), when the pool has one that allows it.
     async fn ws_open_h2(&self, req: &WebSocketRequest, http_url: &Url, delivery: &Observer) -> H2Attempt {
@@ -787,12 +855,23 @@ impl Io {
             .extensions()
             .get::<crate::h2_probe::SessionTag>()
             .is_some_and(|tag| std::sync::Arc::ptr_eq(&tag.0, &session));
-        let status = response.status();
         // A refusal from a connection that never allowed the extended
         // CONNECT (the pool replaced the one found) is not the server's answer.
-        if !on_session && status != http::StatusCode::OK {
+        if !on_session && response.status() != http::StatusCode::OK {
             return H2Attempt::Unavailable;
         }
+        Self::ws_h2_response(response, req, headers, delivery).await
+    }
+
+    /// The server's answer to an extended CONNECT: 200 with the negotiated subprotocol and extensions, and
+    /// then the stream carries the frames.
+    async fn ws_h2_response(
+        response: http::Response<hyper::body::Incoming>,
+        req: &WebSocketRequest,
+        headers: HeaderMap,
+        delivery: &Observer,
+    ) -> H2Attempt {
+        let status = response.status();
         delivery.observe(|| WebSocketActivity::HandshakeResponseReceived {
             status: status.as_u16(),
             status_text: status.canonical_reason().unwrap_or("").to_owned(),
