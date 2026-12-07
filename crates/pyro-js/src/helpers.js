@@ -971,10 +971,15 @@
       });
       // The cross-origin Location: `href` to set, `replace()`, nothing else.
       const crossLocation = (origin) => crossKept(origin, 'location', () => {
+        let locProxy;
         const location = () => reflectGet(standIn, 'location', standIn);
         const replace = (url) => { const l = location(); apply(reflectGet(l, 'replace', l), l, [url]); };
         named(replace, 'replace', 1);
-        const setHref = (v) => { const l = location(); reflectSet(l, 'href', v, l); };
+        const setHref = function (v) {
+          if (this !== locProxy) throw new TypeError('Illegal invocation');
+          const l = location();
+          reflectSet(l, 'href', v, l);
+        };
         named(setHref, 'set href', 1);
         const keys = () => ['href', 'replace', 'then', toStringTag, symbolHasInstance, symbolIsConcatSpreadable];
         const describe = (k) => {
@@ -983,10 +988,10 @@
           if (undefinedNames(k)) return data(undefined, false);
           return deny(k);
         };
-        return new ProxyC(objectCreate(null), {
+        locProxy = new ProxyC(objectCreate(null), {
           __proto__: null,
           get(t, k) { const d = describe(k); if ('value' in d) return d.value; return deny(k); },
-          set(t, k, v) { if (k === 'href') { setHref(v); return true; } return deny(k); },
+          set(t, k, v, receiver) { if (k === 'href') { apply(setHref, receiver, [v]); return true; } return deny(k); },
           has(t, k) { describe(k); return true; },
           deleteProperty(t, k) { return deny(k); },
           defineProperty(t, k) { return deny(k); },
@@ -997,6 +1002,7 @@
           isExtensible() { return true; },
           preventExtensions() { return false; },
         });
+        return locProxy;
       });
       // The getter and setter pair kept per (origin, key), described afresh.
       const accessors = ({ get, set }) => ({ __proto__: null, describe: () => ({ __proto__: null, get, set, enumerable: false, configurable: true }) });
@@ -1015,7 +1021,11 @@
             named(get, 'get ' + k, 0);
             let set;
             if (k === 'location') {
-              set = (v) => { const l = reflectGet(standIn, 'location', standIn); reflectSet(l, 'href', v, l); };
+              set = function (v) {
+                if (this !== proxy) throw new TypeError('Illegal invocation');
+                const l = reflectGet(standIn, 'location', standIn);
+                reflectSet(l, 'href', v, l);
+              };
               named(set, 'set location', 1);
             }
             return { __proto__: null, get, set };
@@ -1071,11 +1081,12 @@
           if (coop[0] === true && value !== undefined && isIndex(k)) note('indexed');
           return wrap(value, window);
         },
-        set(t, k, v) {
+        set(t, k, v, receiver) {
           const w = target();
           if (k === 'location') note(k);
           if (isCross(w)) {
             if (k === 'location') {
+              if (receiver !== proxy) throw new TypeError('Illegal invocation');
               const l = reflectGet(standIn, 'location', standIn);
               return reflectSet(l, 'href', v, l);
             }
