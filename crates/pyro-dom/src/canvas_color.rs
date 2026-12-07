@@ -83,7 +83,19 @@ pub fn parse(raw: &str, current: [f32; 4]) -> Option<CanvasColor> {
 
 /// [`parse`] with the components in `space` (a canvas's color space).
 pub fn parse_in(raw: &str, current: [f32; 4], space: Space) -> Option<CanvasColor> {
-    let color = absolute(raw.trim_matches(|c: char| c.is_ascii_whitespace()), current)?;
+    parse_in_with_style(raw, current, space, None, None)
+}
+
+/// [`parse_in`] with an element's computed style and viewport (resolving `AccentColor`,
+/// `AccentColorText`, and `color-scheme` against the canvas element).
+pub fn parse_in_with_style(
+    raw: &str,
+    current: [f32; 4],
+    space: Space,
+    style: Option<&style::properties::ComputedValues>,
+    viewport: Option<&crate::media::Viewport>,
+) -> Option<CanvasColor> {
+    let color = absolute_with_style(raw.trim_matches(|c: char| c.is_ascii_whitespace()), current, style, viewport)?;
     Some(CanvasColor { css: serialize(&color), rgba: components(&color, space), legacy: color.is_legacy_syntax() })
 }
 
@@ -144,7 +156,12 @@ fn from_linear(v: f32) -> f32 {
     }
 }
 
-fn absolute(raw: &str, current: [f32; 4]) -> Option<AbsoluteColor> {
+fn absolute_with_style(
+    raw: &str,
+    current: [f32; 4],
+    style: Option<&style::properties::ComputedValues>,
+    viewport: Option<&crate::media::Viewport>,
+) -> Option<AbsoluteColor> {
     crate::stylo::enable_features();
     let url = UrlExtraData(Arc::new(url::Url::parse("about:blank").ok()?));
     let context = style::parser::ParserContext::new(
@@ -159,18 +176,24 @@ fn absolute(raw: &str, current: [f32; 4]) -> Option<AbsoluteColor> {
         Default::default(),
     );
     use style::values::specified::Color;
-    let computed = match Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), None) {
-        Ok(computed) => computed,
-        // System colors and `light-dark()` compute only against a device. Font-relative lengths
-        // and `random()` / tree-counting functions depend on a style context, which a canvas
-        // color does not have (HTML: an OffscreenCanvas has none; an element canvas's em
-        // resolved against the default device before): such a color is invalid (WPT
-        // 2d.fillStyle.parse.invalid.no-context.em-*, random-*).
-        Err(()) if !needs_style_context(raw) => {
-            let device = crate::picture::sizes_device(&crate::media::Viewport::default());
-            Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), Some(&device)).ok()?
+    let computed = if let Some(s) = style.filter(|_| !needs_style_context(raw)) {
+        let default_vp = crate::media::Viewport::default();
+        let device = crate::picture::sizes_device(viewport.unwrap_or(&default_vp));
+        Color::parse_and_compute_with_style(&context, &mut cssparser::Parser::new(raw), &device, Some(s)).ok()?
+    } else {
+        match Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), None) {
+            Ok(computed) => computed,
+            // System colors and `light-dark()` compute only against a device. Font-relative lengths
+            // and `random()` / tree-counting functions depend on a style context, which a canvas
+            // color does not have (HTML: an OffscreenCanvas has none; an element canvas's em
+            // resolved against the default device before): such a color is invalid (WPT
+            // 2d.fillStyle.parse.invalid.no-context.em-*, random-*).
+            Err(()) if !needs_style_context(raw) => {
+                let device = crate::picture::sizes_device(&crate::media::Viewport::default());
+                Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), Some(&device)).ok()?
+            }
+            Err(()) => return None,
         }
-        Err(()) => return None,
     };
     let [r, g, b, a] = current;
     Some(computed.resolve_to_absolute(&AbsoluteColor::srgb_legacy((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8, a)))

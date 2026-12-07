@@ -576,6 +576,20 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
                 _ => false,
             },
             N::CustomState(state) => self.cx().dom.has_custom_state_idx(self.i(), &state.0 .0),
+            N::HasSlotted(argument) => {
+                let Some(slottables) = self.cx().dom.has_slotted_items(self.i()) else {
+                    return false;
+                };
+                match argument {
+                    None => true,
+                    Some(argument) => slottables.into_iter().any(|idx| {
+                        self.cx().dom.n(idx).is_element()
+                            && ctx.nest(|ctx| {
+                                selectors::matching::matches_selector_list(&argument.0, self.at(idx), ctx)
+                            })
+                    }),
+                }
+            }
             N::Heading(levels) => {
                 let Some(level) = self.heading_level() else { return false };
                 match levels {

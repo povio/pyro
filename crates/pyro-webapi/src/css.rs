@@ -3205,16 +3205,28 @@ fn not_constructed(what: &str) -> JsError {
     )
 }
 
-/// The `{media, disabled}` of `new CSSStyleSheet(options)`.
-fn sheet_options(a: Value<'_>) -> JsResult<(String, bool)> {
+/// The `{baseURL, media, disabled}` of `new CSSStyleSheet(options)`.
+fn sheet_options(a: Value<'_>, doc_base: Option<&url::Url>) -> JsResult<(Option<String>, String, bool)> {
     if a.is_undefined() || a.is_null() {
-        return Ok((String::new(), false));
+        return Ok((None, String::new(), false));
     }
     let Some(options) = a.as_object() else {
         return Err(JsError::Type(
             "Failed to construct 'CSSStyleSheet': The provided value is not of type 'CSSStyleSheetInit'.".into(),
         ));
     };
+    let base_url = options.get("baseURL")?;
+    let base_url = if base_url.is_undefined() {
+        None
+    } else {
+        let raw = dom_string(base_url)?;
+        let resolved = url::Url::options()
+            .base_url(doc_base)
+            .parse(&raw)
+            .map_err(|_| JsError::dom("NotAllowedError", "Failed to construct 'CSSStyleSheet': Invalid baseURL."))?;
+        Some(resolved.into())
+    };
+    let disabled = options.get("disabled")?.to_bool();
     let media = options.get("media")?;
     let media = if media.is_undefined() {
         String::new()
@@ -3229,8 +3241,7 @@ fn sheet_options(a: Value<'_>) -> JsResult<(String, bool)> {
     } else {
         dom_string(media)?
     };
-    let disabled = options.get("disabled")?.to_bool();
-    Ok((media.trim().to_owned(), disabled))
+    Ok((base_url, media.trim().to_owned(), disabled))
 }
 
 /// `StyleSheet`, the base of `CSSStyleSheet`: type, href, owner node, title,
@@ -3365,9 +3376,15 @@ impl JsClass for CssStyleSheet {
     type Parent = StyleSheet;
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, a| {
-            let (media, disabled) = sheet_options(a.get(0))?;
             let page = crate::target::page_of(s)?;
-            let sheet = Constructed::new(&page, media, disabled);
+            let doc_base = page
+                .dom
+                .borrow()
+                .document_base_url(page.document())
+                .ok()
+                .and_then(|u| url::Url::parse(u).ok());
+            let (base_url, media, disabled) = sheet_options(a.get(0), doc_base.as_ref())?;
+            let sheet = Constructed::new_with_base(&page, media, disabled, base_url);
             let key = sheet.identity;
             s.wrap_new::<CssStyleSheet>(SheetData { owner: SheetOwner::Constructed(sheet), flag: None }, nt, Some(key))
         });

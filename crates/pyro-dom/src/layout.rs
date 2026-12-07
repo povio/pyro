@@ -1207,6 +1207,21 @@ impl Layout {
         self.style.viewport()
     }
 
+    /// The used color scheme of an embedding `<iframe>` element (`color-scheme`), if explicit
+    /// (`light` or `dark` alone; `normal` or `light dark` returns `None` so the child keeps its
+    /// inherited preferred scheme).
+    pub fn frame_color_scheme(&self, dom: &Dom, el: NodeId) -> Option<crate::media::ColorScheme> {
+        use style::values::specified::color::ColorSchemeFlags;
+        let s = self.style.stylo_style(dom, el)?;
+        let bits = s.get_inherited_ui().color_scheme.bits;
+        let (dark, light) = (bits.contains(ColorSchemeFlags::DARK), bits.contains(ColorSchemeFlags::LIGHT));
+        if dark != light {
+            Some(if dark { crate::media::ColorScheme::Dark } else { crate::media::ColorScheme::Light })
+        } else {
+            None
+        }
+    }
+
     /// The viewport as emulated (`screen`, `outerWidth`/`outerHeight`).
     pub fn device_viewport(&self) -> &Viewport {
         &self.device

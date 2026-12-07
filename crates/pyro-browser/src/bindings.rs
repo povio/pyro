@@ -2347,6 +2347,9 @@ fn frame_viewport_source(
             }
         }
         let mut viewport = layout.viewport().clone();
+        if let Some(scheme) = layout.frame_color_scheme(&dom, owner) {
+            viewport.color_scheme = scheme;
+        }
         viewport.screen_width.get_or_insert(viewport.width);
         viewport.screen_height.get_or_insert(viewport.height);
         viewport.width = width.round() as u32;

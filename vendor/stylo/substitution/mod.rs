@@ -661,10 +661,10 @@ pub struct SubstitutionFunctionReference {
 
 /// Set of flags to references this custom property makes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, MallocSizeOf, ToShmem)]
-pub struct ReferenceFlags(u8);
+pub struct ReferenceFlags(u16);
 
 bitflags! {
-    impl ReferenceFlags : u8 {
+    impl ReferenceFlags : u16 {
         /// At least one custom property depends on font-relative units.
         const FONT_UNITS = 1 << 0;
         /// At least one custom property depends on root element's font-relative units.
@@ -675,18 +675,20 @@ bitflags! {
         const ROOT_LH_UNITS = 1 << 3;
         /// The value depends on the used color-scheme (e.g. a registered `<color>` property).
         const COLOR_SCHEME = 1 << 4;
-        /// All dependencies not depending on the root element.
-        const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
-        /// All dependencies depending on the root element.
-        const ROOT_DEPENDENCIES = Self::ROOT_FONT_UNITS.0 | Self::ROOT_LH_UNITS.0;
-        /// All non-custom dependencies
-        const NON_CUSTOM = Self::NON_ROOT_DEPENDENCIES.0 | Self::ROOT_DEPENDENCIES.0;
         /// At least one attr() reference.
         const ATTR = 1 << 5;
         /// At least one env() reference.
         const ENV = 1 << 6;
         /// At least one var() reference.
         const VAR = 1 << 7;
+        /// The value depends on `accent-color` (`AccentColor` / `AccentColorText`).
+        const ACCENT_COLOR = 1 << 8;
+        /// All dependencies not depending on the root element.
+        const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
+        /// All dependencies depending on the root element.
+        const ROOT_DEPENDENCIES = Self::ROOT_FONT_UNITS.0 | Self::ROOT_LH_UNITS.0;
+        /// All non-custom dependencies
+        const NON_CUSTOM = Self::NON_ROOT_DEPENDENCIES.0 | Self::ROOT_DEPENDENCIES.0;
     }
 }
 

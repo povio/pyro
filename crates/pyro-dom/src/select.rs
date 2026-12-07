@@ -24,7 +24,7 @@ use crate::error::{DomError, DomErrorKind, DomResult};
 use crate::node::{Atom, NodeId, NodeKind, NIL};
 use crate::select_query::FastList;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Impl;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -156,6 +156,8 @@ pub enum PseudoClass {
     UserInvalid,
     /// `:state(ident)`: a custom state of the element's `CustomStateSet`.
     State(Atom),
+    /// `:has-slotted` / `:has-slotted(<compound-selector>)`.
+    HasSlotted(Option<Box<SelectorList<Impl>>>),
 }
 
 impl ToCss for PseudoClass {
@@ -179,10 +181,16 @@ impl ToCss for PseudoClass {
                 cssparser::serialize_identifier(s, dest)?;
                 return dest.write_str(")");
             }
+            HasSlotted(None) => return dest.write_str(":has-slotted"),
+            HasSlotted(Some(list)) => {
+                dest.write_str(":has-slotted(")?;
+                list.to_css(dest)?;
+                return dest.write_str(")");
+            }
             _ => {}
         }
         dest.write_str(match self {
-            Lang(_) | Dir(_) | State(_) => unreachable!(),
+            Lang(_) | Dir(_) | State(_) | HasSlotted(_) => unreachable!(),
             AnyLink => ":any-link",
             Link => ":link",
             Visited => ":visited",
@@ -329,6 +337,7 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
                 ("user-invalid", UserInvalid),
+                ("has-slotted", HasSlotted(None)),
             ],
         );
         pc.ok_or_else(|| ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))
@@ -355,6 +364,18 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
         }
         if name.eq_ignore_ascii_case("state") {
             return Ok(PseudoClass::State(Atom::from(parser.expect_ident()?.as_ref())));
+        }
+        if name.eq_ignore_ascii_case("has-slotted") {
+            let list = SelectorList::parse(self, parser, ParseRelative::No)?;
+            let ancestor = list.slice().iter().any(|selector| {
+                selector.iter_raw_match_order().any(|component| {
+                    matches!(component, selectors::parser::Component::Combinator(c) if !c.is_sibling())
+                })
+            });
+            if ancestor {
+                return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
+            }
+            return Ok(PseudoClass::HasSlotted(Some(Box::new(list))));
         }
         Err(ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))
     }
@@ -843,7 +864,18 @@ impl selectors::Element for ElemRef<'_> {
                 && operation.eval_str(&a.value)
         })
     }
-    fn match_non_ts_pseudo_class(&self, pc: &PseudoClass, _ctx: &mut MatchingContext<Impl>) -> bool {
+    fn match_non_ts_pseudo_class(&self, pc: &PseudoClass, ctx: &mut MatchingContext<Impl>) -> bool {
+        if let PseudoClass::HasSlotted(arg) = pc {
+            let Some(slottables) = self.dom.has_slotted_items(self.idx) else {
+                return false;
+            };
+            return match arg {
+                None => true,
+                Some(list) => slottables.into_iter().any(|item| {
+                    self.wrap(item).is_some_and(|el| ctx.nest(|ctx| matches_selector_list(list, el, ctx)))
+                }),
+            };
+        }
         self.dom.matches_state(self.idx, pc)
     }
     fn match_pseudo_element(&self, _pe: &PseudoElement, _ctx: &mut MatchingContext<Impl>) -> bool {
@@ -1071,6 +1103,7 @@ impl Dom {
             AnimatedImage => self.is_animated_image_idx(idx),
             ToolFormActive => self.is_tool_form_active_idx(idx),
             ToolSubmitActive => self.is_tool_submit_active_idx(idx),
+            HasSlotted(_) => false,
         }
     }
 

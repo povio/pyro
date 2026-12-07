@@ -2211,4 +2211,31 @@ mod tests {
         assert_eq!(at(75.0, 50.0), id("#high"));
         assert_eq!(at(75.0, 230.0), id("body"));
     }
+
+    #[test]
+    fn has_slotted_replace_all() {
+        super::install(std::sync::Arc::new(NoFetch));
+        let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = pyro_dom::parse::parse_html_unsafe(
+            &dom,
+            r#"<!doctype html><html><body><div id="test"><template shadowrootmode="open"><style>slot { color: rgb(0, 0, 255); } slot:has-slotted { color: rgb(0, 255, 0); }</style><slot></slot></template></div></body></html>"#,
+        );
+        dom.borrow_mut().set_document_active(doc, true).unwrap();
+        let mut layout = Layout::new(doc);
+        layout.style_mut().discover_style_elements(&dom.borrow());
+        let (host, slot) = {
+            let d = dom.borrow();
+            let host = find(&d, doc, "#test");
+            let root = d.shadow_root(host).unwrap().unwrap();
+            let slot = d.query_selector(root, &parse_selectors("slot").unwrap()).unwrap().unwrap();
+            (host, slot)
+        };
+        let color = |layout: &Layout| layout.computed_style_value(&dom.borrow(), slot, "color");
+        assert_eq!(color(&layout), "rgb(0, 0, 255)", "initial");
+        let child = dom.borrow_mut().create_element(doc, "div").unwrap();
+        dom.borrow_mut().replace_all(host, Some(child)).unwrap();
+        assert_eq!(color(&layout), "rgb(0, 255, 0)", "after replace_all(child)");
+        dom.borrow_mut().replace_all(host, None).unwrap();
+        assert_eq!(color(&layout), "rgb(0, 0, 255)", "after replace_all(None)");
+    }
 }

@@ -1504,9 +1504,11 @@ impl selectors::Element for BlitzNode<'_> {
             // pyro: a slot (of a shadow tree) with flattened slottables, one of them an element
             // matching the argument (CSS Scoping 1 § 3.2.5), which is matched in its own tree.
             NonTSPseudoClass::HasSlotted(ref argument) => {
-                let is_slot = self.element_data().is_some_and(|data| {
-                    data.name.ns == markup5ever::ns!(html) && &*data.name.local == "slot"
-                }) && self.containing_shadow_host_id().is_some();
+                let is_slot = self.is_assigned_slot()
+                    && self.element_data().is_some_and(|data| {
+                        data.name.ns == markup5ever::ns!(html) && &*data.name.local == "slot"
+                    })
+                    && self.containing_shadow_host_id().is_some();
                 is_slot
                     && self.any_flattened_slottable(&mut |node: &Node| match argument {
                         None => true,
