@@ -727,13 +727,43 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         // forward deletion can instead cross the next paragraph boundary.
         if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n)) {
             let block = layout_block_of(page, dom, sibling, host);
-            if !backward && block != host {
-                let parent = dom.parent(block).ok()??;
-                let after = (parent, dom.index_in_parent(block).ok()? + 1);
-                if let Some((from, to)) = at_edge(page, dom, host, after, false) {
-                    let next_block = layout_block_of(page, dom, to.0, host);
-                    if from != to && next_block != host && next_block != block {
-                        return Some((p, to));
+            if !backward {
+                let after = {
+                    let mut cur = sibling;
+                    loop {
+                        let Some(p_cur) = dom.parent(cur).ok().flatten() else { break None };
+                        if p_cur == host || dom.next_sibling(cur).ok().flatten().is_some() {
+                            break dom.index_in_parent(cur).ok().map(|i| (p_cur, i + 1));
+                        }
+                        cur = p_cur;
+                    }
+                };
+                if let Some(after) = after {
+                    if let Some((from, to)) = at_edge(page, dom, host, after, false) {
+                        // Crossing from <p>abc<br></p> into anonymous text `def` hits `at_edge`'s
+                        // single-character branch `("def", 0)->("def", 1)`. Stop at `from` (`("def", 0)`).
+                        let dest = if from != to && is_text(dom, from.0) && from.0 == to.0 && from.1 == 0
+                            && layout_block_of(page, dom, from.0, host) != block
+                        {
+                            from
+                        } else {
+                            to
+                        };
+                        let dest_block = layout_block_of(page, dom, dest.0, host);
+                        if from != to && dest_block != block {
+                            let nested = dom.contains(block, dest_block).unwrap_or(false)
+                                || dom.contains(dest_block, block).unwrap_or(false);
+                            let start_at = if nested && super::is_user_input() {
+                                dom.parent(sibling)
+                                    .ok()
+                                    .flatten()
+                                    .zip(dom.index_in_parent(sibling).ok())
+                                    .unwrap_or(p)
+                            } else {
+                                p
+                            };
+                            return Some((start_at, dest));
+                        }
                     }
                 }
             }
