@@ -3939,18 +3939,19 @@ diff -ruN a/properties/font_face_descriptors.toml b/properties/font_face_descrip
  [font-display]
 diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
 --- a/properties/helpers/animated_properties.mako.rs	2026-11-11 19:55:57
-+++ b/properties/helpers/animated_properties.mako.rs	2026-11-28 23:39:04
-@@ -12,7 +12,8 @@
++++ b/properties/helpers/animated_properties.mako.rs	2026-12-07 11:33:42
+@@ -12,7 +12,9 @@
  #[cfg(feature = "gecko")] use crate::gecko_bindings::structs::NonCustomCSSPropertyId;
  use crate::properties::{
      longhands::{
 -        self, display::computed_value::T as Display,
 +        self, content_visibility::computed_value::T as ContentVisibility,
 +        display::computed_value::T as Display,
++        overlay::computed_value::T as TopLayer,
          visibility::computed_value::T as Visibility,
      },
      CSSWideKeyword, LonghandId,
-@@ -20,7 +21,6 @@
+@@ -20,7 +22,6 @@
  };
  #[cfg(feature = "gecko")] use crate::properties::{
      gecko,
@@ -3958,7 +3959,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
      NonCustomPropertyId,
  };
  use std::ptr;
-@@ -183,6 +183,20 @@
+@@ -183,6 +184,20 @@
  }
  
  impl AnimationValue {
@@ -3979,7 +3980,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
      /// Returns the longhand id this animated value corresponds to.
      #[inline]
      pub fn id(&self) -> PropertyDeclarationId<'_> {
-@@ -273,11 +287,12 @@
+@@ -273,11 +288,12 @@
                  x.animation_type not in ["discrete", "none"],
                  x.style_struct.inherited,
                  x.ident in SYSTEM_FONT_LONGHANDS and engine == "gecko",
@@ -3993,7 +3994,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
              ${" |\n".join("PropertyDeclaration::{}(ref value)".format(prop.camel_case) for prop in props)} => {
                  let decl_repr = unsafe {
                      &*(decl as *const _ as *const PropertyDeclarationVariantRepr<${specified_ty}>)
-@@ -291,10 +306,16 @@
+@@ -291,11 +307,17 @@
                      gecko::system_font::resolve_system_font(sf, context)
                  }
                  % endif
@@ -4004,16 +4005,21 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
                  let value = (**value).to_computed_value(context);
                  % else:
                  let value = value.to_computed_value(context);
-+                % endif
+                 % endif
 +                % if font_affecting:
 +                context.for_font_affecting_property = previous_font_basis;
-                 % endif
++                % endif
                  % if to_animated:
                  let value = value.to_animated_value(&crate::values::animated::Context { style });
-@@ -510,6 +531,31 @@
-     }
- }
- 
+                 % endif
+@@ -506,6 +528,31 @@
+                     None => style.custom_properties.remove(registration, name),
+                 }
+             },
++        }
++    }
++}
++
 +impl AnimationValue {
 +    /// pyro: [`Self::set_in_style_for_servo`] for longhands, without a style context (a custom
 +    /// property's value is left as it is): `getComputedStyle` of a transitioning element.
@@ -4035,14 +4041,10 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
 +            % endif
 +            % endfor
 +            AnimationValue::Custom(..) => {},
-+        }
-+    }
-+}
-+
- fn animate_discrete<T: Clone>(this: &T, other: &T, procedure: Procedure) -> Result<T, ()> {
-     if let Procedure::Interpolate { progress } = procedure {
-         Ok(if progress < 0.5 { this.clone() } else { other.clone() })
-@@ -689,21 +735,23 @@
+         }
+     }
+ }
+@@ -689,21 +736,23 @@
  }
  
  /// <https://drafts.csswg.org/css-contain-3/#content-visibility-animation>
@@ -4069,7 +4071,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
                  }
              },
              _ => Err(()),
-@@ -711,7 +759,6 @@
+@@ -711,7 +760,6 @@
      }
  }
  
@@ -4077,7 +4079,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  impl ComputeSquaredDistance for ContentVisibility {
      #[inline]
      fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
-@@ -719,7 +766,6 @@
+@@ -719,7 +767,6 @@
      }
  }
  
@@ -4085,7 +4087,48 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  impl ToAnimatedZero for ContentVisibility {
      #[inline]
      fn to_animated_zero(&self) -> Result<Self, ()> {
-@@ -734,7 +780,10 @@
+@@ -727,6 +774,40 @@
+     }
+ }
+ 
++/// <https://drafts.csswg.org/css-position-4/#overlay>
++/// Discrete, with `auto` active throughout `(0, 1)` when the other end is `none`.
++impl Animate for TopLayer {
++    #[inline]
++    fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
++        match procedure {
++            Procedure::Interpolate { progress } => {
++                let (this_weight, other_weight) = procedure.weights();
++                match (*self, *other) {
++                    (TopLayer::None, TopLayer::None) => Ok(*self),
++                    (TopLayer::None, _) => Ok(if other_weight > 0.0 { *other } else { *self }),
++                    (_, TopLayer::None) => Ok(if this_weight > 0.0 { *self } else { *other }),
++                    _ => Ok(if progress < 0.5 { *self } else { *other }),
++                }
++            },
++            _ => Err(()),
++        }
++    }
++}
++
++impl ComputeSquaredDistance for TopLayer {
++    #[inline]
++    fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
++        Ok(SquaredDistance::from_sqrt(if *self == *other { 0. } else { 1. }))
++    }
++}
++
++impl ToAnimatedZero for TopLayer {
++    #[inline]
++    fn to_animated_zero(&self) -> Result<Self, ()> {
++        Err(())
++    }
++}
++
+ /// <https://drafts.csswg.org/css-transitions/#animtype-rect>
+ impl Animate for ClipRect {
+     #[inline]
+@@ -734,7 +815,10 @@
          use crate::values::computed::LengthOrAuto;
          let animate_component = |this: &LengthOrAuto, other: &LengthOrAuto| {
              let result = this.animate(other, procedure)?;
@@ -4285,13 +4328,11 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-12-07 02:44:33
-@@ -103,8 +103,65 @@
- gecko_pref = "layout.css.line-clamp.enabled"
- gecko_ffi_name = "mWebkitLineClamp"
++++ b/properties/longhands.toml	2026-12-07 12:07:06
+@@ -105,6 +105,63 @@
  spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[continue]
 +type = "Continue"
 +initial = "computed::Continue::Auto"
@@ -4323,8 +4364,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::Perspective::none()"
 +struct = "box"
 +spec = "https://drafts.csswg.org/css-rhythm/#block-step-size"
- affects = "layout"
- 
++affects = "layout"
++
 +[block-step-insert]
 +type = "BlockStepInsert"
 +initial = "computed::BlockStepInsert::MarginBox"
@@ -4386,12 +4427,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = ""
  
  [animation-fill-mode]
-@@ -314,6 +371,18 @@
- animation_type = "none"
- extra_prefixes = ["moz:layout.css.prefixes.animations", "webkit"]
+@@ -316,6 +373,18 @@
  spec = "https://drafts.csswg.org/css-transitions/#propdef-animation-timing-function"
-+affects = ""
-+
+ affects = ""
+ 
 +[animation-trigger]
 +type = "AnimationTrigger"
 +initial = "computed::AnimationTrigger::none()"
@@ -4402,9 +4441,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_pref = "layout.css.scroll-driven-animations.enabled"
 +spec = "https://drafts.csswg.org/css-animations-2/#animation-trigger"
 +rule_types_allowed = ["style"]
- affects = ""
- 
++affects = ""
++
  [appearance]
+ type = "Appearance"
+ initial = "computed::Appearance::None"
 @@ -325,7 +394,9 @@
  spec = "https://drafts.csswg.org/css-ui-4/#propdef-appearance"
  animation_type = "discrete"
@@ -4651,7 +4692,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial_specified_value = "specified::BorderSideWidth::medium().into()"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-rule-width"
  affects = "layout"
-+
+ 
 +[column-rule-break]
 +type = "column::RuleBreak"
 +initial = "computed::column::RuleBreak::Normal"
@@ -4669,7 +4710,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-gaps-1/#propdef-row-rule-break"
 +affects = "paint"
- 
++
 +[column-rule-visibility-items]
 +type = "column::RuleVisibilityItems"
 +initial = "computed::column::RuleVisibilityItems::Normal"
@@ -4838,12 +4879,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-fonts/#font-palette-prop"
  affects = "layout"
  
-@@ -1042,8 +1333,28 @@
- struct = "position"
- animation_type = "discrete"
+@@ -1044,6 +1335,26 @@
  spec = "https://drafts.csswg.org/css-grid/#propdef-grid-auto-flow"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[grid-lanes-direction]
 +type = "GridLanesDirection"
 +engine = "servo"
@@ -4852,8 +4891,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +animation_type = "discrete"
 +servo_pref = "layout.css.display-grid-lanes.enabled"
 +spec = "https://drafts.csswg.org/css-grid-3/#grid-lanes-direction"
- affects = "layout"
- 
++affects = "layout"
++
 +[grid-lanes-pack]
 +type = "GridLanesPack"
 +engine = "servo"
@@ -5392,7 +5431,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2562,6 +2981,15 @@
+@@ -2562,6 +2981,14 @@
  affects = "layout"
  boxed = true
  
@@ -5402,13 +5441,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "inherited_text"
 +servo_pref = "layout.css.hyphens.enabled"
 +spec = "https://drafts.csswg.org/css-text-4/#propdef-hyphenate-limit-lines"
-+animation_type = "discrete"
 +affects = "layout"
 +
  [line-break]
  type = "LineBreak"
  initial = "computed::LineBreak::Auto"
-@@ -2586,8 +3014,58 @@
+@@ -2586,8 +3013,58 @@
  struct = "inherited_text"
  spec = "https://drafts.csswg.org/css-text-3/#tab-size-property"
  extra_gecko_aliases = ["-moz-tab-size"]
@@ -5467,10 +5505,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace]
  type = "TextAutospace"
  initial = "computed::text::TextAutospace::NO_AUTOSPACE"
-@@ -2599,11 +3077,33 @@
+@@ -2597,13 +3074,35 @@
+ gecko_pref = "layout.css.text-autospace.enabled"
+ has_effect_on_gecko_scrollbars = false
  spec = "https://drafts.csswg.org/css-text-4/#text-autospace-property"
- affects = "layout"
- 
++affects = "layout"
++
 +# pyro: CSS Text 4 `text-spacing-trim` (fullwidth punctuation trimming), for Servo: blitz-dom
 +# passes it to parley's shaping and line breaking.
 +[text-spacing-trim]
@@ -5491,8 +5531,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-text-5/#text-fit-property"
-+affects = "layout"
-+
+ affects = "layout"
+ 
  [text-autospace-size]
  type = "Number"
  initial = "0.125"
@@ -5502,7 +5542,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  gecko_pref = "layout.css.text-autospace-size.enabled"
  has_effect_on_gecko_scrollbars = false
  spec = "https://github.com/w3c/csswg-drafts/issues/8510#issuecomment-6438888621"
-@@ -2635,11 +3135,19 @@
+@@ -2635,11 +3134,19 @@
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
@@ -5523,7 +5563,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-emphasis-color]
  type = "Color"
  initial = "computed_value::T::currentcolor()"
-@@ -2665,6 +3173,7 @@
+@@ -2665,6 +3172,7 @@
  servo_pref = "layout.css.text-emphasis.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-style"
@@ -5531,7 +5571,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "overflow"
  
  [text-underline-offset]
-@@ -2759,6 +3268,15 @@
+@@ -2759,6 +3267,15 @@
  servo_restyle_damage = "repaint"
  affects = "paint"
  
@@ -5547,7 +5587,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-overflow]
  type = "TextOverflow"
  initial = "computed::TextOverflow::get_initial_value()"
-@@ -2788,6 +3306,24 @@
+@@ -2788,6 +3305,24 @@
  servo_restyle_damage = "recalculate_overflow"
  affects = "paint"
  
@@ -5572,7 +5612,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-decoration-inset]
  type = "TextDecorationInset"
  initial = "computed::text::TextDecorationInset::get_initial_value()"
-@@ -3173,6 +3709,14 @@
+@@ -3173,6 +3708,14 @@
  logical = true
  affects = "paint"
  
@@ -5587,7 +5627,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [corner-top-left-shape]
  type = "CornerShape"
  initial = "computed::CornerShape::round()"
-@@ -3383,9 +3927,9 @@
+@@ -3383,9 +3926,9 @@
  type = "MarginTrim"
  initial = "computed::MarginTrim::empty()"
  struct = "margin"
@@ -5598,7 +5638,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-box-4/#propdef-margin-trim"
  affects = "layout"
  
-@@ -3393,7 +3937,6 @@
+@@ -3393,7 +3936,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5606,7 +5646,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3946,6 @@
+@@ -3403,7 +3945,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5614,7 +5654,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3955,6 @@
+@@ -3413,7 +3954,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5622,7 +5662,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3964,6 @@
+@@ -3423,7 +3963,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5630,7 +5670,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3973,6 @@
+@@ -3433,7 +3972,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5638,7 +5678,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3983,6 @@
+@@ -3444,7 +3982,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5646,7 +5686,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3993,6 @@
+@@ -3455,7 +3992,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5654,7 +5694,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +4003,6 @@
+@@ -3466,7 +4002,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -5662,7 +5702,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3567,7 +4103,6 @@
+@@ -3567,7 +4102,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5670,7 +5710,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +4112,6 @@
+@@ -3577,7 +4111,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5678,7 +5718,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +4121,6 @@
+@@ -3587,7 +4120,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5686,7 +5726,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +4130,6 @@
+@@ -3597,7 +4129,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5694,7 +5734,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +4139,6 @@
+@@ -3607,7 +4138,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5702,7 +5742,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +4149,6 @@
+@@ -3618,7 +4148,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5710,7 +5750,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +4159,6 @@
+@@ -3629,7 +4158,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5718,7 +5758,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +4169,6 @@
+@@ -3640,7 +4168,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -5726,7 +5766,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3694,6 +4222,7 @@
+@@ -3694,6 +4221,7 @@
  [box-decoration-break]
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
@@ -5734,7 +5774,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  affects = "layout"
  type = "BoxDecorationBreak"
-@@ -3726,10 +4255,31 @@
+@@ -3726,9 +4254,29 @@
  spec = "Internal (not web-exposed)"
  animation_type = "none"
  enabled_in = "ua"
@@ -5749,11 +5789,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "box"
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-position-4/#overlay"
-+animation_type = "discrete"
  affects = "layout"
  type = "TopLayer"
  initial = "computed::TopLayer::None"
- 
++
 +[scroll-axis-lock]
 +struct = "box"
 +engine = "servo"
@@ -5762,11 +5801,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = ""
 +type = "ScrollAxisLock"
 +initial = "computed::ScrollAxisLock::Auto"
-+
+ 
  [scroll-behavior]
  struct = "box"
- servo_pref = "layout.css.scroll-behavior.enabled"
-@@ -3770,13 +4320,31 @@
+@@ -3770,13 +4318,31 @@
  
  [column-fill]
  struct = "column"
@@ -5799,7 +5837,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-span]
  struct = "column"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
-@@ -3845,7 +4413,7 @@
+@@ -3845,7 +4411,7 @@
  
  [math-shift]
  struct = "font"
@@ -5808,11 +5846,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://w3c.github.io/mathml-core/#the-math-shift"
  animation_type = "discrete"
  affects = "layout"
-@@ -3864,6 +4432,15 @@
- has_effect_on_gecko_scrollbars = false
+@@ -3865,6 +4431,15 @@
  type = "FontSmoothing"
  initial = "computed::FontSmoothing::Auto"
-+
+ 
 +[speak]
 +struct = "inherited_box"
 +engine = "servo"
@@ -5821,10 +5858,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = ""
 +type = "Speak"
 +initial = "computed::Speak::Auto"
- 
++
  [visibility]
  struct = "inherited_box"
-@@ -3873,6 +4450,15 @@
+ spec = "https://drafts.csswg.org/css-box/#propdef-visibility"
+@@ -3873,6 +4448,15 @@
  type = "Visibility"
  initial = "computed::Visibility::Visible"
  
@@ -5840,7 +5878,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [direction]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-writing-modes/#propdef-direction"
-@@ -3901,9 +4487,9 @@
+@@ -3901,9 +4485,9 @@
  type = "TextOrientation"
  initial = "computed::TextOrientation::Mixed"
  
@@ -5851,7 +5889,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4498,6 @@
+@@ -3912,7 +4496,6 @@
  
  [text-anchor]
  struct = "inherited_svg"
@@ -5859,7 +5897,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4506,6 @@
+@@ -3921,7 +4504,6 @@
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -5867,7 +5905,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4514,6 @@
+@@ -3930,7 +4512,6 @@
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -5875,7 +5913,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4522,6 @@
+@@ -3939,7 +4520,6 @@
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -5883,7 +5921,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -4001,6 +4583,16 @@
+@@ -4001,6 +4581,16 @@
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
  
@@ -5900,7 +5938,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [ruby-align]
  struct = "inherited_text"
  servo_pref = "layout.css.ruby.enabled"
-@@ -4009,6 +4601,16 @@
+@@ -4009,6 +4599,16 @@
  affects = "layout"
  type = "RubyAlign"
  initial = "computed::RubyAlign::SpaceAround"
@@ -5917,7 +5955,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [text-combine-upright]
  struct = "inherited_text"
-@@ -4093,6 +4695,17 @@
+@@ -4093,6 +4693,17 @@
  type = "BoxSizing"
  initial = "computed::BoxSizing::ContentBox"
  
@@ -5935,7 +5973,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [object-fit]
  struct = "position"
  spec = "https://drafts.csswg.org/css-images/#propdef-object-fit"
-@@ -4109,7 +4722,62 @@
+@@ -4109,7 +4720,62 @@
  affects = "paint"
  type = "MaskType"
  initial = "computed::MaskType::Luminance"
@@ -5998,7 +6036,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [mask-mode]
  struct = "svg"
  servo_pref = "layout.css.masking.enabled"
-@@ -4249,7 +4917,7 @@
+@@ -4249,7 +4915,7 @@
  
  [field-sizing]
  struct = "ui"
@@ -6007,7 +6045,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4289,7 +4957,62 @@
+@@ -4289,7 +4955,62 @@
  aliases = ["-webkit-box-orient"]
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
@@ -6070,7 +6108,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [-moz-box-pack]
  struct = "xul"
  engine = "gecko"
-@@ -4344,8 +5067,92 @@
+@@ -4344,8 +5065,92 @@
  type = "ScopedName"
  initial = "computed::ScopedName::none()"
  struct = "ui"
@@ -6166,33 +6204,34 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = ""
 diff -ruN a/properties/mod.rs b/properties/mod.rs
 --- a/properties/mod.rs	2026-11-11 19:55:57
-+++ b/properties/mod.rs	2026-11-28 23:39:04
-@@ -668,8 +668,11 @@
++++ b/properties/mod.rs	2026-12-07 11:33:42
+@@ -668,8 +668,12 @@
      /// Returns whether this property is animatable in a discrete way.
      #[inline]
      pub fn is_discrete_animatable(self) -> bool {
 -        // `display` is discrete but has a custom Animate impl, so it's not in the set.
 -        LonghandIdSet::discrete_animatable().contains(self) || self == LonghandId::Display
-+        // `display` and `content-visibility` are discrete but have a custom Animate impl, so
++        // `display`, `content-visibility` and `overlay` are discrete but have a custom Animate impl, so
 +        // they are not in the set.
 +        LonghandIdSet::discrete_animatable().contains(self)
 +            || self == LonghandId::Display
 +            || self == LonghandId::ContentVisibility
++            || self == LonghandId::Overlay
      }
  
      /// Converts from a LonghandId to an adequate NonCustomCSSPropertyId.
-@@ -853,11 +856,16 @@
+@@ -853,11 +857,16 @@
      }
      saw_arbitrary_substitution_functions =
          saw_arbitrary_substitution_functions || input.seen_arbitrary_substitution_functions();
 -    if !saw_arbitrary_substitution_functions || invalid {
 +    if invalid {
          return Err(err);
-     }
++    }
 +    if !saw_arbitrary_substitution_functions {
 +        let css = input.slice_from(start_pos);
 +        if !css.contains("--") && !css.contains('\\') { return Err(err); }
-+    }
+     }
      input.reset(start);
      let value = custom_properties::VariableValue::parse(context, input)?;
 +    if !value.has_references() { return Err(err); }
@@ -9193,7 +9232,7 @@ diff -ruN a/queries/anchored.rs b/queries/anchored.rs
 +}
 diff -ruN a/queries/condition.rs b/queries/condition.rs
 --- a/queries/condition.rs	2026-11-11 19:55:57
-+++ b/queries/condition.rs	2026-12-07 04:43:08
++++ b/queries/condition.rs	2026-12-07 11:34:23
 @@ -25,6 +25,8 @@
  use crate::substitution;
  use crate::substitution::AttrTaint;
@@ -9259,7 +9298,83 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              StyleFeatureValue::Keyword(k) => {
                  dest.write_str(": ")?;
                  k.to_css(dest)?;
-@@ -407,6 +412,12 @@
+@@ -395,6 +400,75 @@
+     }
+ }
+ 
++fn with_powerless_as_missing(mut c: crate::color::AbsoluteColor) -> crate::color::AbsoluteColor {
++    use crate::color::{ColorFlags, ColorSpace, convert};
++    match c.color_space {
++        ColorSpace::Lch if c.c1().is_some_and(|chroma| chroma <= convert::LCH_CHROMA_EPSILON) => {
++            c.components.2 = 0.0;
++            c.flags.insert(ColorFlags::C2_IS_NONE);
++        },
++        ColorSpace::Oklch if c.c1().is_some_and(|chroma| chroma <= convert::OKLCH_CHROMA_EPSILON) => {
++            c.components.2 = 0.0;
++            c.flags.insert(ColorFlags::C2_IS_NONE);
++        },
++        ColorSpace::Hsl if c.c1().is_some_and(|s| s == 0.0)
++            || c.c2().is_some_and(|l| l == 0.0 || l == 100.0) =>
++        {
++            c.components.0 = 0.0;
++            c.flags.insert(ColorFlags::C0_IS_NONE);
++        },
++        ColorSpace::Hwb if c.c1().zip(c.c2()).is_some_and(|(w, b)| w + b >= 100.0) => {
++            c.components.0 = 0.0;
++            c.flags.insert(ColorFlags::C0_IS_NONE);
++        },
++        _ => {},
++    }
++    c
++}
++
++fn computed_color_matches(a: &computed::Color, b: &computed::Color) -> bool {
++    if let (Some(aa), Some(ab)) = (a.as_absolute(), b.as_absolute()) {
++        if aa.color_space == ab.color_space {
++            return with_powerless_as_missing(*aa) == with_powerless_as_missing(*ab);
++        }
++    }
++    a == b
++}
++
++fn computed_component_matches(
++    a: &crate::properties_and_values::value::ComputedValueComponent,
++    b: &crate::properties_and_values::value::ComputedValueComponent,
++) -> bool {
++    use crate::properties_and_values::value::GenericValueComponent as C;
++    match (a, b) {
++        (C::Color(ca), C::Color(cb)) => computed_color_matches(ca, cb),
++        _ => a == b,
++    }
++}
++
++fn registered_values_match(
++    a: Option<&ComputedRegisteredValue>,
++    b: Option<&ComputedRegisteredValue>,
++) -> bool {
++    use crate::properties_and_values::value::ValueInner;
++    let (Some(a), Some(b)) = (a, b) else {
++        return a.is_none() && b.is_none();
++    };
++    match (&a.v, &b.v) {
++        (ValueInner::Component(ca), ValueInner::Component(cb)) => computed_component_matches(ca, cb),
++        (ValueInner::List(la), ValueInner::List(lb)) => {
++            la.multiplier == lb.multiplier
++                && la.components.len() == lb.components.len()
++                && la
++                    .components
++                    .iter()
++                    .zip(lb.components.iter())
++                    .all(|(ca, cb)| computed_component_matches(ca, cb))
++        },
++        _ => a == b,
++    }
++}
++
+ impl StyleFeaturePlain {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         let ident = input.expect_ident()?;
+@@ -407,6 +481,12 @@
              input.skip_whitespace();
              if let Ok(keyword) = input.try_parse(|i| CSSWideKeyword::parse(i)) {
                  StyleFeatureValue::Keyword(keyword)
@@ -9272,7 +9387,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              } else {
                  let value = custom_properties::SpecifiedValue::parse(context, input)?;
                  // `!important` is allowed (but ignored) after the value.
-@@ -417,6 +428,34 @@
+@@ -417,6 +497,40 @@
              StyleFeatureValue::Value(None)
          };
          Ok(Self { name, value })
@@ -9286,28 +9401,43 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
 +        let initial = context.stylist.get_custom_property_initial_values().get(registration, &self.name);
 +        let inherited = ctx.builder.inherited_style.custom_properties().get(registration, &self.name);
 +        match &self.value {
-+            StyleFeatureValue::Typed(value) => current == Some(&value.as_ref().to_computed_value(ctx)),
-+            StyleFeatureValue::Value(None) => current != initial,
++            StyleFeatureValue::Typed(value) => {
++                registered_values_match(current, Some(&value.as_ref().to_computed_value(ctx)))
++            },
++            StyleFeatureValue::Value(None) => !registered_values_match(current, initial),
 +            StyleFeatureValue::Value(Some(value)) => {
 +                let query = custom_properties::compute_variable_value(value, registration, ctx, None);
-+                query.is_some() && query.as_ref() == current
-+            }
-+            StyleFeatureValue::Keyword(CSSWideKeyword::Initial) => current == initial,
++                query.is_some() && registered_values_match(query.as_ref(), current)
++            },
++            StyleFeatureValue::Keyword(CSSWideKeyword::Initial) => {
++                registered_values_match(current, initial)
++            },
 +            StyleFeatureValue::Keyword(CSSWideKeyword::Inherit) => {
 +                *attr_tainted |= inherited.is_some_and(|v| v.attr_tainted);
-+                current == inherited
-+            }
++                registered_values_match(current, inherited)
++            },
 +            StyleFeatureValue::Keyword(CSSWideKeyword::Unset) if registration.inherits() => {
 +                *attr_tainted |= inherited.is_some_and(|v| v.attr_tainted);
-+                current == inherited
-+            }
-+            StyleFeatureValue::Keyword(CSSWideKeyword::Unset) => current == initial,
++                registered_values_match(current, inherited)
++            },
++            StyleFeatureValue::Keyword(CSSWideKeyword::Unset) => {
++                registered_values_match(current, initial)
++            },
 +            StyleFeatureValue::Keyword(_) => false,
 +        }
      }
  
      // Substitute custom-property references in `value`, then re-parse and compute it,
-@@ -470,20 +509,23 @@
+@@ -461,7 +575,7 @@
+             /* property_id */ None,
+         )
+         .ok();
+-        computed.as_ref() == current_value
++        registered_values_match(computed.as_ref(), current_value)
+     }
+ 
+     fn matches(
+@@ -470,20 +584,25 @@
          attribute_tracker: &mut AttributeTracker,
      ) -> KleeneValue {
          // FIXME(emilio): Confirm this is the right style to query.
@@ -9324,7 +9454,9 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              .inherited_custom_properties()
              .get(registration, &self.name);
          KleeneValue::from(match self.value {
-+            StyleFeatureValue::Typed(ref value) => current_value == Some(&value.as_ref().to_computed_value(ctx)),
++            StyleFeatureValue::Typed(ref value) => {
++                registered_values_match(current_value, Some(&value.as_ref().to_computed_value(ctx)))
++            },
              StyleFeatureValue::Value(Some(ref v)) => {
                  if ctx.container_info.is_none() {
                      // If no container, custom props are guaranteed-unknown.
@@ -9336,7 +9468,40 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
                      // If there are --var() references in the query value,
                      // try to substitute them before comparing to current.
                      Self::substitute_and_compare(
-@@ -675,6 +717,12 @@
+@@ -495,14 +614,16 @@
+                         current_value,
+                     )
+                 } else {
+-                    custom_properties::compute_variable_value(
+-                        v,
+-                        registration,
+-                        ctx,
+-                        /* property_id */ None,
++                    registered_values_match(
++                        custom_properties::compute_variable_value(
++                            v,
++                            registration,
++                            ctx,
++                            /* property_id */ None,
++                        )
++                        .as_ref(),
++                        current_value,
+                     )
+-                    .as_ref()
+-                        == current_value
+                 }
+             },
+             StyleFeatureValue::Value(None) => current_value.is_some(),
+@@ -517,7 +638,7 @@
+                                 ctx,
+                                 /* property_id */ None,
+                             );
+-                            v.as_ref() == current_value
++                            registered_values_match(v.as_ref(), current_value)
+                         } else {
+                             current_value.is_none()
+                         }
+@@ -675,6 +796,12 @@
      InParens(Box<QueryCondition>),
      /// A <style> query.
      Style(StyleQuery),
@@ -9349,7 +9514,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
      /// A -moz-pref() query.
      MozPref(MozPrefFeature),
      /// [ <function-token> <any-value>? ) ] | [ ( <any-value>? ) ]
-@@ -709,6 +757,19 @@
+@@ -709,6 +836,19 @@
                  c.to_css(dest)?;
                  dest.write_char(')')
              },
@@ -9369,7 +9534,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              Self::MozPref(ref c) => {
                  dest.write_str("-moz-pref(")?;
                  c.to_css(dest)?;
-@@ -755,6 +816,8 @@
+@@ -755,6 +895,8 @@
              | Self::Feature(..)
              | Self::GeneralEnclosed(..)
              | Self::Style(..)
@@ -9378,12 +9543,10 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              | Self::MozPref(..) => {},
              Self::Not(ref cond) => cond.visit(visitor),
              Self::Operation(ref conds, _op) => {
-@@ -764,6 +827,24 @@
-             },
-             Self::InParens(ref cond) => cond.visit(visitor),
+@@ -766,12 +908,32 @@
          }
-+    }
-+
+     }
+ 
 +    /// pyro: whether the condition has an unknown or unsupported part: a `<general-enclosed>`,
 +    /// except one with substitution references (`var()`, `attr()`, `env()`), which is parsed
 +    /// again once they are substituted at match time (`matches_general`). A container query with
@@ -9400,10 +9563,11 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
 +            }
 +        });
 +        unknown
-     }
- 
++    }
++
      /// Returns the union of all flags in the expression. This is useful for
-@@ -772,6 +853,8 @@
+     /// container queries.
+     pub fn cumulative_flags(&self) -> FeatureFlags {
          let mut result = FeatureFlags::empty();
          self.visit(&mut |condition| match condition {
              Self::Style(..) => result.insert(FeatureFlags::STYLE),
@@ -9412,7 +9576,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              Self::Feature(f) => result.insert(f.feature_flags()),
              Self::GeneralEnclosed(_, _, flags) => result.insert(*flags),
              _ => {},
-@@ -834,6 +917,11 @@
+@@ -834,6 +996,11 @@
              Self::InParens(ref c) => c.matches(context, custom, attribute_tracker),
              Self::Not(ref c) => !c.matches(context, custom, attribute_tracker),
              Self::Style(ref c) => c.matches(context, attribute_tracker),
@@ -9424,7 +9588,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              Self::MozPref(ref c) => c.matches(context),
              Self::Operation(ref conditions, op) => {
                  debug_assert!(!conditions.is_empty(), "We never create an empty op");
-@@ -962,6 +1050,35 @@
+@@ -962,6 +1129,35 @@
              },
              Token::Function(ref name) => {
                  match_ignore_ascii_case! { name,
@@ -9460,7 +9624,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
                      "style" if StyleQuery::enabled(feature_type) => {
                          let query = try_parse_block(context, input, start, start_location, |input| {
                              StyleQuery::parse(context, input, feature_type)
-@@ -1000,3 +1117,199 @@
+@@ -1000,3 +1196,199 @@
          Self::Operation(conditions, operator)
      }
  }
@@ -14665,9 +14829,31 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
          }
      }
  }
+diff -ruN a/stylesheets/page_rule.rs b/stylesheets/page_rule.rs
+--- a/stylesheets/page_rule.rs	2026-11-11 19:55:57
++++ b/stylesheets/page_rule.rs	2026-12-07 11:36:30
+@@ -20,7 +20,7 @@
+ use servo_arc::Arc;
+ use smallvec::SmallVec;
+ use std::fmt::{self, Write};
+-use style_traits::{CssStringWriter, CssWriter, ParseError, ToCss};
++use style_traits::{CssStringWriter, CssWriter, ParseError, StyleParseErrorKind, ToCss};
+ 
+ macro_rules! page_pseudo_classes {
+     ($($(#[$($meta:tt)+])* $id:ident => $val:literal,)+) => {
+@@ -222,6 +222,9 @@
+ 
+ fn parse_page_name(input: &mut Parser) -> Result<AtomIdent, ParseError> {
+     let s = input.expect_ident()?;
++    if s.starts_with("--") {
++        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++    }
+     Ok(AtomIdent::from(&**s))
+ }
+ 
 diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
 --- a/stylesheets/rule_parser.rs	2026-11-11 19:55:57
-+++ b/stylesheets/rule_parser.rs	2026-12-06 18:41:58
++++ b/stylesheets/rule_parser.rs	2026-12-07 11:33:42
 @@ -30,9 +30,9 @@
  use crate::stylesheets::{
      AllowImportRules, AppearanceBaseRule, CorsMode, CssRule, CssRuleType, CssRuleTypes, CssRules,
@@ -14801,7 +14987,22 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::CounterStyle => {
                  let name = parse_counter_style_name_definition(input)?;
                  AtRulePrelude::CounterStyle(name)
-@@ -657,7 +690,11 @@
+@@ -639,9 +672,11 @@
+                 AtRulePrelude::Keyframes(name, prefix)
+             },
+             AtRuleType::Page => AtRulePrelude::Page(
+-                input
+-                    .try_parse(|i| PageSelectors::parse(&self.context, i))
+-                    .unwrap_or_default(),
++                if input.is_exhausted() {
++                    PageSelectors::default()
++                } else {
++                    PageSelectors::parse(&self.context, input)?
++                },
+             ),
+             AtRuleType::Property => {
+                 let name = input.expect_ident_cloned()?;
+@@ -657,7 +692,11 @@
                  let bounds = ScopeBounds::parse(&self.context, input, self.parse_relative())?;
                  AtRulePrelude::Scope(bounds)
              },
@@ -14814,7 +15015,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::AppearanceBase => {
                  // We allow parsing this in chrome sheets mostly just so that
                  // browser_parsable_css.js checks UA sheets properly.
-@@ -680,6 +717,10 @@
+@@ -680,6 +719,10 @@
                  AtRulePrelude::CustomMedia(name, condition)
              },
              AtRuleType::ViewTransition => AtRulePrelude::ViewTransition,
@@ -14825,7 +15026,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::Margin(rule_type) => AtRulePrelude::Margin(rule_type),
              AtRuleType::Import | AtRuleType::Namespace | AtRuleType::FontFeatureValuesBlock => {
                  // @import and @namespace are only valid and handled at the
-@@ -714,15 +755,18 @@
+@@ -714,15 +757,18 @@
  
              AtRulePrelude::Namespace(..)
              | AtRulePrelude::FontFace
@@ -14845,7 +15046,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRulePrelude::Margin(..) => self.in_page_rule(),
          }
      }
-@@ -913,6 +957,7 @@
+@@ -913,6 +959,7 @@
                      source_location,
                  ))))
              }),
@@ -14853,13 +15054,10 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRulePrelude::FontFeatureValues(family_names) => {
                  self.nest_for_rule(CssRuleType::FontFeatureValues, |p| {
                      CssRule::FontFeatureValues(Arc::new(FontFeatureValuesRule::parse(
-@@ -933,6 +978,16 @@
-                     )))
-                 })
-             },
-+            AtRulePrelude::ColorProfile(name) => {
-+                self.nest_for_rule(CssRuleType::ColorProfile, |p| {
-+                    CssRule::ColorProfile(Arc::new(ColorProfileRule::parse(
+@@ -926,6 +973,16 @@
+             AtRulePrelude::FontPaletteValues(name) => {
+                 self.nest_for_rule(CssRuleType::FontPaletteValues, |p| {
+                     CssRule::FontPaletteValues(Arc::new(FontPaletteValuesRule::parse(
 +                        &p.context,
 +                        input,
 +                        name,
@@ -14867,24 +15065,28 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
 +                    )))
 +                })
 +            },
-             AtRulePrelude::CounterStyle(name) => {
-                 let body = self.nest_for_rule(CssRuleType::CounterStyle, |p| {
-                     parse_counter_style_body(name, &p.context, input, source_location)
-@@ -1072,6 +1127,14 @@
-                     source_location,
-                 )))
-             }),
-+            AtRulePrelude::Location(name) => self.nest_for_rule(CssRuleType::Location, |p| {
-+                CssRule::Location(Arc::new(LocationRule::parse(
++            AtRulePrelude::ColorProfile(name) => {
++                self.nest_for_rule(CssRuleType::ColorProfile, |p| {
++                    CssRule::ColorProfile(Arc::new(ColorProfileRule::parse(
+                         &p.context,
+                         input,
+                         name,
+@@ -1067,7 +1124,15 @@
+             },
+             AtRulePrelude::ViewTransition => self.nest_for_rule(CssRuleType::ViewTransition, |p| {
+                 CssRule::ViewTransition(Arc::new(ViewTransitionRule::parse(
 +                    &p.context,
-+                    name,
 +                    input,
 +                    source_location,
 +                )))
 +            }),
-         };
-         self.rules.push(rule);
-         Ok(())
++            AtRulePrelude::Location(name) => self.nest_for_rule(CssRuleType::Location, |p| {
++                CssRule::Location(Arc::new(LocationRule::parse(
+                     &p.context,
++                    name,
+                     input,
+                     source_location,
+                 )))
 diff -ruN a/stylesheets/rules_iterator.rs b/stylesheets/rules_iterator.rs
 --- a/stylesheets/rules_iterator.rs	2026-11-11 19:55:57
 +++ b/stylesheets/rules_iterator.rs	2026-12-06 18:41:58
@@ -22953,7 +23155,7 @@ diff -ruN a/values/generics/svg.rs b/values/generics/svg.rs
 +pub use self::GenericSVGPathLength as SVGPathLength;
 diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 --- a/values/generics/text.rs	2026-11-11 19:55:57
-+++ b/values/generics/text.rs	2026-12-05 11:02:39
++++ b/values/generics/text.rs	2026-12-07 12:07:06
 @@ -7,8 +7,21 @@
  use crate::Zero;
  use crate::derives::*;
@@ -22977,13 +23179,12 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  /// A generic value that is either a number or `auto`.
  #[derive(
      Animate,
-@@ -35,6 +48,33 @@
+@@ -35,6 +48,51 @@
      Number(N),
  }
  
 +/// A generic value for the `hyphenate-limit-lines` property.
 +#[derive(
-+    Animate,
 +    Clone,
 +    ComputeSquaredDistance,
 +    Copy,
@@ -23008,10 +23209,29 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +    Number(Integer),
 +}
 +
++impl<Integer: crate::values::animated::Animate + Ord + Default> crate::values::animated::Animate
++    for GenericHyphenateLimitLines<Integer>
++{
++    #[inline]
++    fn animate(
++        &self,
++        other: &Self,
++        procedure: crate::values::animated::Procedure,
++    ) -> Result<Self, ()> {
++        match (self, other) {
++            (Self::NoLimit, Self::NoLimit) => Ok(Self::NoLimit),
++            (Self::Number(this), Self::Number(other)) => {
++                Ok(Self::Number(this.animate(other, procedure)?.max(Integer::default())))
++            },
++            _ => Err(()),
++        }
++    }
++}
++
  /// A generic value for the `hyphenate-limit-chars` property.
  #[derive(
      Animate,
-@@ -84,6 +124,159 @@
+@@ -84,6 +142,159 @@
      }
  }
  
@@ -23171,7 +23391,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  /// A generic value for the `initial-letter` property.
  #[derive(
      Clone,
-@@ -103,8 +296,36 @@
+@@ -103,8 +314,36 @@
      pub size: Number,
      /// The sink, >=1, if specified, 0 otherwise.
      pub sink: Integer,
@@ -23208,7 +23428,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  pub use self::GenericInitialLetter as InitialLetter;
  impl<N: Zero, I: Zero> InitialLetter<N, I> {
      /// Returns `normal`.
-@@ -113,6 +334,7 @@
+@@ -113,6 +352,7 @@
          InitialLetter {
              size: N::zero(),
              sink: I::zero(),
@@ -23216,7 +23436,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
          }
      }
  }
-@@ -126,6 +348,11 @@
+@@ -126,6 +366,11 @@
              return dest.write_str("normal");
          }
          self.size.to_css(dest)?;
@@ -24046,7 +24266,7 @@ diff -ruN a/values/specified/basic_shape.rs b/values/specified/basic_shape.rs
          let commands = input.parse_comma_separated(|i| {
 diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 --- a/values/specified/border.rs	2026-11-11 19:55:57
-+++ b/values/specified/border.rs	2026-12-07 01:11:33
++++ b/values/specified/border.rs	2026-12-07 11:32:51
 @@ -8,20 +8,23 @@
  use crate::derives::*;
  use crate::parser::{Parse, ParserContext};
@@ -24075,7 +24295,24 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
  use thin_vec::ThinVec;
  
  /// A specified value for a single side of a `border-style` property.
-@@ -186,9 +189,9 @@
+@@ -144,6 +147,8 @@
+     Medium,
+     /// `thick`
+     Thick,
++    /// `hairline` (CSS Borders 4)
++    Hairline,
+     /// `<length>`
+     Length(NonNegativeLength),
+ }
+@@ -169,6 +174,7 @@
+             "thin" => Self::Thin,
+             "medium" => Self::Medium,
+             "thick" => Self::Thick,
++            "hairline" => Self::Hairline,
+         })
+     }
+ }
+@@ -186,9 +192,10 @@
      fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
          match *self {
              // https://drafts.csswg.org/css-backgrounds-3/#line-width
@@ -24085,10 +24322,11 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +            Self::Thin => Au::from_f32_px(context.builder.effective_zoom.zoom(1.0)),
 +            Self::Medium => Au::from_f32_px(context.builder.effective_zoom.zoom(3.0)),
 +            Self::Thick => Au::from_f32_px(context.builder.effective_zoom.zoom(5.0)),
++            Self::Hairline => Au(context.device().app_units_per_device_pixel().max(1).min(app_units::AU_PER_PX)),
              Self::Length(ref length) => Au::from_f32_px(length.to_computed_value(context).px()),
          }
      }
-@@ -233,16 +236,10 @@
+@@ -233,16 +240,10 @@
  
  // https://drafts.csswg.org/css-values-4/#snap-a-length-as-a-border-width
  fn snap_as_border_width(len: Au, context: &Context) -> Au {
@@ -24109,7 +24347,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
  }
  
  impl ToComputedValue for BorderSideWidth {
-@@ -250,6 +247,18 @@
+@@ -250,6 +251,18 @@
  
      #[inline]
      fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
@@ -24128,7 +24366,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
          ComputedBorderSideWidth(snap_as_border_width(
              self.0.to_computed_value(context),
              context,
-@@ -292,7 +301,52 @@
+@@ -292,9 +305,54 @@
      #[inline]
      fn from_computed_value(computed: &Au) -> Self {
          Self(Length::from_px(computed.to_f32_px()))
@@ -24151,9 +24389,9 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +            return Ok(OutlineOffset::Inset);
 +        }
 +        BorderSideOffset::parse(context, input).map(OutlineOffset::Length)
-+    }
-+}
-+
+     }
+ }
+ 
 +impl ToComputedValue for OutlineOffset {
 +    type ComputedValue = crate::values::computed::border::OutlineOffset;
 +
@@ -24166,7 +24404,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +            },
 +            OutlineOffset::Inset => Computed::Inset,
 +        }
-     }
++    }
 +
 +    #[inline]
 +    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
@@ -24178,10 +24416,12 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +            Computed::Inset => OutlineOffset::Inset,
 +        }
 +    }
- }
- 
++}
++
  impl BorderImageSideWidth {
-@@ -482,3 +536,41 @@
+     /// Returns `1`.
+     #[inline]
+@@ -482,3 +540,41 @@
      ContentBox,
      MarginBox,
  }
@@ -24225,7 +24465,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +}
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-12-07 01:09:56
++++ b/values/specified/box.rs	2026-12-07 11:36:26
 @@ -11,11 +11,11 @@
  pub use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
  use crate::values::CustomIdent;
@@ -24449,9 +24689,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      );
      pub const Flex: Self =
 -        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u16);
-+        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
-     pub const InlineFlex: Self =
+-    pub const InlineFlex: Self =
 -        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u16);
++        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
++    pub const InlineFlex: Self =
 +        Self(((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
      pub const Grid: Self =
 -        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u16);
@@ -24576,7 +24817,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  
      /// Make a display enum value from <display-outside> and <display-inside> values.
-@@ -346,30 +436,121 @@
+@@ -346,22 +436,50 @@
          Self(v.0 | Self::LIST_ITEM_MASK)
      }
  
@@ -24631,11 +24872,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  
      /// Whether this is `display: inline` (or `inline list-item`).
-     #[inline]
-     pub fn is_inline_flow(&self) -> bool {
+@@ -370,6 +488,69 @@
          self.outside() == DisplayOutside::Inline && self.inside() == DisplayInside::Flow
-+    }
-+
+     }
+ 
 +    /// pyro: whether this is `display: run-in` (see [`Self::RUN_IN_MASK`]).
 +    #[inline]
 +    pub const fn is_run_in(&self) -> bool {
@@ -24658,8 +24898,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[inline]
 +    pub const fn is_pyro_ruby(&self) -> bool {
 +        (self.0 & Self::RUBY_MASK) != 0
-     }
- 
++    }
++
 +    /// pyro: whether this is `display: ruby-text` (see [`Self::RUBY_TEXT_MASK`]).
 +    #[inline]
 +    pub const fn is_pyro_ruby_text(&self) -> bool {
@@ -24752,9 +24992,9 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          if is_root_element && (self.is_contents() || self.is_list_item()) {
              return Display::Block;
          }
-+        // pyro: a blockified run-in is a block.
++        // pyro: `run-in` (or `run-in <display-inside>`) blockifies to `block` / `block <inside>`.
 +        if self.is_run_in() {
-+            return Display::Block;
++            return Display::from3(DisplayOutside::Block, self.inside(), self.is_list_item());
 +        }
 +        // pyro: `ruby` blockifies to `block ruby`, `ruby-text` to `block` (as Blink).
 +        if self.is_pyro_ruby() {
@@ -24801,9 +25041,11 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              },
              _ => *self,
          }
-@@ -495,11 +707,30 @@
+@@ -494,12 +706,32 @@
+     Full(Display),
      Inside(DisplayInside),
      Outside(DisplayOutside),
++    RunIn,
      ListItem,
 +    /// pyro: the `math` inside keyword (CSS Display 4, MathML Core): an inside of its own on a
 +    /// MathML element; on any other element it computes to `flow`, as it is kept here (pyro lays
@@ -24832,7 +25074,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          Ok(try_match_ident_ignore_ascii_case! { input,
              "none" => Full(Display::None),
              "contents" => Full(Display::Contents),
-@@ -519,27 +750,35 @@
+@@ -519,27 +751,35 @@
              "table-cell" => Full(Display::TableCell),
              #[cfg(feature = "gecko")]
              "ruby-base" => Full(Display::RubyBase),
@@ -24859,7 +25101,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              /// https://drafts.csswg.org/css-display/#typedef-display-outside
              "block" => Outside(DisplayOutside::Block),
              "inline" => Outside(DisplayOutside::Inline),
-+            "run-in" => Full(Display::RunIn),
++            "run-in" => RunIn,
  
              "list-item" => ListItem,
  
@@ -24870,7 +25112,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              "flex" => Inside(DisplayInside::Flex),
              "flow-root" => Inside(DisplayInside::FlowRoot),
              "table" => Inside(DisplayInside::Table),
-@@ -547,6 +786,8 @@
+@@ -547,6 +787,8 @@
              "grid-lanes" if is_display_grid_lanes_enabled() => Inside(DisplayInside::GridLanes),
              #[cfg(feature = "gecko")]
              "ruby" => Inside(DisplayInside::Ruby),
@@ -24879,12 +25121,20 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          })
      }
  }
-@@ -558,10 +799,42 @@
+@@ -558,10 +800,50 @@
      {
          let outside = self.outside();
          let inside = self.inside();
 +        if self.is_run_in() {
-+            return dest.write_str("run-in");
++            dest.write_str("run-in")?;
++            if inside != DisplayInside::Flow {
++                dest.write_char(' ')?;
++                inside.to_css(dest)?;
++            }
++            if self.is_list_item() {
++                dest.write_str(" list-item")?;
++            }
++            return Ok(());
 +        }
 +        // pyro: see `Display::MATH_MASK`.
 +        if self.is_pyro_math() {
@@ -24923,7 +25173,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              Display::WebkitInlineBox => dest.write_str("-webkit-inline-box"),
              Display::TableCaption => dest.write_str("table-caption"),
              _ => match (outside, inside) {
-@@ -603,11 +876,18 @@
+@@ -603,12 +885,23 @@
  
          let outside = self.outside();
          let inside = self.inside();
@@ -24940,12 +25190,18 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            return Err(());
 +        }
  
++        if self.is_run_in() && (inside != DisplayInside::Flow || self.is_list_item()) {
++            return Err(());
++        }
++
          if self.is_list_item()
              && (outside != DisplayOutside::Block || inside != DisplayInside::Flow)
-@@ -626,10 +906,27 @@
+         {
+@@ -626,16 +919,37 @@
  impl Parse for Display {
      fn parse(_: &ParserContext, input: &mut Parser) -> Result<Display, ParseError> {
          let mut got_list_item = false;
++        let mut got_run_in = false;
 +        let mut got_math = false;
 +        // pyro: see `Display::RUBY_MASK`.
 +        let mut got_ruby = false;
@@ -24970,7 +25226,25 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              DisplayKeyword::Outside(o) => {
                  outside = Some(o);
              },
-@@ -652,16 +949,41 @@
+             DisplayKeyword::Inside(i) => {
+                 inside = Some(i);
+             },
++            DisplayKeyword::RunIn => {
++                got_run_in = true;
++            },
+             DisplayKeyword::ListItem => {
+                 got_list_item = true;
+             },
+@@ -646,23 +960,59 @@
+                 DisplayKeyword::ListItem if !got_list_item => {
+                     got_list_item = true;
+                 },
++                DisplayKeyword::RunIn if !got_run_in => {
++                    got_run_in = true;
++                },
+                 DisplayKeyword::Outside(o) if outside.is_none() => {
+                     outside = Some(o);
+                 },
                  DisplayKeyword::Inside(i) if inside.is_none() => {
                      inside = Some(i);
                  },
@@ -24989,6 +25263,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +                },
                  _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
              }
++        }
++
++        if got_run_in && (outside.is_some() || got_math || got_ruby || layout_name.is_some()) {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
          let inside = inside.unwrap_or(DisplayInside::Flow);
@@ -24999,22 +25277,28 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        });
 +        if got_list_item && (got_math || got_ruby || !inside.is_valid_for_list_item()) {
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-+        }
+         }
 +        if got_math {
 +            return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
 +        }
 +        if got_ruby {
 +            return Ok(Display(Display::new(outside, inside).0 | Display::RUBY_MASK));
-         }
++        }
  
+-        Ok(Display::from3(outside, inside, got_list_item))
 +        if let Some(name) = layout_name {
 +            return Ok(Display::layout(outside, name.0.as_ref()));
 +        }
 +
-         Ok(Display::from3(outside, inside, got_list_item))
++        let mut display = Display::from3(outside, inside, got_list_item);
++        if got_run_in {
++            display.0 |= Display::RUN_IN_MASK;
++        }
++        Ok(display)
      }
  }
-@@ -713,6 +1035,26 @@
+ 
+@@ -713,6 +1063,26 @@
  /// A specified value for the `line-clamp` property.
  pub type LineClamp = GenericLineClamp<PositiveInteger>;
  
@@ -25041,7 +25325,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// A specified value for the `baseline-shift` property.
  pub type BaselineShift = GenericBaselineShift<LengthPercentage>;
  
-@@ -788,7 +1130,6 @@
+@@ -788,7 +1158,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -25049,7 +25333,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,29 +1142,105 @@
+@@ -801,29 +1170,105 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -25160,7 +25444,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// A specified value for the `baseline-source` property.
-@@ -889,6 +1306,8 @@
+@@ -889,6 +1334,8 @@
      Block,
      Inline,
      Both,
@@ -25169,7 +25453,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// https://drafts.csswg.org/css-scroll-snap-1/#snap-strictness
-@@ -953,7 +1372,7 @@
+@@ -953,7 +1400,7 @@
  }
  
  impl Parse for ScrollSnapType {
@@ -25178,7 +25462,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1093,6 +1512,35 @@
+@@ -1093,6 +1540,35 @@
  pub enum ScrollSnapStop {
      Normal,
      Always,
@@ -25214,13 +25498,11 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  #[allow(missing_docs)]
-@@ -1336,11 +1784,17 @@
+@@ -1336,11 +1812,17 @@
      ToShmem,
      ToTyped,
  )]
 -#[css(bitflags(single = "none,auto,manipulation", mixed = "pan-x,pan-y,pinch-zoom"))]
--#[repr(C)]
--pub struct TouchAction(u8);
 +// pyro: `pan-left`, `pan-right`, `pan-up` and `pan-down` too (Pointer Events 3, as Chromium):
 +// `[pan-x | pan-left | pan-right] || [pan-y | pan-up | pan-down] || pinch-zoom`.
 +#[css(bitflags(
@@ -25228,7 +25510,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    mixed = "pan-x,pan-left,pan-right,pan-y,pan-up,pan-down,pinch-zoom",
 +    validate_mixed = "Self::validate_mixed_flags",
 +))]
-+#[repr(C)]
+ #[repr(C)]
+-pub struct TouchAction(u8);
 +pub struct TouchAction(u16);
  bitflags! {
 -    impl TouchAction: u8 {
@@ -25236,7 +25519,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          /// `none` variant
          const NONE = 1 << 0;
          /// `auto` variant
-@@ -1353,10 +1807,25 @@
+@@ -1353,10 +1835,25 @@
          const MANIPULATION = 1 << 4;
          /// `pinch-zoom` variant
          const PINCH_ZOOM = 1 << 5;
@@ -25262,7 +25545,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      #[inline]
      /// Get default `touch-action` as `auto`
      pub fn auto() -> TouchAction {
-@@ -1373,7 +1842,6 @@
+@@ -1373,7 +1870,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -25270,7 +25553,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToCss,
      ToResolvedValue,
      ToShmem,
-@@ -1381,7 +1849,7 @@
+@@ -1381,7 +1877,7 @@
  )]
  #[css(bitflags(
      single = "none,strict,content",
@@ -25279,10 +25562,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      overlapping_bits
  ))]
  #[repr(C)]
-@@ -1410,6 +1878,25 @@
-     }
- }
- 
+@@ -1407,7 +1903,26 @@
+         const CONTENT = 1 << 6 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits();
+         /// `strict` variant, turns on all types of containment
+         const STRICT = 1 << 7 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits() | Contain::SIZE.bits();
++    }
++}
++
 +impl crate::values::computed::ToComputedValue for Contain {
 +    type ComputedValue = Self;
 +
@@ -25295,17 +25581,15 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        } else {
 +            *self
 +        }
-+    }
+     }
 +
 +    fn from_computed_value(value: &Self) -> Self {
 +        *value
 +    }
-+}
-+
+ }
+ 
  impl Parse for ContainIntrinsicSize {
-     /// none | <length> | auto <length>
-     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-@@ -1593,7 +2080,7 @@
+@@ -1593,7 +2108,7 @@
  )]
  #[css(bitflags(
      single = "normal",
@@ -25314,7 +25598,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      validate_mixed = "Self::validate_mixed_flags",
  ))]
  #[repr(C)]
-@@ -1614,6 +2101,8 @@
+@@ -1614,6 +2129,8 @@
          const SIZE = 1 << 1;
          /// The `scroll-state` variant.
          const SCROLL_STATE = 1 << 2;
@@ -25323,12 +25607,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -1787,6 +2276,63 @@
-     // https://drafts.csswg.org/css-logical-props/#float-clear
-     InlineStart,
+@@ -1789,6 +2306,63 @@
      InlineEnd,
-+}
-+
+ }
+ 
 +/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow
 +#[allow(missing_docs)]
 +#[derive(
@@ -25384,10 +25666,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum WrapThrough {
 +    Wrap,
 +    None,
- }
- 
++}
++
  /// https://drafts.csswg.org/css-ui/#propdef-resize
-@@ -2013,8 +2559,20 @@
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2013,8 +2587,20 @@
      Auto,
      Page,
      Avoid,
@@ -25408,7 +25692,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakBetween {
-@@ -2030,7 +2588,14 @@
+@@ -2030,7 +2616,14 @@
              BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                  Ok(break_value)
              },
@@ -25424,7 +25708,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  
-@@ -2047,7 +2612,14 @@
+@@ -2047,7 +2640,14 @@
                  self.to_css(dest)
              },
              BreakBetween::Page => dest.write_str("always"),
@@ -25440,7 +25724,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  }
-@@ -2078,6 +2650,7 @@
+@@ -2078,6 +2678,7 @@
      Avoid,
      AvoidPage,
      AvoidColumn,
@@ -25448,7 +25732,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakWithin {
-@@ -2090,7 +2663,7 @@
+@@ -2090,7 +2691,7 @@
          let break_value = BreakWithin::parse(input)?;
          match break_value {
              BreakWithin::Auto | BreakWithin::Avoid => Ok(break_value),
@@ -25457,7 +25741,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
                  Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
              },
          }
-@@ -2106,11 +2679,102 @@
+@@ -2106,11 +2707,102 @@
      {
          match *self {
              BreakWithin::Auto | BreakWithin::Avoid => self.to_css(dest),
@@ -25561,7 +25845,15 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// The value for the `overflow-x` / `overflow-y` properties.
  #[allow(missing_docs)]
  #[derive(
-@@ -2293,6 +2957,15 @@
+@@ -2254,6 +2946,7 @@
+     PartialEq,
+     Serialize,
+     SpecifiedValueInfo,
++    ToAnimatedValue,
+     ToComputedValue,
+     ToCss,
+     ToResolvedValue,
+@@ -2293,6 +2986,15 @@
      Smooth,
  }
  
@@ -25577,7 +25869,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.fxtf.org/compositing/#isolation
  #[allow(missing_docs)]
  #[derive(
-@@ -2318,8 +2991,50 @@
+@@ -2318,8 +3020,50 @@
  pub enum Isolation {
      Auto,
      Isolate,
@@ -25628,7 +25920,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
  #[allow(missing_docs)]
  #[derive(
-@@ -2457,7 +3172,7 @@
+@@ -2457,7 +3201,7 @@
  pub enum TextOrientation {
      Mixed,
      Upright,
@@ -25637,7 +25929,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2486,6 +3201,39 @@
+@@ -2486,6 +3230,39 @@
  pub enum ImageOrientation {
      FromImage,
      None,
@@ -25677,7 +25969,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
-@@ -2629,3 +3377,131 @@
+@@ -2629,3 +3406,131 @@
      Ltr,
      Rtl,
  }
@@ -28615,7 +28907,7 @@ diff -ruN a/values/specified/percentage.rs b/values/specified/percentage.rs
  impl Parse for Percentage {
 diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 --- a/values/specified/position.rs	2026-11-11 19:55:57
-+++ b/values/specified/position.rs	2026-12-07 02:45:23
++++ b/values/specified/position.rs	2026-12-07 11:36:26
 @@ -45,10 +45,10 @@
  pub type PositionOrAuto = GenericPositionOrAuto<Position>;
  
@@ -28879,13 +29171,10 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  }
  
  impl Side for HorizontalPositionKeyword {
-@@ -1533,9 +1652,75 @@
-     #[inline]
-     fn is_start(&self) -> bool {
-         *self == Self::start()
-+    }
-+}
-+
+@@ -1536,6 +1655,72 @@
+     }
+ }
+ 
 +impl Side for PositionHorizontalKeyword {
 +    #[inline]
 +    fn start() -> Self {
@@ -28895,7 +29184,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +    #[inline]
 +    fn is_start(&self) -> bool {
 +        matches!(*self, Self::Left | Self::XStart)
-     }
++    }
 +
 +    #[inline]
 +    fn is_start_in_writing_mode(&self, writing_mode: WritingMode) -> bool {
@@ -28917,8 +29206,8 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +            },
 +        }
 +    }
- }
- 
++}
++
 +impl Side for PositionVerticalKeyword {
 +    #[inline]
 +    fn start() -> Self {
@@ -29032,15 +29321,32 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  }
  
  /// Whether the `balance` value of `flex-wrap` is enabled.
-@@ -2164,6 +2418,38 @@
- pub enum BoxSizing {
-     ContentBox,
+@@ -2166,7 +2420,9 @@
      BorderBox,
-+}
-+
+ }
+ 
+-/// https://drafts.csswg.org/css-images/#propdef-object-fit
 +/// pyro: `frame-sizing` (css-sizing-4 responsive iframes): whether an iframe takes its natural size from
 +/// its embedded document's content.
 +/// https://drafts.csswg.org/css-sizing-4/#frame-sizing
+ #[allow(missing_docs)]
+ #[derive(
+     Clone,
+@@ -2186,6 +2442,32 @@
+     ToResolvedValue,
+     ToShmem,
+     ToTyped,
++)]
++#[repr(u8)]
++pub enum FrameSizing {
++    Auto,
++    ContentWidth,
++    ContentHeight,
++    ContentBlockSize,
++    ContentInlineSize,
++}
++
++/// https://drafts.csswg.org/css-images-4/#propdef-object-fit
 +#[allow(missing_docs)]
 +#[derive(
 +    Clone,
@@ -29051,26 +29357,96 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +    FromPrimitive,
 +    Hash,
 +    MallocSizeOf,
-+    Parse,
 +    PartialEq,
 +    Serialize,
-+    SpecifiedValueInfo,
 +    ToComputedValue,
-+    ToCss,
 +    ToResolvedValue,
 +    ToShmem,
-+    ToTyped,
-+)]
-+#[repr(u8)]
-+pub enum FrameSizing {
-+    Auto,
-+    ContentWidth,
-+    ContentHeight,
-+    ContentBlockSize,
-+    ContentInlineSize,
+ )]
+ #[repr(u8)]
+ pub enum ObjectFit {
+@@ -2194,4 +2476,81 @@
+     Cover,
+     None,
+     ScaleDown,
++    CoverScaleDown,
  }
- 
- /// https://drafts.csswg.org/css-images/#propdef-object-fit
++
++impl Parse for ObjectFit {
++    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        let first = try_match_ident_ignore_ascii_case! { input,
++            "fill" => Self::Fill,
++            "none" => Self::None,
++            "contain" => Self::Contain,
++            "cover" => Self::Cover,
++            "scale-down" => Self::ScaleDown,
++        };
++        match first {
++            Self::Fill | Self::None => Ok(first),
++            Self::Contain => {
++                if input.try_parse(|i| i.expect_ident_matching("scale-down")).is_ok() {
++                    Ok(Self::ScaleDown)
++                } else {
++                    Ok(Self::Contain)
++                }
++            },
++            Self::Cover => {
++                if input.try_parse(|i| i.expect_ident_matching("scale-down")).is_ok() {
++                    Ok(Self::CoverScaleDown)
++                } else {
++                    Ok(Self::Cover)
++                }
++            },
++            Self::ScaleDown => {
++                if let Ok(other) = input.try_parse(|i| {
++                    Ok(try_match_ident_ignore_ascii_case! { i,
++                        "contain" => Self::ScaleDown,
++                        "cover" => Self::CoverScaleDown,
++                    })
++                }) {
++                    Ok(other)
++                } else {
++                    Ok(Self::ScaleDown)
++                }
++            },
++            Self::CoverScaleDown => unreachable!(),
++        }
++    }
++}
++
++impl ToCss for ObjectFit {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        dest.write_str(match *self {
++            Self::Fill => "fill",
++            Self::Contain => "contain",
++            Self::Cover => "cover",
++            Self::None => "none",
++            Self::ScaleDown => "scale-down",
++            Self::CoverScaleDown => "cover scale-down",
++        })
++    }
++}
++
++impl style_traits::SpecifiedValueInfo for ObjectFit {
++    fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
++        f(&["fill", "contain", "cover", "none", "scale-down"]);
++    }
++}
++
++impl crate::typed_om::ToTyped for ObjectFit {
++    fn to_typed(&self, dest: &mut ThinVec<crate::typed_om::TypedValue>) -> Result<(), ()> {
++        if *self == Self::CoverScaleDown {
++            return Err(());
++        }
++        dest.push(crate::typed_om::TypedValue::Keyword(
++            crate::typed_om::KeywordValue(self.to_css_cssstring()),
++        ));
++        Ok(())
++    }
++}
 diff -ruN a/values/specified/random.rs b/values/specified/random.rs
 --- a/values/specified/random.rs	2026-11-11 19:55:57
 +++ b/values/specified/random.rs	2026-11-23 06:58:46

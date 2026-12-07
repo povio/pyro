@@ -370,9 +370,9 @@ pub fn transition_value(
     let physical = PropertyDeclarationId::Longhand(id.to_physical(after.writing_mode));
     let from = transition_endpoint_value(physical, before)?;
     let to = transition_endpoint_value(physical, after)?;
-    // `display` to or from `none` shows the other value throughout, `none` only at its end
-    // (css-display-4 §2.1, Stylo's `Animate for Display`, which the discrete path skips).
-    if longhand == "display" {
+    // `display` and `overlay` to or from `none` show the other value throughout, `none` only at
+    // its end (css-display-4 §2.1, css-position-4 #overlay, which the discrete path skips).
+    if matches!(longhand, "display" | "overlay") {
         let (a, b) = (before.computed_value_to_string(physical), after.computed_value_to_string(physical));
         return Some(TransitionValue::Text(match (a == "none", b == "none") {
             (false, true) => if eased < 1.0 { a } else { b },

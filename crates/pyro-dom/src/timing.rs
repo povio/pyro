@@ -1616,6 +1616,7 @@ pub fn changed_longhands_with<'a>(
                             style::properties::LonghandId::BackgroundImage
                                 | style::properties::LonghandId::ListStyleImage
                         )
+                        || (longhand == style::properties::LonghandId::Overlay && property == "overlay")
                         || (!longhand.is_discrete_animatable()
                             && a.animate_with_size_policy(&b, Procedure::Interpolate { progress: 0.5 }, after.slow_clone_interpolate_size() == style::values::computed::InterpolateSize::AllowKeywords)
                                 .is_ok_and(|v| !crate::animation::defers_matrix(&v)))

@@ -1299,9 +1299,19 @@ impl Source {
             None
         };
         let matches_prop = |t: &crate::animation_events::Timeline, prop: &str| {
-            t.name() == prop || t.styles.as_ref().is_some_and(|(_, after)| {
-                pyro_dom::animation::physical_property(prop, after) == Some(t.name())
-            })
+            if t.name() == prop {
+                return true;
+            }
+            let Some((_, after)) = t.styles.as_ref() else { return false };
+            let current = page.dom.try_borrow().ok().zip(page.try_layout()).and_then(|(dom, layout)| {
+                match t.pseudo() {
+                    Some(p) => layout.style().pseudo_style(&dom, t.el(), p, true),
+                    None => layout.style().stylo_style(&dom, t.el()),
+                }
+            });
+            let style = current.as_ref().unwrap_or(after);
+            let p = pyro_dom::animation::physical_property(prop, style);
+            p.is_some() && pyro_dom::animation::physical_property(t.name(), style) == p
         };
         for t in transitions.iter().rev().filter(|t| t.is_live()) {
             if t.el() == el && t.pseudo() == pseudo {

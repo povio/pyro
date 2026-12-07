@@ -32816,6 +32816,23 @@ new file mode 100644
 +        }
 +    }
 +}
+diff --git a/packages/blitz-paint/src/sizing.rs b/packages/blitz-paint/src/sizing.rs
+--- a/packages/blitz-paint/src/sizing.rs
++++ b/packages/blitz-paint/src/sizing.rs
+@@ -17,6 +17,13 @@
+                 _ => contain_size,
+             }
+         }
++        ObjectFit::CoverScaleDown => {
++            let cover_size = compute_object_fit_cover(container_size, object_size);
++            match object_size {
++                Some(object_size) if object_size.width < cover_size.width => object_size,
++                _ => cover_size,
++            }
++        }
+     }
+ }
+ 
 diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 --- a/packages/blitz-paint/src/text.rs
 +++ b/packages/blitz-paint/src/text.rs

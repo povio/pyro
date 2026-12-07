@@ -877,13 +877,11 @@ impl BlitzGeometry {
         // Told before every sync, so the first restyle after the engine
         // learns to track (and the first sync, which creates the document)
         // records what it replaces.
-        if style.track_style_changes() {
-            RENDERER.with(|r| {
-                if let Some(r) = r.try_borrow_mut().ok().as_deref_mut().and_then(Option::as_mut) {
-                    r.set_track_style_changes(self.page, true);
-                }
-            });
-        }
+        RENDERER.with(|r| {
+            if let Some(r) = r.try_borrow_mut().ok().as_deref_mut().and_then(Option::as_mut) {
+                r.set_track_style_changes(self.page, style.track_style_changes());
+            }
+        });
         // The page's animated values now, sampled at this sync.
         if let Some(frame) = style.take_animation_frame() {
             let frame = Arc::new(animation_frame(&frame));
