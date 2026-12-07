@@ -79,6 +79,14 @@ pub(super) fn resolve_baseline_shims(
         let margin_basis = area.width.or(inner_node_size.width);
         let margin = item.margin.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis)) + item.extra_margin;
         let known = item.known_dimensions_cached(tree, area);
+        let fallback_available = if area.get(axis).is_none()
+            && item.has_size_dependent_synthesized_baseline(axis, synthesis.get(axis))
+        {
+            Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent }
+                .with(axis, AvailableSpace::MinContent)
+        } else {
+            Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent }
+        };
         let available = Size {
             width: area
                 .width
@@ -87,7 +95,7 @@ pub(super) fn resolve_baseline_shims(
                         (width - margin.left - margin.right - item.baseline_shim_inline.sum()).max(0.0),
                     )
                 })
-                .unwrap_or(AvailableSpace::MaxContent),
+                .unwrap_or(fallback_available.width),
             height: area
                 .height
                 .map(|height| {
@@ -96,7 +104,7 @@ pub(super) fn resolve_baseline_shims(
                             .max(0.0),
                     )
                 })
-                .unwrap_or(AvailableSpace::MaxContent),
+                .unwrap_or(fallback_available.height),
         };
         let output = tree.perform_child_layout_with_extra_padding(
             item.node,

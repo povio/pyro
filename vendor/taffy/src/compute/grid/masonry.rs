@@ -622,7 +622,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             sizing_items,
             |_track: &GridTrack, parent_size: Option<f32>, _tree: &Tree| parent_size,
             baseline_params(inner_node_size.get_abs(saxis).is_some()),
-            false,
+            None,
             None,
             None,
         );
@@ -1910,7 +1910,7 @@ fn intrinsic_auto_repetitions<Tree: LayoutGridContainer>(
         &mut sizing_items,
         |_track: &GridTrack, parent_size: Option<f32>, _tree: &Tree| parent_size,
         None,
-        false,
+        None,
         None,
         None,
     );

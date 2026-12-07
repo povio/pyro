@@ -42,7 +42,7 @@ fn is_segment_break(c: char) -> bool {
 /// pyro: whether `c` is one of the explicit bidi formatting characters (embeddings, overrides,
 /// isolates and their terminators) that an inline element's `unicode-bidi` stands for.
 pub(crate) fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// pyro: the invisible character an empty inline box puts in its line (U+2061 FUNCTION

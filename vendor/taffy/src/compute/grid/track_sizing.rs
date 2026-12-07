@@ -86,6 +86,8 @@ where
     axis: AbstractAxis,
     /// The available grid space
     inner_node_size: Size<Option<f32>>,
+    /// pyro: synthesized baseline fractions when resolving tracks with baseline-aligned items
+    baseline_synthesis: Option<Size<f32>>,
 }
 
 impl<Tree, EstimateFunction> IntrinsicSizeMeasurer<'_, '_, Tree, EstimateFunction>
@@ -138,7 +140,15 @@ where
         let grid_area_size = self.grid_area_size(item, axis_tracks);
         let available_space = grid_area_size.with(self.axis, None);
         let margin_axis_sums = self.margins_axis_sums_with_baseline_shims(item, available_space.width);
-        let contribution = item.max_content_contribution_cached(self.axis, self.tree, grid_area_size, available_space);
+        let contribution = if self
+            .baseline_synthesis
+            .is_some_and(|synthesis| item.has_size_dependent_synthesized_baseline(self.axis, synthesis.get(self.axis)))
+            && grid_area_size.get(self.axis).is_none()
+        {
+            item.min_content_contribution_cached(self.axis, self.tree, grid_area_size, available_space)
+        } else {
+            item.max_content_contribution_cached(self.axis, self.tree, grid_area_size, available_space)
+        };
         contribution + margin_axis_sums.get(self.axis)
     }
 
@@ -281,7 +291,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     items: &mut [GridItem],
     get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
     baselines: Option<BaselineParams>,
-    table_rows: bool,
+    table_rows: Option<(crate::tree::NodeId, fn(&Tree, crate::tree::NodeId, &mut [f32], Option<f32>))>,
     // pyro: the tracks to size from their items (the others are as their items sized them
     // last time: `table_reuse`), and where to keep the tracks as their items sized them.
     only_tracks: Option<&[bool]>,
@@ -367,6 +377,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     }
 
     // 11.5 Resolve Intrinsic Track Sizes
+    let baseline_synthesis = baselines.map(|params| params.synthesis);
     resolve_intrinsic_track_sizes(
         tree,
         axis,
@@ -376,8 +387,9 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
         available_grid_space.get(axis),
         inner_node_size,
         get_track_size_estimate,
-        table_rows && axis == AbstractAxis::Block,
+        table_rows.is_some() && axis == AbstractAxis::Block,
         only_tracks,
+        baseline_synthesis,
     );
     if let Some(sized) = sized {
         sized.clear();
@@ -415,7 +427,18 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
         axis_available_space_for_expansion,
         inner_node_size,
         get_track_size_estimate,
+        baseline_synthesis,
     );
+
+    // pyro: resolve table row-group/row percentage and group heights before stretching remaining auto tracks.
+    if let Some((table_node, distribute)) = table_rows.filter(|_| axis == AbstractAxis::Block) {
+        let mut sizes: Vec<f32> = axis_tracks.iter().map(|track| track.base_size).collect();
+        distribute(tree, table_node, &mut sizes, inner_node_size.height);
+        for (track, size) in axis_tracks.iter_mut().zip(sizes) {
+            track.base_size = size;
+            track.growth_limit = track.growth_limit.max(size);
+        }
+    }
 
     // 11.8. Stretch auto Tracks
     // This step expands tracks that have an auto max track sizing function by dividing any remaining positive, definite free space equally amongst them.
@@ -424,7 +447,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
             axis_tracks,
             axis_min_size,
             axis_available_space_for_expansion,
-            table_rows && axis == AbstractAxis::Block,
+            table_rows.is_some() && axis == AbstractAxis::Block,
         );
     }
 }
@@ -544,6 +567,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     get_track_size_estimate: impl Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
     table_rows: bool,
     only_tracks: Option<&[bool]>,
+    baseline_synthesis: Option<Size<f32>>,
 ) {
     // pyro: the first tracks of the items spanning several table rows (rows where a
     // rowspan starts, for `distribute_rowspan_to_table_rows`).
@@ -604,8 +628,14 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     // Also, minimum contribution <= min-content contribution <= max-content contribution.
 
     let axis_inner_node_size = inner_node_size.get(axis);
-    let mut item_sizer =
-        IntrinsicSizeMeasurer { tree, other_axis_tracks, axis, inner_node_size, get_track_size_estimate };
+    let mut item_sizer = IntrinsicSizeMeasurer {
+        tree,
+        other_axis_tracks,
+        axis,
+        inner_node_size,
+        get_track_size_estimate,
+        baseline_synthesis,
+    };
 
     let mut batched_item_iterator = ItemBatcher::new(axis);
     while let Some((batch, is_flex)) = batched_item_iterator.next(items) {
@@ -1319,9 +1349,16 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
     axis_available_space_for_expansion: AvailableSpace,
     inner_node_size: Size<Option<f32>>,
     get_track_size_estimate: impl Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
+    baseline_synthesis: Option<Size<f32>>,
 ) {
-    let mut item_sizer =
-        IntrinsicSizeMeasurer { tree, other_axis_tracks, axis, inner_node_size, get_track_size_estimate };
+    let mut item_sizer = IntrinsicSizeMeasurer {
+        tree,
+        other_axis_tracks,
+        axis,
+        inner_node_size,
+        get_track_size_estimate,
+        baseline_synthesis,
+    };
 
     // First, find the grid’s used flex fraction:
     let flex_fraction = match axis_available_space_for_expansion {

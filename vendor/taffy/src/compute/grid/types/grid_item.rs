@@ -359,6 +359,16 @@ impl GridItem {
         (keyword == AlignItemsKeyword::LastBaseline) != reversed.unwrap_or(false)
     }
 
+    /// pyro: whether this item's baseline in `axis` is synthesized on a non-zero offset from its
+    /// baseline-sharing group's edge (making its baseline position depend on its own size in `axis`).
+    #[inline(always)]
+    pub(in super::super) fn has_size_dependent_synthesized_baseline(&self, axis: AbstractAxis, synthesis: f32) -> bool {
+        if !self.participates_in_baseline_alignment_in(axis) || self.baseline_flow.get(axis).is_some() {
+            return false;
+        }
+        if self.baseline_group_is_end(axis) { synthesis < 1.0 } else { synthesis > 0.0 }
+    }
+
     /// This item's placement in the specified axis in OriginZero coordinates
     pub fn placement(&self, axis: AbstractAxis) -> Line<OriginZeroLine> {
         match axis {
@@ -550,44 +560,21 @@ impl GridItem {
         if self.width_unfloored {
             min_size.width = None;
         }
-        if let Some(width) = keyword_min_width(tree, self.node, self.min_size_keyword.width, grid_area_size) {
-            min_size.width = min_size.width.maybe_max(Some(width)).or(Some(width));
-        }
-        if let Some(height) = keyword_content_size(
-            tree,
-            self.node,
-            self.min_size_keyword.height,
-            crate::geometry::AbsoluteAxis::Vertical,
-            Size { width: inherent_size.width, height: None },
-            grid_area_size,
-        ) {
-            min_size.height = min_size.height.maybe_max(Some(height)).or(Some(height));
-        }
         let mut max_size = self
             .max_size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment);
-        if let Some(width) = keyword_content_size(
+        apply_keyword_min_max_sizes(
             tree,
             self.node,
-            self.max_size_keyword.width,
-            crate::geometry::AbsoluteAxis::Horizontal,
-            Size::NONE,
+            self.min_size_keyword,
+            self.max_size_keyword,
+            inherent_size.width,
             grid_area_size,
-        ) {
-            max_size.width = max_size.width.maybe_min(Some(width)).or(Some(width));
-        }
-        if let Some(height) = keyword_content_size(
-            tree,
-            self.node,
-            self.max_size_keyword.height,
-            crate::geometry::AbsoluteAxis::Vertical,
-            Size { width: inherent_size.width, height: None },
-            grid_area_size,
-        ) {
-            max_size.height = max_size.height.maybe_min(Some(height)).or(Some(height));
-        }
+            &mut min_size,
+            &mut max_size,
+        );
 
         let grid_area_minus_item_margins_size = grid_area_size.maybe_sub(margins).maybe_max(Size::ZERO);
 
@@ -998,7 +985,30 @@ impl GridItem {
                 // browser does (https://github.com/w3c/csswg-drafts/issues/6348).
                 let min_size = self.min_size.get(axis);
                 let max_size = self.max_size.get(axis);
-                if min_size.is_auto() && max_size.is_auto() {
+                let min_keyword = self.min_size_keyword.get(axis);
+                let max_keyword = self.max_size_keyword.get(axis);
+                let known_for_keyword = if axis == AbstractAxis::Block {
+                    Size { width: own_size.width.map(|w| w + box_sizing_adjustment.width), height: None }
+                } else {
+                    Size::NONE
+                };
+                let kw_min = keyword_content_size(
+                    tree,
+                    self.node,
+                    min_keyword,
+                    axis.as_abs_naive(),
+                    known_for_keyword,
+                    grid_area_size,
+                );
+                let kw_max = keyword_content_size(
+                    tree,
+                    self.node,
+                    max_keyword,
+                    axis.as_abs_naive(),
+                    known_for_keyword,
+                    grid_area_size,
+                );
+                if min_size.is_auto() && max_size.is_auto() && kw_min.is_none() && kw_max.is_none() {
                     return size;
                 }
                 let basis = grid_area_size.get(axis);
@@ -1006,7 +1016,9 @@ impl GridItem {
                 let adjustment = box_sizing_adjustment.get(axis);
                 let min_size = min_size.maybe_resolve(basis, |val, basis| tree.calc(val, basis));
                 let max_size = max_size.maybe_resolve(max_size_basis, |val, basis| tree.calc(val, basis));
-                size.maybe_clamp(min_size.maybe_add(adjustment), max_size.maybe_add(adjustment))
+                let min_bound = min_size.maybe_add(adjustment).maybe_max(kw_min).or(kw_min);
+                let max_bound = max_size.maybe_add(adjustment).maybe_min(kw_max).or(kw_max);
+                size.maybe_clamp(min_bound, max_bound)
             })
             .or_else(|| {
                 // A preferred size that is a sizing keyword other than `stretch` does not behave as auto,
@@ -1017,9 +1029,19 @@ impl GridItem {
             })
             // pyro: a `min-content`/`max-content` minimum size
             .or_else(|| {
-                (axis == AbstractAxis::Inline)
-                    .then(|| keyword_min_width(tree, self.node, self.min_size_keyword.width, grid_area_size))
-                    .flatten()
+                let known_for_keyword = if axis == AbstractAxis::Block {
+                    Size { width: own_size.width.map(|w| w + box_sizing_adjustment.width), height: None }
+                } else {
+                    Size::NONE
+                };
+                keyword_content_size(
+                    tree,
+                    self.node,
+                    self.min_size_keyword.get(axis),
+                    axis.as_abs_naive(),
+                    known_for_keyword,
+                    grid_area_size,
+                )
             })
             .or_else(|| {
                 self.min_size
@@ -1165,4 +1187,53 @@ pub(in crate::compute::grid) fn keyword_min_width(
     parent_size: Size<Option<f32>>,
 ) -> Option<f32> {
     keyword_content_size(tree, node, keyword, crate::geometry::AbsoluteAxis::Horizontal, Size::NONE, parent_size)
+}
+
+/// pyro: resolves `min-content`/`max-content` sizing keywords in `min_keyword`/`max_keyword`
+/// and folds them into `min_size`/`max_size`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::compute::grid) fn apply_keyword_min_max_sizes(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    min_keyword: Size<Dimension>,
+    max_keyword: Size<Dimension>,
+    known_width: Option<f32>,
+    parent_size: Size<Option<f32>>,
+    min_size: &mut Size<Option<f32>>,
+    max_size: &mut Size<Option<f32>>,
+) {
+    let vertical_known = Size { width: known_width, height: None };
+    if let Some(width) = keyword_min_width(tree, node, min_keyword.width, parent_size) {
+        min_size.width = min_size.width.maybe_max(Some(width)).or(Some(width));
+    }
+    if let Some(height) = keyword_content_size(
+        tree,
+        node,
+        min_keyword.height,
+        crate::geometry::AbsoluteAxis::Vertical,
+        vertical_known,
+        parent_size,
+    ) {
+        min_size.height = min_size.height.maybe_max(Some(height)).or(Some(height));
+    }
+    if let Some(width) = keyword_content_size(
+        tree,
+        node,
+        max_keyword.width,
+        crate::geometry::AbsoluteAxis::Horizontal,
+        Size::NONE,
+        parent_size,
+    ) {
+        max_size.width = max_size.width.maybe_min(Some(width)).or(Some(width));
+    }
+    if let Some(height) = keyword_content_size(
+        tree,
+        node,
+        max_keyword.height,
+        crate::geometry::AbsoluteAxis::Vertical,
+        vertical_known,
+        parent_size,
+    ) {
+        max_size.height = max_size.height.maybe_min(Some(height)).or(Some(height));
+    }
 }

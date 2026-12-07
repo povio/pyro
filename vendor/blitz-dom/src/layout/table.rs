@@ -788,6 +788,7 @@ pub struct TableContext {
     single_cell_columns: Vec<u32>,
     /// The cells with a percentage `width`.
     percent_cells: usize,
+    use_row_percent: bool,
     /// pyro: the cells that changed (their subtree, or their entry) since the grid was last
     /// laid out (indices into `cells`; damage propagation and `update_table_context` add to it), the
     /// grid's last layout (`taffy::TableGridState`), and each cell's min-content and max-content
@@ -1884,6 +1885,8 @@ pub struct TableRow {
     /// pyro: `visibility: collapse` (the row's, or inherited from its group): the row takes no
     /// height and its cells paint nothing (CSS 2.1 §17.5.5).
     pub collapsed: bool,
+    pub is_header_or_footer: bool,
+    pub has_group_percent: bool,
 }
 
 /// The used width of one border side: border widths are not adjusted for
@@ -1988,8 +1991,23 @@ fn percent_plus_length(
 /// pyro: `gutter` is the height of the collapsed border between two rows where the table lays
 /// its collapsed borders out as gaps. A row's `height` covers half of the border above it and
 /// half of the one below, as a cell's does, so its track is that much less.
-fn row_tracks(rows: &[TableRow], gutter: f32) -> Vec<taffy::GridTemplateComponent<Atom>> {
-    let has_unconstrained_rows = rows.iter().any(|row| !row.is_constrained);
+fn row_stretch_tier(row: &TableRow, use_percent: bool) -> u8 {
+    let has_percent = use_percent && (row.percent_height.is_some() || row.has_group_percent);
+    if has_percent {
+        4
+    } else if !row.is_constrained {
+        // An empty header/footer row yields excess table height to body rows (and constrained rows),
+        // while non-empty unconstrained header/footer rows share equally with body rows.
+        if row.is_header_or_footer && row.cell_count == 0 { 3 } else { 0 }
+    } else if !row.is_header_or_footer {
+        1
+    } else {
+        2
+    }
+}
+
+fn row_tracks(rows: &[TableRow], gutter: f32, use_percent: bool) -> Vec<taffy::GridTemplateComponent<Atom>> {
+    let best_tier = rows.iter().map(|row| row_stretch_tier(row, use_percent)).min();
     rows.iter()
         .map(|row| {
             // pyro: a collapsed row is sized as the others, then collapsed (taffy
@@ -2002,10 +2020,10 @@ fn row_tracks(rows: &[TableRow], gutter: f32) -> Vec<taffy::GridTemplateComponen
                 // the row below its content and authored cell-height minimum.
                 None => style_helpers::min_content(),
             };
-            let max = if row.is_constrained && has_unconstrained_rows {
-                style_helpers::max_content()
-            } else {
+            let max = if Some(row_stretch_tier(row, use_percent)) == best_tier {
                 style_helpers::auto()
+            } else {
+                style_helpers::max_content()
             };
             let track: TrackSizingFunction = style_helpers::minmax(min, max);
             track.into()
@@ -2132,6 +2150,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             if row_group_order(doc, child_id) != order || captions.contains(&child_id) {
                 continue;
             }
+            let first_group_row = rows.len();
             collect_table_cells(
                 doc,
                 child_id,
@@ -2149,6 +2168,11 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
                 &mut percent_columns,
                 &mut anonymous,
             );
+            if order != 1 {
+                for r in &mut rows[first_group_row..] {
+                    r.is_header_or_footer = true;
+                }
+            }
         }
     }
     // pyro: a rowspan stops at the end of its row group (the HTML table model;
@@ -2442,7 +2466,8 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         (BorderCollapse::Collapse, None) => collapse_gap.1,
         _ => 0.0,
     };
-    style.grid_template_rows = row_tracks(&rows, gutter);
+    let use_row_percent = !style.size.height.is_auto();
+    style.grid_template_rows = row_tracks(&rows, gutter, use_row_percent);
     // pyro: a collapsed row takes its border spacing with it (taffy `Style::collapsed_rows`).
     style.collapsed_rows = collapsed_rows(doc, &rows);
     style.collapsed_columns = collapsed_columns(doc, &columns);
@@ -2639,6 +2664,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         cursor_columns: cursor.num_columns,
         single_cell_columns,
         percent_cells: cells_percent,
+        use_row_percent,
         changed_cells: AtomicRefCell::new(Vec::new()),
         grid_state: AtomicRefCell::new(None),
         grid_splice: AtomicRefCell::new(None),
@@ -3129,8 +3155,29 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
         {
             return None;
         }
+        let is_hf = change.group.is_some_and(|g| {
+            ctx.rows
+                .iter()
+                .find(|r| r.group == Some(g))
+                .map_or_else(
+                    || {
+                        matches!(
+                            doc.nodes[g].display_style().map(|d| d.inside()),
+                            Some(DisplayInside::TableHeaderGroup | DisplayInside::TableFooterGroup)
+                        )
+                    },
+                    |r| r.is_header_or_footer,
+                )
+        });
+        let has_gp = change.group.is_some_and(|g| {
+            !wm.is_vertical()
+                && physical_size(&doc.nodes[g])
+                    .is_some_and(|size| size.height.tag() == taffy::CompactLength::PERCENT_TAG)
+        });
         for row in rows.iter_mut() {
             row.group = change.group;
+            row.is_header_or_footer = is_hf;
+            row.has_group_percent = has_gp;
         }
         collected.push((rows, cells));
     }
@@ -3401,7 +3448,7 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
         (BorderCollapse::Collapse, None) => ctx.collapse_gap.1,
         _ => 0.0,
     };
-    ctx.style.grid_template_rows = row_tracks(&ctx.rows, gutter);
+    ctx.style.grid_template_rows = row_tracks(&ctx.rows, gutter, ctx.use_row_percent);
     // pyro: a collapsed row takes its border spacing with it (taffy `Style::collapsed_rows`).
     ctx.style.collapsed_rows = collapsed_rows(doc, &ctx.rows);
     ctx.style.collapsed_columns = collapsed_columns(doc, &ctx.columns);
@@ -3856,8 +3903,15 @@ fn collect_table_cells(
             }
             if display.inside() != DisplayInside::Contents {
                 cursor.end_group();
+                let has_group_percent = (!wm.is_vertical())
+                    .then(|| physical_size(&doc.nodes[node_id]))
+                    .flatten()
+                    .is_some_and(|size| size.height.tag() == taffy::CompactLength::PERCENT_TAG);
                 for row in &mut rows[first_row..] {
                     row.group.get_or_insert(node_id);
+                    if has_group_percent {
+                        row.has_group_percent = true;
+                    }
                 }
                 // pyro: a row group's `height` is a minimum of the rows it holds (css-tables-3 § 3.9 "computing row
                 // measures"): when they add up to less, they grow in proportion to what they ask for (a lone row
@@ -3924,6 +3978,8 @@ fn collect_table_cells(
                 cell_count: 0,
                 columns: 0,
                 collapsed,
+                is_header_or_footer: false,
+                has_group_percent: false,
             });
             drop_part_box(doc, node_id);
             let row_index = rows.len() - 1;
@@ -4537,29 +4593,48 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
         let mut percent_budget = inner_height.unwrap_or(0.0);
         let mut idx = 0;
         while idx < nrows {
-            let Some(group_id) = self.ctx.rows[idx].group else {
+            let group_id = self.ctx.rows[idx].group;
+            let start = idx;
+            let end = if let Some(gid) = group_id {
+                while idx < nrows && self.ctx.rows[idx].group == Some(gid) {
+                    idx += 1;
+                }
+                idx
+            } else {
                 idx += 1;
+                idx
+            };
+            let target = group_id.and_then(|gid| physical_size(&self.doc.nodes[gid])).and_then(|group_size| {
+                if group_size.height.tag() == taffy::CompactLength::LENGTH_TAG {
+                    let h = group_size.height.value();
+                    (h > 0.0).then_some(h)
+                } else if group_size.height.tag() == taffy::CompactLength::PERCENT_TAG {
+                    inner_height.map(|ih| {
+                        let h = (group_size.height.value() * ih).min(percent_budget).max(0.0);
+                        percent_budget = (percent_budget - h).max(0.0);
+                        h
+                    })
+                } else {
+                    None
+                }
+            });
+            let Some(target) = target.filter(|&h| h > 0.0) else {
+                if let Some(ih) = inner_height {
+                    for i in start..end {
+                        if self.ctx.rows[i].collapsed {
+                            continue;
+                        }
+                        if let Some(p) = self.ctx.rows[i].percent_height {
+                            let h = (p * ih).min(percent_budget).max(0.0);
+                            percent_budget = (percent_budget - h).max(0.0);
+                            if h > grid_rows[2 * i + 1] {
+                                grid_rows[2 * i + 1] = h;
+                            }
+                        }
+                    }
+                }
                 continue;
             };
-            let start = idx;
-            while idx < nrows && self.ctx.rows[idx].group == Some(group_id) {
-                idx += 1;
-            }
-            let end = idx;
-            let Some(group_size) = physical_size(&self.doc.nodes[group_id]) else { continue };
-            let target = if group_size.height.tag() == taffy::CompactLength::LENGTH_TAG {
-                let h = group_size.height.value();
-                (h > 0.0).then_some(h)
-            } else if group_size.height.tag() == taffy::CompactLength::PERCENT_TAG {
-                inner_height.map(|ih| {
-                    let h = (group_size.height.value() * ih).min(percent_budget).max(0.0);
-                    percent_budget = (percent_budget - h).max(0.0);
-                    h
-                })
-            } else {
-                None
-            };
-            let Some(target) = target.filter(|&h| h > 0.0) else { continue };
 
             // Resolve percentage row heights against the row group's explicit height.
             let mut rem_percent = target;

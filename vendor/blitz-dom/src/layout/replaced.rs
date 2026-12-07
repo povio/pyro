@@ -545,9 +545,9 @@ pub fn compute_replaced_layout(
         // Only a container's intrinsic sizing (no known containing block width) leaves it out; flex
         // items measured in a known container are sized as before (WPT css-flexbox
         // `svg-root-as-flex-item-002`, `flex-aspect-ratio-img-row-015`).
-        Some(ratio) if context.svg_root && intrinsic.width.is_none() && intrinsic.height.is_none() => {
+        Some(ratio) if (context.svg_root || intrinsic_ratio.is_some()) && intrinsic.width.is_none() && intrinsic.height.is_none() => {
             match available_space.width {
-                AvailableSpace::Definite(width) if intrinsic_ratio.is_none() => {
+                AvailableSpace::Definite(width) if context.svg_root && intrinsic_ratio.is_none() => {
                     let width = (width - pb_sum.width).max(0.0);
                     Size { width, height: width / ratio }
                 }

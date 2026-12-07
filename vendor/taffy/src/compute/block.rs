@@ -846,6 +846,12 @@ pub fn compute_block_layout(
     } else {
         Size::NONE
     };
+    let width_min_is_content = sizes.width_from_ratio
+        && inputs.sizing_mode == SizingMode::InherentSize
+        && known_dimensions.width.is_none()
+        && !overflow.x.is_scroll_container()
+        && style.min_size().width.is_auto()
+        && !style.is_compressible_replaced();
 
     drop(style);
 
@@ -867,6 +873,9 @@ pub fn compute_block_layout(
     if height_follows_ratio {
         clamped_style_size.height = None;
     }
+    let width_min_ratio = (width_min_is_content && min_max_definite_size.width.is_none())
+        .then(|| clamped_style_size.width.take())
+        .flatten();
 
     let styled_based_known_dimensions =
         known_dimensions.or(min_max_definite_size).or(clamped_style_size).maybe_max(padding_border_size);
@@ -894,6 +903,7 @@ pub fn compute_block_layout(
             node_id,
             LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
             height_follows_ratio,
+            width_min_ratio,
             inherited_bfc,
         ),
         _ => compute_inner_in_new_bfc(
@@ -901,6 +911,7 @@ pub fn compute_block_layout(
             node_id,
             LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
             height_follows_ratio,
+            width_min_ratio,
         ),
     };
 
@@ -922,6 +933,7 @@ fn compute_inner_in_new_bfc(
     node_id: NodeId,
     inputs: LayoutInput,
     height_follows_ratio: bool,
+    width_min_ratio: Option<f32>,
 ) -> LayoutOutput {
     let mut root_bfc = BlockFormattingContext::new();
     #[cfg(feature = "float_layout")]
@@ -939,7 +951,7 @@ fn compute_inner_in_new_bfc(
         }
     }
     let mut root_ctx = root_bfc.root_block_context();
-    compute_inner(tree, node_id, inputs, height_follows_ratio, &mut root_ctx)
+    compute_inner(tree, node_id, inputs, height_follows_ratio, width_min_ratio, &mut root_ctx)
 }
 
 /// Computes the layout of [`LayoutBlockContainer`] according to the block layout algorithm
@@ -949,6 +961,7 @@ fn compute_inner(
     inputs: LayoutInput,
     // pyro: the height is the used width's through the preferred aspect ratio (css-sizing-4 §5).
     height_follows_ratio: bool,
+    width_min_ratio: Option<f32>,
     #[allow(unused_mut)] mut block_ctx: &mut BlockContext<'_>,
 ) -> LayoutOutput {
     let LayoutInput {
@@ -1077,7 +1090,10 @@ fn compute_inner(
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(inset)
             .maybe_clamp(min_size, max_size);
-        Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
+        Size {
+            width: if width_min_ratio.is_some() { known_dimensions.width } else { known_dimensions.width.or(derived.width) },
+            height: known_dimensions.height.or(derived.height),
+        }
     };
     let percentage_basis_dimensions = Size {
         width: known_dimensions.width,
@@ -1151,7 +1167,11 @@ fn compute_inner(
 
     // 2. Compute container width
     let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
-        let available_width = available_space.width.maybe_sub(content_box_inset.horizontal_axis_sum());
+        let available_width = if width_min_ratio.is_some() {
+            AvailableSpace::MinContent
+        } else {
+            available_space.width.maybe_sub(content_box_inset.horizontal_axis_sum())
+        };
         // pyro: percentage heights in the children resolve against a definite height of the
         // container in this pass too, as at final layout (a float of `height: 100px` around a
         // `height: 100%` canvas is as wide as the canvas there; WPT css-sizing
@@ -1177,7 +1197,7 @@ fn compute_inner(
         // (a box with a ratio keeps them: its height follows the width they give)
         let (min_width, max_width) = match inputs.sizing_mode {
             SizingMode::ContentSize if aspect_ratio.is_none() => (None, None),
-            _ => (min_size.width, max_size.width),
+            _ => (min_size.width.maybe_max(width_min_ratio).or(width_min_ratio), max_size.width),
         };
         intrinsic_width.maybe_clamp(min_width, max_width).maybe_max(Some(padding_border_size.width))
     });
