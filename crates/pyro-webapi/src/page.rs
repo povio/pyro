@@ -1083,6 +1083,10 @@ pub trait PageHooks {
     fn is_focused(&self) -> bool {
         true
     }
+    /// HTML "ancestor origins list" of this document (`location.ancestorOrigins`, `WindowClient.ancestorOrigins`).
+    fn ancestor_origins(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Whether this top-level browsing context currently has system/window focus
     /// (HTML `document.hasFocus()`).
     fn window_has_focus(&self) -> bool {

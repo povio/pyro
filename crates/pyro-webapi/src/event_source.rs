@@ -266,7 +266,7 @@ fn start(
         }
     });
     let sink = crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Other, &url, false, sink);
-    net.fetch_with_id(id, request, sink);
+    crate::service_worker::route(page, &net, id, request, sink);
     Ok(id)
 }
 

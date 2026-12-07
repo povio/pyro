@@ -582,7 +582,7 @@
   // The client message queue (ServiceWorker spec): disabled until `startMessages()`, an `onmessage`
   // assignment or the end of DOMContentLoaded; enabling it queues a task that dispatches what waits, so
   // the microtasks of the script that enabled it run first, and so do the other DOMContentLoaded listeners.
-  let messagesEnabled = false;
+  let messagesEnabled = Boolean(initial.started);
   let flushing = false;
   const queued = [];
   function flush() {
@@ -735,6 +735,9 @@
     message(json, event) {
       defineProperty(event, 'source', { value: workerOf(parse(json)), configurable: true });
       deliver(event);
+    },
+    startMessages() {
+      startMessages();
     },
   };
 })

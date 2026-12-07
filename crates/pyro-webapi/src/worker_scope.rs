@@ -808,6 +808,9 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
                     }
                     (None, _) => evaluated(ok),
                 }
+                if service.is_none() {
+                    crate::service_worker::start_worker_messages(&state.realm, &state.page);
+                }
                 run_collecting_when_quiet(&mut event_loop, &mut state, &shared);
                 if module_pending.replace(false) {
                     evaluated(false);
@@ -1034,6 +1037,10 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         response_url: RefCell::new(response_url),
         script_resource_map: RefCell::new(HashMap::new()),
         sw_installed: Cell::new(false),
+        sw_cache_mode: Cell::new(start.service.as_ref().map_or(
+            pyro_net::CacheMode::Default,
+            |svc| if svc.update_via_cache == "none" { pyro_net::CacheMode::NoCache } else { pyro_net::CacheMode::Default },
+        )),
     };
     if start.service.is_some() {
         realm.set_global_data::<ServiceWorkerGlobalScope>(scope)?;
@@ -1074,6 +1081,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
             "DedicatedWorkerGlobalScope"
         };
         install(&s, &page, global)?;
+        if start.service.is_none() {
+            crate::service_worker::attach_worker_sw_link(&s, &page);
+        }
         if let Some(service) = &start.service {
             crate::service_worker_scope::install(&s, service, start.poster.clone(), start.shared.clone())?;
             crate::cookie_store::bind_environment(&s, &page)?;
@@ -1164,6 +1174,7 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
                 } else {
                     None
                 },
+                pyro_net::CacheMode::Default,
             );
             // A redirect (or a final response URL) the owner's CSP blocked or reported is
             // reported at the owner.
@@ -1734,6 +1745,9 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                             let import = referrer_url
                                                 .clone()
                                                 .map(|url| MainRequest { referrer: Some((url, policy)), response_url: RefCell::new(None), inherit_embedder: false, coep_only: false, insecure: false });
+                                            let cache_mode = s
+                                                .global_data::<WorkerGlobalScope>()
+                                                .map_or(pyro_net::CacheMode::Default, |g| g.sw_cache_mode.get());
                                             fetch_script(
                                                 &page,
                                                 &net,
@@ -1747,6 +1761,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                                 import.as_ref(),
                                                 guard.clone(),
                                                 None,
+                                                cache_mode,
                                             )
                                             .map(|(bytes, mime, _)| {
                                                 if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
@@ -1798,6 +1813,7 @@ fn tear_down(event_loop: EventLoop<WorkerLoop>, state: WorkerLoop) {
     crate::media_source::worker_gone();
     crate::media_stream::worker_gone();
     state.events.release();
+    crate::service_worker::detach_worker_sw_link();
     crate::service_worker_scope::tear_down();
     // Ends the nested workers this worker started (`worker::dispose`).
     state.page.dispose();
@@ -1832,10 +1848,12 @@ fn fetch_script(
     main_request: Option<&MainRequest>,
     csp: Option<Arc<pyro_net::csp::RequestCsp>>,
     owner_timing: Option<(u64, RemotePoster, crate::resource_timing::Initiator)>,
+    cache_mode: pyro_net::CacheMode,
 ) -> Result<(Bytes, String, pyro_net::Url), String> {
     let mut request = Request::get(url, destination);
     request.mode = mode;
     request.credentials = credentials;
+    request.cache = cache_mode;
     request.csp = csp;
     if let Some((referrer, policy)) = main_request.and_then(|m| m.referrer.clone()) {
         request.referrer = Some(referrer);
@@ -1987,6 +2005,8 @@ pub struct ScopeData {
     script_resource_map: RefCell<HashMap<String, (String, bool)>>,
     /// Service Worker "installed" flag: once true, `importScripts` rejects uncached URLs with NetworkError.
     sw_installed: Cell<bool>,
+    /// Cache mode for `importScripts` in a Service Worker (`NoCache` when `updateViaCache === 'none'`).
+    sw_cache_mode: Cell<pyro_net::CacheMode>,
 }
 
 pub(crate) fn mark_sw_installed(s: &Scope<'_>) {
@@ -2230,6 +2250,7 @@ impl JsClass for WorkerGlobalScope {
                         None,
                         guard.clone(),
                         None,
+                        g.sw_cache_mode.get(),
                     )
                     .map(|(b, mime, final_url)| (b, Some((mime, final_url)))),
                 };
@@ -2549,6 +2570,7 @@ impl JsClass for WorkerNavigator {
         def.getter("storageBuckets", |s, _ua| crate::storage_buckets::manager(s, &crate::target::page_of(s)?));
         def.getter("mediaCapabilities", |s, _ua| crate::media_capabilities::media_capabilities(s, &crate::target::page_of(s)?));
         def.getter("connection", |s, _ua| crate::network_information::connection(s, &crate::target::page_of(s)?));
+        def.getter("serviceWorker", |s, _ua| crate::service_worker::worker_container(s));
         // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
         def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
         def.getter("userAgentData", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "userAgentData"));
@@ -2771,6 +2793,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             proto.delete("storageBuckets")?;
             proto.delete("deviceMemory")?;
             proto.delete("userAgentData")?;
+            proto.delete("serviceWorker")?;
         }
     }
     if !page.is_cross_origin_isolated() {

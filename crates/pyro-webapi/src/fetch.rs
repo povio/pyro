@@ -256,6 +256,15 @@ pub(crate) struct StreamState {
     /// Bytes the stream delivered while another consumer (a clone that will
     /// read the whole body) kept the chunks: they stay buffered for it.
     cursor: Cell<usize>,
+    /// Controller error callback (`rcError`) registered by `streams.js` `fromBody`.
+    on_error: RefCell<Option<(WeakRealm, Persistent)>>,
+}
+impl StreamState {
+    pub(crate) fn set_error_cb(&self, s: &Scope<'_>, cb: Value<'_>) {
+        if cb.is_function() {
+            *self.on_error.borrow_mut() = Some((s.realm().downgrade(), Persistent::new(s, cb)));
+        }
+    }
 }
 
 pub(crate) struct Body {
@@ -721,6 +730,10 @@ pub(crate) fn parse_request<'s>(
         "manual" => RedirectMode::Manual,
         _ => return Err(JsError::Type("Invalid fetch redirect mode".into())),
     };
+    let window_option = option(s, init, "window")?;
+    if !window_option.is_undefined() && !window_option.is_null() {
+        return Err(JsError::Type("Failed to execute 'fetch': 'window' property must be null.".into()));
+    }
     // RequestInit `priority` is a RequestPriority enum; fetch has no use for it.
     if !matches!(string_option(s, init, "priority", "auto")?.as_str(), "high" | "low" | "auto") {
         return Err(JsError::Type("Invalid fetch priority".into()));
@@ -802,8 +815,9 @@ pub(crate) fn parse_request<'s>(
         }
         request.body = Some(bytes);
     }
-    // No-cors guarding uses the same native safelist as preflight decisions.
-    if request.mode == RequestMode::NoCors {
+    // No-cors guarding uses the same native safelist as preflight decisions, except when
+    // re-fetching an untampered Request (`fetch(event.request)`), which keeps browser headers such as `Range`.
+    if request.mode == RequestMode::NoCors && !inherited {
         let unsafe_names = pyro_net::cors::unsafe_header_names(&request.headers);
         for name in unsafe_names {
             request.headers.remove(name);
@@ -1293,8 +1307,19 @@ fn fetch_call<'s>(
                 let signal = s.unwrap::<AbortSignal>(signal.get(s)).expect("validated signal");
                 *body.abort_signal.borrow_mut() = Some(signal.wrapper.clone());
                 let weak = Rc::downgrade(&body);
-                *body.abort_registration.borrow_mut() = signal.register_native(Box::new(move |_| {
+                let reason_realm = s.realm().downgrade();
+                *body.abort_registration.borrow_mut() = signal.register_native(Box::new(move |page| {
                     if let Some(body) = weak.upgrade() {
+                        if let Some(realm) = reason_realm.upgrade() {
+                            if let Ok(s) = realm.scope() {
+                                let reason = body.abort_error(&s);
+                                let options = crate::structured_clone::transfer_options(&s, None)
+                                    .unwrap_or_else(|_| s.undefined());
+                                if let Ok(wire) = crate::structured_clone::encode_message(&s, reason, options) {
+                                    crate::service_worker::abort_fetch(page, id, wire);
+                                }
+                            }
+                        }
                         body.abort();
                     }
                 }));
@@ -1726,6 +1751,13 @@ impl Body {
         let deferred = s.deferred()?;
         let promise = deferred.promise.get(s);
         let ready = self.is_null() || self.visible_terminal.borrow().is_some();
+        if self.aborted.get() {
+            if let Some(error) = self.error(s) {
+                deferred.reject(s, error)?;
+                self.release_consumer();
+                return Ok(promise);
+            }
+        }
         if already_used {
             deferred.reject(s, JsError::Type("Response body has already been consumed".into()).to_value(s))?;
         } else if let Some(error) = self.error(s) {
@@ -1862,11 +1894,21 @@ impl Body {
         }
     }
     fn abort(&self) {
-        if self.aborted.replace(true) || self.disposed.get() {
+        if self.disposed.get() {
             return;
         }
         {
             let mut wire = self.wire.lock().unwrap();
+            if matches!(*self.visible_terminal.borrow(), Some(Ok(())))
+                && wire.chunks.is_empty()
+                && self.streams.borrow().is_empty()
+                && self.readers.borrow().is_empty()
+            {
+                return;
+            }
+            if self.aborted.replace(true) {
+                return;
+            }
             wire.closed = true;
             wire.clear_body();
             wire.terminal = Some(Err(NetError::Aborted));
@@ -1889,6 +1931,20 @@ impl Body {
         }
         self.settle_readers();
         self.settle_stream_reads();
+        let open_streams = self.streams.borrow().clone();
+        for stream in open_streams {
+            if let Some((weak_realm, cb)) = stream.on_error.borrow_mut().take() {
+                if let Some(realm) = weak_realm.upgrade() {
+                    if let Ok(s) = realm.scope() {
+                        let err = self.abort_error(&s);
+                        if let Some(f) = cb.get(&s).as_object() {
+                            let _ = f.call(None, &[err]);
+                        }
+                    }
+                }
+            }
+            self.close_stream(&stream);
+        }
     }
     fn dispose(&self) {
         self.disposed.set(true);
@@ -1920,6 +1976,7 @@ impl Body {
         self.wire.lock().unwrap().streaming = true;
     }
     fn close_stream(&self, stream: &Rc<StreamState>) {
+        stream.on_error.borrow_mut().take();
         if stream.open.replace(false) {
             stream.cursor.set(0);
             let none_left = {

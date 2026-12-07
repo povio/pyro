@@ -356,10 +356,15 @@
     }
   }
   tag(Client, 'Client');
+  const windowClientAncestors = new WeakMap();
   class WindowClient extends Client {
+    constructor(t, c) {
+      super(t, c);
+      windowClientAncestors.set(this, freeze(Array.isArray(c.ancestorOrigins) ? c.ancestorOrigins.slice() : []));
+    }
     get visibilityState() { return clientData.get(this).visibilityState; }
     get focused() { return clientData.get(this).focused; }
-    get ancestorOrigins() { return freeze([]); }
+    get ancestorOrigins() { return windowClientAncestors.get(this); }
     focus() {
       return PromiseC.reject(new DOMExceptionC("Failed to execute 'focus' on 'WindowClient': Not allowed to focus a window.", 'InvalidAccessError'));
     }
@@ -664,16 +669,19 @@
     else self.dispatchEvent(event);
     return d;
   };
+  function closeEntry(d) {
+    d.dispatching = false;
+    if (d.after !== undefined) {
+      const after = d.after;
+      d.after = undefined;
+      after();
+    }
+  }
   function closeDispatch() {
     const list = open;
     open = [];
     for (const d of list) {
-      d.dispatching = false;
-      if (d.after !== undefined) {
-        const after = d.after;
-        d.after = undefined;
-        after();
-      }
+      closeEntry(d);
     }
   }
   // Lifetime promises, including ones added while they settle: wait for ALL to settle
@@ -691,9 +699,14 @@
     return check(0, false);
   };
 
+  let activePending = null;
   function lifecycle(kind) {
     const d = dispatch(kind === 'install' ? new InstallEvent(kind) : new ExtendableEvent(kind));
-    settled(d).then(() => native.done(kind, true), () => native.done(kind, kind === 'activate'));
+    const done = settled(d).then(() => native.done(kind, true), () => native.done(kind, kind === 'activate'));
+    if (kind === 'activate') {
+      activePending = done;
+      done.finally(() => { if (activePending === done) activePending = null; });
+    }
   }
 
   // -- The fetch pipeline ----------------------------------------------------------
@@ -887,6 +900,18 @@
   }
 
   function dispatchFetch(job) {
+    if (activePending !== null) {
+      activePending.then(() => {
+        dispatchFetch(job);
+        if (open.length > 0) {
+          const batch = open.splice(0, open.length);
+          PromiseC.resolve().then(() => {
+            for (const d of batch) closeEntry(d);
+          });
+        }
+      });
+      return;
+    }
     const { source, matched } = route(job);
     const hasRules = routerRules.length > 0;
     if (source.type === 'network') {
