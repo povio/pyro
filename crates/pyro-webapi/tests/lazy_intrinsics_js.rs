@@ -30,7 +30,7 @@ const PRISTINE_PRIMITIVES: &[&str] = &["highlights.js"];
 
 /// Converted: they take the language from the pristine intrinsics bundle (install.js `intrinsics`), keep what is secret
 /// natively, and are linted and exercised below.
-const CONVERTED: &[&str] = &["subtle.js", "trusted_types.js", "bluetooth.js"];
+const CONVERTED: &[&str] = &["subtle.js", "trusted_types.js", "bluetooth.js", "sframe.js"];
 
 /// Not converted yet: (file relative to `crates/pyro-webapi/src`, rank for the follow-up lanes, why it is still on the
 /// list). Rank 1 is a confirmed finding of the r10 sweep owned by another lane, 2 a module with a weaker finding or
@@ -203,7 +203,7 @@ fn every_embedded_script_is_classified_and_the_list_only_shrinks() {
         assert!(!CONVERTED.contains(name) && !EAGER.contains(name), "{name} is converted or eager: remove it from NOT_CONVERTED");
     }
     // A converted module leaves CONVERTED only by being deleted: moving it to the allowlist would hide it from the lint.
-    assert_eq!(CONVERTED, ["subtle.js", "trusted_types.js", "bluetooth.js"]);
+    assert_eq!(CONVERTED, ["subtle.js", "trusted_types.js", "bluetooth.js", "sframe.js"]);
 }
 
 /// The language globals a converted module must take from the bundle.

@@ -2757,6 +2757,186 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some_and(|g| !g.secure) {
         s.global().delete("VideoDecoder")?;
     }
+    if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
+        s.eval(
+            "(() => {
+               const g = globalThis;
+               const dcTok = Symbol('workerRtcDataChannel');
+               const dcMap = new WeakMap();
+               const utf8Enc = new TextEncoder();
+               const dcHandlers = new WeakMap();
+               const wireHandler = (cls, type, check) => {
+                 Object.defineProperty(cls.prototype, 'on' + type, {
+                   configurable: true, enumerable: true,
+                   get() { check(this, 'on' + type); const h = dcHandlers.get(this); return (h && h[type] && h[type].cb) || null; },
+                   set(f) {
+                     check(this, 'on' + type);
+                     let all = dcHandlers.get(this);
+                     if (!all) { all = {}; dcHandlers.set(this, all); }
+                     if (all[type]) { this.removeEventListener(type, all[type].fn); all[type] = null; }
+                     if (typeof f === 'function' || (f && typeof f === 'object')) {
+                       const fn = (ev) => { if (typeof f === 'function') f.call(this, ev); };
+                       all[type] = { cb: f, fn };
+                       this.addEventListener(type, fn);
+                     }
+                   },
+                 });
+               };
+               const getDc = (o, what) => {
+                 const d = dcMap.get(o);
+                 if (!d) throw new TypeError(`Failed to execute '${what}' on 'RTCDataChannel': Illegal invocation`);
+                 return d;
+               };
+               class RTCDataChannel extends EventTarget {
+                 constructor(t, snap, port) {
+                   if (t !== dcTok) throw new TypeError(\"Failed to construct 'RTCDataChannel': Illegal constructor\");
+                   super();
+                   const d = {
+                     obj: this, port, label: snap.label || '', ordered: !!snap.ordered,
+                     maxPacketLifeTime: snap.maxPacketLifeTime ?? null, maxRetransmits: snap.maxRetransmits ?? null,
+                     protocol: snap.protocol || '', negotiated: !!snap.negotiated, id: snap.id ?? null,
+                     state: snap.readyState || 'connecting', buffered: 0, threshold: snap.threshold || 0,
+                     binaryType: snap.binaryType || 'arraybuffer', maxMsg: snap.maxMsg || 262144, detached: false,
+                   };
+                   dcMap.set(this, d);
+                   const bindPort = (p) => {
+                     p.onmessage = (ev) => {
+                       const m = ev.data;
+                       if (!m || typeof m !== 'object' || d.detached) return;
+                       if (m.t === 'open') {
+                         if (m.id !== undefined) d.id = m.id;
+                         if (m.maxMsg) d.maxMsg = m.maxMsg;
+                         if (d.state === 'connecting') {
+                           d.state = 'open';
+                           this.dispatchEvent(new Event('open'));
+                         }
+                       } else if (m.t === 'ack') {
+                         const prev = d.buffered;
+                         d.buffered = Math.max(0, d.buffered - (m.bytes || 0));
+                         if (prev > d.threshold && d.buffered <= d.threshold && d.state === 'open') {
+                           this.dispatchEvent(new Event('bufferedamountlow'));
+                         }
+                       } else if (m.t === 'msg') {
+                         if (d.state !== 'open' && d.state !== 'closing') return;
+                         let payload = m.data;
+                         if (m.kind === 'binary') {
+                           payload = d.binaryType === 'blob' ? new Blob([payload]) : payload;
+                         }
+                         this.dispatchEvent(new MessageEvent('message', { data: payload, origin: m.origin || '' }));
+                       } else if (m.t === 'closing') {
+                         if (d.state === 'open' || d.state === 'connecting') {
+                           d.state = 'closing';
+                           this.dispatchEvent(new Event('closing'));
+                         }
+                       } else if (m.t === 'close') {
+                         if (d.state !== 'closed') {
+                           d.state = 'closed';
+                           this.dispatchEvent(new Event('close'));
+                         }
+                         try { d.port.close(); } catch (_) {}
+                       }
+                     };
+                     p.start();
+                   };
+                   bindPort(port);
+                 }
+                 get label() { return getDc(this, 'label').label; }
+                 get ordered() { return getDc(this, 'ordered').ordered; }
+                 get maxPacketLifeTime() { return getDc(this, 'maxPacketLifeTime').maxPacketLifeTime; }
+                 get maxRetransmits() { return getDc(this, 'maxRetransmits').maxRetransmits; }
+                 get protocol() { return getDc(this, 'protocol').protocol; }
+                 get negotiated() { return getDc(this, 'negotiated').negotiated; }
+                 get id() { return getDc(this, 'id').id; }
+                 get priority() { getDc(this, 'priority'); return 'low'; }
+                 get readyState() { const d = getDc(this, 'readyState'); return d.detached ? 'closed' : d.state; }
+                 get bufferedAmount() { return getDc(this, 'bufferedAmount').buffered; }
+                 get bufferedAmountLowThreshold() { return getDc(this, 'bufferedAmountLowThreshold').threshold; }
+                 set bufferedAmountLowThreshold(v) {
+                   const d = getDc(this, 'bufferedAmountLowThreshold');
+                   const n = Number(v);
+                   d.threshold = Number.isFinite(n) && n >= 0 ? Math.min(0xffffffff, Math.trunc(n)) : 0;
+                 }
+                 get binaryType() { return getDc(this, 'binaryType').binaryType; }
+                 set binaryType(v) {
+                   const d = getDc(this, 'binaryType');
+                   const s = typeof v === 'symbol' ? '' : String(v);
+                   if (s === 'blob' || s === 'arraybuffer') d.binaryType = s;
+                 }
+                 send(data) {
+                   const d = getDc(this, 'send');
+                   if (arguments.length < 1) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': 1 argument required.\");
+                   if (d.detached || d.state !== 'open') throw new DOMException(\"Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'\", 'InvalidStateError');
+                   let msg;
+                   if (typeof data === 'string') {
+                     const text = typeof data.toWellFormed === 'function' ? data.toWellFormed() : data;
+                     const size = utf8Enc.encode(text).length;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'string', text, size };
+                   } else if (typeof Blob === 'function' && data instanceof Blob) {
+                     const size = data.size;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'blob', blob: data, size };
+                   } else if (Object.prototype.toString.call(data) === '[object ArrayBuffer]') {
+                     const size = data.byteLength;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'binary', ab: data.slice(0), size };
+                   } else if (ArrayBuffer.isView(data)) {
+                     const size = data.byteLength;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     const copy = new Uint8Array(size);
+                     copy.set(new Uint8Array(data.buffer, data.byteOffset, size));
+                     msg = { t: 'send', kind: 'binary', ab: copy.buffer, size };
+                   } else {
+                     const raw = String(data);
+                     const text = typeof raw.toWellFormed === 'function' ? raw.toWellFormed() : raw;
+                     const size = utf8Enc.encode(text).length;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'string', text, size };
+                   }
+                   d.buffered += msg.size;
+                   d.port.postMessage(msg, msg.ab ? [msg.ab] : []);
+                 }
+                 close() {
+                   const d = getDc(this, 'close');
+                   if (d.detached || d.state === 'closing' || d.state === 'closed') return;
+                   d.state = 'closing';
+                   try { d.port.postMessage({ t: 'close' }); } catch (_) {}
+                 }
+               }
+               for (const n of ['open', 'message', 'bufferedamountlow', 'error', 'closing', 'close']) wireHandler(RTCDataChannel, n, getDc);
+               Object.defineProperty(RTCDataChannel.prototype, Symbol.toStringTag, { value: 'RTCDataChannel', configurable: true });
+               Object.defineProperty(g, 'RTCDataChannel', { value: RTCDataChannel, writable: true, enumerable: false, configurable: true });
+               Object.defineProperty(g, '__pyroDcBridge', {
+                 value: {
+                   canTransferDataChannel(v) {
+                     const d = dcMap.get(v);
+                     if (!d) return undefined;
+                     if (d.detached || d.state !== 'connecting') throw new DOMException('RTCDataChannel is not transferable.', 'DataCloneError');
+                     return 'DC';
+                   },
+                   prepareDataChannelTransfer(v) {
+                     const d = dcMap.get(v);
+                     if (!d || d.detached || d.state !== 'connecting') return undefined;
+                     d.detached = true;
+                     d.port.onmessage = null;
+                     const snap = JSON.stringify({
+                       label: d.label, ordered: d.ordered, maxPacketLifeTime: d.maxPacketLifeTime,
+                       maxRetransmits: d.maxRetransmits, protocol: d.protocol, negotiated: d.negotiated,
+                       id: d.id, readyState: d.state, maxMsg: d.maxMsg, threshold: d.threshold, binaryType: d.binaryType,
+                     });
+                     return [snap, d.port];
+                   },
+                   completeDataChannelTransfer(snapJson, port) {
+                     return new RTCDataChannel(dcTok, JSON.parse(snapJson), port);
+                   },
+                 },
+                 configurable: true,
+               });
+             })()",
+            Some("pyro://internal/worker-scope.js"),
+            1,
+        )?;
+    }
     // Before the worker's script can change the intrinsics they capture.
     crate::structured_clone::prepare_wire(s)?;
     crate::indexeddb::install_worker_globals(s, page)?;
@@ -2804,45 +2984,65 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                for (const name of Object.keys(methods)) {
                  Object.defineProperty(g, name, { value: methods[name], writable: true, enumerable: true, configurable: true });
                }
+               const abSlice = ArrayBuffer.prototype.slice;
+               const abTransfer = ArrayBuffer.prototype.transfer;
+               const objTag = Object.prototype.toString;
+               const cloneMeta = (m) => {
+                 const out = Object.assign({}, m);
+                 if (Array.isArray(out.contributingSources)) out.contributingSources = out.contributingSources.slice();
+                 if (Array.isArray(out.dependencies)) out.dependencies = out.dependencies.slice();
+                 return out;
+               };
                const efMap = new WeakMap();
                const efTok = Symbol('rtcEncodedFrame');
                class RTCEncodedVideoFrame {
                  constructor(orig, opts = {}) {
                    if (orig === efTok) {
-                     efMap.set(this, { kind: 'video', type: opts.type || 'key', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     efMap.set(this, { kind: 'video', type: opts.type || 'key', data: opts.data || new ArrayBuffer(0), meta: cloneMeta(opts.meta || {}), written: false });
                      return;
                    }
                    const fi = efMap.get(orig);
                    if (!fi || fi.kind !== 'video') throw new TypeError(\"Failed to construct 'RTCEncodedVideoFrame': parameter 1 is not of type 'RTCEncodedVideoFrame'.\");
-                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
-                   efMap.set(this, { kind: 'video', type: fi.type, data: fi.data.slice(0), meta, written: false });
+                   if (fi.data.detached) throw new DOMException(\"Failed to construct 'RTCEncodedVideoFrame': Frame data is detached.\", 'DataCloneError');
+                   const meta = cloneMeta(fi.meta);
+                   if (opts && opts.metadata) {
+                     for (const k of Object.keys(opts.metadata)) {
+                       const val = opts.metadata[k];
+                       if (val !== undefined) meta[k] = Array.isArray(val) ? val.slice() : val;
+                     }
+                   }
+                   efMap.set(this, { kind: 'video', type: fi.type, data: abSlice.call(fi.data, 0), meta, written: false });
                  }
                  get type() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.type; }
                  get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
                  get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
-                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
-                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (objTag.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeError('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return cloneMeta(fi.meta); }
                }
                Object.defineProperty(RTCEncodedVideoFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedVideoFrame', configurable: true });
                Object.defineProperty(RTCEncodedVideoFrame, '__fromWire', { value: (type, data, meta) => new RTCEncodedVideoFrame(efTok, { type, data, meta }) });
                class RTCEncodedAudioFrame {
                  constructor(orig, opts = {}) {
                    if (orig === efTok) {
-                     efMap.set(this, { kind: 'audio', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     efMap.set(this, { kind: 'audio', data: opts.data || new ArrayBuffer(0), meta: cloneMeta(opts.meta || {}), written: false });
                      return;
                    }
                    const fi = efMap.get(orig);
                    if (!fi || fi.kind !== 'audio') throw new TypeError(\"Failed to construct 'RTCEncodedAudioFrame': parameter 1 is not of type 'RTCEncodedAudioFrame'.\");
-                   if (opts && opts.metadata && opts.metadata.synchronizationSource !== undefined && opts.metadata.synchronizationSource !== fi.meta.synchronizationSource) {
-                     throw new DOMException(\"Failed to construct 'RTCEncodedAudioFrame': Invalid modification of metadata.\", 'InvalidModificationError');
+                   if (fi.data.detached) throw new DOMException(\"Failed to construct 'RTCEncodedAudioFrame': Frame data is detached.\", 'DataCloneError');
+                   const meta = cloneMeta(fi.meta);
+                   if (opts && opts.metadata) {
+                     for (const k of Object.keys(opts.metadata)) {
+                       const val = opts.metadata[k];
+                       if (val !== undefined) meta[k] = Array.isArray(val) ? val.slice() : val;
+                     }
                    }
-                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
-                   efMap.set(this, { kind: 'audio', data: fi.data.slice(0), meta, written: false });
+                   efMap.set(this, { kind: 'audio', data: abSlice.call(fi.data, 0), meta, written: false });
                  }
                  get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
                  get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
-                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
-                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (objTag.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeError('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return cloneMeta(fi.meta); }
                }
                Object.defineProperty(RTCEncodedAudioFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedAudioFrame', configurable: true });
                Object.defineProperty(RTCEncodedAudioFrame, '__fromWire', { value: (data, meta) => new RTCEncodedAudioFrame(efTok, { data, meta }) });
@@ -2852,6 +3052,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                    this._options = options;
                    this._role = null;
                    this._kind = null;
+                   this._wasVideoSender = false;
                    this._wasVideoReceiver = false;
                    this._readCtrl = null;
                    this._kfWaiters = [];
@@ -2873,10 +3074,13 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                        }
                        this._lastWrittenSeq = seq;
                        fi.written = true;
+                       if (fi.data.detached) {
+                         return Promise.resolve();
+                       }
+                       const transferred = abTransfer.call(fi.data);
                        const outFrame = fi.kind === 'video'
-                         ? new RTCEncodedVideoFrame(efTok, { type: fi.type, data: fi.data.slice(0), meta: Object.assign({}, fi.meta) })
-                         : new RTCEncodedAudioFrame(efTok, { data: fi.data.slice(0), meta: Object.assign({}, fi.meta) });
-                       fi.data = new ArrayBuffer(0);
+                         ? new RTCEncodedVideoFrame(efTok, { type: fi.type, data: transferred, meta: cloneMeta(fi.meta) })
+                         : new RTCEncodedAudioFrame(efTok, { data: transferred, meta: cloneMeta(fi.meta) });
                        this._port.postMessage({ __kind: 'frame', frame: outFrame });
                        return Promise.resolve();
                      },
@@ -2887,12 +3091,16 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                      if (m.__ctl === 'attach') {
                        this._role = m.role;
                        this._kind = m.kind;
+                       if (m.role === 'sender' && m.kind === 'video') this._wasVideoSender = true;
                        if (m.role === 'receiver' && m.kind === 'video') this._wasVideoReceiver = true;
                      } else if (m.__ctl === 'detach') {
                        this._role = null;
                      } else if (m.__ctl === 'keyframe-ack') {
                        const w = this._kfWaiters.shift();
-                       if (w) w(m.timestamp);
+                       if (w) w.resolve(m.timestamp);
+                     } else if (m.__ctl === 'keyframe-err') {
+                       const w = this._kfWaiters.shift();
+                       if (w) w.reject(new DOMException(m.message || 'NotFoundError', m.name || 'NotFoundError'));
                      } else if (m.__kind === 'frame' && m.frame && this._readCtrl) {
                        const fi = efMap.get(m.frame);
                        if (fi && fi.meta && typeof m.timeOrigin === 'number') {
@@ -2916,12 +3124,22 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                  get writable() { return this._writable; }
                  get options() { return this._options; }
                  generateKeyFrame(rid) {
+                   let ridStr = null;
+                   if (rid !== undefined) {
+                     ridStr = String(rid);
+                     if (!/^[A-Za-z0-9]{1,255}$/.test(ridStr)) {
+                       return Promise.reject(new DOMException('Invalid rid.', 'NotAllowedError'));
+                     }
+                   }
+                   if (this._wasVideoSender && this._role === null) {
+                     return new Promise(() => {});
+                   }
                    if (this._role !== 'sender' || this._kind !== 'video') {
                      return Promise.reject(new DOMException('generateKeyFrame is only valid on a video sender.', 'InvalidStateError'));
                    }
-                   return new Promise((resolve) => {
-                     this._kfWaiters.push(resolve);
-                     this._port.postMessage({ __ctl: 'keyframe', rid: rid === undefined ? null : String(rid) });
+                   return new Promise((resolve, reject) => {
+                     this._kfWaiters.push({ resolve, reject });
+                     this._port.postMessage({ __ctl: 'keyframe', rid: ridStr });
                    });
                  }
                  sendKeyFrameRequest() {
@@ -2959,6 +3177,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             Some("pyro://internal/worker-scope.js"),
             1,
         )?;
+        crate::sframe::install_worker(s)?;
     }
     // `origin` is WorkerGlobalScope's (not [Global]), so it is inherited, not
     // the global's own: assignment shadows it ([Replaceable]) and deleting

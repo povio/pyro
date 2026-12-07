@@ -189,12 +189,25 @@
                         // A stream: its new stream, over new ports that the
                         // original is piped into once the whole value cloned.
                         const stream = host(entry, 5);
-                        if (stream === undefined) fail('Value is not transferable');
-                        call(mapSet, memory, [entry, stream[0]]);
-                        if (!piped) piped = [];
-                        put(piped, piped.length, entry);
-                        put(piped, piped.length, stream);
-                        continue;
+                        if (stream !== undefined) {
+                            call(mapSet, memory, [entry, stream[0]]);
+                            if (!piped) piped = [];
+                            put(piped, piped.length, entry);
+                            put(piped, piped.length, stream);
+                            continue;
+                        }
+                        const dcCheck = later(() => host(entry, 26));
+                        if (dcCheck === null) continue;
+                        if (dcCheck === 'DC') {
+                            const prep = later(() => host(entry, 27));
+                            if (prep === null) continue;
+                            if (prep !== undefined) {
+                                const newDc = host([prep[0], prep[1]], 28);
+                                call(mapSet, memory, [entry, newDc]);
+                                continue;
+                            }
+                        }
+                        fail('Value is not transferable');
                     }
                     call(mapSet, memory, [entry, port]);
                     put(moved, moved.length, entry);
@@ -375,7 +388,14 @@
                         ? source.constructor
                         : globalThis[expectedName];
                     if (typeof Ctor !== 'function') fail('Object type is not supported');
-                    return remember(source, new Ctor(source));
+                    const d = source.data;
+                    try { call(abLength, d); new U8(d); } catch (_) { fail('Encoded frame data is detached'); }
+                    const copiedData = copy(d, depth + 1);
+                    const copiedMeta = copy(source.getMetadata(), depth + 1);
+                    const out = typeof Ctor.__fromWire === 'function'
+                        ? (expectedName === 'RTCEncodedVideoFrame' ? Ctor.__fromWire(source.type, copiedData, copiedMeta) : Ctor.__fromWire(copiedData, copiedMeta))
+                        : new Ctor(source);
+                    return remember(source, out);
                 }
                 if (kind === '[object ImageData]') {
                     // Serializable: width, height, color space and a copy of the pixels, read
@@ -401,6 +421,14 @@
                     bytes += data.length;
                     if (bytes > 64 * 1024 * 1024) fail('Clone buffer limit exceeded', true);
                     return remember(source, new IDC(copy(data, depth + 1), width, height, {colorSpace, pixelFormat}));
+                }
+                if (kind === '[object RTCCertificate]') {
+                    if (forStorage) fail('Object cannot be serialized for storage');
+                    const parts = host(source, 29);
+                    if (!parts) fail('Object type is not supported');
+                    const out = host(parts, 30);
+                    if (!out) fail('Object type is not supported');
+                    return remember(source, out);
                 }
                 const name = call(stringSlice, kind, [8, -1]);
                 if (descriptor(boxed, name)) return remember(source, O(call(boxed[name], source)));

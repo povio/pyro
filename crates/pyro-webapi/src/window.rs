@@ -398,6 +398,7 @@ where
     crate::presentation::define_globals(def);
     crate::usb::define_globals(def);
     crate::bluetooth::define_globals(def);
+    crate::sframe::define_globals(def);
     crate::media_capabilities::define_globals(def);
     crate::network_information::define_globals(def);
     crate::paint_worklet::define_globals(def);

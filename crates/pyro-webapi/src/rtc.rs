@@ -10,7 +10,7 @@ use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::SecretKey;
-use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope};
+use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
 use sha2::{Digest, Sha256};
 
 use crate::lazy_module::{lazy_globals, LazyModule};
@@ -173,7 +173,44 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("postRtcTransform", post_rtc_transform.value())?;
+    let sframe_bridge = s.function("sframeBridge", |s, _, a| {
+        crate::sframe::transform_bridge(s, a.get(0), &a.get(1).to_string()?)
+    })?;
+    native.set_atom("sframeBridge", sframe_bridge.value())?;
+    let origin = s.function("origin", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.string(&page.origin_key()))
+    })?;
+    native.set_atom("origin", origin.value())?;
     Ok(native)
+}
+
+/// Calls a helper on the active realm's RTC module (Window) or worker `__pyroDcBridge` (Worker).
+/// Returns `Ok(None)` for read-only checks if the module/bridge is not loaded yet when `require_loaded` is false.
+pub(crate) fn rtc_bridge_call<'s>(
+    s: &Scope<'s>,
+    name: &'static str,
+    args: &[Value<'s>],
+    require_loaded: bool,
+) -> JsResult<Option<Value<'s>>> {
+    if let Some(bridge) = s.global().get_atom("__pyroDcBridge")?.as_object() {
+        let func = bridge.get_atom(name)?;
+        if let Some(func) = func.as_object() {
+            return func.call(Some(bridge), args).map(Some);
+        }
+        return Ok(None);
+    }
+    let page = crate::target::page_of(s)?;
+    if require_loaded {
+        return MODULE.helper(s, &page, name, args).map(Some);
+    }
+    let Some(module) = MODULE.existing(s, &page)? else {
+        return Ok(None);
+    };
+    let Some(func) = module.get_atom(name)?.as_object() else {
+        return Ok(None);
+    };
+    func.call(None, args).map(Some)
 }
 
 #[cfg(test)]

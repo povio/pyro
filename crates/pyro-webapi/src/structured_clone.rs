@@ -140,6 +140,28 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // the receiver's relevant realm, so that realm's clone makes the copy (`[copy]`, or undefined
                 // when `value` is not the global of another realm of this VM).
                 25 => clone_in_receiver_realm(s, value, args.get(2), args.get(3)),
+                // RTCDataChannel transfer & RTCCertificate serialization across Window realms.
+                26 => {
+                    let res = crate::rtc::rtc_bridge_call(s, "canTransferDataChannel", &[value], false)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                27 => {
+                    let res = crate::rtc::rtc_bridge_call(s, "prepareDataChannelTransfer", &[value], false)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                28 => {
+                    let parts = value.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed RTCDataChannel"))?;
+                    let res = crate::rtc::rtc_bridge_call(s, "completeDataChannelTransfer", &[parts.get_index(0)?, parts.get_index(1)?], true)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                29 => {
+                    let res = crate::rtc::rtc_bridge_call(s, "certParts", &[value], false)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                30 => {
+                    let res = crate::rtc::rtc_bridge_call(s, "certFromParts", &[value], true)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
@@ -908,6 +930,30 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "imageDataOf", &[
                 args.get(2), tree.get_index(1)?, tree.get_index(2)?, tree.get_index(3)?,
             ])
+        }
+        26 => {
+            let res = crate::rtc::rtc_bridge_call(s, "canTransferDataChannel", &[value], false)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        27 => {
+            let res = crate::rtc::rtc_bridge_call(s, "prepareDataChannelTransfer", &[value], false)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        28 => {
+            let parts = value.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed RTCDataChannel"))?;
+            let res = crate::rtc::rtc_bridge_call(s, "completeDataChannelTransfer", &[parts.get_index(0)?, parts.get_index(1)?], true)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        29 => {
+            let res = crate::rtc::rtc_bridge_call(s, "certParts", &[value], false)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        30 => {
+            if s.global().get_atom("RTCCertificate")?.is_undefined() {
+                return Err(JsError::dom("DataCloneError", "RTCCertificate is not exposed in workers."));
+            }
+            let res = crate::rtc::rtc_bridge_call(s, "certFromParts", &[value], true)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
         }
         _ => {
             let parts = value.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed message"))?;
