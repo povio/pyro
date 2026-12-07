@@ -42,10 +42,11 @@ pub(crate) enum Expr {
     Filter(Box<Expr>, Vec<Expr>),
     Literal(String),
     Number(f64),
-    /// Variable reference. The DOM API cannot bind variables; upstream
-    /// evaluates them to the empty string and so do we.
-    Var,
+    /// Variable reference.
+    Var(String),
     Call(Func, Vec<Expr>),
+    /// Extension / XSLT function call (only parsed when `xslt` mode is enabled).
+    ExtCall(String, Vec<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -223,11 +224,20 @@ struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     depth: u32,
+    xslt: bool,
 }
 
 pub(crate) fn parse(src: &str) -> Result<Expr, XPathError> {
+    parse_with(src, false)
+}
+
+pub(crate) fn parse_xslt(src: &str) -> Result<Expr, XPathError> {
+    parse_with(src, true)
+}
+
+fn parse_with(src: &str, xslt: bool) -> Result<Expr, XPathError> {
     let toks = tokenize(src)?;
-    let mut p = Parser { src, toks, pos: 0, depth: 0 };
+    let mut p = Parser { src, toks, pos: 0, depth: 0, xslt };
     let e = p.expr()?;
     if p.peek() != &Tok::Eof {
         return Err(p.err());
@@ -458,7 +468,7 @@ impl Parser<'_> {
         match self.bump() {
             Tok::Literal(s) => Ok(Expr::Literal(s)),
             Tok::Number(n) => Ok(Expr::Number(n)),
-            Tok::Var(_) => Ok(Expr::Var),
+            Tok::Var(name) => Ok(Expr::Var(name)),
             Tok::LParen => {
                 let e = self.expr()?;
                 self.expect(&Tok::RParen)?;
@@ -474,11 +484,16 @@ impl Parser<'_> {
                     }
                 }
                 self.expect(&Tok::RParen)?;
-                let (f, min, max) = Func::lookup(&name).ok_or_else(|| self.err())?;
-                if args.len() < min || args.len() > max {
-                    return Err(self.err());
+                if let Some((f, min, max)) = Func::lookup(&name) {
+                    if args.len() < min || args.len() > max {
+                        return Err(self.err());
+                    }
+                    Ok(Expr::Call(f, args))
+                } else if self.xslt {
+                    Ok(Expr::ExtCall(name, args))
+                } else {
+                    Err(self.err())
                 }
-                Ok(Expr::Call(f, args))
             }
             _ => Err(self.err()),
         }
@@ -616,7 +631,7 @@ fn returns_number(e: &Expr) -> bool {
 fn uses_context_position(e: &Expr) -> bool {
     match e {
         Expr::Call(Func::Position | Func::Last, _) => true,
-        Expr::Call(_, args) | Expr::Or(args) | Expr::And(args) | Expr::Union(args) => {
+        Expr::Call(_, args) | Expr::ExtCall(_, args) | Expr::Or(args) | Expr::And(args) | Expr::Union(args) => {
             args.iter().any(uses_context_position)
         }
         Expr::Cmp(a, rest) => uses_context_position(a) || rest.iter().any(|(_, e)| uses_context_position(e)),
@@ -624,7 +639,7 @@ fn uses_context_position(e: &Expr) -> bool {
         Expr::Neg(a, _) => uses_context_position(a),
         // Step and filter predicates have their own context.
         Expr::Path(PathStart::Expr(a), _) | Expr::Filter(a, _) => uses_context_position(a),
-        Expr::Path(..) | Expr::Literal(_) | Expr::Number(_) | Expr::Var => false,
+        Expr::Path(..) | Expr::Literal(_) | Expr::Number(_) | Expr::Var(_) => false,
     }
 }
 
@@ -632,7 +647,7 @@ fn uses_context_position(e: &Expr) -> bool {
 pub(crate) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match e {
-        Expr::Or(v) | Expr::And(v) | Expr::Union(v) | Expr::Call(_, v) => {
+        Expr::Or(v) | Expr::And(v) | Expr::Union(v) | Expr::Call(_, v) | Expr::ExtCall(_, v) => {
             for a in v {
                 visit(a, f);
             }
@@ -664,7 +679,7 @@ pub(crate) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 visit(p, f);
             }
         }
-        Expr::Literal(_) | Expr::Number(_) | Expr::Var => {}
+        Expr::Literal(_) | Expr::Number(_) | Expr::Var(_) => {}
     }
 }
 
@@ -706,12 +721,12 @@ pub(crate) fn visit_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
                 visit_mut(p, f);
             }
         }
-        Expr::Call(_, args) => {
+        Expr::Call(_, args) | Expr::ExtCall(_, args) => {
             for a in args {
                 visit_mut(a, f);
             }
         }
-        Expr::Literal(_) | Expr::Number(_) | Expr::Var => {}
+        Expr::Literal(_) | Expr::Number(_) | Expr::Var(_) => {}
     }
 }
 
@@ -738,7 +753,7 @@ mod tests {
     fn height(e: &Expr) -> usize {
         let mut children = Vec::new();
         match e {
-            Expr::Or(v) | Expr::And(v) | Expr::Union(v) | Expr::Call(_, v) => children.extend(v),
+            Expr::Or(v) | Expr::And(v) | Expr::Union(v) | Expr::Call(_, v) | Expr::ExtCall(_, v) => children.extend(v),
             Expr::Cmp(a, r) => {
                 children.push(&**a);
                 children.extend(r.iter().map(|(_, e)| e));
@@ -758,7 +773,7 @@ mod tests {
                 children.push(&**a);
                 children.extend(p);
             }
-            Expr::Literal(_) | Expr::Number(_) | Expr::Var => {}
+            Expr::Literal(_) | Expr::Number(_) | Expr::Var(_) => {}
         }
         1 + children.into_iter().map(height).max().unwrap_or(0)
     }

@@ -149,6 +149,9 @@ fn fire_toggle(
     };
     let Some(key) = key else { return true };
     let ev = EventCore::trusted(page, EventInterface::ToggleEvent, ty, false, cancelable);
+    if source.is_some() {
+        ev.state.borrow_mut().composed = true;
+    }
     {
         let mut f = ev.fields.borrow_mut();
         f.old_state = state_name(old).into();

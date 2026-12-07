@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::parser::{ArithOp, Axis, CmpOp, Expr, Func, NodeTest, PathStart, Step};
 use super::tokenizer::is_xml_space;
-use super::{XPathError, XPathNode, XPathValue};
+use super::{XPathError, XPathNode, XPathValue, XsltEnv};
 use crate::dom::Dom;
 use crate::node::{DocumentKind, NodeKind, NIL};
 
@@ -56,6 +56,7 @@ const PAIRWISE_SORT_MAX: usize = 32;
 struct Eval<'d> {
     dom: &'d Dom,
     source: &'d str,
+    xslt: Option<&'d dyn XsltEnv>,
     /// slot -> (tree root, pre-order index), filled per tree on demand.
     order: RefCell<FxHashMap<u32, (u32, u32)>>,
     indexed_roots: RefCell<FxHashSet<u32>>,
@@ -82,15 +83,54 @@ fn to_public(dom: &Dom, n: XN) -> XPathNode {
     }
 }
 
-pub(crate) fn evaluate(dom: &Dom, expr: &Expr, source: &str, context: XPathNode) -> Result<XPathValue, XPathError> {
-    let node = to_internal(dom, context)?;
-    let ev = Eval { dom, source, order: Default::default(), indexed_roots: Default::default() };
-    Ok(match ev.eval(expr, Ctx { node, pos: 1, size: 1 })? {
+fn val_to_public(dom: &Dom, v: Val) -> XPathValue {
+    match v {
         Val::Nodes(v) => XPathValue::NodeSet(v.into_iter().map(|n| to_public(dom, n)).collect()),
         Val::Num(n) => XPathValue::Number(n),
         Val::Str(s) => XPathValue::String(s),
         Val::Bool(b) => XPathValue::Boolean(b),
+    }
+}
+
+fn val_from_public(dom: &Dom, v: XPathValue) -> Result<Val, XPathError> {
+    Ok(match v {
+        XPathValue::NodeSet(v) => Val::Nodes(v.into_iter().filter_map(|n| to_internal(dom, n).ok()).collect()),
+        XPathValue::Number(n) => Val::Num(n),
+        XPathValue::String(s) => Val::Str(s),
+        XPathValue::Boolean(b) => Val::Bool(b),
     })
+}
+
+pub(crate) fn evaluate(dom: &Dom, expr: &Expr, source: &str, context: XPathNode) -> Result<XPathValue, XPathError> {
+    let node = to_internal(dom, context)?;
+    let ev = Eval { dom, source, xslt: None, order: Default::default(), indexed_roots: Default::default() };
+    Ok(val_to_public(dom, ev.eval(expr, Ctx { node, pos: 1, size: 1 })?))
+}
+
+pub(crate) fn evaluate_xslt(
+    dom: &Dom,
+    expr: &Expr,
+    source: &str,
+    context: XPathNode,
+    pos: usize,
+    size: usize,
+    env: &dyn XsltEnv,
+) -> Result<XPathValue, XPathError> {
+    let node = to_internal(dom, context)?;
+    let ev = Eval { dom, source, xslt: Some(env), order: Default::default(), indexed_roots: Default::default() };
+    Ok(val_to_public(dom, ev.eval(expr, Ctx { node, pos, size })?))
+}
+
+pub(crate) fn matches_pattern(
+    dom: &Dom,
+    expr: &Expr,
+    source: &str,
+    candidate: XPathNode,
+    env: Option<&dyn XsltEnv>,
+) -> Result<bool, XPathError> {
+    let node = to_internal(dom, candidate)?;
+    let ev = Eval { dom, source, xslt: env, order: Default::default(), indexed_roots: Default::default() };
+    ev.matches_pattern_expr(expr, node)
 }
 
 /// XPath §5 string-value.
@@ -173,7 +213,14 @@ impl<'d> Eval<'d> {
         Ok(match e {
             Expr::Number(n) => Val::Num(*n),
             Expr::Literal(s) => Val::Str(s.clone()),
-            Expr::Var => Val::Str(String::new()),
+            Expr::Var(name) => {
+                if let Some(env) = self.xslt {
+                    if let Some(val) = env.variable(name) {
+                        return val_from_public(self.dom, val);
+                    }
+                }
+                Val::Str(String::new())
+            }
             Expr::Neg(a, odd) => {
                 let n = self.number(self.eval(a, ctx)?);
                 Val::Num(if *odd { -n } else { n })
@@ -248,7 +295,136 @@ impl<'d> Eval<'d> {
                 Val::Nodes(nodes)
             }
             Expr::Call(f, args) => self.call(*f, args, ctx)?,
+            Expr::ExtCall(name, args) => self.ext_call(name, args, ctx)?,
         })
+    }
+
+    fn ext_call(&self, name: &str, args: &[Expr], ctx: Ctx) -> Result<Val, XPathError> {
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(val_to_public(self.dom, self.eval(a, ctx)?));
+        }
+        if let Some(env) = self.xslt {
+            if let Some(res) = env.call_function(name, vals)? {
+                return val_from_public(self.dom, res);
+            }
+        }
+        Err(XPathError::Syntax(format!("Unknown XPath function '{name}' in '{}'", self.source)))
+    }
+
+    fn matches_pattern_expr(&self, expr: &Expr, cand: XN) -> Result<bool, XPathError> {
+        match expr {
+            Expr::Union(alts) => {
+                for a in alts {
+                    if self.matches_pattern_expr(a, cand)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Path(start, steps) => {
+                if steps.is_empty() {
+                    return Ok(matches!(start, PathStart::Root) && cand == XN::N(self.dom.root_idx(cand.owner())));
+                }
+                self.matches_steps(start, steps, cand)
+            }
+            _ => {
+                let root = XN::N(self.dom.root_idx(cand.owner()));
+                if let Val::Nodes(nodes) = self.eval(expr, Ctx { node: root, pos: 1, size: 1 })? {
+                    Ok(nodes.contains(&cand))
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    fn matches_steps(&self, start: &PathStart, steps: &[Step], cand: XN) -> Result<bool, XPathError> {
+        let Some((last, rest)) = steps.split_last() else {
+            return Ok(match start {
+                PathStart::Context => true,
+                PathStart::Root => cand == XN::N(self.dom.root_idx(cand.owner())),
+                PathStart::Expr(_) => false,
+            });
+        };
+        let step_match = match last.axis {
+            Axis::Attribute => matches!(cand, XN::A(..)) && self.attr_matches(cand, &last.test),
+            // Document/Fragment roots are not matched by child/descendant patterns.
+            Axis::Child | Axis::Descendant | Axis::DescendantOrSelf | Axis::SelfOnly => {
+                matches!(cand, XN::N(i) if self.dom.n(i).parent != NIL && self.matches(cand.owner(), &last.test))
+            }
+            _ => return Ok(false),
+        };
+        if !step_match {
+            return Ok(false);
+        }
+        let parent = match cand {
+            XN::A(e, _) => XN::N(e),
+            XN::N(i) => {
+                let p = self.dom.n(i).parent;
+                if p == NIL {
+                    return Ok(false);
+                }
+                XN::N(p)
+            }
+        };
+        if !last.preds.is_empty() {
+            let mut siblings = Vec::new();
+            match last.axis {
+                Axis::Attribute => {
+                    if let Some(el) = self.dom.n(parent.owner()).element() {
+                        for k in 0..el.attrs.len() {
+                            let a = XN::A(parent.owner(), k as u32);
+                            if self.attr_matches(a, &last.test) {
+                                siblings.push(a);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let mut c = self.dom.n(parent.owner()).first_child;
+                    while c != NIL {
+                        if self.matches(c, &last.test) {
+                            siblings.push(XN::N(c));
+                        }
+                        c = self.dom.n(c).next;
+                    }
+                }
+            }
+            for p in &last.preds {
+                siblings = self.filter(siblings, p)?;
+            }
+            if !siblings.contains(&cand) {
+                return Ok(false);
+            }
+        }
+        if rest.is_empty() {
+            return Ok(match start {
+                PathStart::Context => true,
+                PathStart::Root => {
+                    if matches!(last.axis, Axis::Descendant | Axis::DescendantOrSelf) {
+                        true
+                    } else {
+                        parent == XN::N(self.dom.root_idx(cand.owner()))
+                    }
+                }
+                PathStart::Expr(_) => false,
+            });
+        }
+        if matches!(last.axis, Axis::Descendant | Axis::DescendantOrSelf) {
+            let mut cur = parent;
+            loop {
+                if self.matches_steps(start, rest, cur)? {
+                    return Ok(true);
+                }
+                let p = self.dom.n(cur.owner()).parent;
+                if p == NIL {
+                    return Ok(false);
+                }
+                cur = XN::N(p);
+            }
+        }
+        self.matches_steps(start, rest, parent)
     }
 
     fn nodes(&self, v: Val, what: &str) -> Result<Vec<XN>, XPathError> {

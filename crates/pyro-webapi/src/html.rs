@@ -3037,6 +3037,7 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_bool!(def, "readOnly", "readonly");
     reflect_bool!(def, "required", "required");
     reflect_bool!(def, "multiple", "multiple");
+    reflect_bool!(def, "switch", "switch");
     reflect_bool!(def, "formNoValidate", "formnovalidate");
     reflect_bool!(def, "alpha", "alpha");
     reflect_enum!(def, "colorSpace", "colorspace", COLOR_SPACE);
