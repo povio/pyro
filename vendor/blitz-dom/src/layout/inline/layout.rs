@@ -587,7 +587,7 @@ fn clamped_cut_end(
         let mut end = None;
         for item in line.items() {
             if let parley::PositionedLayoutItem::GlyphRun(run) = item {
-                for cluster in run.run().visual_clusters() {
+                for cluster in run.visual_clusters() {
                     if !cluster.is_space_or_nbsp() && !cluster.is_hard_line_break() && cluster.advance() > 0.0 {
                         let r_end = cluster.text_range().end;
                         end = Some(end.map_or(r_end, |e: usize| e.max(r_end)));
@@ -615,7 +615,7 @@ fn clamped_cut_end(
     for item in line.items() {
         if let parley::PositionedLayoutItem::GlyphRun(run) = item {
             let mut x = run.offset();
-            for cluster in run.run().visual_clusters() {
+            for cluster in run.visual_clusters() {
                 let adv = cluster.advance();
                 let ws = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || adv <= 0.0;
                 atoms.push((

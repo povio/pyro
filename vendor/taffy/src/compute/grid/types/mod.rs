@@ -2,7 +2,7 @@
 mod cell_occupancy;
 mod coordinates;
 mod grid_item;
-pub(super) use grid_item::{keyword_min_width, keyword_size};
+pub(super) use grid_item::apply_keyword_min_max_sizes;
 mod grid_track;
 mod grid_track_counts;
 mod named;

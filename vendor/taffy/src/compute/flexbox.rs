@@ -1317,17 +1317,6 @@ fn generate_anonymous_flex_items(
                 .max_size()
                 .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
                 .maybe_add(box_sizing_adjustment);
-            if let Some(ratio) = natural_ratio {
-                let padding_border = (padding + border).sum_axes();
-                let main = size.main(constants.dir);
-                if let (None, Some(cross)) = (main, size.cross(constants.dir)) {
-                    // The cross size as its minimum and maximum clamp it
-                    let cross = cross.maybe_clamp(min_size.cross(constants.dir), max_size.cross(constants.dir));
-                    let content_cross = (cross - padding_border.cross(constants.dir)).max(0.0);
-                    let content_main = if constants.dir.is_row() { content_cross * ratio } else { content_cross / ratio };
-                    size.set_main(constants.dir, Some(content_main + padding_border.main(constants.dir)));
-                }
-            }
             FlexItem {
                 node: child,
                 order: index as u32,
@@ -1513,18 +1502,25 @@ fn determine_flex_base_size(
                 }
             }
         }
+        if let Some(ratio) = child.natural_ratio {
+            let padding_border = (child.padding + child.border).sum_axes();
+            let main = child.size.main(dir);
+            if let (None, Some(cross)) = (main, child.size.cross(dir)) {
+                // Clamp the cross size after resolving sizing keywords in min/max cross sizes.
+                let cross = cross.maybe_clamp(child.min_size.cross(dir), child.max_size.cross(dir));
+                let content_cross = (cross - padding_border.cross(dir)).max(0.0);
+                let content_main = if dir.is_row() { content_cross * ratio } else { content_cross / ratio };
+                child.size.set_main(dir, Some(content_main + padding_border.main(dir)));
+            }
+        }
         if cross_keyword_resolved
+            && child.natural_ratio.is_none()
             && (child.size_style.main(dir).is_auto()
                 || (child.size_style.main(dir).is_sizing_keyword() && !child.size_style.main(dir).is_stretch()))
         {
             if let Some(cross) = child.size.cross(dir) {
                 let clamped = cross.maybe_clamp(child.min_size.cross(dir), child.max_size.cross(dir));
-                if let Some(ratio) = child.natural_ratio {
-                    let padding_border = (child.padding + child.border).sum_axes();
-                    let content_cross = (clamped - padding_border.cross(dir)).max(0.0);
-                    let content_main = if dir.is_row() { content_cross * ratio } else { content_cross / ratio };
-                    child.size.set_main(dir, Some(content_main + padding_border.main(dir)));
-                } else if let Some(ratio) = child.aspect_ratio {
+                if let Some(ratio) = child.aspect_ratio {
                     let inner_cross = (clamped - child.ratio_inset.cross(dir)).max(0.0);
                     let inner_main = if dir.is_row() { inner_cross * ratio } else { inner_cross / ratio };
                     child.size.set_main(dir, Some(inner_main + child.ratio_inset.main(dir)));

@@ -123,21 +123,6 @@ pub(super) fn align_and_position_item(
 ) -> PositionedItem {
     let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
 
-    // pyro: a `min-content`/`max-content` minimum or maximum size (`keyword_size`)
-    let (keyword_min_width, keyword_min_height, keyword_max_width, keyword_max_height) = {
-        let style = tree.get_grid_child_style(node);
-        let min_kw = style.grid_min_size_keyword();
-        let max_kw = style.grid_max_size_keyword();
-        drop(style);
-        let parent = containing_block_size.map(Some);
-        (
-            if subgrid.width { None } else { super::types::keyword_min_width(tree, node, min_kw.width, parent) },
-            if subgrid.height { None } else { super::types::keyword_size(tree, node, min_kw.height, AbsoluteAxis::Vertical, parent) },
-            if subgrid.width { None } else { super::types::keyword_size(tree, node, max_kw.width, AbsoluteAxis::Horizontal, parent) },
-            if subgrid.height { None } else { super::types::keyword_size(tree, node, max_kw.height, AbsoluteAxis::Vertical, parent) },
-        )
-    };
-
     let style = tree.get_grid_child_style(node);
 
     let overflow = style.overflow();
@@ -237,22 +222,10 @@ pub(super) fn align_and_position_item(
     if width_unfloored {
         min_size.width = None;
     }
-    if let Some(width) = keyword_min_width {
-        min_size.width = min_size.width.maybe_max(Some(width)).or(Some(width));
-    }
-    if let Some(height) = keyword_min_height {
-        min_size.height = min_size.height.maybe_max(Some(height)).or(Some(height));
-    }
     let mut max_size = max_size_style
         .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
         .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
-    if let Some(width) = keyword_max_width {
-        max_size.width = max_size.width.maybe_min(Some(width)).or(Some(width));
-    }
-    if let Some(height) = keyword_max_height {
-        max_size.height = max_size.height.maybe_min(Some(height)).or(Some(height));
-    }
 
     // Resolve `normal` alignment (the default if alignment is set on neither the parent or the node itself)
     // Note: if the child has a preferred aspect ratio but neither width or height are set, then the width is stretched
@@ -311,6 +284,17 @@ pub(super) fn align_and_position_item(
     }
 
     drop(style);
+
+    super::types::apply_keyword_min_max_sizes(
+        tree,
+        node,
+        min_keyword,
+        max_keyword,
+        inherent_size.width,
+        containing_block_size.map(Some),
+        &mut min_size,
+        &mut max_size,
+    );
 
     let grid_area_minus_item_margins_size = Size {
         width: grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right).max(0.0),

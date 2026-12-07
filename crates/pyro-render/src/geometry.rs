@@ -2028,20 +2028,21 @@ impl Geometry {
                     let mut rect = None;
                     for item in line.items() {
                         let parley::PositionedLayoutItem::GlyphRun(run) = &item else { continue };
-                        if !run.run().text_range().contains(&offset) {
-                            continue;
-                        }
                         let (start, r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
                         // (Visual order: the newline, last in the text, is first in a right-to-left run.)
                         let mut x = run.offset() as f64;
-                        for cluster in run.run().visual_clusters() {
+                        let mut matched = false;
+                        for cluster in run.visual_clusters() {
                             if cluster.text_range().contains(&offset) {
+                                matched = true;
                                 break;
                             }
                             x += cluster.advance() as f64;
                         }
-                        rect = Some((inline_item_origin(doc, root_id, start, text, t, origin), Rect::new(x, r.y0, x, r.y1)));
-                        break;
+                        if matched {
+                            rect = Some((inline_item_origin(doc, root_id, start, text, t, origin), Rect::new(x, r.y0, x, r.y1)));
+                            break;
+                        }
                     }
                     let (origin, r) = rect.unwrap_or_else(|| {
                         // (A line with no glyph run: its content's end from the line's metrics.)
@@ -2576,7 +2577,7 @@ impl Geometry {
                             edges,
                         });
                     };
-                    for cluster in run.run().visual_clusters() {
+                    for cluster in run.visual_clusters() {
                         let advance = cluster.advance() as f64;
                         let range = cluster.text_range();
                         let at = owner(range.start);

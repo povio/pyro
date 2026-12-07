@@ -137,7 +137,15 @@ pub fn match_font(
             // are checked in descending order until a match is found.
             else if let Some(found) = oblique_fonts
                 .clone()
-                .filter(|(_, a)| *a <= 0.)
+                .filter(|(_, a)| *a == 0.)
+                .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
+            {
+                use_style = found.0;
+            } else if set.iter().any(|f| f.style == FontStyle::Normal) {
+                use_style = FontStyle::Normal;
+            } else if let Some(found) = oblique_fonts
+                .clone()
+                .filter(|(_, a)| *a < 0.)
                 .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
             {
                 use_style = found.0;
@@ -147,90 +155,41 @@ pub fn match_font(
         }
         // If the value of font-style is oblique...
         else if let Some(angle) = oblique_angle(style) {
-            // and the requested angle is greater than or equal to 14deg
-            if angle >= OBLIQUE_THRESHOLD {
-                // oblique values greater than or equal to angle are checked in
-                // ascending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a >= angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by positive oblique values below angle in descending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a > 0. && *a < angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
+            let cmp_angle = |x: &(FontStyle, f32), y: &(FontStyle, f32)| x.1.partial_cmp(&y.1).unwrap_or(Less);
+            if angle >= 0. {
+                let matched = if angle >= OBLIQUE_THRESHOLD {
+                    // oblique values greater than or equal to angle in ascending order,
+                    // followed by positive oblique values below angle in descending order
+                    oblique_fonts.clone().filter(|(_, a)| *a >= angle).min_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a > 0. && *a < angle).max_by(cmp_angle)
+                    })
+                } else {
+                    // positive oblique values below angle in descending order,
+                    // followed by oblique values greater than or equal to angle in ascending order
+                    oblique_fonts.clone().filter(|(_, a)| *a > 0. && *a < angle).max_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a >= angle).min_by(cmp_angle)
+                    })
+                };
+                if let Some(found) = matched {
                     use_style = found.0;
                 } else {
                     use_style = select_oblique_fallback(&set, synthesize_style, oblique_fonts, true);
                 }
-            }
-            // if the requested angle is greater than or equal to 0deg
-            // and less than 14deg
-            else if angle >= 0. {
-                // positive oblique values below angle in descending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a > 0. && *a < angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by oblique values greater than or equal to angle in
-                // ascending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a >= angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
+            } else {
+                let matched = if angle > -OBLIQUE_THRESHOLD {
+                    // negative oblique values above angle in ascending order,
+                    // followed by oblique values less than or equal to angle in descending order
+                    oblique_fonts.clone().filter(|(_, a)| *a < 0. && *a > angle).min_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a <= angle).max_by(cmp_angle)
+                    })
                 } else {
-                    use_style = select_oblique_fallback(&set, synthesize_style, oblique_fonts, true);
-                }
-            }
-            // -14deg < angle < 0deg
-            else if angle > -OBLIQUE_THRESHOLD {
-                // negative oblique values above angle in ascending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a < 0. && *a > angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by oblique values less than or equal to angle in
-                // descending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a <= angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                } else {
-                    use_style = select_oblique_fallback(&set, synthesize_style, oblique_fonts, false);
-                }
-            }
-            // angle < -14 deg
-            else {
-                // oblique values less than or equal to angle are checked in
-                // descending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a <= angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by negative oblique values above angle in ascending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a < 0. && *a > angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
+                    // oblique values less than or equal to angle in descending order,
+                    // followed by negative oblique values above angle in ascending order
+                    oblique_fonts.clone().filter(|(_, a)| *a <= angle).max_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a < 0. && *a > angle).min_by(cmp_angle)
+                    })
+                };
+                if let Some(found) = matched {
                     use_style = found.0;
                 } else {
                     use_style = select_oblique_fallback(&set, synthesize_style, oblique_fonts, false);
@@ -241,10 +200,11 @@ pub fn match_font(
         else {
             // CSS Fonts 4 § 5.2 (CSSWG #9389): `normal` matches `oblique 0deg` (oblique >= 0deg
             // ascending, then oblique < 0deg descending, then italic).
+            let cmp_angle = |x: &(FontStyle, f32), y: &(FontStyle, f32)| x.1.partial_cmp(&y.1).unwrap_or(Less);
             if let Some(found) = oblique_fonts
                 .clone()
                 .filter(|(_, a)| *a >= 0.)
-                .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
+                .min_by(cmp_angle)
             {
                 use_style = found.0;
             }
@@ -252,7 +212,7 @@ pub fn match_font(
             else if let Some(found) = oblique_fonts
                 .clone()
                 .filter(|(_, a)| *a < 0.)
-                .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
+                .max_by(cmp_angle)
             {
                 use_style = found.0;
             }

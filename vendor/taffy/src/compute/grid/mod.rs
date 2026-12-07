@@ -717,7 +717,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 track.max_track_sizing_function.definite_value(parent_size, |val, basis| tree.calc(val, basis))
             },
             baseline_params(false),
-            false,
+            None,
             None,
             None,
             None,
@@ -785,21 +785,16 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         &mut items,
         |track: &GridTrack, _, _| Some(track.measured_size()),
         baseline_params(true),
-        table_rows,
+        table_rows.then_some((
+            node,
+            Tree::distribute_table_row_group_heights as fn(&Tree, NodeId, &mut [f32], Option<f32>),
+        )),
         replay.as_ref().map(|replay| replay.affected_tracks.as_slice()),
         rows_sized.as_mut(),
         table_row_groups.as_mut(),
     );
     // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
     rows.iter_mut().for_each(GridTrack::collapse_sized);
-    if table_rows {
-        let mut sizes: Vec<f32> = rows.iter().map(|track| track.base_size).collect();
-        tree.distribute_table_row_group_heights(node, &mut sizes, inner_node_size.height);
-        for (track, size) in rows.iter_mut().zip(sizes) {
-            track.base_size = size;
-            track.growth_limit = track.growth_limit.max(size);
-        }
-    }
     if has_subgrid_items {
         subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Vertical, &rows, false, &subgrid_parent);
     }
@@ -978,7 +973,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             &mut items,
             |track: &GridTrack, _, _| Some(track.base_size),
             baseline_params(true),
-            false,
+            None,
             None,
             None,
             None,
@@ -1104,7 +1099,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 &mut items,
                 |track: &GridTrack, _, _| Some(track.measured_size()),
                 baseline_params(true),
-                false,
+                None,
                 None,
                 None,
                 None,
@@ -1148,21 +1143,16 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             &mut items,
             |track: &GridTrack, _, _| Some(track.measured_size()),
             baseline_params(true),
-            table_rows,
+            table_rows.then_some((
+                node,
+                Tree::distribute_table_row_group_heights as fn(&Tree, NodeId, &mut [f32], Option<f32>),
+            )),
             None,
             None,
             table_row_groups.as_mut(),
         );
         // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
         rows.iter_mut().for_each(GridTrack::collapse_sized);
-        if table_rows {
-            let mut sizes: Vec<f32> = rows.iter().map(|track| track.base_size).collect();
-            tree.distribute_table_row_group_heights(node, &mut sizes, inner_node_size.height);
-            for (track, size) in rows.iter_mut().zip(sizes) {
-                track.base_size = size;
-                track.growth_limit = track.growth_limit.max(size);
-            }
-        }
         if has_subgrid_items {
             subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Vertical, &rows, false, &subgrid_parent);
         }
