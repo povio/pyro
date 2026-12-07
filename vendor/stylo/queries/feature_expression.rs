@@ -1074,11 +1074,10 @@ impl QueryStyleRange {
                 // `ident` is the dashed ident, but we need the name
                 // without "--" for custom-property lookup.
                 let name = ident.undashed();
-                let stylist = context
-                    .builder
-                    .stylist
-                    .expect("container queries should have a stylist around");
-                let registration = stylist.get_custom_property_registration(&name);
+                let registration = match context.builder.stylist {
+                    Some(s) => s.get_custom_property_registration(&name),
+                    None => crate::properties_and_values::rule::Descriptors::unregistered(),
+                };
                 let current_value = properties.get(registration, &name)?;
                 *attr_tainted |= current_value.attr_tainted;
                 match &current_value.v {
@@ -1109,10 +1108,7 @@ impl QueryStyleRange {
                     Some(properties.clone()),
                     None,
                 );
-                let stylist = context
-                    .builder
-                    .stylist
-                    .expect("container queries should have a stylist around");
+                let stylist = context.builder.stylist?;
                 let substituted = substitution::substitute(
                     value,
                     /* property_id */ None,

@@ -7864,7 +7864,11 @@ impl Layout {
                 // A unitless line-height stays a number in Typed OM.
                 return self.style.used_value(dom, el, name);
             }
-            let mut css = self.style.computed_value(dom, el, name)?;
+            let mut css = if name.ends_with("-color") || name == "color" || name.ends_with("-width") {
+                self.style.typed_om_computed_value(dom, el, name)?
+            } else {
+                self.style.computed_value(dom, el, name)?
+            };
             // `anchor()` / `anchor-size()` compute to pixels (css-anchor-position-1 § anchor-pos): the
             // used value of the layout engine, as getComputedStyle reports it.
             let mut used_value = false;
@@ -8969,6 +8973,58 @@ pub(crate) mod flow_stats {
                 s.window = Duration::ZERO;
             }
         });
+    }
+}
+
+impl Layout {
+    /// Evaluates a parsed `Element.matchContainer` condition list against `el`'s
+    /// flat-tree ancestors in this rendered document.
+    pub fn matches_container_list(&self, dom: &Dom, el: NodeId, list: &crate::cssom::ContainerQueryList) -> bool {
+        use style::values::specified::box_::Display;
+        if !dom.is_connected(el).unwrap_or(false) {
+            return false;
+        }
+        self.sync_before_rect_query(dom);
+        let source = self.synced_geometry_source(dom);
+        let flat_parent = |node: NodeId| -> Option<NodeId> {
+            dom.assigned_slot_any(node).or_else(|| {
+                let p = dom.parent(node).ok()??;
+                if dom.is_shadow_root(p).unwrap_or(false) {
+                    dom.fragment_host(p).ok().flatten()
+                } else {
+                    dom.element(p).ok().map(|_| p)
+                }
+            })
+        };
+        let mut ancestors = Vec::new();
+        let mut cur = flat_parent(el);
+        while let Some(anc) = cur {
+            cur = flat_parent(anc);
+            if self.style.engine_displayed(dom, anc) == Some(false) {
+                continue;
+            }
+            let Some(anc_style) = self.style.stylo_style(dom, anc) else { continue };
+            if anc_style.get_box().display == Display::None {
+                continue;
+            }
+            let size = source
+                .as_ref()
+                .and_then(|src| src.element_box(crate::snapshot::render_key(anc)))
+                .map(|b| {
+                    let cw = (b.width - b.border[1] - b.border[3] - b.padding[1] - b.padding[3]).max(0.0);
+                    let ch = (b.height - b.border[0] - b.border[2] - b.padding[0] - b.padding[2]).max(0.0);
+                    euclid::default::Size2D::new(
+                        style::values::computed::Au::from_f64_px(cw),
+                        style::values::computed::Au::from_f64_px(ch),
+                    )
+                });
+            let parent_style = flat_parent(anc).and_then(|p| self.style.stylo_style(dom, p));
+            ancestors.push((anc_style, size, parent_style));
+        }
+        let device = self.style.device();
+        list.conditions()
+            .iter()
+            .any(|c| c.matches_computed_ancestors(device, ancestors.iter().cloned()))
     }
 }
 

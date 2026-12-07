@@ -509,11 +509,10 @@ impl StyleFeaturePlain {
         attribute_tracker: &mut AttributeTracker,
     ) -> KleeneValue {
         // FIXME(emilio): Confirm this is the right style to query.
-        let stylist = ctx
-            .builder
-            .stylist
-            .expect("container queries should have a stylist around");
-        let registration = stylist.get_custom_property_registration(&self.name);
+        let registration = match ctx.builder.stylist {
+            Some(s) => s.get_custom_property_registration(&self.name),
+            None => PropertyDescriptors::unregistered(),
+        };
         let current_value = ctx
             .inherited_custom_properties()
             .get(registration, &self.name);
@@ -524,6 +523,9 @@ impl StyleFeaturePlain {
                     // If no container, custom props are guaranteed-unknown.
                     false
                 } else if v.has_references() {
+                    let Some(stylist) = ctx.builder.stylist else {
+                        return KleeneValue::False;
+                    };
                     // If there are --var() references in the query value,
                     // try to substitute them before comparing to current.
                     Self::substitute_and_compare(

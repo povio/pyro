@@ -244,7 +244,7 @@ fn collect_statements(
                 }
             }
             FunctionStatement::Result(val) => *result = Some(val.clone()),
-            FunctionStatement::Supports(ok, nested) => {
+            FunctionStatement::Supports(_, ok, nested) => {
                 if *ok {
                     collect_statements(nested, cx, locals, result);
                 }

@@ -68,6 +68,7 @@ pub mod font_loading;
 mod geometry_utils;
 mod pseudo_element;
 pub mod typed_om;
+mod css_parser_api;
 pub mod trusted_types;
 pub mod csp_report;
 pub mod reporting;
