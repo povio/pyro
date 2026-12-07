@@ -1240,6 +1240,55 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
         (start, end, Some((start, end)))
     };
     if span.is_none() || span.is_some_and(|(from, to)| from == to) {
+        if !backward && start == end {
+            let sole_empty_li = {
+                let dom = page.dom.borrow();
+                let li = start.0;
+                !is_text(&dom, li)
+                    && start.1 == 0
+                    && local(&dom, li) == "li"
+                    && placeholder_block(&dom, li)
+                    && dom.parent_element(li).ok().flatten().is_some_and(|list| {
+                        matches!(local(&dom, list).as_str(), "ol" | "ul")
+                            && dom.child_count(list).ok() == Some(1)
+                            && dom.parent(list).ok().flatten().is_some_and(|p| {
+                                !matches!(local(&dom, p).as_str(), "td" | "th")
+                                    && (p == host || editing_host(&dom, p) == Some(host))
+                            })
+                    })
+            };
+            if sole_empty_li {
+                apply_edit(page, host, input_type, None, None, |page| {
+                    let before = selection(page);
+                    let caret = {
+                        let mut dom = page.dom.borrow_mut();
+                        let li = start.0;
+                        let list = dom.parent_element(li).ok().flatten().unwrap_or(host);
+                        let parent = dom.parent(list).ok().flatten().unwrap_or(host);
+                        let idx = dom.index_in_parent(list).unwrap_or(0);
+                        let _ = dom.remove_child(parent, list);
+                        if matches!(local(&dom, parent).as_str(), "ol" | "ul") && dom.child_count(parent).ok() == Some(0) {
+                            if let Ok(doc) = dom.node_document(parent) {
+                                if let (Ok(new_li), Ok(br)) = (dom.create_element(doc, "li"), dom.create_element(doc, "br")) {
+                                    let _ = dom.append_child(new_li, br);
+                                    let _ = dom.append_child(parent, new_li);
+                                    (new_li, 0)
+                                } else { (parent, idx) }
+                            } else { (parent, idx) }
+                        } else if parent != host && dom.child_count(parent).ok() == Some(0) {
+                            placeholder_if_empty(&mut dom, parent).unwrap_or((parent, 0))
+                        } else {
+                            (parent, idx.min(dom.child_count(parent).unwrap_or(0)))
+                        }
+                    };
+                    set_selection(page, caret, caret);
+                    if before != Some((caret, caret)) {
+                        queue_selectionchange(page);
+                    }
+                });
+                return;
+            }
+        }
         if backward && start == end {
             let empty_cell_li = {
                 let dom = page.dom.borrow();
@@ -2198,11 +2247,19 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
         let parent = dom.parent_element(void).ok()??;
         let index = dom.index_in_parent(void).ok()?;
         match kind {
-            "img" | "input" => Some((parent, index)),
-            "br" | "wbr" | "embed" => {
+            "hr" | "img" | "input" => Some((parent, index)),
+            "wbr" | "embed" => {
                 let next = dom.next_sibling(void).ok()?;
                 if let Some(text) = next.filter(|&n| is_text(dom, n) && len(dom, n) != 0) {
-                    if kind != "br" { following_text = Some(text); }
+                    following_text = Some(text);
+                } else if next.is_none() {
+                    terminal_break = true;
+                }
+                Some((parent, index))
+            }
+            "br" => {
+                let next = dom.next_sibling(void).ok()?;
+                if next.is_some_and(|n| is_text(dom, n) && len(dom, n) != 0) {
                     Some((parent, index))
                 } else if next.is_none() {
                     terminal_break = true;

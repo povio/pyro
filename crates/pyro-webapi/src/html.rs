@@ -3012,6 +3012,7 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
             let arg0 = null_to_empty(v)?;
             let page = n.page();
             page.dom.borrow_mut().set_value(n.id, &arg0).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
             // `value = ''` on a file input empties its selected files too.
             if page.dom.borrow().input_type(n.id).js()? == InputType::File {
                 page.clear_input_files(n.id);
@@ -3052,7 +3053,10 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
                         .into(),
                 ));
             }
-            n.page().dom.borrow_mut().set_value_as_number(n.id, x).js()
+            let page = n.page();
+            page.dom.borrow_mut().set_value_as_number(n.id, x).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
+            Ok(())
         },
     );
     def.accessor(
@@ -3075,7 +3079,10 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
                         .into(),
                 ));
             };
-            n.page().dom.borrow_mut().set_value_as_date(n.id, time).js()
+            let page = n.page();
+            page.dom.borrow_mut().set_value_as_date(n.id, time).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
+            Ok(())
         },
     );
     def.accessor("files", crate::file::input_files, crate::file::set_input_files);
@@ -3125,7 +3132,10 @@ simple_class!(HtmlTextAreaElement, "HTMLTextAreaElement", HtmlElement, |def| {
         |s, n| Ok(s.string(&n.page().dom.borrow().value(n.id).js()?)),
         |_s, n, v| {
             let arg0 = null_to_empty(v)?;
-            n.page().dom.borrow_mut().set_value(n.id, &arg0).js()
+            let page = n.page();
+            page.dom.borrow_mut().set_value(n.id, &arg0).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
+            Ok(())
         },
     );
     def.accessor(

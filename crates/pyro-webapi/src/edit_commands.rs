@@ -823,14 +823,23 @@ pub(crate) fn selection_modify(page: &Rc<PageDom>, alter: &str, direction: &str,
         "extend" => true,
         _ => return,
     };
-    let forward = match direction.to_ascii_lowercase().as_str() {
-        "forward" | "right" => true,
-        "backward" | "left" => false,
+    let (visual, mut forward) = match direction.to_ascii_lowercase().as_str() {
+        "forward" => (false, true),
+        "backward" => (false, false),
+        "right" => (true, true),
+        "left" => (true, false),
         _ => return,
     };
     let Some(gran) = Gran::parse(granularity) else { return };
     let Some((_, focus)) = editing::selection(page) else { return };
     let Some(scope) = scope_of(page, focus.0) else { return };
+    if visual && gran != Gran::Character {
+        let dom = page.dom.borrow();
+        let block = editing::block_of(&dom, focus.0, scope);
+        if page.layout().computed_style_value(&dom, block, "direction") == "rtl" {
+            forward = !forward;
+        }
+    }
     if let Some((a, f)) = moved_selection(page, scope, forward, gran, extend) {
         editing::set_selection(page, a, f);
     }
@@ -1375,10 +1384,16 @@ pub(crate) fn exec_command(page: &Rc<PageDom>, doc: NodeId, command: &str, value
     let _running = ExecCommandScope(doc);
     match cmd.as_str() {
         "stylewithcss" | "usecss" => {
+            if !style_or_separator_enabled(page) {
+                return false;
+            }
             let css = value.eq_ignore_ascii_case("false") == (cmd == "usecss");
             return page.dom.borrow_mut().set_style_with_css(doc, css).is_ok();
         }
         "defaultparagraphseparator" => {
+            if !style_or_separator_enabled(page) {
+                return false;
+            }
             return page.dom.borrow_mut().set_paragraph_separator(doc, value).unwrap_or(false)
         }
         "copy" => return crate::clipboard::run(page, Action::Copy, EditSource::Script),
@@ -3137,13 +3152,44 @@ fn carry_list_text_style(page: &PageDom, dom: &mut Dom, source: NodeId, destinat
 }
 
 /// Convert a contiguous run of items in an opposite-type list at the same
-/// nesting level. Keep the list items (and their subtrees) intact.
+/// nesting level, or across two adjacent top-level lists when at least one
+/// differs from `tag`. Keep the list items (and their subtrees) intact.
 fn convert_list_items(page: &PageDom, dom: &mut Dom, host: NodeId, tag: &str, start: Point, end: Point) -> Option<(Point, Point)> {
     let first_point = editing::deep_forward(dom, start);
     let last_point = if start == end { first_point } else { editing::deep_backward(dom, end) };
     let first = ancestor_item(dom, first_point.0, host)?;
     let last = ancestor_item(dom, last_point.0, host)?;
     let source = dom.parent_element(first).ok()??;
+    let last_source = dom.parent_element(last).ok()??;
+    if source != last_source && !dom.contains(source, last_source).ok()? {
+        if source == host || last_source == host
+            || dom.parent(source).ok()? != Some(host) || dom.parent(last_source).ok()? != Some(host)
+            || !(local_html(dom, source, "ol") || local_html(dom, source, "ul"))
+            || !(local_html(dom, last_source, "ol") || local_html(dom, last_source, "ul"))
+            || (local_html(dom, source, tag) && local_html(dom, last_source, tag))
+        {
+            return None;
+        }
+        let mut between = Vec::new();
+        let mut cur = dom.next_sibling(source).ok()?;
+        while let Some(n) = cur {
+            if n == last_source { break; }
+            if !dom.char_data(n).is_ok_and(|s| s.trim().is_empty()) { return None; }
+            between.push(n);
+            cur = dom.next_sibling(n).ok()?;
+        }
+        if cur != Some(last_source) { return None; }
+        let source_end = dom.last_child(source).ok()??;
+        let last_start = dom.first_child(last_source).ok()??;
+        for n in between { dom.remove_node(n).ok()?; }
+        if !local_html(dom, last_source, tag) {
+            convert_list_run(page, dom, host, tag, last_source, last_start, last, false)?;
+        }
+        if !local_html(dom, source, tag) {
+            convert_list_run(page, dom, host, tag, source, first, source_end, false)?;
+        }
+        return Some((if start.0 == source { first_point } else { start }, if end.0 == last_source { last_point } else { end }));
+    }
     if source == host || !(local_html(dom, source, "ol") || local_html(dom, source, "ul")) || local_html(dom, source, tag) {
         return None;
     }
@@ -3276,6 +3322,39 @@ fn listify_break_lines(dom: &mut Dom, host: NodeId, tag: &str, start: Point, end
         for n in run { dom.append_child(item,n).ok()?; }
     }
     for br in breaks { dom.remove_node(br).ok()?; }
+    Some(())
+}
+
+fn convert_list_and_text(page: &PageDom, dom: &mut Dom, host: NodeId, tag: &str, start: Point, end: Point) -> Option<()> {
+    if start == end { return None; }
+    let first = ancestor_item(dom, start.0, host)?;
+    let source = dom.parent_element(first).ok()??;
+    if !(local_html(dom, source, "ol") || local_html(dom, source, "ul")) || dom.parent(source).ok()? != Some(host)
+        || dom.contains(source, end.0).ok()? { return None; }
+    let end_point = editing::deep_backward(dom, end);
+    let mut node = dom.next_sibling(source).ok()??;
+    let mut line = Vec::new();
+    let mut found_end = false;
+    loop {
+        if editing::editing_host(dom, node) != Some(host) || local_html(dom, node, "br")
+            || (!editing::is_text(dom, node) && page.layout().computed_style_value(dom, node, "display") != "inline") {
+            break;
+        }
+        if node == end_point.0 || dom.contains(node, end_point.0).unwrap_or(false) { found_end = true; }
+        line.push(node);
+        let Some(next) = dom.next_sibling(node).ok()? else { break };
+        node = next;
+    }
+    if line.is_empty() || !found_end { return None; }
+    let last = dom.last_child(source).ok()??;
+    if !local_html(dom, source, tag) {
+        convert_list_run(page, dom, host, tag, source, first, last, false)?;
+    }
+    let list = dom.parent_element(first).ok()??;
+    let doc = dom.node_document(host).ok()?;
+    let item = dom.create_element(doc, "li").ok()?;
+    dom.append_child(list, item).ok()?;
+    for n in line { dom.append_child(item, n).ok()?; }
     Some(())
 }
 
@@ -3482,8 +3561,11 @@ fn listify_bare_text(
     let quoted = local_html(dom, container, "blockquote") ||
         (local_html(dom, container, "p")
             && dom.parent_element(container).ok()?.is_some_and(|p| local_html(dom, p, "blockquote")));
+    let split_block = !quoted && container != host && dom.parent(container).ok()? == Some(host)
+        && (local_html(dom, container, "p") || local_html(dom, container, "div"))
+        && dom.attributes(container).ok()?.is_empty();
     if !editing::is_text(dom, text) || !editing::is_text(dom, last)
-        || dom.parent(last).ok()? != Some(container) || (container != host && !quoted)
+        || dom.parent(last).ok()? != Some(container) || (container != host && !quoted && !split_block)
         || (text != last && !quoted) || editing::editing_host(dom, text) != Some(host)
         || editing::editing_host(dom, last) != Some(host) { return None; }
 
@@ -3503,10 +3585,15 @@ fn listify_bare_text(
     let right = children.get(end).copied();
     let list_tag = |n| dom.element(n).ok().filter(|el| el.is_html()).map(|el| el.local_name());
     let is_list = |n| list_tag(n).is_some_and(|name| matches!(&**name, "ol" | "ul"));
+    let split_before = split_block && begin == 0 && end < children.len() && right.is_some_and(|n| local_html(dom, n, "br"));
+    let split_after = split_block && !split_before && end == children.len() && begin > 0 && left.is_some_and(|n| local_html(dom, n, "br"));
+    if split_block && !split_before && !split_after { return None; }
     let closing_break = right.filter(|&n| editing::local(dom, n) == "br"
-        && (quoted || dom.next_sibling(n).ok().flatten().is_some_and(is_list)));
-    if !quoted && ![left, right].into_iter().flatten().any(|n| is_list(n) || local_html(dom, n, "blockquote"))
-        && closing_break.is_none() { return None; }
+        && (quoted || split_before || dom.next_sibling(n).ok().flatten().is_some_and(is_list)));
+    let opening_break = left.filter(|&n| !quoted && editing::local(dom, n) == "br"
+        && (split_after || dom.prev_sibling(n).ok().flatten().is_some_and(|p| !local_html(dom, p, "br") && !is_list(p))));
+    if !quoted && !split_block && ![left, right].into_iter().flatten().any(|n| is_list(n) || local_html(dom, n, "blockquote"))
+        && closing_break.is_none() && opening_break.is_none() { return None; }
 
     // A terminal locked list supplies no editable position past the line.
     // The command still completes its input and history step, with the
@@ -3516,9 +3603,11 @@ fn listify_bare_text(
         return Some(((text, from), (text, to)));
     }
     let matches = |n| list_tag(n).is_some_and(|name| &**name == tag) && editing::editing_host(dom, n) == Some(host);
-    let left = left.filter(|&n| matches(n));
-    let right = right.filter(|&n| matches(n) && (left.is_none()
-        || dom.first_child(n).ok().flatten().is_none_or(|first| editing::editing_host(dom, first) == Some(host))));
+    let left = if split_block { None } else { left.filter(|&n| matches(n)) };
+    let right = if split_block { None } else {
+        right.filter(|&n| matches(n) && (left.is_none()
+            || dom.first_child(n).ok().flatten().is_none_or(|first| editing::editing_host(dom, first) == Some(host))))
+    };
     let doc = dom.node_document(host).ok()?;
     let mut item = dom.create_element(doc, "li").ok()?;
     let mut points = [(text, from), (last, to)];
@@ -3535,7 +3624,14 @@ fn listify_bare_text(
         dom.append_child(left, item).ok()?;
     } else {
         let list = dom.create_element(doc, tag).ok()?;
-        dom.insert_before(container, list, Some(children[begin])).ok()?;
+        if split_before {
+            dom.insert_before(host, list, Some(container)).ok()?;
+        } else if split_after {
+            let after = dom.next_sibling(container).ok()?;
+            dom.insert_before(host, list, after).ok()?;
+        } else {
+            dom.insert_before(container, list, Some(children[begin])).ok()?;
+        }
         dom.append_child(list, item).ok()?;
     }
     for &child in &children[begin..end] {
@@ -3555,6 +3651,10 @@ fn listify_bare_text(
         }
     }
     if let Some(br) = closing_break { dom.remove_node(br).ok()?; }
+    if let Some(br) = opening_break { dom.remove_node(br).ok()?; }
+    if split_block && dom.child_count(container).ok() == Some(0) {
+        dom.remove_node(container).ok()?;
+    }
     Some((points[0], points[1]))
 }
 
@@ -3817,7 +3917,8 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
                 return;
             }
             if listify_break_lines(&mut dom, host, tag, start, end).is_some()
-                || convert_text_and_list(page, &mut dom, host, tag, start, end).is_some() {
+                || convert_text_and_list(page, &mut dom, host, tag, start, end).is_some()
+                || convert_list_and_text(page, &mut dom, host, tag, start, end).is_some() {
                 drop(dom);
                 editing::set_selection(page, start, end);
                 return;
@@ -3845,7 +3946,8 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
                     return;
                 }
             }
-            let in_list = ancestor_named(&dom, start.0, host, &[tag]);
+            let in_list = ancestor_named(&dom, start.0, host, &[tag])
+                .filter(|&list| dom.contains(list, end.0).unwrap_or(false));
             if let Some(list) = in_list {
                 if let Some((a, b)) = unlist_paragraph_lines(page, &mut dom, host, list, start, end) {
                     drop(dom);
@@ -4218,6 +4320,15 @@ fn rich_selection(page: &PageDom, host: NodeId, command: &str) -> bool {
     })
 }
 
+/// `styleWithCSS`/`useCSS`/`defaultParagraphSeparator` are disabled when focus
+/// is inside a non-`contenteditable` text control.
+fn style_or_separator_enabled(page: &PageDom) -> bool {
+    !matches!(
+        command_target(page),
+        Some(Target::Control(c)) if editing::editing_host(&page.dom.borrow(), c).is_none()
+    )
+}
+
 /// `document.queryCommandEnabled(command)`.
 pub(crate) fn query_enabled(page: &PageDom, doc: NodeId, command: &str) -> bool {
     let cmd = command.to_ascii_lowercase();
@@ -4232,7 +4343,8 @@ pub(crate) fn query_enabled(page: &PageDom, doc: NodeId, command: &str) -> bool 
         _ => editing::selection_range(page).is_some_and(|(s, e)| s != e),
     };
     match cmd.as_str() {
-        "selectall" | "stylewithcss" | "usecss" | "defaultparagraphseparator" => true,
+        "selectall" => true,
+        "stylewithcss" | "usecss" | "defaultparagraphseparator" => style_or_separator_enabled(page),
         "inserthtml" => match command_target(page) {
             Some(Target::Control(c)) => page.dom.borrow().is_mutable_text(c).unwrap_or(false),
             Some(Target::Host(_)) => true,
@@ -4242,9 +4354,12 @@ pub(crate) fn query_enabled(page: &PageDom, doc: NodeId, command: &str) -> bool 
         "cut" => command_target(page).is_some() && has_range(),
         "undo" => !page.undo.borrow().undo.is_empty(),
         "redo" => !page.undo.borrow().redo.is_empty(),
-        "inserttext" | "delete" | "forwarddelete" | "insertlinebreak" | "insertparagraph" => {
-            command_target(page).is_some()
-        }
+        "inserttext" | "delete" | "forwarddelete" => command_target(page).is_some(),
+        "insertlinebreak" | "insertparagraph" => match command_target(page) {
+            Some(Target::Control(c)) => editing::local(&page.dom.borrow(), c) == "textarea",
+            Some(_) => true,
+            None => false,
+        },
         _ => matches!(command_target(page), Some(Target::Host(_))),
     }
 }
@@ -4450,6 +4565,14 @@ impl UndoHistory {
         self.typing == Some((host, Caret::Host(point)))
     }
 
+    pub(crate) fn clear_target(&mut self, target: NodeId) {
+        self.undo.retain(|s| s.target != target);
+        self.redo.retain(|s| s.target != target);
+        if self.typing.is_some_and(|(t, _)| t == target) {
+            self.typing = None;
+        }
+    }
+
     fn push(&mut self, step: Step) {
         self.undo.push(step);
         self.redo.clear();
@@ -4537,6 +4660,11 @@ fn note(page: &PageDom, target: NodeId, control: bool) {
     if !h.replaying {
         h.typing = open;
     }
+}
+
+/// Forgets any recorded undo/redo transactions for `el` (e.g. script `.value` sets).
+pub(crate) fn forget_control_undo(page: &PageDom, el: NodeId) {
+    page.undo.borrow_mut().clear_target(el);
 }
 
 /// Before a text control's value changes by an edit.
