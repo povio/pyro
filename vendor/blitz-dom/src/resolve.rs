@@ -3225,6 +3225,9 @@ impl BaseDocument {
                         }
                     }
                 });
+            drop(base_font_ctx);
+            self.thread_layout_contexts.clear();
+            self.thread_font_contexts.clear();
             result_slots.into_iter().map(Option::unwrap).collect()
         } else {
             let scale = self.viewport.scale();
