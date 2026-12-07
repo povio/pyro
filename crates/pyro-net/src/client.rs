@@ -629,7 +629,12 @@ impl Shared {
             // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
             // header delegates to it (a document that names no `ch-*` feature delegates nothing).
             if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
-                if (!same_origin || framed) && req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                let target_origin = req.url.origin().ascii_serialization();
+                if (!same_origin || framed || delegation.top_origin != target_origin)
+                    && req.destination != Destination::Document
+                    && !req.cross_site_prefetch
+                    && !req.defaults.no_accept_ch
+                {
                     self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
                 }
             }

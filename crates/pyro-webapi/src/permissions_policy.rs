@@ -198,6 +198,9 @@ struct Declared {
 pub struct PermissionsPolicy {
     /// The document's origin (ASCII serialization); `None` when opaque.
     origin: Option<String>,
+    /// The top-level document's origin (ASCII serialization), inherited by nested frames for
+    /// Client Hints delegation.
+    top_origin: Option<String>,
     /// Features the inherited policy disables.
     disabled: Vec<&'static str>,
     /// Features the container's `allow` attribute delegated to this document by name (not by a
@@ -223,7 +226,7 @@ struct Verdict {
 impl PermissionsPolicy {
     /// The policy of a top-level document at `origin`: nothing inherited.
     pub fn top_level(origin: Option<String>) -> Self {
-        Self { origin, ..Self::default() }
+        Self { top_origin: origin.clone(), origin, ..Self::default() }
     }
 
     /// "Is feature enabled in document for origin" for the document's own origin.
@@ -397,6 +400,7 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
     );
     PermissionsPolicy {
         origin: child_origin.map(str::to_owned),
+        top_origin: parent_policy.top_origin.clone(),
         disabled,
         delegated,
         unload_explicitly_disabled,
@@ -729,7 +733,18 @@ pub(crate) fn denied_client_hints(page: &PageDom) -> Option<std::sync::Arc<Vec<S
 /// names no `ch-*` feature, a nested frame's policy is its container's business, or the origin is opaque).
 pub fn client_hint_delegation(page: &PageDom) -> Option<std::sync::Arc<pyro_net::HintDelegation>> {
     let policy = page.permissions_policy.borrow();
-    if !policy.declared.keys().any(|k| k.starts_with("ch-")) || page.is_nested_frame() {
+    if page.is_nested_frame() {
+        let top_origin = policy.top_origin.clone()?;
+        let own_origin = policy.origin.clone()?;
+        let features: Vec<(String, bool, Vec<String>)> = policy
+            .delegated
+            .iter()
+            .filter(|name| name.starts_with("ch-") && policy.enabled(name))
+            .map(|&name| (name.to_owned(), false, vec![own_origin.clone()]))
+            .collect();
+        return (!features.is_empty()).then(|| std::sync::Arc::new(pyro_net::HintDelegation { top_origin, features }));
+    }
+    if !policy.declared.keys().any(|k| k.starts_with("ch-")) {
         return None;
     }
     let top_origin = policy.origin.clone()?;
@@ -898,6 +913,7 @@ fn frame_policy_snapshot(page: &PageDom, node: NodeId) -> PermissionsPolicy {
     );
     PermissionsPolicy {
         origin: child_origin,
+        top_origin: parent_policy.top_origin.clone(),
         disabled,
         delegated: Vec::new(),
         declared,
