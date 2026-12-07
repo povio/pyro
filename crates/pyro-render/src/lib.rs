@@ -5280,19 +5280,54 @@ impl Renderer {
         let scene_hash = painted.hash;
         let (image, timings) = self.raster(painted, backend);
         if let Some(page) = cache_fb_page.filter(|_| backend == Backend::Cpu) {
-            let mut pixels = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
-            pixels.resize(image.data.len(), 0);
-            pixels.copy_from_slice(&image.data);
-            self.live_fb = Some(LiveFbCache {
-                page,
-                width: image.width,
-                height: image.height,
-                scene_hash,
-                pixels,
-                encoded: None,
-            });
+            self.cache_live_fb_from_image(page, scene_hash, &image);
         }
         (image, scene_hash, timings)
+    }
+
+    /// Caches `image` in `self.live_fb` for `page` and `scene_hash`, reusing the
+    /// existing pixel allocation when available.
+    pub fn cache_live_fb_from_image(&mut self, page: u64, scene_hash: u64, image: &RgbaImage) {
+        let mut pixels = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+        pixels.resize(image.data.len(), 0);
+        pixels.copy_from_slice(&image.data);
+        self.live_fb = Some(LiveFbCache {
+            page,
+            width: image.width,
+            height: image.height,
+            scene_hash,
+            pixels,
+            encoded: None,
+        });
+    }
+
+    /// Key `(scene_hash, width, height)` of the currently cached `live_fb`, if any.
+    pub fn live_fb_key(&self) -> Option<(u64, u32, u32)> {
+        self.live_fb.as_ref().map(|fb| (fb.scene_hash, fb.width, fb.height))
+    }
+
+    /// Borrows `self.live_fb` as an [`RgbaImage`] without copying pixels when
+    /// `scene_hash`, `width`, and `height` match.
+    pub fn with_live_fb_by_hash<R>(
+        &mut self,
+        scene_hash: u64,
+        width: u32,
+        height: u32,
+        f: impl FnOnce(&RgbaImage) -> R,
+    ) -> Option<R> {
+        if !self
+            .live_fb
+            .as_ref()
+            .is_some_and(|fb| fb.scene_hash == scene_hash && fb.width == width && fb.height == height)
+        {
+            return None;
+        }
+        let mut fb = self.live_fb.take()?;
+        let image = RgbaImage { width: fb.width, height: fb.height, data: std::mem::take(&mut fb.pixels) };
+        let res = f(&image);
+        fb.pixels = image.data;
+        self.live_fb = Some(fb);
+        Some(res)
     }
 
     pub fn cache_live_fb_encoded(

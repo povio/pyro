@@ -1657,33 +1657,52 @@ impl EngineHost {
             }
         };
         let t = Instant::now();
-        if let Some(b) = baseline.as_deref() {
-            if opts.backend == Backend::Cpu {
-                if let Some(expected_hash) = b.scene_hash() {
-                    if let Some((scene_hash, width, height)) = self.try_cached_live_scene_hash(pid, area, element) {
-                        if scene_hash == expected_hash {
-                            let outcome = MatchOutcome {
-                                pass: true,
-                                hash_hit: true,
-                                recorded: false,
-                                diff_pixels: 0,
-                                scene_hash,
-                                width,
-                                height,
-                                timings: pyro_render::Timings::default(),
-                                actual: None,
-                                diff: None,
-                            };
-                            let wait = MatchWait {
-                                name: spec.name.clone(),
-                                settled: std::rc::Rc::default(),
-                                started,
-                                snapshot_ms: 0.0,
-                            };
-                            let total = ms(started.elapsed());
-                            let res = match_result(&spec.name, outcome, &wait, total);
-                            return Ok(std::rc::Rc::new(std::cell::RefCell::new(Some(res))));
-                        }
+        if opts.backend == Backend::Cpu {
+            if let Some((scene_hash, width, height)) = self.try_cached_live_scene_hash(pid, area, element) {
+                if baseline.as_deref().and_then(Baseline::scene_hash) == Some(scene_hash) {
+                    let outcome = MatchOutcome {
+                        pass: true,
+                        hash_hit: true,
+                        recorded: false,
+                        diff_pixels: 0,
+                        scene_hash,
+                        width,
+                        height,
+                        timings: pyro_render::Timings::default(),
+                        actual: None,
+                        diff: None,
+                    };
+                    let wait = MatchWait {
+                        name: spec.name.clone(),
+                        settled: std::rc::Rc::default(),
+                        started,
+                        snapshot_ms: 0.0,
+                    };
+                    let total = ms(started.elapsed());
+                    let res = match_result(&spec.name, outcome, &wait, total);
+                    return Ok(std::rc::Rc::new(std::cell::RefCell::new(Some(res))));
+                }
+                if self.renders.worker.is_some() {
+                    let token = self.renders.token();
+                    let deliver = self.renders.deliver(self.thread.handle());
+                    let submitted = self
+                        .renders
+                        .worker()?
+                        .try_submit_cached_match(
+                            scene_hash,
+                            width,
+                            height,
+                            baseline.clone(),
+                            opts,
+                            Box::new(move |r| deliver(Finished::Match(token, r))),
+                        )
+                        .map_err(|_| CdpError::server("the render thread is gone"))?;
+                    if submitted {
+                        let settled: RenderSettlement = std::rc::Rc::default();
+                        let wait =
+                            MatchWait { name: spec.name.clone(), settled: settled.clone(), started, snapshot_ms: 0.0 };
+                        self.renders.matches.insert(token, wait);
+                        return Ok(settled);
                     }
                 }
             }
@@ -1694,6 +1713,7 @@ impl EngineHost {
             let deliver = self.renders.deliver(self.thread.handle());
             let job = Job::RasterMatch {
                 painted,
+                cache_fb_page: matches!(area, Area::Viewport).then_some(pid.0 as u64),
                 baseline,
                 opts,
                 done: Box::new(move |r| deliver(Finished::Match(token, r))),
