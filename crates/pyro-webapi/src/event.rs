@@ -29,7 +29,6 @@ pub enum EventInterface {
     TextEvent,
     TimeEvent,
     BeforeUnloadEvent,
-    TimeEvent,
     DeviceMotionEvent,
     DeviceOrientationEvent,
     ProgressEvent,
@@ -507,7 +506,6 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         EventInterface::TextEvent => s.wrap::<TextEvent>(d, Some(key)),
         EventInterface::TimeEvent => s.wrap::<TimeEvent>(d, Some(key)),
         EventInterface::BeforeUnloadEvent => s.wrap::<BeforeUnloadEvent>(d, Some(key)),
-        EventInterface::TimeEvent => s.wrap::<TimeEvent>(d, Some(key)),
         EventInterface::DeviceMotionEvent => s.wrap::<DeviceMotionEvent>(d, Some(key)),
         EventInterface::DeviceOrientationEvent => s.wrap::<DeviceOrientationEvent>(d, Some(key)),
         EventInterface::ProgressEvent => s.wrap::<ProgressEvent>(d, Some(key)),
@@ -2983,7 +2981,6 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<TextEvent>();
     engine.register::<TimeEvent>();
     engine.register::<BeforeUnloadEvent>();
-    engine.register::<TimeEvent>();
     engine.register::<DeviceMotionEvent>();
     engine.register::<DeviceMotionEventAcceleration>();
     engine.register::<DeviceMotionEventRotationRate>();
