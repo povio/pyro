@@ -3806,7 +3806,7 @@
       return d.message;
     }
   }
-  enumerate(NDEFReadingEvent);
+  enumerate(NDEFReadingEvent, 2);
   tag(NDEFReadingEvent, 'NDEFReadingEvent');
 
   const ndefReaderSet = new WeakSet();

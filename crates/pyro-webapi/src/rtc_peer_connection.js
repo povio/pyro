@@ -1129,7 +1129,7 @@
       if (!init) out.rid = String(e.rid);
       else {
         const rid = String(e.rid);
-        if (!/^[A-Za-z0-9_-]{1,16}$/.test(rid)) throw new TypeErrorC(`${what}: Invalid rid '${rid}'.`);
+        if (!/^[A-Za-z0-9]{1,16}$/.test(rid)) throw new TypeErrorC(`${what}: Invalid rid '${rid}'.`);
         out.rid = rid;
       }
     }
@@ -1221,7 +1221,8 @@
         const p = toDict(parameters, "Failed to execute 'setParameters' on 'RTCRtpSender'");
         if (p.transactionId === undefined) throw new TypeErrorC("Failed to execute 'setParameters' on 'RTCRtpSender': Failed to read the 'transactionId' property from 'RTCRtpParameters': Required member is undefined.");
         const what = "Failed to execute 'setParameters' on 'RTCRtpSender'";
-        const encs = p.encodings === undefined ? [] : toSeq(p.encodings, what);
+        if (p.encodings === undefined) throw new TypeErrorC("Failed to execute 'setParameters' on 'RTCRtpSender': Failed to read the 'encodings' property from 'RTCRtpSendParameters': Required member is undefined.");
+        const encs = toSeq(p.encodings, what);
         const newEncs = encs.map((e) => readEncoding(e, what, S.kind, false));
         const degradation = p.degradationPreference === undefined ? undefined
           : toEnum(p.degradationPreference, DEGRADATION_PREFS, `${what}: Failed to read the 'degradationPreference' property from 'RTCRtpSendParameters'`);
@@ -1283,7 +1284,8 @@
     getStats() {
       try {
         const S = getSender(this, 'getStats');
-        return queuedStats(() => gatherStats(S.P, S.t));
+        const snapStopping = !!(S.t.stopped || S.t.stopping);
+        return queuedStats(() => gatherStats(S.P, S.t, snapStopping));
       } catch (e) {
         return PromiseC.reject(e);
       }
@@ -1672,7 +1674,8 @@
     getStats() {
       try {
         const R = getReceiver(this, 'getStats');
-        return queuedStats(() => gatherStats(R.P, R.t));
+        const snapStopping = !!(R.t.stopped || R.t.stopping);
+        return queuedStats(() => gatherStats(R.P, R.t, snapStopping));
       } catch (e) {
         return PromiseC.reject(e);
       }
@@ -3883,7 +3886,7 @@
   // connection its RTCSctpTransport, "connecting" and without any transport work, at setLocalDescription(offer)
   // on the offerer and setRemoteDescription(offer) on the answerer, not only once an answer is in.
   const ensureSctp = (P) => {
-    if (!P.sctp && P.mlines.some((e) => e.data && !e.rejected)) P.sctp = new RTCSctpTransport(token, () => P.dataDtls, SCTP_CAN_SEND);
+    if (!P.sctp && P.mlines.some((e) => e.data && !e.rejected)) P.sctp = new RTCSctpTransport(token, () => P.dataDtls, 65536);
   };
   // RFC 8841 6.1 / WebRTC maxMessageSize: the remote a=max-message-size N gives N, or our own send limit when 0
   // (no limit), and 65536 when the attribute is missing; never more than we can send.
@@ -4176,7 +4179,7 @@
     try { return btoa(String.fromCharCode(...fromHex(hex))); } catch (_) { return ''; }
   };
   // `scope`: null for the whole connection, else a transceiver's {sender|receiver} selection.
-  const gatherStats = (P, T) => {
+  const gatherStats = (P, T, snapStopping = false) => {
     const ts = performance.timeOrigin + performance.now();
     const m = new Map();
     const put = (o) => m.set(o.id, o);
@@ -4207,8 +4210,20 @@
           protocol: l.protocol || 'udp', candidateType: l.type || 'host', priority: l.priority || 2122260223,
           usernameFragment: l.usernameFragment || P.ufrag,
         });
+        if (ice.gathering === 'complete') {
+          put({
+            id: lcId + '_tcp', timestamp: ts, type: 'local-candidate', transportId: tid,
+            foundation: '2',
+            address: l.address || '127.0.0.1', ip: l.address || '127.0.0.1', port: (l.port || P.port) + 1,
+            protocol: 'tcp', candidateType: 'host', priority: 1518280447,
+            tcpType: 'passive',
+            usernameFragment: l.usernameFragment || P.ufrag,
+          });
+        }
         const hasRemDesc = !!(P.currentRemote || P.pendingRemote);
-        const rAddr = r.type === 'prflx' ? null : (r.address || '127.0.0.1');
+        const knownRemAddr = r.address || '127.0.0.1';
+        const remExposed = r.type !== 'prflx' || P.remoteCandidates.some((x) => String(x.candidate || '').includes(knownRemAddr));
+        const rAddr = remExposed ? knownRemAddr : null;
         const rcStat = {
           id: rcId, timestamp: ts, type: 'remote-candidate', transportId: tid,
           foundation: r.foundation || '1',
@@ -4262,7 +4277,7 @@
     const capturing = isCapturing();
     const list = T ? [T] : P.transceivers;
     for (const tr of list) {
-      if (tr.stopped) continue;
+      if (T ? snapStopping : tr.stopped) continue;
       const msId = 'MS' + (tr.mid !== null ? tr.mid : tr.seq);
       if (tr.sender.track) {
         const tsSet = tr.sender.track.getSettings ? tr.sender.track.getSettings() : {};
@@ -4271,7 +4286,7 @@
         else { msObj.audioLevel = 0.05; msObj.totalAudioEnergy = 0.01; msObj.totalSamplesDuration = 0.2; }
         put(msObj);
       }
-      if (!tr.mid || tr.stopping) continue;
+      if (!tr.mid || (T ? snapStopping : tr.stopping)) continue;
       const tid = dtlsToTid.get(tr.dtls) || ('T' + tr.mid);
       let codecId = null;
       let codecObj = null;

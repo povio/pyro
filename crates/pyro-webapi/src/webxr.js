@@ -3138,8 +3138,12 @@
       }
       const ss = sessions.get(f.session);
       const out = [];
+      const dev = ss.device;
       for (const src of ss.inputList) {
         if (!src.profiles.includes(hitTestSource._profile)) continue;
+        if (dev && dev.inputControllers.some((c) => c.sourceBySession.get(f.session) === src && c._suppressedSelections.has(f.session))) {
+          continue;
+        }
         const spMat = resolveSpaceMatrix(f.session, src.targetRaySpace);
         if (!spMat) continue;
         const ray = hitTestSource._offsetRay;
@@ -3646,6 +3650,8 @@
       this.connected = true;
       this.selecting = false;
       this.squeezing = false;
+      this.overlayPointerPosition = null;
+      this._suppressedSelections = new SetC();
       this.sourceBySession = new MapC();
       if (init.selectionStarted) this.selecting = true;
       this._attachToActiveSessions();
@@ -3700,8 +3706,9 @@
         }
       }
     }
-    _fireInputEvent(name) {
+    _fireInputEvent(name, onlySessions = null) {
       for (const [s, src] of this.sourceBySession) {
+        if (onlySessions && onlySessions.has(s)) continue;
         const ss = sessions.get(s);
         if (!ss || ss.ended) continue;
         task(() => {
@@ -3796,16 +3803,51 @@
       this.connected = true;
       this._attachToActiveSessions();
     }
+    setOverlayPointerPosition(x, y) {
+      this.overlayPointerPosition = { x: +x, y: +y };
+      this._suppressedSelections.clear();
+    }
+    clearOverlayPointerPosition() {
+      this.overlayPointerPosition = null;
+      this._suppressedSelections.clear();
+    }
     startSelection() {
       if (this.selecting) return;
       this.selecting = true;
-      this._fireInputEvent('selectstart');
+      this._suppressedSelections.clear();
+      for (const [s, src] of this.sourceBySession) {
+        const ss = sessions.get(s);
+        if (!ss || ss.ended || !ss.domOverlayRoot || !this.overlayPointerPosition) continue;
+        if (typeof document === 'undefined' || !document.elementFromPoint) continue;
+        const hitEl = document.elementFromPoint(this.overlayPointerPosition.x, this.overlayPointerPosition.y);
+        if (!hitEl || (hitEl !== ss.domOverlayRoot && !ss.domOverlayRoot.contains(hitEl))) continue;
+        const tag = hitEl.tagName;
+        const rawUrl = hitEl.getAttribute ? (hitEl.getAttribute('src') || hitEl.getAttribute('data') || '') : '';
+        const isCrossOrigin = (tag === 'IFRAME' || tag === 'OBJECT') && (!hitEl.contentDocument || /^(?:data:|blob:)/i.test(String(rawUrl)));
+        if (isCrossOrigin) {
+          this._suppressedSelections.add(s);
+          continue;
+        }
+        const frame = new XRFrame(token, s, performance.now(), false);
+        const f = xrFrames.get(frame);
+        f.active = true;
+        let notCanceled = true;
+        try {
+          notCanceled = hitEl.dispatchEvent(new XRInputSourceEvent('beforexrselect', {
+            bubbles: true, cancelable: true, frame, inputSource: src,
+          }));
+        } finally {
+          f.active = false;
+        }
+        if (!notCanceled) this._suppressedSelections.add(s);
+      }
+      this._fireInputEvent('selectstart', this._suppressedSelections);
     }
     endSelection() {
       if (!this.selecting) return;
       this.selecting = false;
-      this._fireInputEvent('select');
-      this._fireInputEvent('selectend');
+      this._fireInputEvent('select', this._suppressedSelections);
+      this._fireInputEvent('selectend', this._suppressedSelections);
     }
     simulateSelect() {
       this.startSelection();
@@ -4172,12 +4214,14 @@
       }
       // DOM Overlay negotiation
       let domOverlayState = null;
+      let domOverlayRoot = null;
       if (enabled.has('dom-overlay')) {
         if (!opts.domOverlay || !opts.domOverlay.root) {
           if (req.includes('dom-overlay')) return PromiseC.reject(dom('domOverlay.root is required.', 'NotSupportedError'));
           enabled.delete('dom-overlay');
         } else {
           domOverlayState = new XRDOMOverlayState(token, 'screen');
+          domOverlayRoot = opts.domOverlay.root;
           if (native.setDomOverlay) native.setDomOverlay(opts.domOverlay.root);
         }
       }
@@ -4199,7 +4243,7 @@
         trackedSources: new XRInputSourceArray(token, []),
         requestedViewportScale: null,
         persistentAnchors: new MapC(), nextAnchorId: 0,
-        environmentBlendMode: blendMode, interactionMode, domOverlayState,
+        environmentBlendMode: blendMode, interactionMode, domOverlayState, domOverlayRoot,
         enabledFeatures: enabled,
         depthUsage, depthDataFormat, depthType, matchDepthView, depthActive: enabled.has('depth-sensing'),
         refSpaces: new SetC(), rafCallbacks: new MapC(), nextRafId: 0,

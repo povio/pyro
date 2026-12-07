@@ -250,9 +250,11 @@
   // ---- Maplike helper -------------------------------------------------------------------------
   const defineMaplike = (cls, clsName, keyConvert) => {
     const mapOf = (self, what) => brandOf(self, clsName, what).map;
+    const sizeGetter = function () { return apply(mapSize, mapOf(this, 'size'), []); };
+    defineProperty(sizeGetter, 'name', { value: 'get size', configurable: true });
     defineProperty(cls.prototype, 'size', {
       configurable: true, enumerable: true,
-      get() { return apply(mapSize, mapOf(this, 'size'), []); },
+      get: sizeGetter,
     });
     const methods = {
       entries() { return apply(mapEntries, mapOf(this, 'entries'), []); },
