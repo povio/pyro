@@ -82,6 +82,7 @@ const NOT_CONVERTED: &[(&str, u8, &str)] = &[
     ("audio_encoder.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
     ("battery.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
     ("canvas2d.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("css_parser_api.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
     ("decoder_queue.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
     ("editing_globals.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
     ("font_loading.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),

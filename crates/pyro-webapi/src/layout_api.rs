@@ -1766,22 +1766,7 @@ pub struct ComputedData {
 
 impl ComputedData {
     fn rendered_document(&self) -> Option<Rc<PageDom>> {
-        let home = &self.el.page;
-        let document = home.dom.borrow().owner_document(self.el.id).ok().flatten()?;
-        let page = if home.document() == document {
-            home.clone()
-        } else {
-            home.hooks()?.frame_tree().into_iter().find(|other| {
-                other.document() == document && Rc::ptr_eq(&other.dom, &home.dom)
-            })?
-        };
-        let mut frame = page.clone();
-        while frame.is_nested_frame() {
-            let crate::page::FrameContainer::Frame(parent, owner) = frame.container() else { return None };
-            parent.layout().client_rect(&parent.dom.borrow(), owner)?;
-            frame = parent;
-        }
-        Some(page)
+        rendered_document_for(&self.el)
     }
 
     /// The computed value of `name` for the element or its pseudo-element.
@@ -2199,16 +2184,120 @@ pub fn match_media<'s>(s: &Scope<'s>, page: &Rc<PageDom>, query: String) -> JsRe
 }
 
 pub(crate) fn sync_media_listener(s: &Scope<'_>, object: Object<'_>) {
-    let Some(list) = s.unwrap::<MediaQueryList>(object.value()) else { return };
-    let target = &list.target;
-    if target.page.dom.borrow().has_listener_for(target.key, "change") {
-        crate::target::pin_target(s, &target.page, target.key, object);
+    let (page, key) = if let Some(list) = s.unwrap::<MediaQueryList>(object.value()) {
+        (list.target.page.clone(), list.target.key)
+    } else if let Some(cql) = s.unwrap::<ContainerQueryList>(object.value()) {
+        (cql.target.page.clone(), cql.target.key)
     } else {
-        crate::target::unpin_target(s, &target.page, target.key);
+        return;
+    };
+    if page.dom.borrow().has_listener_for(key, "change") {
+        crate::target::pin_target(s, &page, key, object);
+    } else {
+        crate::target::unpin_target(s, &page, key);
     }
+}
+
+/// Resolves the rendered `PageDom` currently owning `el` (including adopted documents
+/// in the same frame tree), or `None` if in an inactive document or hidden iframe.
+pub(crate) fn rendered_document_for(el: &crate::collections::NodeHold) -> Option<Rc<PageDom>> {
+    let home = &el.page;
+    let document = home.dom.borrow().owner_document(el.id).ok().flatten()?;
+    let page = if home.document() == document {
+        home.clone()
+    } else {
+        home.hooks()?.frame_tree().into_iter().find(|other| {
+            other.document() == document && Rc::ptr_eq(&other.dom, &home.dom)
+        })?
+    };
+    let mut frame = page.clone();
+    while frame.is_nested_frame() {
+        let crate::page::FrameContainer::Frame(parent, owner) = frame.container() else { return None };
+        parent.layout().client_rect(&parent.dom.borrow(), owner)?;
+        frame = parent;
+    }
+    Some(page)
+}
+
+/// Evaluates `query` for `el`, returning `None` when `el` belongs to an inactive document.
+pub(crate) fn evaluate_container_query(
+    el: &crate::collections::NodeHold,
+    query: &pyro_dom::cssom::ContainerQueryList,
+) -> Option<bool> {
+    let page = rendered_document_for(el)?;
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    Some(layout.matches_container_list(&dom, el.id, query))
+}
+
+/// A live `ContainerQueryList` (`PageDom::container_queries`): its target,
+/// element hold, parsed query list, and last `matches` reported.
+pub struct ContainerQueryEntry {
+    pub(crate) target: pyro_dom::events::TargetKey,
+    pub(crate) el: crate::collections::NodeHold,
+    pub(crate) query: Rc<pyro_dom::cssom::ContainerQueryList>,
+    pub(crate) last: std::cell::Cell<bool>,
+}
+
+/// `ContainerQueryList`: an EventTarget returned by `Element.matchContainer(query)`.
+pub struct CqlData {
+    target: crate::target::EventTargetData,
+    el: crate::collections::NodeHold,
+    query: Rc<pyro_dom::cssom::ContainerQueryList>,
+}
+
+impl Drop for CqlData {
+    fn drop(&mut self) {
+        let key = self.target.key;
+        if let Ok(mut lists) = self.target.page.container_queries.try_borrow_mut() {
+            lists.retain(|e| e.target != key);
+        }
+    }
+}
+
+pub struct ContainerQueryList;
+impl JsClass for ContainerQueryList {
+    const NAME: &'static str = "ContainerQueryList";
+    type Data = CqlData;
+    type Parent = crate::target::EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &CqlData| &d.target);
+        def.getter("query", |s, c| Ok(s.string(c.query.query())));
+        def.getter("matches", |s, c| Ok(s.boolean(evaluate_container_query(&c.el, &c.query).unwrap_or(false))));
+        def.accessor(
+            "onchange",
+            |s, c| crate::target::event_handler(s, &c.target, "change"),
+            |s, c, v| crate::target::set_event_handler(s, &c.target, "change", v),
+        );
+    }
+}
+
+/// `Element.prototype.matchContainer(query)`.
+pub fn match_container<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    id: NodeId,
+    query: String,
+) -> JsResult<Object<'s>> {
+    let parsed = pyro_dom::cssom::ContainerQueryList::parse(&query)
+        .ok_or_else(|| pyro_js::JsError::dom("SyntaxError", "Invalid container query list."))?;
+    let parsed = Rc::new(parsed);
+    let el_hold = crate::collections::NodeHold::new(page, id)?;
+    let entry_hold = crate::collections::NodeHold::new(page, id)?;
+    let initial = evaluate_container_query(&el_hold, &parsed).unwrap_or(false);
+    let target = crate::target::EventTargetData::new(page);
+    let key = target.wrapper_identity();
+    page.container_queries.borrow_mut().push(ContainerQueryEntry {
+        target: target.key,
+        el: entry_hold,
+        query: parsed.clone(),
+        last: std::cell::Cell::new(initial),
+    });
+    s.wrap::<ContainerQueryList>(CqlData { target, el: el_hold, query: parsed }, key)
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<ComputedStyle>();
     engine.register::<MediaQueryList>();
+    engine.register::<ContainerQueryList>();
 }

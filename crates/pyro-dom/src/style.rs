@@ -1753,7 +1753,11 @@ impl StyleEngine {
     }
 
     pub fn matches_media_list(&self, list: &crate::cssom::MediaQueryList) -> bool {
-        list.matches(self.media_device.get_or_init(|| crate::picture::sizes_device(&self.viewport)))
+        list.matches(self.device())
+    }
+
+    pub fn device(&self) -> &style::device::Device {
+        self.media_device.get_or_init(|| crate::picture::sizes_device(&self.viewport))
     }
 
     pub fn match_media(&self, query: &str) -> bool {
@@ -2434,6 +2438,11 @@ impl StyleEngine {
     /// applies, so the caller reports the initial value.
     pub fn computed_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {
         self.value_with(dom, el, name, false)
+    }
+
+    pub fn typed_om_computed_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {
+        let style = self.stylo_style(dom, el)?;
+        crate::stylo::serialize_typed_computed(&style, name)
     }
 
     /// A CSSOM value and the zoom at which its layout lengths were computed.

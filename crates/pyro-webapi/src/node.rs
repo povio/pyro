@@ -1834,6 +1834,10 @@ impl JsClass for Element {
         });
         def.pure_method("matches", 1, element_matches);
         def.pure_method("webkitMatchesSelector", 1, element_matches);
+        def.pure_method("matchContainer", 1, |s, n, a| {
+            let q = arg_string(&a, 0, "Element.matchContainer")?;
+            Ok(crate::layout_api::match_container(s, n.page(), n.id, q)?.value())
+        });
         def.pure_method("closest", 1, |s, n, a| {
             let page = n.page();
             let r =

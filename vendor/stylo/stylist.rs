@@ -4798,7 +4798,7 @@ impl CascadeData {
                                         }
                                         record_function_media(body, device, quirks_mode, custom_media, guard, results);
                                     },
-                                    crate::stylesheets::function_rule::FunctionStatement::Supports(_, body)
+                                    crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
                                     | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
                                         record_function_media(body, device, quirks_mode, custom_media, guard, results);
                                     },
@@ -5356,7 +5356,7 @@ impl CascadeData {
                                         return false;
                                     }
                                 },
-                                crate::stylesheets::function_rule::FunctionStatement::Supports(_, body)
+                                crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
                                 | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
                                     if !function_media_matches(body, device, quirks_mode, custom_media, guard, results) {
                                         return false;

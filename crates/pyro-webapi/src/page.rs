@@ -266,6 +266,8 @@ pub struct PageDom {
     /// Live `MediaQueryList` targets with the
     /// last `matches` each reported, for the embedder's `change` events.
     pub(crate) media_queries: RefCell<Vec<crate::layout_api::MediaQueryEntry>>,
+    /// Live `ContainerQueryList` targets with the last `matches` each reported.
+    pub(crate) container_queries: RefCell<Vec<crate::layout_api::ContainerQueryEntry>>,
     /// Each realm's original `structuredClone` (MessagePort cloning).
     pub(crate) structured_clones: RefCell<FxHashMap<RealmId, Persistent>>,
     /// Each realm's message encoder and decoder for workers, once it has used one.
@@ -1448,6 +1450,7 @@ impl PageDom {
             same_objects: RefCell::new(FxHashMap::default()),
             viewport_targets: RefCell::new(Vec::new()),
             media_queries: RefCell::new(Vec::new()),
+            container_queries: RefCell::new(Vec::new()),
             structured_clones: RefCell::new(FxHashMap::default()),
             worker_wire: RefCell::new(FxHashMap::default()),
             workers: RefCell::new(Vec::new()),
@@ -3637,6 +3640,33 @@ impl PageDom {
             fields.media_matches = matches;
         }
         crate::target::fire(self, target, &event);
+    }
+
+    /// Evaluates live `ContainerQueryList` objects on this document and dispatches
+    /// `change` events for any whose `matches` state flipped in an active document.
+    pub fn process_container_queries(self: &Rc<Self>) {
+        if self.is_disposed() || self.container_queries.borrow().is_empty() {
+            return;
+        }
+        let entries: Vec<_> = {
+            let list = self.container_queries.borrow();
+            list.iter()
+                .filter_map(|e| {
+                    let now = crate::layout_api::evaluate_container_query(&e.el, &e.query)?;
+                    (e.last.replace(now) != now).then_some(e.target)
+                })
+                .collect()
+        };
+        for target in entries {
+            let event = crate::event::EventCore::trusted(
+                self,
+                crate::event::EventInterface::Event,
+                "change",
+                false,
+                false,
+            );
+            crate::target::fire(self, target, &event);
+        }
     }
 
     pub fn window_target(&self) -> Option<TargetKey> {

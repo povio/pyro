@@ -156,12 +156,26 @@ impl FeatureRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionParam {
+    pub name: String,
+    pub kind: String,
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedRule {
     Counter(CounterRule),
     Features(FeatureRule),
     ViewTransition { navigation: String, types: Vec<String>, text: String },
     Palette(PaletteRule),
     Declarations(String),
+    FunctionDeclarations(String),
+    Function {
+        name: String,
+        params: Vec<FunctionParam>,
+        return_type: String,
+        rules: Vec<ParsedRule>,
+    },
     Scope { start: Option<String>, end: Option<String>, rules: Vec<ParsedRule> },
     Property(PropertyRule),
     /// A style rule: serialized selector and the block's raw text.
@@ -739,8 +753,8 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
         return Some(ParsedRule::Group { name: lower, condition: name.to_css_string(), rules });
     }
     if lower == "function" {
-        use style::shared_lock::{SharedRwLock, ToCssWithGuard};
         use style::stylesheets::{CssRuleType, FunctionRule, Origin};
+        use style_traits::ToCss as StyleToCss;
 
         let url = crate::stylo::url_data();
         let context = style::parser::ParserContext::new(
@@ -748,7 +762,15 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
             style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
         );
         let rule = FunctionRule::from_css(&context, &prelude, &block?).ok()?;
-        return Some(ParsedRule::Other { rule_type: 0, text: rule.to_css_string(&SharedRwLock::new().read()) });
+        let name = rule.name.to_string();
+        let params = rule.parameters.iter().map(|p| FunctionParam {
+            name: format!("--{}", p.name),
+            kind: if p.syntax.is_universal() { "*".into() } else { p.syntax.to_css_string() },
+            default_value: p.default.as_ref().map(|d| d.css.clone()),
+        }).collect();
+        let return_type = if rule.returns.is_universal() { "*".into() } else { rule.returns.to_css_string() };
+        let rules = parse_function_statements(&rule.statements);
+        return Some(ParsedRule::Function { name, params, return_type, rules });
     }
     if lower == "position-try" {
         let mut parser = Parser::new(&prelude);
@@ -1132,6 +1154,272 @@ fn statement_ends(p: &mut Parser<'_>) -> bool {
     }
 }
 
+/// Declaration block for `CSSFunctionDescriptors` (`result` + `--*`, no `!important`).
+#[derive(Debug, Default, Clone)]
+pub struct FunctionDescriptorBlock {
+    declarations: Vec<(String, String)>,
+}
+
+impl FunctionDescriptorBlock {
+    fn canonical_name(name: &str) -> Option<String> {
+        if name.eq_ignore_ascii_case("result") {
+            return Some("result".to_owned());
+        }
+        style::custom_properties::parse_name(name).ok().map(|_| name.to_owned())
+    }
+
+    fn set_raw(&mut self, name: String, value: String) {
+        self.declarations.retain(|(n, _)| n != &name);
+        self.declarations.push((name, value));
+    }
+
+    pub fn parse(text: &str) -> Self {
+        use style::stylesheets::function_rule::{FunctionRule, FunctionStatement};
+        use style::stylesheets::{CssRuleType, Origin};
+
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Function), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        let mut block = Self::default();
+        for stmt in FunctionRule::parse_statements(&context, text) {
+            match stmt {
+                FunctionStatement::Local(name, val) => block.set_raw(format!("--{name}"), val.css.clone()),
+                FunctionStatement::Result(val) => block.set_raw("result".to_owned(), val.css.clone()),
+                _ => {}
+            }
+        }
+        block
+    }
+
+    pub fn is_empty(&self) -> bool { self.declarations.is_empty() }
+    pub fn names(&self) -> Vec<String> { self.declarations.iter().map(|(n, _)| n.clone()).collect() }
+
+    pub fn get(&self, name: &str) -> String {
+        let Some(canonical) = Self::canonical_name(name) else { return String::new() };
+        self.declarations.iter().find(|(n, _)| n == &canonical).map(|(_, v)| v.clone()).unwrap_or_default()
+    }
+
+    pub fn set(&mut self, name: &str, value: &str) -> bool {
+        use style::custom_properties::VariableValue;
+        use style::stylesheets::{CssRuleType, Origin};
+
+        let Some(canonical) = Self::canonical_name(name) else { return false };
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Function), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        let mut input = Parser::new(value);
+        input.skip_whitespace();
+        let Ok(parsed) = input.parse_entirely(|i| VariableValue::parse(&context, i)) else {
+            return false;
+        };
+        if let Some(existing) = self.declarations.iter_mut().find(|(n, _)| n == &canonical) {
+            existing.1 = parsed.css;
+        } else {
+            self.declarations.push((canonical, parsed.css));
+        }
+        true
+    }
+
+    pub fn remove(&mut self, name: &str) -> String {
+        let Some(canonical) = Self::canonical_name(name) else { return String::new() };
+        let Some(i) = self.declarations.iter().position(|(n, _)| n == &canonical) else {
+            return String::new();
+        };
+        self.declarations.remove(i).1
+    }
+
+    pub fn css_text(&self) -> String {
+        self.declarations
+            .iter()
+            .map(|(n, v)| {
+                let mut ident = String::with_capacity(n.len());
+                let _ = cssparser::serialize_identifier(n, &mut ident);
+                format!("{ident}: {v};")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn parse_function_statements(stmts: &[style::stylesheets::function_rule::FunctionStatement]) -> Vec<ParsedRule> {
+    use style::stylesheets::function_rule::FunctionStatement;
+    use style_traits::ToCss as StyleToCss;
+
+    let mut rules = Vec::new();
+    let mut decls = FunctionDescriptorBlock::default();
+    let flush = |decls: &mut FunctionDescriptorBlock, rules: &mut Vec<ParsedRule>| {
+        if !decls.is_empty() {
+            rules.push(ParsedRule::FunctionDeclarations(std::mem::take(decls).css_text()));
+        }
+    };
+    for stmt in stmts {
+        match stmt {
+            FunctionStatement::Local(name, val) => decls.set_raw(format!("--{name}"), val.css.clone()),
+            FunctionStatement::Result(val) => decls.set_raw("result".to_owned(), val.css.clone()),
+            FunctionStatement::Supports(condition, _, body) => {
+                flush(&mut decls, &mut rules);
+                rules.push(ParsedRule::Group {
+                    name: "supports".into(),
+                    condition: condition.clone(),
+                    rules: parse_function_statements(body),
+                });
+            }
+            FunctionStatement::Media(media, body) => {
+                flush(&mut decls, &mut rules);
+                rules.push(ParsedRule::Group {
+                    name: "media".into(),
+                    condition: serialize_media_list(&media.to_css_string()),
+                    rules: parse_function_statements(body),
+                });
+            }
+            FunctionStatement::Container(conds, body) => {
+                flush(&mut decls, &mut rules);
+                let condition = conds.iter().map(|c| c.to_css_string()).collect::<Vec<_>>().join(", ");
+                rules.push(ParsedRule::Group {
+                    name: "container".into(),
+                    condition,
+                    rules: parse_function_statements(body),
+                });
+            }
+        }
+    }
+    flush(&mut decls, &mut rules);
+    rules
+}
+
+fn format_function_type(kind: &str) -> String {
+    let bare = kind.strip_suffix(['+', '#']).unwrap_or(kind);
+    let simple = Parser::new(bare)
+        .parse_entirely(|i| -> Result<(), ParseError<()>> {
+            match i.next()? {
+                Token::Ident(_) => Ok(()),
+                Token::Delim('<') => {
+                    i.expect_ident()?;
+                    i.expect_delim('>')?;
+                    Ok(())
+                }
+                _ => Err(ParseError { kind: cssparser::ParseErrorKind::Custom(()) }),
+            }
+        })
+        .is_ok();
+    if simple { kind.to_owned() } else { format!("type({kind})") }
+}
+
+fn needs_curly_default(s: &str) -> bool {
+    let (mut depth, mut quote) = (0usize, None);
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' { let _ = chars.next(); continue; }
+            if c == q { quote = None; }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' | ';' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Serializes `@function <name>(...) [returns ...]`.
+pub fn format_function_head(name: &str, params: &[FunctionParam], return_type: &str) -> String {
+    let mut out = String::from("@function ");
+    let _ = cssparser::serialize_identifier(name, &mut out);
+    out.push('(');
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 { out.push_str(", "); }
+        let _ = cssparser::serialize_identifier(&p.name, &mut out);
+        if p.kind != "*" {
+            out.push(' ');
+            out.push_str(&format_function_type(&p.kind));
+        }
+        if let Some(def) = &p.default_value {
+            out.push_str(": ");
+            if needs_curly_default(def) {
+                out.push('{');
+                out.push_str(def);
+                out.push('}');
+            } else {
+                out.push_str(def);
+            }
+        }
+    }
+    out.push(')');
+    if return_type != "*" {
+        out.push_str(" returns ");
+        out.push_str(&format_function_type(return_type));
+    }
+    out
+}
+
+pub enum FunctionInsertError {
+    Syntax,
+    Hierarchy,
+}
+
+/// Parses one rule or declaration block inserted into `@function` or a conditional rule inside `@function`.
+pub fn parse_one_rule_in_function(text: &str) -> Result<ParsedRule, FunctionInsertError> {
+    use style::stylesheets::{
+        container_rule::ContainerCondition, supports_rule::SupportsCondition, CssRuleType, FunctionRule, Origin,
+    };
+    use style_traits::ToCss as StyleToCss;
+
+    let mut p = Parser::new(text);
+    p.skip_whitespace();
+    if let Ok(Token::AtKeyword(name)) = p.next().cloned() {
+        let lower = name.to_ascii_lowercase();
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Function), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        if matches!(lower.as_str(), "media" | "supports" | "container") {
+            let start = p.position();
+            let (prelude, block) = parse_prelude_and_block(&mut p, start, raw_block);
+            if let Some(block) = block.filter(|_| p.is_exhausted()) {
+                let condition = match lower.as_str() {
+                    "supports" => Parser::new(&prelude)
+                        .parse_entirely(SupportsCondition::parse)
+                        .map_err(|_| FunctionInsertError::Syntax)?
+                        .to_css_string(),
+                    "media" => serialize_media_list(&prelude),
+                    "container" => {
+                        let conds = Parser::new(&prelude)
+                            .parse_entirely(|i| i.parse_comma_separated(|i| ContainerCondition::parse(&context, i)))
+                            .map_err(|_| FunctionInsertError::Syntax)?;
+                        if conds.is_empty() { return Err(FunctionInsertError::Syntax); }
+                        conds.iter().map(|c| c.to_css_string()).collect::<Vec<_>>().join(", ")
+                    }
+                    _ => unreachable!(),
+                };
+                let rules = parse_function_statements(&FunctionRule::parse_statements(&context, &block));
+                return Ok(ParsedRule::Group { name: lower, condition, rules });
+            }
+        }
+        return Err(if parse_one_rule(text, &mut Vec::new()).is_ok() {
+            FunctionInsertError::Hierarchy
+        } else {
+            FunctionInsertError::Syntax
+        });
+    }
+    if parse_one_rule(text, &mut Vec::new()).is_ok() {
+        return Err(FunctionInsertError::Hierarchy);
+    }
+    let block = FunctionDescriptorBlock::parse(text);
+    if block.is_empty() {
+        return Err(FunctionInsertError::Syntax);
+    }
+    Ok(ParsedRule::FunctionDeclarations(block.css_text()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1512,4 +1800,48 @@ pub fn container_conditions(prelude: &str) -> Option<Vec<(String, String)>> {
             })
             .collect(),
     )
+}
+
+/// A parsed `Element.matchContainer(query)` list and its CSSOM-serialized query string.
+pub struct ContainerQueryList {
+    conditions: Vec<style::stylesheets::container_rule::ContainerCondition>,
+    query: String,
+}
+
+impl ContainerQueryList {
+    pub fn parse(input: &str) -> Option<Self> {
+        use style::stylesheets::container_rule::ContainerCondition;
+        use style::stylesheets::{CssRuleType, Origin};
+        use style_traits::ToCss;
+        crate::stylo::enable_features();
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author,
+            &url,
+            Some(CssRuleType::Container),
+            style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks,
+            Default::default(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut parser = Parser::new(input);
+        let conditions = parser
+            .parse_entirely(|i| i.parse_comma_separated(|i| ContainerCondition::parse(&context, i)))
+            .ok()?;
+        if conditions.is_empty() {
+            return None;
+        }
+        let query = conditions.iter().map(|c| c.to_css_string()).collect::<Vec<_>>().join(", ");
+        Some(Self { conditions, query })
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn conditions(&self) -> &[style::stylesheets::container_rule::ContainerCondition] {
+        &self.conditions
+    }
 }

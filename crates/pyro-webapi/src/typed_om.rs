@@ -62,6 +62,7 @@ where
         "CSSLCH",
         "CSSOKLab",
         "CSSOKLCH",
+        "CSSColor",
     );
 }
 

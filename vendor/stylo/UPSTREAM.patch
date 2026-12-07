@@ -8916,7 +8916,7 @@ diff -ruN a/queries/anchored.rs b/queries/anchored.rs
 +}
 diff -ruN a/queries/condition.rs b/queries/condition.rs
 --- a/queries/condition.rs	2026-11-11 19:55:57
-+++ b/queries/condition.rs	2026-12-01 17:18:04
++++ b/queries/condition.rs	2026-12-07 04:43:08
 @@ -25,6 +25,8 @@
  use crate::substitution;
  use crate::substitution::AttrTaint;
@@ -8995,10 +8995,12 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              } else {
                  let value = custom_properties::SpecifiedValue::parse(context, input)?;
                  // `!important` is allowed (but ignored) after the value.
-@@ -419,6 +430,34 @@
+@@ -417,6 +428,34 @@
+             StyleFeatureValue::Value(None)
+         };
          Ok(Self { name, value })
-     }
- 
++    }
++
 +    fn matches_element(&self, context: &substitution::SubstitutionReplacementContext, attr_tainted: &mut bool) -> bool {
 +        let ctx = context.computed_context;
 +        let registration = context.stylist.get_custom_property_registration(&self.name);
@@ -9025,12 +9027,23 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
 +            StyleFeatureValue::Keyword(CSSWideKeyword::Unset) => current == initial,
 +            StyleFeatureValue::Keyword(_) => false,
 +        }
-+    }
-+
+     }
+ 
      // Substitute custom-property references in `value`, then re-parse and compute it,
-     // and compare against `current_value`.
-     fn substitute_and_compare(
-@@ -479,6 +518,7 @@
+@@ -470,20 +509,23 @@
+         attribute_tracker: &mut AttributeTracker,
+     ) -> KleeneValue {
+         // FIXME(emilio): Confirm this is the right style to query.
+-        let stylist = ctx
+-            .builder
+-            .stylist
+-            .expect("container queries should have a stylist around");
+-        let registration = stylist.get_custom_property_registration(&self.name);
++        let registration = match ctx.builder.stylist {
++            Some(s) => s.get_custom_property_registration(&self.name),
++            None => PropertyDescriptors::unregistered(),
++        };
+         let current_value = ctx
              .inherited_custom_properties()
              .get(registration, &self.name);
          KleeneValue::from(match self.value {
@@ -9038,7 +9051,15 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              StyleFeatureValue::Value(Some(ref v)) => {
                  if ctx.container_info.is_none() {
                      // If no container, custom props are guaranteed-unknown.
-@@ -675,6 +715,12 @@
+                     false
+                 } else if v.has_references() {
++                    let Some(stylist) = ctx.builder.stylist else {
++                        return KleeneValue::False;
++                    };
+                     // If there are --var() references in the query value,
+                     // try to substitute them before comparing to current.
+                     Self::substitute_and_compare(
+@@ -675,6 +717,12 @@
      InParens(Box<QueryCondition>),
      /// A <style> query.
      Style(StyleQuery),
@@ -9051,7 +9072,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
      /// A -moz-pref() query.
      MozPref(MozPrefFeature),
      /// [ <function-token> <any-value>? ) ] | [ ( <any-value>? ) ]
-@@ -709,6 +755,19 @@
+@@ -709,6 +757,19 @@
                  c.to_css(dest)?;
                  dest.write_char(')')
              },
@@ -9071,7 +9092,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              Self::MozPref(ref c) => {
                  dest.write_str("-moz-pref(")?;
                  c.to_css(dest)?;
-@@ -755,6 +814,8 @@
+@@ -755,6 +816,8 @@
              | Self::Feature(..)
              | Self::GeneralEnclosed(..)
              | Self::Style(..)
@@ -9080,7 +9101,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              | Self::MozPref(..) => {},
              Self::Not(ref cond) => cond.visit(visitor),
              Self::Operation(ref conds, _op) => {
-@@ -764,6 +825,24 @@
+@@ -764,6 +827,24 @@
              },
              Self::InParens(ref cond) => cond.visit(visitor),
          }
@@ -9105,7 +9126,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
      }
  
      /// Returns the union of all flags in the expression. This is useful for
-@@ -772,6 +851,8 @@
+@@ -772,6 +853,8 @@
          let mut result = FeatureFlags::empty();
          self.visit(&mut |condition| match condition {
              Self::Style(..) => result.insert(FeatureFlags::STYLE),
@@ -9114,7 +9135,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              Self::Feature(f) => result.insert(f.feature_flags()),
              Self::GeneralEnclosed(_, _, flags) => result.insert(*flags),
              _ => {},
-@@ -834,6 +915,11 @@
+@@ -834,6 +917,11 @@
              Self::InParens(ref c) => c.matches(context, custom, attribute_tracker),
              Self::Not(ref c) => !c.matches(context, custom, attribute_tracker),
              Self::Style(ref c) => c.matches(context, attribute_tracker),
@@ -9126,7 +9147,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
              Self::MozPref(ref c) => c.matches(context),
              Self::Operation(ref conditions, op) => {
                  debug_assert!(!conditions.is_empty(), "We never create an empty op");
-@@ -962,6 +1048,35 @@
+@@ -962,6 +1050,35 @@
              },
              Token::Function(ref name) => {
                  match_ignore_ascii_case! { name,
@@ -9162,7 +9183,7 @@ diff -ruN a/queries/condition.rs b/queries/condition.rs
                      "style" if StyleQuery::enabled(feature_type) => {
                          let query = try_parse_block(context, input, start, start_location, |input| {
                              StyleQuery::parse(context, input, feature_type)
-@@ -1000,3 +1115,199 @@
+@@ -1000,3 +1117,199 @@
          Self::Operation(conditions, operator)
      }
  }
@@ -9390,7 +9411,7 @@ diff -ruN a/queries/feature.rs b/queries/feature.rs
  
 diff -ruN a/queries/feature_expression.rs b/queries/feature_expression.rs
 --- a/queries/feature_expression.rs	2026-11-11 19:55:57
-+++ b/queries/feature_expression.rs	2026-11-23 06:58:46
++++ b/queries/feature_expression.rs	2026-12-07 04:43:08
 @@ -9,7 +9,7 @@
  use super::feature::{FeatureFlags, KeywordDiscriminant};
  use crate::context::QuirksMode;
@@ -9432,7 +9453,7 @@ diff -ruN a/queries/feature_expression.rs b/queries/feature_expression.rs
 +        dest.write_char(')')
 +    }
 +}
-+
+ 
 +impl QueryFeatureExpression {
 +    /// pyro: the expression without its parentheses, as a bare `<scroll-state-feature>` in
 +    /// `scroll-state()` serializes (`scroll-state(scrollable: left)`).
@@ -9442,7 +9463,7 @@ diff -ruN a/queries/feature_expression.rs b/queries/feature_expression.rs
 +    {
 +        self.write_body(dest)
 +    }
- 
++
 +    fn write_body<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
 +    where
 +        W: fmt::Write,
@@ -9570,19 +9591,28 @@ diff -ruN a/queries/feature_expression.rs b/queries/feature_expression.rs
          visited_set: &mut PrecomputedHashSet<DashedIdent>,
      ) -> Option<Component> {
          match value {
-@@ -1003,9 +1079,8 @@
-                     .stylist
-                     .expect("container queries should have a stylist around");
-                 let registration = stylist.get_custom_property_registration(&name);
+@@ -998,14 +1074,12 @@
+                 // `ident` is the dashed ident, but we need the name
+                 // without "--" for custom-property lookup.
+                 let name = ident.undashed();
+-                let stylist = context
+-                    .builder
+-                    .stylist
+-                    .expect("container queries should have a stylist around");
+-                let registration = stylist.get_custom_property_registration(&name);
 -                let current_value = context
 -                    .inherited_custom_properties()
 -                    .get(registration, &name)?;
++                let registration = match context.builder.stylist {
++                    Some(s) => s.get_custom_property_registration(&name),
++                    None => crate::properties_and_values::rule::Descriptors::unregistered(),
++                };
 +                let current_value = properties.get(registration, &name)?;
 +                *attr_tainted |= current_value.attr_tainted;
                  match &current_value.v {
                      ValueInner::Component(component) => Some(component.clone()),
                      ValueInner::Universal(v) => {
-@@ -1018,21 +1093,20 @@
+@@ -1018,27 +1092,23 @@
                                  &v.url_data,
                                  context,
                                  attribute_tracker,
@@ -9607,8 +9637,15 @@ diff -ruN a/queries/feature_expression.rs b/queries/feature_expression.rs
 +                    Some(properties.clone()),
                      None,
                  );
-                 let stylist = context
-@@ -1048,11 +1122,14 @@
+-                let stylist = context
+-                    .builder
+-                    .stylist
+-                    .expect("container queries should have a stylist around");
++                let stylist = context.builder.stylist?;
+                 let substituted = substitution::substitute(
+                     value,
+                     /* property_id */ None,
+@@ -1048,11 +1118,14 @@
                      attribute_tracker,
                  )
                  .ok()?;
@@ -9623,7 +9660,7 @@ diff -ruN a/queries/feature_expression.rs b/queries/feature_expression.rs
                      visited_set,
                  )
              },
-@@ -1089,6 +1166,8 @@
+@@ -1089,6 +1162,8 @@
          url_data: &UrlExtraData,
          context: &computed::Context,
          attribute_tracker: &mut AttributeTracker,
@@ -9632,7 +9669,7 @@ diff -ruN a/queries/feature_expression.rs b/queries/feature_expression.rs
          visited_set: &mut PrecomputedHashSet<DashedIdent>,
      ) -> Option<Component> {
          let parser_context = ParserContext::new(
-@@ -1105,7 +1184,7 @@
+@@ -1105,7 +1180,7 @@
          QueryExpressionValue::parse_for_style_range(&parser_context, &mut Parser::new(css_text))
              .ok()
              .and_then(|parsed| {
@@ -12716,7 +12753,7 @@ diff -ruN a/stylesheets/color_profile_rule.rs b/stylesheets/color_profile_rule.r
 +}
 diff -ruN a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
 --- a/stylesheets/container_rule.rs	2026-11-11 19:55:57
-+++ b/stylesheets/container_rule.rs	2026-11-28 18:40:35
++++ b/stylesheets/container_rule.rs	2026-12-07 04:20:21
 @@ -8,11 +8,11 @@
  
  use crate::computed_value_flags::ComputedValueFlags;
@@ -12743,10 +12780,12 @@ diff -ruN a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
      attributes_referenced: AttrReferenceSet,
  }
  
-@@ -182,6 +186,26 @@
+@@ -180,6 +184,26 @@
+     InProgress,
+     StopTraversal,
      Done(T),
- }
- 
++}
++
 +std::thread_local! {
 +    /// pyro: the styles `traversal::resolve_style` has resolved for the ancestors of an element
 +    /// in a `display: none` subtree so far (they have no element data to read): a query container
@@ -12765,11 +12804,9 @@ diff -ruN a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
 +fn undisplayed_ancestor_style<E: TElement>(e: E) -> Option<Arc<ComputedValues>> {
 +    let key = e.opaque();
 +    UNDISPLAYED_ANCESTORS.with(|v| v.borrow().iter().find(|(o, _)| *o == key).map(|(_, s)| s.clone()))
-+}
-+
+ }
+ 
  fn traverse_container<E, F, R>(
-     mut e: E,
-     originating_element_style: Option<&ComputedValues>,
 @@ -240,10 +264,12 @@
          let flags = condition
              .as_ref()
@@ -12889,7 +12926,117 @@ diff -ruN a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
          let (container, info) = match result {
              Some(r) => (r.element, (r.info, r.style)),
              None => {
-@@ -442,8 +507,20 @@
+@@ -435,15 +500,130 @@
+             ContainerAttributeDependencyKind::None
+         } else {
+             name_kind
++        }
++    }
++
++    /// Evaluates this container condition against candidate ancestors ordered from
++    /// nearest flat-tree parent outward (`(style, content_size, inherited_style)`).
++    pub fn matches_computed_ancestors<I>(
++        &self,
++        device: &crate::device::Device,
++        mut ancestors: I,
++    ) -> bool
++    where
++        I: Iterator<
++            Item = (
++                Arc<ComputedValues>,
++                Option<Size2D<Au>>,
++                Option<Arc<ComputedValues>>,
++            ),
++        >,
++    {
++        let mut selected = None;
++        while let Some((style, size, inherited_style)) = ancestors.next() {
++            let wm = style.writing_mode;
++            let box_style = style.get_box();
++            let container_type = *box_style.get_container_type();
++            let available_axes = container_type_axes(container_type, wm);
++            let anchored = self.flags.contains(FeatureFlags::ANCHORED);
++            if anchored && !container_type.contains(ContainerType::ANCHORED) {
++                continue;
++            }
++            let scroll_state = self.flags.contains(FeatureFlags::SCROLL_STATE);
++            if scroll_state && !container_type.contains(ContainerType::SCROLL_STATE) {
++                continue;
++            }
++            if !available_axes.contains(self.flags.container_axes()) {
++                continue;
++            }
++            let container_name = box_style.get_container_name();
++            if !self.name.0.iter().all(|n| container_name.0.contains(n)) {
++                continue;
++            }
++            let info = ContainerInfo {
++                fallback: None,
++                anchored_cb_wm: wm,
++                scrollable: ScrollableEdges::empty(),
++                scrolled: ScrollableEdges::empty(),
++                snapped: SnappedAxes::empty(),
++                stuck: ScrollableEdges::empty(),
++                size: Size2D::new(size.map(|s| s.width), size.map(|s| s.height)),
++                wm,
++                inherited_style,
++            };
++            selected = Some((info, style));
++            break;
+         }
++        let Some(condition) = &self.condition else {
++            return selected.is_some();
++        };
++        if self.has_unknown {
++            return false;
++        }
++        let Some(info) = selected else {
++            return false;
++        };
++        let mut cq = ContainerSizeQueryResult::default();
++        for (style, size, _) in ancestors {
++            if let Some(size) = size {
++                let ct = *style.get_box().get_container_type();
++                let wm = style.writing_mode;
++                if ct.intersects(ContainerType::SIZE) {
++                    cq = cq.merge(ContainerSizeQueryResult {
++                        width: Some(size.width),
++                        height: Some(size.height),
++                    });
++                } else if ct.intersects(ContainerType::INLINE_SIZE) {
++                    cq = cq.merge(if wm.is_horizontal() {
++                        ContainerSizeQueryResult {
++                            width: Some(size.width),
++                            height: None,
++                        }
++                    } else {
++                        ContainerSizeQueryResult {
++                            width: None,
++                            height: Some(size.height),
++                        }
++                    });
++                }
++                if cq.is_complete() {
++                    break;
++                }
++            }
++        }
++        let mut tracker = AttributeTracker::new(&crate::dom::DummyElementContext);
++        Context::for_container_query_evaluation(
++            device,
++            None,
++            Some((info.0, info.1)),
++            ContainerSizeQuery::Evaluated(cq),
++            &crate::dom::DummyElementContext,
++            |context| {
++                condition
++                    .matches(context, &mut CustomMediaEvaluator::none(), &mut tracker)
++                    .to_bool(false)
++            },
++        )
+     }
+ }
+ 
  /// Information needed to evaluate an individual container query.
  #[derive(Clone)]
  pub struct ContainerInfo {
@@ -12911,7 +13058,7 @@ diff -ruN a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
      inherited_style: Option<Arc<ComputedValues>>,
  }
  
-@@ -502,6 +579,161 @@
+@@ -502,6 +682,161 @@
      KleeneValue::from(Orientation::eval(size, value))
  }
  
@@ -13073,7 +13220,7 @@ diff -ruN a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
  /// https://drafts.csswg.org/css-contain-3/#container-features
  ///
  /// TODO: Support style queries, perhaps.
-@@ -645,14 +877,21 @@
+@@ -645,14 +980,21 @@
          E: TElement,
      {
          let data;
@@ -13237,8 +13384,8 @@ diff -ruN a/stylesheets/font_palette_values_rule.rs b/stylesheets/font_palette_v
              return Ok(FontPaletteBase::Index(v));
 diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 --- a/stylesheets/function_rule.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/stylesheets/function_rule.rs	2026-12-01 16:29:45
-@@ -0,0 +1,247 @@
++++ b/stylesheets/function_rule.rs	2026-12-07 04:21:34
+@@ -0,0 +1,279 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -13261,15 +13408,20 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +};
 +use servo_arc::Arc;
 +use std::fmt::{self, Write};
-+use style_traits::{CssStringWriter, ParseError, StyleParseErrorKind};
++use style_traits::{CssStringWriter, ParseError, StyleParseErrorKind, ToCss};
 +
 +/// A statement inside an `@function` body, preserving declaration and conditional rule order.
 +#[derive(Clone, Debug, ToShmem)]
-+pub(crate) enum FunctionStatement {
++pub enum FunctionStatement {
++    /// A local custom property declaration inside `@function`.
 +    Local(Name, Arc<VariableValue>),
++    /// A `result` descriptor declaration inside `@function`.
 +    Result(Arc<VariableValue>),
-+    Supports(bool, Vec<FunctionStatement>),
++    /// A nested `@supports` condition and body statements.
++    Supports(String, bool, Vec<FunctionStatement>),
++    /// A nested `@media` query list and body statements.
 +    Media(MediaList, Vec<FunctionStatement>),
++    /// A nested `@container` condition list and body statements.
 +    Container(Vec<Arc<ContainerCondition>>, Vec<FunctionStatement>),
 +}
 +
@@ -13278,16 +13430,23 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +pub struct FunctionRule {
 +    /// The function name including its two leading dashes.
 +    pub name: Atom,
-+    pub(crate) parameters: Vec<Parameter>,
-+    pub(crate) returns: Descriptor,
-+    pub(crate) statements: Vec<FunctionStatement>,
++    /// The ordered parameter declarations.
++    pub parameters: Vec<Parameter>,
++    /// The function return type descriptor.
++    pub returns: Descriptor,
++    /// The parsed body statements.
++    pub statements: Vec<FunctionStatement>,
 +    text: String,
 +}
 +
++/// One formal parameter of an `@function` rule.
 +#[derive(Clone, Debug, ToShmem)]
-+pub(crate) struct Parameter {
++pub struct Parameter {
++    /// Parameter name without the leading `--`.
 +    pub name: Name,
++    /// Parameter type syntax descriptor.
 +    pub syntax: Descriptor,
++    /// Optional default value tokens.
 +    pub default: Option<Arc<VariableValue>>,
 +}
 +
@@ -13321,6 +13480,25 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +    pub fn from_css(context: &ParserContext, prelude: &str, body: &str) -> Result<Self, ParseError> {
 +        let signature = Parser::new(prelude).parse_entirely(|i| Self::prelude(context, i))?;
 +        Ok(signature.parse_body(context, &mut Parser::new(body)))
++    }
++
++    /// Parse the statements of a `@function` body block (for CSSOM inspection/mutation).
++    pub fn parse_statements(context: &ParserContext, body: &str) -> Vec<FunctionStatement> {
++        let mut statements = Vec::new();
++        let mut ctx = ParserContext::new(
++            context.stylesheet_origin,
++            context.url_data,
++            None,
++            context.parsing_mode,
++            context.quirks_mode,
++            context.namespaces.clone(),
++            None,
++            None,
++            Default::default(),
++        );
++        let mut input = Parser::new(body);
++        for _ in RuleBodyParser::new(&mut input, &mut BodyParser { context: &mut ctx, statements: &mut statements }) {}
++        statements
 +    }
 +
 +    pub(crate) fn prelude(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -13399,7 +13577,7 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +}
 +
 +enum ConditionalPrelude {
-+    Supports(bool),
++    Supports(String, bool),
 +    Media(MediaList),
 +    Container(Vec<Arc<ContainerCondition>>),
 +}
@@ -13420,7 +13598,8 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +    ) -> Result<Self::Prelude, ParseError> {
 +        if name.eq_ignore_ascii_case("supports") {
 +            let cond = SupportsCondition::parse(input)?;
-+            return Ok(ConditionalPrelude::Supports(cond.eval(self.context)));
++            let text = cond.to_css_string();
++            return Ok(ConditionalPrelude::Supports(text, cond.eval(self.context)));
 +        }
 +        if name.eq_ignore_ascii_case("media") {
 +            return Ok(ConditionalPrelude::Media(MediaList::parse(self.context, input)));
@@ -13444,7 +13623,7 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +        let mut nested = Vec::new();
 +        for _ in RuleBodyParser::new(input, &mut BodyParser { context: self.context, statements: &mut nested }) {}
 +        let stmt = match prelude {
-+            ConditionalPrelude::Supports(ok) => FunctionStatement::Supports(ok, nested),
++            ConditionalPrelude::Supports(text, ok) => FunctionStatement::Supports(text, ok, nested),
 +            ConditionalPrelude::Media(media) => FunctionStatement::Media(media, nested),
 +            ConditionalPrelude::Container(conds) => FunctionStatement::Container(conds, nested),
 +        };
@@ -14365,7 +14544,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-06 18:41:58
++++ b/stylist.rs	2026-12-07 04:16:43
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -15267,7 +15446,7 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                                        }
 +                                        record_function_media(body, device, quirks_mode, custom_media, guard, results);
 +                                    },
-+                                    crate::stylesheets::function_rule::FunctionStatement::Supports(_, body)
++                                    crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
 +                                    | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
 +                                        record_function_media(body, device, quirks_mode, custom_media, guard, results);
 +                                    },
@@ -15371,7 +15550,7 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                                        return false;
 +                                    }
 +                                },
-+                                crate::stylesheets::function_rule::FunctionStatement::Supports(_, body)
++                                crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
 +                                | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
 +                                    if !function_media_matches(body, device, quirks_mode, custom_media, guard, results) {
 +                                        return false;
@@ -15738,7 +15917,7 @@ diff -ruN a/substitution/env.rs b/substitution/env.rs
                      .environment()
 diff -ruN a/substitution/function.rs b/substitution/function.rs
 --- a/substitution/function.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/substitution/function.rs	2026-12-01 17:15:45
++++ b/substitution/function.rs	2026-12-07 04:16:43
 @@ -0,0 +1,370 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -15986,7 +16165,7 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +                }
 +            }
 +            FunctionStatement::Result(val) => *result = Some(val.clone()),
-+            FunctionStatement::Supports(ok, nested) => {
++            FunctionStatement::Supports(_, ok, nested) => {
 +                if *ok {
 +                    collect_statements(nested, cx, locals, result);
 +                }

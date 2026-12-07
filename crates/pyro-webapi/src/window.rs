@@ -435,6 +435,7 @@ where
     crate::audio_worklet::define_globals(def);
     crate::lazy_module::lazy_globals!(def, crate::pseudo_element::MODULE, "CSSPseudoElement");
     crate::typed_om::define_globals(def);
+    crate::css_parser_api::define_globals(def);
     crate::trusted_types::define_globals(def);
     crate::trusted_types::define_parser_options_global(def);
     def.global_value_accessor(
@@ -460,6 +461,7 @@ where
         |s, w| {
             let value = css_namespace(s)?;
             crate::typed_om::add_factories(s, w.page(), value)?;
+            crate::css_parser_api::add_methods(s, w.page(), value)?;
             css_namespace_property(s, w.page(), value)?;
             Ok(value)
         },
@@ -1834,7 +1836,9 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     define.as_object().expect("Object.defineProperty").call(None, &[o.value(), tag, tag_descriptor.value()])?;
     let descriptor = s.object();
     descriptor.set_atom("value", s.number(1.0))?;
-    define.as_object().expect("Object.defineProperty").call(None, &[escape.value(), s.string("length"), descriptor.value()])?;
+    let define_fn = define.as_object().expect("Object.defineProperty");
+    define_fn.call(None, &[supports.value(), s.string("length"), descriptor.value()])?;
+    define_fn.call(None, &[escape.value(), s.string("length"), descriptor.value()])?;
     let register = s.function("registerProperty", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let def = a.get(0);
