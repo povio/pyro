@@ -93,12 +93,12 @@
   tag(NavigatorUAData, 'NavigatorUAData');
 
   const NAMES = new Set([
-    'accelerometer', 'ambient-light-sensor', 'background-fetch', 'background-sync', 'camera', 'captured-surface-control',
+    'accelerometer', 'ambient-light-sensor', 'background-fetch', 'background-sync', 'bluetooth', 'camera', 'captured-surface-control',
     'clipboard-read', 'clipboard-write', 'display-capture', 'fullscreen', 'geolocation', 'gyroscope', 'idle-detection',
     'keyboard-lock', 'local-fonts', 'magnetometer', 'microphone', 'midi', 'nfc', 'notifications',
     'payment-handler', 'periodic-background-sync', 'persistent-storage', 'pointer-lock', 'push',
     'screen-wake-lock', 'speaker-selection', 'storage-access', 'system-wake-lock',
-    'top-level-storage-access', 'window-management',
+    'top-level-storage-access', 'window-management', 'xr-spatial-tracking',
   ]);
 
   const statusData = new WeakMap();
