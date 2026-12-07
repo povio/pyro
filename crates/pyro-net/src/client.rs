@@ -643,7 +643,7 @@ impl Shared {
             "gzip, deflate, br, zstd"
         };
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(encodings));
-        if req.body.is_none() && matches!(req.method, Method::POST | Method::PUT) {
+        if req.body.as_ref().is_none_or(Bytes::is_empty) && matches!(req.method, Method::POST | Method::PUT) {
             h.entry(header::CONTENT_LENGTH).or_insert(HeaderValue::from_static("0"));
         }
         if let Some(origin) = &req.origin {
@@ -683,7 +683,7 @@ impl Shared {
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
         let send_cookies = includes_credentials(req.hop_credentials(same_origin), same_origin);
         if send_cookies && !req.cross_site_prefetch && !h.contains_key(header::COOKIE) && !cookies_blocked(req, &req.url) {
-            let (ctx, ancestor) = cookie_site_context(req, origin_url);
+            let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
             let cookie = {
                 let mut jar = jar_of(req, cookies).lock().unwrap();
                 if jar.is_empty() {
@@ -775,14 +775,18 @@ fn cookies_blocked(request: &Request, url: &Url) -> bool {
 /// The SameSite context a request's cookies are chosen in, and whether it runs below a cross-site
 /// ancestor (the partition test): shared by the `Cookie` header and Device Bound Session
 /// Credentials' "is a bound cookie missing from this request".
-fn cookie_site_context(req: &Request, origin_url: Option<&Url>) -> (SiteContext, bool) {
+fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (SiteContext, bool) {
     let top = matches!(req.destination, Destination::Document);
     let safe = matches!(req.method, Method::GET | Method::HEAD);
     let ancestor = cookie_partition_cross_site(req, &req.url);
     let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
         SiteContext::CrossSite
-    } else if req.mode == RequestMode::Navigate && req.origin.is_none() {
-        SiteContext::SameSite
+    } else if site == FetchSite::CrossSite {
+        if top && safe {
+            SiteContext::CrossSiteTopLevelSafe
+        } else {
+            SiteContext::CrossSite
+        }
     } else if req.origin.is_some() && origin_url.is_none() {
         if top && safe {
             SiteContext::CrossSiteTopLevelSafe
@@ -812,7 +816,7 @@ fn response_cookie_site(request: &Request, url: &Url) -> SiteContext {
     if cookie_partition_cross_site(request, url) {
         return SiteContext::CrossSite;
     }
-    match request.origin.as_deref() {
+    match request.origin.as_deref().or(request.initiator_origin.as_deref()) {
         Some(origin) => Url::parse(origin).map_or(SiteContext::CrossSite, |origin| site_context(Some(&origin), url, false, false)),
         None => SiteContext::SameSite,
     }
@@ -2522,16 +2526,16 @@ fn hop_site(req: &Request, origin_url: Option<&Url>) -> FetchSite {
     // whatever its origin is (the ID assertion POST names the relying party's origin in `Origin`, which can be
     // the IdP's own): it carries no `SameSite=Lax` cookie either (fedcm.rs `fetch`), and `Sec-Fetch-Site` must not
     // tell the IdP it is a same-origin request when the cookies were kept back as for a cross-site one.
-    if req.destination == Destination::WebIdentity && req.cross_site_ancestor {
+    if (req.destination == Destination::WebIdentity && req.cross_site_ancestor) || req.cross_site_redirect {
         return FetchSite::CrossSite;
     }
     match (&req.origin, &req.referrer, &req.initiator_origin) {
         (Some(_), _, _) => FetchSite::of(origin_url, &req.url),
-        (None, Some(referrer), _) => FetchSite::of(Some(referrer), &req.url),
-        (None, None, Some(init)) => {
+        (None, _, Some(init)) => {
             let init_url = Url::parse(init).ok();
             FetchSite::of(init_url.as_ref(), &req.url)
         }
+        (None, Some(referrer), None) => FetchSite::of(Some(referrer), &req.url),
         (None, None, None) => FetchSite::None,
     }
 }

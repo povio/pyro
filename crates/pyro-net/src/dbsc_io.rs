@@ -72,7 +72,7 @@ impl Io {
     }
 
     async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>) -> bool {
-        let (ctx, ancestor) = cookie_site_context(req, origin_url);
+        let (ctx, ancestor) = cookie_site_context(req, origin_url, hop_site(req, origin_url));
         let partition = request_cookie_partition(req, &req.url).map(Cow::into_owned);
         // Who started the request: its own origin, or for a navigation the document that started it; the
         // browser only for a top-level navigation nobody started, never for a frame's load.

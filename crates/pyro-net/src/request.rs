@@ -383,6 +383,8 @@ pub struct Request {
     pub is_history_navigation: bool,
     /// True for a user-activated document navigation (`Sec-Fetch-User: ?1`).
     pub user_activated: bool,
+    /// True once any hop in a multi-hop navigation redirect chain crossed sites.
+    pub cross_site_redirect: bool,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -559,6 +561,7 @@ impl Request {
             is_reload_navigation: false,
             is_history_navigation: false,
             user_activated: false,
+            cross_site_redirect: false,
         }
     }
 }
