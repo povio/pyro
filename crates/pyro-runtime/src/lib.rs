@@ -193,7 +193,7 @@ mod wake {
                     (if w.read.get() { libc::POLLIN } else { 0 }) | (if w.write.get() { libc::POLLOUT } else { 0 });
                 (events != 0).then(|| libc::pollfd { fd: w.fd, events, revents: 0 })
             });
-            let mut fds = [libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 }; 4];
+            let mut fds = [libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 }; 7];
             let mut nfds = 0;
             if !self.1.get() {
                 nfds += 1;
@@ -205,7 +205,7 @@ mod wake {
             }
             // Not while the owner has yet to hear of the last wake: one that
             // is closed at the other end stays ready.
-            let also = watch.filter(|w| !w.ready.get()).map_or([-1; 2], |w| w.also.get());
+            let also = watch.filter(|w| !w.ready.get()).map_or([-1; 5], |w| w.also.get());
             for fd in also.into_iter().filter(|fd| *fd >= 0) {
                 fds[nfds] = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                 nfds += 1;
@@ -756,7 +756,7 @@ pub struct FdWatch {
     /// Descriptors the loop wakes for as well once they are readable or
     /// closed at the other end (-1: none).
     #[cfg_attr(not(unix), allow(dead_code))]
-    also: Cell<[i32; 2]>,
+    also: Cell<[i32; 5]>,
 }
 
 impl FdWatch {
@@ -766,17 +766,17 @@ impl FdWatch {
             read: Cell::new(false),
             write: Cell::new(false),
             ready: Cell::new(false),
-            also: Cell::new([-1; 2]),
+            also: Cell::new([-1; 5]),
         })
     }
 
-    /// Wakes the loop for up to two more descriptors too, whatever the
+    /// Wakes the loop for up to five more descriptors too, whatever the
     /// interest in the first: when one is readable or its other end is
     /// closed (a pipe whose writer is the process this one lives for). A
     /// negative descriptor is none. One wake until the owner has asked
     /// ([`FdWatch::take_ready`]), which must then read it or stop watching:
     /// a descriptor that stays readable wakes the loop again.
-    pub fn also_wake_for(&self, fds: [i32; 2]) {
+    pub fn also_wake_for(&self, fds: [i32; 5]) {
         self.also.set(fds);
     }
 
@@ -1521,7 +1521,7 @@ mod tests {
         let mut st = St::default();
         let watch = FdWatch::new(idle_rx.as_raw_fd());
         watch.set_interest(true, false);
-        watch.also_wake_for([-1, ours.as_raw_fd()]);
+        watch.also_wake_for([-1, -1, -1, -1, ours.as_raw_fd()]);
         lp.watch_fd(Some(watch.clone()));
         let closer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));

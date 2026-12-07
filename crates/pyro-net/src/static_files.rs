@@ -91,11 +91,12 @@ fn memory_file<'a>(files: &'a FileMap, relative: &Path) -> Option<&'a Arc<Static
 pub struct StaticFiles {
     roots: Arc<Vec<StaticRoot>>,
     spa_fallback: bool,
+    preload_thread: Option<Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>>,
 }
 
 impl Default for StaticFiles {
     fn default() -> Self {
-        Self { roots: Arc::new(Vec::new()), spa_fallback: true }
+        Self { roots: Arc::new(Vec::new()), spa_fallback: true, preload_thread: None }
     }
 }
 
@@ -116,11 +117,10 @@ pub struct StaticHit {
 }
 
 impl StaticFiles {
-    /// `roots`: (origin or URL, directory). Origins are normalized to
-    /// `scheme://host[:port]`; a later root for the same origin replaces an
-    /// earlier one. The directory must exist.
-    pub fn new(roots: Vec<(String, PathBuf)>) -> Result<Self, String> {
-        let mut out: Vec<StaticRoot> = Vec::new();
+    /// Validates and normalizes `(origin or URL, directory)` pairs without
+    /// spawning the preload thread or reading files into memory.
+    pub fn validate(roots: &[(String, PathBuf)]) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
         for (origin, dir) in roots {
             let url = Url::parse(origin.trim()).map_err(|e| format!("'{origin}': not an origin or URL ({e})"))?;
             let key = match url.origin() {
@@ -130,11 +130,22 @@ impl StaticFiles {
             if !dir.is_dir() {
                 return Err(format!("'{}': not a directory", dir.display()));
             }
-            match out.iter_mut().find(|r| r.origin == key) {
-                Some(root) => root.dir = dir,
-                None => out.push(StaticRoot { origin: key, dir, files: Preloaded::default() }),
+            match out.iter_mut().find(|(o, _)| o == &key) {
+                Some((_, d)) => *d = dir.clone(),
+                None => out.push((key, dir.clone())),
             }
         }
+        Ok(out)
+    }
+
+    /// `roots`: (origin or URL, directory). Origins are normalized to
+    /// `scheme://host[:port]`; a later root for the same origin replaces an
+    /// earlier one. The directory must exist.
+    pub fn new(roots: Vec<(String, PathBuf)>) -> Result<Self, String> {
+        let out: Vec<StaticRoot> = Self::validate(&roots)?
+            .into_iter()
+            .map(|(origin, dir)| StaticRoot { origin, dir, files: Preloaded::default() })
+            .collect();
         let roots = Arc::new(out);
         let reader = roots.clone();
         // Reads happen off the caller's thread; a thread spawn failure means
@@ -147,12 +158,29 @@ impl StaticFiles {
                 root.files.set(files);
             }
         };
-        if !roots.is_empty()
-            && std::thread::Builder::new().name("pyro-static-preload".into()).spawn(read.clone()).is_err()
-        {
-            read();
+        let preload_thread = if !roots.is_empty() {
+            match std::thread::Builder::new().name("pyro-static-preload".into()).spawn(read.clone()) {
+                Ok(handle) => Some(Arc::new(std::sync::Mutex::new(Some(handle)))),
+                Err(_) => {
+                    read();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self { roots, spa_fallback: true, preload_thread })
+    }
+
+    /// Waits for the background preload thread (if any) to exit so no worker
+    /// thread remains alive across a subsequent `fork()`.
+    pub fn join_preload(&self) -> std::thread::Result<()> {
+        if let Some(slot) = &self.preload_thread {
+            if let Some(handle) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return handle.join();
+            }
         }
-        Ok(Self { roots, spa_fallback: true })
+        Ok(())
     }
 
     /// When disabled, missing navigation paths fall through to normal HTTP,
@@ -273,11 +301,11 @@ fn preload(dir: &Path, budget: usize) -> HashMap<String, Arc<StaticFile>> {
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if meta.is_dir() {
                 stack.push(path);
                 continue;
             }
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
             if !meta.is_file() || used.saturating_add(meta.len() as usize) > budget {
                 continue;
             }
@@ -457,13 +485,24 @@ mod tests {
         assert!(StaticFiles::new(vec![("data:text/html,x".into(), dir.path().to_path_buf())]).is_err());
         assert!(StaticFiles::new(vec![("http://a.test".into(), dir.path().join("nope"))]).is_err());
         assert!(StaticFiles::new(vec![("nonsense".into(), dir.path().to_path_buf())]).is_err());
+        assert_eq!(
+            StaticFiles::validate(&[
+                ("http://a.test:80".into(), dir.path().to_path_buf()),
+                ("http://a.test".into(), dir.path().join("assets")),
+            ])
+            .unwrap(),
+            vec![("http://a.test".to_string(), dir.path().join("assets"))]
+        );
+        assert!(StaticFiles::validate(&[("http://a.test".into(), dir.path().join("nope"))]).is_err());
         let files = StaticFiles::new(vec![
             ("http://a.test:80".into(), dir.path().to_path_buf()),
             ("http://a.test".into(), dir.path().join("assets")),
         ])
         .unwrap();
+        files.join_preload().unwrap();
         assert_eq!(files.summary(), vec![("http://a.test".to_string(), dir.path().join("assets"))]);
         assert!(StaticFiles::default().is_empty());
+        StaticFiles::default().join_preload().unwrap();
     }
 
     #[test]

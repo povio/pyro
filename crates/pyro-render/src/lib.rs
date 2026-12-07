@@ -979,6 +979,12 @@ pub fn fork_safe_fonts() -> bool {
     pyro_canvas::fonts::fork_safe_fonts()
 }
 
+/// Enables or disables parallel Stylo/Rayon layout (`false` inside a
+/// `serve --fork` template so thread pools are not spawned before `fork()`).
+pub fn set_parallel_layout(enabled: bool) {
+    blitz_dom::set_parallel_layout(enabled);
+}
+
 /// The process's fonts (`pyro_canvas::fonts`, shared with canvas text), with
 /// Blitz's list bullet font added once: every [`Renderer`] works on a clone.
 pub fn media_font_metrics() -> Box<dyn style::device::servo::FontMetricsProvider> {

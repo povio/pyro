@@ -1,0 +1,225 @@
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+index 444a3b9c..07e5d3ba 100644
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -98,7 +98,7 @@ void JSDidFork(bool isChild)
+     }
+     VMTraps::releaseQueueAfterFork();
+ #if !USE(SYSTEM_MALLOC) && BUSE(LIBPAS)
+-    pas_scavenger_resume();
++    pas_scavenger_resume_lazy_for_fork();
+     bmalloc_prefault_supply_resume();
+ #endif
+ }
+@@ -630,7 +630,13 @@ void* JSObjectGetFunctionData(JSObjectRef object)
+ 
+ void JSContextGroupReleaseFreeMemory(JSContextGroupRef)
+ {
++#if !USE(SYSTEM_MALLOC) && BUSE(LIBPAS)
++    pas_scavenger_suspend();
+     WTF::releaseFastMallocFreeMemory();
++    pas_scavenger_resume_lazy();
++#else
++    WTF::releaseFastMallocFreeMemory();
++#endif
+ }
+ 
+ void JSSetDecommitReplacesPages(bool enable)
+diff --git a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp b/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
+index 1e7555ea..89af2ea7 100644
+--- a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
++++ b/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
+@@ -1140,7 +1140,11 @@ bool ExecutableAllocator::underMemoryPressure()
+     FixedVMPoolExecutableAllocator* allocator = g_jscConfig.fixedVMPoolExecutableAllocator;
+     if (!allocator)
+         return Base::underMemoryPressure();
+-    return allocator->bytesAllocated() > allocator->bytesReserved() / 2;
++    size_t bytesAllocated = allocator->bytesAllocated();
++    size_t bytesReserved = allocator->bytesReserved();
++    if (bytesReserved > bytesAllocated && bytesReserved - bytesAllocated >= 4 * MB)
++        return false;
++    return bytesAllocated > bytesReserved / 2;
+ }
+ 
+ double ExecutableAllocator::memoryPressureMultiplier(size_t addedMemoryUsage)
+@@ -1153,9 +1157,14 @@ double ExecutableAllocator::memoryPressureMultiplier(size_t addedMemoryUsage)
+     size_t bytesAvailable = allocator->bytesAvailable();
+     if (bytesAllocated >= bytesAvailable)
+         bytesAllocated = bytesAvailable;
++    constexpr size_t headroomThreshold = 4 * MB;
++    if (bytesAvailable > bytesAllocated && bytesAvailable - bytesAllocated >= headroomThreshold)
++        return 1.0;
+     double result = 1.0;
+     size_t divisor = bytesAvailable - bytesAllocated;
+-    if (divisor)
++    if (divisor && bytesAvailable > headroomThreshold)
++        result = static_cast<double>(headroomThreshold) / divisor;
++    else if (divisor)
+         result = static_cast<double>(bytesAvailable) / divisor;
+     if (result < 1.0)
+         result = 1.0;
+diff --git a/Source/JavaScriptCore/runtime/VMTraps.cpp b/Source/JavaScriptCore/runtime/VMTraps.cpp
+index 397a8f57..950a84df 100644
+--- a/Source/JavaScriptCore/runtime/VMTraps.cpp
++++ b/Source/JavaScriptCore/runtime/VMTraps.cpp
+@@ -358,6 +358,17 @@ private:
+ static std::atomic<WorkQueue*> vmTrapsQueue;
+ static std::once_flag vmTrapsQueueOnceKey;
+ 
++static ALWAYS_INLINE void pauseForForkHold()
++{
++#if CPU(ARM64)
++    asm volatile("yield" ::: "memory");
++#elif CPU(X86_64) || CPU(X86)
++    asm volatile("pause" ::: "memory");
++#else
++    WTF::compilerFence();
++#endif
++}
++
+ WorkQueue& VMTraps::queue()
+ {
+     std::call_once(vmTrapsQueueOnceKey, [&] {
+@@ -387,20 +398,31 @@ bool VMTraps::holdQueueForFork(Seconds timeout)
+     // ParkingLot bucket (whoever parks there next hangs) or one of the allocator's
+     // (the child aborts on it). Between two functions the thread holds none, so it
+     // waits there, and must take none to wait: no WTF::sleep, no Condition.
+-    WorkQueue* queue = vmTrapsQueue.load();
++    WorkQueue* queue = vmTrapsQueue.load(std::memory_order_acquire);
+     if (!queue)
+         return true;
+     uint64_t hold = ++vmTrapsQueueHolds;
+-    vmTrapsQueueHoldRequested.store(hold);
++    vmTrapsQueueHoldRequested.store(hold, std::memory_order_release);
+     queue->dispatch([hold] {
+-        vmTrapsQueueHoldReached.store(hold);
+-        while (vmTrapsQueueHoldRequested.load() == hold)
++        vmTrapsQueueHoldReached.store(hold, std::memory_order_release);
++        for (unsigned spin = 0; spin < 200 && vmTrapsQueueHoldRequested.load(std::memory_order_acquire) == hold; ++spin)
++            pauseForForkHold();
++        while (vmTrapsQueueHoldRequested.load(std::memory_order_acquire) == hold)
+             std::this_thread::sleep_for(std::chrono::microseconds(50));
+     });
+     MonotonicTime deadline = MonotonicTime::now() + timeout;
+-    while (vmTrapsQueueHoldReached.load() != hold) {
++    for (unsigned spin = 0; spin < 2000; ++spin) {
++        if (vmTrapsQueueHoldReached.load(std::memory_order_acquire) == hold)
++            return true;
++        if (MonotonicTime::now() > deadline) {
++            vmTrapsQueueHoldRequested.store(0, std::memory_order_release);
++            return false;
++        }
++        pauseForForkHold();
++    }
++    while (vmTrapsQueueHoldReached.load(std::memory_order_acquire) != hold) {
+         if (MonotonicTime::now() > deadline) {
+-            vmTrapsQueueHoldRequested.store(0);
++            vmTrapsQueueHoldRequested.store(0, std::memory_order_release);
+             return false;
+         }
+         // Not Thread::yield(): on Darwin that depresses this thread for a millisecond,
+@@ -412,7 +434,7 @@ bool VMTraps::holdQueueForFork(Seconds timeout)
+ 
+ void VMTraps::releaseQueueAfterFork()
+ {
+-    vmTrapsQueueHoldRequested.store(0);
++    vmTrapsQueueHoldRequested.store(0, std::memory_order_release);
+ }
+ 
+ void VMTraps::initializeSignals()
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_local_allocator_inlines.h b/Source/bmalloc/libpas/src/libpas/pas_local_allocator_inlines.h
+index 70358942..6d4b67b4 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_local_allocator_inlines.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_local_allocator_inlines.h
+@@ -483,7 +483,7 @@ pas_local_allocator_refill_with_known_config(
+         pas_log("Using allocator %p\n", allocator);
+     pas_local_allocator_scavenger_data_did_use_for_allocation(&allocator->scavenger_data);
+     
+-    if (pas_scavenger_did_create_eligible()) {
++    if (!pas_scavenger_defer_alloc_wakeup && pas_scavenger_did_create_eligible()) {
+         if (pas_segregated_page_config_heap_lock_hold_mode(page_config) == pas_lock_is_not_held)
+             pas_scavenger_notify_eligibility_if_needed();
+         else
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_scavenger.c b/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
+index 9bfee19f..e7a895b6 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
+@@ -54,6 +54,7 @@ static const bool verbose = false;
+ static bool is_shut_down_enabled = true;
+ 
+ bool pas_scavenger_is_enabled = true;
++bool pas_scavenger_defer_alloc_wakeup = false;
+ bool pas_scavenger_eligibility_notification_has_been_deferred = false;
+ pas_scavenger_state pas_scavenger_current_state = pas_scavenger_state_no_thread;
+ 
+@@ -590,6 +591,36 @@ void pas_scavenger_resume(void)
+     pas_scavenger_notify_eligibility_if_needed();
+ }
+ 
++static void resume_lazy_impl(bool for_fork)
++{
++    pas_scavenger_data* data;
++    data = ensure_data_instance(pas_lock_is_not_held);
++    pthread_mutex_lock(&data->lock);
++
++    PAS_ASSERT(pas_scavenger_should_suspend_count);
++
++    if (for_fork) {
++        /* Do not spawn or wake the scavenger merely on first allocation refill in a
++           fork template or child; real page-sharing eligibility from freed pages still wakes it. */
++        pas_scavenger_defer_alloc_wakeup = true;
++        pas_scavenger_eligibility_notification_has_been_deferred = false;
++        pas_fence();
++    }
++    pas_scavenger_should_suspend_count--;
++
++    pthread_mutex_unlock(&data->lock);
++}
++
++void pas_scavenger_resume_lazy(void)
++{
++    resume_lazy_impl(false);
++}
++
++void pas_scavenger_resume_lazy_for_fork(void)
++{
++    resume_lazy_impl(true);
++}
++
+ void pas_scavenger_clear_all_non_tlc_caches(void)
+ {
+     pas_baseline_allocator_table_for_all(pas_allocator_scavenge_force_stop_action);
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_scavenger.h b/Source/bmalloc/libpas/src/libpas/pas_scavenger.h
+index 28868d2f..0a3cc511 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_scavenger.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_scavenger.h
+@@ -81,6 +81,7 @@ struct pas_scavenger_data {
+ 
+ /* This is available extern for testing and debugging only. */
+ PAS_API extern bool pas_scavenger_is_enabled;
++PAS_API extern bool pas_scavenger_defer_alloc_wakeup;
+ PAS_API extern bool pas_scavenger_eligibility_notification_has_been_deferred;
+ PAS_API extern pas_scavenger_state pas_scavenger_current_state;
+ PAS_API extern unsigned pas_scavenger_should_suspend_count;
+@@ -135,6 +136,8 @@ PAS_API void pas_scavenger_notify_eligibility_if_needed(void);
+ 
+ PAS_API void pas_scavenger_suspend(void);
+ PAS_API void pas_scavenger_resume(void);
++PAS_API void pas_scavenger_resume_lazy(void);
++PAS_API void pas_scavenger_resume_lazy_for_fork(void);
+ 
+ PAS_API void pas_scavenger_clear_all_non_tlc_caches(void);
+ PAS_API void pas_scavenger_clear_all_caches_except_remote_tlcs(void);
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c b/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c
+index 3985a3fb..56946306 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_thread_local_cache.c
+@@ -921,7 +921,7 @@ void pas_thread_local_cache_did_fork_in_child(void)
+ 
+     pas_heap_lock_lock();
+     for (node = pas_thread_local_cache_node_first; node; node = node->next) {
+-        if (node->cache && node->cache->thread != pthread_self())
++        if (node->cache && !node->cache->is_orphaned && node->cache->thread != pthread_self())
+             node->cache->is_orphaned = true;
+     }
+     pas_heap_lock_unlock();

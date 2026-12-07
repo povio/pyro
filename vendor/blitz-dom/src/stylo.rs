@@ -259,7 +259,7 @@ impl crate::document::BaseDocument {
             // - Above threshold with `StyleThreading::Sequential`: `try_lock()` so a single-document
             //   large layout uses Stylo's parallel pool while concurrent multi-document resolves
             //   fall back to sequential with zero lock contention.
-            let traversal_lock = if !enough_work {
+            let traversal_lock = if !crate::parallel_layout_enabled() || !enough_work {
                 None
             } else if matches!(self.style_threading, StyleThreading::Parallel) {
                 Some(

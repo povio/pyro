@@ -3163,7 +3163,8 @@ impl BaseDocument {
             }
         }
 
-        let results: Vec<ConstructionTaskResult> = if deferred_construction_nodes.len() >= PARALLEL_INLINE_THRESHOLD {
+        let results: Vec<ConstructionTaskResult> =
+            if crate::parallel_layout_enabled() && deferred_construction_nodes.len() >= PARALLEL_INLINE_THRESHOLD {
             let line_break_override = self.layout_ctx.line_break_override();
             let scale = self.viewport.scale();
             let nodes = &self.nodes;

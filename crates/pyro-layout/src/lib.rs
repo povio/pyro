@@ -43,6 +43,7 @@ static IN_TEMPLATE: AtomicBool = AtomicBool::new(false);
 /// leaving it (`false`).
 pub fn set_fork_template(template: bool) {
     IN_TEMPLATE.store(template, Ordering::Relaxed);
+    pyro_render::set_parallel_layout(!template);
 }
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
