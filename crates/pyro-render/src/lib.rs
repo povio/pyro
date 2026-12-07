@@ -3091,11 +3091,7 @@ impl Renderer {
         let started = Instant::now();
         let mut timings = Timings::default();
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
-        let (w, h, dpr, dark, print) = viewport;
-        if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) != (w, h, dpr.to_bits(), dark, print)
-        {
-            return Err(RenderError::BadArea("the viewport changed".into()));
-        }
+        let vp_changed = update_mirror_viewport(m, viewport);
         let mut fast_style_tracked: Option<(u64, usize, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
         let has_structural = changes.iter().any(|c| {
             matches!(
@@ -3104,7 +3100,13 @@ impl Renderer {
                     | pyro_dom::snapshot::FastDomChange::InsertPlain { .. }
             )
         });
-        if !has_structural && style_only && m.live_fb_meta.is_some() && !changes.is_empty() && changes.len() <= 16 {
+        if !vp_changed
+            && !has_structural
+            && style_only
+            && m.live_fb_meta.is_some()
+            && !changes.is_empty()
+            && changes.len() <= 16
+        {
             let mut mutated_els = Vec::new();
             let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
             for change in changes {
@@ -3235,11 +3237,7 @@ impl Renderer {
         let started = Instant::now();
         let mut timings = Timings::default();
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
-        let (w, h, dpr, dark, print) = viewport;
-        if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) != (w, h, dpr.to_bits(), dark, print)
-        {
-            return Err(RenderError::BadArea("the viewport changed".into()));
-        }
+        update_mirror_viewport(m, viewport);
         m.last_fast_style_only_safe = false;
         m.apply_delta(ops).map_err(|_| RenderError::BadArea("the delta does not fit the document".into()))?;
         m.set_popover_anchors(anchors);
@@ -8151,6 +8149,34 @@ fn viewport_of(snap: &Snapshot) -> BlitzViewport {
     );
     viewport.input = snap.input;
     viewport
+}
+
+fn update_mirror_viewport(m: &mut mirror::Mirror, viewport: (u32, u32, f64, bool, bool)) -> bool {
+    let (w, h, dpr, dark, print) = viewport;
+    let dpr_bits = dpr.to_bits();
+    if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) == (w, h, dpr_bits, dark, print) {
+        return false;
+    }
+    let clamped_dpr = dpr.clamp(0.1, 16.0);
+    let physical = |css: u32| (css as f64 * clamped_dpr).round() as u32;
+    let mut vp = BlitzViewport::new(
+        physical(w),
+        physical(h),
+        clamped_dpr as f32,
+        if dark { ColorScheme::Dark } else { ColorScheme::Light },
+    );
+    vp.input = m.viewport.5;
+    m.doc.set_viewport(vp);
+    m.doc.set_media_type(media_type(print));
+    m.viewport.0 = w;
+    m.viewport.1 = h;
+    m.viewport.2 = dpr_bits;
+    m.viewport.3 = dark;
+    m.viewport.4 = print;
+    m.live_fb_meta = None;
+    m.cached_scene_hash = None;
+    m.geometry = Default::default();
+    true
 }
 
 pub type ViewportKey = (u32, u32, u64, bool, bool, InputCapabilities, MediaEnvironment);

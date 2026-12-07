@@ -732,8 +732,9 @@ impl BlitzGeometry {
                 }
             }
         });
+        let mut same_base = false;
         // The changes since the last sync, when the journal covers them and
-        // neither sheets nor viewport changed: no whole-tree snapshot or diff.
+        // neither sheets nor base/media changed: no whole-tree snapshot or diff.
         if let Some((version, generation, vp, invalidations)) = last {
             // Sheets changed: when only `<style>` texts did (a script
             // appending rules), their texts go with the delta.
@@ -746,10 +747,11 @@ impl BlitzGeometry {
             };
             let base = self.document_base(dom, style.document());
             let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
-            let same_base = { let previous = self.snapshot_base.borrow(); previous.0 == base.text && previous.1 == location }
+            same_base = { let previous = self.snapshot_base.borrow(); previous.0 == base.text && previous.1 == location }
                 && self.snapshot_quirks.get()
                     == (dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document()));
-            if let (Some(restyled), true) = (restyled, vp == viewport && same_base) {
+            let same_media = vp.5 == viewport.5 && vp.6 == viewport.6;
+            if let (Some(restyled), true) = (restyled, same_media && same_base) {
                 let profiling = pyro_render::profiling::on();
                 let no_dom_changes = version == now.0 && restyled.is_empty();
                 // Zero-copy fast path for in-place text edits and plain-element attribute
@@ -853,7 +855,7 @@ impl BlitzGeometry {
         let has_mirror = RENDERER.with(|r| {
             r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_mirror(self.page)))
         });
-        let timings = if !has_mirror {
+        let timings = if !has_mirror || !same_base {
             let Some((snap, base)) = self.snapshot_header(dom, style) else { return };
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;

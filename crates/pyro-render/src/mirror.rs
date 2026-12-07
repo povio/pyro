@@ -1005,7 +1005,7 @@ impl Mirror {
         }
         drop(m);
         self.sheets.clone_from(sheets);
-        self.tree = Some(tree.clone());
+        self.tree = (tree.nodes.len() <= 256).then(|| tree.clone());
         self.debug_check_keys();
         Ok(mutations)
     }
