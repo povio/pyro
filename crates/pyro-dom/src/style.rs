@@ -114,43 +114,84 @@ pub enum TextTransform {
     MathAuto,
 }
 
-impl TextTransform {
-    /// `None` for an invalid value, which drops the declaration.
-    fn parse(value: &str) -> Option<TextTransform> {
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct TextTransformSpec {
+    pub case: TextTransform,
+    pub full_width: bool,
+    pub full_size_kana: bool,
+}
+
+impl TextTransformSpec {
+    pub fn is_empty(self) -> bool {
+        matches!(self.case, TextTransform::Inherit | TextTransform::None)
+            && !self.full_width
+            && !self.full_size_kana
+    }
+
+    fn parse(value: &str) -> Option<Self> {
         let t = value.trim();
         let ci = |k: &str| t.eq_ignore_ascii_case(k);
         if ci("inherit") || ci("unset") || ci("revert") || ci("revert-layer") {
-            return Some(TextTransform::Inherit);
+            return Some(Self { case: TextTransform::Inherit, ..Self::default() });
         }
         if ci("initial") || ci("none") {
-            return Some(TextTransform::None);
+            return Some(Self { case: TextTransform::None, ..Self::default() });
         }
-        let mut result = None;
+        let mut case = None;
+        let mut full_width = false;
+        let mut full_size_kana = false;
         let mut any = false;
         for token in t.split(is_ascii_ws_char).filter(|s| !s.is_empty()) {
             any = true;
-            let case = if token.eq_ignore_ascii_case("uppercase") {
+            if token.eq_ignore_ascii_case("full-width") {
+                if full_width || case == Some(TextTransform::MathAuto) {
+                    return None;
+                }
+                full_width = true;
+                continue;
+            }
+            if token.eq_ignore_ascii_case("full-size-kana") {
+                if full_size_kana || case == Some(TextTransform::MathAuto) {
+                    return None;
+                }
+                full_size_kana = true;
+                continue;
+            }
+            let parsed = if token.eq_ignore_ascii_case("uppercase") {
                 TextTransform::Uppercase
             } else if token.eq_ignore_ascii_case("lowercase") {
                 TextTransform::Lowercase
             } else if token.eq_ignore_ascii_case("capitalize") {
                 TextTransform::Capitalize
             } else if token.eq_ignore_ascii_case("math-auto") {
+                if full_width || full_size_kana {
+                    return None;
+                }
                 TextTransform::MathAuto
-            } else if token.eq_ignore_ascii_case("full-width") || token.eq_ignore_ascii_case("full-size-kana") {
-                continue;
             } else {
                 return None;
             };
-            if result.is_some() {
+            if case.is_some() {
                 return None;
             }
-            result = Some(case);
+            case = Some(parsed);
         }
         if !any {
             return None;
         }
-        Some(result.unwrap_or(TextTransform::None))
+        Some(Self {
+            case: case.unwrap_or(TextTransform::None),
+            full_width,
+            full_size_kana,
+        })
+    }
+}
+
+impl TextTransform {
+    /// `None` for an invalid value, which drops the declaration.
+    #[allow(dead_code)]
+    fn parse(value: &str) -> Option<TextTransform> {
+        TextTransformSpec::parse(value).map(|s| s.case)
     }
 
     /// The computed-value keyword, as getComputedStyle reports it.
@@ -672,6 +713,8 @@ pub struct ComputedStyle {
     pub pan_denied: u8,
     /// Own cascaded text-transform (`Inherit` takes the parent's).
     pub text_transform: TextTransform,
+    pub text_transform_full_width: bool,
+    pub text_transform_full_size_kana: bool,
     pub white_space: WhiteSpace,
     pub absolutely_positioned: bool,
     pub floated: bool,
@@ -2028,6 +2071,11 @@ impl StyleEngine {
         self.sheets.iter().map(|s| s.owner).collect()
     }
 
+    /// Whether `owner` is already registered in the sheet list.
+    pub fn has_sheet(&self, owner: NodeId) -> bool {
+        self.sheets.iter().any(|s| s.owner == owner)
+    }
+
     /// Registers every connected HTML `<style>` element of the document not
     /// registered yet, in tree order, as a [`SheetSource::StyleElement`].
     pub fn discover_style_elements(&mut self, dom: &Dom) {
@@ -2040,6 +2088,7 @@ impl StyleEngine {
                     .is_some_and(|e| (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style"))
             })
             .collect();
+        let mut added = false;
         for n in found {
             if !self.sheets.iter().any(|s| s.owner == n) {
                 self.revisions += 1;
@@ -2050,9 +2099,12 @@ impl StyleEngine {
                     disabled: false,
                     disabled_at: 0,
                 });
+                added = true;
             }
         }
-        self.sheets_added();
+        if added {
+            self.sheets_added();
+        }
     }
 
     /// Opens or closes a popover (`:popover-open`), which the UA rules read.
@@ -2283,16 +2335,25 @@ impl StyleEngine {
     /// Computed text-transform: the nearest own value up `parentElement`
     /// (StyleManager.zig:680-690).
     pub fn text_transform(&self, dom: &Dom, el: NodeId) -> TextTransform {
+        self.text_transform_spec(dom, el).case
+    }
+
+    /// Full computed `text-transform` spec (case + `full-width` / `full-size-kana`).
+    pub fn text_transform_spec(&self, dom: &Dom, el: NodeId) -> TextTransformSpec {
         let mut cur = Some(el);
         while let Some(e) = cur {
             if let Some(c) = self.computed(dom, e) {
                 if c.text_transform != TextTransform::Inherit {
-                    return c.text_transform;
+                    return TextTransformSpec {
+                        case: c.text_transform,
+                        full_width: c.text_transform_full_width,
+                        full_size_kana: c.text_transform_full_size_kana,
+                    };
                 }
             }
             cur = dom.parent_element(e).ok().flatten();
         }
-        TextTransform::None
+        TextTransformSpec { case: TextTransform::None, ..TextTransformSpec::default() }
     }
 
     /// StyleManager.zig:705-709.
@@ -2855,11 +2916,24 @@ fn derive_computed(
         width: size(&position.width, "width"),
         height: size(&position.height, "height"),
         pan_denied,
-        text_transform: if style.get_inherited_text().text_transform.is_empty() {
-            TextTransform::None
-        } else {
-            TextTransform::parse(&get("text-transform")).unwrap_or_default()
+        text_transform: {
+            use style::values::specified::text::TextTransformCase;
+            match style.get_inherited_text().text_transform.case() {
+                TextTransformCase::None => TextTransform::None,
+                TextTransformCase::Capitalize => TextTransform::Capitalize,
+                TextTransformCase::Uppercase => TextTransform::Uppercase,
+                TextTransformCase::Lowercase => TextTransform::Lowercase,
+                TextTransformCase::MathAuto => TextTransform::MathAuto,
+            }
         },
+        text_transform_full_width: style
+            .get_inherited_text()
+            .text_transform
+            .contains(style::values::computed::TextTransform::FULL_WIDTH),
+        text_transform_full_size_kana: style
+            .get_inherited_text()
+            .text_transform
+            .contains(style::values::computed::TextTransform::FULL_SIZE_KANA),
         white_space: match style.get_inherited_text().slow_clone_white_space_collapse() {
             style::computed_values::white_space_collapse::T::Collapse => WhiteSpace::Collapse,
             style::computed_values::white_space_collapse::T::PreserveBreaks => WhiteSpace::PreserveBreaks,

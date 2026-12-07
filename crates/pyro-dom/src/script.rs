@@ -204,6 +204,15 @@ impl Dom {
         !self.resources.events.is_empty()
     }
 
+    /// Connected/changed `<style>` nodes still waiting in the resource-event queue.
+    pub fn pending_style_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.resources
+            .events
+            .iter()
+            .filter(|e| e.kind == ResourceKind::StyleText && e.reason != ResourceReason::Removed)
+            .map(|e| e.node)
+    }
+
     /// The `<img>` elements that had a relevant mutation (their `src`, `srcset`, `sizes`,
     /// `width`, `crossorigin` or `referrerpolicy` changed, or they or a `<source>` sibling came
     /// into or left a `<picture>` parent) since the last call, in order, repeated per mutation.

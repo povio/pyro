@@ -2096,12 +2096,16 @@ impl BaseDocument {
                 _ => (0.0, 0.0),
             };
             let (bl, bt) = ((layout.border.left + gl) as f64, (layout.border.top + gt) as f64);
-            overflow = overflow.union(Rect::new(
-                (grid.left as f64 + bl) * scale,
-                (grid.top as f64 + bt) * scale,
-                (grid.right as f64 + bl) * scale,
-                (grid.bottom as f64 + bt) * scale,
-            ));
+            overflow = unite_overflow(
+                overflow,
+                Rect::new(
+                    (grid.left as f64 + bl) * scale,
+                    (grid.top as f64 + bt) * scale,
+                    (grid.right as f64 + bl) * scale,
+                    (grid.bottom as f64 + bt) * scale,
+                )
+                .union(scrollport),
+            );
         }
 
         // pyro: a right-to-left item's outside marker, painted after its border box's right edge

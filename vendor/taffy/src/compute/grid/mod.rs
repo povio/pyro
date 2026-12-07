@@ -1655,13 +1655,16 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         let first_group = |item: &GridItem| {
             item.participates_in_baseline_alignment() && !item.baseline_group_is_end(AbstractAxis::Block)
         };
-        let mut first_row_items = items.iter().filter(|item| item.row_indexes.start == first_row);
-        let first_item = first_row_items.next().unwrap();
-        let item = if first_group(first_item) {
-            first_item
-        } else {
-            first_row_items.find(|item| first_group(item)).unwrap_or(first_item)
-        };
+        let first_item = items
+            .iter()
+            .filter(|item| item.row_indexes.start == first_row)
+            .min_by_key(|item| item.column_indexes.start)
+            .unwrap();
+        let item = items
+            .iter()
+            .filter(|item| item.row_indexes.start == first_row)
+            .find(|item| first_group(item))
+            .unwrap_or(first_item);
         let synth = baseline_synthesis.height;
         let mut first = item.y_position + item.baseline.unwrap_or(item.height * synth);
         let mut dominant = item.dominant_baseline.map(|baseline| item.y_position + baseline);
@@ -1669,9 +1672,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         // the container's first baseline is their shared (last) baseline, as in Blink (WPT css-flexbox
         // `flex-align-baseline-grid-001`): the row's baseline-aligned items generate the set, whatever their side.
         if !first_group(item) && !table_rows {
+            let shares_first_row = |item: &&GridItem| {
+                item.participates_in_baseline_alignment()
+                    && item.row_indexes.start == first_row
+                    && (!item.baseline_group_is_end(AbstractAxis::Block) || item.span(AbstractAxis::Block) == 1)
+            };
             if let Some(shared) = items
                 .iter()
-                .filter(|item| item.row_indexes.start == first_row && item.participates_in_baseline_alignment())
+                .filter(shares_first_row)
                 .map(|item| item.y_position + item.last_baseline.unwrap_or(item.height * synth))
                 .reduce(f32::max)
             {
@@ -1679,7 +1687,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             }
             if let Some(shared) = items
                 .iter()
-                .filter(|item| item.row_indexes.start == first_row && item.participates_in_baseline_alignment())
+                .filter(shares_first_row)
                 .filter_map(|item| item.dominant_last_baseline.map(|baseline| item.y_position + baseline))
                 .reduce(f32::max)
             {

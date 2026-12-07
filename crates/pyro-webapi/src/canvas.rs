@@ -2728,15 +2728,38 @@ fn layout_text(c: &ContextData, text: &str, state: &State) -> pyro_canvas::text:
 /// family. The key names the set (no faces: plain layout); the faces are made once per key.
 pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyro_canvas::text::WebFace>>) {
     use std::hash::{Hash, Hasher};
+    // Unquoted generic keywords never match `@font-face` / `FontFace`; quoted ones (e.g. `"serif"`) can.
+    const GENERIC: [&str; 13] = [
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "math",
+        "emoji",
+        "fangsong",
+        "ui-serif",
+        "ui-sans-serif",
+        "ui-monospace",
+        "ui-rounded",
+    ];
     let wanted: Vec<String> = family
         .split(',')
-        .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase())
-        .filter(|f| !f.is_empty())
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            let unquoted = trimmed.trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase();
+            if unquoted.is_empty() {
+                return None;
+            }
+            let is_quoted = trimmed.starts_with('"') || trimmed.starts_with('\'');
+            if !is_quoted && GENERIC.contains(&unquoted.as_str()) {
+                return None;
+            }
+            Some(unquoted)
+        })
         .collect();
-    // Generic families only (the common case): no face can be named by them.
-    const GENERIC: [&str; 10] =
-        ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "emoji", "fangsong", "ui-monospace"];
-    if wanted.iter().all(|w| GENERIC.contains(&w.as_str())) {
+    if wanted.is_empty() {
         return (0, Rc::default());
     }
     let named = |name: &str| {

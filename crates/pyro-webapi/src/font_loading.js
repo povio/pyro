@@ -492,8 +492,16 @@
         const entry = FF_internal.render(face);
         if (entry) entries.push(entry);
       }
-      // pyro: canvas text draws with the set's loaded faces, a worker's too.
-      if (canvasFaces) { try { canvasFaces(entries); } catch (e) {} }
+      // pyro: canvas text draws with the set's loaded faces (script-added and CSS-connected faces
+      // loaded via FontFace.load()), a worker's too.
+      if (canvasFaces) {
+        const canvasEntries = [...entries];
+        for (const face of this.#cssCache.values()) {
+          const entry = FF_internal.render(face);
+          if (entry && entry[2]) canvasEntries.push(entry);
+        }
+        try { canvasFaces(canvasEntries); } catch (e) {}
+      }
       if (!this.#document || !register) return;
       try { register(entries); } catch (e) {}
     }
@@ -593,11 +601,11 @@
     }
     #faceDone(face, ok) {
       if (this.#loading.delete(face)) (ok ? this.#loadedFonts : this.#failedFonts).push(face);
-      if (ok && this.#faces.includes(face)) this.#sync();
+      if (ok && (this.#faces.includes(face) || FF_internal.css(face))) this.#sync();
       this.#maybeLoaded();
     }
     #faceChanged(face) {
-      if (this.#faces.includes(face)) this.#sync();
+      if (this.#faces.includes(face) || FF_internal.css(face)) this.#sync();
     }
     static {
       setLoading = (set, face) => set.#faceLoading(face);

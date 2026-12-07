@@ -1837,9 +1837,71 @@ impl LayoutPassState<'_> {
                 // kept with its shaped text (`TextLayout::content_widths`); with inline boxes, whose
                 // sizes depend on whether this measures under a min-content or max-content
                 // constraint, they are measured here.
-                let content_sizes = inline_layout.content_widths(intrinsic_indent);
-                let min_content_width = content_sizes.min;
-                let max_content_width = content_sizes.max;
+                let mut replaced_min_widths: Vec<(usize, f32, f32)> = Vec::new();
+                if known_dimensions.width.is_none() && matches!(available_space.width, AvailableSpace::Definite(_)) {
+                    let min_child_inputs = LayoutInput {
+                        available_space: Size {
+                            width: AvailableSpace::MinContent,
+                            ..child_available_space
+                        },
+                        ..child_inputs
+                    };
+                    let min_margin_basis = Size { width: Some(0.0), height: inputs.parent_size.height };
+                    for (idx, ibox) in inline_layout.layout.inline_boxes().enumerate() {
+                        if ibox.kind.is_span_edge() {
+                            continue;
+                        }
+                        let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
+                        let is_replaced = style.flags.contains(StyleFlags::IS_REPLACED);
+                        let is_floating_or_oof = {
+                            #[cfg(feature = "floats")]
+                            let f = style.float().is_floated();
+                            #[cfg(not(feature = "floats"))]
+                            let f = false;
+                            f || style.position().is_out_of_flow()
+                        };
+                        let has_percent_width = style.size().width.into_raw().uses_percentage()
+                            || style.max_size().width.into_raw().uses_percentage();
+                        if is_replaced && !is_floating_or_oof && has_percent_width {
+                            let margin = style.margin().resolve_or_zero(min_margin_basis, resolve_calc_value);
+                            drop(style);
+                            let box_inputs = self.bounded_inline_inputs(
+                                NodeId::from_u64(ibox.id),
+                                min_child_inputs,
+                                margin,
+                                stretch_height,
+                                quirks_percent_height,
+                            );
+                            let out = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
+                            let min_w = (margin.left + margin.right + out.size.width) * scale;
+                            if (min_w - ibox.width).abs() > f32::EPSILON {
+                                replaced_min_widths.push((idx, ibox.width, min_w));
+                            }
+                        }
+                    }
+                }
+                let (min_content_width, max_content_width) = if replaced_min_widths.is_empty() {
+                    let content_sizes = inline_layout.content_widths(intrinsic_indent);
+                    (content_sizes.min, content_sizes.max)
+                } else {
+                    let max_w = inline_layout.content_widths(intrinsic_indent).max;
+                    let mut cursor = 0;
+                    for (idx, ibox) in inline_layout.layout.inline_boxes_mut().enumerate() {
+                        if cursor < replaced_min_widths.len() && replaced_min_widths[cursor].0 == idx {
+                            ibox.width = replaced_min_widths[cursor].2;
+                            cursor += 1;
+                        }
+                    }
+                    let min_w = inline_layout.content_widths(intrinsic_indent).min;
+                    let mut cursor = 0;
+                    for (idx, ibox) in inline_layout.layout.inline_boxes_mut().enumerate() {
+                        if cursor < replaced_min_widths.len() && replaced_min_widths[cursor].0 == idx {
+                            ibox.width = replaced_min_widths[cursor].1;
+                            cursor += 1;
+                        }
+                    }
+                    (min_w, max_w)
+                };
 
                 #[cfg(feature = "floats")]
                 let float_width = match available_space.width {
