@@ -190,9 +190,8 @@ impl Browser {
                 .then(|| {
                     let href = attr("href").filter(|v| !v.trim().is_empty())?;
                     // `<base href>` aware; the referrer stays the frame's URL.
-                    let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| referrer.clone());
-                    let url = url::Url::parse(&base).ok()?.join(href).ok()?.to_string();
                     let shown = pyro_webapi::html::resolve_url(&dom, node, href);
+                    let url = url::Url::parse(&shown).ok()?.to_string();
                     Some((
                         (url, shown),
                         attr("crossorigin").map(str::to_owned),

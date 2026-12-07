@@ -110,6 +110,7 @@ pub(crate) struct Mirror {
     /// The document facts it was built with ([`crate::Snapshot::xml_document`],
     /// [`crate::Snapshot::content_language`], quirks, line-height quirk, ISO-8859-8).
     pub(crate) facts: (bool, Option<String>, bool, bool, bool),
+    pub(crate) charset: Option<String>,
     pub(crate) viewport: crate::ViewportKey,
     sheets: HashMap<String, String>,
     tree: Arc<Tree>,
@@ -263,6 +264,7 @@ impl Mirror {
         scope: String,
         sheets: HashMap<String, String>,
         viewport: crate::ViewportKey,
+        charset: Option<String>,
     ) -> Result<Mirror, Rebuild> {
         let base_url = config.base_url.clone().unwrap_or_default();
         let document_url = config.document_url.clone();
@@ -274,6 +276,7 @@ impl Mirror {
             config.ua_stylesheets.contains(&*crate::ISO_8859_8_BIDI),
         );
         let mut doc = BaseDocument::new(config);
+        doc.set_url_query_encoder(charset.as_deref().and_then(pyro_dom::Dom::url_query_encoder));
         // Diagnostics: incremental restyle, full relayout every render (tells
         // a blitz-dom relayout difference from a mirroring one).
         if std::env::var_os("PYRO_MIRROR_FULL_LAYOUT").is_some() {
@@ -316,6 +319,7 @@ impl Mirror {
             base_url,
             document_url,
             facts,
+            charset,
             viewport,
             sheets,
             tree,

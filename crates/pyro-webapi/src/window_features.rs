@@ -57,6 +57,8 @@ impl WindowFeatures {
             false
         } else if let Some(value) = features.get("popup") {
             boolean(value)
+        } else if features.get("split").is_some_and(|value| boolean(value)) {
+            false
         } else {
             !features.is_empty()
                 && ((!is_set("location", false) && !is_set("toolbar", false))

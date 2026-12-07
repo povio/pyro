@@ -2305,16 +2305,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         "muted",
         |s, n| Ok(s.boolean(muted(n.page(), n.id))),
         |_s, n, v| {
-            let muted = v.to_bool();
-            let attr = attr(n.page(), n.id, "muted");
-            let (changed, generation) = with(n.page(), n.id, |st| {
-                let changed = st.muted.unwrap_or(attr) != muted;
-                st.muted = Some(muted);
-                (changed, st.generation)
-            });
-            if changed {
-                queue_event(&page_rc(n), n.id, generation, "volumechange");
-            }
+            set_muted_flag(&page_rc(n), n.id, v.to_bool());
             Ok(())
         },
     );
@@ -2461,48 +2452,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         }
         let deferred = s.deferred()?;
         let promise = deferred.promise.get(s);
-        let t = now(&page);
-        let (empty, suspended, ended, generation) = with(&page, n.id, |st| {
-            st.pending_play.push((s.realm().downgrade(), deferred));
-            (st.network == NETWORK_EMPTY, st.suspended.take(), st.at_end(st.position_at(t)), st.generation)
-        });
-        if empty {
-            resource_selection(&page, n.id);
-        }
-        if ended {
-            seek(&page, n.id, 0.0);
-        }
-        let (was_paused, ready, poster) = with(&page, n.id, |st| {
-            let was_paused = st.paused;
-            let poster = std::mem::replace(&mut st.show_poster, false);
-            st.paused = false;
-            st.can_autoplay = false;
-            (was_paused, st.ready, poster)
-        });
-        // HTML play(): clearing the show poster flag runs "time marches on".
-        if poster {
-            crate::text_tracks::playback(&page, n.id, false);
-        }
-        if let Some((resource, source)) = suspended {
-            // preload=none: playback requested, the fetch goes ahead.
-            with(&page, n.id, |st| st.network = NETWORK_LOADING);
-            set_delaying(&page, n.id, true);
-            fetch_resource(&page, n.id, generation, resource, source);
-        }
-        update_pin(&page, n.id);
-        sync_clock(&page, n.id);
-        if was_paused {
-            queue_event(&page, n.id, generation, "play");
-            if ready <= HAVE_CURRENT_DATA {
-                queue_event(&page, n.id, generation, "waiting");
-            } else {
-                let node = n.id;
-                queue(&page, node, generation, move |page| notify_playing(page, node, generation));
-            }
-        } else if ready >= HAVE_FUTURE_DATA {
-            let pending = with(&page, n.id, |st| std::mem::take(&mut st.pending_play));
-            page.post_task(Box::new(move || resolve_all(pending)));
-        }
+        start_play(&page, n.id, Some((s.realm().downgrade(), deferred)));
         Ok(promise)
     });
     def.method("pause", 0, |s, n, _a| {
@@ -2516,6 +2466,94 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         let ty = dom_string(a.get(0))?;
         Ok(s.string(media_format::can_play_type(&ty).as_str()))
     });
+}
+
+pub(crate) fn command_play(page: &Rc<PageDom>, node: NodeId) {
+    flush(page, &Rc::downgrade(page));
+    if !may_play(page, node) {
+        return;
+    }
+    if peek(page, node, |st| st.error.is_some_and(|(code, _, _)| code == MEDIA_ERR_SRC_NOT_SUPPORTED)) {
+        return;
+    }
+    start_play(page, node, None);
+}
+
+pub(crate) fn command_pause(page: &Rc<PageDom>, node: NodeId) {
+    flush(page, &Rc::downgrade(page));
+    internal_pause(page, node);
+}
+
+pub(crate) fn command_play_pause(page: &Rc<PageDom>, node: NodeId) {
+    flush(page, &Rc::downgrade(page));
+    if peek(page, node, |st| st.paused) {
+        command_play(page, node);
+    } else {
+        internal_pause(page, node);
+    }
+}
+
+pub(crate) fn command_toggle_muted(page: &Rc<PageDom>, node: NodeId) {
+    let next = !muted(page, node);
+    set_muted_flag(page, node, next);
+}
+
+fn set_muted_flag(page: &Rc<PageDom>, node: NodeId, muted: bool) {
+    let attr = attr(page, node, "muted");
+    let (changed, generation) = with(page, node, |st| {
+        let changed = st.muted.unwrap_or(attr) != muted;
+        st.muted = Some(muted);
+        (changed, st.generation)
+    });
+    if changed {
+        queue_event(page, node, generation, "volumechange");
+    }
+}
+
+fn start_play(page: &Rc<PageDom>, node: NodeId, pending: Option<(WeakRealm, pyro_js::Deferred)>) {
+    let t = now(page);
+    let (empty, suspended, ended, generation) = with(page, node, |st| {
+        if let Some(p) = pending {
+            st.pending_play.push(p);
+        }
+        (st.network == NETWORK_EMPTY, st.suspended.take(), st.at_end(st.position_at(t)), st.generation)
+    });
+    if empty {
+        resource_selection(page, node);
+    }
+    if ended {
+        seek(page, node, 0.0);
+    }
+    let (was_paused, ready, poster) = with(page, node, |st| {
+        let was_paused = st.paused;
+        let poster = std::mem::replace(&mut st.show_poster, false);
+        st.paused = false;
+        st.can_autoplay = false;
+        (was_paused, st.ready, poster)
+    });
+    // HTML play(): clearing the show poster flag runs "time marches on".
+    if poster {
+        crate::text_tracks::playback(page, node, false);
+    }
+    if let Some((resource, source)) = suspended {
+        // preload=none: playback requested, the fetch goes ahead.
+        with(page, node, |st| st.network = NETWORK_LOADING);
+        set_delaying(page, node, true);
+        fetch_resource(page, node, generation, resource, source);
+    }
+    update_pin(page, node);
+    sync_clock(page, node);
+    if was_paused {
+        queue_event(page, node, generation, "play");
+        if ready <= HAVE_CURRENT_DATA {
+            queue_event(page, node, generation, "waiting");
+        } else {
+            queue(page, node, generation, move |page| notify_playing(page, node, generation));
+        }
+    } else if ready >= HAVE_FUTURE_DATA {
+        let pending = with(page, node, |st| std::mem::take(&mut st.pending_play));
+        page.post_task(Box::new(move || resolve_all(pending)));
+    }
 }
 
 /// The HTMLVideoElement members of frames (`html.rs` keeps the others).

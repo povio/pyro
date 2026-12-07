@@ -1603,6 +1603,25 @@ enum Command {
     Close,
     RequestClose,
     ShowModal,
+    Toggle,
+    Open,
+    PlayPause,
+    Play,
+    Pause,
+    ToggleMuted,
+    StepUp,
+    StepDown,
+    PageUp,
+    PageDown,
+    PageLeft,
+    PageRight,
+    PageBlockStart,
+    PageBlockEnd,
+    PageInlineStart,
+    PageInlineEnd,
+    ToggleFullscreen,
+    RequestFullscreen,
+    ExitFullscreen,
     Custom,
 }
 
@@ -1618,6 +1637,25 @@ fn command_state(v: &str) -> Option<Command> {
         "close" => Command::Close,
         "request-close" => Command::RequestClose,
         "show-modal" => Command::ShowModal,
+        "toggle" => Command::Toggle,
+        "open" => Command::Open,
+        "play-pause" => Command::PlayPause,
+        "play" => Command::Play,
+        "pause" => Command::Pause,
+        "toggle-muted" => Command::ToggleMuted,
+        "step-up" => Command::StepUp,
+        "step-down" => Command::StepDown,
+        "page-up" => Command::PageUp,
+        "page-down" => Command::PageDown,
+        "page-left" => Command::PageLeft,
+        "page-right" => Command::PageRight,
+        "page-block-start" => Command::PageBlockStart,
+        "page-block-end" => Command::PageBlockEnd,
+        "page-inline-start" => Command::PageInlineStart,
+        "page-inline-end" => Command::PageInlineEnd,
+        "toggle-fullscreen" => Command::ToggleFullscreen,
+        "request-fullscreen" => Command::RequestFullscreen,
+        "exit-fullscreen" => Command::ExitFullscreen,
         _ => return None,
     })
 }
@@ -1633,18 +1671,42 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
         popover_target_activation(page, button, event_target);
         return;
     };
-    let (raw, command, html_target, is_dialog) = {
+    let (raw, command, target_allowed, is_dialog, is_details) = {
         let dom = page.dom.borrow();
         let raw = dom.get_attribute(button, "command").ok().flatten().unwrap_or("").to_owned();
         let command = command_state(&raw);
-        (raw, command, dom.element(target).is_ok_and(|e| e.is_html()), is_html(&dom, target, "dialog"))
+        let html_target = dom.element(target).is_ok_and(|e| e.is_html());
+        let is_dialog = is_html(&dom, target, "dialog");
+        let is_details = is_html(&dom, target, "details");
+        let is_media = is_html(&dom, target, "audio") || is_html(&dom, target, "video");
+        let is_number = is_html(&dom, target, "input")
+            && dom.input_type(target) == Ok(pyro_dom::forms::InputType::Number);
+        let allowed = match command {
+            None => false,
+            Some(Command::Custom | Command::ToggleFullscreen | Command::RequestFullscreen | Command::ExitFullscreen) => true,
+            Some(
+                Command::TogglePopover
+                | Command::ShowPopover
+                | Command::HidePopover
+                | Command::PageUp
+                | Command::PageDown
+                | Command::PageLeft
+                | Command::PageRight
+                | Command::PageBlockStart
+                | Command::PageBlockEnd
+                | Command::PageInlineStart
+                | Command::PageInlineEnd,
+            ) => html_target,
+            Some(Command::ShowModal | Command::RequestClose) => is_dialog,
+            Some(Command::Close) => is_dialog || is_details,
+            Some(Command::Toggle | Command::Open) => is_details,
+            Some(Command::PlayPause | Command::Play | Command::Pause | Command::ToggleMuted) => is_media,
+            Some(Command::StepUp | Command::StepDown) => is_number,
+        };
+        (raw, command, allowed, is_dialog, is_details)
     };
     let Some(command) = command else { return };
-    let popover_command = matches!(command, Command::TogglePopover | Command::ShowPopover | Command::HidePopover);
-    let dialog_command = matches!(command, Command::Close | Command::RequestClose | Command::ShowModal);
-    // Popover commands dispatch on any HTML element. A listener can
-    // add or remove its popover attribute before the default action.
-    if (popover_command && !html_target) || (dialog_command && !is_dialog) {
+    if !target_allowed {
         return;
     }
     let (key, source) = {
@@ -1674,6 +1736,15 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
             }
         }
         Command::HidePopover => {}
+        Command::Close if is_details && !is_dialog => {
+            let _ = page.dom.borrow_mut().toggle_attribute(target, "open", Some(false));
+        }
+        Command::Toggle => {
+            let _ = page.dom.borrow_mut().toggle_attribute(target, "open", None);
+        }
+        Command::Open => {
+            let _ = page.dom.borrow_mut().toggle_attribute(target, "open", Some(true));
+        }
         Command::ShowModal | Command::Close | Command::RequestClose if showing => {}
         Command::ShowModal => {
             let _ = show_modal_dialog(page, target, false, Some(button));
@@ -1686,6 +1757,27 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
                 request_close_dialog(page, target, value, Some(button));
             }
         }
+        Command::PlayPause => crate::media::command_play_pause(page, target),
+        Command::Play => crate::media::command_play(page, target),
+        Command::Pause => crate::media::command_pause(page, target),
+        Command::ToggleMuted => crate::media::command_toggle_muted(page, target),
+        Command::StepUp | Command::StepDown => {
+            let mut dom = page.dom.borrow_mut();
+            if !dom.is_disabled(target).unwrap_or(true) && !dom.has_attribute(target, "readonly").unwrap_or(false) {
+                let _ = dom.step_value(target, 1.0, command == Command::StepUp);
+            }
+        }
+        Command::PageUp => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Up),
+        Command::PageDown => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Down),
+        Command::PageLeft => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Left),
+        Command::PageRight => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Right),
+        Command::PageBlockStart => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::BlockStart),
+        Command::PageBlockEnd => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::BlockEnd),
+        Command::PageInlineStart => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::InlineStart),
+        Command::PageInlineEnd => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::InlineEnd),
+        Command::ToggleFullscreen => crate::fullscreen::command_toggle(page, target),
+        Command::RequestFullscreen => crate::fullscreen::command_request(page, target),
+        Command::ExitFullscreen => crate::fullscreen::command_exit(page),
     }
 }
 

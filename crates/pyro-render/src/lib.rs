@@ -429,6 +429,8 @@ pub struct Snapshot {
     /// Document encoding is visual `ISO-8859-8`: applies the HTML § 15.3.5 ISO-8859-8
     /// `unicode-bidi` UA rules. A [`Live`] document whose value changes is built anew.
     pub iso_8859_8: bool,
+    /// Document character encoding label (e.g. `"windows-1252"`, `"windows-1251"`). `None` / `"UTF-8"` uses UTF-8.
+    pub charset: Option<String>,
     /// A document in quirks mode: percentage heights look through `auto`-height blocks for
     /// their basis (Quirks Mode §3.5). A [`Live`] document whose value changes is built anew.
     pub quirks_mode: bool,
@@ -2177,6 +2179,7 @@ impl Renderer {
                     || m.facts.2 != snap.quirks_mode
                     || m.facts.3 != (snap.quirks_mode || snap.limited_quirks_mode)
                     || m.facts.4 != (!snap.xml_document && snap.iso_8859_8)
+                    || m.charset != snap.charset
                     || m.doc.tree().frame_margin_width != snap.frame_margin_width
                     || m.doc.tree().frame_margin_height != snap.frame_margin_height
                     || m.doc.line_break_override().is_some() != self.hyphen_digit_breaks =>
@@ -2217,6 +2220,7 @@ impl Renderer {
             snap.resource_scope.clone(),
             snap.sheets.clone(),
             key,
+            snap.charset.clone(),
         ) {
             Ok(mut m) => {
                 m.has_system_fonts = !style_only;
@@ -2479,6 +2483,7 @@ impl Renderer {
                 let bridge = net::Bridge::new(snap, fetcher.clone(), self.resources.scoped(&snap.resource_scope));
                 let doc = blitz_html::HtmlDocument::from_html(&snap.html, self.config(snap, bridge.provider(), style_only));
                 let mut doc = doc.into_inner();
+                doc.set_url_query_encoder(snap.charset.as_deref().and_then(pyro_dom::Dom::url_query_encoder));
                 doc.set_visited_urls(&snap.visited_urls);
                 // pyro: the scrolled elements and stuck sticky boxes, by their engine attributes
                 // (with this snapshot's nonce: `engine_nodes`; selectors never see the reserved

@@ -305,6 +305,25 @@ fn ready(page: &PageDom, el: NodeId) -> bool {
     false
 }
 
+pub(crate) fn command_request(page: &Rc<PageDom>, el: NodeId) {
+    request_inner(page, el, None);
+}
+
+pub(crate) fn command_exit(page: &Rc<PageDom>) {
+    if element(page).is_none() || page.is_detached() {
+        return;
+    }
+    exit_inner(page, None);
+}
+
+pub(crate) fn command_toggle(page: &Rc<PageDom>, el: NodeId) {
+    if element(page) == Some(el) {
+        command_exit(page);
+    } else {
+        command_request(page, el);
+    }
+}
+
 /// `Element.requestFullscreen()`.
 pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsResult<Value<'s>> {
     let d = s.deferred()?;
@@ -313,6 +332,11 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRe
     // A document the policy refuses (or report-only would) reports the violation, whatever else
     // the request lacks (`ready` refuses it below).
     crate::permissions_policy::check_feature(s, page, "fullscreen");
+    request_inner(page, el, Some((realm, d)));
+    Ok(promise)
+}
+
+fn request_inner(page: &Rc<PageDom>, el: NodeId, waiter: Option<(WeakRealm, pyro_js::Deferred)>) {
     // The request is denied unless the element is ready and the window (or its already-fullscreen
     // top-level ancestor, e.g. transitioning from one fullscreen iframe to a sibling iframe) has
     // transient activation, which a granted request consumes.
@@ -329,7 +353,9 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRe
         // A document that is gone (its frame was removed or navigated) is not fully active: the
         // request is refused with no event, there being no document to fire it at.
         let Some(page) = weak.upgrade().filter(|p| !p.is_disposed() && !p.is_detached()) else {
-            settle(realm, d, Some("Document not active"));
+            if let Some((realm, d)) = waiter {
+                settle(realm, d, Some("Document not active"));
+            }
             return;
         };
         // The element may have been removed (or the document deactivated) in between.
@@ -337,7 +363,9 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRe
             // "If element is doc's fullscreen element, terminate these subsubsteps": already
             // fullscreen is a success without a change, so no event.
             if element(&page) == Some(el) {
-                settle(realm, d, None);
+                if let Some((realm, d)) = waiter {
+                    settle(realm, d, None);
+                }
                 return;
             }
             // The popovers that do not contain the element close first.
@@ -370,14 +398,17 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRe
             events.reverse();
             events.push((page.clone(), el));
             // The promise resolves before the events are dispatched (Chrome).
-            settle(realm, d, None);
+            if let Some((realm, d)) = waiter {
+                settle(realm, d, None);
+            }
             fire_later(events, "fullscreenchange");
         } else {
-            settle(realm, d, Some("Permissions check failed"));
+            if let Some((realm, d)) = waiter {
+                settle(realm, d, Some("Permissions check failed"));
+            }
             fire_later(vec![(page, el)], "fullscreenerror");
         }
     }));
-    Ok(promise)
 }
 
 /// The `FullscreenOptions` dictionary of `requestFullscreen(options)`: null or undefined is the
@@ -416,12 +447,18 @@ pub(crate) fn exit<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>>
         d.reject(s, JsError::Type("Document not active or no fullscreen element".into()).to_value(s))?;
         return Ok(promise);
     }
-    let realm = s.realm().downgrade();
+    exit_inner(page, Some((s.realm().downgrade(), d)));
+    Ok(promise)
+}
+
+fn exit_inner(page: &Rc<PageDom>, waiter: Option<(WeakRealm, pyro_js::Deferred)>) {
     let joined = page.fullscreen_exit_pending.replace(true);
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
         let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else {
-            settle(realm, d, Some("Document not active"));
+            if let Some((realm, d)) = waiter {
+                settle(realm, d, Some("Document not active"));
+            }
             return;
         };
         let mut events: Vec<(Rc<PageDom>, NodeId)> = Vec::new();
@@ -457,10 +494,11 @@ pub(crate) fn exit<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>>
                 events.sort_by_key(|(p, _)| ancestors(p).len());
             }
         }
-        settle(realm, d, None);
+        if let Some((realm, d)) = waiter {
+            settle(realm, d, None);
+        }
         fire_later(events, "fullscreenchange");
     }));
-    Ok(promise)
 }
 
 #[cfg(test)]

@@ -66,6 +66,8 @@ pub struct RenderSnapshot {
     pub xml_document: bool,
     /// Visual Hebrew encoding `ISO-8859-8` (`pyro_dom::Dom::is_iso_8859_8`).
     pub iso_8859_8: bool,
+    /// Document character encoding label (`pyro_dom::Dom::charset`).
+    pub charset: Option<String>,
     /// A document in quirks mode (`pyro_dom::Dom::is_quirks_mode`), in every form.
     pub quirks_mode: bool,
     /// A document in limited-quirks mode (`pyro_dom::Dom::is_limited_quirks_mode`), in every form.
@@ -474,6 +476,7 @@ fn snapshot_of(
             tainting_canvases: Vec::new(),
             xml_document: dom.is_xml_document(document),
             iso_8859_8: dom.is_iso_8859_8(document),
+            charset: Some(dom.charset(document).to_owned()),
             quirks_mode: dom.is_quirks_mode(document),
             limited_quirks_mode: dom.is_limited_quirks_mode(document),
             content_language: dom.content_language(document).map(str::to_owned),

@@ -55,6 +55,13 @@ type LazyStamp = ((u64, u64, u32, u32), u64);
 /// Bytes kept from an image response for header parsing.
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
+fn resolve_image_url(dom: &pyro_dom::Dom, node: NodeId, base: &str, raw: &str) -> Option<url::Url> {
+    if crate::loader::node_base_url(dom, node).is_some() {
+        return url::Url::parse(&pyro_webapi::html::resolve_url(dom, node, raw)).ok();
+    }
+    url::Url::parse(base).ok().and_then(|b| b.join(raw).ok()).or_else(|| url::Url::parse(raw).ok())
+}
+
 struct Image {
     /// Pins the element while its request is in flight (a `new Image()`
     /// nobody references still fires `load`); released when it completes.
@@ -283,8 +290,7 @@ impl Browser {
                         if let Ok(Some(bg)) = dom.get_attribute(body, "background") {
                             let bg = bg.trim();
                             if !bg.is_empty() {
-                                let base = crate::loader::node_base_url(&dom, body).and_then(|b| url::Url::parse(&b).ok());
-                                let resolved = base.as_ref().and_then(|b| b.join(bg).ok()).or_else(|| url::Url::parse(bg).ok());
+                                let resolved = resolve_image_url(&dom, body, &state.main_frame.base_url, bg);
                                 if resolved.is_some_and(|u| u.as_str() == request.url) {
                                     return Some(pyro_webapi::resource_timing::Initiator::Body);
                                 }
@@ -297,8 +303,7 @@ impl Browser {
                                 if let Ok(Some(poster)) = dom.get_attribute(n, "poster") {
                                     let poster = poster.trim();
                                     if !poster.is_empty() {
-                                        let base = crate::loader::node_base_url(&dom, n).and_then(|b| url::Url::parse(&b).ok());
-                                        let resolved = base.as_ref().and_then(|b| b.join(poster).ok()).or_else(|| url::Url::parse(poster).ok());
+                                        let resolved = resolve_image_url(&dom, n, &state.main_frame.base_url, poster);
                                         if resolved.is_some_and(|u| u.as_str() == request.url) {
                                             return Some(pyro_webapi::resource_timing::Initiator::Video);
                                         }
@@ -535,10 +540,7 @@ impl Browser {
                 let cached = !srcset
                     && attr("src")
                         .filter(|v| !v.trim().is_empty())
-                        .and_then(|v| {
-                            let b = crate::loader::node_base_url(&dom, node).unwrap_or(base.clone());
-                            url::Url::parse(&b).ok()?.join(v.trim()).ok()
-                        })
+                        .and_then(|v| resolve_image_url(&dom, node, &base, v.trim()))
                         .is_some_and(|u| {
                             let policy = crate::loader::element_referrer_policy(&dom, node)
                                 .unwrap_or_else(|| bindings.referrer_policy());
@@ -597,10 +599,7 @@ impl Browser {
                     && raw_src
                         .as_deref()
                         .filter(|v| !v.trim().is_empty())
-                        .and_then(|v| {
-                            let b = crate::loader::node_base_url(&dom, node).unwrap_or(base.clone());
-                            url::Url::parse(&b).ok()?.join(v.trim()).ok()
-                        })
+                        .and_then(|v| resolve_image_url(&dom, node, &base, v.trim()))
                         .is_some_and(|u| {
                             let policy = crate::loader::element_referrer_policy(&dom, node)
                                 .unwrap_or_else(|| bindings.referrer_policy());
@@ -719,10 +718,7 @@ impl Browser {
                 selected
                     .or_else(|| dom.get_attribute(node, "src").ok().flatten().map(str::to_owned))
                     .filter(|v| !v.trim().is_empty())
-                    .and_then(|v| {
-                        let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone());
-                        url::Url::parse(&base).ok()?.join(v.trim()).ok()
-                    })
+                    .and_then(|v| resolve_image_url(&dom, node, &base, v.trim()))
                     .map(String::from)
             };
             let one_x = candidate.as_ref().is_none_or(|c| c.density == 1.0);
@@ -773,9 +769,7 @@ impl Browser {
                 None => Source::None,
                 Some(v) if v.trim().is_empty() => Source::Invalid,
                 // `<base href>` aware; the referrer stays the frame's URL.
-                Some(v) => url::Url::parse(&crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone()))
-                    .ok()
-                    .and_then(|b| b.join(v.trim()).ok())
+                Some(v) => resolve_image_url(&dom, node, &base, v.trim())
                     .filter(|u| {
                         // Fetch "potentially dangling markup" (as Chrome): an HTTP(S) URL written with a
                         // newline or tab (which the URL parser strips) and a `<` is blocked.
@@ -1321,9 +1315,7 @@ impl Browser {
             Some(v) if v.trim().is_empty() => Source::None,
             Some(v) => {
                 let dom = bindings.dom.borrow();
-                url::Url::parse(&crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone()))
-                    .ok()
-                    .and_then(|b| b.join(v.trim()).ok())
+                resolve_image_url(&dom, node, &base, v.trim())
                     .map_or(Source::Invalid, |u| Source::Url(u.to_string()))
             }
         };
@@ -1651,9 +1643,7 @@ impl Browser {
             Some(v) if v.trim().is_empty() => Source::None,
             Some(v) => {
                 let dom = bindings.dom.borrow();
-                url::Url::parse(&crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone()))
-                    .ok()
-                    .and_then(|b| b.join(v.trim()).ok())
+                resolve_image_url(&dom, node, &base, v.trim())
                     // A `javascript:` URL in `src` does nothing (no fetch, no `load`).
                     .filter(|u| u.scheme() != "javascript")
                     .map_or(Source::None, |u| Source::Url(u.to_string()))
