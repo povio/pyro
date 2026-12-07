@@ -4063,15 +4063,85 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
                     editing::set_selection(page, a, b);
                     return;
                 }
-                let Ok(Some(parent)) = dom.parent(list) else { return };
+                let Ok(Some(parent)) = dom.parent_element(list) else { return };
+                let direct_item = |node: NodeId| -> Option<NodeId> {
+                    let mut cur = node;
+                    while cur != list {
+                        let p = dom.parent_element(cur).ok()??;
+                        if p == list {
+                            return Some(cur);
+                        }
+                        cur = p;
+                    }
+                    None
+                };
+                let para_tag = if local_html(&dom, parent, "ol") || local_html(&dom, parent, "ul") {
+                    "li".into()
+                } else {
+                    dom.document_data(doc).ok().map_or_else(|| "div".into(), |d| String::from(d.default_paragraph_separator))
+                };
+                let mut points = [start, end];
+                let first_child = direct_item(start.0);
+                let last_child = direct_item(end.0);
+                if let (Some(first_item), Some(last_item)) = (first_child, last_child) {
+                    if let Some(middle) = alignment::split_edge(&mut dom, parent, first_item, false, &mut points) {
+                        alignment::split_edge(&mut dom, parent, last_item, true, &mut points);
+                        let is_ws = |d: &Dom, id: NodeId| {
+                            editing::is_text(d, id)
+                                && d.char_data(id).is_ok_and(|s| s.chars().all(char::is_whitespace))
+                        };
+                        let sides = [dom.prev_sibling(middle).ok().flatten(), dom.next_sibling(middle).ok().flatten()];
+                        for side in sides.into_iter().flatten() {
+                            if local_html(&dom, side, tag) {
+                                let kids: Vec<_> = dom.children(side).map(|c| c.collect()).unwrap_or_default();
+                                if !kids.is_empty() && kids.iter().all(|&c| is_ws(&dom, c)) {
+                                    let _ = indentation::unwrap(&mut dom, side, &mut points);
+                                }
+                            }
+                        }
+                        let start_idx = dom.index_in_parent(middle).unwrap_or(0);
+                        let items: Vec<NodeId> = dom.children(middle).map(|c| c.collect()).unwrap_or_default();
+                        let mut inserted = 0u32;
+                        for item in items {
+                            if !local_html(&dom, item, "li") {
+                                let _ = dom.insert_before(parent, item, Some(middle));
+                                inserted += 1;
+                                continue;
+                            }
+                            let Ok(para) = dom.create_element(doc, &para_tag) else { continue };
+                            let kids: Vec<NodeId> = dom.children(item).map(|c| c.collect()).unwrap_or_default();
+                            for k in kids {
+                                let _ = dom.append_child(para, k);
+                            }
+                            let _ = dom.insert_before(parent, para, Some(middle));
+                            for p in &mut points {
+                                if p.0 == item {
+                                    p.0 = para;
+                                }
+                            }
+                            inserted += 1;
+                        }
+                        for p in &mut points {
+                            if p.0 == middle {
+                                *p = (parent, start_idx + p.1);
+                            } else if p.0 == parent && p.1 > start_idx {
+                                p.1 = p.1 + inserted.saturating_sub(1);
+                            }
+                        }
+                        let _ = dom.remove_child(parent, middle);
+                        drop(dom);
+                        editing::set_selection(page, points[0], points[1]);
+                        return;
+                    }
+                }
                 let items: Vec<NodeId> = dom.children(list).map(|c| c.collect()).unwrap_or_default();
                 for item in items {
-                    let Ok(div) = dom.create_element(doc, "div") else { continue };
+                    let Ok(para) = dom.create_element(doc, &para_tag) else { continue };
                     let kids: Vec<NodeId> = dom.children(item).map(|c| c.collect()).unwrap_or_default();
                     for k in kids {
-                        let _ = dom.append_child(div, k);
+                        let _ = dom.append_child(para, k);
                     }
-                    let _ = dom.insert_before(parent, div, Some(list));
+                    let _ = dom.insert_before(parent, para, Some(list));
                 }
                 let _ = dom.remove_child(parent, list);
             } else {
@@ -4267,7 +4337,16 @@ fn format_state(page: &PageDom, command: &str) -> (bool, bool) {
     let mut any = false;
     let mut all = true;
     for e in elements {
-        if has(e) {
+        if matches!(command, "superscript" | "subscript") {
+            let (has_sub, has_sup) = inline_value::script_states(&dom, e, scope);
+            let (target, other) = if command == "superscript" { (has_sup, has_sub) } else { (has_sub, has_sup) };
+            if target {
+                any = true;
+            }
+            if !target || other {
+                all = false;
+            }
+        } else if has(e) {
             any = true;
         } else {
             all = false;
@@ -4298,6 +4377,17 @@ pub(crate) fn query_state(page: &PageDom, doc: NodeId, command: &str) -> bool {
                 return false;
             };
             if start != end {
+                let start_cell = ancestor_named(&dom, start.0, host, &["td", "th"]);
+                let end_cell = ancestor_named(&dom, end.0, host, &["td", "th"]);
+                if start_cell.is_some() && start_cell != end_cell {
+                    let leaves = inline_texts(page, &dom, host, start, end);
+                    return if leaves.is_empty() {
+                        ancestor_named(&dom, start.0, host, &[tag]).is_some()
+                            && ancestor_named(&dom, end.0, host, &[tag]).is_some()
+                    } else {
+                        leaves.iter().all(|&n| ancestor_named(&dom, n, host, &[tag]).is_some())
+                    };
+                }
                 if let Some(list) = ancestor_named(&dom, start.0, host, &["ol", "ul"]) {
                     if let Some(end_list) = ancestor_named(&dom, end.0, host, &["ol", "ul"]) {
                         if list != end_list && dom.parent(list).ok() == dom.parent(end_list).ok() { return false; }

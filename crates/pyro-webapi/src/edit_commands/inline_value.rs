@@ -888,6 +888,24 @@ fn script_carrier(_page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Opt
     None
 }
 
+/// Return whether `sub` and `sup` ancestors are present up to `host`.
+pub(super) fn script_states(dom: &Dom, node: NodeId, host: NodeId) -> (bool, bool) {
+    let (mut has_sub, mut has_sup) = (false, false);
+    let mut cur = dom.parent_element(node).ok().flatten();
+    while let Some(el) = cur {
+        if dom.element(el).is_ok_and(|e| e.is_html()) {
+            match editing::local(dom, el).as_str() {
+                "sub" => has_sub = true,
+                "sup" => has_sup = true,
+                _ => {}
+            }
+        }
+        if el == host { break; }
+        cur = dom.parent_element(el).ok().flatten();
+    }
+    (has_sub, has_sup)
+}
+
 /// The innermost effective alignment supplies the selected run's command
 /// state, including when a superscript is nested inside a subscript.
 pub(super) fn selected_script(page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Option<&'static str> {
@@ -903,17 +921,31 @@ pub(super) fn change_selected_script(
     let (selection, remove) = {
         let dom = page.dom.borrow();
         let selection = super::inline_texts(page, &dom, host, start, end);
-        let Some(&first) = selection.first() else { return false };
-        let Some((carrier, active)) = script_carrier(page, &dom, first, host) else { return false };
-        if selection.len() > 1 && (active != tag || !selection.iter().all(|&text| {
-            script_carrier(page, &dom, text, host).is_some_and(|(el, script)| {
-                el != host && script == tag && dom.element(el).is_ok_and(|e| e.is_html()
-                    && matches!(&**e.local_name(), "span" | "sub" | "sup"))
-            })
-        })) { return false; }
-        if carrier == host || !dom.element(carrier).is_ok_and(|e| e.is_html()
-            && matches!(&**e.local_name(), "span" | "sub" | "sup")) { return false; }
-        (selection, active == tag)
+        if selection.is_empty() {
+            return false;
+        }
+        let pure_target = |text: NodeId| {
+            let (s_sub, s_sup) = script_states(&dom, text, host);
+            (tag == "sup" && s_sup && !s_sub) || (tag == "sub" && s_sub && !s_sup)
+        };
+        let mut any_carrier = false;
+        for &text in &selection {
+            if let Some((carrier, _)) = script_carrier(page, &dom, text, host) {
+                any_carrier = true;
+                if carrier == host
+                    || !dom.element(carrier).is_ok_and(|e| {
+                        e.is_html() && matches!(&**e.local_name(), "span" | "sub" | "sup")
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        if !any_carrier {
+            return false;
+        }
+        let remove = selection.iter().all(|&text| pure_target(text));
+        (selection, remove)
     };
     let backward = editing::selection(page).is_some_and(|(anchor, _)| anchor == end);
     editing::apply_edit(page, host, input_type, None, None, |page| {
@@ -921,7 +953,10 @@ pub(super) fn change_selected_script(
         let texts = super::split_texts(&mut dom, selection, start, end);
         for &text in &texts {
             while let Some((carrier, active)) = script_carrier(page, &dom, text, host) {
-                if !remove && active == tag { break; }
+                let (s_sub, s_sup) = script_states(&dom, text, host);
+                if !remove && active == tag && !(s_sub && s_sup) {
+                    break;
+                }
                 // Lift a selected prefix from a plain script carrier in place.
                 // The original wrapper still owns the unselected suffix.
                 if texts.len() > 1 && dom.parent_element(text).ok().flatten() == Some(carrier)

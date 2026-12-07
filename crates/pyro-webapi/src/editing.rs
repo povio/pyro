@@ -820,8 +820,8 @@ fn delete_range_with_merging(
             let _ = dom.replace_data(end.0, 0, end.1, "");
         }
         // Prune empty inline wrappers left behind when end.0 (e.g. a single space inside
-        // `<span style="white-space:pre;"> </span>`) was completely emptied by the delete.
-        if placeholder && is_text(dom, end.0) && len(dom, end.0) == 0 {
+        // `<span style="white-space:pre;"> </span>` or trailing link/font span) was emptied.
+        if is_text(dom, end.0) && len(dom, end.0) == 0 {
             let prune_block = if start_block == end_block { start_block } else { end_block };
             let _ = prune_empty_inline(dom, host, prune_block, end.0);
         }
@@ -1432,6 +1432,47 @@ fn selection_host(dom: &Dom, start: Point, end: Point) -> Option<NodeId> {
     (editing_host(dom, end.0) == Some(host)).then_some(host)
 }
 
+/// Remove editable inline elements strictly (or inclusively) between `from`
+/// and `to` in the same block when they contain only empty inline nodes/text.
+fn remove_empty_inline_between(dom: &mut Dom, host: NodeId, from: Point, to: Point, inclusive: bool) {
+    let block = block_of(dom, from.0, host);
+    let empty_between: Vec<NodeId> = dom
+        .descendants(block)
+        .map(|d| d.collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&n| {
+            let cmp_a = crate::range::compare_boundary_points_dom(dom, (n, 0), from);
+            let cmp_b = crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), to);
+            let in_bounds = if inclusive { cmp_a >= 0 && cmp_b <= 0 } else { cmp_a > 0 && cmp_b < 0 };
+            n != block
+                && !is_text(dom, n)
+                && is_container(dom, n)
+                && !is_block(dom, n)
+                && local(dom, n) != "br"
+                && is_editable(dom, n)
+                && editing_host(dom, n) == Some(host)
+                && in_bounds
+                && dom.descendants(n).ok().is_some_and(|mut ds| {
+                    ds.all(|d| {
+                        if is_text(dom, d) {
+                            len(dom, d) == 0
+                        } else {
+                            is_container(dom, d) && !is_block(dom, d) && local(dom, d) != "br" && dom.element(d).is_ok_and(|e| e.is_html())
+                        }
+                    })
+                })
+        })
+        .collect();
+    for n in empty_between {
+        if let Ok(Some(p)) = dom.parent(n) {
+            if dom.is_connected(n).unwrap_or(false) {
+                let _ = dom.remove_child(p, n);
+            }
+        }
+    }
+}
+
 fn delete_content(
     page: &PageDom,
     dom: &mut Dom,
@@ -1475,9 +1516,18 @@ fn delete_content(
         return from;
     }
     if start == end && from.0 == to.0 && is_text(dom, from.0) {
+        let block = block_of(dom, from.0, host);
+        if block_of(dom, start.0, host) == block {
+            if backward && to != start {
+                remove_empty_inline_between(dom, host, to, start, true);
+            } else if !backward && start != from {
+                remove_empty_inline_between(dom, host, start, from, true);
+            }
+        }
         return remove_character(page, dom, host, start, from, to);
     }
     if start == end && from.0 != to.0 && is_text(dom, from.0) && is_text(dom, to.0) && block_of(dom, from.0, host) == block_of(dom, to.0, host) {
+        remove_empty_inline_between(dom, host, from, to, false);
         let _ = dom.replace_data(to.0, 0, to.1, "");
         let _ = dom.replace_data(from.0, from.1, len(dom, from.0) - from.1, "");
         return from;
@@ -1499,6 +1549,9 @@ fn delete_content(
                     && page.layout().computed_style_value(dom, child, "display").starts_with("inline");
                 if dom.remove_child(from.0, child).is_ok() && replaced {
                     whitespace::after_replaced_element(page, dom, host, from);
+                }
+                if from != start && block_of(dom, from.0, host) == block_of(dom, start.0, host) {
+                    remove_empty_inline_between(dom, host, from, start, true);
                 }
                 return placeholder_if_empty(dom, block_of(dom, from.0, host)).unwrap_or(from);
             }
