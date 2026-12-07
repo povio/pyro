@@ -336,6 +336,29 @@ pub struct GenericRandomFunction<L> {
     pub step: Optional<GenericCalcNode<L>>,
 }
 
+/// An item in a `calc-mix()` calculation: `<calc-sum> <percentage [0,1]>?`.
+#[derive(
+    Clone,
+    Debug,
+    Deserialize,
+    MallocSizeOf,
+    PartialEq,
+    Serialize,
+    ToAnimatedZero,
+    ToResolvedValue,
+    ToShmem,
+)]
+pub struct GenericCalcMixItem<L> {
+    /// The value expression for this item.
+    pub value: Box<GenericCalcNode<L>>,
+    /// Optional weight percentage expression (`None` when omitted).
+    pub weight: Optional<Box<GenericCalcNode<L>>>,
+    /// Whether `weight` was specified as a math function (e.g. `calc(150%)`) so it serializes
+    /// with a `calc(...)` wrapper when preserved.
+    #[animation(constant)]
+    pub weight_is_calc: bool,
+}
+
 /// A generic node in a calc expression.
 ///
 /// FIXME: This would be much more elegant if we used `Self` in the types below,
@@ -447,6 +470,8 @@ pub enum GenericCalcNode<L> {
     Anchor(Box<GenericCalcAnchorFunction<L>>),
     /// An `anchor-size()` function.
     AnchorSize(Box<GenericCalcAnchorSizeFunction<L>>),
+    /// A `calc-mix()` function.
+    CalcMix(crate::OwnedSlice<GenericCalcMixItem<L>>),
 }
 
 pub use self::GenericCalcNode as CalcNode;
@@ -686,6 +711,22 @@ pub trait CalcNodeLeaf: Clone + Sized + PartialEq + ToCss + ToTyped + fmt::Debug
     fn should_serialize_with_root_calc_wrapper(&self) -> bool {
         true
     }
+
+    /// Whether out-of-range resolved weights inside `calc-mix()` should be clamped to `[0, 1]`
+    /// during simplification (false at specified-value time, true at computed-value time).
+    fn clamp_out_of_range_mix_weights() -> bool {
+        false
+    }
+
+    /// If this leaf is a percentage, returns its percent hint.
+    fn as_percentage_hint(&self) -> Option<Optional<NumericBaseType>> {
+        None
+    }
+
+    /// Constructs a percentage leaf with the given value and percent hint, if supported.
+    fn new_percentage(_value: f32, _hint: Optional<NumericBaseType>) -> Option<Self> {
+        None
+    }
 }
 
 /// The level of any argument being serialized in `to_css_impl`.
@@ -884,6 +925,14 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                 }
                 ty
             },
+            CalcNode::CalcMix(items) => {
+                let mut ty = items.first().ok_or(())?.value.numeric_type()?;
+                for item in items.iter().skip(1) {
+                    let item_ty = item.value.numeric_type()?;
+                    ty = NumericType::add_two_types(&ty, &item_ty)?;
+                }
+                ty
+            },
         })
     }
 
@@ -999,6 +1048,7 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
             | CalcNode::Hypot(..)
             | CalcNode::Progress { .. }
             | CalcNode::Random(..)
+            | CalcNode::CalcMix(..)
             | CalcNode::Anchor(..)
             | CalcNode::AnchorSize(..) => {
                 wrap_self_in_negate(self);
@@ -1142,7 +1192,8 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                 | CalcNode::Log(..)
                 | CalcNode::Exp(_)
                 | CalcNode::Progress { .. }
-                | CalcNode::Random(_) => Err(()),
+                | CalcNode::Random(_)
+                | CalcNode::CalcMix(_) => Err(()),
             }
         }
 
@@ -1305,6 +1356,20 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                     })
                     .into(),
             })),
+            Self::CalcMix(ref items) => CalcNode::CalcMix(
+                items
+                    .iter()
+                    .map(|item| GenericCalcMixItem {
+                        value: Box::new(item.value.map_leaves_internal(map)),
+                        weight: item
+                            .weight
+                            .as_ref()
+                            .map(|w| Box::new(w.map_leaves_internal(map)))
+                            .into(),
+                        weight_is_calc: item.weight_is_calc,
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -1661,6 +1726,26 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                 let value = calc_random(base, min, max, step);
                 Ok((value, ty))
             },
+            Self::CalcMix(items) => {
+                let weights = normalize_calc_mix_weights(items, true).ok_or(())?;
+                if weights.iter().all(|w| *w == 0.0) {
+                    let zero_leaf = calc_mix_zero_leaf(&items[0].value).ok_or(())?;
+                    let mapped = leaf_to_output_fn(&zero_leaf)?;
+                    return Ok((0.0, mapped.numeric_type()));
+                }
+                let mut acc: Option<(f32, NumericType)> = None;
+                for (item, &w) in items.iter().zip(weights.iter()) {
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let (v, item_ty) = item.value.resolve_internal(leaf_to_output_fn)?;
+                    acc = Some(match acc {
+                        None => (w * v, item_ty),
+                        Some((sum, ty)) => (sum + w * v, NumericType::add_two_types(&ty, &item_ty)?),
+                    });
+                }
+                acc.ok_or(())
+            },
             Self::Anchor(_) | Self::AnchorSize(_) => Err(()),
         }
     }
@@ -1748,6 +1833,14 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                 random.max.map_node_internal(mapping_fn)?;
                 if let Some(step) = random.step.as_mut() {
                     step.map_node_internal(mapping_fn)?;
+                }
+            },
+            Self::CalcMix(items) => {
+                for item in items.iter_mut() {
+                    item.value.map_node_internal(mapping_fn)?;
+                    if let Optional::Some(w) = &mut item.weight {
+                        w.map_node_internal(mapping_fn)?;
+                    }
                 }
             },
         };
@@ -1872,6 +1965,14 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                 random.max.visit_depth_first_internal(f);
                 if let Some(step) = random.step.as_mut() {
                     step.visit_depth_first_internal(f);
+                }
+            },
+            Self::CalcMix(ref mut items) => {
+                for item in items.iter_mut() {
+                    item.value.visit_depth_first_internal(f);
+                    if let Optional::Some(ref mut w) = item.weight {
+                        w.visit_depth_first_internal(f);
+                    }
                 }
             },
             Self::Leaf(..) | Self::Anchor(..) | Self::AnchorSize(..) => {},
@@ -2577,6 +2678,14 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                 }
                 SimplificationResult::Unchanged
             },
+            Self::CalcMix(ref mut items) => match simplify_calc_mix(items) {
+                CalcMixSimplification::Replace(replacement) => {
+                    *self = replacement;
+                    return SimplificationResult::Simplified;
+                },
+                CalcMixSimplification::Simplified => return SimplificationResult::Simplified,
+                CalcMixSimplification::Unchanged => return SimplificationResult::Unchanged,
+            },
         }
     }
 
@@ -2707,6 +2816,10 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
             },
             Self::Random(_) => {
                 dest.write_str("random(")?;
+                true
+            },
+            Self::CalcMix(_) => {
+                dest.write_str("calc-mix(")?;
                 true
             },
             Self::Negate(_) => {
@@ -2911,6 +3024,25 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
             Self::Leaf(ref l) => write_leaf(l, dest, matches!(level, ArgumentLevel::Nested))?,
             Self::Anchor(ref f) => f.to_css(dest)?,
             Self::AnchorSize(ref f) => f.to_css(dest)?,
+            Self::CalcMix(ref items) => {
+                let mut first = true;
+                for item in items.iter() {
+                    if !first {
+                        dest.write_str(", ")?;
+                    }
+                    first = false;
+                    item.value.write_calculation::<SIZE, _>(dest, ArgumentLevel::ArgumentRoot)?;
+                    if let Optional::Some(ref weight) = item.weight {
+                        dest.write_char(' ')?;
+                        let weight_level = if item.weight_is_calc {
+                            ArgumentLevel::CalculationRoot
+                        } else {
+                            ArgumentLevel::ArgumentRoot
+                        };
+                        weight.write_calculation::<SIZE, _>(dest, weight_level)?;
+                    }
+                }
+            },
         }
 
         if write_closing_paren {
@@ -3166,4 +3298,190 @@ impl<'a, L: CalcNodeLeaf> ToTyped for CalcNodeWithLevel<'a, L> {
     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
         self.node.to_typed_impl(dest, self.level.clone())
     }
+}
+
+fn pure_percentage_hint<L: CalcNodeLeaf>(node: &CalcNode<L>) -> Option<Optional<NumericBaseType>> {
+    match node {
+        CalcNode::Leaf(l) => l.as_percentage_hint(),
+        CalcNode::Negate(c) | CalcNode::Abs(c) => pure_percentage_hint(c),
+        CalcNode::Sum(children) | CalcNode::MinMax(children, _) | CalcNode::Hypot(children) => {
+            let mut iter = children.iter();
+            let first = pure_percentage_hint(iter.next()?)?;
+            for c in iter {
+                pure_percentage_hint(c)?;
+            }
+            Some(first)
+        },
+        CalcNode::Product(children) => {
+            let mut found = None;
+            for c in children.iter() {
+                if let Some(hint) = pure_percentage_hint(c) {
+                    if found.is_none() {
+                        found = Some(hint);
+                    }
+                } else if !c.numeric_type().is_ok_and(|t| t.is_number()) {
+                    return None;
+                }
+            }
+            found
+        },
+        CalcNode::Clamp { min, center, max } => {
+            let h = pure_percentage_hint(min)?;
+            pure_percentage_hint(center)?;
+            pure_percentage_hint(max)?;
+            Some(h)
+        },
+        CalcNode::Round { value, step, .. } => {
+            let h = pure_percentage_hint(value)?;
+            pure_percentage_hint(step)?;
+            Some(h)
+        },
+        CalcNode::ModRem { dividend, divisor, .. } => {
+            let h = pure_percentage_hint(dividend)?;
+            pure_percentage_hint(divisor)?;
+            Some(h)
+        },
+        CalcNode::CalcMix(items) => pure_percentage_hint(&items.first()?.value),
+        _ => None,
+    }
+}
+
+fn calc_mix_zero_leaf<L: CalcNodeLeaf>(node: &CalcNode<L>) -> Option<L> {
+    if let Some(hint) = pure_percentage_hint(node)
+        && let Some(pct) = L::new_percentage(0.0, hint)
+    {
+        return Some(pct);
+    }
+    let first_ty = node.numeric_type().ok()?;
+    L::new_from_typed_value(0.0, first_ty).ok()
+}
+
+fn normalize_calc_mix_weights<L: CalcNodeLeaf>(
+    items: &[GenericCalcMixItem<L>],
+    clamp_out_of_range: bool,
+) -> Option<SmallVec<[f32; 4]>> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut raw: SmallVec<[Option<f32>; 4]> = SmallVec::with_capacity(items.len());
+    let mut provided_sum = 0.0f32;
+    let mut missing_count = 0usize;
+    for item in items {
+        match item.weight {
+            Optional::Some(ref w) => {
+                let leaf = w.resolve().ok()?;
+                let p = leaf.canonical_value()?;
+                if !clamp_out_of_range && !(0.0..=1.0).contains(&p) {
+                    return None;
+                }
+                let p = p.clamp(0.0, 1.0);
+                provided_sum += p;
+                raw.push(Some(p));
+            },
+            Optional::None => {
+                missing_count += 1;
+                raw.push(None);
+            },
+        }
+    }
+    let scale = if provided_sum > 1.0 {
+        1.0 / provided_sum
+    } else {
+        1.0
+    };
+    let missing_weight = if missing_count > 0 && provided_sum < 1.0 {
+        (1.0 - provided_sum) / (missing_count as f32)
+    } else {
+        0.0
+    };
+    Some(
+        raw.into_iter()
+            .map(|w| w.map_or(missing_weight, |p| p * scale))
+            .collect(),
+    )
+}
+
+enum CalcMixSimplification<L> {
+    Replace(CalcNode<L>),
+    Simplified,
+    Unchanged,
+}
+
+fn simplify_calc_mix<L: CalcNodeLeaf>(
+    items: &mut crate::OwnedSlice<GenericCalcMixItem<L>>,
+) -> CalcMixSimplification<L> {
+    let Some(weights) = normalize_calc_mix_weights(items, L::clamp_out_of_range_mix_weights())
+    else {
+        return CalcMixSimplification::Unchanged;
+    };
+    if weights.iter().all(|w| *w == 0.0) {
+        let Some(zero_leaf) = calc_mix_zero_leaf(&items[0].value) else {
+            return CalcMixSimplification::Unchanged;
+        };
+        return CalcMixSimplification::Replace(CalcNode::Leaf(zero_leaf));
+    }
+
+    let mut combined: Option<L> = None;
+    let mut can_combine = true;
+    for (item, &w) in items.iter().zip(weights.iter()) {
+        if w == 0.0 {
+            continue;
+        }
+        let CalcNode::Leaf(ref leaf) = *item.value else {
+            can_combine = false;
+            break;
+        };
+        let mut scaled = leaf.clone();
+        if w != 1.0 && scaled.map(|v| v * w).is_err() {
+            can_combine = false;
+            break;
+        }
+        match combined {
+            None => combined = Some(scaled),
+            Some(ref mut acc) => {
+                if acc.try_sum_in_place(&scaled).is_err() {
+                    can_combine = false;
+                    break;
+                }
+            },
+        }
+    }
+    if can_combine && let Some(leaf) = combined {
+        return CalcMixSimplification::Replace(CalcNode::Leaf(leaf));
+    }
+
+    let changed = items.iter().zip(weights.iter()).any(|(item, &w)| {
+        w == 0.0
+            || item.weight_is_calc
+            || match item
+                .weight
+                .as_ref()
+                .and_then(|n| n.resolve().ok())
+                .and_then(|l| l.canonical_value())
+            {
+                Some(old) => (old - w).abs() > f32::EPSILON,
+                None => true,
+            }
+    });
+    if !changed {
+        return CalcMixSimplification::Unchanged;
+    }
+
+    let pct_type = NumericType::percent().with_percent_hint(NumericBaseType::Percent);
+    let mut updated = Vec::with_capacity(items.len());
+    for (item, &w) in items.iter().zip(weights.iter()) {
+        if w == 0.0 {
+            continue;
+        }
+        let Ok(weight_leaf) = L::new_from_typed_value(w, pct_type.clone()) else {
+            return CalcMixSimplification::Unchanged;
+        };
+        updated.push(GenericCalcMixItem {
+            value: item.value.clone(),
+            weight: Optional::Some(Box::new(CalcNode::Leaf(weight_leaf))),
+            weight_is_calc: false,
+        });
+    }
+    *items = updated.into();
+    CalcMixSimplification::Simplified
 }

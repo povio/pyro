@@ -2561,10 +2561,13 @@ pub enum BreakBetween {
     Avoid,
     AvoidPage,
     AvoidColumn,
+    AvoidRegion,
     Left,
     Right,
     /// pyro: `column` (CSS Fragmentation 3), forces a column break.
     Column,
+    /// CSS Fragmentation 3 `region`.
+    Region,
     /// css-break-4 `recto`: a forced page break to a right page (the page side follows the root's
     /// direction and writing mode), forcing the page break like `page` does here.
     Recto,
@@ -2588,7 +2591,9 @@ impl BreakBetween {
             BreakBetween::Page
             | BreakBetween::AvoidPage
             | BreakBetween::AvoidColumn
+            | BreakBetween::AvoidRegion
             | BreakBetween::Column
+            | BreakBetween::Region
             | BreakBetween::Recto
             | BreakBetween::Verso => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
         }
@@ -2610,7 +2615,9 @@ impl BreakBetween {
             BreakBetween::Always
             | BreakBetween::AvoidPage
             | BreakBetween::AvoidColumn
+            | BreakBetween::AvoidRegion
             | BreakBetween::Column
+            | BreakBetween::Region
             | BreakBetween::Recto
             | BreakBetween::Verso => Ok(()),
         }
@@ -2643,6 +2650,7 @@ pub enum BreakWithin {
     Avoid,
     AvoidPage,
     AvoidColumn,
+    AvoidRegion,
 }
 
 impl BreakWithin {
@@ -2655,7 +2663,7 @@ impl BreakWithin {
         let break_value = BreakWithin::parse(input)?;
         match break_value {
             BreakWithin::Auto | BreakWithin::Avoid => Ok(break_value),
-            BreakWithin::AvoidPage | BreakWithin::AvoidColumn => {
+            BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => {
                 Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
             },
         }
@@ -2671,9 +2679,100 @@ impl BreakWithin {
     {
         match *self {
             BreakWithin::Auto | BreakWithin::Avoid => self.to_css(dest),
-            BreakWithin::AvoidPage | BreakWithin::AvoidColumn => Ok(()),
+            BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => Ok(()),
         }
     }
+}
+
+/// Values for `block-step-insert`: `margin-box | padding-box | content-box`.
+///
+/// <https://drafts.csswg.org/css-rhythm/#block-step-insert>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BlockStepInsert {
+    MarginBox,
+    PaddingBox,
+    ContentBox,
+}
+
+/// Values for `block-step-align`: `auto | center | start | end`.
+///
+/// <https://drafts.csswg.org/css-rhythm/#block-step-align>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BlockStepAlign {
+    Auto,
+    Center,
+    Start,
+    End,
+}
+
+/// Values for `block-step-round`: `up | down | nearest`.
+///
+/// <https://drafts.csswg.org/css-rhythm/#block-step-round>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BlockStepRound {
+    Up,
+    Down,
+    Nearest,
 }
 
 /// The value for the `overflow-x` / `overflow-y` properties.

@@ -20,8 +20,10 @@ use crate::values::generics::image::{
 };
 use crate::values::generics::image::{GradientFlags, PaintWorklet};
 use crate::values::generics::position::Position as GenericPosition;
-use crate::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
-use crate::values::specified::position::{Position, PositionComponent, Side};
+use crate::values::specified::position::{
+    HorizontalPositionKeyword, Position, PositionComponent, PositionHorizontalKeyword,
+    PositionVerticalKeyword, Side, VerticalPositionKeyword,
+};
 use crate::values::specified::url::SpecifiedUrl;
 use crate::values::specified::{
     Angle, AngleOrPercentage, Color, Length, LengthPercentage, NonNegativeLength,
@@ -806,6 +808,38 @@ impl Gradient {
                         PositionComponent::Length(p.to_length_percentage())
                     },
                     Component::Side(side) => PositionComponent::Side(side, None),
+                }
+            }
+        }
+
+        impl From<Component<HorizontalPositionKeyword>> for PositionComponent<PositionHorizontalKeyword> {
+            fn from(val: Component<HorizontalPositionKeyword>) -> Self {
+                match PositionComponent::from(val) {
+                    PositionComponent::Center => PositionComponent::Center,
+                    PositionComponent::Length(l) => PositionComponent::Length(l),
+                    PositionComponent::Side(s, lp) => PositionComponent::Side(
+                        match s {
+                            HorizontalPositionKeyword::Left => PositionHorizontalKeyword::Left,
+                            HorizontalPositionKeyword::Right => PositionHorizontalKeyword::Right,
+                        },
+                        lp,
+                    ),
+                }
+            }
+        }
+
+        impl From<Component<VerticalPositionKeyword>> for PositionComponent<PositionVerticalKeyword> {
+            fn from(val: Component<VerticalPositionKeyword>) -> Self {
+                match PositionComponent::from(val) {
+                    PositionComponent::Center => PositionComponent::Center,
+                    PositionComponent::Length(l) => PositionComponent::Length(l),
+                    PositionComponent::Side(s, lp) => PositionComponent::Side(
+                        match s {
+                            VerticalPositionKeyword::Top => PositionVerticalKeyword::Top,
+                            VerticalPositionKeyword::Bottom => PositionVerticalKeyword::Bottom,
+                        },
+                        lp,
+                    ),
                 }
             }
         }

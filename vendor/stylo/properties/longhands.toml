@@ -138,6 +138,30 @@ struct = "box"
 spec = "https://drafts.csswg.org/css-rhythm/#block-step-size"
 affects = "layout"
 
+[block-step-insert]
+type = "BlockStepInsert"
+initial = "computed::BlockStepInsert::MarginBox"
+struct = "box"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-rhythm/#block-step-insert"
+affects = "layout"
+
+[block-step-align]
+type = "BlockStepAlign"
+initial = "computed::BlockStepAlign::Auto"
+struct = "box"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-rhythm/#block-step-align"
+affects = "layout"
+
+[block-step-round]
+type = "BlockStepRound"
+initial = "computed::BlockStepRound::Up"
+struct = "box"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-rhythm/#block-step-round"
+affects = "layout"
+
 [-x-lang]
 type = "XLang"
 initial = "computed::XLang::get_initial_value()"
@@ -515,6 +539,50 @@ extra_prefixes = ["webkit"]
 ignored_when_colors_disabled = true
 spec = "https://drafts.csswg.org/css-backgrounds/#box-shadow"
 affects = "overflow"
+
+[box-shadow-color]
+type = "Color"
+initial = "computed::Color::currentcolor()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+ignored_when_colors_disabled = true
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-color"
+servo_restyle_damage = "repaint"
+affects = "paint"
+
+[box-shadow-offset]
+type = "BoxShadowOffset"
+initial = "computed::BoxShadowOffset::zero()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-offset"
+affects = "overflow"
+
+[box-shadow-blur]
+type = "NonNegativeLength"
+initial = "computed::NonNegativeLength::zero()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-blur"
+affects = "overflow"
+
+[box-shadow-spread]
+type = "Length"
+initial = "computed::Length::zero()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-spread"
+affects = "overflow"
+
+[box-shadow-position]
+type = "BoxShadowPosition"
+initial = "computed::BoxShadowPosition::Outset"
+struct = "effects"
+vector = {}
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-position"
+servo_restyle_damage = "repaint"
+affects = "paint"
 
 [break-after]
 type = "BreakBetween"
@@ -3181,6 +3249,15 @@ initial = "computed::BorderImageWidth::all(computed::BorderImageSideWidth::one()
 struct = "border"
 spec = "https://drafts.csswg.org/css-backgrounds/#border-image-width"
 boxed = true
+servo_restyle_damage = "repaint"
+affects = "paint"
+
+[border-clip]
+type = "BorderClip"
+initial = "computed::BorderClip::Normal"
+struct = "border"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-borders-4/#border-clip"
 servo_restyle_damage = "repaint"
 affects = "paint"
 

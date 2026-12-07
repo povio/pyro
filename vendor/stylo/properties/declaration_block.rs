@@ -1213,6 +1213,17 @@ impl PropertyDeclarationBlock {
                 }
                 already_serialized.insert(shorthand.into());
 
+                // Per CSS Sizing 4 (w3c/csswg-drafts#820), min-size and max-size
+                // never collapse their longhands back into the shorthand when
+                // serializing a declaration block (while getPropertyValue()
+                // still serializes them via shorthand_to_css()).
+                if matches!(shorthand, ShorthandId::MinSize | ShorthandId::MaxSize)
+                    && !(signed.is_some()
+                        && declaration.with_variables_from_shorthand(shorthand).is_some())
+                {
+                    continue;
+                }
+
                 if shorthand.is_legacy_shorthand()
                     && !(shorthand.allows_disabled_subproperties()
                         && !NonCustomPropertyId::from(longhand_id).enabled_for_all_content())
