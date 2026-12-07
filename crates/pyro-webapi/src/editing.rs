@@ -992,7 +992,13 @@ fn delete_range_with_merging_in(
         // `<span style="white-space:pre;"> </span>` or trailing link/font span) was emptied.
         if is_text(dom, end.0) && len(dom, end.0) == 0 {
             let prune_block = if start_block == end_block { start_block } else { end_block };
-            let _ = prune_empty_inline(dom, host, prune_block, end.0);
+            if prune_empty_inline(dom, host, prune_block, end.0).is_none() && !merge_blocks {
+                if let Ok(Some(p)) = dom.parent(end.0) {
+                    if p != host {
+                        let _ = dom.remove_child(p, end.0);
+                    }
+                }
+            }
         }
         // Remove everything strictly between the two points.
         let mut emptied_parents = Vec::new();
@@ -3827,7 +3833,7 @@ fn lift_horizontal_rule(dom: &mut Dom, host: NodeId, rule: NodeId) {
     let mut highest = None;
     let mut cur = dom.parent_element(rule).ok().flatten();
     while let Some(el) = cur {
-        if el == host {
+        if el == host || matches!(local(dom, el).as_str(), "li" | "td" | "th" | "ul" | "ol") {
             break;
         }
         if matches!(
@@ -3842,6 +3848,7 @@ fn lift_horizontal_rule(dom: &mut Dom, host: NodeId, rule: NodeId) {
                 | "cite"
                 | "code"
                 | "dfn"
+                | "dir"
                 | "em"
                 | "font"
                 | "h1"
@@ -3850,6 +3857,7 @@ fn lift_horizontal_rule(dom: &mut Dom, host: NodeId, rule: NodeId) {
                 | "h4"
                 | "h5"
                 | "h6"
+                | "hgroup"
                 | "i"
                 | "kbd"
                 | "listing"
@@ -3921,9 +3929,26 @@ pub(crate) fn insert_replaced_element(page: &Rc<PageDom>, host: NodeId, image_sr
         start
     } else {
         let caret = delete_range_with_merging(&mut dom, host, start, end, false, image_src.is_some());
-        if image_src.is_some() {
-            let block = block_of(&dom, caret.0, host);
-            prune_empty_inline(&mut dom, host, block, caret.0).unwrap_or(caret)
+        let block = block_of(&dom, caret.0, host);
+        let in_href_link = image_src.is_none()
+            && ancestor_named(&dom, host, caret.0, &["a"])
+                .is_some_and(|a| dom.has_attribute(a, "href").unwrap_or(false));
+        if in_href_link {
+            caret
+        } else if let Some(fb) = prune_empty_inline(&mut dom, host, block, caret.0) {
+            fb
+        } else if image_src.is_none() && is_text(&dom, caret.0) && len(&dom, caret.0) == 0 {
+            if let Ok(Some(p)) = dom.parent(caret.0) {
+                if p != host {
+                    let idx = dom.index_in_parent(caret.0).unwrap_or(0);
+                    let _ = dom.remove_child(p, caret.0);
+                    (p, idx)
+                } else {
+                    caret
+                }
+            } else {
+                caret
+            }
         } else {
             caret
         }

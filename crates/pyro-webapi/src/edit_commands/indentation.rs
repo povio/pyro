@@ -145,7 +145,7 @@ fn split_li_mixed_blocks(dom: &mut Dom, li: NodeId, separator: &str, points: &mu
 /// Normalize mixed inline/sublist `<li>` items inside `parent_list` intersecting
 /// `[start, end]` into separate `<li>` items and sibling sublists so outdenting
 /// preserves sublists and surrounding inline content cleanly.
-fn normalize_sublists_in(dom: &mut Dom, host: NodeId, start: Point, end: Point, points: &mut [Point; 2]) {
+fn normalize_sublists_in(dom: &mut Dom, host: NodeId, start: Point, end: Point, increase: bool, points: &mut [Point; 2]) {
     let Ok(all_nodes) = dom.descendants(host) else { return };
     let mut lis = Vec::new();
     for n in all_nodes.skip(1) {
@@ -155,6 +155,17 @@ fn normalize_sublists_in(dom: &mut Dom, host: NodeId, start: Point, end: Point, 
         let has_sublist = dom.children(n).ok().is_some_and(|mut cs| cs.any(|c| list(dom, c)));
         if !has_sublist || !dom.parent_element(n).ok().flatten().is_some_and(|p| list(dom, p)) {
             continue;
+        }
+        if increase {
+            let last_sublist_idx = dom
+                .children(n)
+                .ok()
+                .and_then(|cs| cs.enumerate().filter(|&(_, c)| list(dom, c)).map(|(i, _)| i as u32).last());
+            if let Some(idx) = last_sublist_idx {
+                if crate::range::compare_boundary_points_dom(dom, (n, idx + 1), start) <= 0 {
+                    continue;
+                }
+            }
         }
         let (Ok(Some(parent)), Ok(idx)) = (dom.parent(n), dom.index_in_parent(n)) else { continue };
         if crate::range::compare_boundary_points_dom(dom, (parent, idx), end) <= 0
@@ -451,6 +462,14 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     }
     if left.is_some() {
         if let Some(next) = right {
+            if tag == "blockquote"
+                && dom.last_child(wrapper).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
+                && dom.first_child(next).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
+            {
+                let doc = dom.node_document(wrapper).ok()?;
+                let br = dom.create_element(doc, "br").ok()?;
+                dom.append_child(wrapper, br).ok()?;
+            }
             let existing = dom.child_count(wrapper).ok()?;
             let index = dom.index_in_parent(next).ok()?;
             for point in &mut *points {
@@ -740,15 +759,11 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
     let input_type = if increase { "formatIndent" } else { "formatOutdent" };
     let saved = super::save(page, host);
     let mut dom = page.dom.borrow_mut();
-    let (s, e) = if !increase {
-        normalize_sublists_in(&mut dom, host, s, e, &mut points);
-        if crate::range::compare_boundary_points_dom(&dom, points[0], points[1]) <= 0 {
-            (points[0], points[1])
-        } else {
-            (points[1], points[0])
-        }
+    normalize_sublists_in(&mut dom, host, s, e, increase, &mut points);
+    let (s, e) = if crate::range::compare_boundary_points_dom(&dom, points[0], points[1]) <= 0 {
+        (points[0], points[1])
     } else {
-        (s, e)
+        (points[1], points[0])
     };
     let paragraphs = alignment::selected_paragraphs(page, &dom, host, s, e);
     let mut groups: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
@@ -833,6 +848,9 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
             groups.push((owner, vec![n]));
         }
     }
+    if increase {
+        elevate_indent_groups(&dom, &mut groups);
+    }
     let mut changed = false;
     for (owner, nodes) in groups {
         let mut target_nodes = nodes;
@@ -863,5 +881,53 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
             }
         }
         editing::input_event(page, host, "input", input_type, None, false);
+    }
+}
+
+/// Elevate indent groups that span all non-whitespace children of an enclosing
+/// indentation container (`blockquote` or indented `div`) so the container is
+/// indented as a unit, then coalesce newly adjacent sibling groups.
+fn elevate_indent_groups(dom: &Dom, groups: &mut Vec<(NodeId, Vec<NodeId>)>) {
+    let is_ws = |n: NodeId| {
+        editing::is_text(dom, n) && dom.char_data(n).is_ok_and(|s| s.chars().all(char::is_whitespace))
+    };
+    loop {
+        let mut changed = false;
+        for (owner, nodes) in groups.iter_mut() {
+            let Some(&first) = nodes.first() else { continue };
+            let Some(parent) = dom.parent_element(first).ok().flatten() else { continue };
+            if parent == *owner || !is_indent(dom, parent) || editing::editing_host(dom, parent) != Some(*owner) {
+                continue;
+            }
+            if nodes.iter().all(|&n| dom.parent(n).ok().flatten() == Some(parent))
+                && dom
+                    .children(parent)
+                    .ok()
+                    .is_some_and(|mut cs| cs.all(|c| nodes.contains(&c) || is_ws(c)))
+            {
+                *nodes = vec![parent];
+                changed = true;
+            }
+        }
+        let mut merged: Vec<(NodeId, Vec<NodeId>)> = Vec::with_capacity(groups.len());
+        for (owner, mut nodes) in groups.drain(..) {
+            if let Some((prev_owner, prev_nodes)) = merged.last_mut() {
+                if *prev_owner == owner
+                    && prev_nodes
+                        .last()
+                        .and_then(|&k| dom.next_sibling(k).ok().flatten())
+                        == nodes.first().copied()
+                {
+                    prev_nodes.append(&mut nodes);
+                    changed = true;
+                    continue;
+                }
+            }
+            merged.push((owner, nodes));
+        }
+        *groups = merged;
+        if !changed {
+            break;
+        }
     }
 }

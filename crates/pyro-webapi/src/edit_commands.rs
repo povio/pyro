@@ -19,6 +19,7 @@ mod decoration;
 mod indentation;
 pub(crate) mod inline_value;
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use pyro_dom::{forms::ControlSelection, Dom, NodeId, NodeType};
@@ -765,7 +766,7 @@ fn moved_selection(
     }
     let editable = editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
     let flat = Flat::build_editable(page, scope, editable);
-    let from = if extend { focus } else { collapsed_to };
+    let from = if extend || matches!(gran, Gran::Line | Gran::Paragraph) { focus } else { collapsed_to };
     let pos = flat.pos_of(&page.dom.borrow(), from) as usize;
     let t = target(&flat.units, pos, forward, gran) as u32;
     let p = flat.point_at(t, !forward)?;
@@ -816,6 +817,10 @@ pub(crate) fn host_delete(page: &Rc<PageDom>, host: NodeId, forward: bool, gran:
     editing::delete_span(page, host, input_type, a, b);
 }
 
+thread_local! {
+    static VISUAL_BIDI_SLOT: Cell<Option<(NodeId, u32, usize)>> = const { Cell::new(None) };
+}
+
 /// `Selection.modify(alter, direction, granularity)`.
 pub(crate) fn selection_modify(page: &Rc<PageDom>, alter: &str, direction: &str, granularity: &str) {
     let extend = match alter.to_ascii_lowercase().as_str() {
@@ -831,8 +836,36 @@ pub(crate) fn selection_modify(page: &Rc<PageDom>, alter: &str, direction: &str,
         _ => return,
     };
     let Some(gran) = Gran::parse(granularity) else { return };
-    let Some((_, focus)) = editing::selection(page) else { return };
+    let Some((anchor, focus)) = editing::selection(page) else { return };
     let Some(scope) = scope_of(page, focus.0) else { return };
+    if visual && gran == Gran::Character {
+        if let Some((start, end)) = editing::selection_range(page) {
+            if extend || start == end {
+                let dom = page.dom.borrow();
+                if editing::is_text(&dom, focus.0) {
+                    if let Ok(text) = dom.char_data(focus.0) {
+                        let block = editing::block_of(&dom, focus.0, scope);
+                        let base_rtl = page.layout().computed_style_value(&dom, block, "direction") == "rtl"
+                            || dom.directionality(block) == Ok(pyro_dom::direction::Direction::Rtl);
+                        let prev_slot = VISUAL_BIDI_SLOT
+                            .get()
+                            .and_then(|(n, off, s)| (n == focus.0 && off == focus.1).then_some(s));
+                        if let Some((next_off, next_slot)) =
+                            pyro_dom::direction::visual_character_step(&text, focus.1, forward, base_rtl, prev_slot)
+                        {
+                            drop(dom);
+                            let p = (focus.0, next_off);
+                            let a = if extend { anchor } else { p };
+                            editing::set_selection(page, a, p);
+                            VISUAL_BIDI_SLOT.set(Some((focus.0, next_off, next_slot)));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    VISUAL_BIDI_SLOT.set(None);
     if visual && gran != Gran::Character {
         let dom = page.dom.borrow();
         let block = editing::block_of(&dom, focus.0, scope);
@@ -840,7 +873,13 @@ pub(crate) fn selection_modify(page: &Rc<PageDom>, alter: &str, direction: &str,
             forward = !forward;
         }
     }
-    if let Some((a, f)) = moved_selection(page, scope, forward, gran, extend) {
+    if let Some((a, f)) = moved_selection(
+        page,
+        scope,
+        forward,
+        if gran == Gran::Paragraph { Gran::Line } else { gran },
+        extend,
+    ) {
         editing::set_selection(page, a, f);
     }
 }
