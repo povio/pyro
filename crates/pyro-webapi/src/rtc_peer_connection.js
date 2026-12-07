@@ -1568,10 +1568,18 @@
   };
   const h264LevelCap = (codec) => {
     if (!codec || !codec.name || codec.name.toLowerCase() !== 'h264') return null;
-    const m = /(?:^|;)\s*profile-level-id=[0-9a-fA-F]{4}([0-9a-fA-F]{2})/i.exec(codec.fmtp || '');
-    if (!m) return null;
-    const idc = parseInt(m[1], 16);
-    return H264_LEVELS[idc] || null;
+    const fmtp = codec.fmtp || '';
+    const m = /(?:^|;)\s*profile-level-id=[0-9a-fA-F]{4}([0-9a-fA-F]{2})/i.exec(fmtp);
+    const base = m ? H264_LEVELS[parseInt(m[1], 16)] : null;
+    const fsM = /(?:^|;)\s*max-fs=(\d+)/i.exec(fmtp);
+    const mbsM = /(?:^|;)\s*max-mbps=(\d+)/i.exec(fmtp);
+    const maxFs = fsM ? parseInt(fsM[1], 10) : 0;
+    const maxMbs = mbsM ? parseInt(mbsM[1], 10) : 0;
+    if (!base && !maxFs && !maxMbs) return null;
+    return [
+      maxFs > 0 ? maxFs : (base ? base[0] : Infinity),
+      maxMbs > 0 ? maxMbs : (base ? base[1] : Infinity),
+    ];
   };
   const scaledDims = (w, h, enc, codec) => {
     let tw = w || 640, th = h || 480;
@@ -1631,16 +1639,18 @@
         }
         const src = ms().trackSource(st);
         if (!src || !src.pullFrame) return null;
-        const p = src.pullFrame(st.getSettings ? st.getSettings() : {});
+        const s = st.getSettings ? st.getSettings() : {};
+        const [tw, th] = scaledDims(s.width || 640, s.height || 480, source.senderEnc, source.senderCodec);
+        const p = src.pullFrame({ width: tw, height: th, frameRate: s.frameRate });
         if (!p) return null;
         return PromiseC.resolve(p).then((bmp) => {
           if (!bmp || !bmp.width || !bmp.height) return bmp;
-          const [tw, th] = scaledDims(bmp.width, bmp.height, source.senderEnc, source.senderCodec);
-          if (tw === bmp.width && th === bmp.height) return bmp;
+          const [dw, dh] = scaledDims(bmp.width, bmp.height, source.senderEnc, source.senderCodec);
+          if (dw === bmp.width && dh === bmp.height) return bmp;
           try {
-            const c = new OffscreenCanvas(tw, th);
+            const c = new OffscreenCanvas(dw, dh);
             const ctx = c.getContext('2d');
-            ctx.drawImage(bmp, 0, 0, tw, th);
+            ctx.drawImage(bmp, 0, 0, dw, dh);
             if (bmp.close) bmp.close();
             return createImageBitmap(c);
           } catch (_) {
@@ -1814,6 +1824,17 @@
       if (T.stopping) return;
       T.stopping = true;
       endReceiverTrack(T);
+      if (T.P.peer && !T.P.peer.closed && T.mid) {
+        const P = T.P;
+        task(() => {
+          if (P.closed || !P.peer || P.peer.closed) return;
+          for (const { RT } of matchRemoteReceivers(P.peer, T)) {
+            if (RT.receiver.track && !RT.receiver.track.muted && RT.receiver.track.readyState === 'live') {
+              ms().setTrackMuted(RT.receiver.track, true);
+            }
+          }
+        });
+      }
       updateNegotiationNeeded(T.P);
     }
     setCodecPreferences(codecs) {
@@ -3160,7 +3181,8 @@
       if (T.stopped || !T.mid) continue;
       const pairs = matchRemoteReceivers(Q, T);
       if (!pairs.length) continue;
-      const baseSending = (T.currentDirection === 'sendrecv' || T.currentDirection === 'sendonly')
+      const baseSending = !T.stopping && !T.stopped
+        && (T.currentDirection === 'sendrecv' || T.currentDirection === 'sendonly')
         && T.sender.track && T.sender.track.readyState === 'live';
       if (baseSending) {
         if (!T.sender.ssrcs || T.sender.ssrcs.length !== T.sender.encodings.length) {
@@ -3169,7 +3191,9 @@
         }
       }
       for (const { RT, encIdx, enc } of pairs) {
-        const sending = baseSending && enc.active !== false;
+        const receiving = !RT.stopped && !RT.stopping && RT.firedRecv
+          && (RT.currentDirection === 'sendrecv' || RT.currentDirection === 'recvonly');
+        const sending = baseSending && receiving && enc.active !== false;
         if (sending) {
           const ssrc = T.sender.ssrcs[encIdx] || T.sender.ssrcs[0];
           const initPkts = T.kind === 'video' ? 1 : 1;
@@ -3204,7 +3228,7 @@
             RT.receiver.source.senderEnc = null;
             RT.receiver.source.senderCodec = null;
           }
-          if (RT.receiver.track && !RT.receiver.track.muted && (RT.currentDirection === 'inactive' || !T.sender.track || enc.active === false)) {
+          if (RT.receiver.track && !RT.receiver.track.muted && (!receiving || !T.sender.track || enc.active === false || T.stopping || T.stopped)) {
             ms().setTrackMuted(RT.receiver.track, true);
           }
         }
@@ -3220,7 +3244,7 @@
         }
         const now = performance.timeOrigin + performance.now();
         for (const T of P.transceivers) {
-          if (T.stopped || !T.mid) continue;
+          if (T.stopped || T.stopping || !T.mid) continue;
           const pairs = matchRemoteReceivers(P.peer, T);
           if (!pairs.length) continue;
           const sending = (T.currentDirection === 'sendrecv' || T.currentDirection === 'sendonly')
@@ -5238,6 +5262,11 @@
             Q.connectionState = 'closed';
             fire(Q.obj, new EventC('connectionstatechange'));
           }
+          for (const T of Q.transceivers) {
+            if (T.receiver && T.receiver.track && !T.receiver.track.muted && T.receiver.track.readyState === 'live') {
+              ms().setTrackMuted(T.receiver.track, true);
+            }
+          }
         });
       }
     }
@@ -5330,7 +5359,11 @@
     return [ci.expires, ci.der, ci.fingerprint, ci.origin || ''];
   };
   const certFromParts = (parts) => new RTCCertificate(token, {
-    priv: null, der: parts[1], fingerprint: parts[2], expires: parts[0], origin: parts[3],
+    priv: null,
+    der: parts[1],
+    fingerprint: parts[2] == null ? parts[2] : String(parts[2]),
+    expires: parts[0],
+    origin: parts[3],
   });
 
   return {

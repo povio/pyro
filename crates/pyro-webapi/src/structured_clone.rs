@@ -168,7 +168,27 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     Ok(res.unwrap_or_else(|| s.undefined()))
                 }
                 29 => {
-                    let res = crate::rtc::rtc_bridge_call(s, "certParts", &[value], false)?;
+                    let res = match crate::rtc::rtc_bridge_call(s, "certParts", &[value], false)? {
+                        Some(v) if !v.is_undefined() => Some(v),
+                        _ => {
+                            let cross = CLONE_SOURCE
+                                .with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()))
+                                .filter(|r| r.id() != s.realm_id())
+                                .or_else(|| {
+                                    value
+                                        .as_object()
+                                        .and_then(|o| s.object_realm(o))
+                                        .filter(|r| r.id() != s.realm_id())
+                                });
+                            if let Some(realm) = cross {
+                                let ss = realm.scope()?;
+                                crate::rtc::rtc_bridge_call(&ss, "certParts", &[ss.rehome(value)], false)?
+                                    .map(|v| s.rehome(v))
+                            } else {
+                                None
+                            }
+                        }
+                    };
                     Ok(res.unwrap_or_else(|| s.undefined()))
                 }
                 30 => {

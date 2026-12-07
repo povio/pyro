@@ -1145,6 +1145,7 @@
   // own timeline (frame index = elapsed time x native rate).
   const fakeCameraSource = (d, cand, r) => {
     let started = null;
+    let camCanvas = null, camCtx = null, camW = 0, camH = 0;
     const source = {
       kind: 'video', label: d.label, tracks: new Set(), device: d, native: cand,
       frameRate: NATIVE_FPS,
@@ -1160,8 +1161,13 @@
         const h = (settings && settings.height) || cand.format[1];
         if (started === null) started = perfNow();
         const index = MathC.floor(((perfNow() - started) / 1000) * NATIVE_FPS);
-        const c = new OffscreenCanvas(w, h);
-        const ctx = c.getContext('2d');
+        if (!camCanvas || camW !== w || camH !== h) {
+          camCanvas = new OffscreenCanvas(w, h);
+          camCtx = camCanvas.getContext('2d');
+          camW = w;
+          camH = h;
+        }
+        const ctx = camCtx;
         const bars = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
         const bw = w / bars.length;
         for (let i = 0; i < bars.length; i++) {
@@ -1178,10 +1184,14 @@
         ctx.fillStyle = '#ffffff';
         ctx.font = `${MathC.max(6, MathC.round(h / 10))}px sans-serif`;
         ctx.fillText(String(index), 4, h - 4);
-        return resolve(c.transferToImageBitmap());
+        return resolve(camCanvas.transferToImageBitmap());
       },
       stop() {
         started = null;
+        camCanvas = null;
+        camCtx = null;
+        camW = 0;
+        camH = 0;
       },
     };
     return source;
@@ -2387,14 +2397,20 @@
     }
     return null;
   };
+  let rgbaCanvas = null, rgbaCtx = null, rgbaW = 0, rgbaH = 0;
   const toRGBA = (bitmap) => {
     const w = bitmap.width;
     const h = bitmap.height;
     if (!w || !h) return null;
-    const c = new OffscreenCanvas(w, h);
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(bitmap, 0, 0);
-    return ctx.getImageData(0, 0, w, h);
+    if (!rgbaCanvas || rgbaW !== w || rgbaH !== h) {
+      rgbaCanvas = new OffscreenCanvas(w, h);
+      rgbaCtx = rgbaCanvas.getContext('2d', { willReadFrequently: true });
+      rgbaW = w;
+      rgbaH = h;
+    }
+    rgbaCtx.clearRect(0, 0, w, h);
+    rgbaCtx.drawImage(bitmap, 0, 0);
+    return rgbaCtx.getImageData(0, 0, w, h);
   };
   const pumpFrames = (el, rec) => {
     if (rec.busy || rec.dead) return;
