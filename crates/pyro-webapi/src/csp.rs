@@ -989,6 +989,8 @@ mod tests {
             status_code: 200,
             report_uris: report_uris.iter().map(|u| u.to_string()).collect(),
             report_to: report_to.map(str::to_owned),
+            eval_hash: String::new(),
+            url_hash: String::new(),
         }
     }
 
