@@ -24,7 +24,7 @@ pub(super) fn for_input(page: &Rc<PageDom>, host: NodeId, input_type: &str) -> O
                 } else {
                     let (caret, span) = deletion_plan(page, &dom, host, start, backward);
                     let (from, to) = span.unwrap_or((caret, caret));
-                    expand_sole_inline(&dom, host, start, backward, (from, to))
+                    expand_sole_inline(page, &dom, host, start, backward, (from, to))
                 }
             } else {
                 normalize_non_collapsed(page, &dom, host, start, end)
@@ -142,7 +142,7 @@ fn normalize_non_collapsed(page: &PageDom, dom: &Dom, host: NodeId, mut start: P
             }
         }
     }
-    if block_of(dom, start.0, host) != block_of(dom, end.0, host) {
+    if layout_block_of(page, dom, start.0, host) != layout_block_of(page, dom, end.0, host) {
         if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, start.0) {
             if start.1 >= ws_start {
                 start.1 = ws_start;
@@ -162,7 +162,7 @@ fn collapsible_ws_byte(b: u8, sig_nl: bool) -> bool {
 }
 
 fn block_edge_side(page: &PageDom, dom: &Dom, host: NodeId, mut node: NodeId, forward: bool) -> bool {
-    let block = block_of(dom, node, host);
+    let block = layout_block_of(page, dom, node, host);
     loop {
         let sib = if forward { dom.next_sibling(node) } else { dom.prev_sibling(node) }.ok().flatten();
         if let Some(mut s) = sib {
@@ -228,14 +228,14 @@ fn trailing_collapsed_ws_start(page: &PageDom, dom: &Dom, host: NodeId, node: No
 
 /// Expand a single-text-node deletion spanning the entire text node across any
 /// sole-child inline wrappers (`<p>a<span>b[]</span>c</p>` -> `<p>a[<span>b</span>]c</p>`).
-fn expand_sole_inline(dom: &Dom, host: NodeId, caret: Point, backward: bool, (mut from, mut to): (Point, Point)) -> (Point, Point) {
+fn expand_sole_inline(page: &PageDom, dom: &Dom, host: NodeId, caret: Point, backward: bool, (mut from, mut to): (Point, Point)) -> (Point, Point) {
     if from.0 != to.0 || !is_text(dom, from.0) || from.1 != 0 || to.1 != len(dom, from.0) {
         return (from, to);
     }
-    let block = block_of(dom, from.0, host);
+    let block = layout_block_of(page, dom, from.0, host);
     let mut cur = from.0;
     while let Ok(Some(parent)) = dom.parent(cur) {
-        if parent == host || parent == block || is_block(dom, parent) || dom.child_count(parent).ok() != Some(1) {
+        if parent == host || parent == block || is_layout_block(page, dom, parent) || dom.child_count(parent).ok() != Some(1) {
             break;
         }
         let Ok(Some(gp)) = dom.parent(parent) else { break };
@@ -440,7 +440,7 @@ pub(super) fn deletion_plan(
                     }
                 }
             }
-            if block_of(dom, from.0, host) != block_of(dom, to.0, host) {
+            if layout_block_of(page, dom, from.0, host) != layout_block_of(page, dom, to.0, host) {
                 if let Some(ws) = left_ws_start {
                     if !backward && from.0 == p.0 {
                         from.1 = from.1.min(ws);
@@ -536,11 +536,19 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         }
         let Some(candidate) = sibling else {
             if backward {
-                let block = block_of(dom, p.0, host);
-                if block != host && placeholder_block(dom, block) {
+                let block = layout_block_of(page, dom, p.0, host);
+                if block != host && placeholder_block_in(page, dom, block) {
                     if let Some(parent) = dom.parent(block).ok().flatten() {
-                        if let Ok(idx) = dom.index_in_parent(block) {
-                            return Some(((parent, idx), (block, len(dom, block))));
+                        let flex_grid_first = parent != host
+                            && dom.prev_sibling(block).ok().flatten().is_none()
+                            && matches!(
+                                page.layout().computed_style_value(dom, parent, "display").as_str(),
+                                "flex" | "inline-flex" | "grid" | "inline-grid"
+                            );
+                        if !flex_grid_first {
+                            if let Ok(idx) = dom.index_in_parent(block) {
+                                return Some(((parent, idx), (block, len(dom, block))));
+                            }
                         }
                     }
                 }
@@ -587,13 +595,13 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
                 && !is_editable(dom, candidate)
                 && dom.node_type(candidate).ok() == Some(NodeType::Element)
             {
-                let block = block_of(dom, p.0, host);
+                let block = layout_block_of(page, dom, p.0, host);
                 if backward
-                    && is_block(dom, candidate)
+                    && is_layout_block(page, dom, candidate)
                     && block != host
                     && dom.parent(block).ok()? == Some(parent)
                     && dom.next_sibling(candidate).ok()? == Some(block)
-                    && placeholder_block(dom, block)
+                    && placeholder_block_in(page, dom, block)
                 {
                     return Some(((parent, dom.index_in_parent(block).ok()?), (block, len(dom, block))));
                 }
@@ -612,7 +620,7 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         }
         let edge = editable_edge(dom, (candidate, if backward { len(dom, candidate) } else { 0 }), !backward);
         let collapsed_inter_block_ws = is_text(dom, edge.0)
-            && block_of(dom, edge.0, host) != block_of(dom, p.0, host)
+            && layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host)
             && super::whitespace::collapses(page, dom, edge.0)
             && dom.char_data(edge.0).ok().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
             && page.layout().text_rect(dom, edge.0).is_none_or(|r| r.width == 0.0);
@@ -622,24 +630,29 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             sibling = None;
             continue;
         }
-        if !is_text(dom, edge.0) && is_container(dom, edge.0) && block_of(dom, edge.0, host) == block_of(dom, p.0, host)
-        {
-            // An inline formatting shell can end at an empty child or at
-            // a non-editable/replaced child. Continue from that boundary.
+        if !is_text(dom, edge.0) && is_container(dom, edge.0) {
             let at = if backward { edge.1.checked_sub(1) } else { Some(edge.1) };
-            sibling = at.and_then(|i| dom.child_at(edge.0, i).ok().flatten());
-            node = edge.0;
-            skipped = true;
-            continue;
+            let adj = at.and_then(|i| dom.child_at(edge.0, i).ok().flatten());
+            let same_block = layout_block_of(page, dom, edge.0, host) == layout_block_of(page, dom, p.0, host);
+            let noneditable_adj = matches!(local(dom, edge.0).as_str(), "ul" | "ol")
+                && adj.is_some_and(|c| editing_host(dom, c) != Some(host) && !is_editable(dom, c));
+            if same_block || noneditable_adj {
+                // An inline formatting shell or list container can end at an empty child or at
+                // a non-editable/replaced child. Continue from that boundary.
+                sibling = adj;
+                node = edge.0;
+                skipped = true;
+                continue;
+            }
         }
         break (candidate, edge);
     };
-    if block_of(dom, edge.0, host) != block_of(dom, p.0, host) {
+    if layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host) {
         let edge = if backward
             && super::is_user_input()
             && !is_text(dom, edge.0)
             && edge.1 > 0
-            && !super::placeholder_block(dom, block_of(dom, edge.0, host))
+            && !super::placeholder_block_in(page, dom, layout_block_of(page, dom, edge.0, host))
             && dom.child_at(edge.0, edge.1 - 1).ok().flatten().is_some_and(|br| {
                 local(dom, br) == "br" && editing_host(dom, br) == Some(host)
             })
@@ -649,11 +662,11 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             edge
         };
         let to_p = if backward {
-            let to_block = block_of(dom, p.0, host);
-            let from_block = block_of(dom, edge.0, host);
+            let to_block = layout_block_of(page, dom, p.0, host);
+            let from_block = layout_block_of(page, dom, edge.0, host);
             if to_block != host
-                && super::placeholder_block(dom, to_block)
-                && !super::placeholder_block(dom, from_block)
+                && super::placeholder_block_in(page, dom, to_block)
+                && !super::placeholder_block_in(page, dom, from_block)
             {
                 (to_block, len(dom, to_block))
             } else {
@@ -670,13 +683,13 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
     if !is_container(dom, sibling) {
         // A trailing break holding open its block is not a character. A
         // forward deletion can instead cross the next paragraph boundary.
-        if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_block(dom, n)) {
-            let block = block_of(dom, sibling, host);
+        if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n)) {
+            let block = layout_block_of(page, dom, sibling, host);
             if !backward && block != host {
                 let parent = dom.parent(block).ok()??;
                 let after = (parent, dom.index_in_parent(block).ok()? + 1);
                 if let Some((from, to)) = at_edge(page, dom, host, after, false) {
-                    let next_block = block_of(dom, to.0, host);
+                    let next_block = layout_block_of(page, dom, to.0, host);
                     if from != to && next_block != host && next_block != block {
                         return Some((p, to));
                     }
