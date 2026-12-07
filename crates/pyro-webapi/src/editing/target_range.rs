@@ -11,18 +11,109 @@ pub(super) fn for_input(page: &Rc<PageDom>, host: NodeId, input_type: &str) -> O
         if editing_host(&dom, start.0) != Some(host) || editing_host(&dom, end.0) != Some(host) {
             return None;
         }
-        if matches!(input_type, "deleteContentBackward" | "deleteContentForward") {
+        if matches!(input_type, "deleteContentBackward" | "deleteContentForward" | "insertText") {
             let backward = input_type == "deleteContentBackward";
-            if let Some(plan) = child_line::Deletion::plan(page, &dom, host, start, end, backward) {
+            let child_plan = (input_type != "insertText")
+                .then(|| child_line::Deletion::plan(page, &dom, host, start, end, backward))
+                .flatten();
+            if let Some(plan) = child_plan {
                 plan.range
             } else if start == end {
-                let (caret, span) = deletion_plan(page, &dom, host, start, backward);
-                let (from, to) = span.unwrap_or((caret, caret));
-                expand_sole_inline(&dom, host, start, backward, (from, to))
-            } else { (start, end) }
+                if let Some(range) = empty_sole_list_item_range(&dom, host, start) {
+                    range
+                } else {
+                    let (caret, span) = deletion_plan(page, &dom, host, start, backward);
+                    let (from, to) = span.unwrap_or((caret, caret));
+                    expand_sole_inline(&dom, host, start, backward, (from, to))
+                }
+            } else {
+                normalize_non_collapsed(page, &dom, host, start, end)
+            }
         } else { (start, end) }
     };
     crate::range::StaticRangeData::from_points(page, start, end).ok()
+}
+
+fn empty_sole_list_item_range(dom: &Dom, host: NodeId, point: Point) -> Option<(Point, Point)> {
+    if is_text(dom, point.0) || point.1 != 0 || local(dom, point.0) != "li" || !placeholder_block(dom, point.0) {
+        return None;
+    }
+    let list = dom.parent(point.0).ok()??;
+    if !matches!(local(dom, list).as_str(), "ul" | "ol") || dom.child_count(list).ok()? != 1 {
+        return None;
+    }
+    let parent = dom.parent(list).ok()??;
+    if matches!(local(dom, parent).as_str(), "td" | "th") || !(parent == host || editing_host(dom, parent) == Some(host)) {
+        return None;
+    }
+    let idx = dom.index_in_parent(list).ok()?;
+    Some(((parent, idx), (parent, idx + 1)))
+}
+
+fn rendered_edge_text(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> bool {
+    is_text(dom, node)
+        && is_editable(dom, node)
+        && editing_host(dom, node) == Some(host)
+        && (dom.char_data(node).ok().is_some_and(|s| !s.trim().is_empty())
+            || page.layout().text_rect(dom, node).is_some_and(|r| r.width > 0.0))
+}
+
+fn normalize_non_collapsed(page: &PageDom, dom: &Dom, host: NodeId, mut start: Point, mut end: Point) -> (Point, Point) {
+    let mut stepped_into_mixed_list = false;
+    if start.0 == end.0 && !is_text(dom, start.0) && end.1 == start.1 + 1 {
+        if let Ok(Some(child)) = dom.child_at(start.0, start.1) {
+            if matches!(local(dom, child).as_str(), "ul" | "ol")
+                && dom.children(child).ok().is_some_and(|mut c| c.any(|n| !is_editable(dom, n)))
+            {
+                start = (child, 0);
+                end = (child, len(dom, child));
+                stepped_into_mixed_list = true;
+            }
+        }
+    }
+    if !stepped_into_mixed_list && start.0 == end.0 && !is_text(dom, start.0) && end.1 == start.1 + 1 {
+        if let Ok(Some(child)) = dom.child_at(start.0, start.1) {
+            if matches!(local(dom, start.0).as_str(), "ul" | "ol")
+                && local(dom, child) == "li"
+                && end.1 == len(dom, start.0)
+                && is_editable(dom, child)
+            {
+                start = (child, 0);
+                end = (child, len(dom, child));
+            }
+        }
+    }
+    if stepped_into_mixed_list && matches!(local(dom, start.0).as_str(), "ul" | "ol") {
+        if let Ok(Some(first)) = dom.child_at(start.0, start.1) {
+            if local(dom, first) == "li" && is_editable(dom, first) {
+                start = (first, 0);
+            }
+        }
+        if let Some(last_idx) = end.1.checked_sub(1) {
+            if let Ok(Some(last)) = dom.child_at(end.0, last_idx) {
+                if local(dom, last) == "li" && is_editable(dom, last) {
+                    end = (last, len(dom, last));
+                }
+            }
+        }
+    }
+    if !is_text(dom, start.0) {
+        if let Ok(Some(child)) = dom.child_at(start.0, start.1) {
+            if rendered_edge_text(page, dom, host, child) {
+                start = (child, 0);
+            }
+        }
+    }
+    if !is_text(dom, end.0) {
+        if let Some(idx) = end.1.checked_sub(1) {
+            if let Ok(Some(child)) = dom.child_at(end.0, idx) {
+                if rendered_edge_text(page, dom, host, child) {
+                    end = (child, len(dom, child));
+                }
+            }
+        }
+    }
+    (start, end)
 }
 
 /// Expand a single-text-node deletion spanning the entire text node across any

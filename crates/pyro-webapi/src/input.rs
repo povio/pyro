@@ -2247,7 +2247,21 @@ fn editing_host_of(page: &PageDom, target: NodeId) -> Option<NodeId> {
             .then(|| crate::editing::editing_host(&dom, start.0))
             .flatten();
     }
-    crate::editing::editing_host(&page.dom.borrow(), target)
+    let dom = page.dom.borrow();
+    let host = crate::editing::editing_host(&dom, target)?;
+    drop(dom);
+    if let Some((start, end)) = crate::editing::selection_range(page) {
+        let dom = page.dom.borrow();
+        if let Some(sel_host) = crate::editing::editing_host(&dom, start.0) {
+            if sel_host != host
+                && dom.contains(host, sel_host).unwrap_or(false)
+                && crate::editing::editing_host(&dom, end.0) == Some(sel_host)
+            {
+                return Some(sel_host);
+            }
+        }
+    }
+    Some(host)
 }
 
 /// Default actions for keys in a contenteditable host.

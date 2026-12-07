@@ -1706,7 +1706,7 @@ fn inline_css(tag: &str) -> Option<(&'static str, &'static str)> {
         "b" => ("font-weight", "bold"),
         "i" => ("font-style", "italic"),
         "u" => ("text-decoration", "underline"),
-        "s" => ("text-decoration", "line-through"),
+        "strike" | "s" => ("text-decoration", "line-through"),
         _ => return None,
     })
 }
@@ -2255,6 +2255,9 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                     let Some(unit) = mixed_italic_unit(page, &mut dom, host, t, last_wrapper, texts.get(index + 1).copied()) else { continue };
                     unit
                 } else { t };
+                if matches!(tag, "sub" | "sup") {
+                    inline_value::clear_vertical_align(&mut dom, host, t);
+                }
                 let prepared = if tag == "b" {
                     prepare_overridden_bold(page, &mut dom, host, t, use_css)
                         .or_else(|| prepare_numeric_bold(page, &mut dom, host, t, use_css))
@@ -2290,9 +2293,7 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                     }
                 }
                 let style = if !use_css { None } else if mixed_run && matches!(tag, "strike" | "u") {
-                    Some(("text-decoration-line", if tag == "u" { "underline" } else { "line-through" }))
-                } else if mixed_run && matches!(tag, "sub" | "sup") {
-                    Some(("vertical-align", if tag == "sub" { "sub" } else { "super" }))
+                    Some(("text-decoration", if tag == "u" { "underline" } else { "line-through" }))
                 } else { inline_css(tag) };
                 let Ok(w) = dom.create_element(doc, if style.is_some() { "span" } else { tag }) else {
                     continue;
@@ -2309,13 +2310,13 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                 if tag == "b" && !use_css { resolve_relative_bold(page, &mut dom, parent, w); }
                 last_wrapper = Some(w);
             }
-            if tag == "b" && !use_css && texts.len() == 1 {
-                let plain_bold = |dom: &Dom, el| local_html(dom, el, "b") && dom.attributes(el).is_ok_and(|attrs| attrs.is_empty());
-                if let Some(wrapper) = last_wrapper.filter(|&w| plain_bold(&dom, w)) {
-                    if let Some(left) = dom.prev_sibling(wrapper).ok().flatten().filter(|&el| plain_bold(&dom, el)) {
+            if (tag == "b" && !use_css || matches!(tag, "sub" | "sup")) && !texts.is_empty() {
+                let plain = |dom: &Dom, el| local_html(dom, el, tag) && dom.attributes(el).is_ok_and(|attrs| attrs.is_empty());
+                if let Some(wrapper) = last_wrapper.filter(|&w| plain(&dom, w)) {
+                    if let Some(left) = dom.prev_sibling(wrapper).ok().flatten().filter(|&el| plain(&dom, el)) {
                         merge_inline_siblings(&mut dom, left, wrapper);
                     }
-                    if let Some(right) = dom.next_sibling(wrapper).ok().flatten().filter(|&el| plain_bold(&dom, el)) {
+                    if let Some(right) = dom.next_sibling(wrapper).ok().flatten().filter(|&el| plain(&dom, el)) {
                         merge_inline_siblings(&mut dom, wrapper, right);
                     }
                 }
