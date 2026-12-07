@@ -313,12 +313,20 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
             }
             Ok(s.boolean(false))
         })?;
-        let deny = s.function("", |_s, _, a| {
+        let deny = s.function("", |s, _, a| {
             let name = a.get(0).to_string().unwrap_or_default();
-            Err(JsError::dom(
+            let err = JsError::dom(
                 "SecurityError",
                 format!("Blocked a frame from accessing property \"{name}\" of a cross-origin Location."),
-            ))
+            );
+            if let Some(inc) = pyro_js::entry_realm().filter(|r| r.id() != s.realm().id() && !r.is_disposed()) {
+                if let Ok(inc_scope) = inc.scope() {
+                    let val = err.to_value(&inc_scope);
+                    let rehomed = s.rehome(val);
+                    return Err(JsError::Thrown(Box::new(pyro_js::Persistent::new(s, rehomed))));
+                }
+            }
+            Err(err)
         })?;
         let res = install.call(None, &[location.value(), check_origin.value(), deny.value()])?;
         if let Some(proxy) = res.as_object() {

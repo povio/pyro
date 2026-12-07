@@ -683,7 +683,7 @@ pub(crate) fn hide_popover(
     if !check_popover_validity(page, el, true, throw)? {
         return Ok(());
     }
-    hide_showing_popover(page, el, focus_previous, fire_events, source)
+    hide_showing_popover(page, el, focus_previous, fire_events, throw, source)
 }
 
 /// Run the closing steps even when the mutation that triggered them removed the attribute.
@@ -692,12 +692,23 @@ pub(crate) fn hide_showing_popover(
     el: NodeId,
     focus_previous: bool,
     fire_events: bool,
+    throw: bool,
     source: Option<NodeId>,
 ) -> JsResult<()> {
     let still_showing = || page.dom.borrow().is_popover_showing(el);
     if !still_showing() {
         return Ok(());
     }
+    let original_document = page.dom.borrow().node_document(el).ok();
+    let moved_document = || -> JsResult<bool> {
+        if page.dom.borrow().node_document(el).ok() != original_document {
+            if throw {
+                return Err(JsError::dom("InvalidStateError", "The popover was moved to another document."));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    };
     let nested = !page.popover.busy.borrow_mut().insert(el);
     let _busy = Busy(page, el, !nested);
     let fire_events = fire_events && !nested;
@@ -708,6 +719,9 @@ pub(crate) fn hide_showing_popover(
         // The popovers above it in its stack close first.
         close_stack_until(page, stack, Some(el), focus_previous, fire_events);
         if !still_showing() {
+            return Ok(());
+        }
+        if moved_document()? {
             return Ok(());
         }
         // An auto popover's hidden with the hint popovers nested in it (shown inside it or
@@ -723,6 +737,9 @@ pub(crate) fn hide_showing_popover(
                 if !still_showing() {
                     return Ok(());
                 }
+                if moved_document()? {
+                    return Ok(());
+                }
             }
         }
     }
@@ -734,12 +751,18 @@ pub(crate) fn hide_showing_popover(
         if !still_showing() {
             return Ok(());
         }
+        if moved_document()? {
+            return Ok(());
+        }
     }
     // Interest invokers whose target this is lose interest (`loseinterest` first, when events
     // fire; a silent hide, as by the attribute changing during `beforetoggle`, fires none),
     // while the popover still shows. Its listener may open a popover above this one, closed next.
     crate::interest::popover_hiding(page, el, fire_events);
     if !still_showing() {
+        return Ok(());
+    }
+    if moved_document()? {
         return Ok(());
     }
     if fire_events {

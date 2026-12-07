@@ -4872,6 +4872,9 @@ impl Browser {
         } else {
             None
         };
+        let prev_top_frame = (page.child.is_none() && !error_document)
+            .then(|| self.doc(page).map(|d| (d.main_frame.origin.clone(), d.nav.is_initial_blank())))
+            .flatten();
         let committed = self.commit_document(page, opts, loader_id.clone(), &origin, history, unreachable);
         if let Some(nav) = &nav {
             nav.set_incoming_fetch(None);
@@ -4965,6 +4968,24 @@ impl Browser {
                         p.main_frame.name.clear();
                     }
                     self.sync_root(page.page);
+                } else if let Some((old_origin, was_initial_blank)) = prev_top_frame {
+                    // HTML "commit a navigation" / "reset the browsing context name":
+                    // clear window.name on a cross-origin navigation in a top-level
+                    // browsing context without a live opener (not from initial about:blank
+                    // and not to about:blank).
+                    let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some()
+                        && !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
+                    if !has_opener
+                        && !was_initial_blank
+                        && resource.url != "about:blank"
+                        && (old_origin == "null" || origin == "null" || old_origin != origin)
+                    {
+                        host.root.borrow_mut().name.clear();
+                        if let Some(p) = self.page_mut(page.page) {
+                            p.main_frame.name.clear();
+                        }
+                        self.sync_root(page.page);
+                    }
                 }
             }
         }

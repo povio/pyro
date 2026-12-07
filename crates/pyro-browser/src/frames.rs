@@ -3585,9 +3585,13 @@ impl Browser {
                     });
                     // A string result replaces the initial document (HTML "evaluate a javascript: URL").
                     let mut result = None;
+                    let same_origin_domain = parent_key.is_some_and(|pk| {
+                        b.page(key.page).is_some_and(|p| p.frames.same_origin_domain(pk, key))
+                    });
                     // CSP `script-src-elem` of the initiator first, then the target frame (so an
                     // initiator block fires on the embedding document rather than the embedee).
-                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url))
+                    let allowed = same_origin_domain
+                        && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url))
                         && b.doc(key).and_then(|d| d.main_frame.page_dom.clone()).is_none_or(|dom| {
                             let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &dom));
                             same_doc || pyro_webapi::csp::NavigationInitiator::of(&dom).allows_javascript_url(&js_url)

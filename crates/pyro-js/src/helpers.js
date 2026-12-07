@@ -381,6 +381,7 @@
 
   const H = {
     freeze: O.freeze,
+    hasOwn: objectHasOwn,
     classProtos,
     classTargets,
     populated,
@@ -501,8 +502,8 @@
     },
     accessor: defineAccessor,
     // `accessor` for lists: one call defines every pair (a window's ~100 `on*` handlers at realm creation).
-    accessors(proto, names, gets, sets) {
-      for (let i = 0; i < names.length; i++) defineAccessor(proto, names[i], gets[i], sets[i]);
+    accessors(proto, names, gets, sets, configs) {
+      for (let i = 0; i < names.length; i++) defineAccessor(proto, names[i], gets[i], sets[i], true, configs ? configs[i] : true);
     },
     // The global class's members, on the global since its creation, onto
     // its interface prototype object when a script first reaches it: the

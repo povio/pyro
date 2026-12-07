@@ -3095,6 +3095,15 @@ impl<'s> Scope<'s> {
         self.realm.cached_helper(self, "freeze")?.call(None, &[array.value()])
     }
 
+    /// True if `object` has an own property named `name` (enumerable or not),
+    /// without consulting prototype chains.
+    pub(crate) fn has_own_property_raw(&self, object: sys::JSObjectRef, name: sys::JSStringRef) -> Option<bool> {
+        let has_own = self.realm.cached_helper(self, "hasOwn").ok()?;
+        let obj = unsafe { Value::from_raw(self.ctx, object as sys::JSValueRef) };
+        let key = unsafe { Value::from_raw(self.ctx, sys::JSValueMakeString(self.ctx, name)) };
+        has_own.call(None, &[obj, key]).ok().map(|v| v.to_bool())
+    }
+
     /// Stores a GC-traced hidden value on a host object (wrappers and the
     /// global only). Use for per-wrapper JS state such as event listeners so
     /// cycles through it stay collectable. Keys are constants: the thread's
@@ -3824,26 +3833,34 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
             let accessors = realm.helper(scope, "accessors")?;
             let function_proto = scope.function_prototype()?;
             // (Rooted: the collector may run while the next functions are made.)
-            let (mut names, mut getters, mut setters) = (crate::RootedVec::new(), crate::RootedVec::new(), crate::RootedVec::new());
-            for (name, call, set) in global_accessors {
-                let getter = make_member_fn(scope.ctx, &realm.engine, member_class, call, None, name, 0, &keys)?;
+            let (mut names, mut getters, mut setters, mut configs) =
+                (crate::RootedVec::new(), crate::RootedVec::new(), crate::RootedVec::new(), crate::RootedVec::new());
+            for spec in global_accessors {
+                let getter = make_member_fn(scope.ctx, &realm.engine, member_class, spec.get, None, spec.name, 0, &keys)?;
                 if let Some(proto) = function_proto {
                     getter.set_prototype(proto);
                 }
-                let setter = if let Some(call) = set {
-                    let setter = make_member_fn(scope.ctx, &realm.engine, member_class, call, None, name, 1, &keys)?;
+                let setter = if let Some(call) = spec.set {
+                    let setter = make_member_fn(scope.ctx, &realm.engine, member_class, call, None, spec.name, 1, &keys)?;
                     if let Some(proto) = function_proto { setter.set_prototype(proto); }
                     setter.value()
                 } else {
                     scope.undefined()
                 };
-                names.push(scope, scope.string(name));
+                names.push(scope, scope.string(spec.name));
                 getters.push(scope, getter.value());
                 setters.push(scope, setter);
+                configs.push(scope, scope.boolean(spec.configurable));
             }
             accessors.call(
                 None,
-                &[global.value(), rooted_array(scope, &names)?.value(), rooted_array(scope, &getters)?.value(), rooted_array(scope, &setters)?.value()],
+                &[
+                    global.value(),
+                    rooted_array(scope, &names)?.value(),
+                    rooted_array(scope, &getters)?.value(),
+                    rooted_array(scope, &setters)?.value(),
+                    rooted_array(scope, &configs)?.value(),
+                ],
             )?;
         }
     }

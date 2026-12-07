@@ -2776,7 +2776,7 @@ impl PageDom {
                 let changed = self.dom.borrow_mut().take_changed_popovers(self.document());
                 for el in changed {
                     let hide = || {
-                        let _ = crate::popover::hide_showing_popover(&page, el, true, true, None);
+                        let _ = crate::popover::hide_showing_popover(&page, el, true, true, false, None);
                         crate::popover::detach_pending_toggle(&page, el);
                     };
                     // beforetoggle runs script synchronously. A setter in that listener
