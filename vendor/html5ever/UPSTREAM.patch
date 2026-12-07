@@ -470,7 +470,7 @@ index 803a398..7bb52a5 100644
              self.pop();
          }
 diff --git a/src/tree_builder/rules.rs b/src/tree_builder/rules.rs
-index ed5291c..7a95d0f 100644
+index ed5291c..66a83df 100644
 --- a/src/tree_builder/rules.rs
 +++ b/src/tree_builder/rules.rs
 @@ -299,6 +299,11 @@ where
@@ -586,7 +586,20 @@ index ed5291c..7a95d0f 100644
                      }
                      ProcessResult::Done
                  },
-@@ -1648,7 +1630,15 @@ where
+@@ -1444,6 +1426,12 @@ where
+                         self.stop_parsing()
+                     } else {
+                         self.unexpected(&token);
++                        // pyro: a template left open at EOF still patches its content.
++                        if let Some(close) = self.close_patch {
++                            let template = self.open_elems.borrow().iter().rev()
++                                .find(|n| self.html_elem_named(n, local_name!("template"))).cloned();
++                            if let Some(template) = template { close(&self.sink, &template); }
++                        }
+                         self.pop_until_named(local_name!("template"));
+                         self.clear_active_formatting_to_marker();
+                         self.template_modes.borrow_mut().pop();
+@@ -1648,7 +1636,15 @@ where
  
              Token::Tag(tag @ tag!(<>)) => self.foreign_start_tag(tag),
  
@@ -603,7 +616,7 @@ index ed5291c..7a95d0f 100644
              Token::Tag(tag @ tag!(</>)) => {
                  let mut first = true;
                  let mut stack_idx = self.open_elems.borrow().len() - 1;
-@@ -1671,7 +1661,7 @@ where
+@@ -1671,7 +1667,7 @@ where
                      }
  
                      if eq {

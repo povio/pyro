@@ -1426,6 +1426,12 @@ where
                         self.stop_parsing()
                     } else {
                         self.unexpected(&token);
+                        // pyro: a template left open at EOF still patches its content.
+                        if let Some(close) = self.close_patch {
+                            let template = self.open_elems.borrow().iter().rev()
+                                .find(|n| self.html_elem_named(n, local_name!("template"))).cloned();
+                            if let Some(template) = template { close(&self.sink, &template); }
+                        }
                         self.pop_until_named(local_name!("template"));
                         self.clear_active_formatting_to_marker();
                         self.template_modes.borrow_mut().pop();
