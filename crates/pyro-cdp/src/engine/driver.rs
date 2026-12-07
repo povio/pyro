@@ -2571,34 +2571,92 @@ fn self_and_ancestors(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '
     std::iter::successors(Some(id), move |n| dom.parent_element(*n).ok().flatten())
 }
 
+/// Whether `id` has an explicit `aria-labelledby` content attribute or `ElementInternals.ariaLabelledByElements`.
+pub(super) fn has_aria_labelledby(dom: &Dom, id: NodeId) -> bool {
+    aria_attr(dom, id, "aria-labelledby").is_some()
+        || dom.aria_explicit_refs(id, "internals:aria-labelledby").is_some()
+}
+
 /// Playwright's `hasExplicitAccessibleName`: `<section>`/`<form>` are
 /// landmarks only with an aria name.
 fn has_explicit_name(dom: &Dom, id: NodeId) -> bool {
-    aria_attr(dom, id, "aria-label").is_some() || aria_attr(dom, id, "aria-labelledby").is_some()
+    aria_attr(dom, id, "aria-label").is_some() || has_aria_labelledby(dom, id)
+}
+
+fn element_aria_ref_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
+    let (Ok(target_root), Ok(mut root)) = (dom.root_node(target, false), dom.root_node(el, false)) else {
+        return false;
+    };
+    loop {
+        if root == target_root {
+            return true;
+        }
+        match dom.fragment_host(root) {
+            Ok(Some(host)) => match dom.root_node(host, false) {
+                Ok(r) => root = r,
+                Err(_) => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+fn explicit_id_refs(dom: &Dom, id: NodeId, name: &str, explicit: &[NodeId], element_scope: bool) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for &target in explicit {
+        if !dom.is_connected(target).unwrap_or(false) {
+            continue;
+        }
+        let valid = if element_scope {
+            element_aria_ref_valid(dom, id, target)
+        } else {
+            matches!((dom.root_node(id, true), dom.root_node(target, true)), (Ok(a), Ok(b)) if a == b)
+        };
+        if !valid {
+            continue;
+        }
+        let target = if name == "aria-owns" {
+            target
+        } else {
+            let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
+            target
+        };
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
 }
 
 /// The elements an IDREF list names, in order, each once (Playwright's
 /// `getIdRefs`), or `None` without the attribute.
 pub(super) fn id_refs(dom: &Dom, doc: NodeId, id: NodeId, name: &str) -> Option<Vec<NodeId>> {
     if let Some(explicit) = dom.aria_explicit_refs(id, name) {
-        let mut out = Vec::new();
-        for &target in explicit {
-            if !dom.is_connected(target).unwrap_or(false) {
-                continue;
-            }
-            let target = if name == "aria-owns" {
-                target
-            } else {
-                let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
-                target
-            };
-            if !out.contains(&target) {
-                out.push(target);
-            }
-        }
-        return Some(out);
+        return Some(explicit_id_refs(dom, id, name, explicit, true));
     }
-    let refs = attr(dom, id, name)?;
+    let refs = match attr(dom, id, name) {
+        Some(r) => r,
+        None => {
+            if let Some(suffix) = name.strip_prefix("aria-") {
+                let internals_key = match suffix {
+                    "actions" => Some("internals:aria-actions"),
+                    "controls" => Some("internals:aria-controls"),
+                    "describedby" => Some("internals:aria-describedby"),
+                    "details" => Some("internals:aria-details"),
+                    "errormessage" => Some("internals:aria-errormessage"),
+                    "flowto" => Some("internals:aria-flowto"),
+                    "labelledby" => Some("internals:aria-labelledby"),
+                    "owns" => Some("internals:aria-owns"),
+                    "activedescendant" => Some("internals:aria-activedescendant"),
+                    _ => None,
+                };
+                if let Some(explicit) = internals_key.and_then(|k| dom.aria_explicit_refs(id, k)) {
+                    return Some(explicit_id_refs(dom, id, name, explicit, false));
+                }
+            }
+            return None;
+        }
+    };
     let root = dom.root_node(id, false).unwrap_or(doc);
     let mut out = Vec::new();
     for token in refs.split_ascii_whitespace() {
@@ -2740,7 +2798,7 @@ fn has_global_aria(dom: &Dom, id: NodeId, role: &str) -> bool {
     ];
     ANY.iter().any(|a| aria_attr(dom, id, a).is_some())
         || (!LABEL_PROHIBITED.contains(&role)
-            && (aria_attr(dom, id, "aria-label").is_some() || aria_attr(dom, id, "aria-labelledby").is_some()))
+            && (aria_attr(dom, id, "aria-label").is_some() || has_aria_labelledby(dom, id)))
         || (role != "generic" && aria_attr(dom, id, "aria-roledescription").is_some())
 }
 
@@ -3752,7 +3810,7 @@ impl Names<'_> {
             let tag = local(dom, id).unwrap_or("");
             if allows_name_from_content(role_s, false)
                 && !matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg" | "button")
-                && aria_attr(dom, id, "aria-labelledby").is_none()
+                && !has_aria_labelledby(dom, id)
                 && aria_attr(dom, id, "aria-label").is_none()
                 && dom.shadow_root(id).ok().flatten().is_none()
                 && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))

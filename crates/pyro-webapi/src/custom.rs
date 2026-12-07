@@ -265,6 +265,11 @@ impl Drop for ConstructionGuard {
 }
 
 pub(crate) fn construct_html_element<'s>(s: &Scope<'s>, new_target: Object<'s>, active: &str) -> JsResult<Object<'s>> {
+    if let Some(active_ctor) = s.class_constructor_by_name(active)? {
+        if new_target.value().strict_equals(active_ctor) {
+            return Err(JsError::Type("Illegal constructor".into()));
+        }
+    }
     let page = page_of(s)?;
     let target = new_target.value().as_raw();
     let pending = CONSTRUCTIONS.with(|frames| {
@@ -294,7 +299,7 @@ pub(crate) fn construct_html_element<'s>(s: &Scope<'s>, new_target: Object<'s>, 
     if let Some(index) = target_index {
         // Reading the prototype may run author code; retain the original
         // stack position and check its marker only after that read.
-        let proto = new_target.get_atom("prototype")?;
+        let proto = s.prototype_from_constructor(new_target, active)?;
         let (node_page, el) = CONSTRUCTIONS.with(|frames| {
             let mut frames = frames.borrow_mut();
             let u = frames[index].upgrade.as_mut().expect("selected upgrade target");
@@ -433,14 +438,14 @@ fn upgrade_with<'s>(
         for (local, ns, value) in attributes {
             let ns = if ns.is_empty() { s.null() } else { s.string(&ns) };
             if let Err(e) = cb.call(Some(obj), &[s.string(&local), s.null(), s.string(&value), ns]) {
-                s.report_exception(&e);
+                report_exception_in_object_realm(s, cb.value(), &e);
             }
         }
     }
     if connected {
         if let Some(cb) = callbacks.1.and_then(|c| c.as_object()) {
             if let Err(e) = cb.call(Some(obj), &[]) {
-                s.report_exception(&e);
+                report_exception_in_object_realm(s, cb.value(), &e);
             }
         }
     }
@@ -701,12 +706,12 @@ fn run_reaction(page: &Rc<PageDom>, el: NodeId, reaction: CustomReaction, overfl
     for callback in callbacks {
         let Some(f) = callback.as_object() else { continue };
         if overflow {
-            s.report_exception(&JsError::Range("Maximum call stack size exceeded.".into()));
+            report_exception_in_object_realm(&s, callback, &JsError::Range("Maximum call stack size exceeded.".into()));
             continue;
         }
         // The callback's own DOM calls run their reactions before they return to it.
         if let Err(e) = realm.reenter_native_callback_hook(|| f.call(Some(obj), &args)) {
-            s.report_exception(&e);
+            report_exception_in_object_realm(&s, callback, &e);
         }
     }
 }
@@ -833,7 +838,10 @@ struct PreparedUpgrade {
 impl PreparedUpgrade {
     fn run(self, page: &Rc<PageDom>, el: NodeId) {
         let Ok(s) = self.realm.scope() else { return };
-        if let Err(e) = upgrade(&s, page, el, self.definition) { s.report_exception(&e); }
+        let ctor = self.definition.definition.ctor.get(&s);
+        if let Err(e) = upgrade(&s, page, el, self.definition) {
+            report_exception_in_object_realm(&s, ctor, &e);
+        }
     }
 }
 
@@ -903,8 +911,8 @@ pub(crate) fn create_element_value<'s>(
             if let Some((name, fallback)) = definition {
                 let selected = UpgradeDefinition::lookup(owner.clone(), key, name)
                     .ok_or_else(|| JsError::Type("Missing element definition.".into()))?;
+                let ctor = selected.definition.ctor.get(s);
                 if let Some(expected) = fallback {
-                    let ctor = selected.definition.ctor.get(s);
                     CONSTRUCTIONS.with(|frames| frames.borrow_mut().push(ConstructionFrame {
                         constructor: Persistent::new(s, ctor), selected, upgrade: None,
                     }));
@@ -912,7 +920,7 @@ pub(crate) fn create_element_value<'s>(
                     match construct_fresh(s, page, doc, &expected, ctor, key.association()) {
                         Ok(result) => return Ok(result),
                         Err(error) => {
-                            report_construction_error(&owner, key, &error);
+                            report_exception_in_object_realm(s, ctor, &error);
                             let mut dom = page.dom.borrow_mut();
                             let failed = dom.create_element_raw(doc, expected).js()?;
                             dom.set_registry_association(failed, key.association()).js()?;
@@ -923,7 +931,7 @@ pub(crate) fn create_element_value<'s>(
                     }
                 }
                 if let Err(error) = upgrade(s, page, el, selected) {
-                    report_construction_error(&owner, key, &error);
+                    report_exception_in_object_realm(s, ctor, &error);
                 }
                 return Ok(wrap_node(s, page, el)?.value());
             }
@@ -932,11 +940,16 @@ pub(crate) fn create_element_value<'s>(
     Ok(crate::node::wrap_created_node(s, page, doc, el)?.value())
 }
 
-fn report_construction_error(owner: &PageDom, key: RegistryKey, error: &JsError) {
-    let realm = owner.realms.borrow().get(&key.realm).and_then(|r| r.upgrade());
-    if let Some(realm) = realm {
-        if let Ok(home) = realm.scope() { home.report_exception(error); }
+fn report_exception_in_object_realm(s: &Scope<'_>, obj: Value<'_>, error: &JsError) {
+    if let Some(target_realm) = obj.as_object().and_then(|o| s.function_realm(o)) {
+        if target_realm.id() != s.realm_id() {
+            if let Ok(ts) = target_realm.scope() {
+                ts.report_exception(error);
+                return;
+            }
+        }
     }
+    s.report_exception(error);
 }
 
 /// Synchronous autonomous creation calls the constructor with its registry
@@ -1050,6 +1063,7 @@ impl ParserCustomElements for ParserHooks {
         // An autonomous element is made by the constructor (HTML "create an element for a token",
         // synchronous custom elements flag); a customized built-in one is upgraded instead.
         let autonomous = name_is.is_none();
+        let ctor = definition.definition.ctor.get(&s);
         Self::counted(&page, || {
             let outcome = match construct_for_parser(&s, &page, el, definition) {
                 Ok(()) => {
@@ -1065,21 +1079,25 @@ impl ParserCustomElements for ParserHooks {
                         no_attrs && no_children && no_parent
                     };
                     if autonomous && !fresh {
-                        s.report_exception(&JsError::dom(
-                            "NotSupportedError",
-                            "The result of constructing a custom element must not have attributes, children or a parent.",
-                        ));
+                        report_exception_in_object_realm(
+                            &s,
+                            ctor,
+                            &JsError::dom(
+                                "NotSupportedError",
+                                "The result of constructing a custom element must not have attributes, children or a parent.",
+                            ),
+                        );
                         fail_parser_element(&s, &page, el);
                         ParserConstruct::Failed
                     } else {
                         if let Err(e) = page.dom.borrow_mut().append_parser_attributes(el, attrs) {
-                            s.report_exception(&dom_err(e));
+                            report_exception_in_object_realm(&s, ctor, &dom_err(e));
                         }
                         ParserConstruct::Constructed
                     }
                 }
                 Err(e) => {
-                    s.report_exception(&e);
+                    report_exception_in_object_realm(&s, ctor, &e);
                     if autonomous {
                         fail_parser_element(&s, &page, el);
                     }

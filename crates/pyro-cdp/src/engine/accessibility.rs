@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::dom::NodeParams;
-use super::driver::{ax_name_in, aria_attr, aria_true, attr, id_refs, implicit_role, labels, local, normalize, role_of, text_of};
+use super::driver::{ax_name_in, aria_attr, aria_true, attr, has_aria_labelledby, id_refs, implicit_role, labels, local, normalize, role_of, text_of};
 use super::EngineHost;
 use crate::msg::{CdpError, CdpResult};
 use crate::target::PageCommand;
@@ -281,6 +281,8 @@ fn known_role(token: &str) -> bool {
 fn has_aria_name(dom: &Dom, el: NodeId) -> bool {
     aria_attr(dom, el, "aria-label").is_some_and(|l| !l.trim().is_empty())
         || aria_attr(dom, el, "aria-labelledby").is_some_and(|l| !l.trim().is_empty())
+        || dom.aria_explicit_refs(el, "aria-labelledby").is_some_and(|r| !r.is_empty())
+        || dom.aria_explicit_refs(el, "internals:aria-labelledby").is_some_and(|r| !r.is_empty())
 }
 
 /// A global ARIA attribute, which keeps `role=none`/`presentation` from removing the element's native role
@@ -985,7 +987,7 @@ impl<'a> Builder<'a> {
             // Their `title` still names them, though (a figure, or a `<section>` without a role).
             "row" | "generic" | "figure"
                 if aria_attr(dom, el, "aria-label").is_none()
-                    && aria_attr(dom, el, "aria-labelledby").is_none()
+                    && !has_aria_labelledby(dom, el)
                     && tag != Some("input")
                     && !(attr(dom, el, "title").is_some() && matches!(tag, Some("figure" | "section"))) =>
             {
