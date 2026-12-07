@@ -5,7 +5,7 @@
   const {
     apply, TypeError: TypeErrorC, Number: NumberC, String: StringC, ArrayBuffer: ArrayBufferC,
     DataView: DataViewC, Map: MapC, isFinite: isFiniteC, mathTrunc, domException,
-    defineProperty, getOwnPropertyDescriptor: ownDescriptor, getOwnPropertyNames, keys: objectKeys,
+    defineProperty, getOwnPropertyDescriptor: ownDescriptor, getOwnPropertyNames, keys: objectKeys, append,
     freeze, create, setPrototypeOf, isArray, isView, abLength, abSlice, viewBuffer, viewOffset,
     viewLength, dvBuffer, dvOffset, dvLength, strCharCodeAt, strSlice, strToLowerCase,
     promiseResolve, promiseReject, newWeakMap, weakMapGet, weakMapSet, weakMapHas,
