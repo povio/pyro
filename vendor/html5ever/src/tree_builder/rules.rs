@@ -799,6 +799,7 @@ where
                         )
                     {
                         self.unexpected(&tag);
+                        return ProcessResult::DoneAckSelfClosing;
                     }
 
                     if self.in_scope_named(default_scope, local_name!("select")) {

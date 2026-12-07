@@ -720,7 +720,7 @@ impl<A: DomAccess> Sink<A> {
                 }
             }
         }
-        self.settle_custom(parent, &child);
+        let settled = self.settle_custom(parent, &child);
         if self.stream_invalid() {
             return;
         }
@@ -728,7 +728,11 @@ impl<A: DomAccess> Sink<A> {
             // A constructor or script can move the anchor between tokens.
             // An anchor that is no longer a child of `parent` (script moved it): the end.
             let before = if before != NIL && d.n(before).parent != parent { NIL } else { before };
-            if !cannot_insert(d, parent, &child) {
+            // HTML "insert an element at the adjusted insertion location": if the newly
+            // created custom element already has a parent (e.g. from its constructor or
+            // attributeChangedCallback), keep it where that callback placed it.
+            let already_parented = settled && matches!(child, NodeOrText::AppendNode(n) if d.n(n).parent != NIL);
+            if !already_parented && !cannot_insert(d, parent, &child) {
                 insert_node(d, parent, before, child);
             }
             d.custom_reactions_queued() || d.has_upgrade_candidates()
@@ -963,22 +967,23 @@ impl<A: DomAccess> Sink<A> {
     /// Inlined: until the parser holds such an element back, one test per
     /// insertion.
     #[inline(always)]
-    fn settle_custom(&self, parent: u32, child: &NodeOrText<u32>) {
+    fn settle_custom(&self, parent: u32, child: &NodeOrText<u32>) -> bool {
         if let NodeOrText::AppendNode(n) = child {
             if self.has_pending_custom.get() {
-                self.settle_pending_custom(parent, n);
+                return self.settle_pending_custom(parent, n);
             }
         }
+        false
     }
 
     #[inline(never)]
-    fn settle_pending_custom(&self, parent: u32, n: &u32) {
+    fn settle_pending_custom(&self, parent: u32, n: &u32) -> bool {
         let attrs = {
             let mut pending = self.pending_custom.borrow_mut();
             if pending.is_empty() {
-                return;
+                return false;
             }
-            let Some(k) = pending.iter().position(|(p, _)| p == n) else { return };
+            let Some(k) = pending.iter().position(|(p, _)| p == n) else { return false };
             let attrs = pending.swap_remove(k).1;
             self.has_pending_custom.set(!pending.is_empty());
             attrs
@@ -1005,6 +1010,7 @@ impl<A: DomAccess> Sink<A> {
         if !constructed {
             self.dom.with(|d| d.set_parsed_attributes(n, attrs));
         }
+        true
     }
 
     /// The element queue of a parser insertion: the reactions it queued
