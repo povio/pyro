@@ -427,10 +427,19 @@ pub(super) fn deletion_plan(
     let span = at_edge(page, dom, host, p, backward).map(|(mut from, mut to)| {
         // A paragraph boundary cannot merge through text-only elements or
         // across a table cell. Keep the advertised range collapsed there.
-        if from.0 != to.0
-            && (in_text_only_element(dom, from.0)
-                || in_text_only_element(dom, to.0)
-                || cell(dom, host, from.0) != cell(dom, host, to.0))
+        let child_text_only = from.0 == to.0
+            && to.1 == from.1 + 1
+            && dom
+                .child_at(from.0, from.1)
+                .ok()
+                .flatten()
+                .is_some_and(|c| matches!(local(dom, c).as_str(), "script" | "style" | "title"));
+        if in_text_only_element(dom, p.0)
+            || child_text_only
+            || (from.0 != to.0
+                && (in_text_only_element(dom, from.0)
+                    || in_text_only_element(dom, to.0)
+                    || cell(dom, host, from.0) != cell(dom, host, to.0)))
         {
             (p, p)
         } else {

@@ -43,6 +43,18 @@ fn source(page: &PageDom) -> Source {
             return Source::Control(f);
         }
         if let Some(h) = editing::editing_host(&dom, f) {
+            drop(dom);
+            if let Some((start, end)) = editing::selection_range(page) {
+                let dom = page.dom.borrow();
+                if let Some(sel_host) = editing::editing_host(&dom, start.0) {
+                    if sel_host != h
+                        && dom.contains(h, sel_host).unwrap_or(false)
+                        && editing::editing_host(&dom, end.0) == Some(sel_host)
+                    {
+                        return Source::Host(sel_host);
+                    }
+                }
+            }
             return Source::Host(h);
         }
     }
@@ -226,7 +238,9 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                             .flatten()
                             .is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"));
                         let html = html.filter(|_| !plaintext_only);
-                        editing::insert_pasted(page, h, text, html, transfer.as_ref(), seq_before);
+                        // InputEvent.dataTransfer stays readable after paste returns and retains text/html in plaintext-only hosts.
+                        let input_transfer = NativeTransfer::new(page, &clipboard, "uninitialized", Mode::ReadOnly);
+                        editing::insert_pasted(page, h, text, html, input_transfer.as_ref(), seq_before);
                     }
                     _ => {}
                 }
