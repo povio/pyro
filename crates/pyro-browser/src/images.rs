@@ -810,13 +810,19 @@ impl Browser {
             // images gives it again without fetching, and `load` (or `error`) fires again.
             Source::Url(url) if current.as_ref().is_some_and(|(u, pending, same, outcome)| *u == url && *same && !pending && outcome.is_some()) => {
                 let ok = current.and_then(|(_, _, _, outcome)| outcome).unwrap_or(false);
-                let weak = Rc::downgrade(&bindings);
-                self.scheduler().post(TaskSource::DomManipulation, move |_b| {
-                    if let Some(bindings) = weak.upgrade() {
-                        bindings.settle_image_decodes(node);
-                        pyro_webapi::lifecycle::resource_loaded(&bindings, node, ok);
-                    }
-                });
+                if bindings.dom.borrow_mut().add_ref(node).is_ok() {
+                    let hold = ResourceNode { dom: bindings.dom.clone(), node };
+                    bindings.keep_loading_image(node, true);
+                    let weak = Rc::downgrade(&bindings);
+                    self.scheduler().post(TaskSource::DomManipulation, move |_b| {
+                        let _pin = &hold;
+                        if let Some(bindings) = weak.upgrade() {
+                            bindings.settle_image_decodes(hold.node);
+                            pyro_webapi::lifecycle::resource_loaded(&bindings, hold.node, ok);
+                            bindings.keep_loading_image(hold.node, false);
+                        }
+                    });
+                }
                 let _ = url;
                 return;
             }
@@ -829,7 +835,6 @@ impl Browser {
                     if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_request(&bindings, check, None).is_err() {
                         bindings.note_blocked_image(node, &url);
                         bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), false);
-                        bindings.keep_loading_image(node, true);
                         self.image_error_task(page, loader, &bindings, node);
                         return;
                     }
@@ -872,13 +877,19 @@ impl Browser {
                         bindings.set_image_bytes(node, bytes.bytes().clone(), clean);
                     }
                 }
-                let weak = Rc::downgrade(&bindings);
-                self.scheduler().post(TaskSource::DomManipulation, move |_b| {
-                    if let Some(bindings) = weak.upgrade() {
-                        bindings.settle_image_decodes(node);
-                        pyro_webapi::lifecycle::resource_loaded(&bindings, node, true);
-                    }
-                });
+                if bindings.dom.borrow_mut().add_ref(node).is_ok() {
+                    let hold = ResourceNode { dom: bindings.dom.clone(), node };
+                    bindings.keep_loading_image(node, true);
+                    let weak = Rc::downgrade(&bindings);
+                    self.scheduler().post(TaskSource::DomManipulation, move |_b| {
+                        let _pin = &hold;
+                        if let Some(bindings) = weak.upgrade() {
+                            bindings.settle_image_decodes(hold.node);
+                            pyro_webapi::lifecycle::resource_loaded(&bindings, hold.node, true);
+                            bindings.keep_loading_image(hold.node, false);
+                        }
+                    });
+                }
                 return;
             }
             Source::Url(url) => url,
@@ -899,7 +910,6 @@ impl Browser {
                 }
                 { let mut dom = bindings.dom.borrow_mut(); dom.set_natural_size(node, None); dom.set_reported_natural_size(node, None); }
                 if invalid {
-                    bindings.keep_loading_image(node, true);
                     self.image_error_task(page, loader, &bindings, node);
                 } else {
                     bindings.keep_loading_image(node, false);
@@ -2071,6 +2081,7 @@ impl Browser {
             return;
         }
         let hold = ResourceNode { dom: bindings.dom.clone(), node };
+        bindings.keep_loading_image(node, true);
         let weak = Rc::downgrade(bindings);
         self.scheduler().post(TaskSource::Networking, move |b| {
             let _pin = &hold;
