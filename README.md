@@ -38,6 +38,12 @@ forge test --fast
 ./scripts/check-no-v8.sh
 ```
 
+On a fresh Ubuntu 24.04 container (a cloud dev session, a throwaway VM), `scripts/linux/quick-setup.sh` does all of
+this in one step without the WebKit build: it installs the missing system libraries, takes the patched JavaScriptCore
+from the newest CI artifact that matches the checkout (needs `gh` signed in), sets up Forge and builds
+`target/release/pyro`. `--no-build` stops before the build; `--prebuilt` instead downloads the latest release binary
+to `~/.local/bin/pyro` in seconds.
+
 For fast iteration, `forge test --fast --profile test-fast -p <crate>` (or `forge t -p <crate>` / `forge tall` for the
 full workspace with `render` on) tests under the `test-fast` profile: release optimization without LTO, ~4× faster to
 compile than LLVM. Use `forge build --llvm` (or plain `cargo build --release`) for LLVM / PGO / shipping release builds
