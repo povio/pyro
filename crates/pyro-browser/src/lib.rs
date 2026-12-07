@@ -3202,11 +3202,13 @@ impl Browser {
     }
 
     /// HTML "unload a document and its descendants" for the active document
-    /// of `frame`: its child frames' documents first, then its own
-    /// (`pyro_webapi::lifecycle::unload`). A frame tree without listeners
-    /// costs a walk over its frames.
-    fn unload_documents(&mut self, frame: FrameKey) {
-        let Some(host) = self.page(frame.page).map(|p| p.frames.clone()) else { return };
+    /// Runs the `unload` step on `frame` and its descendant frames' documents:
+    /// child frames' documents first, then `frame`'s own document
+    /// (`pyro_webapi::lifecycle::unload`). Returns `(start, end)` of `frame`'s
+    /// own document unload (for Navigation Timing `unloadEventStart`/`End`).
+    fn unload_documents(&mut self, frame: FrameKey) -> Option<(Instant, Instant)> {
+        let host = self.page(frame.page).map(|p| p.frames.clone())?;
+        let own_dom = self.doc(frame).and_then(|d| d.main_frame.page_dom.clone());
         fn collect(b: &Browser, host: &frames::FrameHost, key: FrameKey, out: &mut Vec<Rc<pyro_webapi::PageDom>>) {
             for child in host.child_keys(key) {
                 collect(b, host, child, out);
@@ -3220,12 +3222,19 @@ impl Browser {
         for dom in &documents {
             dom.enter_ignore_opens_during_unload();
         }
+        let mut own_span = None;
         for dom in &documents {
+            let is_own = own_dom.as_ref().is_some_and(|own| Rc::ptr_eq(dom, own));
+            let start = is_own.then(clock::now);
             pyro_webapi::lifecycle::unload(dom);
+            if let Some(s) = start {
+                own_span = Some((s, clock::now()));
+            }
         }
         for dom in &documents {
             dom.leave_ignore_opens_during_unload();
         }
+        own_span
     }
 
     /// Replaces the frame's realms with fresh ones for the new document, runs
@@ -3252,9 +3261,8 @@ impl Browser {
         let vt_blocked = self.view_transition_blocked_next.take() == Some(page) || cross_redirect;
         let old_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
         let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect, vt_blocked);
-        let unload_start = clock::now();
         let mut bfcache_park: Option<u64> = None;
-        if page.child.is_none() {
+        let unload_span = if page.child.is_none() {
             let old_doc_seq = self.doc(page).map(|d| d.nav.current_doc_seq()).unwrap_or(0);
             let old_entry_key = self.doc(page).map(|d| d.nav.current_entry_key()).unwrap_or(0);
             let is_first_blank = self.doc(page).is_some_and(|d| d.nav.is_first_blank());
@@ -3265,20 +3273,21 @@ impl Browser {
                         pyro_webapi::lifecycle::enter_bfcache(&old_dom);
                     }
                     bfcache_park = Some(old_doc_seq);
+                    None
                 } else {
                     if history != HistoryHandling::Reload && old_entry_key > 0 {
                         if let Some(p) = self.page_mut(page.page) {
                             p.not_restored.insert(old_entry_key, nrr);
                         }
                     }
-                    self.unload_documents(page);
+                    self.unload_documents(page)
                 }
             } else {
-                self.unload_documents(page);
+                self.unload_documents(page)
             }
         } else {
-            self.unload_documents(page);
-        }
+            self.unload_documents(page)
+        };
         let bfcache_meta = bfcache_park.and_then(|doc_seq| {
             let d = self.doc(page)?;
             Some((
@@ -3293,7 +3302,6 @@ impl Browser {
                 d.main_frame.loaded,
             ))
         });
-        let unload_span = (unload_start, clock::now());
         let host = self.page(page.page).ok_or(JsError::ContextDestroyed)?.frames.clone();
         self.cancel_pending_document(page);
         host.invalidate_focus(page, false);
@@ -3535,8 +3543,7 @@ impl Browser {
             // Navigation Timing: the unload event of the document this one replaces is exposed
             // when both are same-origin (and no real previous document: not the initial blank).
             p.nav.set_unload_span(
-                (!p.nav.is_first_blank() && previous_origin.as_deref() == Some(actual_origin.as_str()) && actual_origin != "null")
-                    .then_some(unload_span),
+                unload_span.filter(|_| !p.nav.is_first_blank() && previous_origin.as_deref() == Some(actual_origin.as_str()) && actual_origin != "null"),
             );
             p.nav.commit_document_at(&opts.url, entry_url, history, None);
             let target_entry_key = p.nav.current_entry_key();

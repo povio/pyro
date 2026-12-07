@@ -3507,6 +3507,8 @@ impl Drop for PerformanceData {
 /// `first-contentful-paint` once the document had its first rendering
 /// opportunity (`Browser::note_first_paint`). Nothing is rasterized, so both
 /// paint entries carry the time of that opportunity.
+const KEY_NAVIGATION_TIMING: u64 = 0x4e61_7654_696d_6900;
+
 fn timeline_entries<'s>(
     s: &Scope<'s>,
     p: &PerformanceData,
@@ -3517,7 +3519,13 @@ fn timeline_entries<'s>(
     if entry_type.is_none_or(|t| t == "navigation") {
         if let Some(entry) = navigation_entry(p) {
             if name.is_none_or(|n| n == entry.name) {
-                entries.push((0.0, s.wrap::<PerformanceNavigationTiming>(entry, None)?.value()));
+                let key = pyro_js::IdentityKey(KEY_NAVIGATION_TIMING, Rc::as_ptr(&p.target.page) as u64);
+                let val = if let Some(o) = s.lookup_identity(key) {
+                    o.value()
+                } else {
+                    s.wrap::<PerformanceNavigationTiming>(entry, Some(key))?.value()
+                };
+                entries.push((0.0, val));
             }
         }
     }
@@ -3618,14 +3626,25 @@ fn navigation_entry(p: &PerformanceData) -> Option<PerformanceEntryData> {
     if !(url.starts_with("http:") || url.starts_with("https:") || url.starts_with("file:")) {
         return None;
     }
-    let mut values = navigation_values(&p.target.page, &p.nav);
+    let page = p.target.page.clone();
+    let nav = p.nav.clone();
+    let mut values = navigation_values(&page, &nav);
     if let Some(fetch) = &mut values.fetch {
-        if !fetch.server_timing.is_empty() && !p.target.page.exposes_server_timing() {
+        if !fetch.server_timing.is_empty() && !page.exposes_server_timing() {
             Rc::make_mut(fetch).server_timing.clear();
         }
     }
     let mut entry = PerformanceEntryData::new(&url, "navigation", 0.0, values.load_end);
     entry.navigation = Some(Box::new(values));
+    entry.live_navigation = Some(Rc::new(move || {
+        let mut v = navigation_values(&page, &nav);
+        if let Some(fetch) = &mut v.fetch {
+            if !fetch.server_timing.is_empty() && !page.exposes_server_timing() {
+                Rc::make_mut(fetch).server_timing.clear();
+            }
+        }
+        v
+    }));
     // The document's own navigation: a soft navigation does not change what its load reported.
     entry.navigation_id = p.target.page.timeline().initial_navigation_id();
     Some(entry)

@@ -583,7 +583,7 @@
         const key = members[i], orig = members[i + 1];
         const desc = { __proto__: null, enumerable: orig.enumerable, configurable: orig.configurable };
         if ('value' in orig) {
-          desc.value = rebind(orig.value, key === 'replace' ? 'replace' : '');
+          desc.value = key === 'valueOf' ? orig.value : rebind(orig.value, key === 'replace' ? 'replace' : '');
           desc.writable = orig.writable;
         } else {
           desc.get = rebind(orig.get, '');

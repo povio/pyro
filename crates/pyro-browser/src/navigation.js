@@ -828,9 +828,9 @@
             processScroll(o.event);
           }
         }
-        resetFocus(o);
         o.event.interception = 'finished';
         ongoing = null;
+        resetFocus(o);
         // HTML: `navigatesuccess` fires with `navigation.transition` still
         // set; then the method's and the transition's `finished` resolve and
         // the transition is cleared.
