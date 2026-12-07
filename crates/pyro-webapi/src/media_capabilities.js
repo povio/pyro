@@ -32,9 +32,6 @@
   // Containers whose type alone names the one codec inside.
   const IMPLIED = new Set(['audio/mpeg', 'audio/mp3', 'audio/x-mp3', 'audio/aac', 'audio/flac', 'audio/wav', 'audio/x-wav', 'audio/wave']);
 
-  const WEBRTC_VIDEO = new Set(['video/vp8', 'video/vp9', 'video/h264', 'video/av1']);
-  const WEBRTC_AUDIO = new Set(['audio/opus', 'audio/pcmu', 'audio/pcma']);
-
   // The MIME type and its codecs of a contentType, or a TypeError. `kind`: 'video' | 'audio'.
   const parseContentType = (value, kind, what, webrtc) => {
     const text = String(value);
