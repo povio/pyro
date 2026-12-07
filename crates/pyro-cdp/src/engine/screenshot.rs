@@ -1087,6 +1087,9 @@ impl EngineHost {
             return None;
         }
         let page = self.thread.browser.page(pid)?;
+        if page.has_child_frames() || !page.layout_worklet_frames().is_empty() {
+            return None;
+        }
         let dom = page.main_frame.page_dom.clone()?;
         if !dom.can_paint_live()
             || !dom.video_cues().is_empty()
@@ -1118,6 +1121,9 @@ impl EngineHost {
             return None;
         }
         let page = self.thread.browser.page(pid)?;
+        if page.has_child_frames() || !page.layout_worklet_frames().is_empty() {
+            return None;
+        }
         let dom = page.main_frame.page_dom.clone()?;
         if !dom.can_paint_live()
             || !dom.video_cues().is_empty()

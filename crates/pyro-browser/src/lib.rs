@@ -887,6 +887,10 @@ impl Page {
         update_frame_documents_of(&self.frames, self.main_frame.page_dom.as_ref(), None)
     }
 
+    pub fn has_child_frames(&self) -> bool {
+        self.frames.has_children()
+    }
+
     /// Returns `(frame_client, page_dom)` for all child frames with an active layout worklet.
     pub fn layout_worklet_frames(&self) -> Vec<(String, Rc<pyro_webapi::PageDom>)> {
         self.frames

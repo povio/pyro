@@ -247,19 +247,30 @@ impl PageDom {
             || !self.canvas_bitmaps_for_render().is_empty()
             || !self.video_frames().is_empty()
             || !self.image_anim_times().is_empty()
+            || self.pre_paint_render.borrow().is_some()
+            || self.has_layout_worklet()
             || crate::editing::composed_selection_range(self).is_some()
         {
             return false;
         }
         let dom = self.dom.borrow();
-        if !dom.frame_table(self.document()).entries.is_empty()
+        let doc = self.document();
+        if dom.hovered(doc).is_some()
+            || dom.focused(doc).is_some()
+            || dom.activated(doc).is_some()
+            || dom.is_xml_document(doc)
+            || !dom.frame_table(doc).entries.is_empty()
             || !dom.frame_animations.is_empty()
             || !dom.frame_video_cues.is_empty()
         {
             return false;
         }
         let layout = self.layout.borrow();
-        if !layout.scrolled_elements().is_empty() || !layout.sticky_offsets(&dom).is_empty() {
+        if !layout.scrolled_elements().is_empty()
+            || !layout.sticky_offsets(&dom).is_empty()
+            || !layout.scroll_targets(&dom).is_empty()
+            || !layout.content_visibility_state(&dom).is_empty()
+        {
             return false;
         }
         true
