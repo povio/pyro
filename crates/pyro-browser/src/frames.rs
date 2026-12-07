@@ -2117,7 +2117,9 @@ impl FrameHost {
             let src = attr(if kind == "object" { "data" } else { "src" });
             Some(pyro_webapi::perf::longtask::Container { kind, src, id: attr("id"), name: attr("name") })
         };
-        let container = if descendant {
+        let container = if !same {
+            None
+        } else if descendant {
             element(below)
         } else if self.parent_key(culprit) == culprit || !self.same_origin(self.parent_key(culprit), observer) {
             None
