@@ -142,15 +142,57 @@ fn normalize_non_collapsed(page: &PageDom, dom: &Dom, host: NodeId, mut start: P
             }
         }
     }
-    if layout_block_of(page, dom, start.0, host) != layout_block_of(page, dom, end.0, host) {
-        if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, start.0) {
-            if start.1 >= ws_start {
-                start.1 = ws_start;
+    trim_collapsed_boundary_ws(page, dom, host, start, end)
+}
+
+/// When a non-collapsed range crosses a block boundary or an `<hr>`, expand
+/// into adjacent collapsible trailing/leading whitespace that would otherwise
+/// remain orphaned once the boundary is deleted.
+pub(super) fn trim_collapsed_boundary_ws(
+    page: &PageDom,
+    dom: &Dom,
+    host: NodeId,
+    mut start: Point,
+    mut end: Point,
+) -> (Point, Point) {
+    let start_block = layout_block_of(page, dom, start.0, host);
+    let end_block = layout_block_of(page, dom, end.0, host);
+    let hr_between = start_block == end_block
+        && dom.descendants(start_block).ok().is_some_and(|mut ds| {
+            ds.any(|n| {
+                local(dom, n) == "hr"
+                    && editing_host(dom, n) == Some(host)
+                    && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
+                    && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
+            })
+        });
+    if start_block != end_block || hr_between {
+        if is_text(dom, start.0) {
+            if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, start.0) {
+                if start.1 >= ws_start {
+                    start.1 = ws_start;
+                }
+            }
+        } else {
+            let prev = deep_backward(dom, start);
+            if is_text(dom, prev.0) && prev.1 == len(dom, prev.0) && editing_host(dom, prev.0) == Some(host) {
+                if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, prev.0) {
+                    start = (prev.0, ws_start);
+                }
             }
         }
-        if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, end.0) {
-            if end.1 <= ws_end {
-                end.1 = ws_end;
+        if is_text(dom, end.0) {
+            if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, end.0) {
+                if end.1 <= ws_end {
+                    end.1 = ws_end;
+                }
+            }
+        } else {
+            let next = deep_forward(dom, end);
+            if is_text(dom, next.0) && next.1 == 0 && editing_host(dom, next.0) == Some(host) {
+                if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, next.0) {
+                    end = (next.0, ws_end);
+                }
             }
         }
     }

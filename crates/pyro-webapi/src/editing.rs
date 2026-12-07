@@ -778,6 +778,45 @@ fn delete_range_with_merging(
     delete_range_with_merging_in(None, dom, host, start, end, placeholder, merge_blocks)
 }
 
+fn ancestor_named(dom: &Dom, host: NodeId, mut n: NodeId, tags: &[&str]) -> Option<NodeId> {
+    loop {
+        if tags.contains(&local(dom, n).as_str()) {
+            return Some(n);
+        }
+        if n == host {
+            return None;
+        }
+        n = dom.parent_element(n).ok()??;
+    }
+}
+
+fn list_depth(dom: &Dom, host: NodeId, mut n: NodeId) -> u32 {
+    let mut depth = 0;
+    while n != host {
+        if matches!(local(dom, n).as_str(), "ol" | "ul" | "dl") {
+            depth += 1;
+        }
+        let Ok(Some(p)) = dom.parent_element(n) else { break };
+        n = p;
+    }
+    depth
+}
+
+fn block_has_later_line(page: &PageDom, dom: &Dom, block: NodeId) -> bool {
+    dom.descendants(block).ok().is_some_and(|ds| {
+        ds.skip(1).any(|n| {
+            if is_text(dom, n) {
+                dom.char_data(n).is_ok_and(|s| s.contains('\n'))
+                    && crate::edit_commands::newlines_significant_in(page, dom, n)
+            } else {
+                local(dom, n) == "br"
+                    || is_block(dom, n)
+                    || page.layout().computed_style_value(dom, n, "display") == "block"
+            }
+        })
+    })
+}
+
 fn delete_range_with_merging_in(
     page: Option<&PageDom>,
     dom: &mut Dom,
@@ -798,6 +837,35 @@ fn delete_range_with_merging_in(
         } else {
             start
         };
+    }
+    if let Some(ul) = selected_child.filter(|&el| {
+        !matches!(local(dom, start.0).as_str(), "ul" | "ol")
+            && matches!(local(dom, el).as_str(), "ul" | "ol")
+            && is_editable(dom, el)
+            && editing_host(dom, el) == Some(host)
+    }) {
+        let has_locked = dom.children(ul).ok().is_some_and(|mut cs| cs.any(|c| !is_editable(dom, c)));
+        if has_locked {
+            let kids: Vec<NodeId> = dom.children(ul).map(|c| c.collect()).unwrap_or_default();
+            for k in kids {
+                let _ = dom.remove_child(ul, k);
+            }
+            if let Ok(doc) = dom.node_document(ul) {
+                if let (Ok(li), Ok(br)) = (dom.create_element(doc, "li"), dom.create_element(doc, "br")) {
+                    let _ = dom.append_child(li, br);
+                    let _ = dom.append_child(ul, li);
+                    return (li, 0);
+                }
+            }
+        } else if dom.children(ul).ok().is_some_and(|mut cs| cs.all(|c| local(dom, c) == "li" && placeholder_block(dom, c))) {
+            let _ = dom.remove_child(start.0, ul);
+            if placeholder && start.0 != host && dom.child_count(start.0).ok() == Some(0) {
+                if let Some(caret) = placeholder_if_empty_in(page, dom, start.0) {
+                    return caret;
+                }
+            }
+            return start;
+        }
     }
     if start.0 == end.0 && !is_text(dom, start.0) && end.1 > start.1 && matches!(local(dom, start.0).as_str(), "ul" | "ol") {
         let list = start.0;
@@ -837,11 +905,18 @@ fn delete_range_with_merging_in(
             }
         }
     }
+    let (start, end) = if placeholder && merge_blocks {
+        page.map_or((start, end), |p| target_range::trim_collapsed_boundary_ws(p, dom, host, start, end))
+    } else {
+        (start, end)
+    };
     let start = deep_forward(dom, start);
     let end = deep_backward(dom, end);
     if crate::range::compare_boundary_points_dom(dom, start, end) >= 0 {
         return start;
     }
+    let start_table = ancestor_named(dom, host, start.0, &["table"]);
+    let end_table = ancestor_named(dom, host, end.0, &["table"]);
     let block_at = |dom: &Dom, n| page.map_or_else(|| block_of(dom, n, host), |p| layout_block_of(p, dom, n, host));
     let start_block = block_at(dom, start.0);
     let end_block = block_at(dom, end.0);
@@ -876,6 +951,9 @@ fn delete_range_with_merging_in(
                     && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
                     && !dom.contains(n, start.0).unwrap_or(false)
                     && !dom.contains(n, end.0).unwrap_or(false)
+                    && !(matches!(local(dom, n).as_str(), "td" | "th" | "tr" | "tbody" | "thead" | "tfoot")
+                        && ancestor_named(dom, host, n, &["table"])
+                            .is_some_and(|t| Some(t) == start_table || Some(t) == end_table))
             })
             .collect();
         if is_text(dom, start.0) {
@@ -949,6 +1027,28 @@ fn delete_range_with_merging_in(
                     if dom.append_child(start_block, child).is_err() { break; }
                 }
             } else {
+                let is_item = |n| matches!(local(dom, n).as_str(), "li" | "dt" | "dd");
+                let start_emptied = dom
+                    .children(start_block)
+                    .ok()
+                    .is_some_and(|mut cs| cs.all(|c| is_text(dom, c) && len(dom, c) == 0));
+                let keep_end_item = !dom.contains(start_block, end_block).unwrap_or(false)
+                    && start_emptied
+                    && local(dom, start_block) == "li"
+                    && local(dom, end_block) == "li"
+                    && list_depth(dom, host, end_block) > list_depth(dom, host, start_block);
+                if keep_end_item {
+                    if let Ok(Some(p)) = dom.parent(start_block) {
+                        let _ = dom.remove_child(p, start_block);
+                        prune_empty_ancestors(dom, host, end_block, p);
+                    }
+                    if placeholder {
+                        if let Some(caret) = placeholder_if_empty_in(page, dom, end_block) {
+                            return caret;
+                        }
+                    }
+                    return deep_forward(dom, (end_block, 0));
+                }
                 let before = dom.contains(start_block, end_block).unwrap_or(false).then(|| {
                     let mut branch = end_block;
                     while let Ok(Some(parent)) = dom.parent(branch) {
@@ -957,13 +1057,38 @@ fn delete_range_with_merging_in(
                     }
                     branch
                 });
-                let kids: Vec<NodeId> = dom.children(end_block).map(|c| c.collect()).unwrap_or_default();
-                for k in kids {
-                    let _ = dom.insert_before(start_block, k, before);
+                let split_first_line = page.is_some_and(|p| block_has_later_line(p, dom, end_block))
+                    && (before.is_some()
+                        || (is_item(start_block)
+                            && is_item(end_block)
+                            && dom.parent(start_block).ok().flatten() != dom.parent(end_block).ok().flatten()));
+                let end_parent = dom.parent(end_block).ok().flatten();
+                let mut joined_first_line = false;
+                if split_first_line {
+                    if let Some(p) = page {
+                        let seam = if dom.is_connected(start.0).unwrap_or(false) {
+                            start
+                        } else if let Some(fb) = start_fallback.filter(|f| dom.is_connected(f.0).unwrap_or(false)) {
+                            fb
+                        } else {
+                            deep_backward(dom, (start_block, len(dom, start_block)))
+                        };
+                        joined_first_line = paragraph_join::join_first_line(p, dom, host, end_block, start_block, before, seam).is_some();
+                    }
                 }
-                if let Ok(Some(p)) = dom.parent(end_block) {
-                    let _ = dom.remove_child(p, end_block);
-                    prune_empty_ancestors(dom, host, start_block, p);
+                if !joined_first_line {
+                    let kids: Vec<NodeId> = dom.children(end_block).map(|c| c.collect()).unwrap_or_default();
+                    for k in kids {
+                        let _ = dom.insert_before(start_block, k, before);
+                    }
+                    if let Ok(Some(p)) = dom.parent(end_block) {
+                        let _ = dom.remove_child(p, end_block);
+                        prune_empty_ancestors(dom, host, start_block, p);
+                    }
+                } else if !dom.is_connected(end_block).unwrap_or(false) {
+                    if let Some(p) = end_parent {
+                        prune_empty_ancestors(dom, host, start_block, p);
+                    }
                 }
             }
         }
@@ -1592,11 +1717,30 @@ fn delete_content(
         && to.0 != host
         && placeholder_block(dom, to.0)
     {
+        let sole_li = local(dom, to.0) == "li"
+            && matches!(local(dom, from.0).as_str(), "ol" | "ul")
+            && dom.child_count(from.0).ok() == Some(1);
         let _ = dom.remove_child(from.0, to.0);
         if from.0 != host && dom.child_count(from.0).ok() == Some(0) {
             if let Ok(Some(gp)) = dom.parent(from.0) {
                 let idx = dom.index_in_parent(from.0).unwrap_or(0);
+                if sole_li && matches!(local(dom, gp).as_str(), "ol" | "ul") {
+                    if let Ok(doc) = dom.node_document(gp) {
+                        if let (Ok(new_li), Ok(br)) = (dom.create_element(doc, "li"), dom.create_element(doc, "br")) {
+                            let _ = dom.append_child(new_li, br);
+                            let _ = dom.insert_before(gp, new_li, Some(from.0));
+                            let _ = dom.remove_child(gp, from.0);
+                            return (new_li, 0);
+                        }
+                    }
+                }
                 let _ = dom.remove_child(gp, from.0);
+                if sole_li && gp != host {
+                    if dom.child_count(gp).ok() == Some(0) {
+                        return placeholder_if_empty_in(Some(page), dom, gp).unwrap_or((gp, 0));
+                    }
+                    return (gp, idx.min(dom.child_count(gp).unwrap_or(0)));
+                }
                 prune_empty_ancestors(dom, host, host, gp);
                 return if dom.is_connected(gp).unwrap_or(false) {
                     (gp, idx.min(dom.child_count(gp).unwrap_or(0)))
@@ -2223,6 +2367,30 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
     // An empty following paragraph contributes no line content.
     if placeholder_block_in(page, dom, second) || dom.child_count(second).ok() == Some(0) {
         let second_parent = dom.parent(second).ok()?;
+        if local(dom, first) == "li"
+            && local(dom, second) == "li"
+            && list_depth(dom, host, second) > list_depth(dom, host, first)
+        {
+            if let Some(list) = second_parent.filter(|&p| matches!(local(dom, p).as_str(), "ol" | "ul") && dom.child_count(p).ok() == Some(1)) {
+                if let Some(gp) = dom.parent(list).ok().flatten() {
+                    if local(dom, gp) == "li" {
+                        let _ = dom.remove_child(gp, list);
+                        if dom.child_count(gp).ok() == Some(0) {
+                            return Some(placeholder_if_empty_in(Some(page), dom, gp).unwrap_or((gp, 0)));
+                        }
+                    } else if matches!(local(dom, gp).as_str(), "ol" | "ul") {
+                        if let Ok(doc) = dom.node_document(gp) {
+                            if let (Ok(new_li), Ok(br)) = (dom.create_element(doc, "li"), dom.create_element(doc, "br")) {
+                                let _ = dom.append_child(new_li, br);
+                                let _ = dom.insert_before(gp, new_li, Some(list));
+                                let _ = dom.remove_child(gp, list);
+                                return Some((new_li, 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         dom.remove_node(second).ok()?;
         if let Some(p) = second_parent {
             prune_empty_ancestors(dom, host, first, p);
@@ -2262,16 +2430,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
             }
         }
     }
-    let has_later_line = dom.descendants(second).ok()?.skip(1).any(|n| {
-        if is_text(dom, n) {
-            dom.char_data(n).is_ok_and(|s| s.contains('\n'))
-                && crate::edit_commands::newlines_significant_in(page, dom, n)
-        } else {
-            local(dom, n) == "br"
-                || is_block(dom, n)
-                || page.layout().computed_style_value(dom, n, "display") == "block"
-        }
-    });
+    let has_later_line = block_has_later_line(page, dom, second);
     // Joining sibling items of the same list retains their contents and
     // internal line breaks under one item (and one list marker).
     let same_list = dom.parent_element(first).ok()?.is_some_and(|parent| {

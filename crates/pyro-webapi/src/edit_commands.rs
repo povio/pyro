@@ -4591,8 +4591,8 @@ pub(crate) fn query_enabled(page: &PageDom, doc: NodeId, command: &str) -> bool 
         },
         "copy" => has_range(),
         "cut" => command_target(page).is_some() && has_range(),
-        "undo" => !page.undo.borrow().undo.is_empty(),
-        "redo" => !page.undo.borrow().redo.is_empty(),
+        "undo" => page.undo.borrow().undo.last().is_some_and(|s| step_editable(&page.dom.borrow(), s)),
+        "redo" => page.undo.borrow().redo.last().is_some_and(|s| step_editable(&page.dom.borrow(), s)),
         "inserttext" | "delete" | "forwarddelete" => command_target(page).is_some(),
         "insertlinebreak" | "insertparagraph" => match command_target(page) {
             Some(Target::Control(c)) => editing::local(&page.dom.borrow(), c) == "textarea",
@@ -4996,6 +4996,13 @@ fn restore(page: &Rc<PageDom>, target: NodeId, saved: Saved) {
     }
 }
 
+fn step_editable(dom: &Dom, step: &Step) -> bool {
+    match &step.saved {
+        Saved::Control { .. } => dom.is_mutable_text(step.target).unwrap_or(false),
+        Saved::Host { .. } | Saved::UnchangedForeground { .. } => editing::is_editable(dom, step.target),
+    }
+}
+
 /// Undo (`backward`) or redo the last step: `beforeinput` historyUndo /
 /// historyRedo (cancelable), the restore, then `input`. Returns whether a
 /// step was there.
@@ -5011,6 +5018,15 @@ fn undo(page: &Rc<PageDom>, backward: bool, source: EditSource) -> bool {
     };
     let Some(step) = step else { return false };
     if !editing::connected(page, step.target) {
+        return false;
+    }
+    if !step_editable(&page.dom.borrow(), &step) {
+        let mut h = page.undo.borrow_mut();
+        if backward {
+            h.undo.push(step);
+        } else {
+            h.redo.push(step);
+        }
         return false;
     }
     let input_type = if backward { "historyUndo" } else { "historyRedo" };
