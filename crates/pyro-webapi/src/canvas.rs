@@ -1834,7 +1834,7 @@ pub(crate) fn check_shape_detection_source(s: &Scope<'_>, page: &Rc<PageDom>, va
             if w == 0 || h == 0 {
                 return Ok(());
             }
-            if let Some(handle) = image_source(s, page, value, "detect", false, None, true)? {
+            if let Some(handle) = image_source(s, page, value, "detect", false, None, true, Space::Srgb)? {
                 if !handle.clean {
                     return Err(JsError::dom("SecurityError", "The canvas image source is not origin-clean."));
                 }
