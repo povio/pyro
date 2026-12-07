@@ -3577,7 +3577,12 @@ impl Browser {
                             let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &dom));
                             same_doc || pyro_webapi::csp::NavigationInitiator::of(&dom).allows_javascript_url(&js_url)
                         });
-                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url)) && target_allowed;
+                    let same_origin_domain = parent_key.is_some_and(|pk| {
+                        b.page(key.page).is_some_and(|p| p.frames.same_origin_domain(pk, key))
+                    });
+                    let allowed = same_origin_domain
+                        && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url))
+                        && target_allowed;
                     if let (true, Some(realm), Some((parent_realm, parent_dom))) = (allowed, realm, checker) {
                         if let (Ok(scope), Ok(parent_scope)) = (realm.scope(), parent_realm.scope()) {
                             let script = pyro_webapi::trusted_types::javascript_url_script(&parent_scope, &parent_dom, &source);

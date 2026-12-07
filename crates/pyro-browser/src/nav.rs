@@ -2771,7 +2771,7 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
     {
         return false;
     }
-    matches!(target.scheme(), "http" | "https") || document.path() == target.path()
+    matches!(target.scheme(), "http" | "https") || (document.path() == target.path() && document.query() == target.query())
 }
 
 /// Whether a document with URL `document` may take `target` as its URL without a fetch
@@ -3073,7 +3073,14 @@ fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<
         page.is_fully_active() && nav.page_dom.borrow().upgrade().is_some_and(|p| Rc::ptr_eq(&p, page))
     });
     let key = if active { "lpAncestorOrigins" } else { "lpAncestorOriginsInactive" };
-    if let Some(list) = s.get_hidden(this, key)? {
+    let doc_seq = nav.state.borrow().doc_seq as f64;
+    if active {
+        if let Some(list) = s.get_hidden(this, key)? {
+            if s.get_hidden(this, "lpAncestorOriginsDoc")?.and_then(|v| v.to_number().ok()) == Some(doc_seq) {
+                return Ok(list);
+            }
+        }
+    } else if let Some(list) = s.get_hidden(this, key)? {
         return Ok(list);
     }
     // The list the document got when it committed (`FrameHost::store_ancestor_origins`).
@@ -3085,6 +3092,9 @@ fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<
         s.array(&origins)?.value()
     };
     s.set_hidden(this, key, list)?;
+    if active {
+        s.set_hidden(this, "lpAncestorOriginsDoc", s.number(doc_seq))?;
+    }
     Ok(list)
 }
 

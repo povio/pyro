@@ -294,9 +294,24 @@ impl OwnName {
         OwnName(sys::spi::kJSOwnPropertyNameListed | sys::spi::kJSOwnPropertyNameDontEnum);
 }
 
+#[derive(Clone, Copy)]
+enum LastAccessor {
+    Accessor,
+    GlobalAccessor,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GlobalAccessorSpec {
+    pub name: &'static str,
+    pub get: MemberCall,
+    pub set: Option<MemberCall>,
+    pub configurable: bool,
+}
+
 /// Builder passed to [`JsClass::define`].
 pub struct ClassDef<C: JsClass> {
-    global_accessors: Vec<(&'static str, MemberCall, Option<MemberCall>)>,
+    global_accessors: Vec<GlobalAccessorSpec>,
+    last_accessor: Option<LastAccessor>,
     pub(crate) methods: Vec<MethodSpec>,
     pub(crate) statics: Vec<MethodSpec>,
     pub(crate) accessors: Vec<AccessorSpec>,
@@ -382,6 +397,7 @@ impl<C: JsClass> ClassDef<C> {
     fn new() -> Self {
         ClassDef {
             global_accessors: Vec::new(),
+            last_accessor: None,
             methods: Vec::new(),
             statics: Vec::new(),
             accessors: Vec::new(),
@@ -447,18 +463,26 @@ impl<C: JsClass> ClassDef<C> {
     }
 
     pub fn global_getter(&mut self, name: &'static str, getter: GetterFn<C>) -> &mut Self {
-        self.global_accessors.push((name, MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()), None));
+        self.global_accessors.push(GlobalAccessorSpec {
+            name,
+            get: MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()),
+            set: None,
+            configurable: true,
+        });
+        self.last_accessor = Some(LastAccessor::GlobalAccessor);
         self
     }
 
     /// A read-write attribute of a [Global] interface, installed on the
     /// global object without also adding it to the interface prototype.
     pub fn global_accessor(&mut self, name: &'static str, getter: GetterFn<C>, setter: SetterFn<C>) -> &mut Self {
-        self.global_accessors.push((
+        self.global_accessors.push(GlobalAccessorSpec {
             name,
-            MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()),
-            Some(MemberCall::with_h(setter_invoke::<C>, setter_invoke_args_h::<C>, setter as *const ())),
-        ));
+            get: MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()),
+            set: Some(MemberCall::with_h(setter_invoke::<C>, setter_invoke_args_h::<C>, setter as *const ())),
+            configurable: true,
+        });
+        self.last_accessor = Some(LastAccessor::GlobalAccessor);
         self
     }
 
@@ -479,6 +503,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -512,6 +537,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -559,6 +585,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -589,6 +616,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -610,6 +638,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -632,6 +661,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -659,6 +689,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: true,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -688,6 +719,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -704,8 +736,17 @@ impl<C: JsClass> ClassDef<C> {
 
     /// Marks the attribute added last as non-configurable (`[LegacyUnforgeable]`).
     pub fn unforgeable_last_accessor(&mut self) -> &mut Self {
-        if let Some(a) = self.accessors.last_mut() {
-            a.configurable = false;
+        match self.last_accessor {
+            Some(LastAccessor::GlobalAccessor) => {
+                if let Some(a) = self.global_accessors.last_mut() {
+                    a.configurable = false;
+                }
+            }
+            Some(LastAccessor::Accessor) | None => {
+                if let Some(a) = self.accessors.last_mut() {
+                    a.configurable = false;
+                }
+            }
         }
         self
     }
@@ -739,6 +780,7 @@ impl<C: JsClass> ClassDef<C> {
             configurable: true,
             value: false,
         });
+        self.last_accessor = Some(LastAccessor::Accessor);
         self
     }
 
@@ -1079,7 +1121,7 @@ pub(crate) struct Brand {
 
 /// `ClassDef` without the marker type parameter.
 pub(crate) struct ClassDefErased {
-    pub global_accessors: Vec<(&'static str, MemberCall, Option<MemberCall>)>,
+    pub global_accessors: Vec<GlobalAccessorSpec>,
     pub methods: Vec<MethodSpec>,
     pub statics: Vec<MethodSpec>,
     pub accessors: Vec<AccessorSpec>,
@@ -2838,10 +2880,14 @@ fn ordinary_only<R>(scope: &Scope<'_>, f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// True if `name` resolves without the hooks: a real own property of the
-/// wrapper (an expando) or a property on its prototype chain.
+/// True if `object` has a real own property `name` without consulting the
+/// hooks or prototype chain.
 unsafe fn has_ordinary_property(scope: &Scope<'_>, object: sys::JSObjectRef, name: sys::JSStringRef) -> bool {
-    ordinary_only(scope, || unsafe { sys::JSObjectHasProperty(scope.ctx, object, name) })
+    ordinary_only(scope, || {
+        scope
+            .has_own_property_raw(object, name)
+            .unwrap_or_else(|| unsafe { !on_prototype_chain(scope.ctx, object, name) && sys::JSObjectHasProperty(scope.ctx, object, name) })
+    })
 }
 
 /// Puts a placeholder on the wrapper: a real own property `name` that is
@@ -2933,11 +2979,7 @@ unsafe extern "C" fn get_property_hook(
                     }
                     return Ok(match f(scope, hc.header, units)? {
                         // An own property shadows the named property.
-                        Some(_)
-                            if hc.legacy && !hc.override_builtins && has_ordinary_property(scope, object, name) =>
-                        {
-                            ptr::null()
-                        }
+                        Some(_) if hc.legacy && has_ordinary_property(scope, object, name) => ptr::null(),
                         Some(value) => value,
                         None => ptr::null(),
                     });
@@ -2965,6 +3007,9 @@ unsafe extern "C" fn own_value_hook(
     name: sys::JSStringRef,
     exc: *mut sys::JSValueRef,
 ) -> sys::JSValueRef {
+    if unsafe { ordinary_only_on(object) } {
+        return ptr::null();
+    }
     unsafe {
         let realm = wrapper_realm(object);
         guard_in(ctx, realm, exc, ptr::null(), |scope| {
@@ -3244,13 +3289,14 @@ unsafe extern "C" fn set_property_hook(
                 // Ignore (sloppy) writes.
                 return Ok(true);
             }
-            if hc.legacy && hc.named_set.is_none() && !hc.override_builtins {
+            if hc.legacy && hc.named_set.is_none() {
                 if let Some(f) = hc.named {
                     // WebIDL [[DefineOwnProperty]]: no own property may be
                     // created for a supported property name, so the write to a
                     // visible named property fails.
                     let visible = |scope: &Scope<'_>| -> JsResult<bool> {
-                        Ok(!on_prototype_chain(scope.ctx, object, name) && f(scope, hc.header, units)?.is_some())
+                        Ok((hc.override_builtins || !on_prototype_chain(scope.ctx, object, name))
+                            && f(scope, hc.header, units)?.is_some())
                     };
                     let visible = if let Some(realm) = hc.foreign_realm(scope) {
                         in_receiver_realm(realm, visible)?
@@ -3413,6 +3459,7 @@ unsafe extern "C" fn property_names_hook(
                 // properties, when the caller wants non-enumerable keys too.
                 for n in &names {
                     let visible = !(hc.indexed.is_some() && array_index(n.utf16()).is_some())
+                        && (hc.override_builtins || !on_prototype_chain(scope.ctx, object, n.as_raw()))
                         && !has_ordinary_property(scope, object, n.as_raw());
                     if visible {
                         leave_placeholder(scope, object, n.as_raw());
