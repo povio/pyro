@@ -21,7 +21,7 @@ use pyro_dom::events::TargetKey;
 use pyro_js::{
     Args, ClassDef, IdentityKey, JsClass, JsError, JsResult, Object, Persistent, RealmId, Scope, Value, WeakRealm,
 };
-use pyro_net::http::{header, HeaderName, HeaderValue, Method};
+use pyro_net::http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use pyro_net::{Credentials, Destination, NetError, NetworkDelivery, Request, RequestId, ResponseEvent, ResponseHead};
 use rustc_hash::FxHashMap;
 use std::{
@@ -998,9 +998,7 @@ impl Xhr {
                 .borrow()
                 .as_ref()
                 .filter(|h| !h.headers.contains_key(header::CONTENT_ENCODING))
-                .and_then(|h| h.headers.get(header::CONTENT_LENGTH))
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
+                .and_then(|h| parse_content_length(&h.headers))
                 .unwrap_or(0);
             let mut fields = event.fields.borrow_mut();
             fields.loaded = loaded as f64;
@@ -1180,6 +1178,28 @@ pub(crate) fn stop_document(page: &Rc<PageDom>) {
             }
         });
     }));
+}
+
+fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
+    let mut parsed: Option<u64> = None;
+    for value in headers.get_all(header::CONTENT_LENGTH) {
+        let s = value.to_str().ok()?;
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n = trimmed.parse::<u64>().ok()?;
+            if let Some(prev) = parsed {
+                if prev != n {
+                    return None;
+                }
+            } else {
+                parsed = Some(n);
+            }
+        }
+    }
+    parsed
 }
 
 fn is_shared_buffer_source(s: &Scope<'_>, v: Value<'_>) -> JsResult<bool> {
