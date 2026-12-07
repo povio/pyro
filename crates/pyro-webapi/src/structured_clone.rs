@@ -70,9 +70,15 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 11 => geometry_from_parts(s, value, args.get(2)),
                 8 => {
                     if let Some(bridge) = crate::media_source::clone_handle_bridge(s, value)? {
+                        if let Some(marker) = args.get(2).as_object() {
+                            marker.set_index(0, s.boolean(true))?;
+                        }
                         return crate::media_source::make_handle(s, bridge);
                     }
                     if let Some(track) = crate::media_stream::clone_track(s, value)? {
+                        if let Some(marker) = args.get(2).as_object() {
+                            marker.set_index(0, s.boolean(true))?;
+                        }
                         return Ok(track);
                     }
                     match canvas_object(s, value, true)? {

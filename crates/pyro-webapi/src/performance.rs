@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, NoParent, Persistent, Scope, Value};
@@ -24,6 +25,7 @@ use crate::server_timing::PerformanceServerTiming;
 use crate::target::EventTargetData;
 
 pub struct PerformanceEntryData {
+    pub id: u64,
     pub name: String,
     pub entry_type: &'static str,
     pub start: f64,
@@ -67,9 +69,16 @@ pub(crate) fn current_navigation_id(s: &Scope<'_>) -> u64 {
     crate::target::page_of(s).map_or(0, |page| page.timeline().navigation_id())
 }
 
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_entry_id() -> u64 {
+    NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl PerformanceEntryData {
     pub fn new(name: &str, entry_type: &'static str, start: f64, duration: f64) -> PerformanceEntryData {
         PerformanceEntryData {
+            id: next_entry_id(),
             name: name.to_owned(),
             entry_type,
             start,
@@ -145,6 +154,7 @@ impl NavigationValues {
 
 fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsResult<Value<'s>> {
     let o = s.object();
+    o.set("id", s.number(e.id as f64))?;
     o.set("name", s.string(&e.name))?;
     o.set("entryType", s.string(e.entry_type))?;
     o.set("startTime", s.number(e.start))?;
@@ -277,6 +287,7 @@ impl JsClass for PerformanceEntry {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
+        def.getter("id", |s, e| Ok(s.number(e.id as f64)));
         define_entry_core_getters(def);
         def.getter("navigationId", |s, e| Ok(s.number(e.navigation_id as f64)));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
@@ -587,6 +598,7 @@ pub fn mark_data<'s>(s: &Scope<'s>, name: &str, options: Value<'s>, now: f64) ->
     };
     let detail = clone_detail(s, member(options, "detail")?)?;
     Ok(PerformanceEntryData {
+        id: next_entry_id(),
         name: name.to_owned(),
         entry_type: "mark",
         start,
@@ -732,6 +744,7 @@ impl UserTiming {
             _ => 0.0,
         };
         let data = PerformanceEntryData {
+            id: next_entry_id(),
             name: name.clone(),
             entry_type: "measure",
             start: start_time,

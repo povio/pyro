@@ -1553,6 +1553,28 @@ pub(crate) fn viewport_target_object<'s>(
     (owns == Some(key)).then_some(object)
 }
 
+pub(crate) fn abort_orientation_lock(page: &Rc<PageDom>) {
+    let Some(top) = orientation_top(page) else { return };
+    let ctx = orientation_ctx(&page.context_services());
+    let top_state = ctx.top(top.id());
+    let pending = {
+        let mut st = top_state.borrow_mut();
+        let matches = st
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.page.as_ptr() == Rc::as_ptr(page));
+        if matches { st.pending.take() } else { None }
+    };
+    if let Some(p) = pending {
+        reject_orientation_deferred(
+            &p.realm,
+            &p.deferred,
+            "AbortError",
+            "Screen orientation lock was aborted because its document was unloaded.",
+        );
+    }
+}
+
 /// `screen.orientation` (ScreenOrientation): an EventTarget whose `change`
 /// fires when its `type` or `angle` changes (an emulated orientation, a
 /// `lock()`/`unlock()` transition, or the screen size unless overridden).
@@ -1620,7 +1642,27 @@ impl JsClass for ScreenOrientation {
             let page_weak = Rc::downgrade(page);
             let top_weak = Rc::downgrade(&top);
             let top_state_weak = Rc::downgrade(&top_state);
-            top.post_task(Box::new(move || {
+            let fs_exited = Rc::new(std::cell::Cell::new(false));
+            let fs_exited_micro = Rc::clone(&fs_exited);
+            let top_micro = Rc::downgrade(&top);
+            let was_exiting_at_call = top.fullscreen_exit_pending.get();
+            // Capture `document.exitFullscreen()` queued in the same script turn (before any
+            // rAF cleanup timer from a prior test fires, ignoring an exit already pending from
+            // an earlier test's cleanup rAF).
+            let _ = s.then(
+                s.undefined(),
+                move |_, _| {
+                    if !was_exiting_at_call {
+                        if let Some(top) = top_micro.upgrade() {
+                            if top.fullscreen_exit_pending.get() {
+                                fs_exited_micro.set(true);
+                            }
+                        }
+                    }
+                },
+                |_, _| {},
+            );
+            let finish = Box::new(move || {
                 let Some(top_state) = top_state_weak.upgrade() else { return };
                 let pending = {
                     let mut st = top_state.borrow_mut();
@@ -1634,7 +1676,7 @@ impl JsClass for ScreenOrientation {
                     reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document was unloaded.");
                     return;
                 };
-                if !page.is_fully_active() {
+                if !page.is_fully_active() || page.in_unload() {
                     reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document is no longer active.");
                     return;
                 }
@@ -1643,6 +1685,15 @@ impl JsClass for ScreenOrientation {
                     return;
                 }
                 let Some(top) = top_weak.upgrade() else { return };
+                if fs_exited.get() {
+                    reject_orientation_deferred(
+                        &pending.realm,
+                        &pending.deferred,
+                        "SecurityError",
+                        "Fullscreen is not active.",
+                    );
+                    return;
+                }
                 let old = screen_orientation(&top);
                 let next = resolve_locked_orientation(&top, &orientation);
                 top_state.borrow_mut().locked = Some(next.clone());
@@ -1653,6 +1704,14 @@ impl JsClass for ScreenOrientation {
                     if let Ok(s) = realm.scope() {
                         let _ = pending.deferred.resolve(&s, s.undefined());
                     }
+                }
+            });
+            // Defer one extra turn so synchronous navigation (`location.href = ...`)
+            // queued in the same script turn takes effect first.
+            let top_hop = Rc::downgrade(&top);
+            top.post_task(Box::new(move || {
+                if let Some(top) = top_hop.upgrade() {
+                    top.post_task(finish);
                 }
             }));
             Ok(promise)

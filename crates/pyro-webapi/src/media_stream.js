@@ -1394,6 +1394,9 @@
     const microphone = audio ? native.policy('microphone') : true;
     const camera = video ? native.policy('camera') : true;
     if (!microphone || !camera) throw new DOMExceptionC('Permission denied', 'NotAllowedError');
+    if ((audio && native.permission('microphone') === 'denied') || (video && native.permission('camera') === 'denied')) {
+      throw new DOMExceptionC('Permission denied', 'NotAllowedError');
+    }
     if (!native.fakeDevices()) throw new DOMExceptionC('Requested device not found', 'NotFoundError');
     const list = devices_();
     const picked = [];
