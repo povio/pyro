@@ -3081,7 +3081,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 let target = w.target;
                 s.function(name, move |s, _, _| {
                     if let Some(page) = weak.upgrade().and_then(|h| h.frame(target)).and_then(|f| f.page_dom) {
-                        pyro_webapi::input::focus_window(&page);
+                        pyro_webapi::input::focus_window_from_script(&page, None);
                     }
                     Ok(s.undefined())
                 })?
@@ -3501,14 +3501,11 @@ impl Browser {
                     let mut result = None;
                     // CSP `script-src-elem` of the initiator and target frame: blocked, no script runs (the load
                     // of the initial document still follows).
-                    let target_allowed = b
-                        .doc(key)
-                        .and_then(|d| d.main_frame.page_dom.clone())
-                        .is_none_or(|dom| {
+                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url))
+                        && b.doc(key).and_then(|d| d.main_frame.page_dom.clone()).is_none_or(|dom| {
                             let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &dom));
                             same_doc || pyro_webapi::csp::NavigationInitiator::of(&dom).allows_javascript_url(&js_url)
                         });
-                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url)) && target_allowed;
                     if let (true, Some(realm), Some((parent_realm, parent_dom))) = (allowed, realm, checker) {
                         if let (Ok(scope), Ok(parent_scope)) = (realm.scope(), parent_realm.scope()) {
                             let script = pyro_webapi::trusted_types::javascript_url_script(&parent_scope, &parent_dom, &source);

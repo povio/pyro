@@ -581,7 +581,7 @@ where
     // (`note_window_access`: one thread-local read unless a COOP reporting endpoint exists).
     def.method("focus", 0, |s, w, _a| {
         crate::popup::note_window_call(w.page(), "focus");
-        crate::input::focus_window(w.page());
+        crate::input::focus_window_from_script(w.page(), crate::target::page_of(s).ok().as_deref());
         Ok(s.undefined())
     });
     def.method("blur", 0, |s, w, _a| {
@@ -677,7 +677,7 @@ fn window_long_pair(a: &pyro_js::Args<'_>, name: &str) -> JsResult<(i32, i32)> {
 
 fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
-    if !page.is_script_sizable_window() {
+    if !page.is_script_sizable_window() || page.is_prerendering() {
         return Ok(s.undefined());
     }
     // Document Picture-in-Picture: the page may resize its window only while it has a user activation.
@@ -696,7 +696,7 @@ fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, n
 fn window_move<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
     // A Picture-in-Picture window stays where the browser put it.
-    if !page.is_script_sizable_window() || page.is_document_pip() {
+    if !page.is_script_sizable_window() || page.is_document_pip() || page.is_prerendering() {
         return Ok(s.undefined());
     }
     let device = page.device_viewport();
@@ -2118,6 +2118,9 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     // noopener, by the embedder's navigate lookup, which window.open answers with null); without
     // the embedder's hook the navigation is still asked for (the embedder looks the name up first
     // and blocks only a new window), without a popup ticket.
+    if !same_context && (page.is_prerendering() || entry_page.is_prerendering()) {
+        return Ok(s.null());
+    }
     let sandboxed = !same_context && page.popups_sandboxed();
     let (ticket, popup) = if same_context || no_opener || coop_noopener || sandboxed {
         (None, None)

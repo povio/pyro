@@ -730,7 +730,8 @@ impl Dom {
                     if !media.is_empty() {
                         attrs.push(RAttr { name: plain("media"), value: Cow::Borrowed(media.as_str()), valueless: false });
                     }
-                    sink.open(key, "link", &name, &attrs, true, false);
+                    sink.open(key, "link", &name, &attrs, false, false);
+                    sink.close("link");
                     continue;
                 }
                 Step::DetailsSlot(key, content, kids, kids_scope) => {

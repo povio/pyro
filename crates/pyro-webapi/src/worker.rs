@@ -788,6 +788,15 @@ impl JsClass for Worker {
             }
             if HOLD.load(Ordering::Relaxed) {
                 HELD.with(|held| held.borrow_mut().push(Rc::downgrade(&inner)));
+            } else if page.is_prerendering() {
+                let weak = Rc::downgrade(&inner);
+                if let Some(work) = page.when_activated(Box::new(move || {
+                    if let Some(worker) = weak.upgrade() {
+                        worker.start();
+                    }
+                })) {
+                    work();
+                }
             } else {
                 inner.start();
             }

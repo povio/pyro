@@ -740,9 +740,10 @@ impl Browser {
             // Resource Timing: subresources fetched by a cross-origin stylesheet must not be
             // exposed in the document's timeline (WPT no-entries-for-cross-origin-css-fetched*).
             initiator: {
-                let same_origin = pyro_net::Url::parse(&referrer)
-                    .and_then(|r| pyro_net::Url::parse(&frame.url).map(|d| r.origin() == d.origin()))
-                    .unwrap_or(true);
+                let same_origin = referrer == frame.url
+                    || pyro_net::Url::parse(&referrer)
+                        .ok()
+                        .is_some_and(|r| r.origin().is_tuple() && r.origin().ascii_serialization() == frame.origin);
                 (same_origin && first_import).then_some(pyro_webapi::resource_timing::Initiator::Css)
             },
             module: None,

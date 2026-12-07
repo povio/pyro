@@ -8191,6 +8191,9 @@ fn is_xml_svg_snapshot(html: &str) -> bool {
         if rest.starts_with("<link") && rest.as_bytes().get(5).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/') {
             let Some(end) = rest.find('>') else { return false };
             rest = rest[end + 1..].trim_start();
+            if let Some(after) = rest.strip_prefix("</link>") {
+                rest = after.trim_start();
+            }
         } else if rest.starts_with("<style") && rest.as_bytes().get(6).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') {
             let Some(end) = rest.find("</style>") else { return false };
             rest = rest[end + 8..].trim_start();

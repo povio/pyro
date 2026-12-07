@@ -112,19 +112,31 @@
           run(new Lock(token, name, mode));
         };
         const stolen = () => fail2(dom("Lock broken by another request with the 'steal' option.", 'AbortError'));
-        id = native.request(encode(name), mode === 'exclusive', ifAvailable, steal, grant, stolen);
-        if (id === 0) {
-          // ifAvailable and not grantable now: the callback runs with null, nothing is queued.
-          resolve().then(() => run(null));
+        const start = () => {
+          id = native.request(encode(name), mode === 'exclusive', ifAvailable, steal, grant, stolen);
+          if (id === 0) {
+            // ifAvailable and not grantable now: the callback runs with null, nothing is queued.
+            resolve().then(() => run(null));
+            return;
+          }
+          if (signal !== undefined && !granted) {
+            abortSteps.set(id, () => {
+              abortSteps.delete(id);
+              if (native.abort(id)) fail2(call.call(signalReason, signal));
+            });
+            native.watchAbort(signal, id);
+          }
+        };
+        if (native.whenActivated(() => {
+          if (signal !== undefined && call.call(signalAborted, signal)) {
+            fail2(call.call(signalReason, signal));
+            return;
+          }
+          start();
+        })) {
           return promise;
         }
-        if (signal !== undefined && !granted) {
-          abortSteps.set(id, () => {
-            abortSteps.delete(id);
-            if (native.abort(id)) fail2(call.call(signalReason, signal));
-          });
-          native.watchAbort(signal, id);
-        }
+        start();
         return promise;
       } catch (e) {
         return reject(e);
@@ -136,9 +148,22 @@
         const state = native.state();
         if (state === 'inactive') throw dom('The document is not fully active.', 'InvalidStateError');
         if (state === 'opaque') throw dom('Access to the Locks API is denied in this context.', 'SecurityError');
-        const [held, pending] = native.query();
-        const info = ([name, mode, clientId]) => ({ name: decode(name), mode, clientId });
-        return resolve({ held: held.map(info), pending: pending.map(info) });
+        const finishQuery = () => {
+          const s2 = native.state();
+          if (s2 === 'inactive') throw dom('The document is not fully active.', 'InvalidStateError');
+          if (s2 === 'opaque') throw dom('Access to the Locks API is denied in this context.', 'SecurityError');
+          const [held, pending] = native.query();
+          const info = ([name, mode, clientId]) => ({ name: decode(name), mode, clientId });
+          return { held: held.map(info), pending: pending.map(info) };
+        };
+        let res, rej;
+        const promise = new PromiseC((r, j) => { res = r; rej = j; });
+        if (native.whenActivated(() => {
+          try { res(finishQuery()); } catch (e) { rej(e); }
+        })) {
+          return promise;
+        }
+        return resolve(finishQuery());
       } catch (e) {
         return reject(e);
       }

@@ -757,6 +757,28 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("checkImageSource", check_image.value())?;
+    let prerendering = s.function("prerendering", |s, _, _| {
+        Ok(s.boolean(crate::target::page_of(s).is_ok_and(|p| p.is_prerendering())))
+    })?;
+    native.set_atom("prerendering", prerendering.value())?;
+    let when_activated = s.function("whenActivated", |s, _, args| {
+        let page = crate::target::page_of(s)?;
+        let cb = args.get(0);
+        if cb.as_object().is_some_and(|o| o.is_function()) {
+            let realm = s.realm().downgrade();
+            let cb = Persistent::new(s, cb);
+            if let Some(work) = page.when_activated(Box::new(move || {
+                let Some(realm) = realm.upgrade() else { return };
+                let Ok(s) = realm.scope() else { return };
+                let Some(f) = cb.get(&s).as_object() else { return };
+                let _ = f.call(None, &[]);
+            })) {
+                work();
+            }
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     // Rooted while the factory runs (the functions are only referenced by
     // `native`, itself an argument).
     let root = Persistent::new(s, native.value());

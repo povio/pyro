@@ -1018,10 +1018,21 @@ pub fn entry_realm() -> Option<crate::Realm> {
 /// The live engine whose VM `ctx` belongs to, even if its owner was dropped
 /// (for rooting values of a still-referenced realm).
 pub(crate) fn engine_for_ctx(ctx: sys::JSContextRef) -> Option<Rc<EngineInner>> {
-    let e = CURRENT.try_with(|c| c.borrow().upgrade()).ok().flatten()?;
     // SAFETY: ctx is a live context passed by the caller.
     let group = unsafe { sys::JSContextGetGroup(ctx) };
-    (!e.is_shut_down() && e.group == group).then_some(e)
+    let matches = |e: &Rc<EngineInner>| !e.is_shut_down() && e.group == group;
+    if let Some(e) = CURRENT
+        .try_with(|c| c.borrow().upgrade())
+        .ok()
+        .flatten()
+        .filter(&matches)
+    {
+        return Some(e);
+    }
+    DETACHED
+        .try_with(|d| d.borrow().iter().filter_map(Weak::upgrade).find(|e| matches(e)))
+        .ok()
+        .flatten()
 }
 
 thread_local! {

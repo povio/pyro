@@ -300,6 +300,27 @@ fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>>
         Ok(s.array(&[held, pending])?.value())
     })?;
     native.set_atom("query", query.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        if !page.is_prerendering() {
+            return Ok(s.boolean(false));
+        }
+        let cb = a.get(0);
+        if cb.as_object().is_some_and(|o| o.is_function()) {
+            let realm = s.realm().downgrade();
+            let cb = Persistent::new(s, cb);
+            if let Some(work) = page.when_activated(Box::new(move || {
+                let Some(realm) = realm.upgrade() else { return };
+                let Ok(s) = realm.scope() else { return };
+                let Some(f) = cb.get(&s).as_object() else { return };
+                let _ = f.call(None, &[]);
+            })) {
+                work();
+            }
+        }
+        Ok(s.boolean(true))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     Ok(native)
 }
 

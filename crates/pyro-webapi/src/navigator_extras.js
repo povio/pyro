@@ -554,6 +554,7 @@
     // Notifications API "permission state": a non-secure context never has the permission
     // ('denied', as Chrome reports; the Notification interface itself stays exposed).
     if (!native.secure()) return 'denied';
+    if (!native.worker && native.prerendering()) return 'default';
     const state = native.permissionState('notifications');
     return state === 'prompt' ? 'default' : state;
   };
@@ -689,7 +690,6 @@
       }
       super();
       ownTag(this, 'Notification');
-      const granted = notificationPermission() === 'granted';
       const d = {
         title, dir, lang, body, navigate: urlMember(navigate), tag: tagName,
         image: urlMember(image), icon: urlMember(icon), badge: urlMember(badge),
@@ -697,11 +697,13 @@
         renotify, silent, requireInteraction, actions,
         data: data === undefined ? null : native.cloneNotificationData(data),
         handlers: { click: null, show: null, error: null, close: null },
-        shown: false, closed: false, granted,
+        shown: false, closed: false, granted: false,
       };
       notificationData.set(this, d);
-      queueTask(() => {
+      const show = () => queueTask(() => {
         if (d.closed) return;
+        const granted = notificationPermission() === 'granted';
+        d.granted = granted;
         if (granted) {
           if (d.tag !== '') {
             const prev = notificationsByTag.get(d.tag);
@@ -718,6 +720,8 @@
         }
         this.dispatchEvent(new EventC(granted ? 'show' : 'error'));
       });
+      if (!native.worker && native.prerendering()) native.whenActivated(show);
+      else show();
     }
     static get permission() {
       return notificationPermission();
@@ -726,6 +730,15 @@
       return 2;
     }
     static requestPermission(callback = undefined) {
+      if (!native.worker && native.prerendering()) {
+        return new PromiseC((resolve) => {
+          native.whenActivated(() => {
+            const state = notificationPermission();
+            if (typeof callback === 'function') queueTask(() => callback(state));
+            resolve(state);
+          });
+        });
+      }
       const state = notificationPermission();
       if (typeof callback === 'function') queueTask(() => callback(state));
       return resolved(state);
