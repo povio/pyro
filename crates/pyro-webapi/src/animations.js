@@ -824,30 +824,54 @@
   const RANGE_NAMES = ['cover', 'contain', 'entry', 'exit', 'entry-crossing', 'exit-crossing', 'scroll'];
   // A range boundary: 'normal', or { rangeName (null: none), offset: [value, unit] } with unit
   // 'percent' or 'px'.
+  const ABS_PX = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 96 / 72, pc: 96 / 6 };
+  const numericOffset = val => {
+    if (typeof CSSUnitValue === 'function' && val instanceof CSSUnitValue) {
+      if (val.unit === 'percent') return [val.value, 'percent'];
+      try { return [val.toSum('px').values[0].value, 'px']; } catch { return null; }
+    }
+    if (typeof CSSNumericValue === 'function' && val instanceof CSSNumericValue) {
+      try {
+        const sum = val.toSum('percent', 'px');
+        return [sum.values[0].value, 'calc', sum.values[1].value];
+      } catch { return null; }
+    }
+    return null;
+  };
   function parseRange(v, isEnd, what) {
     const dflt = isEnd ? [100, 'percent'] : [0, 'percent'];
     if (v === undefined || v === null) return 'normal';
-    const lp = t => {
-      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px)$/i.exec(t);
-      if (m) return [Number(m[1]), m[2] === '%' ? 'percent' : 'px'];
+    const lp = (t, depth = 0) => {
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px|in|cm|mm|q|pt|pc)$/i.exec(t);
+      if (m) {
+        const u = m[2].toLowerCase();
+        return u === '%' ? [Number(m[1]), 'percent'] : [Number(m[1]) * ABS_PX[u], 'px'];
+      }
       if (/^[+-]?0$/.test(t)) return [0, 'px'];
       // A sum of terms in percent and/or px (`calc(60% + 40%)` or `calc(10px + 10%)`).
       const calc = /^calc\((.*)\)$/i.exec(t);
       if (calc) {
         const terms = calc[1].trim().replace(/\s+([+-])\s+/g, ' $1 ').split(/\s+(?=[+-] )/);
         let pct = 0, px = 0, hasPct = false, hasPx = false;
+        let ok = true;
         for (const term of terms) {
           const sign = term.startsWith('- ') ? -1 : 1;
-          const one = lp(term.replace(/^[+-] /, ''));
-          if (one === null) return null;
+          const one = lp(term.replace(/^[+-] /, ''), depth + 1);
+          if (one === null) { ok = false; break; }
           if (one[1] === 'percent') { pct += sign * one[0]; hasPct = true; }
           else if (one[1] === 'px') { px += sign * one[0]; hasPx = true; }
           else if (one[1] === 'calc') { pct += sign * one[0]; px += sign * one[2]; hasPct = true; hasPx = true; }
-          else return null;
+          else { ok = false; break; }
         }
-        if (hasPct && hasPx) return [pct, 'calc', px];
-        if (hasPct) return [pct, 'percent'];
-        if (hasPx) return [px, 'px'];
+        if (ok) {
+          if (hasPct && hasPx) return [pct, 'calc', px];
+          if (hasPct) return [pct, 'percent'];
+          if (hasPx) return [px, 'px'];
+        }
+        if (depth === 0 && !/\d\s*(?:em|rem|ex|rex|cap|rcap|ch|rch|ic|ric|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax|dvw|dvh|dvi|dvb|dvmin|dvmax|cq[whib]|cqmin|cqmax)\b/i.test(t)) {
+          const simplified = native.keyframeValue('margin-left', t);
+          if (simplified !== null) return lp(simplified.toLowerCase(), 1);
+        }
         return null;
       }
       return null;
@@ -871,8 +895,9 @@
       }
       throw new TypeError(`Failed to set the '${what}' property: '${v}' is not a valid timeline range`);
     }
-    if (typeof CSSUnitValue === 'function' && v instanceof CSSUnitValue) {
-      if (v.unit === 'percent' || v.unit === 'px') return { rangeName: null, offset: [v.value, v.unit] };
+    if (typeof CSSNumericValue === 'function' && v instanceof CSSNumericValue) {
+      const o = numericOffset(v);
+      if (o) return { rangeName: null, offset: o };
       throw new TypeError(`Failed to set the '${what}' property: invalid unit`);
     }
     if (isObject(v)) {
@@ -880,9 +905,9 @@
       if (name !== null && !RANGE_NAMES.includes(name)) throw new TypeError(`'${name}' is not a valid timeline range name`);
       let offset = dflt;
       if (v.offset !== undefined) {
-        if (typeof CSSUnitValue === 'function' && v.offset instanceof CSSUnitValue && (v.offset.unit === 'percent' || v.offset.unit === 'px')) {
-          offset = [v.offset.value, v.offset.unit];
-        } else throw new TypeError('Invalid range offset');
+        const o = numericOffset(v.offset);
+        if (o) offset = o;
+        else throw new TypeError('Invalid range offset');
       }
       return { rangeName: name, offset };
     }
@@ -950,7 +975,7 @@
   }
 
   class ScrollTimeline extends AnimationTimeline {
-    constructor(options) {
+    constructor(options = {}) {
       const self = Reflect.construct(Object, [], new.target);
       if (options !== undefined && options !== null && !isObject(options)) {
         throw new TypeError("Failed to construct 'ScrollTimeline': The provided value is not of type 'ScrollTimelineOptions'.");
@@ -1965,7 +1990,8 @@
   // reactions of the step that queued them (or in a trailing microtask
   // during HTML "update the rendering" Step 11).
   let stepEvents = null;
-  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline)) {
+  let stepRemoves = null;
+  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline), targetQueue = stepEvents) {
     let tt = time;
     // (On a progress-based timeline the times are percentages: CSSNumberish.)
     if (progressBased(a)) {
@@ -1973,8 +1999,8 @@
       if (tt !== null) tt = percent(tt);
     }
     const event = new AnimationPlaybackEvent(type, { currentTime, timelineTime: tt });
-    if (stepEvents !== null) {
-      stepEvents.push([a, event]);
+    if (targetQueue !== null) {
+      targetQueue.push([a, event]);
     } else {
       schedule(0, () => { apply(dispatch, a.self, [event]); });
     }
@@ -1986,7 +2012,9 @@
     const hasReplace = replaceTriggers.size > 0;
     if (!hasDue && !hasReplace) return;
     const prevStep = stepEvents;
+    const prevRemoves = stepRemoves;
     stepEvents = [];
+    stepRemoves = [];
     if (hasDue) {
       const list = Array.from(dueFinished);
       dueFinished.clear();
@@ -2012,8 +2040,9 @@
       replaceTriggers.clear();
       for (const t of list) if (t.effect) removeReplaced(t);
     }
-    const batch = stepEvents;
+    const batch = stepEvents.concat(stepRemoves);
     stepEvents = prevStep;
+    stepRemoves = prevRemoves;
     if (batch.length > 0) {
       microtask(() => {
         for (const [t, ev] of batch) apply(dispatch, t.self, [ev]);
@@ -2143,7 +2172,8 @@
     // The remove events go out in composite order, after the finish events of the same tick.
     for (let i = removed.length - 1; i >= 0; i--) {
       const a = removed[i], ct = currentTimeOf(a), tt = timelineTime(a.timeline);
-      schedule(0, () => queueEvent(a, 'remove', ct, tt));
+      if (stepRemoves !== null) queueEvent(a, 'remove', ct, tt, stepRemoves);
+      else schedule(0, () => queueEvent(a, 'remove', ct, tt));
     }
   }
 
@@ -2394,7 +2424,7 @@
       const previous = playStateOf(a);
       a.pendingRate = rate;
       if (a.pending !== null) return;
-      if (previous === 'idle' || previous === 'paused') {
+      if (previous === 'idle' || previous === 'paused' || currentTimeOf(a) === null) {
         applyPendingRate(a);
         updateFinished(a, false, false);
       } else if (previous === 'finished') {
@@ -2435,14 +2465,34 @@
           throw invalidState('Target element is not rendered.');
         }
       }
-      // Temporarily allow endpoint fills at [beforeActive, activeAfter] boundaries when
-      // animations reached their end (e.g. finish() or await finished with fill: 'none').
-      const savedFills = [];
+      if (a.cssOwner || a.css !== undefined) native.flushPlayback();
+      // Flush any pending style changes before temporarily adjusting the animation stack, so
+      // style change events (transitions) observe the pre-commit styles cleanly.
+      const cs = computedStyle(target);
+      if (computedGetPropertyValue === undefined) computedGetPropertyValue = getProto(cs).getPropertyValue;
+      let wm = 'horizontal-tb', dir = 'ltr';
+      try {
+        wm = cs.writingMode || 'horizontal-tb';
+        dir = cs.direction || 'ltr';
+        apply(computedGetPropertyValue, cs, ['display']);
+      } catch {}
+      // Temporarily suppress animations higher in composite order than `a`, and allow endpoint
+      // fills at [beforeActive, activeAfter] boundaries on animations up to `a` so the engine's
+      // computed style gives the exact composited & resolved value up to `a`.
+      const saved = [];
+      const suppressed = [];
       const candidates = new Set(live);
       candidates.add(a.self);
       for (const o of candidates) {
         const st = animations.get(o);
-        if (!st || !st.effect || st.effect.target !== target || st.effect.pseudo !== null) continue;
+        if (!st || !st.effect || st.effect.target !== target || (st.effect.pseudo ?? null) !== null) continue;
+        if (compareComposite(st, a) > 0) {
+          if (st.key !== undefined) {
+            suppressed.push(st);
+            reportState(st.key, null);
+          }
+          continue;
+        }
         const e = st.effect;
         const lt = computedTimingOf(e).localTime;
         if (lt === null) continue;
@@ -2451,43 +2501,56 @@
         const end = endTime(t);
         const beforeActive = Math.max(Math.min(t.delay, end), 0);
         const activeAfter = Math.max(Math.min(t.delay + active, end), 0);
-        if (lt >= beforeActive && lt <= activeAfter && (e.timing.fill === 'none' || e.timing.fill === 'auto')) {
-          savedFills.push([e, e.timing.fill]);
-          e.timing = { ...e.timing, fill: 'both' };
+        const needFill = lt >= beforeActive && lt <= activeAfter && (e.timing.fill === 'none' || e.timing.fill === 'auto');
+        const needRevive = st === a && st.replaceState === 'removed';
+        if (needFill || needRevive) {
+          saved.push([st, e.timing.fill, st.replaceState]);
+          if (needFill) e.timing = { ...e.timing, fill: 'both' };
+          if (needRevive) st.replaceState = 'active';
+          report(st);
         }
       }
-      const values = animatedValues(effect);
-      for (const [e, fill] of savedFills) e.timing = { ...e.timing, fill };
       const style = inlineStyle(target);
       const writeProp = (prop, nextVal) => {
         if (style.getPropertyValue(prop) === nextVal && style.getPropertyPriority(prop) === '') return;
         apply(setProperty, style, [prop, nextVal]);
       };
-      if (values.size === 0) {
-        const seen = new Set();
+      const writes = [];
+      try {
+        const physProps = new Set();
         for (const f of effect.frames) {
           for (const { prop } of f.values.values()) {
-            if (seen.has(prop)) continue;
-            seen.add(prop);
-            writeProp(prop, underlying(target, prop));
+            const listP = native.physicalProperties(prop, wm, dir);
+            if (listP.length) {
+              for (const ph of listP) physProps.add(ph);
+            } else {
+              physProps.add(prop);
+            }
           }
         }
-      }
-      for (const [prop, value] of values) {
-        // A transform is what the engine interpolated (functions of different kinds meet in
-        // `translate()`, `rotate3d()`, `scale3d()`), not the keyframes' numbers.
-        let committed = value;
-        if (prop === 'transform') {
+        for (const prop of physProps) {
           const sampled = native.computedList(target, prop);
-          if (sampled !== null && sampled !== 'none' && !sampled.includes('%')) {
-            committed = sampled;
-          } else if (value !== 'none') {
-            const resolved = underlying(target, prop);
-            if (resolved && resolved !== 'none') committed = resolved;
+          let committed;
+          if (prop === 'transform') {
+            if (sampled !== null && sampled !== 'none' && !sampled.includes('%')) {
+              committed = sampled;
+            } else {
+              committed = apply(computedGetPropertyValue, cs, ['transform']) || 'none';
+            }
+          } else {
+            committed = (sampled !== null && sampled !== '') ? sampled : apply(computedGetPropertyValue, cs, [prop]);
           }
+          writes.push([prop, committed]);
         }
-        writeProp(prop, committed);
+      } finally {
+        for (const [st, fill, replaceState] of saved) {
+          st.effect.timing = { ...st.effect.timing, fill };
+          st.replaceState = replaceState;
+          report(st);
+        }
+        for (const st of suppressed) report(st);
       }
+      for (const [prop, val] of writes) writeProp(prop, val);
     }
   }
   for (const type of HANDLERS) {
@@ -2721,7 +2784,7 @@
       try { a.rangeEnd = parseRange(rangeEndText, true, 'rangeEnd'); } catch { a.rangeEnd = 'normal'; }
       const timelineNow = timeline !== null ? timelineTime(timeline) : null;
       a.startTime = timelineNow !== null ? (rangeOffsets(a) || [0, 100])[0] : null;
-      a.holdTime = held !== null && a.startTime !== null ? null : (a.startTime === null ? 0 : null);
+      a.holdTime = held !== null && a.startTime !== null ? null : (a.startTime === null && timelineValue === 'none' ? 0 : null);
       a.ready = deferred();
       if (held !== null) {
         // `animation-play-state: paused` from the start (CSS Animations 2 § 4.2): paused at the
@@ -3481,6 +3544,18 @@
     return animation;
   }
 
+  const compositeRank = a => a.cssOwner ? a.css : a.viewRun ? 1.5 : 2;
+  function compareComposite(x, y) {
+    const type = compositeRank(x) - compositeRank(y);
+    if (type || !x.cssOwner) return type || x.seq - y.seq;
+    if (x.cssOwner !== y.cssOwner) {
+      const pos = apply(comparePosition, x.cssOwner, [y.cssOwner]);
+      return pos & 1 ? x.seq - y.seq : pos & 4 ? -1 : 1;
+    }
+    return x.cssPseudoOrder - y.cssPseudoOrder ||
+      (x.css === CSS_ANIMATION ? x.cssListOrder - y.cssListOrder :
+        (x.cssGeneration - y.cssGeneration) || (x.cssName < y.cssName ? -1 : x.cssName > y.cssName ? 1 : 0) || x.seq - y.seq);
+  }
   // In composite order.
   function relevant(filter) {
     const out = [];
@@ -3494,20 +3569,7 @@
       if (target && filter(target, a)) out.push(a);
     }
     // CSS transitions, then CSS animations, then script animations.
-    const rank = a => a.cssOwner ? a.css : a.viewRun ? 1.5 : 2;
-    out.sort((x, y) => {
-      const type = rank(x) - rank(y);
-      if (type || !x.cssOwner) return type || x.seq - y.seq;
-      if (x.cssOwner !== y.cssOwner) {
-        const pos = apply(comparePosition, x.cssOwner, [y.cssOwner]);
-        return pos & 1 ? x.seq - y.seq : pos & 4 ? -1 : 1;
-      }
-      // (Transitions: by generation, then by property name in code point order, as Chrome;
-      // WPT css-transitions Element-getAnimations 'sorts simultaneous transitions by name'.)
-      return x.cssPseudoOrder - y.cssPseudoOrder ||
-        (x.css === CSS_ANIMATION ? x.cssListOrder - y.cssListOrder :
-          (x.cssGeneration - y.cssGeneration) || (x.cssName < y.cssName ? -1 : x.cssName > y.cssName ? 1 : 0) || x.seq - y.seq);
-    });
+    out.sort(compareComposite);
     return out.map(a => a.self);
   }
 

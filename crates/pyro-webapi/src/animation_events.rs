@@ -77,6 +77,7 @@ pub(crate) struct Timeline {
     /// A CSS animation driven by a scroll or view progress timeline: no time-based events, and the
     /// layout engine takes its progress from the scroll position.
     pub(crate) driven: bool,
+    pub(crate) timeline_none: bool,
     /// pyro: a newly created scroll/view-timeline CSS animation does not take effect until the
     /// next rendering update snapshots its timeline (WPT scroll-animations `scroll-timeline-inactive`,
     /// `view-timeline-used-values`).
@@ -731,6 +732,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         for known in previous.into_iter().flatten() {
             changed = true;
             known.live.set(false);
+            state.runs_canceled.set(true);
             // (An animation whose element was removed is canceled too: its `animationcancel` reaches the
             // element, as a `transitioncancel` does, in a task of its own; CSS Animations 2 "animation
             // events"; WPT css-animations `cancel-events-on-remove`.)
@@ -805,6 +807,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 // (unless script controls it: then its object's state does).
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
                 known.driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
+                known.timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
                 if scripted_ids.contains(&known.id) || state.listed.get() {
                     let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
                     if text != known.timeline_text {
@@ -857,6 +860,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 el,
                 pseudo,
                 driven: timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index),
+                timeline_none: timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index),
                 snapshotted: Cell::new(false),
                 name: animation.name.clone(),
                 live: Rc::new(Cell::new(true)),
@@ -2346,6 +2350,7 @@ fn start_transitions_of(
                 el,
                 pseudo,
                 driven: false,
+                timeline_none: false,
                 snapshotted: Cell::new(true),
                 name: longhand.to_owned(),
                 live: Rc::new(Cell::new(true)),
@@ -2624,4 +2629,8 @@ fn style_of_target(
 
 fn timeline_driven_now(style: &Option<StyleSnapshot>, index: usize) -> bool {
     style.as_ref().is_some_and(|s| pyro_dom::timing::timeline_driven(s, index))
+}
+
+fn timeline_none_now(style: &Option<StyleSnapshot>, index: usize) -> bool {
+    style.as_ref().is_some_and(|s| pyro_dom::timing::timeline_text(s, index) == "none")
 }
