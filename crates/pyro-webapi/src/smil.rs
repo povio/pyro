@@ -931,6 +931,29 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                         let (f, b) = (parse_rgba(from)?, parse_rgba(by)?);
                         vec![from.trim().to_owned(), rgba_text(&add_rgba(f, b))]
                     }
+                    // `from` and `by` on `d`: from, and from + by (command-matched).
+                    (Some(from), None, Some(by)) if property == "d" => {
+                        let from_segs = pyro_dom::svg_geometry::parse_path_data(from);
+                        let by_segs = pyro_dom::svg_geometry::parse_path_data(by);
+                        if from_segs.is_empty()
+                            || from_segs.len() != by_segs.len()
+                            || from_segs.iter().zip(&by_segs).any(|(a, b)| a.cmd != b.cmd || a.values.len() != b.values.len())
+                        {
+                            return None;
+                        }
+                        let mut to = String::new();
+                        for (a, b) in from_segs.iter().zip(&by_segs) {
+                            if !to.is_empty() {
+                                to.push(' ');
+                            }
+                            to.push(a.cmd);
+                            for (fv, bv) in a.values.iter().zip(&b.values) {
+                                use std::fmt::Write as _;
+                                let _ = write!(to, " {}", fv + bv);
+                            }
+                        }
+                        vec![normalize_css_val(from.trim().to_owned()), normalize_css_val(to)]
+                    }
                     // `from` and `by` of a number with a unit (`10px`): from, and from plus by.
                     (Some(from), None, Some(by)) => {
                         let ((f, unit), (b, by_unit)) = (number_unit(from)?, number_unit(by)?);

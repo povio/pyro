@@ -322,6 +322,19 @@ pub(crate) fn content_attribute_changed(
     }
 }
 
+fn in_svg_use_shadow(dom: &pyro_dom::Dom, mut node: pyro_dom::NodeId) -> bool {
+    while let Ok(root) = dom.root_node(node, false) {
+        let Some(host) = dom.fragment_host(root).ok().flatten() else {
+            return false;
+        };
+        if dom.element(host).is_ok_and(|e| &*e.name.ns == "http://www.w3.org/2000/svg" && &*e.name.local == "use") {
+            return true;
+        }
+        node = host;
+    }
+    false
+}
+
 /// HTML "getting the current value of the event handler": compiles a content attribute's handler
 /// body as a function in `s`'s realm. An element's handler has the element, its form owner and its
 /// document on its scope chain (innermost first); a Window's (`<body onerror>` reflected to the
@@ -344,6 +357,9 @@ pub(crate) fn compile_handler<'s>(
     let (element, svg, body_or_frameset, form, document) = {
         let dom = page.dom.borrow();
         let element = if window { None } else { dom.key_node(key).filter(|&n| dom.element(n).is_ok()) };
+        if element.is_some_and(|n| in_svg_use_shadow(&dom, n)) {
+            return Ok(s.null());
+        }
         let e = element.and_then(|n| dom.element(n).ok());
         let svg = e.is_some_and(|e| &*e.name.ns == "http://www.w3.org/2000/svg");
         let body_or_frameset = e.is_some_and(|e| e.is_html() && matches!(&*e.name.local, "body" | "frameset"));
