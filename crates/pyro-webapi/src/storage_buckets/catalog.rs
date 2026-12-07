@@ -29,8 +29,25 @@ pub(crate) struct StorageKey {
     pub(crate) cross_site_ancestor: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Durability {
+    #[default]
+    Relaxed,
+    Strict,
+}
+
+impl Durability {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Relaxed => "relaxed",
+            Self::Strict => "strict",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Options {
+    pub(crate) durability: Durability,
     pub(crate) quota: Option<u64>,
     pub(crate) expires: Option<f64>,
     pub(crate) persisted: bool,
@@ -217,6 +234,7 @@ impl Drop for Reservation {
 pub(crate) struct Bucket {
     pub(crate) name: String,
     pub(crate) origin: String,
+    pub(crate) durability: Durability,
     pub(crate) lease: Lease,
     pub(crate) indexed_db: indexeddb::Namespace,
     pub(crate) caches: cache_storage::Namespace,
@@ -224,6 +242,15 @@ pub(crate) struct Bucket {
 }
 
 impl Bucket {
+    pub(crate) fn lock_id(&self) -> u64 {
+        self.lease.generation
+    }
+
+    pub(crate) fn durability(&self) -> Result<&'static str, Error> {
+        self.lease.check()?;
+        Ok(self.durability.as_str())
+    }
+
     pub(crate) fn estimate(&self) -> Result<Estimate, Error> {
         Ok(lock(&self.lease.ledger).live(self.lease.generation, now_ms())?.estimate)
     }
@@ -314,6 +341,7 @@ impl Catalog {
         let bucket = Arc::new(Bucket {
             name: name.into(),
             origin: key.origin.clone(),
+            durability: options.durability,
             indexed_db: indexeddb::Namespace::for_bucket(lease.clone()),
             caches: cache_storage::Namespace::for_bucket(lease.clone()),
             opfs: opfs::Namespace::for_bucket(lease.clone()),

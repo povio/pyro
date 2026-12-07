@@ -59,7 +59,9 @@ const SCRIPT: &str = r#"((estimate, directory, directorySlot, window, secure, wh
       }
     }
     persist() {
-      if (!(#brand in this)) return PromiseC.reject(new TypeErrorC("Failed to execute 'persist' on 'StorageManager': Illegal invocation"));
+      if (this === null || (typeof this !== 'object' && typeof this !== 'function') || !(#brand in this)) {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'persist' on 'StorageManager': Illegal invocation"));
+      }
       return whenActivated(() => StorageManager.#check(this, 'persist'));
     }
     // Static, so a call on a foreign receiver rejects instead of throwing on `this.#check`.

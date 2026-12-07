@@ -15,6 +15,7 @@ pub(super) struct StorageKey {
     pub origin: String,
     pub top_level_site: Option<String>,
     pub cross_site_ancestor: bool,
+    pub bucket: Option<u64>,
     /// Embedders without a cross-thread wakeup route can participate only
     /// with other local-only clients on their own thread.
     pub local_thread: Option<ThreadId>,

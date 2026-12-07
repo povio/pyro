@@ -369,14 +369,7 @@ fn trim_wsp(s: &str) -> &str {
 /// malformed attributes are ignored, and a control character other than
 /// tab rejects the whole string.
 fn parse_set_cookie(header: &str) -> Option<ParsedSetCookie<'_>> {
-    // As Chrome: a CR or LF in the name-value pair ends the cookie line there
-    // (`test=13\nZYX` is `test=13`); a NUL anywhere rejects the line (`b=A\0Z` sets nothing,
-    // the check below), as does a control character in an attribute.
-    let pair_end = header.find(';').unwrap_or(header.len());
-    let header = match header.as_bytes()[..pair_end].iter().copied().position(|b| matches!(b, b'\r' | b'\n')) {
-        Some(end) => &header[..end],
-        None => header,
-    };
+    // Any control character other than tab rejects the entire cookie line (RFC 6265bis 5.6).
     if header.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return None;
     }
@@ -1533,7 +1526,7 @@ mod tests {
         assert_eq!(doc_cookie_after(&["a=1; Domain=.example.com"]), "a=1");
         // An empty Domain after a mismatched one leaves a host-only cookie.
         assert_eq!(doc_cookie_after(&["a=1; Domain=other.example.com; Domain="]), "a=1");
-        assert_eq!(doc_cookie_after(&["a=1\nZYX"]), "a=1");
+        assert_eq!(doc_cookie_after(&["a=1\nZYX"]), "");
         assert_eq!(doc_cookie_after(&["a=1; Path=/\n"]), "");
         // `__Host-` needs an explicit Path=/ attribute.
         assert_eq!(doc_cookie_after(&["__Host-a=1; Secure"]), "");

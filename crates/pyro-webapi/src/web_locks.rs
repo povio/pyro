@@ -47,6 +47,16 @@ pub(crate) fn handle_locks<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Va
     HANDLE_MODULE.module(s, page)?.get("locks")
 }
 
+/// `StorageBucket.locks`: a `LockManager` scoped to a storage bucket's generation.
+pub(crate) fn bucket_locks<'s>(s: &Scope<'s>, page: &Rc<PageDom>, bucket_generation: u64) -> JsResult<Value<'s>> {
+    if page.is_disposed() {
+        return Err(JsError::ContextDestroyed);
+    }
+    let make = MODULE.module(s, page)?.get("makeLocks")?.as_object()
+        .ok_or_else(|| JsError::Type("LockManager factory unavailable.".into()))?;
+    make.call(None, &[s.number(bucket_generation as f64)])
+}
+
 /// `LockManager` and `Lock` on a window global (`[SecureContext]`: absent elsewhere).
 pub(crate) fn define_globals<W>(def: &mut pyro_js::ClassDef<W>)
 where
@@ -104,7 +114,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The storage key of the document's lock manager; `unpartitioned`: the first-party one of its origin
 /// (`StorageAccessHandle.locks`).
-fn manager_key_in(s: &Scope<'_>, page: &PageDom, unpartitioned: bool) -> Option<StorageKey> {
+fn manager_key_in(s: &Scope<'_>, page: &PageDom, unpartitioned: bool, bucket: Option<u64>) -> Option<StorageKey> {
     Some(StorageKey {
         origin: crate::storage::tuple_origin(s, page)?,
         top_level_site: if unpartitioned {
@@ -114,6 +124,7 @@ fn manager_key_in(s: &Scope<'_>, page: &PageDom, unpartitioned: bool) -> Option<
         },
         cross_site_ancestor: !unpartitioned
             && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
+        bucket,
         local_thread: CLIENTS.with(|clients| {
             let remote = clients.borrow().get(&page.id()).map(|c| c.route.poster.is_some())
                 .unwrap_or_else(|| page.remote_poster().is_some());
@@ -192,7 +203,7 @@ fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>>
         let page = crate::target::page_of(s)?;
         Ok(s.string(if !page.is_fully_active() {
             "inactive"
-        } else if manager_key_in(s, &page, UNPARTITIONED).is_none() {
+        } else if manager_key_in(s, &page, UNPARTITIONED, None).is_none() {
             "opaque"
         } else {
             "ok"
@@ -203,7 +214,9 @@ fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>>
     // and the lock cannot be granted now (nothing is queued; the module calls back with null).
     let request = s.function("request", |s, _, a| {
         let page = crate::target::page_of(s)?;
-        let key = manager_key_in(s, &page, UNPARTITIONED).ok_or_else(|| JsError::dom("SecurityError", "Access to the Locks API is denied in this context."))?;
+        let bucket_arg = a.get(6);
+        let bucket = if bucket_arg.is_nullish() { None } else { Some(bucket_arg.to_number()? as u64) };
+        let key = manager_key_in(s, &page, UNPARTITIONED, bucket).ok_or_else(|| JsError::dom("SecurityError", "Access to the Locks API is denied in this context."))?;
         let name = a.get(0).to_string()?;
         let mode = if a.get(1).to_bool() { Mode::Exclusive } else { Mode::Shared };
         let (if_available, steal) = (a.get(2).to_bool(), a.get(3).to_bool());
@@ -283,9 +296,11 @@ fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>>
     native.set_atom("watchAbort", watch.value())?;
     // query() -> [held, pending], each a list of [name, mode, clientId] of the realm's lock
     // manager, in each queue's order.
-    let query = s.function("query", |s, _, _| {
+    let query = s.function("query", |s, _, a| {
         let page = crate::target::page_of(s)?;
-        let rows = manager_key_in(s, &page, UNPARTITIONED)
+        let bucket_arg = a.get(0);
+        let bucket = if bucket_arg.is_nullish() { None } else { Some(bucket_arg.to_number()? as u64) };
+        let rows = manager_key_in(s, &page, UNPARTITIONED, bucket)
             .map(|key| page.context_services().web_locks.query(&key))
             .unwrap_or_default();
         let list = |rows: &[(String, &'static str, String)]| -> JsResult<Value<'_>> {
