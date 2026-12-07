@@ -514,7 +514,7 @@ pub(super) fn deletion_plan(
 
 fn cell(dom: &Dom, host: NodeId, mut n: NodeId) -> Option<NodeId> {
     loop {
-        if matches!(local(dom, n).as_str(), "td" | "th") {
+        if matches!(local(dom, n).as_str(), "td" | "th" | "caption") {
             return Some(n);
         }
         if n == host {
@@ -753,7 +753,9 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
                         if from != to && dest_block != block {
                             let nested = dom.contains(block, dest_block).unwrap_or(false)
                                 || dom.contains(dest_block, block).unwrap_or(false);
-                            let start_at = if nested && super::is_user_input() {
+                            let start_at = if block != host && super::placeholder_block_in(page, dom, block) {
+                                (block, 0)
+                            } else if nested && super::is_user_input() {
                                 dom.parent(sibling)
                                     .ok()
                                     .flatten()
