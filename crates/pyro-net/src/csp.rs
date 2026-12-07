@@ -348,6 +348,8 @@ pub struct CspRequest {
     pub is_imageset: bool,
     /// Whether a `Media` request comes from `<track>` (not autoupgraded, unlike `<audio>`/`<video>`).
     pub is_track: bool,
+    /// Whether a WebTransport connection supplies non-empty `serverCertificateHashes`.
+    pub webtransport_hashes: bool,
 }
 
 impl CspRequest {
@@ -363,6 +365,7 @@ impl CspRequest {
             raw_url: None,
             is_imageset: false,
             is_track: false,
+            webtransport_hashes: false,
         }
     }
 }
@@ -653,6 +656,9 @@ impl PolicyList {
             if strict_dynamic || strict_dynamic_url || has_url_hash(list) {
                 return false;
             }
+        }
+        if request.webtransport_hashes {
+            return has_keyword(list, "'unsafe-webtransport-hashes'");
         }
         url_matches_source_list(list, url, self.self_origin.as_ref(), request.redirected)
     }
