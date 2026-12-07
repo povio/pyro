@@ -77,7 +77,145 @@ fn run(dom: &Dom, first: NodeId, last: NodeId) -> Vec<NodeId> {
 
 fn wrapper_for(dom: &Dom, node: NodeId, host: NodeId) -> Option<NodeId> {
     let parent = dom.parent_element(node).ok()??;
-    ancestor(dom, parent, host, |d, n| is_indent(d, n) || list(d, n))
+    ancestor(dom, parent, host, |d, n| simple_indent(d, n) || list(d, n))
+        .or_else(|| ancestor(dom, parent, host, |d, n| is_indent(d, n) || list(d, n)))
+}
+
+fn split_li_mixed_blocks(dom: &mut Dom, li: NodeId, separator: &str, points: &mut [Point; 2]) -> Option<()> {
+    let kids: Vec<NodeId> = dom.children(li).ok()?.collect();
+    let has_block = kids.iter().any(|&c| {
+        editing::is_block(dom, c)
+            || matches!(
+                editing::local(dom, c).as_str(),
+                "table" | "xmp" | "listing" | "address" | "article" | "aside" | "figure" | "figcaption" | "main" | "nav"
+            )
+    });
+    if !has_block {
+        rename(dom, li, separator, points)?;
+        return Some(());
+    }
+    let parent = dom.parent(li).ok()??;
+    let doc = dom.node_document(li).ok()?;
+    let mut run: Option<NodeId> = None;
+    for child in kids {
+        let is_blk = editing::is_block(dom, child)
+            || matches!(
+                editing::local(dom, child).as_str(),
+                "table" | "xmp" | "listing" | "address" | "article" | "aside" | "figure" | "figcaption" | "main" | "nav"
+            );
+        if is_blk {
+            run = None;
+            let li_idx = dom.index_in_parent(li).ok()?;
+            let c_idx = dom.index_in_parent(child).ok()?;
+            for p in &mut *points {
+                if p.0 == li && p.1 == c_idx {
+                    *p = (parent, li_idx);
+                } else if p.0 == li && p.1 > c_idx {
+                    p.1 -= 1;
+                } else if p.0 == parent && p.1 >= li_idx {
+                    p.1 += 1;
+                }
+            }
+            dom.insert_before(parent, child, Some(li)).ok()?;
+        } else {
+            let wrapper = match run {
+                Some(w) => w,
+                None => {
+                    let w = dom.create_element(doc, separator).ok()?;
+                    dom.insert_before(parent, w, Some(li)).ok()?;
+                    run = Some(w);
+                    w
+                }
+            };
+            let w_len = dom.child_count(wrapper).ok()?;
+            let c_idx = dom.index_in_parent(child).ok()?;
+            for p in &mut *points {
+                if p.0 == li && p.1 == c_idx {
+                    *p = (wrapper, w_len);
+                } else if p.0 == li && p.1 > c_idx {
+                    p.1 -= 1;
+                }
+            }
+            dom.append_child(wrapper, child).ok()?;
+        }
+    }
+    unwrap(dom, li, points)
+}
+
+/// Normalize mixed inline/sublist `<li>` items inside `parent_list` intersecting
+/// `[start, end]` into separate `<li>` items and sibling sublists so outdenting
+/// preserves sublists and surrounding inline content cleanly.
+fn normalize_sublists_in(dom: &mut Dom, host: NodeId, start: Point, end: Point, points: &mut [Point; 2]) {
+    let Ok(all_nodes) = dom.descendants(host) else { return };
+    let mut lis = Vec::new();
+    for n in all_nodes.skip(1) {
+        if editing::local(dom, n) != "li" || editing::editing_host(dom, n) != Some(host) {
+            continue;
+        }
+        let has_sublist = dom.children(n).ok().is_some_and(|mut cs| cs.any(|c| list(dom, c)));
+        if !has_sublist || !dom.parent_element(n).ok().flatten().is_some_and(|p| list(dom, p)) {
+            continue;
+        }
+        let (Ok(Some(parent)), Ok(idx)) = (dom.parent(n), dom.index_in_parent(n)) else { continue };
+        if crate::range::compare_boundary_points_dom(dom, (parent, idx), end) <= 0
+            && crate::range::compare_boundary_points_dom(dom, start, (parent, idx + 1)) <= 0
+        {
+            lis.push(n);
+        }
+    }
+    for li in lis {
+        let Some(parent_list) = dom.parent(li).ok().flatten() else { continue };
+        let Ok(doc) = dom.node_document(li) else { continue };
+        let children: Vec<NodeId> = dom.children(li).map(|c| c.collect()).unwrap_or_default();
+        if children.len() <= 1 {
+            continue;
+        }
+        let mut current_li: Option<NodeId> = None;
+        for child in children {
+            if list(dom, child) {
+                current_li = None;
+                let li_idx = dom.index_in_parent(li).unwrap_or(0);
+                let c_idx = dom.index_in_parent(child).unwrap_or(0);
+                for p in &mut *points {
+                    if p.0 == li && p.1 == c_idx {
+                        *p = (parent_list, li_idx);
+                    } else if p.0 == li && p.1 > c_idx {
+                        p.1 -= 1;
+                    } else if p.0 == parent_list && p.1 >= li_idx {
+                        p.1 += 1;
+                    }
+                }
+                let _ = dom.insert_before(parent_list, child, Some(li));
+            } else {
+                let target_li = match current_li {
+                    Some(t) => t,
+                    None => {
+                        let Ok(t) = dom.create_element(doc, "li") else { break };
+                        let li_idx = dom.index_in_parent(li).unwrap_or(0);
+                        for p in &mut *points {
+                            if p.0 == parent_list && p.1 >= li_idx {
+                                p.1 += 1;
+                            }
+                        }
+                        let _ = dom.insert_before(parent_list, t, Some(li));
+                        current_li = Some(t);
+                        t
+                    }
+                };
+                let t_len = dom.child_count(target_li).unwrap_or(0);
+                let c_idx = dom.index_in_parent(child).unwrap_or(0);
+                for p in &mut *points {
+                    if p.0 == li && p.1 == c_idx {
+                        *p = (target_li, t_len);
+                    } else if p.0 == li && p.1 > c_idx {
+                        p.1 -= 1;
+                    }
+                }
+                let _ = dom.append_child(target_li, child);
+            }
+        }
+        let _ = unwrap(dom, li, points);
+    }
 }
 
 pub(super) fn unwrap(dom: &mut Dom, el: NodeId, points: &mut [Point; 2]) -> Option<()> {
@@ -331,10 +469,104 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     Some(())
 }
 
+fn wrap_blockquote(
+    dom: &mut Dom,
+    parent: NodeId,
+    nodes: &[NodeId],
+    before: Option<NodeId>,
+    points: &mut [Point; 2],
+) -> Option<()> {
+    let is_ws = |d: &Dom, n: NodeId| {
+        editing::is_text(d, n) && d.char_data(n).is_ok_and(|s| s.chars().all(char::is_whitespace))
+    };
+    if nodes.is_empty() || nodes.iter().all(|&n| is_ws(dom, n)) {
+        return Some(());
+    }
+    let at = dom.index_in_parent(*nodes.first()?).ok()?;
+    let bq = dom.create_element(dom.node_document(parent).ok()?, "blockquote").ok()?;
+    dom.insert_before(parent, bq, before).ok()?;
+    let count = nodes.len() as u32;
+    for &n in nodes {
+        dom.append_child(bq, n).ok()?;
+    }
+    for point in points {
+        if point.0 == parent && point.1 >= at {
+            if point.1 <= at + count {
+                *point = (bq, point.1 - at);
+            } else {
+                point.1 = point.1 - count + 1;
+            }
+        }
+    }
+    Some(())
+}
+
+fn outdent_from_indent(
+    dom: &mut Dom,
+    nodes: &[NodeId],
+    outer: NodeId,
+    points: &mut [Point; 2],
+) -> Option<()> {
+    let first = *nodes.first()?;
+    let mut ancestors = Vec::new();
+    let mut cur = dom.parent_element(first).ok()?;
+    while let Some(a) = cur {
+        ancestors.push(a);
+        if a == outer {
+            break;
+        }
+        cur = dom.parent_element(a).ok()?;
+    }
+    if ancestors.last().copied() != Some(outer) {
+        return None;
+    }
+    let mut target_first = first;
+    let mut target_last = *nodes.last()?;
+    for &anc in &ancestors {
+        let kids: Vec<NodeId> = dom.children(anc).ok()?.collect();
+        let start_idx = kids.iter().position(|&k| k == target_first)?;
+        let end_idx = kids.iter().position(|&k| k == target_last)?;
+        if start_idx > 0 {
+            wrap_blockquote(dom, anc, &kids[..start_idx], Some(target_first), points)?;
+        }
+        if end_idx + 1 < kids.len() {
+            let after_ref = dom.next_sibling(target_last).ok()?;
+            wrap_blockquote(dom, anc, &kids[end_idx + 1..], after_ref, points)?;
+        }
+        target_first = anc;
+        target_last = anc;
+    }
+    dom.remove_attribute(outer, "dir").ok()?;
+    if let Some(text) = dom.get_attribute(outer, "style").ok()? {
+        let mut s = DeclarationBlock::parse(text);
+        for name in s.names() {
+            if property_of_indent(&name) {
+                s.remove(&name);
+            }
+        }
+        if s.is_empty() {
+            dom.remove_attribute(outer, "style").ok()?;
+        } else {
+            dom.set_attribute(outer, "style", &s.css_text()).ok()?;
+        }
+    }
+    if dom.attributes(outer).ok()?.is_empty() {
+        unwrap(dom, outer, points)
+    } else {
+        if editing::local(dom, outer) != "div" {
+            rename(dom, outer, "div", points)?;
+        }
+        Some(())
+    }
+}
+
 fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]) -> Option<()> {
     let first = *nodes.first()?;
     let last = *nodes.last()?;
     let outer = wrapper_for(dom, first, host)?;
+    if !list(dom, outer) {
+        return outdent_from_indent(dom, nodes, outer, points);
+    }
     let parent = dom.parent_element(outer).ok()??;
     // Split only the ancestor portions outside the selected paragraphs.
     // A boundary at the split can be expressed as either the end of
@@ -448,50 +680,42 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
                     }
                 }
                 dom.insert_before(outer_list, tail, before).ok()?;
+            } else if let Some(after_mid) = dom.next_sibling(middle).ok()? {
+                let trailing: Vec<NodeId> = dom.children(parent).ok()?.skip_while(|&c| c != after_mid).collect();
+                if !trailing.is_empty() {
+                    let tail_li = dom.create_element(dom.node_document(outer_list).ok()?, "li").ok()?;
+                    let mid_idx = dom.index_in_parent(middle).ok()?;
+                    for point in &mut *points {
+                        if point.0 == parent && point.1 > mid_idx {
+                            *point = (tail_li, point.1 - mid_idx - 1);
+                        }
+                    }
+                    for node in trailing {
+                        dom.append_child(tail_li, node).ok()?;
+                    }
+                    dom.insert_before(outer_list, tail_li, before).ok()?;
+                }
             }
             return unwrap(dom, middle, points);
         }
         if !list(dom, parent) {
+            for attr in ["reversed", "start", "type"] {
+                let _ = dom.remove_attribute(middle, attr);
+            }
             let separator = dom.document_data(dom.node_document(parent).ok()?).ok()?.default_paragraph_separator;
             for n in items {
                 if editing::local(dom, n) == "li" {
-                    let block_only = dom.child_count(n).ok().is_some_and(|c| c > 0)
-                        && dom.children(n).ok()?.all(|c| {
-                            editing::is_block(dom, c)
-                                || matches!(editing::local(dom, c).as_str(), "xmp" | "listing" | "address" | "article" | "aside" | "figure" | "figcaption" | "main" | "nav")
-                        });
-                    if block_only {
-                        unwrap(dom, n, points)?;
-                    } else {
-                        rename(dom, n, separator, points)?;
-                    }
+                    split_li_mixed_blocks(dom, n, separator, points)?;
                 }
+            }
+            if !dom.attributes(middle).ok()?.is_empty() {
+                rename(dom, middle, "div", points)?;
+                return Some(());
             }
         }
         unwrap(dom, middle, points)
     } else {
-        dom.remove_attribute(middle, "dir").ok()?;
-        if let Some(text) = dom.get_attribute(middle, "style").ok()? {
-            let mut s = DeclarationBlock::parse(text);
-            for name in s.names() {
-                if property_of_indent(&name) {
-                    s.remove(&name);
-                }
-            }
-            if s.is_empty() {
-                dom.remove_attribute(middle, "style").ok()?;
-            } else {
-                dom.set_attribute(middle, "style", &s.css_text()).ok()?;
-            }
-        }
-        if dom.attributes(middle).ok()?.is_empty() {
-            unwrap(dom, middle, points)
-        } else {
-            if editing::local(dom, middle) != "div" {
-                rename(dom, middle, "div", points)?;
-            }
-            Some(())
-        }
+        None
     }
 }
 
@@ -513,10 +737,20 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
             return;
         }
     }
-    let paragraphs = alignment::selected_paragraphs(page, &page.dom.borrow(), host, s, e);
     let input_type = if increase { "formatIndent" } else { "formatOutdent" };
     let saved = super::save(page, host);
     let mut dom = page.dom.borrow_mut();
+    let (s, e) = if !increase {
+        normalize_sublists_in(&mut dom, host, s, e, &mut points);
+        if crate::range::compare_boundary_points_dom(&dom, points[0], points[1]) <= 0 {
+            (points[0], points[1])
+        } else {
+            (points[1], points[0])
+        }
+    } else {
+        (s, e)
+    };
+    let paragraphs = alignment::selected_paragraphs(page, &dom, host, s, e);
     let mut groups: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
     for i in 0..paragraphs.len() {
         let para = paragraphs[i];
@@ -601,10 +835,20 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
     }
     let mut changed = false;
     for (owner, nodes) in groups {
+        let mut target_nodes = nodes;
+        if let Some(&first_li) = target_nodes.first().filter(|&&n| editing::local(&dom, n) == "li") {
+            if let Some(parent_list) = dom.parent_element(first_li).ok().flatten().filter(|&p| list(&dom, p)) {
+                let all_children: Vec<NodeId> = dom.children(parent_list).map(|it| it.collect()).unwrap_or_default();
+                let list_only = all_children.iter().all(|c| !editing::is_text(&dom, *c) && target_nodes.contains(c));
+                if !increase && list_only && wrapper_for(&dom, parent_list, owner).is_some_and(|w| !list(&dom, w)) {
+                    target_nodes = vec![parent_list];
+                }
+            }
+        }
         changed |= if increase {
-            indent(&mut dom, &nodes, owner, &mut points)
+            indent(&mut dom, &target_nodes, owner, &mut points)
         } else {
-            outdent(&mut dom, &nodes, owner, &mut points)
+            outdent(&mut dom, &target_nodes, owner, &mut points)
         }
         .is_some();
     }

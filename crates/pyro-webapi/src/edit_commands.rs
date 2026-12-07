@@ -760,7 +760,7 @@ fn moved_selection(
             return Some((collapsed_to, collapsed_to));
         }
         let dom = page.dom.borrow();
-        let p = editing::step(&dom, scope, focus, forward);
+        let p = editing::step_rendered(page, &dom, scope, focus, forward);
         return Some((if extend { anchor } else { p }, p));
     }
     let editable = editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
@@ -1579,7 +1579,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
             }
             format_inline(page, host, "a", &[], "insertLink", Some(value));
         }
-        "unlink" => remove_inline(page, host, &["a"], ""),
+        "unlink" => unlink_anchors(page, host),
         "removeformat" => remove_inline(
             page,
             host,
@@ -2707,22 +2707,74 @@ fn push_down_decoration(
     Some(())
 }
 
+/// Clear every `<a href>` element intersecting the selection as a whole unit,
+/// removing `href` (keeping `<a id/name>` anchors intact, preserving inline styles,
+/// and unwrapping plain anchors while preserving selection points).
+fn unlink_anchors(page: &Rc<PageDom>, host: NodeId) {
+    let (start, end) = editing::host_range(page, host);
+    let anchors: Vec<NodeId> = {
+        let dom = page.dom.borrow();
+        let Ok(nodes) = dom.descendants(host) else { return };
+        nodes
+            .skip(1)
+            .filter(|&n| {
+                if n == host || !dom.element(n).is_ok_and(|el| el.is_html() && &*el.name.local == "a") {
+                    return false;
+                }
+                if !dom.has_attribute(n, "href").unwrap_or(false)
+                    || !editing::is_editable(&dom, n)
+                    || editing::plaintext_at(&dom, n)
+                {
+                    return false;
+                }
+                if start == end {
+                    return n == start.0 || dom.contains(n, start.0).unwrap_or(false);
+                }
+                if dom.contains(n, start.0).unwrap_or(false) || dom.contains(n, end.0).unwrap_or(false) {
+                    return true;
+                }
+                let (Ok(Some(parent)), Ok(idx)) = (dom.parent(n), dom.index_in_parent(n)) else {
+                    return false;
+                };
+                crate::range::compare_boundary_points_dom(&dom, (parent, idx), end) < 0
+                    && crate::range::compare_boundary_points_dom(&dom, start, (parent, idx + 1)) < 0
+            })
+            .collect()
+    };
+    let saved_sel = editing::selection(page);
+    editing::apply_edit(page, host, "", None, None, |page| {
+        if anchors.is_empty() {
+            return;
+        }
+        let mut points = [start, end];
+        let mut dom = page.dom.borrow_mut();
+        for a in anchors.into_iter().rev() {
+            if !dom.is_connected(a).unwrap_or(false) {
+                continue;
+            }
+            if dom.has_attribute(a, "id").unwrap_or(false) || dom.has_attribute(a, "name").unwrap_or(false) {
+                let _ = dom.remove_attribute(a, "href");
+            } else if let Some(style) = dom.get_attribute(a, "style").ok().flatten().filter(|s| !s.is_empty()).map(str::to_owned) {
+                let _ = unlink_styled_fragment(&mut dom, a, a, true, &style);
+            } else {
+                let _ = indentation::unwrap(&mut dom, a, &mut points);
+            }
+        }
+        drop(dom);
+        let backward = saved_sel.is_some_and(|(anchor, _)| anchor == end && start != end);
+        let (anchor, focus) = if backward { (points[1], points[0]) } else { (points[0], points[1]) };
+        editing::set_selection(page, anchor, focus);
+    });
+}
+
 /// Takes the selected text out of the elements named `names` (unlink,
 /// removeFormat, toggling bold off).
 fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &str) {
     let (start, end) = editing::host_range(page, host);
     let reversed = start != end && editing::selection(page).is_some_and(|(anchor, _)| anchor == end);
-    if start == end && !names.contains(&"a") {
+    if start == end {
         return;
     }
-    let unlink_range = start != end && names == ["a"];
-    let (start, end) = if start == end {
-        let dom = page.dom.borrow();
-        let Some(a) = ancestor_named(&dom, start.0, host, &["a"]) else { return };
-        (editing::host_start(&dom, a), editing::host_end(&dom, a))
-    } else {
-        (start, end)
-    };
     let selected = {
         let dom = page.dom.borrow();
         let mut texts = texts_in(&dom, host, start, end);
@@ -2815,12 +2867,6 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                         if alignment::split_edge(&mut dom, parent, last.0, true, &mut points).is_none() { break; }
                         a = middle;
                         whole = true;
-                    }
-                    if unlink_range {
-                        if let Some(style) = dom.get_attribute(a, "style").ok().flatten().filter(|s| !s.is_empty()).map(str::to_owned) {
-                            if unlink_styled_fragment(&mut dom, a, t, whole, &style).is_none() { break; }
-                            continue;
-                        }
                     }
                     // Toggling strike removes the presentation but preserves
                     // independent attributes on the selected fragment.
@@ -4791,43 +4837,11 @@ pub(crate) fn query_value(page: &PageDom, doc: NodeId, command: &str) -> String 
     }
 }
 
-/// A DOM range around empty inline markup can have just one visible caret
-/// position. Unlink requires selected content even when the range is not
-/// collapsed in the DOM.
-fn unlink_has_content(page: &PageDom, dom: &Dom, host: NodeId, start: Point, end: Point) -> bool {
-    if start == end { return false; }
-    if start.0 != end.0 || editing::is_text(dom, start.0) { return true; }
-    let visible = |node| {
-        if !alignment::visible(page, dom, node) { return false; }
-        if editing::is_text(dom, node) {
-            return editing::len(dom, node) > 0 && !editing::invisible_formatting_space(page, dom, host, node);
-        }
-        let Ok(el) = dom.element(node) else { return false };
-        if !el.is_html() || !editing::is_editable(dom, node)
-            || !matches!(&**el.local_name(), "a" | "span" | "b" | "strong" | "i" | "em" | "u" | "s" | "font" | "small" | "sub" | "sup") {
-            return true;
-        }
-        match page.layout().computed_style_value(dom, node, "display").as_str() {
-            "inline" | "contents" => false,
-            "inline-block" => {
-                let rect = page.layout().bounding_client_rect(dom, node).layout_units();
-                rect.width > 0.0 && rect.height > 0.0
-            }
-            _ => true,
-        }
-    };
-    (start.1..end.1).filter_map(|i| dom.child_at(start.0, i).ok().flatten()).any(|child|
-        visible(child) || dom.descendants(child).is_ok_and(|mut nodes| nodes.any(visible)))
-}
-
 /// Rich editing commands require a range in this host. Plaintext-only can
 /// be inherited or overridden within the same editable tree.
-fn rich_selection(page: &PageDom, host: NodeId, command: &str) -> bool {
+fn rich_selection(page: &PageDom, host: NodeId, _command: &str) -> bool {
     let Some((start, end)) = editing::selection_range(page) else { return false };
-    // Unlink acts on selected content. A caret inside an anchor does not
-    // select that anchor, even when it is the only content in the host.
     let dom = page.dom.borrow();
-    if command == "unlink" && !unlink_has_content(page, &dom, host, start, end) { return false; }
     [start.0, end.0].into_iter().all(|node| {
         editing::editing_host(&dom, node) == Some(host) && !editing::plaintext_at(&dom, node)
     })
