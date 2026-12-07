@@ -2341,7 +2341,7 @@ pub(crate) fn inspect_image_bitmap_source<'s>(
             _ => {}
         }
     }
-    match image_source(s, page, value, what, true, None, true)? {
+    match image_source(s, page, value, what, true, None, true, Space::Srgb)? {
         Some(handle) => {
             if !handle.clean {
                 return Err(JsError::dom("SecurityError", "The image source is cross-origin tainted."));
