@@ -291,6 +291,8 @@ impl ConnectionAllowlist {
             status_code: 0,
             report_uris: Vec::new(),
             report_to: self.report_to.clone(),
+            eval_hash: String::new(),
+            url_hash: String::new(),
         }
     }
 }

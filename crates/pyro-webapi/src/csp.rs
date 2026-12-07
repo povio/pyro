@@ -878,6 +878,8 @@ pub(crate) fn report_parts(
         status_code: violation.status_code,
         line: violation.line,
         column: violation.column,
+        eval_hash: violation.eval_hash.clone(),
+        url_hash: violation.url_hash.clone(),
         ..Default::default()
     };
     let targets =
@@ -915,6 +917,8 @@ pub fn dispatch(s: &Scope<'_>, page: &Rc<PageDom>, violation: &Violation, target
     init.set_atom("statusCode", s.number(f64::from(violation.status_code)))?;
     init.set_atom("lineNumber", s.number(f64::from(violation.line)))?;
     init.set_atom("columnNumber", s.number(f64::from(violation.column)))?;
+    init.set_atom("evalHash", s.string(&violation.eval_hash))?;
+    init.set_atom("urlHash", s.string(&violation.url_hash))?;
     // For document targets (not workers), construct the event and dispatch natively so no JS frame
     // sits on the stack during dispatch (allowing per-listener microtask checkpoints, e.g. shadow DOM retargeting).
     let has_document = s.global().get_atom("document").ok().is_some_and(|v| v.is_object());

@@ -397,6 +397,10 @@ pub struct Violation {
     /// The policy's `report-uri` endpoints and `report-to` group, for the reporting step.
     pub report_uris: Vec<String>,
     pub report_to: Option<String>,
+    /// `eval-sha256-...` for blocked `eval` violations; empty otherwise.
+    pub eval_hash: String,
+    /// `url-sha256-...` for blocked script URL violations; empty otherwise.
+    pub url_hash: String,
 }
 
 /// The result of a check: whether an enforced policy blocks, and every violation (enforced and
@@ -608,7 +612,12 @@ impl PolicyList {
             } else {
                 blocked
             };
-            outcome.violations.push(self.violation(policy, directive, effective, blocked.as_str(), url.as_str(), ""));
+            let mut v = self.violation(policy, directive, effective, blocked.as_str(), url.as_str(), "");
+            if request.dest.is_script_like() {
+                let b64 = HashAlgorithm::Sha256.digest(blocked.as_str().as_bytes()).replace('+', "-").replace('/', "_");
+                v.url_hash = format!("url-sha256-{b64}");
+            }
+            outcome.violations.push(v);
             if policy.disposition == Disposition::Enforce {
                 outcome.blocked = true;
             }
@@ -726,7 +735,11 @@ impl PolicyList {
                 continue;
             }
             let sample = sample_of(directive, source);
-            outcome.violations.push(self.violation(policy, directive, "script-src", blocked, "", &sample));
+            let mut v = self.violation(policy, directive, "script-src", blocked, "", &sample);
+            if blocked == "eval" {
+                v.eval_hash = format!("eval-sha256-{}", HashAlgorithm::Sha256.digest(source.as_bytes()));
+            }
+            outcome.violations.push(v);
             if policy.disposition == Disposition::Enforce {
                 outcome.blocked = true;
             }
@@ -825,6 +838,8 @@ impl PolicyList {
             status_code: 0,
             report_uris: policy.report_uris(),
             report_to: policy.report_to(),
+            eval_hash: String::new(),
+            url_hash: String::new(),
         }
     }
 }

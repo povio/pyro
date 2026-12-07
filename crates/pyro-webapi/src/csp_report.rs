@@ -73,6 +73,8 @@ pub struct Violation {
     pub status_code: u16,
     pub line: u32,
     pub column: u32,
+    pub eval_hash: String,
+    pub url_hash: String,
 }
 
 /// Where a policy sends its reports: its `report-uri` references as written, and its `report-to`
@@ -185,6 +187,12 @@ pub fn serialize_csp_report(v: &Violation) -> String {
         put("line-number", v.line.into());
         put("column-number", v.column.into());
     }
+    if !v.eval_hash.is_empty() {
+        put("eval-hash", v.eval_hash.clone().into());
+    }
+    if !v.url_hash.is_empty() {
+        put("url-hash", v.url_hash.clone().into());
+    }
     let mut outer = Map::new();
     outer.insert("csp-report".to_owned(), Json::Object(body));
     Json::Object(outer).to_string()
@@ -233,6 +241,12 @@ pub(crate) fn csp_violation_body(v: &Violation) -> Map<String, Json> {
     put("statusCode", v.status_code.into());
     put("lineNumber", if located { v.line.into() } else { Json::Null });
     put("columnNumber", if located { v.column.into() } else { Json::Null });
+    if !v.eval_hash.is_empty() {
+        put("evalHash", v.eval_hash.clone().into());
+    }
+    if !v.url_hash.is_empty() {
+        put("urlHash", v.url_hash.clone().into());
+    }
     body
 }
 
