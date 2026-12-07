@@ -311,6 +311,9 @@
         if (!bytes || bytes.length < 1 || bytes.length > MAX_KEY_ID) throw bad('The initData has an invalid key ID.');
         ids.push(bytes);
       }
+    } else if (type === 'webm') {
+      if (data.length < 1 || data.length > MAX_KEY_ID) throw bad('The initData has an invalid key ID.');
+      ids.push(data.slice());
     } else {
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const wvIds = [];
