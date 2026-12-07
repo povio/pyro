@@ -3969,6 +3969,7 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
         }
         (parent, before)
     };
+    let mut inline_style_before_split = None;
     let (parent, before) = if !sanitize && frag_has_li && inside_list {
         split_enclosing(dom, parent, before, &["li"])
     } else if !sanitize && frag_has_dt_dd && inside_dl {
@@ -3976,7 +3977,33 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
     } else if !sanitize && kids.iter().any(|&n| local(dom, n) == "nobr") {
         split_enclosing(dom, parent, before, &["nobr"])
     } else if !sanitize && frag_has_block && !wrapped_dl {
-        let (p, b) = split_enclosing(dom, parent, before, &["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
+        let (p, b) = if parent != host && !is_block(dom, parent) && editing_host(dom, parent) == Some(host) {
+            inline_style_before_split = paragraph_join::text_style(page, dom, parent);
+            let mut top = parent;
+            while let Ok(Some(up)) = dom.parent(top) {
+                if up == host || is_block(dom, up) || editing_host(dom, up) != Some(host) {
+                    break;
+                }
+                top = up;
+            }
+            if let Ok(Some(block_parent)) = dom.parent(top) {
+                let result = if let Some(b) = before {
+                    let right = crate::edit_commands::alignment::split_edge(dom, block_parent, b, false, &mut []);
+                    (block_parent, right.or_else(|| dom.next_sibling(top).ok().flatten()))
+                } else {
+                    (block_parent, dom.next_sibling(top).ok().flatten())
+                };
+                if dom.child_count(top).ok() == Some(0) {
+                    let _ = dom.remove_child(block_parent, top);
+                }
+                result
+            } else {
+                (parent, before)
+            }
+        } else {
+            (parent, before)
+        };
+        let (p, b) = split_enclosing(dom, p, b, &["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
         if matches!(local(dom, p).as_str(), "ol" | "ul" | "dir") {
             split_enclosing(dom, p, b, &["ol", "ul", "dir"])
         } else {
@@ -3988,8 +4015,20 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
     // Content replaces an empty block's placeholder <br>.
     let placeholder =
         before.filter(|&b| local(dom, b) == "br" && dom.child_count(parent).unwrap_or(0) == 1 && parent != host);
+    let inserted_kids = kids.clone();
     for k in kids {
         let _ = dom.insert_before(parent, k, before);
+    }
+    if let Some(ref source_style) = inline_style_before_split {
+        for k in inserted_kids {
+            let text_nodes: Vec<NodeId> = dom
+                .descendants(k)
+                .map(|d| d.filter(|&n| is_text(dom, n)).collect())
+                .unwrap_or_default();
+            for n in text_nodes {
+                let _ = paragraph_join::preserve_style(page, dom, n, source_style);
+            }
+        }
     }
     if single_image {
         whitespace::after_image_insertion(page, dom, host, last, split_text);

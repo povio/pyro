@@ -802,22 +802,24 @@ pub(super) fn join_anonymous_right(
     let fragment = extract_line(dom, host, start, end)?;
     let moved: Vec<_> = dom.descendants(fragment).ok()?.skip(1).collect();
     dom.append_child(left, fragment).ok()?;
-    let paragraph_mode = page.layout().computed_style_value(dom, left, "white-space");
-    let mut authored_mode = None;
-    for (child, mut values) in moved.into_iter().zip(styles) {
-        let root = dom.parent_element(child).ok()? == Some(left);
-        if root {
-            let style = page.layout();
-            let declared = ["white-space", "white-space-collapse", "text-wrap-mode", "text-wrap"]
-                .iter().any(|name| style.style().inline_declared_value(dom, child, name).is_some());
-            authored_mode = declared.then(|| values[0].clone());
+    if !matches!(local(dom, left).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        let paragraph_mode = page.layout().computed_style_value(dom, left, "white-space");
+        let mut authored_mode = None;
+        for (child, mut values) in moved.into_iter().zip(styles) {
+            let root = dom.parent_element(child).ok()? == Some(left);
+            if root {
+                let style = page.layout();
+                let declared = ["white-space", "white-space-collapse", "text-wrap-mode", "text-wrap"]
+                    .iter().any(|name| style.style().inline_declared_value(dom, child, name).is_some());
+                authored_mode = declared.then(|| values[0].clone());
+            }
+            // Relative declarations resolve in the new context. Keep dependent
+            // descendants inheriting that value instead of freezing the old one.
+            if authored_mode.as_ref() == values.first() {
+                values[0].clear();
+            }
+            preserve_line_style(page, dom, child, &values, root.then_some(paragraph_mode.as_str()))?;
         }
-        // Relative declarations resolve in the new context. Keep dependent
-        // descendants inheriting that value instead of freezing the old one.
-        if authored_mode.as_ref() == values.first() {
-            values[0].clear();
-        }
-        preserve_line_style(page, dom, child, &values, root.then_some(paragraph_mode.as_str()))?;
     }
     Some(seam)
 }
