@@ -3,9 +3,11 @@
 (function (native) {
   'use strict';
   const secret = Symbol(), buffers = new WeakMap(), lists = new WeakMap();
+  const trackLists = new WeakMap(), trackItems = new WeakMap(), managedSources = new WeakMap();
   const define = Object.defineProperty, get = Object.getOwnPropertyDescriptor;
   const U8 = Uint8Array, apply = Reflect.apply;
   const bufferLength = get(ArrayBuffer.prototype, 'byteLength').get;
+  const bufferDetached = get(ArrayBuffer.prototype, 'detached')?.get;
   const typed = Object.getPrototypeOf(U8.prototype);
   const viewInfo = proto => ['buffer','byteOffset','byteLength'].map(k => get(proto,k).get);
   const typedInfo = viewInfo(typed), dvInfo = viewInfo(DataView.prototype);
@@ -19,6 +21,7 @@
       length = apply(info[2],value,[]);
     }
     const size = apply(bufferLength,buffer,[]);
+    if (bufferDetached && apply(bufferDetached,buffer,[])) return new U8(0);
     return new U8(buffer,offset,length ?? size);
   }
   function invalid() { throw new DOMException('Invalid MediaSource state.', 'InvalidStateError'); }
@@ -39,12 +42,19 @@
     return s;
   }
   function fire(target, type) { native.postTask(() => native.fire(target,type)); }
-  function handler(proto, type) {
+  function handler(proto, type, ownerMap) {
     const name = 'on' + type;
     const handlers = new WeakMap();
-    define(proto, name, { enumerable:true, configurable:true,
-      get() { return handlers.get(this)?.value ?? null; },
-      set(v) {
+    const g = 'get ' + name, st = 'set ' + name;
+    const get = {
+      [g]() {
+        slot(ownerMap, this);
+        return handlers.get(this)?.value ?? null;
+      },
+    }[g];
+    const set = {
+      [st](v) {
+        slot(ownerMap, this);
         const old = handlers.get(this);
         if (typeof v !== 'function') {
           if (old) { this.removeEventListener(type,old.fn); handlers.delete(this); }
@@ -54,8 +64,135 @@
           handlers.set(this,entry);
           this.addEventListener(type,entry.fn);
         }
+      },
+    }[st];
+    define(proto, name, { enumerable:true, configurable:true, get, set });
+  }
+  const elementTrackMap = new WeakMap();
+  let nextTrackUid = 0;
+  function syncActiveBuffers(s) {
+    const order = lists.get(s.sourceBuffers);
+    const active = lists.get(s.activeSourceBuffers);
+    const shouldBeActive = new Set();
+    for (const buf of order) {
+      const b = buffers.get(buf);
+      if (!b || !b.model || !b.model('initialized')) continue;
+      if (b.tracksCreated) {
+        const hasAudio = trackLists.get(b.audioTracks).some(t => trackItems.get(t).enabled);
+        const hasVideo = trackLists.get(b.videoTracks).some(t => trackItems.get(t).selected);
+        if (hasAudio || hasVideo) shouldBeActive.add(buf);
+      } else {
+        shouldBeActive.add(buf);
       }
-    });
+    }
+    for (const buf of active.slice()) {
+      if (!shouldBeActive.has(buf)) listRemove(s.activeSourceBuffers, buf);
+    }
+    for (const buf of order) {
+      if (shouldBeActive.has(buf) && !active.includes(buf)) {
+        const idx = active.findIndex(other => order.indexOf(other) > order.indexOf(buf));
+        listAdd(s.activeSourceBuffers, buf, idx < 0 ? undefined : idx);
+      }
+    }
+  }
+  function addTrackToList(listObj, track, type = 'addtrack') {
+    const items = trackLists.get(listObj), i = items.length;
+    items.push(track);
+    define(listObj, i, { enumerable: true, configurable: true, get: () => items[i] });
+    fire(listObj, type);
+  }
+  function removeTrackFromList(listObj, track) {
+    const items = trackLists.get(listObj), i = items.indexOf(track);
+    if (i < 0) return false;
+    items.splice(i, 1);
+    delete listObj[items.length];
+    fire(listObj, 'removetrack');
+    return true;
+  }
+  class AudioTrack {
+    constructor(token, meta) {
+      if (token !== secret) throw new TypeError('Illegal constructor');
+      trackItems.set(this, meta);
+    }
+    get id() { return trackItems.get(this).id; }
+    get kind() { return trackItems.get(this).kind; }
+    get label() { return trackItems.get(this).label; }
+    get language() { return trackItems.get(this).language; }
+    get sourceBuffer() { return trackItems.get(this).sourceBuffer; }
+    get enabled() { return trackItems.get(this).enabled; }
+    set enabled(v) {
+      const m = slot(trackItems, this), next = Boolean(v);
+      if (m.enabled === next) return;
+      m.enabled = next;
+      if (m.sbList) fire(m.sbList, 'change');
+      if (m.elList) fire(m.elList, 'change');
+      if (m.source) syncActiveBuffers(m.source);
+    }
+  }
+  class VideoTrack {
+    constructor(token, meta) {
+      if (token !== secret) throw new TypeError('Illegal constructor');
+      trackItems.set(this, meta);
+    }
+    get id() { return trackItems.get(this).id; }
+    get kind() { return trackItems.get(this).kind; }
+    get label() { return trackItems.get(this).label; }
+    get language() { return trackItems.get(this).language; }
+    get sourceBuffer() { return trackItems.get(this).sourceBuffer; }
+    get selected() { return trackItems.get(this).selected; }
+    set selected(v) {
+      const m = slot(trackItems, this), next = Boolean(v);
+      if (m.selected === next) return;
+      if (next && (m.elList || m.sbList)) {
+        for (const other of trackLists.get(m.elList || m.sbList)) {
+          if (other !== this) trackItems.get(other).selected = false;
+        }
+      }
+      m.selected = next;
+      if (m.sbList) fire(m.sbList, 'change');
+      if (m.elList) fire(m.elList, 'change');
+      if (m.source) syncActiveBuffers(m.source);
+    }
+  }
+  class AudioTrackList extends EventTarget {
+    constructor(token) {
+      super();
+      if (token !== secret) throw new TypeError('Illegal constructor');
+      trackLists.set(this, []);
+    }
+    get length() { return slot(trackLists, this).length; }
+    getTrackById(id) {
+      const list = slot(trackLists, this);
+      const s = String(id);
+      return list.find(t => trackItems.get(t).id === s) ?? null;
+    }
+    [Symbol.iterator]() { return slot(trackLists, this).values(); }
+  }
+  class VideoTrackList extends EventTarget {
+    constructor(token) {
+      super();
+      if (token !== secret) throw new TypeError('Illegal constructor');
+      trackLists.set(this, []);
+    }
+    get length() { return slot(trackLists, this).length; }
+    get selectedIndex() {
+      const list = slot(trackLists, this);
+      return list.findIndex(t => trackItems.get(t).selected);
+    }
+    getTrackById(id) {
+      const list = slot(trackLists, this);
+      const s = String(id);
+      return list.find(t => trackItems.get(t).id === s) ?? null;
+    }
+    [Symbol.iterator]() { return slot(trackLists, this).values(); }
+  }
+  function elementTracks(el, isVideo) {
+    let pair = elementTrackMap.get(el);
+    if (!pair) {
+      pair = { audio: new AudioTrackList(secret), video: new VideoTrackList(secret) };
+      elementTrackMap.set(el, pair);
+    }
+    return isVideo ? pair.video : pair.audio;
   }
   class SourceBufferList extends EventTarget {
     constructor(token) {
@@ -109,12 +246,14 @@
       catch { /* Parser failures end the presentation with a decode error. */ }
       finally {
         b.removing = b.updating = false;
-        fire(buffer,success ? 'update' : 'error');
-        fire(buffer,'updateend');
         if (!success) {
           b.model('reset');
           finish(b.source,'decode');
-        } else changed(b.source);
+        } else {
+          changed(b.source);
+        }
+        fire(buffer,success ? 'update' : 'error');
+        fire(buffer,'updateend');
       }
     });
   }
@@ -127,7 +266,16 @@
     get updating() { return slot(buffers,this).updating; }
     get buffered() {
       const b = slot(buffers,this); requireAttached(b);
-      return native.timeRanges(b.model('ranges',b.source.readyState === 'ended'));
+      if (!b.bufferedObj) b.bufferedObj = native.timeRanges([]);
+      native.updateTimeRanges(b.bufferedObj, b.model('ranges', b.source.readyState === 'ended'));
+      return b.bufferedObj;
+    }
+    get audioTracks() { return slot(buffers,this).audioTracks; }
+    get videoTracks() { return slot(buffers,this).videoTracks; }
+    get textTracks() {
+      const b = slot(buffers,this);
+      if (!b.textTracks) b.textTracks = native.textTrackList();
+      return b.textTracks;
     }
     get mode() { return slot(buffers,this).mode; }
     set mode(v) {
@@ -168,11 +316,33 @@
       scheduleUpdate(this,b,false,() => {
         const initialized = b.model('append',copy);
         // Subsequent init segments must preserve this buffer's track kinds.
-        if (initialized) b.kinds = b.model('trackKinds');
-        if (initialized && !lists.get(b.source.activeSourceBuffers).includes(this)) {
-          const order = lists.get(b.source.sourceBuffers);
-          const next = lists.get(b.source.activeSourceBuffers).findIndex(buf => order.indexOf(buf) > order.indexOf(this));
-          listAdd(b.source.activeSourceBuffers,this,next < 0 ? undefined : next);
+        if (initialized) {
+          b.kinds = b.model('trackKinds');
+          if (!b.tracksCreated) {
+            b.tracksCreated = true;
+            const meta = b.model('tracksMeta');
+            let firstAudio = !b.source.element || elementTracks(b.source.element, false).length === 0;
+            let firstVideo = !b.source.element || elementTracks(b.source.element, true).length === 0;
+            for (let i = 0; i < meta.length; i += 2) {
+              const isVideo = !!meta[i + 1];
+              const uid = String(++nextTrackUid);
+              const elList = b.source.element ? elementTracks(b.source.element, isVideo) : null;
+              if (isVideo) {
+                const selected = firstVideo;
+                firstVideo = false;
+                const tr = new VideoTrack(secret, { id: uid, kind: 'main', label: '', language: 'eng', selected, sourceBuffer: this, sbList: b.videoTracks, elList, source: b.source });
+                addTrackToList(b.videoTracks, tr);
+                if (elList) addTrackToList(elList, tr);
+              } else {
+                const enabled = firstAudio;
+                firstAudio = false;
+                const tr = new AudioTrack(secret, { id: uid, kind: 'main', label: '', language: 'eng', enabled, sourceBuffer: this, sbList: b.audioTracks, elList, source: b.source });
+                addTrackToList(b.audioTracks, tr);
+                if (elList) addTrackToList(elList, tr);
+              }
+            }
+          }
+          syncActiveBuffers(b.source);
           if (Number.isNaN(b.source.duration)) b.source.duration = b.model('initDuration') ?? Infinity;
         }
         const highest = b.model('highestEnd');
@@ -211,11 +381,40 @@
       scheduleUpdate(this,b,true,() => b.model('remove',a,z));
     }
   }
-  for (const name of ['updatestart','update','updateend','error','abort']) handler(SourceBuffer.prototype,name);
-  for (const name of ['addsourcebuffer','removesourcebuffer']) handler(SourceBufferList.prototype,name);
-  for (const C of [SourceBuffer,SourceBufferList]) {
+  class ManagedSourceBuffer extends SourceBuffer {}
+  const bufferedEvents = new WeakMap();
+  class BufferedChangeEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      const d = (init && typeof init === 'object') ? init : {};
+      bufferedEvents.set(this, {
+        addedRanges: d.addedRanges || native.timeRanges([]),
+        removedRanges: d.removedRanges || native.timeRanges([]),
+      });
+    }
+    get addedRanges() { return slot(bufferedEvents, this).addedRanges; }
+    get removedRanges() { return slot(bufferedEvents, this).removedRanges; }
+  }
+  const BaseMediaSource = typeof MediaSource === 'function' ? MediaSource : EventTarget;
+  class ManagedMediaSource extends BaseMediaSource {
+    constructor() {
+      super();
+      managedSources.set(this, { streaming: false });
+    }
+    get streaming() { return slot(managedSources, this).streaming; }
+  }
+  for (const name of ['updatestart','update','updateend','error','abort']) handler(SourceBuffer.prototype, name, buffers);
+  handler(ManagedSourceBuffer.prototype, 'bufferedchange', buffers);
+  for (const name of ['addsourcebuffer','removesourcebuffer']) handler(SourceBufferList.prototype, name, lists);
+  for (const name of ['change','addtrack','removetrack']) {
+    handler(AudioTrackList.prototype, name, trackLists);
+    handler(VideoTrackList.prototype, name, trackLists);
+  }
+  for (const name of ['startstreaming','endstreaming']) handler(ManagedMediaSource.prototype, name, managedSources);
+  for (const C of [SourceBuffer,SourceBufferList,ManagedSourceBuffer,ManagedMediaSource,BufferedChangeEvent,AudioTrack,VideoTrack,AudioTrackList,VideoTrackList]) {
     define(C.prototype,Symbol.toStringTag,{value:C.name,configurable:true});
-    define(C,'length',{value:0,configurable:true});
+    if (C === BufferedChangeEvent) define(C,'length',{value:1,configurable:true});
+    else define(C,'length',{value:0,configurable:true});
     for (const k of Object.getOwnPropertyNames(C.prototype))
       if (k !== 'constructor') define(C.prototype,k,{enumerable:true});
   }
@@ -224,6 +423,23 @@
     const b = slot(buffers,buffer);
     if (b.source !== s) throw new DOMException('Unknown SourceBuffer.', 'NotFoundError');
     abortUpdate(buffer,b);
+    let audioChanged = false, videoChanged = false;
+    for (const tr of trackLists.get(b.audioTracks).slice()) {
+      const m = trackItems.get(tr);
+      if (m.enabled) audioChanged = true;
+      m.sourceBuffer = null;
+      removeTrackFromList(b.audioTracks, tr);
+      if (m.elList) removeTrackFromList(m.elList, tr);
+    }
+    for (const tr of trackLists.get(b.videoTracks).slice()) {
+      const m = trackItems.get(tr);
+      if (m.selected) videoChanged = true;
+      m.sourceBuffer = null;
+      removeTrackFromList(b.videoTracks, tr);
+      if (m.elList) removeTrackFromList(m.elList, tr);
+    }
+    if (s.element && audioChanged) fire(elementTracks(s.element, false), 'change');
+    if (s.element && videoChanged) fire(elementTracks(s.element, true), 'change');
     listRemove(s.activeSourceBuffers,buffer);
     listRemove(s.sourceBuffers,buffer);
     b.lastOffset = b.model('offset'); b.model('release'); b.model = b.source = null;
@@ -266,18 +482,19 @@
     fire(s.target,'sourceended'); changed(s);
   }
   function control(target) {
-    const s = {target, readyState:'closed',duration:NaN,notify:null,live:null,error:null,
+    const s = {target, element:null, readyState:'closed',duration:NaN,notify:null,live:null,error:null,
       sourceBuffers:new SourceBufferList(secret),activeSourceBuffers:new SourceBufferList(secret)};
     return function (op,...args) {
       switch (op) {
         case 'readyState': case 'duration': case 'sourceBuffers': case 'activeSourceBuffers': return s[op];
         case 'attach':
           if (s.readyState !== 'closed') return false;
-          s.notify = args[0]; s.readyState = 'open'; fire(target,'sourceopen'); return true;
+          s.notify = args[0]; s.element = args[1] || null; s.readyState = 'open'; fire(target,'sourceopen'); return true;
         case 'detach':
           if (s.readyState === 'closed') return;
           s.notify = null; s.readyState = 'closed'; s.duration = NaN; s.error = s.live = null;
           for (const buffer of lists.get(s.sourceBuffers).slice()) removeBuffer(s,buffer);
+          s.element = null;
           fire(target,'sourceclose'); return;
         case 'add': {
           const type = `${args[0]}`;
@@ -289,8 +506,10 @@
           if (s.readyState !== 'open') invalid();
           const genTs = native.generatesTimestamps(type);
           const b = {model:native.makeBuffer(target,type),source:s,kinds,mode:genTs ? 'sequence' : 'segments',genTs,
-            start:0,end:Infinity,updating:false,removing:false,generation:0};
-          const buffer = new SourceBuffer(secret,b);
+            start:0,end:Infinity,updating:false,removing:false,generation:0,
+            bufferedObj:null,tracksCreated:false,
+            audioTracks:new AudioTrackList(secret),videoTracks:new VideoTrackList(secret),textTracks:null};
+          const buffer = managedSources.has(target) ? new ManagedSourceBuffer(secret,b) : new SourceBuffer(secret,b);
           listAdd(s.sourceBuffers,buffer);
           return buffer;
         }
@@ -321,5 +540,5 @@
       }
     };
   }
-  return {SourceBuffer,SourceBufferList,control};
+  return {SourceBuffer,SourceBufferList,ManagedMediaSource,ManagedSourceBuffer,BufferedChangeEvent,AudioTrack,VideoTrack,AudioTrackList,VideoTrackList,elementTracks,control};
 })

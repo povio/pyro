@@ -730,6 +730,12 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(result.value())
     })?;
     native.set_atom("geolocationPosition", position.value())?;
+    let check_image = s.function("checkImageSource", |s, _, args| {
+        let page = crate::target::page_of(s)?;
+        crate::canvas::check_shape_detection_source(s, &page, args.get(0))?;
+        Ok(s.undefined())
+    })?;
+    native.set_atom("checkImageSource", check_image.value())?;
     // Rooted while the factory runs (the functions are only referenced by
     // `native`, itself an argument).
     let root = Persistent::new(s, native.value());

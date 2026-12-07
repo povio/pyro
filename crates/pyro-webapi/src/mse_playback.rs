@@ -466,9 +466,13 @@ pub(super) fn attach_handle(page: &Rc<PageDom>, node: NodeId, gen: u32, bridge: 
     true
 }
 
-pub(super) fn attach(page: &Rc<PageDom>, node: NodeId, gen: u32, url: &str) -> Option<bool> {
+pub(super) fn lookup(page: &Rc<PageDom>, url: &str) -> Option<Rc<Source>> {
     let owner = owner(page, url)?;
-    let source = owner.media.source_urls.borrow().get(url)?.clone();
+    let source = owner.media.source_urls.borrow().get(url).cloned();
+    source
+}
+
+pub(super) fn attach_source(page: &Rc<PageDom>, node: NodeId, gen: u32, source: Rc<Source>) -> bool {
     let run = || -> JsResult<bool> {
         let realm = source.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
         let s = realm.scope()?;
@@ -506,7 +510,8 @@ pub(super) fn attach(page: &Rc<PageDom>, node: NodeId, gen: u32, url: &str) -> O
             });
             st.network = NETWORK_LOADING;
         });
-        let attached = crate::media_source::attach(&s, object, cb.value());
+        let el = node_value(&s, page, Some(node)).unwrap_or_else(|_| s.null());
+        let attached = crate::media_source::attach(&s, object, cb.value(), el);
         if !matches!(attached, Ok(true)) {
             with(page, node, |st| st.mse.take());
             return attached;
@@ -514,7 +519,12 @@ pub(super) fn attach(page: &Rc<PageDom>, node: NodeId, gen: u32, url: &str) -> O
         set_delaying(page, node, false);
         Ok(true)
     };
-    Some(run().unwrap_or(false))
+    run().unwrap_or(false)
+}
+
+pub(super) fn attach(page: &Rc<PageDom>, node: NodeId, gen: u32, url: &str) -> Option<bool> {
+    let source = lookup(page, url)?;
+    Some(attach_source(page, node, gen, source))
 }
 
 pub(super) fn refresh(p: &Rc<PageDom>, node: NodeId) {

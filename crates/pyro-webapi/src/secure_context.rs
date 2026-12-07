@@ -66,6 +66,8 @@ const GLOBALS: &[&str] = &[
     "SpeechRecognitionResultList",
     "SpeechRecognitionEvent",
     "SpeechRecognitionPhrase",
+    "NDEFMessage", "NDEFRecord", "NDEFReader", "NDEFReadingEvent",
+    "FaceDetector", "BarcodeDetector", "TextDetector",
     "AudioPlaybackStats",
     "FetchLaterResult",
     "ML",

@@ -357,6 +357,13 @@ where
     geolocation_global!("GeolocationPosition", true);
     geolocation_global!("NavigatorUAData", true);
     geolocation_global!("GeolocationCoordinates", true);
+    geolocation_global!("NDEFMessage", true);
+    geolocation_global!("NDEFRecord", true);
+    geolocation_global!("NDEFReader", true);
+    geolocation_global!("NDEFReadingEvent", true);
+    geolocation_global!("FaceDetector", true);
+    geolocation_global!("BarcodeDetector", true);
+    geolocation_global!("TextDetector", true);
     crate::streams::define_globals(def);
     crate::scheduler::define_global(def);
     crate::observable::define_globals(def);

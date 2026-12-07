@@ -1115,7 +1115,7 @@
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('addFromUri', 'SpeechGrammarList');
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'addFromUri' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
-      const g = new SpeechGrammar();
+      const g = new SpeechGrammar(token);
       g.src = String(src);
       g.weight = weight === undefined ? 1 : Number(weight);
       const idx = list.length;
@@ -1126,7 +1126,7 @@
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('addFromString', 'SpeechGrammarList');
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'addFromString' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
-      const g = new SpeechGrammar();
+      const g = new SpeechGrammar(token);
       g.src = 'data:application/xml,' + encodeURIComponent(String(string));
       g.weight = weight === undefined ? 1 : Number(weight);
       const idx = list.length;
@@ -2718,6 +2718,479 @@
   let serial = null;
   let hid = null;
   let managed = null;
+  // Web NFC API (https://w3c.github.io/web-nfc/)
+  const NDEF_MAX_DEPTH = 32;
+  const NDEF_TEXT_ENCODINGS = new Set(['utf-8', 'utf-16', 'utf-16be', 'utf-16le']);
+  const NDEF_KNOWN_TYPES = new Set(['empty', 'text', 'url', 'absolute-url', 'mime', 'unknown', 'smart-poster']);
+  const ndefIsExternal = (t) => {
+    if (typeof t !== 'string' || t.length > 255) return false;
+    const colon = t.indexOf(':');
+    if (colon <= 0 || colon === t.length - 1) return false;
+    const domain = t.slice(0, colon);
+    const local = t.slice(colon + 1);
+    return /^[A-Za-z0-9.-]+$/.test(domain) && /^[A-Za-z0-9()+.,:=@;$_!*'-]+$/.test(local);
+  };
+  const ndefIsLocal = (t) => {
+    if (typeof t !== 'string' || t.length < 2 || t.length - 1 > 255 || t[0] !== ':') return false;
+    return /^:[a-z0-9][A-Za-z0-9()+.,:=@;$_!*'-]*$/.test(t);
+  };
+  const ndefCopyBuffer = (v) => {
+    if (v instanceof ArrayBuffer) {
+      const out = new Uint8Array(new ArrayBuffer(v.byteLength));
+      out.set(new Uint8Array(v));
+      return new DataView(out.buffer);
+    }
+    if (ArrayBuffer.isView(v)) {
+      if (!(v.buffer instanceof ArrayBuffer)) {
+        throw new TypeErrorC('The provided ArrayBufferView value must not be shared.');
+      }
+      const out = new Uint8Array(new ArrayBuffer(v.byteLength));
+      out.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+      return new DataView(out.buffer);
+    }
+    return null;
+  };
+  const ndefIsMessageInit = (v) => v !== null && typeof v === 'object' && !(v instanceof ArrayBuffer) && !ArrayBuffer.isView(v) && 'records' in v;
+  const ndefRecordData = new WeakMap();
+  class NDEFRecord {
+    constructor(...args) {
+      let init, depth = 0, embedded = false;
+      if (args[0] === token) {
+        init = args[1];
+        depth = args[2] || 0;
+        embedded = !!args[3];
+      } else {
+        if (args.length < 1) throw new TypeErrorC("Failed to construct 'NDEFRecord': 1 argument required, but only 0 present.");
+        init = args[0];
+      }
+      if (init === null || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': The provided value is not of type 'NDEFRecordInit'.");
+      }
+      if (init.recordType === undefined) {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': Failed to read the 'recordType' property from 'NDEFRecordInit': Required member is undefined.");
+      }
+      const recordType = String(init.recordType);
+      const isKnown = NDEF_KNOWN_TYPES.has(recordType);
+      const isExternal = !isKnown && ndefIsExternal(recordType);
+      const isLocal = !isKnown && !isExternal && ndefIsLocal(recordType);
+      if (!isKnown && !isExternal && !isLocal) {
+        throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid recordType '${recordType}'.`);
+      }
+      if (isLocal && !embedded) {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': A local type record must be embedded in another record.");
+      }
+      if (init.mediaType !== undefined && recordType !== 'mime') {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': mediaType only applies to 'mime' records.");
+      }
+      if (recordType === 'empty' && init.id !== undefined) {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': id does not apply to 'empty' records.");
+      }
+      const id = init.id === undefined ? null : String(init.id);
+      let mediaType = null;
+      let encoding = null;
+      let lang = null;
+      let data = null;
+      let embeddedRecords = null;
+      if (recordType === 'empty') {
+        // All fields stay null.
+      } else if (recordType === 'text') {
+        const raw = init.data;
+        if (typeof raw === 'string') {
+          encoding = init.encoding === undefined ? 'utf-8' : String(init.encoding);
+          if (encoding !== 'utf-8') {
+            throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid encoding '${encoding}' for string text record.`);
+          }
+          const bytes = new TextEncoder().encode(raw);
+          const buf = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+          buf.set(bytes);
+          data = new DataView(buf.buffer);
+        } else {
+          const dv = ndefCopyBuffer(raw);
+          if (!dv) throw new TypeErrorC("Failed to construct 'NDEFRecord': Invalid data for 'text' record.");
+          encoding = init.encoding === undefined ? 'utf-8' : String(init.encoding);
+          if (!NDEF_TEXT_ENCODINGS.has(encoding)) {
+            throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid encoding '${encoding}' for 'text' record.`);
+          }
+          data = dv;
+        }
+        if (init.lang !== undefined) {
+          lang = String(init.lang);
+          if (lang.length >= 64) {
+            throw new DOMExceptionC("Failed to construct 'NDEFRecord': lang length must be less than 64.", 'SyntaxError');
+          }
+        } else {
+          const dl = typeof document !== 'undefined' && document.documentElement ? document.documentElement.getAttribute('lang') : null;
+          lang = dl || 'en';
+        }
+      } else if (recordType === 'url' || recordType === 'absolute-url') {
+        if (typeof init.data !== 'string') {
+          throw new TypeErrorC(`Failed to construct 'NDEFRecord': data must be a string for '${recordType}' record.`);
+        }
+        try {
+          new URL(init.data);
+        } catch (_) {
+          throw new DOMExceptionC(`Failed to construct 'NDEFRecord': Invalid URL '${init.data}'.`, 'SyntaxError');
+        }
+        const bytes = new TextEncoder().encode(init.data);
+        const buf = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+        buf.set(bytes);
+        data = new DataView(buf.buffer);
+      } else if (recordType === 'mime') {
+        mediaType = init.mediaType === undefined ? 'application/octet-stream' : String(init.mediaType);
+        const dv = ndefCopyBuffer(init.data);
+        if (!dv) throw new TypeErrorC("Failed to construct 'NDEFRecord': data must be a BufferSource for 'mime' record.");
+        data = dv;
+      } else if (recordType === 'unknown') {
+        const dv = ndefCopyBuffer(init.data);
+        if (!dv) throw new TypeErrorC("Failed to construct 'NDEFRecord': data must be a BufferSource for 'unknown' record.");
+        data = dv;
+      } else if (recordType === 'smart-poster') {
+        if (!ndefIsMessageInit(init.data)) {
+          throw new TypeErrorC("Failed to construct 'NDEFRecord': data must be an NDEFMessageInit for 'smart-poster' record.");
+        }
+        const msg = new NDEFMessage(token, init.data, depth + 1, true);
+        const recs = msg.records;
+        let uriCount = 0, typeCount = 0, sizeCount = 0, actCount = 0;
+        for (const r of recs) {
+          if (r.recordType === 'url' || r.recordType === 'absolute-url') uriCount++;
+          else if (r.recordType === ':t') typeCount++;
+          else if (r.recordType === ':s') {
+            sizeCount++;
+            if (!r.data || r.data.byteLength !== 4) throw new TypeErrorC("Smart-poster size record must be 4 bytes.");
+          } else if (r.recordType === ':act') {
+            actCount++;
+            if (!r.data || r.data.byteLength !== 1) throw new TypeErrorC("Smart-poster action record must be 1 byte.");
+          }
+        }
+        if (uriCount !== 1 || typeCount > 1 || sizeCount > 1 || actCount > 1) {
+          throw new TypeErrorC("Invalid embedded records for 'smart-poster' record.");
+        }
+        embeddedRecords = recs;
+      } else {
+        const dv = ndefCopyBuffer(init.data);
+        if (dv) {
+          data = dv;
+        } else if (ndefIsMessageInit(init.data)) {
+          const msg = new NDEFMessage(token, init.data, depth + 1, true);
+          embeddedRecords = msg.records;
+        } else {
+          throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid data for '${recordType}' record.`);
+        }
+      }
+      ownTag(this, 'NDEFRecord');
+      ndefRecordData.set(this, { recordType, mediaType, id, data, encoding, lang, embeddedRecords });
+    }
+    get recordType() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('recordType', 'NDEFRecord');
+      return d.recordType;
+    }
+    get mediaType() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('mediaType', 'NDEFRecord');
+      return d.mediaType;
+    }
+    get id() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('id', 'NDEFRecord');
+      return d.id;
+    }
+    get data() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('data', 'NDEFRecord');
+      return d.data;
+    }
+    get encoding() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('encoding', 'NDEFRecord');
+      return d.encoding;
+    }
+    get lang() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('lang', 'NDEFRecord');
+      return d.lang;
+    }
+    toRecords() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('toRecords', 'NDEFRecord');
+      if (d.recordType !== 'smart-poster' && !ndefIsExternal(d.recordType) && !ndefIsLocal(d.recordType)) {
+        throw new DOMExceptionC('Only smart-poster, external type and local type records could have embedded records.', 'NotSupportedError');
+      }
+      return d.embeddedRecords ? [...d.embeddedRecords] : null;
+    }
+  }
+  enumerate(NDEFRecord);
+  tag(NDEFRecord, 'NDEFRecord');
+  defineProperty(NDEFRecord, 'length', { value: 1, configurable: true });
+
+  const ndefMessageData = new WeakMap();
+  class NDEFMessage {
+    constructor(...args) {
+      let init, depth = 1, embedded = false;
+      if (args[0] === token) {
+        init = args[1];
+        depth = args[2];
+        embedded = !!args[3];
+      } else {
+        if (args.length < 1) throw new TypeErrorC("Failed to construct 'NDEFMessage': 1 argument required, but only 0 present.");
+        init = args[0];
+      }
+      if (depth > NDEF_MAX_DEPTH) {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': Exceeded maximum NDEFMessage nesting limit.");
+      }
+      if (init === null || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': The provided value is not of type 'NDEFMessageInit'.");
+      }
+      if (!iterable(init.records)) {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': Failed to read the 'records' property from 'NDEFMessageInit': The provided value cannot be converted to a sequence.");
+      }
+      const records = [];
+      for (const r of init.records) {
+        records.push(new NDEFRecord(token, r, depth, embedded));
+      }
+      if (records.length === 0) {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': NDEFMessageInit#records cannot be empty.");
+      }
+      ownTag(this, 'NDEFMessage');
+      ndefMessageData.set(this, freeze(records));
+    }
+    get records() {
+      const recs = ndefMessageData.get(this);
+      if (!recs) throw illegalOp('records', 'NDEFMessage');
+      return recs;
+    }
+  }
+  enumerate(NDEFMessage);
+  tag(NDEFMessage, 'NDEFMessage');
+  defineProperty(NDEFMessage, 'length', { value: 1, configurable: true });
+
+  const ndefReadingEventData = new WeakMap();
+  class NDEFReadingEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'NDEFReadingEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'NDEFReadingEvent': The provided value is not of type 'NDEFReadingEventInit'.");
+      }
+      const msg = new NDEFMessage(token, init.message, 1, false);
+      const serialNumber = init.serialNumber === undefined || init.serialNumber === null ? '' : String(init.serialNumber);
+      super(String(type), init);
+      ownTag(this, 'NDEFReadingEvent');
+      ndefReadingEventData.set(this, { serialNumber, message: msg });
+    }
+    get serialNumber() {
+      const d = ndefReadingEventData.get(this);
+      if (!d) throw illegalOp('serialNumber', 'NDEFReadingEvent');
+      return d.serialNumber;
+    }
+    get message() {
+      const d = ndefReadingEventData.get(this);
+      if (!d) throw illegalOp('message', 'NDEFReadingEvent');
+      return d.message;
+    }
+  }
+  enumerate(NDEFReadingEvent);
+  tag(NDEFReadingEvent, 'NDEFReadingEvent');
+
+  const ndefReaderSet = new WeakSet();
+  const checkNdefSignal = (options, allowNull, iface, op) => {
+    if (options === undefined || options === null) return null;
+    if (typeof options !== 'object') {
+      throw new TypeErrorC(`Failed to execute '${op}' on '${iface}': The provided value is not of type 'object'.`);
+    }
+    const sig = options.signal;
+    if (sig === undefined) return null;
+    if (sig === null && allowNull) return null;
+    if (typeof AbortSignal !== 'function' || !(sig instanceof AbortSignal)) {
+      throw new TypeErrorC(`Failed to execute '${op}' on '${iface}': Failed to read the 'signal' property: Failed to convert value to 'AbortSignal'.`);
+    }
+    return sig;
+  };
+  const runNdefOp = (sig) => {
+    if (sig && sig.aborted) {
+      return rejected(new DOMExceptionC('The NFC operation was aborted.', 'AbortError'));
+    }
+    if (!native.topLevel()) {
+      return rejected(new DOMExceptionC('WebNFC is only allowed in a top-level browsing context.', 'InvalidStateError'));
+    }
+    if (native.permissionState('nfc') === 'denied') {
+      return rejected(new DOMExceptionC('NFC permission denied.', 'NotAllowedError'));
+    }
+    return rejected(new DOMExceptionC('NFC operations are not supported.', 'NotSupportedError'));
+  };
+  class NDEFReader extends EventTargetC {
+    constructor() {
+      super();
+      ownTag(this, 'NDEFReader');
+      ndefReaderSet.add(this);
+    }
+    scan(options = {}) {
+      if (!ndefReaderSet.has(this)) return rejected(illegalOp('scan', 'NDEFReader'));
+      try {
+        const sig = checkNdefSignal(options, false, 'NDEFReader', 'scan');
+        return runNdefOp(sig);
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+    write(message, options = {}) {
+      if (!ndefReaderSet.has(this)) return rejected(illegalOp('write', 'NDEFReader'));
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'write' on 'NDEFReader': 1 argument required, but only 0 present."));
+      }
+      try {
+        const sig = checkNdefSignal(options, true, 'NDEFReader', 'write');
+        if (typeof message === 'string') {
+          new NDEFRecord({ recordType: 'text', data: message });
+        } else if (message instanceof ArrayBuffer || ArrayBuffer.isView(message)) {
+          if (!ndefCopyBuffer(message)) throw new TypeErrorC("Failed to execute 'write' on 'NDEFReader': Invalid BufferSource.");
+        } else if (message !== null && typeof message === 'object') {
+          new NDEFMessage(message);
+        } else {
+          throw new TypeErrorC("Failed to execute 'write' on 'NDEFReader': The provided value is not of type 'NDEFMessageSource'.");
+        }
+        return runNdefOp(sig);
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+    makeReadOnly(options = {}) {
+      if (!ndefReaderSet.has(this)) return rejected(illegalOp('makeReadOnly', 'NDEFReader'));
+      try {
+        const sig = checkNdefSignal(options, true, 'NDEFReader', 'makeReadOnly');
+        return runNdefOp(sig);
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+  }
+  speechHandler(NDEFReader.prototype, 'reading', ndefReaderSet, 'NDEFReader');
+  speechHandler(NDEFReader.prototype, 'readingerror', ndefReaderSet, 'NDEFReader');
+  enumerate(NDEFReader);
+  tag(NDEFReader, 'NDEFReader');
+
+  // Shape Detection API (https://wicg.github.io/shape-detection-api/)
+  const BARCODE_FORMATS = new Set([
+    'aztec', 'code_128', 'code_39', 'code_93', 'codabar', 'data_matrix',
+    'ean_13', 'ean_8', 'itf', 'pdf417', 'qr_code', 'unknown', 'upc_a', 'upc_e',
+  ]);
+  const detectShape = (self, set, iface, args) => {
+    if (!set.has(self)) return rejected(illegalOp('detect', iface));
+    if (args.length < 1) {
+      return rejected(new TypeErrorC(`Failed to execute 'detect' on '${iface}': 1 argument required, but only 0 present.`));
+    }
+    const img = args[0];
+    if (typeof globalThis.VideoFrame === 'function' && img instanceof globalThis.VideoFrame) {
+      return rejected(new DOMExceptionC('VideoFrame image sources are not supported.', 'NotSupportedError'));
+    }
+    if (typeof globalThis.ImageData === 'function' && img instanceof globalThis.ImageData) {
+      try {
+        if (!img.data || img.data.buffer.byteLength === 0) {
+          return rejected(new DOMExceptionC('The ImageData buffer has been detached.', 'InvalidStateError'));
+        }
+      } catch (_) {
+        return rejected(new DOMExceptionC('The ImageData buffer has been detached.', 'InvalidStateError'));
+      }
+    }
+    try {
+      native.checkImageSource(img);
+    } catch (e) {
+      return rejected(e);
+    }
+    return resolved([]);
+  };
+
+  const faceDetectorSet = new WeakSet();
+  class FaceDetector {
+    constructor(options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeErrorC("Failed to construct 'FaceDetector': The provided value is not of type 'FaceDetectorOptions'.");
+      }
+      ownTag(this, 'FaceDetector');
+      faceDetectorSet.add(this);
+    }
+    detect(image) {
+      return detectShape(this, faceDetectorSet, 'FaceDetector', arguments);
+    }
+  }
+  enumerate(FaceDetector);
+  tag(FaceDetector, 'FaceDetector');
+
+  const barcodeDetectorSet = new WeakSet();
+  class BarcodeDetector {
+    constructor(options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeErrorC("Failed to construct 'BarcodeDetector': The provided value is not of type 'BarcodeDetectorOptions'.");
+      }
+      if (options != null && options.formats !== undefined) {
+        if (!iterable(options.formats)) {
+          throw new TypeErrorC("Failed to construct 'BarcodeDetector': Failed to read the 'formats' property from 'BarcodeDetectorOptions': The provided value cannot be converted to a sequence.");
+        }
+        const formats = [];
+        for (const f of options.formats) {
+          const s = String(f);
+          if (!BARCODE_FORMATS.has(s) || s === 'unknown') {
+            throw new TypeErrorC(`Failed to construct 'BarcodeDetector': Invalid BarcodeFormat '${s}'.`);
+          }
+          formats.push(s);
+        }
+        if (formats.length === 0) {
+          throw new TypeErrorC("Failed to construct 'BarcodeDetector': 'formats' sequence must not be empty.");
+        }
+      }
+      ownTag(this, 'BarcodeDetector');
+      barcodeDetectorSet.add(this);
+    }
+    static getSupportedFormats() {
+      return resolved([]);
+    }
+    detect(image) {
+      return detectShape(this, barcodeDetectorSet, 'BarcodeDetector', arguments);
+    }
+  }
+  enumerate(BarcodeDetector);
+  tag(BarcodeDetector, 'BarcodeDetector');
+  defineProperty(BarcodeDetector, 'getSupportedFormats', { enumerable: true });
+
+  const textDetectorSet = new WeakSet();
+  class TextDetector {
+    constructor() {
+      ownTag(this, 'TextDetector');
+      textDetectorSet.add(this);
+    }
+    static availability(options) {
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'availability' on 'TextDetector': 1 argument required, but only 0 present."));
+      }
+      if (options === null || typeof options !== 'object' || !iterable(options.languages)) {
+        return rejected(new TypeErrorC("Failed to execute 'availability' on 'TextDetector': Invalid 'TextDetectorOptions'."));
+      }
+      return resolved('unavailable');
+    }
+    static create(options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'create' on 'TextDetector': The provided value is not of type 'TextDetectorCreateOptions'."));
+      }
+      if (options != null && options.signal !== undefined) {
+        if (typeof AbortSignal !== 'function' || !(options.signal instanceof AbortSignal)) {
+          return rejected(new TypeErrorC("Failed to execute 'create' on 'TextDetector': Invalid 'signal'."));
+        }
+        if (options.signal.aborted) {
+          return rejected(new DOMExceptionC('The operation was aborted.', 'AbortError'));
+        }
+      }
+      return resolved(new TextDetector());
+    }
+    detect(image) {
+      return detectShape(this, textDetectorSet, 'TextDetector', arguments);
+    }
+  }
+  enumerate(TextDetector);
+  tag(TextDetector, 'TextDetector');
+  defineProperty(TextDetector, 'availability', { enumerable: true });
+  defineProperty(TextDetector, 'create', { enumerable: true });
+
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -2805,5 +3278,12 @@
     SpeechSynthesisEvent,
     SpeechSynthesisErrorEvent,
     speechSynthesis: speechSynthesisInstance,
+    NDEFMessage,
+    NDEFRecord,
+    NDEFReader,
+    NDEFReadingEvent,
+    FaceDetector,
+    BarcodeDetector,
+    TextDetector,
   };
 })
