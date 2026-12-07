@@ -1522,14 +1522,9 @@
   // Step keywords that Stylo stores as steps(1, start|end); their specified Typed OM value stays the keyword.
   const STEP_KEYWORDS = new Set(['step-start', 'step-end']);
   const timingFunctionLonghands = new Set(['animation-timing-function', 'transition-timing-function']);
-  const FONT_STRETCH_KEYWORDS = new Set([
-    'normal', 'ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed',
-    'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded',
-  ]);
   function retainsTypedOrigin(name, value, text) {
-    if (name === 'font-stretch') return value instanceof CSSKeywordValue && FONT_STRETCH_NAMES.has(text);
+    if (name === 'font-stretch') return value instanceof CSSKeywordValue && FONT_STRETCH_NAMES.has(text.toLowerCase());
     if (timingFunctionLonghands.has(name)) return value instanceof CSSKeywordValue && STEP_KEYWORDS.has(text);
-    if (name === 'font-stretch') return value instanceof CSSKeywordValue && FONT_STRETCH_KEYWORDS.has(text.toLowerCase());
     if (name === 'column-rule-width' || name === 'column-rule-style')
       return value instanceof CSSNumericValue || value instanceof CSSKeywordValue && !CSS_WIDE.test(value.value);
     if (opacityLonghands.has(name)) return value instanceof CSSMathValue || isUnit(value) && value.unit === 'percent';
