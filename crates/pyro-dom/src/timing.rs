@@ -372,6 +372,7 @@ fn pseudo_selector(selector: &str) -> Option<(String, PseudoElement)> {
         ("::before", PseudoElement::Before),
         ("::after", PseudoElement::After),
         ("::marker", PseudoElement::Marker),
+        ("::backdrop", PseudoElement::Backdrop),
         (":before", PseudoElement::Before),
         (":after", PseudoElement::After),
     ] {
@@ -1357,6 +1358,7 @@ fn stylo_pseudo(pseudo: PseudoElement) -> style::selector_parser::PseudoElement 
         PseudoElement::After => style::selector_parser::PseudoElement::After,
         PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
         PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
+        PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
     }
 }
 
@@ -1497,6 +1499,7 @@ pub fn generates_pseudo_box_for(pseudo: crate::style::PseudoElement, style: &Sty
         crate::style::PseudoElement::PickerSelect => {
             matches!(*style.get_box().get_appearance(), style::computed_values::appearance::T::BaseSelect)
         }
+        crate::style::PseudoElement::Backdrop => true,
         _ => !matches!(style.get_counters().content, Content::Normal | Content::None),
     }
 }
@@ -1816,7 +1819,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
         // `::part()` selectors become rules of their own on the host.
         let mut plain = Vec::new();
         // `::before`/`::after` selectors too, by pseudo-element.
-        let mut pseudos: [Vec<String>; 4] = Default::default();
+        let mut pseudos: [Vec<String>; 5] = Default::default();
         for selector in split_selectors(prelude) {
             if let Some((host, pseudo)) = pseudo_selector(selector) {
                 pseudos[pseudo as usize].push(host);
@@ -1843,6 +1846,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
             PseudoElement::After,
             PseudoElement::Marker,
             PseudoElement::PickerSelect,
+            PseudoElement::Backdrop,
         ]
         .into_iter()
         .zip(&pseudos)

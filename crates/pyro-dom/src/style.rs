@@ -80,6 +80,7 @@ pub enum PseudoElement {
     After,
     Marker,
     PickerSelect,
+    Backdrop,
 }
 
 impl PseudoElement {
@@ -1219,6 +1220,7 @@ impl StyleEngine {
             PseudoElement::After => style::selector_parser::PseudoElement::After,
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
             PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
+            PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
         });
         self.external.borrow().as_ref()?.0.sampled_font_style(
             crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height, root_size,
@@ -1455,7 +1457,7 @@ impl StyleEngine {
         let which = match pseudo {
             PseudoElement::Before => 1,
             PseudoElement::After => 2,
-            PseudoElement::Marker | PseudoElement::PickerSelect => return None,
+            PseudoElement::Marker | PseudoElement::PickerSelect | PseudoElement::Backdrop => return None,
         };
         self.owns(dom, el)?;
         self.engine_styled(dom)?;
@@ -1603,6 +1605,7 @@ impl StyleEngine {
             PseudoElement::After => style::selector_parser::PseudoElement::After,
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
             PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
+            PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
         };
         self.stylo_pseudo_style(dom, el, &pseudo, !synthesize)
     }

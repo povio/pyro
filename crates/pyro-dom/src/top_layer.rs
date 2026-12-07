@@ -775,6 +775,10 @@ impl Dom {
         self.top_layer.rank_of(el)
     }
 
+    pub fn in_top_layer(&self, el: NodeId) -> bool {
+        self.top_layer_rank(el).is_some()
+    }
+
     /// Whether `el` is inert: it or a shadow-including ancestor has the
     /// `inert` attribute, or a modal dialog / fullscreen element blocks its
     /// document and `el` is outside the topmost one.

@@ -696,9 +696,13 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                         PseudoElement::After,
                         PseudoElement::Marker,
                         PseudoElement::PickerSelect,
+                        PseudoElement::Backdrop,
                     ] {
+                        if pseudo == PseudoElement::Backdrop && !dom.in_top_layer(el) {
+                            continue;
+                        }
                         let timing = rules.element_for(&dom, el, Some(pseudo), &style_of);
-                        if !timing.animations.is_empty() && style.pseudo_style(&dom, el, pseudo, false).is_some() {
+                        if !timing.animations.is_empty() && style.pseudo_style(&dom, el, pseudo, pseudo == PseudoElement::Backdrop).is_some() {
                             wanted.extend(timing.animations.into_iter().map(|a| (el, Some(pseudo), a)));
                         }
                     }
@@ -2628,6 +2632,7 @@ fn pseudo_name(pseudo: Option<PseudoElement>) -> &'static str {
         Some(PseudoElement::After) => "::after",
         Some(PseudoElement::Marker) => "::marker",
         Some(PseudoElement::PickerSelect) => "::picker(select)",
+        Some(PseudoElement::Backdrop) => "::backdrop",
     }
 }
 

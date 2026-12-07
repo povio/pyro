@@ -347,6 +347,7 @@ impl Pseudo {
             Some(pyro_dom::style::PseudoElement::After) => Pseudo::After,
             Some(pyro_dom::style::PseudoElement::Marker) => Pseudo::Marker,
             Some(pyro_dom::style::PseudoElement::PickerSelect) => Pseudo::PickerSelect,
+            Some(pyro_dom::style::PseudoElement::Backdrop) => Pseudo::Backdrop,
         }
     }
 
