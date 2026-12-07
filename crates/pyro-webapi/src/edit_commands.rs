@@ -2422,7 +2422,7 @@ fn ancestor_named(dom: &Dom, node: NodeId, host: NodeId, names: &[&str]) -> Opti
     ancestor_format(dom, node, host, names, false)
 }
 
-fn numeric_bold_weight(value: &str) -> bool {
+pub(crate) fn numeric_bold_weight(value: &str) -> bool {
     value.parse::<f64>().is_ok_and(|weight| (600.0..=1000.0).contains(&weight))
 }
 
