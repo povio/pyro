@@ -1135,8 +1135,18 @@ fn delete_range_with_merging_in(
                 }
                 if !joined_first_line {
                     let kids: Vec<NodeId> = dom.children(end_block).map(|c| c.collect()).unwrap_or_default();
+                    let preserve_styles = !matches!(local(dom, start_block).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                        && !matches!(local(dom, end_block).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+                    let saved = if preserve_styles {
+                        page.map(|p| paragraph_join::snapshot_styles(p, dom, &kids)).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     for k in kids {
                         let _ = dom.insert_before(start_block, k, before);
+                    }
+                    if let Some(p) = page {
+                        paragraph_join::apply_preserved_styles(p, dom, saved);
                     }
                     if let Ok(Some(p)) = dom.parent(end_block) {
                         let _ = dom.remove_child(p, end_block);
@@ -1290,7 +1300,7 @@ fn enclosing_link(dom: &Dom, host: NodeId, mut node: NodeId) -> Option<NodeId> {
 /// Typing at the outside edge of a rendered inline link does not extend its
 /// destination. An interior caret and an anchor serving as the editor itself
 /// remain within their original text.
-fn link_typing_point(page: &PageDom, dom: &mut Dom, host: NodeId, point: Point) -> Point {
+fn link_typing_point(page: &PageDom, dom: &mut Dom, host: NodeId, point: Point, unwrap_empty_link: bool) -> Point {
     let Some(link) = enclosing_link(dom, host, point.0) else { return point };
     let mut first = point.1 == 0;
     let mut last = point.1 == len(dom, point.0);
@@ -1306,16 +1316,34 @@ fn link_typing_point(page: &PageDom, dom: &mut Dom, host: NodeId, point: Point) 
         }
         node = parent;
     }
+    let (Ok(Some(parent)), Ok(index)) = (dom.parent(link), dom.index_in_parent(link)) else { return point };
+    if unwrap_empty_link {
+        let link_empty = dom.descendants(link).ok().is_some_and(|ds| {
+            ds.skip(1).all(|d| {
+                if is_text(dom, d) {
+                    len(dom, d) == 0
+                } else {
+                    is_container(dom, d) && !is_block(dom, d) && local(dom, d) != "br" && dom.element(d).is_ok_and(|e| e.is_html())
+                }
+            })
+        });
+        if link_empty {
+            while let Ok(Some(child)) = dom.first_child(link) {
+                let _ = dom.insert_before(parent, child, Some(link));
+            }
+            let _ = dom.remove_child(parent, link);
+            return if point.0 == link { (parent, index) } else { point };
+        }
+    }
     if first == last { return point; }
     let layout = page.layout();
     let display = layout.computed_style_value(dom, link, "display");
     if !(display == "inline" || display == "contents" || display.starts_with("inline-")) {
         return point;
     }
-    let (Ok(Some(parent)), Ok(index)) = (dom.parent(link), dom.index_in_parent(link)) else { return point };
     if !chain.is_empty()
         && chain.iter().all(|&el| {
-            paragraph_join::formatting_element(dom, el)
+            (paragraph_join::formatting_element(dom, el) || local(dom, el) == "font")
                 && dom.prev_sibling(el).ok().flatten().is_none()
                 && dom.next_sibling(el).ok().flatten().is_none()
         })
@@ -1463,7 +1491,11 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                         let Some(point) = typing_point(page, &dom, host, caret) else { return };
                         point
                     };
-                    let point = if index == 0 && !keep_link { link_typing_point(page, &mut dom, host, point) } else { point };
+                    let point = if index == 0 && !keep_link {
+                        link_typing_point(page, &mut dom, host, point, start != end)
+                    } else {
+                        point
+                    };
                     whitespace::consume_padding_lf(page, &mut dom, host, point);
                     let point = whitespace::trim_leading_space_for_typing(page, &mut dom, point);
                     let inserted_end = insert_at_point(&mut dom, point, part, true);
@@ -2717,13 +2749,28 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         // unrendered element (e.g. `visibility: hidden` form control) so it
         // remains in `second` (Chromium).
         let mut stopped_hidden = false;
-        while let Some(child) = dom.first_child(second).ok()? {
-            if dom.node_type(child).ok() == Some(NodeType::Element) && !target_range::rendered(page, dom, child) {
+        let mut to_move = Vec::new();
+        let mut child = dom.first_child(second).ok()?;
+        while let Some(c) = child {
+            if dom.node_type(c).ok() == Some(NodeType::Element) && !target_range::rendered(page, dom, c) {
                 stopped_hidden = true;
                 break;
             }
-            dom.append_child(first, child).ok()?;
+            to_move.push(c);
+            child = dom.next_sibling(c).ok()?;
         }
+        let preserve_styles = !to_move.is_empty()
+            && !matches!(local(dom, first).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            && !matches!(local(dom, second).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+        let saved = if preserve_styles {
+            paragraph_join::snapshot_styles(page, dom, &to_move)
+        } else {
+            Vec::new()
+        };
+        for c in to_move {
+            dom.append_child(first, c).ok()?;
+        }
+        paragraph_join::apply_preserved_styles(page, dom, saved);
         if dom.child_count(second).ok() == Some(0) {
             if let Ok(Some(ws)) = dom.next_sibling(first) {
                 if is_text(dom, ws)
@@ -3817,6 +3864,21 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
                 return deep_backward(dom, (outer_list, dom.index_in_parent(last_li).unwrap_or(0) + 1));
             }
         }
+    }
+    if !sanitize && enclosing_html(dom, parent, &["pre"]).is_some() {
+        let mut next_kids = Vec::with_capacity(kids.len());
+        for k in kids {
+            if local(dom, k) == "pre" {
+                while let Ok(Some(c)) = dom.first_child(k) {
+                    let _ = dom.insert_before(frag, c, Some(k));
+                    next_kids.push(c);
+                }
+                let _ = dom.remove_child(frag, k);
+            } else {
+                next_kids.push(k);
+            }
+        }
+        kids = next_kids;
     }
     if !sanitize && !inside_list {
         if let Ok(doc) = dom.node_document(host) {
