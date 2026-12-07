@@ -1801,12 +1801,35 @@ pub fn resume_after_fork() -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    insecure: bool,
+    partition: Option<String>,
+    cross_site_ancestor: bool,
+    credentialed: bool,
+}
+
+impl PoolKey {
+    fn from_request(req: &Request, insecure: bool) -> Option<Self> {
+        let partition = req.pool_partition.clone().or_else(|| req.top_level_site.clone())?;
+        let credentialed = !matches!(req.credentials, Credentials::Omit);
+        Some(PoolKey {
+            insecure,
+            partition: Some(partition),
+            cross_site_ancestor: req.cross_site_ancestor,
+            credentialed,
+        })
+    }
+}
+
 struct Io {
     shared: Arc<Shared>,
     cookies: Arc<Mutex<CookieJar>>,
     client: HttpClient,
     /// Built at the first request made while certificate errors are ignored.
     insecure: std::cell::OnceCell<HttpClient>,
+    /// Partitioned connection pools keyed by Fetch network partition key + credentials mode.
+    partitions: std::cell::RefCell<HashMap<PoolKey, (HttpClient, Arc<H2Sessions>)>>,
     /// The HTTP/2 connections of `client` and of `insecure`.
     sessions: Arc<H2Sessions>,
     insecure_sessions: Arc<H2Sessions>,
@@ -1852,6 +1875,7 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
             cookies,
             client,
             insecure: std::cell::OnceCell::new(),
+            partitions: std::cell::RefCell::new(HashMap::new()),
             sessions,
             insecure_sessions: Arc::new(H2Sessions::default()),
             preflight: Mutex::new(PreflightCache::default()),
@@ -2735,7 +2759,7 @@ impl Io {
         spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
-        self.send_with_hints(method, url, headers, spelled, body, None).await
+        self.send_with_hints(method, url, headers, spelled, body, None, None).await
     }
 
     async fn send_with_hints(
@@ -2748,6 +2772,7 @@ impl Io {
         spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
         mut on_early_hints: Option<&mut (dyn FnMut(HeaderMap) + '_)>,
+        pool_key: Option<&PoolKey>,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
         // On a tunnel the proxy sees this header at CONNECT, and it must not
         // reach the target. An absolute-form request carries it itself.
@@ -2784,7 +2809,7 @@ impl Io {
             }
             b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))
         };
-        let (client, _) = self.pooled();
+        let (client, _) = self.pooled_for(pool_key);
         // A server may close an idle keep-alive connection while the client writes its next request to it, and
         // the request is then reset, or the connection ends before any byte of an answer. Chrome sends such a
         // request again on a new connection, once (HttpNetworkTransaction::ShouldResendRequest: the connection
@@ -2853,7 +2878,7 @@ impl Io {
             };
             http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions)
         });
-        let retry_client = fresh_421.as_ref().unwrap_or(client);
+        let retry_client = fresh_421.as_ref().unwrap_or(&client);
         let mut retry = build(again.0, again.1)?;
         let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
         hyper::ext::on_informational(&mut retry, move |resp| {
@@ -2907,6 +2932,25 @@ impl Io {
         } else {
             (&self.client, &self.sessions)
         }
+    }
+
+    fn pooled_for(&self, key: Option<&PoolKey>) -> (HttpClient, Arc<H2Sessions>) {
+        let Some(key) = key else {
+            let (c, s) = self.pooled();
+            return (c.clone(), s.clone());
+        };
+        let mut partitions = self.partitions.borrow_mut();
+        if let Some(existing) = partitions.get(key) {
+            return existing.clone();
+        }
+        if partitions.len() >= 64 {
+            partitions.clear();
+        }
+        let sessions = Arc::new(H2Sessions::default());
+        let tls = if key.insecure { self.shared.tls.insecure() } else { self.shared.tls.verified() };
+        let client = http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions.clone());
+        partitions.insert(key.clone(), (client.clone(), sessions.clone()));
+        (client, sessions)
     }
 
     async fn run(
@@ -3205,7 +3249,8 @@ impl Io {
                         }
                     }
                     let _permit = self.origin_semaphore(&url).acquire_owned().await;
-                    let resp = self.send(Method::OPTIONS, &url, ph, &[], None).await?;
+                    let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+                    let resp = self.send_with_hints(Method::OPTIONS, &url, ph, &[], None, None, pool_key.as_ref()).await?;
                     let status = resp.status().as_u16();
                     let rh = resp.headers().clone();
                     // Only the head counts: a preflight body is not waited for (one that never
@@ -3228,7 +3273,6 @@ impl Io {
                 && partition.is_some()
                 && !req.cross_site_prefetch
                 && body.is_none()
-                && !headers.contains_key(header::RANGE)
                 && pause_response.is_none()
                 // pyro: a credentialless context's responses (made with its own, empty cookie jar and
                 // authentication) neither come from nor go into the caches the normal partition shares.
@@ -3244,6 +3288,7 @@ impl Io {
             let credentialed = !req.cross_site_prefetch
                 && (includes_credentials(req.hop_credentials(basic_tainting), basic_tainting) || headers.contains_key(header::AUTHORIZATION));
             let mut revalidating = None;
+            let mut completing_partial: Option<(crate::cache::Cached, u64)> = None;
             // A stored redirect: followed below as a network one would be.
             let mut cached_redirect = None;
             if cacheable {
@@ -3342,6 +3387,12 @@ impl Io {
                             headers.insert(name, value);
                         }
                         revalidating = Some(cached);
+                    }
+                    crate::cache::Lookup::CompletePartial { cached, from } if !unconditional => {
+                        if let Ok(v) = HeaderValue::from_str(&format!("bytes={from}-")) {
+                            headers.insert(header::RANGE, v);
+                            completing_partial = Some((cached, from));
+                        }
                     }
                     _ => {}
                 }
@@ -3478,10 +3529,11 @@ impl Io {
                 let mut deliver_hints = |hdrs: HeaderMap| {
                     deliver(sink, ResponseEvent::EarlyHints { url: url.clone(), headers: hdrs });
                 };
+                let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints)).await
+                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints), pool_key.as_ref()).await
                 } else {
-                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints)).await
+                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints), pool_key.as_ref()).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {
@@ -4192,6 +4244,57 @@ impl Io {
                             false,
                         );
                         return Err(NetError::Other("net::ERR_INVALID_SIGNED_EXCHANGE".into()));
+                    }
+                }
+            }
+            if status == StatusCode::PARTIAL_CONTENT {
+                if let Some((prefix, from)) = completing_partial.take() {
+                    if crate::cache::parse_content_range(&resp_headers).is_some_and(|p| p.start == from) {
+                        let tail = read_whole_body(resp, encoding.as_deref(), offered.as_ref(), max_body).await?;
+                        drop(permit);
+                        let mut full = Vec::with_capacity(prefix.body.len() + tail.len());
+                        full.extend_from_slice(&prefix.body);
+                        full.extend_from_slice(&tail);
+                        let full_body = Bytes::from(full);
+                        let mut merged_headers = prefix.headers.clone();
+                        for (k, v) in &resp_headers {
+                            if !matches!(k, &header::CONTENT_RANGE | &header::CONTENT_LENGTH) {
+                                merged_headers.insert(k.clone(), v.clone());
+                            }
+                        }
+                        merged_headers.remove(header::CONTENT_RANGE);
+                        if let Ok(cl) = HeaderValue::from_str(&full_body.len().to_string()) {
+                            merged_headers.insert(header::CONTENT_LENGTH, cl);
+                        }
+                        if let Some(sent_hdrs) = sent.as_ref() {
+                            let mut cache = self.shared.cache.lock().unwrap();
+                            if cache.storable(StatusCode::OK, &merged_headers, sent_hdrs, cache_mode) {
+                                cache.insert(
+                                    partition.as_deref(),
+                                    &url,
+                                    sent_hdrs,
+                                    credentialed,
+                                    StatusCode::OK,
+                                    &merged_headers,
+                                    full_body.clone(),
+                                    request_time,
+                                    response_time,
+                                    protocol,
+                                    prefix.encoded_len + tail.len() as u64,
+                                );
+                            }
+                        }
+                        let combined = crate::cache::Cached {
+                            id: prefix.id,
+                            status: StatusCode::OK,
+                            headers: merged_headers,
+                            body: full_body,
+                            protocol,
+                            encoded_len: prefix.encoded_len + tail.len() as u64,
+                        };
+                        crate::timing::note_timing_allow(&url, &combined.headers, timing_origin.as_deref());
+                        let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
+                        return self.serve_cached(id, &req, sink, &url, combined, hop, false, tail.len() as u64);
                     }
                 }
             }

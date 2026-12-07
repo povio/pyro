@@ -112,6 +112,8 @@ thread_local! {
     static WORKER_SW_REALM: RefCell<Option<(pyro_js::WeakRealm, Weak<PageDom>)>> = const { RefCell::new(None) };
     /// True once a worker's initial synchronous script evaluation finishes (`startMessages()`).
     static WORKER_SW_STARTED: Cell<bool> = const { Cell::new(false) };
+    /// Browser-thread ContextServices registry by pointer key for nested worker lookups.
+    static CONTEXT_MAP: RefCell<FxHashMap<usize, Weak<crate::navigator_extras::ContextServices>>> = RefCell::default();
 }
 
 struct PendingClientMessage {
@@ -467,12 +469,22 @@ pub(crate) struct ControlLink {
     client_id: String,
     /// The creator client's id: `clientId` of the worker's own main script fetch.
     creator_client_id: String,
+    /// Browser-thread key of the owning `ContextServices` (for nested worker registration lookup).
+    context_key: usize,
+    partition: Option<String>,
+    site: SiteContext,
+    /// True for a worker created by another worker (`Worker` inside `DedicatedWorkerGlobalScope`):
+    /// its own main script (`Destination::Worker`) queries registrations on the browser thread even
+    /// when its creator was uncontrolled (`version == 0`).
+    nested: bool,
     /// Runs a task on the browser thread.
     poster: crate::page::RemotePoster,
     /// Runs a task on the worker thread (set once the worker loop starts).
     worker_poster: std::sync::Mutex<Option<crate::page::RemotePoster>>,
     /// Messages queued while the worker thread is still starting up.
     pending_messages: std::sync::Mutex<Vec<(String, String, WireMessage, crate::service_worker_scope::Queued)>>,
+    /// Nested workers created from this worker whose controller tracks its claims/updates.
+    children: std::sync::Mutex<Vec<std::sync::Weak<ControlLink>>>,
 }
 
 /// A dedicated or shared worker as a service worker client (browser thread): `Clients` lists it
@@ -494,10 +506,27 @@ pub(crate) struct WorkerClient {
     link: Arc<ControlLink>,
 }
 
+fn set_link_controller(link: &ControlLink, prev_id: u64, new_id: u64, json: Option<&str>) {
+    link.version.store(new_id, Ordering::Release);
+    *link.controller_json.lock().unwrap() = json.map(str::to_owned);
+    let mut children = link.children.lock().unwrap();
+    children.retain(|w| w.strong_count() > 0);
+    let live: Vec<Arc<ControlLink>> = children.iter().filter_map(std::sync::Weak::upgrade).collect();
+    drop(children);
+    for child in live {
+        let cur = child.version.load(Ordering::Acquire);
+        if cur == 0 || cur == prev_id {
+            set_link_controller(&child, prev_id, new_id, json);
+        }
+    }
+}
+
 impl WorkerClient {
     fn set_controller(&self, version: Option<Rc<Version>>) {
-        self.link.version.store(version.as_ref().map_or(0, |v| v.id), Ordering::Release);
-        *self.link.controller_json.lock().unwrap() = version.as_ref().map(|v| v.json());
+        let prev_id = self.link.version.load(Ordering::Acquire);
+        let new_id = version.as_ref().map_or(0, |v| v.id);
+        let json = version.as_ref().map(|v| v.json());
+        set_link_controller(&self.link, prev_id, new_id, json.as_deref());
         *self.controller.borrow_mut() = version;
     }
 
@@ -542,14 +571,25 @@ pub(crate) fn worker_client(
             .and_then(|r| r.active.borrow().clone())
     };
     let controller = controller.filter(|v| v.state.get() != State::Redundant);
+    let context_key = Rc::as_ptr(&context) as usize;
+    CONTEXT_MAP.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|_, w| w.strong_count() > 0);
+        m.insert(context_key, Rc::downgrade(&context));
+    });
     let link = Arc::new(ControlLink {
         version: AtomicU64::new(controller.as_ref().map_or(0, |v| v.id)),
         controller_json: std::sync::Mutex::new(controller.as_ref().map(|v| v.json())),
         client_id: random_id(),
         creator_client_id: creator.id.clone(),
+        context_key,
+        partition: creator.partition.clone(),
+        site: creator.site,
+        nested: false,
         poster,
         worker_poster: std::sync::Mutex::new(None),
         pending_messages: std::sync::Mutex::new(Vec::new()),
+        children: std::sync::Mutex::new(Vec::new()),
     });
     let client = Rc::new(WorkerClient {
         id: link.client_id.clone(),
@@ -569,10 +609,34 @@ pub(crate) fn worker_client(
     Some(client)
 }
 
-/// The link a worker created by a worker takes over from its creator (it shares its controller);
-/// `None` when the creating page is a document.
-pub(crate) fn inherited_control(page: &PageDom) -> Option<Arc<ControlLink>> {
-    page.context_services().service_workers.remote.borrow().clone()
+/// The link a worker created by a worker takes over from its creator: inherits its controller for
+/// `blob:` scripts, or looks up registrations on the browser thread when its own script is fetched.
+pub(crate) fn nested_worker_control(page: &PageDom, url: &pyro_net::Url) -> Option<Arc<ControlLink>> {
+    if !matches!(url.scheme(), "http" | "https" | "blob") {
+        return None;
+    }
+    let parent = page.context_services().service_workers.remote.borrow().clone()?;
+    if url.scheme() == "blob" {
+        return Some(parent);
+    }
+    let child = Arc::new(ControlLink {
+        version: AtomicU64::new(0),
+        controller_json: std::sync::Mutex::new(None),
+        client_id: random_id(),
+        creator_client_id: parent.client_id.clone(),
+        context_key: parent.context_key,
+        partition: parent.partition.clone(),
+        site: parent.site,
+        nested: true,
+        poster: parent.poster.clone(),
+        worker_poster: std::sync::Mutex::new(None),
+        pending_messages: std::sync::Mutex::new(Vec::new()),
+        children: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut children = parent.children.lock().unwrap();
+    children.retain(|w| w.strong_count() > 0);
+    children.push(Arc::downgrade(&child));
+    Some(child)
 }
 
 /// Gives a worker's own context its link (the worker's thread, before its script runs).
@@ -1179,13 +1243,19 @@ pub(crate) fn route(page: &PageDom, net: &NetClient, id: RequestId, request: Req
         let version = link.version.load(Ordering::Acquire);
         let same_origin_blocked = request.mode == RequestMode::SameOrigin
             && request.origin.as_deref() != Some(request.url.origin().ascii_serialization().as_str());
-        if version != 0
+        let is_worker_script = matches!(request.destination, Destination::Worker | Destination::SharedWorker);
+        if (version != 0 || (link.nested && is_worker_script))
             && !same_origin_blocked
             && !request.skip_interception
             && matches!(request.url.scheme(), "http" | "https")
             && !is_embedded_content(&request)
         {
-            let is_worker_script = matches!(request.destination, Destination::Worker | Destination::SharedWorker);
+            if is_worker_script && link.nested {
+                let net = net.clone();
+                let link_for_route = link.clone();
+                (link.poster)(Box::new(move || remote_route_nested_worker_script(link_for_route, net, id, request, sink)));
+                return;
+            }
             let (client_id, resulting_client_id) = if is_worker_script {
                 (link.creator_client_id.clone(), link.client_id.clone())
             } else {
@@ -1204,8 +1274,8 @@ pub(crate) fn route(page: &PageDom, net: &NetClient, id: RequestId, request: Req
     }
 }
 
-/// A synchronous XHR's request: only a controlled worker's goes through its service worker (the
-/// browser thread answers it; a document's own thread is the one blocked, and cannot).
+/// A synchronous XHR's request: goes through the worker's `ControlLink` or the document's active
+/// service worker (which runs on its own worker thread and answers `sink` directly).
 pub(crate) fn route_blocking(page: &PageDom, net: &NetClient, id: RequestId, request: Request, sink: ResponseSink) {
     let link = page.context_services().service_workers.remote.borrow().clone();
     match link {
@@ -1213,7 +1283,40 @@ pub(crate) fn route_blocking(page: &PageDom, net: &NetClient, id: RequestId, req
             let (version, client_id, net) = (link.version.load(Ordering::Acquire), link.client_id.clone(), net.clone());
             (link.poster)(Box::new(move || remote_route(version, client_id, String::new(), net, id, request, sink)));
         }
-        _ => net.fetch_with_id(id, request, sink),
+        _ => match subresource_route_inner(page, &request, true) {
+            Some(route) => route.dispatch(net, id, request, sink),
+            None => net.fetch_with_id(id, request, sink),
+        },
+    }
+}
+
+fn remote_route_nested_worker_script(
+    link: Arc<ControlLink>,
+    net: NetClient,
+    id: RequestId,
+    request: Request,
+    sink: ResponseSink,
+) {
+    let matched = CONTEXT_MAP
+        .with(|m| m.borrow().get(&link.context_key).and_then(Weak::upgrade))
+        .and_then(|ctx| {
+            ctx.service_workers
+                .matching(request.url.as_str(), link.partition.as_deref(), link.site)
+                .and_then(|r| r.active.borrow().clone())
+                .filter(|v| v.state.get() != State::Redundant)
+        });
+    if let Some(version) = matched {
+        link.version.store(version.id, Ordering::Release);
+        *link.controller_json.lock().unwrap() = Some(version.json());
+        LoadRoute {
+            version,
+            client_id: link.creator_client_id.clone(),
+            resulting_client_id: link.client_id.clone(),
+            preload: None,
+        }
+        .dispatch(&net, id, request, sink);
+    } else {
+        net.fetch_with_id(id, request, sink);
     }
 }
 
@@ -1464,8 +1567,12 @@ impl PageDom {
 /// images, ...): its controller's route, if any. One flag test for a
 /// document that no worker controls.
 pub fn subresource_route(document: &PageDom, request: &Request) -> Option<LoadRoute> {
+    subresource_route_inner(document, request, false)
+}
+
+fn subresource_route_inner(document: &PageDom, request: &Request, allow_skip_interception: bool) -> Option<LoadRoute> {
     if !document.sw_controlled.get()
-        || request.skip_interception
+        || (!allow_skip_interception && request.skip_interception)
         || is_embedded_content(request)
         || document.bypass_service_worker()
         || !matches!(request.url.scheme(), "http" | "https")
@@ -1621,6 +1728,11 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
     }
 }
 
+pub fn next_focus_seq() -> u64 {
+    static NEXT_FOCUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_FOCUS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn reply_error(name: &str, message: &str) -> Result<String, (String, String)> {
     Err((name.to_owned(), message.to_owned()))
 }
@@ -1628,8 +1740,9 @@ fn reply_error(name: &str, message: &str) -> Result<String, (String, String)> {
 fn client_json(client: &ClientInner) -> String {
     let page = client.page.upgrade();
     let hidden = page.as_ref().is_some_and(|p| p.is_hidden());
-    // The document is the selected keyboard frame (`frame.focus()` selects it), in a visible window.
-    let focused = !hidden && page.as_ref().is_some_and(|p| p.hooks().is_none_or(|h| h.is_focused()));
+    // `WindowClient.focused` reflects whether the browsing context has focus (the document or a
+    // descendant frame is focused in a visible, focused top-level window).
+    let focused = !hidden && page.as_ref().is_some_and(|p| p.hooks().is_none_or(|h| h.window_has_focus()));
     let ancestors = page
         .as_ref()
         .and_then(|p| p.hooks())
@@ -1728,14 +1841,21 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
         QueryKind::MatchAll { include_uncontrolled, kind } => {
             let mut out = String::from("[");
             if matches!(kind.as_str(), "window" | "all") {
-                for client in registry.live_clients() {
-                    if !registration.shares_storage(&client) {
-                        continue;
-                    }
-                    let controlled = client.controller.borrow().as_ref().is_some_and(|c| Rc::ptr_eq(c, version));
-                    if !include_uncontrolled && !controlled {
-                        continue;
-                    }
+                let mut windows: Vec<Rc<ClientInner>> = registry
+                    .live_clients()
+                    .into_iter()
+                    .filter(|client| {
+                        registration.shares_storage(client)
+                            && (include_uncontrolled
+                                || client.controller.borrow().as_ref().is_some_and(|c| Rc::ptr_eq(c, version)))
+                    })
+                    .collect();
+                windows.sort_by_key(|client| {
+                    let (focus_seq, created_id) =
+                        client.page.upgrade().map_or((0, u64::MAX), |p| (p.sw_focus_seq(), p.id()));
+                    (focus_seq == 0, std::cmp::Reverse(focus_seq), created_id)
+                });
+                for client in windows {
                     if out.len() > 1 {
                         out.push(',');
                     }

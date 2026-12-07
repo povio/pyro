@@ -2617,9 +2617,6 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::url_search_params::ParamsIterator>();
     engine.register::<crate::response::Response>();
     engine.register::<crate::response::BodySource>();
-    engine.register::<crate::xhr::XMLHttpRequestEventTarget>();
-    engine.register::<crate::xhr::WorkerXMLHttpRequest>();
-    engine.register::<crate::xhr::XMLHttpRequestUpload>();
     engine.register::<crate::indexeddb::IdbFactory>();
     crate::storage_buckets::register(engine);
     crate::opfs::register(engine);
@@ -2636,6 +2633,9 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     if service {
         return engine.register::<ServiceWorkerGlobalScope>();
     }
+    engine.register::<crate::xhr::XMLHttpRequestEventTarget>();
+    engine.register::<crate::xhr::WorkerXMLHttpRequest>();
+    engine.register::<crate::xhr::XMLHttpRequestUpload>();
     engine.register::<crate::file_reader::FileReaderSync>();
     if shared_worker {
         return engine.register::<SharedWorkerGlobalScope>();
@@ -2709,7 +2709,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     crate::url_search_params::install(s, helpers.get_atom("urlSearchParams")?)?;
     crate::form_data::install(s, helpers.get_atom("formData")?)?;
     crate::fetch::install_wasm_streaming(s, helpers.get_atom("wasmStreaming")?)?;
-    crate::xhr::install(s, page)?;
+    if s.global_data::<ServiceWorkerGlobalScope>().is_none() {
+        crate::xhr::install(s, page)?;
+    }
     crate::structured_clone::install(s, page, helpers.get_atom("structuredClone")?)?;
     // What the lazy globals (streams, CryptoKey) replace themselves with.
     if let Some(define) =

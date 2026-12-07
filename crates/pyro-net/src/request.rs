@@ -314,6 +314,10 @@ pub struct Request {
     /// Trusted outermost document's schemeful site, used for CHIPS on
     /// subresource/iframe requests. Unknown contexts cannot select a partition.
     pub top_level_site: Option<String>,
+    /// Network partition key for socket connection pooling: `top_level_site` when non-opaque,
+    /// or an `"opaque:<id>"` key per opaque top-level document so sandboxed / opaque popups
+    /// never share sockets without polluting CHIPS `top_level_site`.
+    pub pool_partition: Option<String>,
     /// The initiator is nested below a cross-site ancestor, independently
     /// of its own origin's equality with the outermost site's key.
     pub cross_site_ancestor: bool,
@@ -543,6 +547,7 @@ impl Request {
             redirect: RedirectMode::Follow,
             origin: None,
             top_level_site: None,
+            pool_partition: None,
             cross_site_ancestor: false,
             timing_origin: None,
             referrer: None,

@@ -734,7 +734,7 @@ impl JsClass for Worker {
             // script URL matches (a `blob:` one by its creator's controller) and a controlled
             // one's requests go through its controller; a worker's worker shares its creator's link.
             let (sw_client, control) = if nested {
-                (None, crate::service_worker::inherited_control(&page))
+                (None, crate::service_worker::nested_worker_control(&page, &url))
             } else {
                 let alive = shared.clone();
                 let client = crate::service_worker::worker_client(

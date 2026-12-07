@@ -361,6 +361,7 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
     if !was_hidden && listens {
         crate::input::fire_simple(page, doc, "visibilitychange", true, false);
     }
+    crate::fetch_later::flush(page);
 }
 
 /// HTML "reactivate" when restoring a document from BFCache: transitions visibility to `"visible"`

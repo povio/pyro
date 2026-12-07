@@ -775,7 +775,7 @@ pub(crate) fn read_for_wasm<'s>(s: &Scope<'s>, response: Value<'_>, method: Valu
 /// A response read back from a cache (`cache_storage`): its stored type
 /// ("default" for a script's, "error", or a network one's), URL, status,
 /// status text, headers (as script saw them) and body, in a new object.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn stored<'s>(
     s: &Scope<'s>,
     corp: Option<&str>,
