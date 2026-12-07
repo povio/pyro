@@ -1279,8 +1279,33 @@ impl FrameHost {
         }
     }
     pub fn connected(self: &Rc<Self>, parent: FrameKey, loader: &LoaderId, node: NodeId) -> Result<(), JsError> {
-        if !self.matches(parent, loader) || self.owner(node).is_some() {
+        if !self.matches(parent, loader) {
             return Ok(());
+        }
+        // When an iframe is adopted into another document (e.g. parentNode.appendChild(grandchild)),
+        // the destination document's mutation flush can run Connected before the source document's
+        // flush runs Disconnected. Detach the old frame first so the new frame is created cleanly.
+        if let Some(old_key) = self.owner(node) {
+            if self.parent_key(old_key) == parent {
+                return Ok(());
+            }
+            let documents = self.subtree_documents(old_key);
+            let unload = documents.first().is_some_and(|d| pyro_webapi::permissions_policy::feature_allowed(d, "unload"));
+            for (i, document) in documents.iter().enumerate() {
+                pyro_webapi::lifecycle::removed(document, i == 0 && unload);
+            }
+            if !self.matches(parent, loader) {
+                return Ok(());
+            }
+            if self.owner(node) == Some(old_key) {
+                self.abort_navigations_of_subtree(old_key);
+                if self.owner(node) == Some(old_key) {
+                    self.detach(old_key);
+                }
+            }
+            if self.owner(node).is_some() {
+                return Ok(());
+            }
         }
         let ancestor = self.frame(parent).ok_or(JsError::ContextDestroyed)?;
         let (name, mut sandbox) = {
@@ -2467,7 +2492,7 @@ impl FrameHost {
         {
             return Ok(s.null());
         }
-        self.window_value(s, key, if top { self.page.into() } else { self.parent_key(key) })
+        self.window_value_for_incumbent(s, key, if top { self.page.into() } else { self.parent_key(key) })
     }
     /// Whether the container element of frame `key`, or of one of its ancestors, is no longer
     /// connected: the navigable is being removed (its `load` handler removed the iframe before the

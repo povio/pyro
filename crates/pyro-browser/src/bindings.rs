@@ -848,7 +848,7 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return;
         }
-        let Some(key) = host.owner(node) else { return };
+        let Some(key) = host.owner(node).filter(|k| host.parent_key(*k) == self.page) else { return };
         // Chrome: the removed frame's documents get `pagehide` and `visibilitychange` (the frame's,
         // then its descendants'), and the frame itself `unload` when its container's `allow` lets it,
         // synchronously after the removal and before the frame goes. HTML's "destroy a child
@@ -884,7 +884,7 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return;
         }
-        let Some(key) = host.owner(node) else { return };
+        let Some(key) = host.owner(node).filter(|k| host.parent_key(*k) == self.page) else { return };
         // The container's `name` names its child navigable when that is created only: a later
         // change leaves the child's `window.name` as it is (as in Chrome; WPT
         // nested-browsing-contexts/name-attribute).
