@@ -1858,20 +1858,53 @@ impl Layout {
             }
             crate::text_metrics::text_width(&line[..at], size, weight)
         };
+        let wraps = textarea
+            && !matches!(self.computed_style_value(dom, el, "white-space").as_str(), "pre" | "nowrap");
+        let avail_w = if wraps { self.content_size(dom, el).map(|(w, _)| w).filter(|w| *w > 0.0) } else { None };
         let mut rects = Vec::new();
         let mut base = 0u32;
-        for (row, line) in value.split('\n').enumerate() {
-            let len: u32 = line.chars().map(|c| c.len_utf16() as u32).sum();
-            let (lo, hi) = (start.max(base), end.min(base + len));
-            let covers = if start == end { base <= start && start <= base + len } else { lo < hi };
-            if covers {
-                let (x0, x1) = (width_to(line, lo - base), width_to(line, hi.max(lo) - base));
-                rects.push(Rect { x: rect.x + ox + x0, y: rect.y + oy + row as f64 * line_height, width: x1 - x0, height: line_height });
-                if start == end || !textarea {
+        let mut row = 0usize;
+        for line in value.split('\n') {
+            let mut rest = line;
+            loop {
+                let seg = if let Some(max_w) = avail_w.filter(|&w| crate::text_metrics::text_width(rest, size, weight) > w) {
+                    let mut last_space = None;
+                    let mut last_fit = None;
+                    for (i, c) in rest.char_indices() {
+                        let end_i = i + c.len_utf8();
+                        if crate::text_metrics::text_width(&rest[..end_i], size, weight) > max_w {
+                            break;
+                        }
+                        last_fit = Some(end_i);
+                        if c == ' ' {
+                            last_space = Some(end_i);
+                        }
+                    }
+                    let split = last_space.or(last_fit).unwrap_or_else(|| {
+                        rest.chars().next().map_or(0, |c| c.len_utf8())
+                    });
+                    &rest[..split]
+                } else {
+                    rest
+                };
+                let len: u32 = seg.chars().map(|c| c.len_utf16() as u32).sum();
+                let (lo, hi) = (start.max(base), end.min(base + len));
+                let covers = if start == end { base <= start && start <= base + len } else { lo < hi };
+                if covers {
+                    let (x0, x1) = (width_to(seg, lo - base), width_to(seg, hi.max(lo) - base));
+                    rects.push(Rect { x: rect.x + ox + x0, y: rect.y + oy + row as f64 * line_height, width: x1 - x0, height: line_height });
+                    if start == end || !textarea {
+                        return rects;
+                    }
+                }
+                base += len;
+                row += 1;
+                rest = &rest[seg.len()..];
+                if rest.is_empty() {
                     break;
                 }
             }
-            base += len + 1;
+            base += 1;
         }
         rects
     }
