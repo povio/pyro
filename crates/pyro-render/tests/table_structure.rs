@@ -260,3 +260,39 @@ fn a_table_is_as_wide_as_its_caption() {
     );
     assert_color(&img, 150, 5, GREEN, "the caption, 200px wide");
 }
+
+/// Direct non-cell children of `display:table` (block, inline-block, flex, nested table, or
+/// mixed alongside a cell) are wrapped in anonymous row + anonymous cell boxes and laid out.
+#[test]
+fn direct_non_cell_children_of_table_get_anonymous_cell_wrapper() {
+    // 1. Single direct block child of display:table.
+    let img = render(
+        "<div style='display:table'>\
+           <div style='width:100px;height:50px;background:green'></div>\
+         </div>",
+    );
+    assert_color(&img, 50, 25, GREEN, "direct block child of display:table");
+    assert_color(&img, 120, 25, WHITE, "outside direct block child");
+
+    // 2. Direct inline-block, flex, and nested table children of display:table.
+    let img = render(
+        "<div style='display:table'>\
+           <span style='display:inline-block;width:40px;height:40px;background:green'></span>\
+           <div style='display:flex'><div style='width:40px;height:40px;background:blue'></div></div>\
+           <div style='display:table'><div style='display:table-cell;width:40px;height:40px;background:orange'></div></div>\
+         </div>",
+    );
+    assert_color(&img, 20, 20, GREEN, "direct inline-block child");
+    assert_color(&img, 20, 60, BLUE, "direct flex child");
+    assert_color(&img, 20, 100, ORANGE, "direct nested table child");
+
+    // 3. Direct table-cell sibling + non-cell sibling (consecutive non-cells share one anonymous cell).
+    let img = render(
+        "<div style='display:table'>\
+           <div style='display:table-cell;width:40px;height:40px;background:green'></div>\
+           <div style='width:50px;height:40px;background:blue'></div>\
+         </div>",
+    );
+    assert_color(&img, 20, 20, GREEN, "explicit table-cell");
+    assert_color(&img, 65, 20, BLUE, "direct block sibling in anonymous cell beside it");
+}
