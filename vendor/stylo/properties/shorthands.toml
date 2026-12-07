@@ -359,6 +359,16 @@ sub_properties = ["contain-intrinsic-width", "contain-intrinsic-height"]
 spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
 kind = "two_properties"
 
+[min-size]
+sub_properties = ["min-width", "min-height"]
+spec = "https://drafts.csswg.org/css-sizing-4/#sizing-properties"
+kind = "two_properties"
+
+[max-size]
+sub_properties = ["max-width", "max-height"]
+spec = "https://drafts.csswg.org/css-sizing-4/#sizing-properties"
+kind = "two_properties"
+
 [flex-flow]
 sub_properties = ["flex-direction", "flex-wrap"]
 spec = "https://drafts.csswg.org/css-flexbox/#flex-flow-property"
@@ -538,6 +548,102 @@ sub_properties = [
     "corner-bottom-left-shape",
 ]
 spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-top-left]
+sub_properties = ["border-top-left-radius", "corner-top-left-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-top-right]
+sub_properties = ["border-top-right-radius", "corner-top-right-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-bottom-right]
+sub_properties = ["border-bottom-right-radius", "corner-bottom-right-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-bottom-left]
+sub_properties = ["border-bottom-left-radius", "corner-bottom-left-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-start-start]
+sub_properties = ["border-start-start-radius", "corner-start-start-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-start-end]
+sub_properties = ["border-start-end-radius", "corner-start-end-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-end-start]
+sub_properties = ["border-end-start-radius", "corner-end-start-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-end-end]
+sub_properties = ["border-end-end-radius", "corner-end-end-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-top]
+sub_properties = ["border-top-left-radius", "border-top-right-radius", "corner-top-left-shape", "corner-top-right-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-right]
+sub_properties = ["border-top-right-radius", "border-bottom-right-radius", "corner-top-right-shape", "corner-bottom-right-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-bottom]
+sub_properties = ["border-bottom-left-radius", "border-bottom-right-radius", "corner-bottom-left-shape", "corner-bottom-right-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-left]
+sub_properties = ["border-top-left-radius", "border-bottom-left-radius", "corner-top-left-shape", "corner-bottom-left-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-block-start]
+sub_properties = ["border-start-start-radius", "border-start-end-radius", "corner-start-start-shape", "corner-start-end-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-block-end]
+sub_properties = ["border-end-start-radius", "border-end-end-radius", "corner-end-start-shape", "corner-end-end-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-inline-start]
+sub_properties = ["border-start-start-radius", "border-end-start-radius", "corner-start-start-shape", "corner-end-start-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
+[corner-inline-end]
+sub_properties = ["border-start-end-radius", "border-end-end-radius", "corner-start-end-shape", "corner-end-end-shape"]
+spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
 gecko_pref = "layout.css.corner-shape.enabled"
 servo_pref = "layout.css.corner-shape.enabled"
 
@@ -724,9 +830,18 @@ sub_properties = ["text-wrap-mode", "text-wrap-style"]
 spec = "https://www.w3.org/TR/css-text-4/#text-wrap"
 
 [white-space]
-sub_properties = ["text-wrap-mode", "white-space-collapse"]
+sub_properties = ["text-wrap-mode", "white-space-collapse", "white-space-trim"]
 spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
 derive_value_info = false
+
+[text-spacing]
+sub_properties = ["text-spacing-trim", "text-autospace"]
+spec = "https://drafts.csswg.org/css-text-4/#text-spacing-property"
+derive_value_info = false
+
+[block-step]
+sub_properties = ["block-step-size", "block-step-insert", "block-step-align", "block-step-round"]
+spec = "https://drafts.csswg.org/css-rhythm/#block-step"
 
 [-webkit-text-stroke]
 sub_properties = ["-webkit-text-stroke-width", "-webkit-text-stroke-color"]

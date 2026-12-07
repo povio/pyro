@@ -2948,34 +2948,110 @@ fn self_and_ancestors(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '
     std::iter::successors(Some(id), move |n| dom.parent_element(*n).ok().flatten())
 }
 
+/// Whether `id` has an explicit `aria-labelledby` content attribute or `ElementInternals.ariaLabelledByElements`.
+pub(super) fn has_aria_labelledby(dom: &Dom, id: NodeId) -> bool {
+    aria_attr(dom, id, "aria-labelledby").is_some()
+        || dom.aria_explicit_refs(id, "internals:aria-labelledby").is_some()
+}
+
 /// Playwright's `hasExplicitAccessibleName`: `<section>`/`<form>` are
 /// landmarks only with an aria name.
-fn has_explicit_name(dom: &Dom, id: NodeId) -> bool {
-    aria_attr(dom, id, "aria-label").is_some() || aria_attr(dom, id, "aria-labelledby").is_some()
+pub(super) fn has_explicit_name(dom: &Dom, id: NodeId) -> bool {
+    if aria_attr(dom, id, "aria-label").is_some_and(|l| !l.trim().is_empty()) {
+        return true;
+    }
+    if has_aria_labelledby(dom, id) || dom.aria_explicit_refs(id, "aria-labelledby").is_some() {
+        let doc = dom.root_node(id, true).unwrap_or(id);
+        if id_refs(dom, doc, id, "aria-labelledby").is_some_and(|refs| {
+            refs.iter().any(|r| {
+                !text_of(dom, *r).trim().is_empty()
+                    || aria_attr(dom, *r, "aria-label").is_some_and(|l| !l.trim().is_empty())
+            })
+        }) {
+            return true;
+        }
+    }
+    attr(dom, id, "title").is_some_and(|t| !t.trim().is_empty())
+}
+
+pub(super) fn has_minimum_group_attr(dom: &Dom, id: NodeId) -> bool {
+    attr(dom, id, "autofocus").is_some() || attr(dom, id, "draggable").is_some() || attr(dom, id, "popover").is_some()
+}
+
+fn element_aria_ref_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
+    let (Ok(target_root), Ok(mut root)) = (dom.root_node(target, false), dom.root_node(el, false)) else {
+        return false;
+    };
+    loop {
+        if root == target_root {
+            return true;
+        }
+        match dom.fragment_host(root) {
+            Ok(Some(host)) => match dom.root_node(host, false) {
+                Ok(r) => root = r,
+                Err(_) => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+fn explicit_id_refs(dom: &Dom, id: NodeId, name: &str, explicit: &[NodeId], element_scope: bool) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for &target in explicit {
+        if !dom.is_connected(target).unwrap_or(false) {
+            continue;
+        }
+        let valid = if element_scope {
+            element_aria_ref_valid(dom, id, target)
+        } else {
+            matches!((dom.root_node(id, true), dom.root_node(target, true)), (Ok(a), Ok(b)) if a == b)
+        };
+        if !valid {
+            continue;
+        }
+        let target = if name == "aria-owns" {
+            target
+        } else {
+            let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
+            target
+        };
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
 }
 
 /// The elements an IDREF list names, in order, each once (Playwright's
 /// `getIdRefs`), or `None` without the attribute.
 pub(super) fn id_refs(dom: &Dom, doc: NodeId, id: NodeId, name: &str) -> Option<Vec<NodeId>> {
     if let Some(explicit) = dom.aria_explicit_refs(id, name) {
-        let mut out = Vec::new();
-        for &target in explicit {
-            if !dom.is_connected(target).unwrap_or(false) {
-                continue;
-            }
-            let target = if name == "aria-owns" {
-                target
-            } else {
-                let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
-                target
-            };
-            if !out.contains(&target) {
-                out.push(target);
-            }
-        }
-        return Some(out);
+        return Some(explicit_id_refs(dom, id, name, explicit, true));
     }
-    let refs = attr(dom, id, name)?;
+    let refs = match attr(dom, id, name) {
+        Some(r) => r,
+        None => {
+            if let Some(suffix) = name.strip_prefix("aria-") {
+                let internals_key = match suffix {
+                    "actions" => Some("internals:aria-actions"),
+                    "controls" => Some("internals:aria-controls"),
+                    "describedby" => Some("internals:aria-describedby"),
+                    "details" => Some("internals:aria-details"),
+                    "errormessage" => Some("internals:aria-errormessage"),
+                    "flowto" => Some("internals:aria-flowto"),
+                    "labelledby" => Some("internals:aria-labelledby"),
+                    "owns" => Some("internals:aria-owns"),
+                    "activedescendant" => Some("internals:aria-activedescendant"),
+                    _ => None,
+                };
+                if let Some(explicit) = internals_key.and_then(|k| dom.aria_explicit_refs(id, k)) {
+                    return Some(explicit_id_refs(dom, id, name, explicit, false));
+                }
+            }
+            return None;
+        }
+    };
     let root = dom.root_node(id, false).unwrap_or(doc);
     let mut out = Vec::new();
     for token in refs.split_ascii_whitespace() {
@@ -3117,7 +3193,7 @@ fn has_global_aria(dom: &Dom, id: NodeId, role: &str) -> bool {
     ];
     ANY.iter().any(|a| aria_attr(dom, id, a).is_some())
         || (!LABEL_PROHIBITED.contains(&role)
-            && (aria_attr(dom, id, "aria-label").is_some() || aria_attr(dom, id, "aria-labelledby").is_some()))
+            && (aria_attr(dom, id, "aria-label").is_some() || has_aria_labelledby(dom, id)))
         || (role != "generic" && aria_attr(dom, id, "aria-roledescription").is_some())
 }
 
@@ -3213,14 +3289,24 @@ pub(super) fn role_of_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
             let implicit = implicit_role_str(dom, id);
             let conflict = implicit.unwrap_or("");
             if has_global_aria(dom, id, conflict) || pw_focusable(dom, id) {
-                implicit
+                implicit.or_else(|| (has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite")).then_some("group"))
+            } else if has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite") {
+                Some("group")
             } else {
                 Some(r)
             }
         }
+        Some("generic") => {
+            if has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite") {
+                Some("group")
+            } else {
+                Some("generic")
+            }
+        }
         Some(r) => Some(r),
-        // HTML-AAM: an element with the `popover` attribute and no other role is a `group`.
-        None => implicit_role_str(dom, id).or_else(|| attr(dom, id, "popover").map(|_| "group")),
+        // HTML-AAM minimum role: generic elements with autofocus/draggable/popover map to `group`.
+        None => implicit_role_str(dom, id)
+            .or_else(|| (has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite")).then_some("group")),
     }
 }
 
@@ -3285,10 +3371,27 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
         "html" => "document",
         "img" => {
             let el = dom.element(id).ok()?;
-            let global_aria = el.attrs.iter().any(|a| a.name.local.starts_with("aria-"));
-            if attr(dom, id, "alt") == Some("")
-                && attr(dom, id, "title").is_none()
-                && !global_aria
+            let has_nonempty_label = aria_attr(dom, id, "aria-label").is_some_and(|v| !v.trim().is_empty());
+            let doc = dom.root_node(id, true).unwrap_or(id);
+            let has_valid_labelledby = aria_attr(dom, id, "aria-labelledby").is_some()
+                && id_refs(dom, doc, id, "aria-labelledby").is_some_and(|refs| {
+                    refs.iter().any(|r| {
+                        !text_of(dom, *r).trim().is_empty()
+                            || aria_attr(dom, *r, "aria-label").is_some_and(|l| !l.trim().is_empty())
+                    })
+                });
+            let other_global_aria = el.attrs.iter().any(|a| {
+                let n = &*a.name.local;
+                n.starts_with("aria-") && n != "aria-label" && n != "aria-labelledby"
+            });
+            let has_aria_name_or_state = has_nonempty_label || has_valid_labelledby || other_global_aria;
+            let blank_alt = attr(dom, id, "alt").is_some_and(|a| a.trim().is_empty());
+            let missing_alt_and_media = attr(dom, id, "alt").is_none()
+                && attr(dom, id, "src").is_none_or(|s| s.trim().is_empty())
+                && attr(dom, id, "srcset").is_none_or(|s| s.trim().is_empty())
+                && attr(dom, id, "title").is_none_or(|t| t.trim().is_empty());
+            if (blank_alt || missing_alt_and_media)
+                && !has_aria_name_or_state
                 && attr(dom, id, "tabindex").is_none()
             {
                 "presentation"
@@ -3331,7 +3434,7 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
                 // Playwright: "All browsers report it as a button" (named "Choose File").
                 "button"
             } else if raw.eq_ignore_ascii_case("checkbox") {
-                "checkbox"
+                if attr(dom, id, "switch").is_some() { "switch" } else { "checkbox" }
             } else if raw.eq_ignore_ascii_case("radio") {
                 "radio"
             } else if raw.eq_ignore_ascii_case("range") {
@@ -3343,7 +3446,24 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
             }
         }
         "ins" => "insertion",
-        "li" => "listitem",
+        "li" => {
+            let in_list = self_and_ancestors(dom, id).skip(1).any(|a| {
+                matches!(local(dom, a), Some("ul" | "ol" | "menu"))
+                    || aria_attr(dom, a, "role").is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "list"))
+            });
+            let owned_by_list = if !in_list && attr(dom, id, "id").is_some() {
+                let root = dom.root_node(id, true).unwrap_or(id);
+                elements(dom, root).any(|el| {
+                    aria_attr(dom, el, "aria-owns").is_some()
+                        && (matches!(local(dom, el), Some("ul" | "ol" | "menu"))
+                            || aria_attr(dom, el, "role").is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "list")))
+                        && id_refs(dom, root, el, "aria-owns").is_some_and(|refs| refs.contains(&id))
+                })
+            } else {
+                false
+            };
+            if in_list || owned_by_list { "listitem" } else { return None }
+        }
         "main" => "main",
         "mark" => "mark",
         "math" => "math",
@@ -3498,15 +3618,30 @@ pub(super) fn hidden_for_aria(dom: &Dom, layout: &Layout, id: NodeId, ancestors:
         if local(dom, id) == Some("optgroup") && closed_select(dom, id) {
             return true;
         }
-        if ancestors {
+        let area_in_map = (local(dom, id) == Some("area"))
+            .then(|| self_and_ancestors(dom, id).skip(1).find(|a| local(dom, *a) == Some("map")))
+            .flatten();
+        if let Some(map) = area_in_map {
+            if attr(dom, id, "hidden").is_some()
+                || (ancestors && !layout.is_visible(dom, map))
+                || style.has_visibility_hidden_inherited(dom, id)
+            {
+                return true;
+            }
+        } else if ancestors {
             if !layout.is_visible(dom, id) {
                 return true;
             }
-        } else if style.has_display_none(dom, id) {
-            return true;
-        }
-        if style.has_visibility_hidden_inherited(dom, id) {
-            return true;
+            if style.has_visibility_hidden_inherited(dom, id) {
+                return true;
+            }
+        } else {
+            if style.has_display_none(dom, id) {
+                return true;
+            }
+            if style.has_visibility_hidden_inherited(dom, id) {
+                return true;
+            }
         }
     }
     // No `inert` rule: Playwright's isElementHiddenForAria has none, and
@@ -3792,9 +3927,10 @@ impl Names<'_> {
                 return name;
             }
         }
-        // 2F, 2H: content.
+        // 2F, 2H: content (Chromium does not name <tr>/<td>/<th> from cell text on the node itself).
         let summary = tag == "summary" && !matches!(role, "presentation" | "none");
-        if allows_name_from_content(role, opts.target == Target::Descendant) || summary || opts.embedded() {
+        let skip_table_cell_content = self.chrome && opts.target == Target::Own && matches!(tag, "tr" | "td" | "th");
+        if !skip_table_cell_content && (allows_name_from_content(role, opts.target == Target::Descendant) || summary || opts.embedded()) {
             self.visited.borrow_mut().insert(id);
             // The targets of the host's `aria-actions` are its actions, not part of its name.
             if self.chrome {
@@ -3835,10 +3971,11 @@ impl Names<'_> {
         let from_labels = || {
             let parts: Vec<String> = labels(dom, self.doc, id)
                 .into_iter()
+                .filter(|l| !self.chrome || !hidden_for_aria(dom, self.layout, *l, true))
                 .map(|l| {
                     let o = NameOpts {
                         label: Some(l),
-                        allow_hidden: hidden_for_aria(dom, self.layout, l, true),
+                        allow_hidden: !self.chrome && hidden_for_aria(dom, self.layout, l, true),
                         ..NameOpts::default()
                     };
                     self.alternative(l, o)
@@ -3848,8 +3985,12 @@ impl Names<'_> {
             (!parts.is_empty()).then(|| parts.join(" "))
         };
         let child_named = |child: &str| {
-            let c = dom.children(id).into_iter().flatten().find(|c| local(dom, *c) == Some(child))?;
-            let o = NameOpts { native: true, allow_hidden: hidden_for_aria(dom, self.layout, c, true), ..child_opts };
+            let c = dom
+                .children(id)
+                .into_iter()
+                .flatten()
+                .find(|c| local(dom, *c) == Some(child) && (!self.chrome || !hidden_for_aria(dom, self.layout, *c, true)))?;
+            let o = NameOpts { native: true, allow_hidden: !self.chrome && hidden_for_aria(dom, self.layout, c, true), ..child_opts };
             let name = self.alternative(c, o);
             (!self.blank(&name)).then_some(name)
         };
@@ -3877,7 +4018,10 @@ impl Names<'_> {
                             }
                         }
                         return Some(
-                            attr_text("alt").or_else(|| attr_text("title")).unwrap_or_else(|| "Submit".into()),
+                            attr_text("alt")
+                                .or_else(|| (self.chrome && attr(dom, id, "alt") == Some("")).then(String::new))
+                                .or_else(|| attr_text("title"))
+                                .unwrap_or_else(|| "Submit".into()),
                         );
                     }
                     // Playwright's file input: its labels, else the button's text.
@@ -3887,7 +4031,11 @@ impl Names<'_> {
                                 return Some(name);
                             }
                         }
-                        return Some("Choose File".into());
+                        return Some(if self.chrome {
+                            attr_text("title").unwrap_or_default()
+                        } else {
+                            "Choose File".into()
+                        });
                     }
                     _ => {}
                 }
@@ -3923,12 +4071,61 @@ impl Names<'_> {
                 Some(child_named("legend").or_else(|| attr_text("title")).unwrap_or_default())
             }
             "figure" if !has_labelledby => {
-                Some(child_named("figcaption").or_else(|| attr_text("title")).unwrap_or_default())
+                let caption = if self.chrome { None } else { child_named("figcaption") };
+                Some(caption.or_else(|| attr_text("title")).unwrap_or_default())
             }
             // `alt=""` is an explicit empty name that a `title` does not replace (Chromium).
-            "img" => attr_text("alt").or_else(|| (self.chrome && attr(dom, id, "alt") == Some("")).then(String::new)),
+            "img" => {
+                if let Some(alt) = attr_text("alt") {
+                    return Some(alt);
+                }
+                if self.chrome && attr(dom, id, "alt") == Some("") {
+                    return Some(String::new());
+                }
+                if let Some(t) = attr_text("title") {
+                    return Some(t);
+                }
+                if self.chrome && attr(dom, id, "alt").is_none() {
+                    if let Ok(Some(fig)) = dom.parent_element(id) {
+                        if local(dom, fig) == Some("figure") {
+                            let mut figcaption = None;
+                            let mut sole_img = true;
+                            for c in dom.children(fig).into_iter().flatten() {
+                                if c == id {
+                                    continue;
+                                }
+                                if local(dom, c) == Some("figcaption") && figcaption.is_none() {
+                                    figcaption = Some(c);
+                                } else if matches!(dom.node(c).map(|n| &n.kind), Ok(NodeKind::Text(t) | NodeKind::CData(t)) if t.trim().is_empty())
+                                    || matches!(dom.node(c).map(|n| &n.kind), Ok(NodeKind::Comment(_)))
+                                {
+                                    continue;
+                                } else {
+                                    sole_img = false;
+                                    break;
+                                }
+                            }
+                            if sole_img {
+                                if let Some(fc) = figcaption {
+                                    let o = NameOpts { native: true, ..child_opts };
+                                    let name = self.alternative(fc, o);
+                                    if !self.blank(&name) {
+                                        return Some(name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
             "table" => child_named("caption").or_else(|| attr_text("summary")),
-            "area" => Some(attr_text("alt").or_else(|| attr_text("title")).unwrap_or_default()),
+            "area" => Some(
+                attr_text("alt")
+                    .or_else(|| (self.chrome && attr(dom, id, "alt") == Some("")).then(String::new))
+                    .or_else(|| attr_text("title"))
+                    .unwrap_or_default(),
+            ),
             _ => {
                 let svg = dom.element(id).ok().is_some_and(|e| e.namespace() == "http://www.w3.org/2000/svg");
                 if svg {
@@ -4081,29 +4278,10 @@ pub(super) fn ax_name_in(
 }
 
 fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
-    let chrome_names = chrome && matches!(role, Some("definition" | "term"));
-    !chrome_names
-        && matches!(
-            role,
-            Some(
-                "caption"
-                    | "code"
-                    | "definition"
-                    | "deletion"
-                    | "emphasis"
-                    | "generic"
-                    | "insertion"
-                    | "mark"
-                    | "paragraph"
-                    | "presentation"
-                    | "strong"
-                    | "subscript"
-                    | "suggestion"
-                    | "superscript"
-                    | "term"
-                    | "time"
-            )
-        )
+    if chrome {
+        return matches!(role, Some("presentation"));
+    }
+    matches!(role, Some("caption" | "code" | "definition" | "deletion" | "emphasis" | "generic" | "insertion" | "mark" | "paragraph" | "presentation" | "strong" | "subscript" | "suggestion" | "superscript" | "term" | "time"))
 }
 
 impl Names<'_> {
@@ -4122,7 +4300,7 @@ impl Names<'_> {
             let tag = local(dom, id).unwrap_or("");
             if allows_name_from_content(role_s, false)
                 && !matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg" | "button")
-                && aria_attr(dom, id, "aria-labelledby").is_none()
+                && !has_aria_labelledby(dom, id)
                 && aria_attr(dom, id, "aria-label").is_none()
                 && dom.shadow_root(id).ok().flatten().is_none()
                 && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))

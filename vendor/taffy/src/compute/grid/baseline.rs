@@ -56,14 +56,18 @@ pub(super) fn resolve_baseline_shims(
                 item.baseline_shim_block_end = 0.0;
                 item.content_baseline_padding.top = 0.0;
                 item.content_baseline_padding.bottom = 0.0;
+                item.baseline_participates.height = false;
             }
             AbstractAxis::Inline => {
                 item.baseline_shim_inline = Line { start: 0.0, end: 0.0 };
                 item.content_baseline_padding.left = 0.0;
                 item.content_baseline_padding.right = 0.0;
+                item.baseline_participates.width = false;
             }
         }
         item.baseline_distance = None;
+        item.baseline_group_max = None;
+        item.cyclic_baseline_excluded.set(axis, false);
         if !item.participates_in_baseline_alignment_in(axis) {
             continue;
         }
@@ -79,6 +83,14 @@ pub(super) fn resolve_baseline_shims(
         let margin_basis = area.width.or(inner_node_size.width);
         let margin = item.margin.resolve_or_zero(margin_basis, |val, basis| tree.calc(val, basis)) + item.extra_margin;
         let known = item.known_dimensions_cached(tree, area);
+        let fallback_available = if area.get(axis).is_none()
+            && item.has_size_dependent_synthesized_baseline(axis, synthesis.get(axis))
+        {
+            Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent }
+                .with(axis, AvailableSpace::MinContent)
+        } else {
+            Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent }
+        };
         let available = Size {
             width: area
                 .width
@@ -87,7 +99,7 @@ pub(super) fn resolve_baseline_shims(
                         (width - margin.left - margin.right - item.baseline_shim_inline.sum()).max(0.0),
                     )
                 })
-                .unwrap_or(AvailableSpace::MaxContent),
+                .unwrap_or(fallback_available.width),
             height: area
                 .height
                 .map(|height| {
@@ -96,7 +108,7 @@ pub(super) fn resolve_baseline_shims(
                             .max(0.0),
                     )
                 })
-                .unwrap_or(AvailableSpace::MaxContent),
+                .unwrap_or(fallback_available.height),
         };
         let output = tree.perform_child_layout_with_extra_padding(
             item.node,
@@ -137,7 +149,18 @@ pub(super) fn resolve_baseline_shims(
                 item.overflow.y,
             ),
         };
+        let is_end = item.baseline_group_is_end(axis);
         let raw = flow.and_then(|_| child_first_baseline(raw, size, overflow));
+        // pyro: a percentage-sized item crossing an intrinsic/flexible track only has a cyclic
+        // dependency with baseline alignment when its baseline position depends on its own size
+        // (synthesized or measured from the block-end edge) or when participating via content
+        // baseline (`align-content: baseline`). Real self-baseline first-line items stay aligned.
+        if item.has_cyclic_size_dependency(axis)
+            && (item.participates_via_content_baseline(axis) || raw.is_none() || is_end || flow == Some(true))
+        {
+            item.cyclic_baseline_excluded.set(axis, true);
+            continue;
+        }
         // The baseline's distance from the item's border-box start edge in the grid's axis
         let from_start = match (flow, raw) {
             (Some(reversed), Some(baseline)) => {
@@ -158,7 +181,6 @@ pub(super) fn resolve_baseline_shims(
             AbstractAxis::Inline if direction.is_rtl() => (margin.right, margin.left),
             AbstractAxis::Inline => (margin.left, margin.right),
         };
-        let is_end = item.baseline_group_is_end(axis);
         let placement = item.placement_indexes(axis);
         let (line, distance) =
             if is_end { (placement.end, margin_end + size - from_start) } else { (placement.start, margin_start + from_start) };
@@ -168,10 +190,10 @@ pub(super) fn resolve_baseline_shims(
             .and_then(|lines| usize::try_from(own_line).ok().and_then(|line| lines.get(line)))
             .and_then(|line| line[is_end as usize]);
         let extra = match axis {
-            AbstractAxis::Block if is_end => item.extra_margin.bottom,
-            AbstractAxis::Block => item.extra_margin.top,
-            AbstractAxis::Inline if is_end != direction.is_rtl() => item.extra_margin.right,
-            AbstractAxis::Inline => item.extra_margin.left,
+            AbstractAxis::Block if is_end => item.baseline_owner_extra.bottom,
+            AbstractAxis::Block => item.baseline_owner_extra.top,
+            AbstractAxis::Inline if is_end != direction.is_rtl() => item.baseline_owner_extra.right,
+            AbstractAxis::Inline => item.baseline_owner_extra.left,
         };
         measured.push((index, is_end, line, distance, parent, extra));
     }
@@ -185,6 +207,11 @@ pub(super) fn resolve_baseline_shims(
             .fold(f32::NEG_INFINITY, f32::max);
         let shim = group_max - distance;
         let item = &mut items[index];
+        match axis {
+            AbstractAxis::Inline => item.baseline_participates.width = true,
+            AbstractAxis::Block => item.baseline_participates.height = true,
+        }
+        item.baseline_group_max = Some(group_max);
         item.baseline_distance = Some(group_max - extra);
         if item.participates_via_content_baseline(axis) {
             match axis {

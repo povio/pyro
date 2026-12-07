@@ -588,6 +588,14 @@ impl PropertyDeclarationBlock {
 
         if let Some((value, _importance)) = self.get(longhand_or_custom) {
             // Step 2
+            if matches!(value, PropertyDeclaration::Custom(_)) {
+                let mut s = String::new();
+                value.to_css(&mut s)?;
+                if s.is_empty() {
+                    return std::fmt::Write::write_char(dest, ' ');
+                }
+                return std::fmt::Write::write_str(dest, &s);
+            }
             value.to_css(dest)
         } else {
             // Step 3
@@ -1118,11 +1126,43 @@ impl PropertyDeclarationBlock {
     pub fn css_for_reparse(&self) -> Result<Option<CssString>, fmt::Error> {
         let mut signed = LonghandIdSet::new();
         let mut has_legacy_var = false;
+        let mut uncollapsed_var_shorthands: Vec<(ShorthandId, Importance, CssString)> = Vec::new();
+        let mut seen_shorthands: Vec<ShorthandId> = Vec::new();
         let mut scratch = CssString::new();
-        for declaration in self.declarations() {
+        for (declaration, importance) in self.declaration_importance_iter() {
             if let PropertyDeclaration::WithVariables(d) = declaration {
-                if d.value.from_shorthand.is_some_and(|s| s.is_legacy_shorthand()) {
-                    has_legacy_var = true;
+                if let Some(shorthand) = d.value.from_shorthand {
+                    if shorthand.is_legacy_shorthand() {
+                        has_legacy_var = true;
+                    } else if !seen_shorthands.contains(&shorthand)
+                        && shorthand
+                            .longhands()
+                            .all(|l| self.contains(PropertyDeclarationId::Longhand(l)))
+                    {
+                        seen_shorthands.push(shorthand);
+                        let mut current_longhands = SmallVec::<[&PropertyDeclaration; 10]>::new();
+                        let mut imp_count = 0usize;
+                        for (decl, imp) in self.declaration_importance_iter() {
+                            if let PropertyDeclarationId::Longhand(id) = decl.id()
+                                && shorthand.longhands().any(|l| l == id)
+                            {
+                                if imp.important() {
+                                    imp_count += 1;
+                                }
+                                current_longhands.push(decl);
+                            }
+                        }
+                        let mixed_imp = imp_count > 0 && imp_count != current_longhands.len();
+                        if mixed_imp
+                            || shorthand
+                                .get_shorthand_appendable_value(&current_longhands)
+                                .is_none()
+                        {
+                            let mut css = CssString::new();
+                            d.value.variable_value.to_css(&mut CssWriter::new(&mut css))?;
+                            uncollapsed_var_shorthands.push((shorthand, importance, css));
+                        }
+                    }
                 }
             }
             let PropertyDeclarationId::Longhand(id) = declaration.id() else { continue };
@@ -1131,9 +1171,29 @@ impl PropertyDeclarationBlock {
             result?;
             if saw_signed_zero { signed.insert(id); }
         }
-        if signed.is_empty() && !has_legacy_var { return Ok(None); }
+        if signed.is_empty() && !has_legacy_var && uncollapsed_var_shorthands.is_empty() {
+            return Ok(None);
+        }
         scratch.clear();
-        crate::values::serialize_for_reparse(|| self.serialize_block(&mut scratch, Some(&signed), &[])).0?;
+        uncollapsed_var_shorthands.sort_by_key(|(s, _, _)| std::cmp::Reverse(s.longhands().count()));
+        let mut first = true;
+        for (shorthand, importance, css) in &uncollapsed_var_shorthands {
+            append_serialization(
+                &mut scratch,
+                shorthand,
+                AppendableValue::Css(css),
+                *importance,
+                &mut first,
+            )?;
+        }
+        let mut tail = CssString::new();
+        crate::values::serialize_for_reparse(|| self.serialize_block(&mut tail, Some(&signed), &[])).0?;
+        if !tail.is_empty() {
+            if !first {
+                scratch.push(' ');
+            }
+            scratch.push_str(&tail);
+        }
         Ok(Some(scratch))
     }
 
@@ -1212,6 +1272,17 @@ impl PropertyDeclarationBlock {
                     continue;
                 }
                 already_serialized.insert(shorthand.into());
+
+                // Per CSS Sizing 4 (w3c/csswg-drafts#820), min-size and max-size
+                // never collapse their longhands back into the shorthand when
+                // serializing a declaration block (while getPropertyValue()
+                // still serializes them via shorthand_to_css()).
+                if matches!(shorthand, ShorthandId::MinSize | ShorthandId::MaxSize)
+                    && !(signed.is_some()
+                        && declaration.with_variables_from_shorthand(shorthand).is_some())
+                {
+                    continue;
+                }
 
                 if shorthand.is_legacy_shorthand()
                     && !(shorthand.allows_disabled_subproperties()

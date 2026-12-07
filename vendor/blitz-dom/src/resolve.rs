@@ -1960,9 +1960,26 @@ impl BaseDocument {
                     && float_clip_bottom.is_none()
                     && node_id != self.root_element().id
                     && !self.body_overflow_goes_to_viewport(node_id)
+                    && self.nodes[node_id].taffy_display() == taffy::Display::Block
+                    && !taffy::BlockContainerStyle::establishes_independent_formatting_context(&self.nodes[node_id].layout_style())
+                    && self.nodes[node_id].primary_styles().is_some_and(|s| {
+                        use style::values::specified::box_::{Contain, DisplayInside, DisplayOutside};
+                        let d = s.clone_display();
+                        d.outside() == DisplayOutside::Block
+                            && d.inside() == DisplayInside::Flow
+                            && !s.get_box().used_containment().intersects(Contain::LAYOUT | Contain::PAINT)
+                            && s.clone_float() == style::computed_values::float::T::None
+                            && !self.nodes[node_id].is_out_of_flow()
+                    })
+                    && self.nodes[node_id]
+                        .layout_parent
+                        .get()
+                        .or(self.nodes[node_id].parent)
+                        .is_some_and(|p| matches!(self.nodes[p].taffy_display(), taffy::Display::Block | taffy::Display::FlowRoot))
                     && self.nodes[child_id]
                         .primary_styles()
                         .is_none_or(|s| s.clone_float() == style::computed_values::float::T::None)
+                    && self.flows_in_block(node_id)
                     && self.has_ancestor_scroll_container(node_id)
                 {
                     let c = self.transform_pass_layout(child_id);
@@ -2087,12 +2104,13 @@ impl BaseDocument {
                 _ => (0.0, 0.0),
             };
             let (bl, bt) = ((layout.border.left + gl) as f64, (layout.border.top + gt) as f64);
-            overflow = overflow.union(Rect::new(
+            let grid_rect = Rect::new(
                 (grid.left as f64 + bl) * scale,
                 (grid.top as f64 + bt) * scale,
                 (grid.right as f64 + bl) * scale,
                 (grid.bottom as f64 + bt) * scale,
-            ));
+            );
+            overflow = unite_overflow(overflow, grid_rect.union(scrollport));
         }
 
         // pyro: a right-to-left item's outside marker, painted after its border box's right edge
@@ -2780,6 +2798,37 @@ impl BaseDocument {
         out
     }
 
+    /// pyro: whether `node_id` is an ordinary in-flow block box inside a block container (not an
+    /// independent formatting context such as a flex/grid item, `flow-root`, or `inline-block`),
+    /// whose overflowing child's end margin can extend an ancestor scroll container.
+    fn flows_in_block(&self, node_id: NodeId) -> bool {
+        use style::values::computed::Overflow;
+        use style::values::specified::box_::{Contain, DisplayInside, DisplayOutside};
+        let node = &self.nodes[node_id];
+        let parent_block = node
+            .layout_parent
+            .get()
+            .or(node.parent)
+            .is_some_and(|p| self.nodes[p].taffy_display() == taffy::Display::Block);
+        if !parent_block {
+            return false;
+        }
+        if node.is_anonymous() {
+            return true;
+        }
+        node.primary_styles().is_some_and(|s| {
+            let d = s.clone_display();
+            !s.writing_mode.is_vertical()
+                && d.inside() == DisplayInside::Flow
+                && d.outside() == DisplayOutside::Block
+                && s.clone_overflow_x() == Overflow::Visible
+                && s.clone_overflow_y() == Overflow::Visible
+                && !s.get_box().used_containment().intersects(Contain::LAYOUT | Contain::PAINT)
+                && s.clone_float() == style::values::computed::Float::None
+                && !crate::layout::multicol::is_multicol_style(&s)
+        })
+    }
+
     /// pyro: whether `node_id` has an ancestor scroll container (`overflow: hidden | scroll | auto`,
     /// excluding the root element and a body whose overflow propagates to the viewport).
     fn has_ancestor_scroll_container(&self, node_id: NodeId) -> bool {
@@ -3457,6 +3506,9 @@ impl BaseDocument {
         let mut fo_escaped: Vec<taffy::NodeId> = Vec::new();
         let mut root_hoisted_from_fo = Vec::new();
         for fo in foreign_objects {
+            if state.nodes[fo].primary_styles().is_none_or(|s| s.clone_display().is_none()) {
+                continue;
+            }
             let fo = crate::taffy_node_id(fo);
             #[cfg(feature = "writing-mode")]
             {
@@ -4285,6 +4337,10 @@ pub mod phase_profile {
         static NS: Cell<[u64; 9]> = const { Cell::new([0; 9]) };
     }
     static TIMING: AtomicBool = AtomicBool::new(false);
+    static STYLE_LAYOUT_TIMING: AtomicBool = AtomicBool::new(false);
+    std::thread_local! {
+        static STYLE_LAYOUT_NS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
     /// Turns the phase timers on or off for the whole process.
     pub fn set_timing(on: bool) {
         TIMING.store(on, Ordering::Relaxed);
@@ -4293,20 +4349,40 @@ pub mod phase_profile {
     pub fn timing() -> bool {
         TIMING.load(Ordering::Relaxed)
     }
+    /// Turns lightweight cumulative style/layout nanosecond tracking on or off.
+    pub fn set_style_layout_timing(on: bool) {
+        STYLE_LAYOUT_TIMING.store(on, Ordering::Relaxed);
+    }
+    /// Cumulative `(style_nanos, layout_nanos)` measured in `resolve` on this thread.
+    pub fn style_and_layout_nanos() -> (u64, u64) {
+        STYLE_LAYOUT_NS.with(|p| p.get())
+    }
     /// The start of a `resolve`'s first phase, when timing is on.
     pub(crate) fn start() -> Option<Instant> {
-        timing().then(Instant::now)
+        (TIMING.load(Ordering::Relaxed) || STYLE_LAYOUT_TIMING.load(Ordering::Relaxed)).then(Instant::now)
     }
     pub(crate) fn mark(i: usize, t: &mut Option<Instant>) {
         let Some(t) = t else { return };
         let now = Instant::now();
         let d = (now - *t).as_nanos() as u64;
         *t = now;
-        NS.with(|ns| {
-            let mut v = ns.get();
-            v[i] += d;
-            ns.set(v);
-        });
+        if STYLE_LAYOUT_TIMING.load(Ordering::Relaxed) {
+            STYLE_LAYOUT_NS.with(|p| {
+                let (s, l) = p.get();
+                if i == 0 {
+                    p.set((s.saturating_add(d), l));
+                } else {
+                    p.set((s, l.saturating_add(d)));
+                }
+            });
+        }
+        if TIMING.load(Ordering::Relaxed) {
+            NS.with(|ns| {
+                let mut v = ns.get();
+                v[i] += d;
+                ns.set(v);
+            });
+        }
     }
     std::thread_local! {
         static REBUILDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };

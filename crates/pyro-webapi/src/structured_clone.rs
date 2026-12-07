@@ -70,7 +70,16 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 11 => geometry_from_parts(s, value, args.get(2)),
                 8 => {
                     if let Some(bridge) = crate::media_source::clone_handle_bridge(s, value)? {
+                        if let Some(marker) = args.get(2).as_object() {
+                            marker.set_index(0, s.boolean(true))?;
+                        }
                         return crate::media_source::make_handle(s, bridge);
+                    }
+                    if let Some(track) = crate::media_stream::clone_track(s, value)? {
+                        if let Some(marker) = args.get(2).as_object() {
+                            marker.set_index(0, s.boolean(true))?;
+                        }
+                        return Ok(track);
                     }
                     match canvas_object(s, value, true)? {
                         Some(object) => crate::canvas::make_canvas_object(s, &object),
@@ -78,7 +87,9 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     }
                 }
                 9 => {
-                    if !crate::media_source::detach_handle(s, value) {
+                    if !crate::media_source::detach_handle(s, value)
+                        && !crate::media_stream::detach_track(s, value)?
+                    {
                         detach_canvas_object(s, value)?;
                     }
                     Ok(s.undefined())
@@ -98,7 +109,9 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // Whether a listed ImageBitmap or OffscreenCanvas can still be transferred, checked
                 // once the value is serialized: DataCloneError when a getter detached it meanwhile.
                 17 => Ok(s.boolean(
-                    crate::media_source::can_transfer_handle(s, value)? || canvas_object(s, value, true)?.is_some(),
+                    crate::media_source::can_transfer_handle(s, value)?
+                        || crate::media_stream::can_transfer_track(s, value)?
+                        || canvas_object(s, value, true)?.is_some(),
                 )),
                 14 => {
                     crate::audio_data::detach(s, value);
@@ -140,6 +153,48 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // the receiver's relevant realm, so that realm's clone makes the copy (`[copy]`, or undefined
                 // when `value` is not the global of another realm of this VM).
                 25 => clone_in_receiver_realm(s, value, args.get(2), args.get(3)),
+                // RTCDataChannel transfer & RTCCertificate serialization across Window realms.
+                26 => {
+                    let res = crate::rtc::rtc_bridge_call(s, "canTransferDataChannel", &[value], false)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                27 => {
+                    let res = crate::rtc::rtc_bridge_call(s, "prepareDataChannelTransfer", &[value], false)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                28 => {
+                    let parts = value.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed RTCDataChannel"))?;
+                    let res = crate::rtc::rtc_bridge_call(s, "completeDataChannelTransfer", &[parts.get_index(0)?, parts.get_index(1)?], true)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                29 => {
+                    let res = match crate::rtc::rtc_bridge_call(s, "certParts", &[value], false)? {
+                        Some(v) if !v.is_undefined() => Some(v),
+                        _ => {
+                            let cross = CLONE_SOURCE
+                                .with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()))
+                                .filter(|r| r.id() != s.realm_id())
+                                .or_else(|| {
+                                    value
+                                        .as_object()
+                                        .and_then(|o| s.object_realm(o))
+                                        .filter(|r| r.id() != s.realm_id())
+                                });
+                            if let Some(realm) = cross {
+                                let ss = realm.scope()?;
+                                crate::rtc::rtc_bridge_call(&ss, "certParts", &[ss.rehome(value)], false)?
+                                    .map(|v| s.rehome(v))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
+                30 => {
+                    let res = crate::rtc::rtc_bridge_call(s, "certFromParts", &[value], true)?;
+                    Ok(res.unwrap_or_else(|| s.undefined()))
+                }
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
@@ -541,6 +596,8 @@ enum CodecResource {
         bridge: std::sync::Arc<crate::media_source::WorkerSourceBridge>,
         cluster: crate::page::AgentCluster,
     },
+    /// A transferred `MediaStreamTrack` (Window <-> DedicatedWorker).
+    MediaStreamTrack(crate::media_stream::TransferredTrack),
 }
 
 /// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
@@ -616,6 +673,7 @@ impl CodecResource {
             // The bytes, as a Uint8Array nothing else holds: `wasmModules.make` compiles them.
             Self::Module { bytes, .. } => crate::encoding::uint8_array(s, bytes),
             Self::MediaSourceHandle { bridge, .. } => crate::media_source::make_handle(s, bridge.clone()),
+            Self::MediaStreamTrack(track) => track.wrap(s),
         }
     }
 
@@ -626,6 +684,7 @@ impl CodecResource {
             Self::Frame(frame) => frame.cluster == page.agent_cluster(),
             Self::Module { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaSourceHandle { cluster, .. } => *cluster == page.agent_cluster(),
+            Self::MediaStreamTrack(track) => track.readable_in(page),
         }
     }
 
@@ -636,12 +695,13 @@ impl CodecResource {
             Self::Frame(frame) => frame.data.len() + frame.meta.len(),
             Self::Module { bytes, .. } => bytes.len(),
             Self::MediaSourceHandle { .. } => 0,
+            Self::MediaStreamTrack(_) => 0,
         }
     }
 
     /// Whether deserializing it needs WebCodecs exposed in the receiving realm.
     fn needs_webcodecs(&self) -> bool {
-        !matches!(self, Self::Module { .. } | Self::MediaSourceHandle { .. })
+        !matches!(self, Self::Module { .. } | Self::MediaSourceHandle { .. } | Self::MediaStreamTrack(_))
     }
 }
 
@@ -710,6 +770,21 @@ impl WireMessage {
     /// a port's entangled peer through it loses the message, as in HTML).
     pub(crate) fn carries_peer_of(&self, link: &crate::port_link::Link) -> bool {
         self.ports.iter().any(|p| p.is_peer_of(link))
+    }
+    /// Clones a storage-serialized message (no transferred ports or codec resources).
+    pub(crate) fn clone_storage(&self) -> Self {
+        debug_assert!(self.ports.is_empty() && self.codecs.is_empty());
+        WireMessage {
+            text: self.text.clone(),
+            buffers: self.buffers.clone(),
+            blobs: self.blobs.clone(),
+            ports: Vec::new(),
+            listed_ports: 0,
+            canvases: self.canvases.clone(),
+            codecs: Vec::new(),
+            handles: self.handles.clone(),
+            keys: self.keys.clone(),
+        }
     }
 }
 
@@ -817,6 +892,9 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             if crate::media_source::can_transfer_handle(s, value)? {
                 return Ok(s.string("H"));
             }
+            if crate::media_stream::can_transfer_track(s, value)? {
+                return Ok(s.string("MT"));
+            }
             if crate::audio_data::parts(s, value)?.is_some() {
                 return Ok(s.string("A"));
             }
@@ -830,6 +908,7 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
         }
         9 => {
             if !crate::media_source::detach_handle(s, value)
+                && !crate::media_stream::detach_track(s, value)?
                 && !crate::audio_data::detach(s, value)
                 && !FrameResource::close(s, value)?
             {
@@ -900,6 +979,17 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             });
             Ok(s.number(index as f64))
         }
+        // A transferred MediaStreamTrack: stored beside the text with its shared source and cluster.
+        31 => {
+            let Some(track) = crate::media_stream::export_track_wire(s, value)? else {
+                return Ok(s.undefined());
+            };
+            let index = WIRE_CODECS.with_borrow_mut(|codecs| {
+                codecs.push(CodecResource::MediaStreamTrack(track));
+                codecs.len() - 1
+            });
+            Ok(s.number(index as f64))
+        }
         15 => geometry_parts(s, value),
         16 => geometry_from_parts(s, value, args.get(2)),
         13 => crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "imageInfo", &[value]),
@@ -908,6 +998,30 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "imageDataOf", &[
                 args.get(2), tree.get_index(1)?, tree.get_index(2)?, tree.get_index(3)?,
             ])
+        }
+        26 => {
+            let res = crate::rtc::rtc_bridge_call(s, "canTransferDataChannel", &[value], false)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        27 => {
+            let res = crate::rtc::rtc_bridge_call(s, "prepareDataChannelTransfer", &[value], false)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        28 => {
+            let parts = value.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed RTCDataChannel"))?;
+            let res = crate::rtc::rtc_bridge_call(s, "completeDataChannelTransfer", &[parts.get_index(0)?, parts.get_index(1)?], true)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        29 => {
+            let res = crate::rtc::rtc_bridge_call(s, "certParts", &[value], false)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
+        }
+        30 => {
+            if s.global().get_atom("RTCCertificate")?.is_undefined() {
+                return Err(JsError::dom("DataCloneError", "RTCCertificate is not exposed in workers."));
+            }
+            let res = crate::rtc::rtc_bridge_call(s, "certFromParts", &[value], true)?;
+            Ok(res.unwrap_or_else(|| s.undefined()))
         }
         _ => {
             let parts = value.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed message"))?;

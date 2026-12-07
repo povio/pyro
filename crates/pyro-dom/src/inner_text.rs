@@ -22,7 +22,7 @@ use markup5ever::ns;
 use crate::dom::Dom;
 use crate::error::{DomError, DomErrorKind, DomResult};
 use crate::node::{NodeId, NodeKind, NIL};
-use crate::style::{BoxKind, CheckVisibilityOptions, StyleEngine, TextTransform, WhiteSpace};
+use crate::style::{BoxKind, CheckVisibilityOptions, StyleEngine, TextTransform, TextTransformCase, WhiteSpace};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum TextDisplay {
@@ -157,6 +157,12 @@ struct State<'a> {
     /// Run the white space collapsing of a text without writing it (text that is laid out but not
     /// selectable keeps its effect on the spaces around it).
     discard: bool,
+    in_select: bool,
+    in_optgroup: bool,
+    in_option: bool,
+    in_svg: bool,
+    in_svg_text: bool,
+    turkish: bool,
 }
 
 impl State<'_> {
@@ -234,73 +240,149 @@ fn render_collapsed(s: &str, trim_left: bool, out: &mut String) -> bool {
     false
 }
 
-/// upperCodepoint (Html.zig:1027-1040): length-preserving simple mappings.
-fn upper_codepoint(cp: u32) -> u32 {
-    match cp {
-        0x61..=0x7a => cp - 0x20,
-        0xE0..=0xF6 | 0xF8..=0xFE => cp - 0x20,
-        0xFF => 0x178,
-        0x101..=0x12F | 0x133..=0x137 | 0x14B..=0x177 => {
-            if cp & 1 == 1 {
-                cp - 1
-            } else {
-                cp
-            }
-        }
-        0x13A..=0x148 | 0x17A..=0x17E => {
-            if cp & 1 == 0 {
-                cp - 1
-            } else {
-                cp
-            }
-        }
-        0x3B1..=0x3C1 | 0x3C3..=0x3C9 => cp - 0x20,
-        0x3C2 => 0x3A3, // final sigma
-        0x430..=0x44F => cp - 0x20,
-        0x450..=0x45F => cp - 0x50,
-        _ => cp,
+fn is_turkish_locale(lang: Option<&str>) -> bool {
+    lang.is_some_and(|l| {
+        let primary = l.split(['-', '_']).next().unwrap_or("");
+        primary.eq_ignore_ascii_case("tr") || primary.eq_ignore_ascii_case("az")
+    })
+}
+
+/// Titlecase mapping for `text-transform: capitalize` (CSS Text 3 § 2.1):
+/// Georgian Mkhedruli has no titlecase mapping (stays unchanged), and Unicode
+/// titlecase digraphs map to their titlecase codepoint rather than uppercase.
+fn titlecase_char(c: char, out: &mut String) {
+    match c {
+        '\u{10D0}'..='\u{10FA}' | '\u{10FD}'..='\u{10FF}' => out.push(c),
+        '\u{01C4}' | '\u{01C6}' => out.push('\u{01C5}'),
+        '\u{01C7}' | '\u{01C9}' => out.push('\u{01C8}'),
+        '\u{01CA}' | '\u{01CC}' => out.push('\u{01CB}'),
+        '\u{01F1}' | '\u{01F3}' => out.push('\u{01F2}'),
+        _ => out.extend(c.to_uppercase()),
     }
 }
 
-/// lowerCodepoint (Html.zig:1042-1054).
-fn lower_codepoint(cp: u32) -> u32 {
-    match cp {
-        0x41..=0x5a => cp + 0x20,
-        0xC0..=0xD6 | 0xD8..=0xDE => cp + 0x20,
-        0x178 => 0xFF,
-        0x100..=0x12E | 0x132..=0x136 | 0x14A..=0x176 => {
-            if cp & 1 == 0 {
-                cp + 1
-            } else {
-                cp
-            }
-        }
-        0x139..=0x147 | 0x179..=0x17D => {
-            if cp & 1 == 1 {
-                cp + 1
-            } else {
-                cp
-            }
-        }
-        0x391..=0x3A1 | 0x3A3..=0x3A9 => cp + 0x20,
-        0x410..=0x42F => cp + 0x20,
-        0x400..=0x40F => cp + 0x50,
-        _ => cp,
-    }
+/// Maps `c` to its full-width form (CSS Text 3 § 2.1).
+fn full_width_char(c: char) -> char {
+    const HALFWIDTH_KATAKANA: [char; 63] = [
+        '\u{3002}', '\u{300C}', '\u{300D}', '\u{3001}', '\u{30FB}', '\u{30F2}', '\u{30A1}',
+        '\u{30A3}', '\u{30A5}', '\u{30A7}', '\u{30A9}', '\u{30E3}', '\u{30E5}', '\u{30E7}',
+        '\u{30C3}', '\u{30FC}', '\u{30A2}', '\u{30A4}', '\u{30A6}', '\u{30A8}', '\u{30AA}',
+        '\u{30AB}', '\u{30AD}', '\u{30AF}', '\u{30B1}', '\u{30B3}', '\u{30B5}', '\u{30B7}',
+        '\u{30B9}', '\u{30BB}', '\u{30BD}', '\u{30BF}', '\u{30C1}', '\u{30C4}', '\u{30C6}',
+        '\u{30C8}', '\u{30CA}', '\u{30CB}', '\u{30CC}', '\u{30CD}', '\u{30CE}', '\u{30CF}',
+        '\u{30D2}', '\u{30D5}', '\u{30D8}', '\u{30DB}', '\u{30DE}', '\u{30DF}', '\u{30E0}',
+        '\u{30E1}', '\u{30E2}', '\u{30E4}', '\u{30E6}', '\u{30E8}', '\u{30E9}', '\u{30EA}',
+        '\u{30EB}', '\u{30EC}', '\u{30ED}', '\u{30EF}', '\u{30F3}', '\u{3099}', '\u{309A}',
+    ];
+    let codepoint = match c {
+        ' ' => 0x3000,
+        '!'..='~' => c as u32 + 0xFEE0,
+        '\u{A2}' => 0xFFE0,
+        '\u{A3}' => 0xFFE1,
+        '\u{A5}' => 0xFFE5,
+        '\u{A6}' => 0xFFE4,
+        '\u{AC}' => 0xFFE2,
+        '\u{AF}' => 0xFFE3,
+        '\u{20A9}' => 0xFFE6,
+        '\u{2985}' => 0xFF5F,
+        '\u{2986}' => 0xFF60,
+        '\u{FF61}'..='\u{FF9F}' => return HALFWIDTH_KATAKANA[c as usize - 0xFF61],
+        '\u{FFA0}' => 0x3164,
+        '\u{FFA1}'..='\u{FFBE}' => c as u32 - 0xCE70,
+        '\u{FFC2}'..='\u{FFC7}' => c as u32 - 0xCE73,
+        '\u{FFCA}'..='\u{FFCF}' => c as u32 - 0xCE75,
+        '\u{FFD2}'..='\u{FFD7}' => c as u32 - 0xCE77,
+        '\u{FFDA}'..='\u{FFDC}' => c as u32 - 0xCE79,
+        '\u{FFE8}' => 0x2502,
+        '\u{FFE9}'..='\u{FFEC}' => c as u32 - 0xDE59,
+        '\u{FFED}' => 0x25A0,
+        '\u{FFEE}' => 0x25CB,
+        _ => return c,
+    };
+    char::from_u32(codepoint).unwrap()
 }
 
-/// applyTextTransform (CSS Text 3 § 2.1: full Unicode case mapping).
-fn apply_text_transform(text: &str, transform: TextTransform, in_word: &mut bool) -> String {
-    match transform {
-        TextTransform::Uppercase => text.to_uppercase(),
-        TextTransform::Lowercase => text.to_lowercase(),
-        TextTransform::Capitalize => {
+/// Maps small kana to full-size kana (CSS Text 3 § 2.1).
+fn full_size_kana_char(c: char) -> char {
+    const SMALL_KATAKANA_EXTENSIONS: [char; 16] = [
+        '\u{30AF}', '\u{30B7}', '\u{30B9}', '\u{30C8}', '\u{30CC}', '\u{30CF}', '\u{30D2}',
+        '\u{30D5}', '\u{30D8}', '\u{30DB}', '\u{30E0}', '\u{30E9}', '\u{30EA}', '\u{30EB}',
+        '\u{30EC}', '\u{30ED}',
+    ];
+    let codepoint = match c {
+        '\u{3041}' | '\u{3043}' | '\u{3045}' | '\u{3047}' | '\u{3049}' | '\u{3063}'
+        | '\u{3083}' | '\u{3085}' | '\u{3087}' | '\u{308E}' | '\u{30A1}' | '\u{30A3}'
+        | '\u{30A5}' | '\u{30A7}' | '\u{30A9}' | '\u{30C3}' | '\u{30E3}' | '\u{30E5}'
+        | '\u{30E7}' | '\u{30EE}' => c as u32 + 1,
+        '\u{3095}' => 0x304B,
+        '\u{3096}' => 0x3051,
+        '\u{30F5}' => 0x30AB,
+        '\u{30F6}' => 0x30B1,
+        '\u{31F0}'..='\u{31FF}' => return SMALL_KATAKANA_EXTENSIONS[c as usize - 0x31F0],
+        '\u{FF67}'..='\u{FF6B}' => c as u32 + 10,
+        '\u{FF6C}' => 0xFF94,
+        '\u{FF6D}' => 0xFF95,
+        '\u{FF6E}' => 0xFF96,
+        '\u{FF6F}' => 0xFF82,
+        '\u{1B132}' => 0x3053,
+        '\u{1B150}'..='\u{1B152}' => c as u32 - 0x180C0,
+        '\u{1B155}' => 0x30B3,
+        '\u{1B164}'..='\u{1B167}' => c as u32 - 0x18074,
+        _ => return c,
+    };
+    char::from_u32(codepoint).unwrap()
+}
+
+/// applyTextTransform (CSS Text 3 § 2.1: full Unicode case mapping + full-width + full-size-kana).
+fn apply_text_transform(
+    text: &str,
+    transform: TextTransform,
+    white_space: WhiteSpace,
+    in_word: &mut bool,
+    turkish: bool,
+) -> String {
+    let cased = match transform.case {
+        TextTransformCase::Uppercase => {
+            if !turkish {
+                text.to_uppercase()
+            } else {
+                let mut out = String::with_capacity(text.len());
+                for ch in text.chars() {
+                    if ch == 'i' {
+                        out.push('\u{0130}');
+                    } else {
+                        out.extend(ch.to_uppercase());
+                    }
+                }
+                out
+            }
+        }
+        TextTransformCase::Lowercase => {
+            if !turkish {
+                text.to_lowercase()
+            } else {
+                let mut out = String::with_capacity(text.len());
+                for ch in text.chars() {
+                    if ch == 'I' {
+                        out.push('\u{0131}');
+                    } else if ch == '\u{0130}' {
+                        out.push('i');
+                    } else {
+                        out.extend(ch.to_lowercase());
+                    }
+                }
+                out
+            }
+        }
+        TextTransformCase::Capitalize => {
             let mut out = String::with_capacity(text.len());
             for c in text.chars() {
                 if c.is_alphanumeric() {
                     if !*in_word {
-                        for uc in c.to_uppercase() {
-                            out.push(uc);
+                        if turkish && c == 'i' {
+                            out.push('\u{0130}');
+                        } else {
+                            titlecase_char(c, &mut out);
                         }
                         *in_word = true;
                     } else {
@@ -315,8 +397,22 @@ fn apply_text_transform(text: &str, transform: TextTransform, in_word: &mut bool
             }
             out
         }
-        _ => text.to_owned(),
+        TextTransformCase::None | TextTransformCase::MathAuto => text.to_owned(),
+    };
+    if !transform.full_width && !transform.full_size_kana {
+        return cased;
     }
+    let mut out = String::with_capacity(cased.len());
+    for mut c in cased.chars() {
+        if transform.full_width && !(white_space != WhiteSpace::Preserve && c == ' ') {
+            c = full_width_char(c);
+        }
+        if transform.full_size_kana {
+            c = full_size_kana_char(c);
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Dom {
@@ -355,6 +451,15 @@ impl Dom {
         }
         if style.is_hidden(self, el, CheckVisibilityOptions::default()) {
             return text_content();
+        }
+        let mut anc = self.n(idx).parent;
+        while anc != NIL {
+            if let Some(ae) = self.n(anc).element() {
+                if ae.is_html() && matches!(inner_text_display(&ae.name.local), TextDisplay::Replaced | TextDisplay::Skip) {
+                    return text_content();
+                }
+            }
+            anc = self.n(anc).parent;
         }
         let tag: &str = &e.name.local;
         if matches!(inner_text_display(tag), TextDisplay::Skip | TextDisplay::Replaced) {
@@ -404,6 +509,8 @@ impl Dom {
                     NodeKind::Text(t) if t.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}')
                 )
         };
+        let el_tag = self.n(idx).element().map(|e| (&e.name.ns, &*e.name.local));
+        let in_select = el_tag.is_some_and(|(ns, t)| *ns == ns!(html) && t == "select");
         let mut state = State {
             detached,
             hidden_text: false,
@@ -421,8 +528,20 @@ impl Dom {
             pending_selected: false,
             left: 0,
             discard: false,
+            in_select,
+            in_optgroup: false,
+            in_option: false,
+            in_svg: false,
+            in_svg_text: false,
+            turkish: is_turkish_locale(self.language_idx(idx).as_deref()),
         };
-        self.collect_inner_text(idx, &mut state);
+        let mut table_saw_row = false;
+        let saw_row_arg = if el_tag.is_some_and(|(ns, t)| *ns == ns!(html) && t == "table") {
+            Some(&mut table_saw_row)
+        } else {
+            None
+        };
+        self.collect_inner_text(idx, &mut state, saw_row_arg);
         Ok(state.out)
     }
 
@@ -456,8 +575,14 @@ impl Dom {
             pending_selected: false,
             left: pieces.len(),
             discard: false,
+            in_select: false,
+            in_optgroup: false,
+            in_option: false,
+            in_svg: false,
+            in_svg_text: false,
+            turkish: is_turkish_locale(self.language_idx(idx).as_deref()),
         };
-        self.collect_inner_text(idx, &mut state);
+        self.collect_inner_text(idx, &mut state, None);
         Ok(state.out)
     }
 
@@ -492,10 +617,10 @@ impl Dom {
             }
             // `text-transform: math-auto` maps a text node that is one character: a range that
             // selects part of a longer node reads its characters as they are.
-            let math_partial = state.transform == TextTransform::MathAuto && part.len() != whole.len();
+            let math_partial = state.transform.case == TextTransformCase::MathAuto && part.len() != whole.len();
             let transform = state.transform;
             if math_partial {
-                state.transform = TextTransform::None;
+                state.transform.case = TextTransformCase::None;
             }
             write_text(part, state);
             state.transform = transform;
@@ -539,22 +664,11 @@ impl Dom {
     }
 
     /// collectInnerText (Html.zig:746-810).
-    fn collect_inner_text(&self, idx: u32, state: &mut State<'_>) {
+    fn collect_inner_text(&self, idx: u32, state: &mut State<'_>, inherited_saw_row: Option<&mut bool>) {
         let e = self.n(idx).element().expect("element");
         let self_tag: &str = &e.name.local;
-        #[derive(PartialEq)]
-        enum ChildFilter {
-            None,
-            Select,
-            Optgroup,
-        }
-        let child_filter = match self_tag {
-            "select" => ChildFilter::Select,
-            "optgroup" => ChildFilter::Optgroup,
-            _ => ChildFilter::None,
-        };
         // Inside table containers, inter-cell/row whitespace text is not rendered.
-        let table_ctx = matches!(self_tag, "table" | "tbody" | "thead" | "tfoot" | "tr");
+        let table_ctx = e.is_html() && matches!(self_tag, "table" | "tbody" | "thead" | "tfoot" | "tr");
         // pyro: an element that skips its contents (`content-visibility: hidden`, or `auto` while
         // it is not relevant to the user) has no rendered text in them (CSS Contain 2 § 4.1).
         if !state.detached && state.style.skips_own_contents(self, self.id_of(idx)) {
@@ -563,7 +677,8 @@ impl Dom {
         // A closed <details> renders only its first <summary> child.
         let closed_details = self_tag == "details" && e.is_html() && e.attr("open").is_none();
         let mut summary_seen = false;
-        let mut saw_row = false;
+        let mut local_saw_row = false;
+        let saw_row = inherited_saw_row.unwrap_or(&mut local_saw_row);
         let mut saw_cell = false;
         // The text of an invisible element isn't included, but its children
         // are still walked: they can make themselves visible again.
@@ -578,29 +693,60 @@ impl Dom {
                 NodeKind::Element(ce) if closed_details => {
                     if !summary_seen && ce.is_html() && &*ce.name.local == "summary" {
                         summary_seen = true;
-                        self.handle_child_element(c, "summary", state, &mut saw_cell, &mut saw_row);
+                        self.handle_child_element(c, "summary", state, &mut saw_cell, saw_row);
                     }
                 }
                 NodeKind::Text(_) if closed_details => {}
                 NodeKind::Element(ce) => {
-                    // (Selected text in SVG, `<text>` and the like, is text of the range.)
-                    if ce.name.ns != ns!(svg) || state.clip.is_some() {
-                        let tag: &str = &ce.name.local;
-                        let keep = match child_filter {
-                            ChildFilter::None => true,
-                            ChildFilter::Select => tag == "option" || tag == "optgroup",
-                            ChildFilter::Optgroup => tag == "option",
-                        };
-                        if keep {
-                            self.handle_child_element(c, tag, state, &mut saw_cell, &mut saw_row);
+                    let tag: &str = &ce.name.local;
+                    if ce.name.ns == ns!(svg) {
+                        if state.clip.is_some() {
+                            self.handle_child_element(c, tag, state, &mut saw_cell, saw_row);
+                        } else if !state.detached && !state.style.has_display_none(self, self.id_of(c)) {
+                            let is_foreign = tag == "foreignObject";
+                            let is_svg_text = matches!(tag, "text" | "tspan" | "textPath");
+                            let is_svg_container = matches!(tag, "svg" | "g" | "a" | "switch");
+                            if is_foreign || is_svg_text || is_svg_container {
+                                let prev_svg = state.in_svg;
+                                let prev_svg_text = state.in_svg_text;
+                                state.in_svg = !is_foreign;
+                                state.in_svg_text = if is_foreign {
+                                    false
+                                } else if is_svg_text {
+                                    true
+                                } else {
+                                    prev_svg_text
+                                };
+                                self.handle_child_element(c, tag, state, &mut saw_cell, saw_row);
+                                state.in_svg = prev_svg;
+                                state.in_svg_text = prev_svg_text;
+                            }
                         }
+                    } else if state.in_select && !state.in_option {
+                        let prev_svg = state.in_svg;
+                        let prev_svg_text = state.in_svg_text;
+                        state.in_svg = false;
+                        state.in_svg_text = false;
+                        if tag == "optgroup" && state.in_optgroup {
+                            // Nested <optgroup> inside <select><optgroup> renders nothing.
+                        } else {
+                            self.handle_child_element(c, tag, state, &mut saw_cell, saw_row);
+                        }
+                        state.in_svg = prev_svg;
+                        state.in_svg_text = prev_svg_text;
+                    } else {
+                        self.handle_child_element(c, tag, state, &mut saw_cell, saw_row);
                     }
                 }
                 NodeKind::Text(s) | NodeKind::CData(s) if state.clip.is_some() || matches!(self.n(c).kind, NodeKind::Text(_)) => {
-                    // Text directly inside <select>/<optgroup> is skipped, as
-                    // is visibility:hidden text.
-                    let skip =
-                        child_filter != ChildFilter::None || text_hidden || (table_ctx && is_all_ascii_whitespace(s));
+                    // Text directly inside <select> (outside <option>) or non-text SVG elements is skipped,
+                    // as is visibility:hidden text and inter-table whitespace.
+                    let skip_select_text = state.in_select && !state.in_option;
+                    let skip_svg_text = state.clip.is_none() && state.in_svg && !state.in_svg_text;
+                    let skip = skip_select_text
+                        || skip_svg_text
+                        || text_hidden
+                        || (table_ctx && is_all_ascii_whitespace(s));
                     if !skip {
                         match state.clip {
                             Some(clip) => self.write_range_text(c, s, state, clip),
@@ -638,9 +784,7 @@ impl Dom {
             return;
         }
         // A select's options: their own display, not an author one.
-        let parent = self.n(idx).parent;
-        let in_select = matches!(tag, "option" | "optgroup")
-            && self.n(parent).element().is_some_and(|p| matches!(&*p.name.local, "select" | "optgroup"));
+        let in_select_descendant = state.in_select && !state.in_option && matches!(tag, "option" | "optgroup");
         if let Some(clip) = state.clip {
             // A `<br>` outside the range writes no line break.
             if tag == "br" {
@@ -659,17 +803,24 @@ impl Dom {
             state.left = state.left.saturating_sub(usize::from(state.clip.is_some()));
             return;
         }
+        let is_svg = self.n(idx).element().is_some_and(|e| e.name.ns == ns!(svg));
         let computed = if state.detached { None } else { state.style.computed(self, id) };
-        let display = match computed {
-            Some(c) if c.author_display && !in_select => {
-                computed_text_display(tag, inner_text_display(tag), c.box_kind)
-            }
-            _ if state.detached => match declaration("display").as_deref() {
-                Some("inline" | "contents") => TextDisplay::Inline,
-                Some("block" | "flex" | "grid" | "flow-root") => TextDisplay::Block,
+        let display = if is_svg {
+            TextDisplay::Inline
+        } else if state.in_select && !state.in_option && !matches!(tag, "option" | "optgroup") {
+            TextDisplay::Transparent
+        } else {
+            match computed {
+                Some(c) if c.author_display && !in_select_descendant => {
+                    computed_text_display(tag, inner_text_display(tag), c.box_kind)
+                }
+                _ if state.detached => match declaration("display").as_deref() {
+                    Some("inline" | "contents") => TextDisplay::Inline,
+                    Some("block" | "flex" | "grid" | "flow-root") => TextDisplay::Block,
+                    _ => inner_text_display(tag),
+                },
                 _ => inner_text_display(tag),
-            },
-            _ => inner_text_display(tag),
+            }
         };
         if display == TextDisplay::Skip {
             return;
@@ -711,6 +862,29 @@ impl Dom {
         // text-transform inherits, so a child's own value covers its subtree only.
         let parent_transform = state.transform;
         let parent_white_space = state.white_space;
+        let parent_turkish = state.turkish;
+        let parent_in_select = state.in_select;
+        let parent_in_optgroup = state.in_optgroup;
+        let parent_in_option = state.in_option;
+        if !is_svg {
+            match tag {
+                "select" => {
+                    state.in_select = true;
+                    state.in_optgroup = false;
+                    state.in_option = false;
+                }
+                "optgroup" if state.in_select => {
+                    state.in_optgroup = true;
+                }
+                "option" if state.in_select => {
+                    state.in_option = true;
+                }
+                _ => {}
+            }
+        }
+        if self.n(idx).element().is_some_and(|e| e.attrs.iter().any(|a| &*a.name.local == "lang")) {
+            state.turkish = is_turkish_locale(self.language_idx(idx).as_deref());
+        }
         let own = computed.map_or(TextTransform::Inherit, |c| c.text_transform);
         if own != TextTransform::Inherit {
             state.transform = own;
@@ -731,43 +905,64 @@ impl Dom {
                 _ => parent_white_space,
             };
         }
+        let self_hidden = state.hidden_text
+            || (!state.detached && state.style.has_visibility_hidden_inherited(self, id));
+        let is_table = !is_svg && tag == "table";
         match display {
             TextDisplay::Skip | TextDisplay::Replaced => unreachable!(),
             TextDisplay::Inline | TextDisplay::Transparent if atomic_inline => {
-                self.collect_inner_text(idx, state);
+                self.collect_inner_text(idx, state, None);
                 // A trailing space inside the box collapses; the one after it renders.
                 state.pre_w = false;
                 state.trim_left = false;
             }
-            TextDisplay::Inline | TextDisplay::Transparent => self.collect_inner_text(idx, state),
+            TextDisplay::Transparent => {
+                // Row groups (`thead`/`tbody`/`tfoot`) and `display:contents` share
+                // the enclosing `<table>`'s `saw_row` state.
+                self.collect_inner_text(idx, state, Some(saw_row));
+            }
+            TextDisplay::Inline => self.collect_inner_text(idx, state, None),
             TextDisplay::Block => {
-                state.require_breaks(1);
-                self.collect_inner_text(idx, state);
-                state.require_breaks(1);
+                if !self_hidden {
+                    state.require_breaks(1);
+                }
+                let mut child_saw_row = false;
+                self.collect_inner_text(idx, state, is_table.then_some(&mut child_saw_row));
+                if !self_hidden {
+                    state.require_breaks(1);
+                }
             }
             TextDisplay::BlockP => {
-                state.require_breaks(2);
-                self.collect_inner_text(idx, state);
-                state.require_breaks(2);
+                if !self_hidden {
+                    state.require_breaks(2);
+                }
+                self.collect_inner_text(idx, state, None);
+                if !self_hidden {
+                    state.require_breaks(2);
+                }
             }
             TextDisplay::TableCell => {
                 if *saw_cell {
                     state.write_separator('\t');
                 }
                 *saw_cell = true;
-                self.collect_inner_text(idx, state);
+                self.collect_inner_text(idx, state, None);
             }
             TextDisplay::TableRow => {
                 if *saw_row {
                     state.write_separator('\n');
                 }
                 *saw_row = true;
-                self.collect_inner_text(idx, state);
+                self.collect_inner_text(idx, state, None);
             }
         }
         state.transform = parent_transform;
         state.white_space = parent_white_space;
         state.hidden_text = parent_hidden;
+        state.turkish = parent_turkish;
+        state.in_select = parent_in_select;
+        state.in_optgroup = parent_in_optgroup;
+        state.in_option = parent_in_option;
     }
 
     /// renderedTextFragment (Html.zig:1074-1096): a fragment of Text nodes
@@ -855,7 +1050,7 @@ impl Dom {
 
 /// writeText (Html.zig:936-956).
 fn write_text(s: &str, state: &mut State<'_>) {
-    if state.transform == TextTransform::MathAuto {
+    if state.transform.case == TextTransformCase::MathAuto {
         let mut chars = s.chars();
         if let Some(character) = chars.next().filter(|_| chars.next().is_none()) {
             let mapped = style::values::specified::text::math_auto_char(character);
@@ -863,7 +1058,7 @@ fn write_text(s: &str, state: &mut State<'_>) {
             return;
         }
     }
-    if !matches!(state.transform, TextTransform::Uppercase | TextTransform::Lowercase | TextTransform::Capitalize) {
+    if state.transform.inherit || state.transform == TextTransform::None {
         let mark = state.out.len();
         write_rendered_text(s, state);
         for c in state.out[mark..].chars() {
@@ -878,7 +1073,7 @@ fn write_text(s: &str, state: &mut State<'_>) {
     let mark = state.out.len();
     write_rendered_text(s, state);
     let mut in_word = state.in_word;
-    let mapped = apply_text_transform(&state.out[mark..], state.transform, &mut in_word);
+    let mapped = apply_text_transform(&state.out[mark..], state.transform, state.white_space, &mut in_word, state.turkish);
     state.in_word = in_word;
     state.out.truncate(mark);
     state.out.push_str(&mapped);

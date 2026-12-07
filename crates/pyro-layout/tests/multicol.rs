@@ -406,3 +406,14 @@ fn a_spanner_adds_no_scrollable_overflow_beside_the_columns() {
     assert_eq!(p.layout.scroll_width(&p.dom, p.id("a")), 490.0, "a spanner child");
     assert_eq!(p.layout.scroll_width(&p.dom, p.id("b")), 400.0, "a spanner inside a child");
 }
+
+#[test]
+fn nested_balancing_keeps_monolithic_child_whole() {
+    let p = page(
+        "<!doctype html><body style='margin:0'>\
+         <div id=outer style='columns:2'><div id=inner style='columns:2; border-top:solid 3px'>\
+         <div style='height:97px; contain:size'></div></div></div>",
+    );
+    assert_eq!(rect(&p, "outer")[3], 100.0);
+    assert_eq!(rect(&p, "inner")[3], 100.0);
+}

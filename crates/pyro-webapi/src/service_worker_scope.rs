@@ -88,6 +88,8 @@ pub(crate) struct FetchJob {
     pub preload: Option<String>,
     /// Static routing timing info shared with the response sink wrapper.
     pub router_timing: Arc<Mutex<RouterTiming>>,
+    /// Number of redirects already followed for this fetch.
+    pub redirect_count: u8,
 }
 
 /// What a navigation preload request has delivered so far; the net thread fills it, and the
@@ -215,6 +217,7 @@ impl Drop for FetchJob {
     fn drop(&mut self) {
         // Its answer ends here: a cancellation of the request is no longer news to the worker.
         self.net.forget_cancel(self.id);
+        FETCH_SIGNALS.with(|m| m.borrow_mut().remove(&self.id.0));
         if self.head_sent {
             if let Some(mut sink) = self.sink.take() {
                 sink(ResponseEvent::Failed(NetError::Other("The service worker stopped before it finished its response".into())));
@@ -242,6 +245,8 @@ thread_local! {
     static GLUE: RefCell<Option<Persistent>> = const { RefCell::new(None) };
     /// Fetch events waiting for their answer, by key.
     static PENDING: RefCell<FxHashMap<u64, FetchJob>> = RefCell::default();
+    /// Active `FetchEvent.request.signal` objects, keyed by `RequestId.0`.
+    static FETCH_SIGNALS: RefCell<FxHashMap<u64, Persistent>> = RefCell::default();
     static NEXT_KEY: Cell<u64> = const { Cell::new(1) };
     /// Navigation preload requests under way, by the key of the fetch job they belong to.
     static PRELOADS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
@@ -287,6 +292,7 @@ impl Drop for Queued {
 pub(crate) fn tear_down() {
     drop(GLUE.with(|g| g.take()));
     drop(PENDING.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(FETCH_SIGNALS.with(|m| std::mem::take(&mut *m.borrow_mut())));
     drop(PRELOADS.with(|p| std::mem::take(&mut *p.borrow_mut())));
 }
 
@@ -385,13 +391,23 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             "unregister" => QueryKind::Unregister,
             "update" => QueryKind::Update,
             "preload" => QueryKind::Preload { op: a.get(1).to_string()?, value: a.get(2).to_string()? },
-            "showNotification" => QueryKind::ShowNotification {
-                title: a.get(1).to_string()?,
-                tag: a.get(2).to_string()?,
-                options_json: a.get(3).to_string()?,
-            },
+            "showNotification" => {
+                let data = match a.opt(4) {
+                    Some(v) if !v.is_undefined() => Some(crate::structured_clone::encode_for_storage(s, v)?),
+                    _ => None,
+                };
+                QueryKind::ShowNotification {
+                    title: a.get(1).to_string()?,
+                    tag: a.get(2).to_string()?,
+                    options_json: a.get(3).to_string()?,
+                    data,
+                }
+            }
             "getNotifications" => QueryKind::GetNotifications { tag: a.get(1).to_string()? },
             "closeNotification" => QueryKind::CloseNotification(a.get(1).to_number()? as u64),
+            "contentIndexAdd" => QueryKind::ContentIndexAdd { id: a.get(1).to_string()?, json: a.get(2).to_string()? },
+            "contentIndexDelete" => QueryKind::ContentIndexDelete { id: a.get(1).to_string()? },
+            "contentIndexGetAll" => QueryKind::ContentIndexGetAll,
             "navigate" => QueryKind::Navigate { client_id: a.get(1).to_string()?, url: a.get(2).to_string()? },
             other => return Err(JsError::Type(format!("unknown query {other}").into())),
         };
@@ -482,7 +498,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         let info = respond_state(s, a.get(1))?;
         let Some(mut job) = PENDING.with(|p| p.borrow_mut().remove(&key)) else { return Ok(s.undefined()) };
         // Kept for the chunks and the end when the head went out; a refused head dropped the job.
-        if respond_head(&mut job, &info, false) {
+        if respond_head(&mut job, &info, false, version, &p) {
             // The page cancelling the response (its body's `cancel()`, an abort) reaches the
             // worker, which cancels the body it streams.
             let poster = p.clone();
@@ -673,6 +689,10 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("failFetch", fail.value())?;
+    native.set_atom(
+        "makeContentIndex",
+        crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makeContentIndex")?,
+    )?;
     let info = s.object();
     info.set_atom("scope", s.string(&start.scope))?;
     info.set_atom("scriptURL", s.string(&start.script_url))?;
@@ -738,21 +758,59 @@ pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
         ResponseKind::OpaqueRedirect => "opaqueredirect",
     };
     // What script sees of the response: no cookies, and nothing of an opaque one's headers.
+    let internal_headers: Vec<(String, String)> = head
+        .headers
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()))
+        .collect();
     let headers: Vec<(String, String)> = if matches!(head.kind, ResponseKind::Opaque | ResponseKind::OpaqueRedirect) {
         Vec::new()
     } else {
-        head.headers
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
-            .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()))
-            .collect()
+        internal_headers.clone()
     };
-    let body = (!matches!(head.kind, ResponseKind::OpaqueRedirect)).then_some(body);
+    let body = (!matches!(head.kind, ResponseKind::OpaqueRedirect) || !body.is_empty()).then_some(body);
+    let internal_head = (head.kind == ResponseKind::OpaqueRedirect).then_some((head.status.as_u16(), internal_headers));
     // The preload response's own Cross-Origin-Resource-Policy travels with it (checked where it is used).
     let corp = head.headers.get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    match crate::response::stored(s, corp.as_deref(), kind, head.url.as_str(), head.status.as_u16(), head.status_text.clone(), headers, head.redirected, head.timing.timing_allow_failed, body) {
+    match crate::response::stored_with_internal_head(
+        s,
+        corp.as_deref(),
+        kind,
+        head.url.as_str(),
+        head.status.as_u16(),
+        head.status_text.clone(),
+        headers,
+        head.redirected,
+        head.timing.timing_allow_failed,
+        body,
+        internal_head.as_ref(),
+    ) {
         Ok(response) => call(s, "preloadDone", &[s.number(key as f64), response]),
         Err(_) => failure("The service worker navigation preload response could not be made"),
+    }
+}
+
+/// The page aborted an intercepted `fetch()` whose `FetchEvent` may still be in flight:
+/// abort `FetchEvent.request.signal` with the serialized abort reason and cancel streaming if
+/// headers already went out.
+pub(crate) fn abort_fetch(s: &Scope<'_>, request_id: u64, reason: &crate::structured_clone::WireMessage) {
+    if let Some(sig) = FETCH_SIGNALS.with(|m| m.borrow_mut().remove(&request_id)) {
+        let reason_val = crate::structured_clone::decode_with_ports(s, reason)
+            .map(|(v, _)| v)
+            .unwrap_or_else(|_| JsError::dom("AbortError", "Fetch aborted").to_value(s));
+        if let Some(sig_data) = s.unwrap::<crate::abort::AbortSignal>(sig.get(s)) {
+            sig_data.abort(s, reason_val);
+        }
+    }
+    let cancel_key = PENDING.with(|p| {
+        p.borrow()
+            .iter()
+            .find(|(_, job)| job.id.0 == request_id && job.head_sent)
+            .map(|(k, _)| *k)
+    });
+    if let Some(key) = cancel_key {
+        fetch_cancelled(s, key);
     }
 }
 
@@ -802,7 +860,7 @@ fn relay_opaque(
             return;
         }
     };
-    if !respond_head(&mut job, info, true) {
+    if !respond_head(&mut job, info, true, version, poster) {
         return;
     }
     let poster = poster.clone();
@@ -822,12 +880,18 @@ fn relay_opaque(
 /// The head of the `respondWith` response, as the network would have given it (`info`: the
 /// Response's own type, status, status text, header list and URL). `true`: it went to the sink and
 /// the job awaits `respondChunk`/`respondEnd`; `false`: refused (the request failed) or no longer there.
-fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: bool) -> bool {
+fn respond_head(
+    job: &mut FetchJob,
+    info: &crate::response::RespondInfo,
+    relay: bool,
+    version: u64,
+    poster: &RemotePoster,
+) -> bool {
     let (Some(request), Some(mut sink)) = (job.request.take(), job.sink.take()) else { return false };
     let fail = |mut sink: ResponseSink, reason: &str| {
         sink(ResponseEvent::Failed(NetError::Other(format!("The service worker's response failed: {reason}"))));
     };
-    let kind = info.kind;
+    let mut kind = info.kind;
     // An opaque response's bytes only ever go on through the native relay, never with a head and a
     // body script streams.
     if info.opaque_with_bytes && !relay {
@@ -846,6 +910,13 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
     };
     if unsuitable {
         fail(sink, "its type does not suit the request's mode");
+        return false;
+    }
+    if kind == ResponseKind::Opaque
+        && matches!(info.internal_status, 206 | 416)
+        && !request.headers.contains_key(pyro_net::http::header::RANGE)
+    {
+        fail(sink, "an opaque partial/416 response cannot answer a request without a Range header");
         return false;
     }
     let status = match (StatusCode::from_u16(info.status), kind) {
@@ -879,6 +950,132 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         }
     }
     let mut url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
+    // Fetch "main fetch": a non-navigation redirect response returned by a service worker
+    // (such as `Response.redirect(...)` or a synthetic 301/302/303/307/308 + `Location`) must be
+    // handled according to `request.redirect` (error -> fail, manual -> opaqueredirect, follow -> hop).
+    let locations: Vec<&[u8]> = if !navigation
+        && kind != ResponseKind::OpaqueRedirect
+        && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+    {
+        headers.get_all(pyro_net::http::header::LOCATION).iter().map(|v| v.as_bytes()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut redirected = info.redirected;
+    if !locations.is_empty() {
+        match request.redirect {
+            pyro_net::RedirectMode::Error => {
+                fail(sink, "cannot follow redirect with redirect mode 'error'");
+                return false;
+            }
+            pyro_net::RedirectMode::Manual => {
+                kind = ResponseKind::OpaqueRedirect;
+                headers.clear();
+                redirected = false;
+            }
+            pyro_net::RedirectMode::Follow => {
+                if locations.len() != 1 {
+                    fail(sink, "redirect response has multiple Location headers");
+                    return false;
+                }
+                let Ok(loc_str) = std::str::from_utf8(locations[0]) else {
+                    fail(sink, "redirect response has non-UTF-8 Location header");
+                    return false;
+                };
+                let parsed = match url.as_ref() {
+                    Some(base) => base.join(loc_str.trim()),
+                    None => pyro_net::Url::parse(loc_str.trim()),
+                };
+                let Ok(mut next_url) = parsed else {
+                    fail(sink, "redirect response has an invalid Location header");
+                    return false;
+                };
+                if next_url.fragment().is_none() && request.url.fragment().is_some() {
+                    next_url.set_fragment(request.url.fragment());
+                }
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    fail(sink, "cannot redirect to non-HTTP(S) URL");
+                    return false;
+                }
+                if job.redirect_count >= 20 {
+                    fail(sink, "too many redirects");
+                    return false;
+                }
+                if request.csp.as_ref().is_some_and(|csp| !csp.allows_redirect(&next_url)) {
+                    sink(ResponseEvent::Failed(NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into())));
+                    return false;
+                }
+                let mut next_req = request.clone();
+                let downgrade_to_get = (matches!(status.as_u16(), 301 | 302)
+                    && next_req.method == pyro_net::http::Method::POST)
+                    || (status.as_u16() == 303
+                        && !matches!(
+                            next_req.method,
+                            pyro_net::http::Method::GET | pyro_net::http::Method::HEAD
+                        ));
+                if downgrade_to_get {
+                    next_req.method = pyro_net::http::Method::GET;
+                    next_req.body = None;
+                    next_req.blob = None;
+                    next_req.body_from_stream = false;
+                    for name in [
+                        pyro_net::http::header::CONTENT_TYPE,
+                        pyro_net::http::header::CONTENT_LENGTH,
+                        pyro_net::http::header::CONTENT_ENCODING,
+                        pyro_net::http::header::CONTENT_LANGUAGE,
+                        pyro_net::http::header::CONTENT_LOCATION,
+                    ] {
+                        next_req.headers.remove(name);
+                    }
+                } else if next_req.body_from_stream {
+                    fail(sink, "cannot redirect request with stream body");
+                    return false;
+                }
+                next_req.record_hop_site();
+                if next_url.origin() != request.url.origin() {
+                    if next_req.mode == pyro_net::RequestMode::SameOrigin {
+                        fail(sink, "cannot redirect same-origin request cross-origin");
+                        return false;
+                    }
+                    if next_req.mode == pyro_net::RequestMode::Cors
+                        || !matches!(next_req.method, pyro_net::http::Method::GET | pyro_net::http::Method::HEAD)
+                    {
+                        next_req.origin = Some("null".to_owned());
+                    }
+                    next_req.headers.remove(pyro_net::http::header::AUTHORIZATION);
+                    next_req.headers.remove(pyro_net::http::header::COOKIE);
+                }
+                next_req.url = next_url;
+                let wrapped_sink: ResponseSink = Box::new(move |event| match event {
+                    ResponseEvent::Response(mut head) => {
+                        head.redirected = true;
+                        sink(ResponseEvent::Response(head));
+                    }
+                    other => sink(other),
+                });
+                let client_id = job.client_id.clone();
+                let resulting_client_id = job.resulting_client_id.clone();
+                let net = job.net.clone();
+                let id = job.id;
+                let redirect_count = job.redirect_count + 1;
+                poster(Box::new(move || {
+                    deliver(
+                        version,
+                        SwUp::FollowRedirect {
+                            client_id,
+                            resulting_client_id,
+                            net,
+                            id,
+                            request: next_req,
+                            sink: wrapped_sink,
+                            redirect_count,
+                        },
+                    );
+                }));
+                return false;
+            }
+        }
+    }
     // An opaque response hides its headers and URL from script; the ones it came with decide the
     // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
@@ -960,7 +1157,7 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         headers,
         mime,
         charset,
-        redirected: false,
+        redirected,
         from_cache: false,
         from_prefetch_cache: false,
         kind,
@@ -1008,6 +1205,28 @@ pub(crate) fn reply(s: &Scope<'_>, id: u64, result: Result<String, (String, Stri
             s,
             "reply",
             &[s.number(id as f64), s.boolean(false), s.undefined(), s.string(&name), s.string(&message)],
+        ),
+    }
+}
+
+pub(crate) fn reply_notifications(
+    s: &Scope<'_>,
+    id: u64,
+    items: &[crate::service_worker::NotificationItem],
+) {
+    QUERIES.with(|q| q.set(q.get().saturating_sub(1)));
+    match crate::service_worker::notifications_to_js(s, items) {
+        Ok(arr) => call(s, "replyValue", &[s.number(id as f64), arr]),
+        Err(err) => call(
+            s,
+            "reply",
+            &[
+                s.number(id as f64),
+                s.boolean(false),
+                s.undefined(),
+                s.string("DataCloneError"),
+                s.string(&err.to_string()),
+            ],
         ),
     }
 }
@@ -1117,14 +1336,24 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         } else {
             destination_name(request.destination)
         },
+        origin: request.origin.clone(),
+        initiator_origin: request.initiator_origin.clone(),
+        initial_site: request.initial_site,
+        origin_tainted: request.origin_tainted,
         headers,
         body: request.body.clone(),
     };
+    let request_id = job.id.0;
     let value = match crate::request::intercepted(s, intercepted) {
         Ok(value) => value,
         // The job drops undispatched: the request goes to the network.
         Err(_) => return,
     };
+    if let Some(req_data) = s.unwrap::<crate::request::Request>(value) {
+        if let Some(sig) = req_data.signal(s) {
+            FETCH_SIGNALS.with(|m| m.borrow_mut().insert(request_id, Persistent::new(s, sig)));
+        }
+    }
     let is_navigation = request.mode == pyro_net::RequestMode::Navigate;
     let preload = job.preload.clone();
     let key = next_key();
@@ -1162,6 +1391,9 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     }
     if PENDING.with(|p| !p.borrow().is_empty()) {
         return Some("service_worker_scope::PENDING");
+    }
+    if FETCH_SIGNALS.with(|m| !m.borrow().is_empty()) {
+        return Some("service_worker_scope::FETCH_SIGNALS");
     }
     if QUERIES.get() != 0 {
         return Some("service_worker_scope::QUERIES");

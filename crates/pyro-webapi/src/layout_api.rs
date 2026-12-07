@@ -20,10 +20,37 @@ fn owner_page(n: &NodeData) -> Rc<PageDom> {
     crate::input::sibling_page_of(n.page(), n.id).unwrap_or_else(|| n.page().clone())
 }
 
+/// SVG 2: an outermost `<svg>` root of an SVG subdocument (`<object>`/`<embed>`/`<iframe>`)
+/// sizes to the container's CSS viewport unless styled otherwise.
+fn nested_svg_root_rect(owner: &PageDom, id: NodeId, mut r: pyro_dom::layout::Rect) -> pyro_dom::layout::Rect {
+    if !owner.is_nested_frame() {
+        return r;
+    }
+    let is_svg_doc_root = {
+        let dom = owner.dom.borrow();
+        let doc = owner.document();
+        dom.is_xml_document(doc)
+            && dom.document_element(doc).ok().flatten() == Some(id)
+            && dom.element(id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "svg")
+            && dom
+                .get_attribute(id, "style")
+                .ok()
+                .flatten()
+                .is_none_or(|s| !s.contains("width") && !s.contains("height"))
+    };
+    if is_svg_doc_root && (r.width > 0.0 || r.height > 0.0) {
+        let layout = owner.layout();
+        r.width = f64::from(layout.inner_width());
+        r.height = f64::from(layout.inner_height());
+    }
+    r
+}
+
 pub(crate) fn bounding_rect<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
     let (page, owner) = (n.page(), &owner_page(n));
     crate::animation_events::layout_flush(owner, n.id);
     let r = owner.layout().bounding_client_rect(&owner.dom.borrow(), n.id);
+    let r = nested_svg_root_rect(owner, n.id, r);
     // HTML-in-Canvas: a drawable element's canvas transform places it (none: as laid out).
     let r = crate::html_in_canvas::transformed_rect(owner, n.id, r);
     crate::canvas::rect_value(s, page, false, r.layout_units())
@@ -35,6 +62,7 @@ pub(crate) fn client_rects<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s
     let rects = owner.layout().client_rects(&owner.dom.borrow(), n.id);
     let mut vals = pyro_js::RootedVec::new();
     for r in rects {
+        let r = nested_svg_root_rect(owner, n.id, r);
         vals.push(s, crate::canvas::rect_value(s, page, false, r.layout_units())?);
     }
     crate::canvas::rect_list(s, page, &vals.iter(s).collect::<Vec<_>>())
@@ -66,6 +94,7 @@ pub(crate) fn range_client_rects(
         Ok(compare(&dom, (node, 0), (start, start_offset)) > 0 && compare(&dom, (node, length(node)?), (end, end_offset)) < 0)
     };
     let mut rects = Vec::new();
+    let mut pending_svg = Vec::new();
     for node in dom.descendants(common).js()? {
         match dom.node_type(node).js()? {
             NodeType::Element => {
@@ -88,23 +117,92 @@ pub(crate) fn range_client_rects(
                 let units: Vec<u16> = data.encode_utf16().collect();
                 let low = |i: u32| units.get(i as usize).is_some_and(|u| (0xDC00..0xE000).contains(u));
                 let high = |i: u32| i > 0 && units.get(i as usize - 1).is_some_and(|u| (0xD800..0xDC00).contains(u));
-                if from > 0 && low(from) && high(from) {
-                    from -= 1;
+                if from != to {
+                    if from > 0 && low(from) && high(from) {
+                        from -= 1;
+                    }
+                    if to < len && low(to) && high(to) {
+                        to += 1;
+                    }
                 }
-                if to < len && low(to) && high(to) {
-                    to += 1;
-                }
-                let part = layout.text_range_rects(&dom, node, from.min(to), to.max(from));
-                if part.is_empty() && from == 0 && to == len && len > 0 {
-                    rects.extend(layout.text_rect(&dom, node));
-                } else {
+                let (a, b) = (from.min(to), to.max(from));
+                let part = layout.text_range_rects(&dom, node, a, b);
+                if !part.is_empty() {
                     rects.extend(part);
+                } else if a < b {
+                    pending_svg.push((rects.len(), node, a, b, from == 0 && to == len && len > 0));
+                } else if from == 0 && to == len && len > 0 {
+                    rects.extend(layout.text_rect(&dom, node));
                 }
             }
             _ => {}
         }
     }
+    if !pending_svg.is_empty() {
+        let mut fallback = Vec::with_capacity(pending_svg.len());
+        for &(_, node, _, _, full) in &pending_svg {
+            fallback.push(full.then(|| layout.text_rect(&dom, node)).flatten());
+        }
+        drop(dom);
+        drop(layout);
+        let mut offset = 0usize;
+        for ((idx, node, a, b, _), fb) in pending_svg.into_iter().zip(fallback) {
+            if let Some(r) = svg_text_range_rect(page, node, a, b).or(fb) {
+                rects.insert(idx + offset, r);
+                offset += 1;
+            }
+        }
+    }
     Ok(rects)
+}
+
+fn svg_text_range_rect(page: &Rc<PageDom>, text_node: NodeId, start: u32, end: u32) -> Option<pyro_dom::layout::Rect> {
+    if start >= end {
+        return None;
+    }
+    crate::animation_events::layout_flush(page, text_node);
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let mut cur = dom.parent_element(text_node).ok().flatten();
+    let mut svg_text_el = None;
+    while let Some(id) = cur {
+        let Ok(el) = dom.element(id) else { break };
+        if el.name.ns != markup5ever::ns!(svg) {
+            break;
+        }
+        if &*el.name.local == "text" {
+            svg_text_el = Some(id);
+            break;
+        }
+        cur = dom.parent_element(id).ok().flatten();
+    }
+    let text_el = svg_text_el?;
+    let tlayout = crate::svg_text::layout_of(page, &dom, &layout, text_el);
+    let mut union: Option<(f64, f64, f64, f64)> = None;
+    for (i, c) in tlayout.chars.iter().enumerate() {
+        if c.cont || c.node != text_node || c.offset < start || c.offset >= end {
+            continue;
+        }
+        let r = tlayout.extent(i);
+        union = Some(match union {
+            None => (r.x, r.y, r.x + r.width, r.y + r.height),
+            Some((x0, y0, x1, y1)) => (x0.min(r.x), y0.min(r.y), x1.max(r.x + r.width), y1.max(r.y + r.height)),
+        });
+    }
+    let (x0, y0, x1, y1) = union?;
+    let ctm = pyro_dom::svg_geometry::screen_ctm(&dom, &layout, text_el);
+    let pt = |x: f64, y: f64| (ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]);
+    let corners = [pt(x0, y0), pt(x1, y0), pt(x0, y1), pt(x1, y1)];
+    let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    Some(pyro_dom::layout::Rect {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(0.0),
+        height: (max_y - min_y).max(0.0),
+    })
 }
 
 /// Range geometry for (start container, start offset, end container, end
@@ -149,6 +247,9 @@ pub(crate) fn range_rect<'s>(
         }
         if t == start && start == end {
             if let Some(rect) = page.layout().text_range_rect(&page.dom.borrow(), t, start_offset, end_offset) {
+                return crate::canvas::rect_value(s, page, false, rect.layout_units());
+            }
+            if let Some(rect) = svg_text_range_rect(page, t, start_offset.min(end_offset), end_offset.max(start_offset)) {
                 return crate::canvas::rect_value(s, page, false, rect.layout_units());
             }
         }
@@ -1434,6 +1535,77 @@ pub(crate) fn scroll_to<'s>(
     scroll_promise(s, page, waiter)
 }
 
+pub(crate) enum PageScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+    BlockStart,
+    BlockEnd,
+    InlineStart,
+    InlineEnd,
+}
+
+/// Executes an HTML `command` page-scroll action (`page-up`, `page-block-end`, etc.) on `target`.
+pub(crate) fn command_page_scroll(page: &Rc<PageDom>, target: NodeId, dir: PageScrollDir) {
+    use PageScrollDir::*;
+    crate::animation_events::layout_flush(page, target);
+    let role = scroll_role(page, target);
+    if role == pyro_dom::layout::ScrollRole::Nothing {
+        return;
+    }
+    let viewport = role == pyro_dom::layout::ScrollRole::Viewport;
+    let (cw, ch, wm, rtl) = {
+        let dom = page.dom.borrow();
+        if !dom.is_connected(target).unwrap_or(false) {
+            return;
+        }
+        let layout = page.layout();
+        let cw = layout.client_width(&dom, target);
+        let ch = layout.client_height(&dom, target);
+        if cw <= 0.0 && ch <= 0.0 {
+            return;
+        }
+        let wm = layout.computed_style_value(&dom, target, "writing-mode");
+        let rtl = layout.computed_style_value(&dom, target, "direction") == "rtl";
+        (cw, ch, wm, rtl)
+    };
+    let step_x = ((cw * 0.875).round() as i32).max(1);
+    let step_y = ((ch * 0.875).round() as i32).max(1);
+    let (dx, dy) = match dir {
+        Up => (None, Some(-step_y)),
+        Down => (None, Some(step_y)),
+        Left => (Some(-step_x), None),
+        Right => (Some(step_x), None),
+        BlockStart | BlockEnd => {
+            let end = matches!(dir, BlockEnd);
+            match wm.as_str() {
+                "vertical-rl" | "sideways-rl" => (Some(if end { -step_x } else { step_x }), None),
+                "vertical-lr" | "sideways-lr" => (Some(if end { step_x } else { -step_x }), None),
+                _ => (None, Some(if end { step_y } else { -step_y })),
+            }
+        }
+        InlineStart | InlineEnd => {
+            let end = matches!(dir, InlineEnd);
+            let forward = if rtl { !end } else { end };
+            match wm.as_str() {
+                "vertical-rl" | "vertical-lr" => (None, Some(if forward { step_y } else { -step_y })),
+                "sideways-lr" => (None, Some(if forward { -step_y } else { step_y })),
+                _ => (Some(if forward { step_x } else { -step_x }), None),
+            }
+        }
+    };
+    let box_target = (!viewport).then_some(target);
+    perform_scroll(page, ScrollBehavior::Auto, &[box_target], |dom, layout| {
+        let moved = if viewport {
+            layout.window_scroll_by(dom, dx, dy)
+        } else {
+            layout.element_scroll_by(dom, target, dx, dy)
+        };
+        moved.then_some(box_target).into_iter().collect()
+    });
+}
+
 pub(crate) fn scroll_get<'s>(s: &Scope<'s>, n: &NodeData, top: bool) -> JsResult<Value<'s>> {
     // Reading a scroll offset sees the current layout (clamped to it).
     crate::animation_events::layout_flush(n.page(), n.id);
@@ -1695,22 +1867,7 @@ pub struct ComputedData {
 
 impl ComputedData {
     fn rendered_document(&self) -> Option<Rc<PageDom>> {
-        let home = &self.el.page;
-        let document = home.dom.borrow().owner_document(self.el.id).ok().flatten()?;
-        let page = if home.document() == document {
-            home.clone()
-        } else {
-            home.hooks()?.frame_tree().into_iter().find(|other| {
-                other.document() == document && Rc::ptr_eq(&other.dom, &home.dom)
-            })?
-        };
-        let mut frame = page.clone();
-        while frame.is_nested_frame() {
-            let crate::page::FrameContainer::Frame(parent, owner) = frame.container() else { return None };
-            parent.layout().client_rect(&parent.dom.borrow(), owner)?;
-            frame = parent;
-        }
-        Some(page)
+        rendered_document_for(&self.el)
     }
 
     /// The computed value of `name` for the element or its pseudo-element.
@@ -1971,10 +2128,14 @@ impl JsClass for ComputedStyle {
             }
             Ok(computed_string(s, &c.value(&name)))
         });
-        def.method("getPropertyPriority", 1, |s, _c, _a| Ok(s.string("")));
+        def.method("getPropertyPriority", 1, |s, _c, a| {
+            let _ = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyPriority")?;
+            Ok(s.string(""))
+        });
         // The longhands, as indexed properties; an element without computed
         // style (not rendered) lists nothing, as in Chrome.
         def.method("item", 1, |s, c, a| {
+            a.require(1, "CSSStyleDeclaration.item")?;
             Ok(computed_item(s, c, to_u32(a.get(0))? as usize).unwrap_or_else(|| s.string("")))
         });
         def.getter("length", |s, c| {
@@ -1989,7 +2150,13 @@ impl JsClass for ComputedStyle {
             Err(pyro_js::JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."))
         });
         def.getter("parentRule", |s, _c| Ok(s.null()));
-        def.method("setProperty", 2, |_s, _c, _a| {
+        def.method("setProperty", 2, |_s, _c, a| {
+            a.require(2, "CSSStyleDeclaration.setProperty")?;
+            let _ = arg_string(&a, 0, "CSSStyleDeclaration.setProperty")?;
+            let _ = null_to_empty(a.get(1))?;
+            if !a.get(2).is_undefined() {
+                let _ = null_to_empty(a.get(2))?;
+            }
             Err::<Value, _>(pyro_js::JsError::dom(
                 "NoModificationAllowedError",
                 "These styles are computed, and therefore read-only.",
@@ -2085,8 +2252,14 @@ impl JsClass for MediaQueryList {
         def.getter("media", |s, m| Ok(s.string(&m.media)));
         def.getter("matches", |s, m| Ok(s.boolean(m.target.page.layout().style().matches_media_list(&m.query))));
         // Legacy aliases of addEventListener/removeEventListener('change').
-        def.method("addListener", 1, |s, m, a| mql_listener(s, m, "addEventListener", a.get(0)));
-        def.method("removeListener", 1, |s, m, a| mql_listener(s, m, "removeEventListener", a.get(0)));
+        def.method("addListener", 1, |s, m, a| {
+            a.require(1, "MediaQueryList.addListener")?;
+            mql_listener(s, m, "addEventListener", a.get(0))
+        });
+        def.method("removeListener", 1, |s, m, a| {
+            a.require(1, "MediaQueryList.removeListener")?;
+            mql_listener(s, m, "removeEventListener", a.get(0))
+        });
         def.accessor(
             "onchange",
             |s, m| crate::target::event_handler(s, &m.target, "change"),
@@ -2122,16 +2295,120 @@ pub fn match_media<'s>(s: &Scope<'s>, page: &Rc<PageDom>, query: String) -> JsRe
 }
 
 pub(crate) fn sync_media_listener(s: &Scope<'_>, object: Object<'_>) {
-    let Some(list) = s.unwrap::<MediaQueryList>(object.value()) else { return };
-    let target = &list.target;
-    if target.page.dom.borrow().has_listener_for(target.key, "change") {
-        crate::target::pin_target(s, &target.page, target.key, object);
+    let (page, key) = if let Some(list) = s.unwrap::<MediaQueryList>(object.value()) {
+        (list.target.page.clone(), list.target.key)
+    } else if let Some(cql) = s.unwrap::<ContainerQueryList>(object.value()) {
+        (cql.target.page.clone(), cql.target.key)
     } else {
-        crate::target::unpin_target(s, &target.page, target.key);
+        return;
+    };
+    if page.dom.borrow().has_listener_for(key, "change") {
+        crate::target::pin_target(s, &page, key, object);
+    } else {
+        crate::target::unpin_target(s, &page, key);
     }
+}
+
+/// Resolves the rendered `PageDom` currently owning `el` (including adopted documents
+/// in the same frame tree), or `None` if in an inactive document or hidden iframe.
+pub(crate) fn rendered_document_for(el: &crate::collections::NodeHold) -> Option<Rc<PageDom>> {
+    let home = &el.page;
+    let document = home.dom.borrow().owner_document(el.id).ok().flatten()?;
+    let page = if home.document() == document {
+        home.clone()
+    } else {
+        home.hooks()?.frame_tree().into_iter().find(|other| {
+            other.document() == document && Rc::ptr_eq(&other.dom, &home.dom)
+        })?
+    };
+    let mut frame = page.clone();
+    while frame.is_nested_frame() {
+        let crate::page::FrameContainer::Frame(parent, owner) = frame.container() else { return None };
+        parent.layout().client_rect(&parent.dom.borrow(), owner)?;
+        frame = parent;
+    }
+    Some(page)
+}
+
+/// Evaluates `query` for `el`, returning `None` when `el` belongs to an inactive document.
+pub(crate) fn evaluate_container_query(
+    el: &crate::collections::NodeHold,
+    query: &pyro_dom::cssom::ContainerQueryList,
+) -> Option<bool> {
+    let page = rendered_document_for(el)?;
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    Some(layout.matches_container_list(&dom, el.id, query))
+}
+
+/// A live `ContainerQueryList` (`PageDom::container_queries`): its target,
+/// element hold, parsed query list, and last `matches` reported.
+pub struct ContainerQueryEntry {
+    pub(crate) target: pyro_dom::events::TargetKey,
+    pub(crate) el: crate::collections::NodeHold,
+    pub(crate) query: Rc<pyro_dom::cssom::ContainerQueryList>,
+    pub(crate) last: std::cell::Cell<bool>,
+}
+
+/// `ContainerQueryList`: an EventTarget returned by `Element.matchContainer(query)`.
+pub struct CqlData {
+    target: crate::target::EventTargetData,
+    el: crate::collections::NodeHold,
+    query: Rc<pyro_dom::cssom::ContainerQueryList>,
+}
+
+impl Drop for CqlData {
+    fn drop(&mut self) {
+        let key = self.target.key;
+        if let Ok(mut lists) = self.target.page.container_queries.try_borrow_mut() {
+            lists.retain(|e| e.target != key);
+        }
+    }
+}
+
+pub struct ContainerQueryList;
+impl JsClass for ContainerQueryList {
+    const NAME: &'static str = "ContainerQueryList";
+    type Data = CqlData;
+    type Parent = crate::target::EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &CqlData| &d.target);
+        def.getter("query", |s, c| Ok(s.string(c.query.query())));
+        def.getter("matches", |s, c| Ok(s.boolean(evaluate_container_query(&c.el, &c.query).unwrap_or(false))));
+        def.accessor(
+            "onchange",
+            |s, c| crate::target::event_handler(s, &c.target, "change"),
+            |s, c, v| crate::target::set_event_handler(s, &c.target, "change", v),
+        );
+    }
+}
+
+/// `Element.prototype.matchContainer(query)`.
+pub fn match_container<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    id: NodeId,
+    query: String,
+) -> JsResult<Object<'s>> {
+    let parsed = pyro_dom::cssom::ContainerQueryList::parse(&query)
+        .ok_or_else(|| pyro_js::JsError::dom("SyntaxError", "Invalid container query list."))?;
+    let parsed = Rc::new(parsed);
+    let el_hold = crate::collections::NodeHold::new(page, id)?;
+    let entry_hold = crate::collections::NodeHold::new(page, id)?;
+    let initial = evaluate_container_query(&el_hold, &parsed).unwrap_or(false);
+    let target = crate::target::EventTargetData::new(page);
+    let key = target.wrapper_identity();
+    page.container_queries.borrow_mut().push(ContainerQueryEntry {
+        target: target.key,
+        el: entry_hold,
+        query: parsed.clone(),
+        last: std::cell::Cell::new(initial),
+    });
+    s.wrap::<ContainerQueryList>(CqlData { target, el: el_hold, query: parsed }, key)
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<ComputedStyle>();
     engine.register::<MediaQueryList>();
+    engine.register::<ContainerQueryList>();
 }

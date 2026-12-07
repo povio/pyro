@@ -587,7 +587,7 @@ fn clamped_cut_end(
         let mut end = None;
         for item in line.items() {
             if let parley::PositionedLayoutItem::GlyphRun(run) = item {
-                for cluster in run.run().visual_clusters() {
+                for cluster in run.visual_clusters() {
                     if !cluster.is_space_or_nbsp() && !cluster.is_hard_line_break() && cluster.advance() > 0.0 {
                         let r_end = cluster.text_range().end;
                         end = Some(end.map_or(r_end, |e: usize| e.max(r_end)));
@@ -615,7 +615,7 @@ fn clamped_cut_end(
     for item in line.items() {
         if let parley::PositionedLayoutItem::GlyphRun(run) = item {
             let mut x = run.offset();
-            for cluster in run.run().visual_clusters() {
+            for cluster in run.visual_clusters() {
                 let adv = cluster.advance();
                 let ws = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || adv <= 0.0;
                 atoms.push((
@@ -1139,9 +1139,15 @@ impl LayoutPassState<'_> {
             .or(clamped_style_size)
             .maybe_max(padding_border_size);
 
+        let height_content_keyword = inputs.sizing_mode == SizingMode::InherentSize && {
+            let content = |keyword: taffy::Dimension| keyword.is_sizing_keyword() && !keyword.is_stretch();
+            let (min, max) = taffy::BlockContainerStyle::own_height_keywords(&style);
+            content(min) || content(max)
+        };
+
         // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
         // is ComputeSize (and thus the container's size is all that we're interested in)
-        if run_mode == RunMode::ComputeSize {
+        if run_mode == RunMode::ComputeSize && !(height_content_keyword && known_dimensions.height.is_none()) {
             if let Size {
                 width: Some(width),
                 height: Some(height),
@@ -1537,6 +1543,13 @@ impl LayoutPassState<'_> {
         let percent_span_edges = inline_layout.percent_span_edges;
         // pyro: an in-flow atomic inline on a central baseline keeps its alphabetic baseline.
         let mut alphabetic_atomics = false;
+        // pyro: for shrink-to-fit containers (`known_dimensions.width` unknown and definite
+        // `available_space.width`), a replaced inline box's min-content width can differ from its
+        // max-content width (e.g. percentage width/max-width: `intrinsic-percent-replaced-028`),
+        // so track per-box min-content widths alongside the max-content widths stored in `ibox.width`.
+        let track_replaced_min = known_dimensions.width.is_none()
+            && matches!(available_space.width, AvailableSpace::Definite(_));
+        let mut replaced_min_widths: Vec<(u64, f32)> = Vec::new();
         for ibox in inline_layout.layout.inline_boxes_mut() {
             // pyro: a span's edge has its width from the build, unless its margin or padding
             // is a percentage: of the containing block's width (CSS 2.1 § 8.3, 8.4), zero for
@@ -1629,6 +1642,7 @@ impl LayoutPassState<'_> {
                 && !style
                     .flags
                     .intersects(StyleFlags::IS_REPLACED | StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT);
+            let is_replaced = style.flags.contains(StyleFlags::IS_REPLACED);
             let contain_layout = box_style.used_containment().contains(Contain::LAYOUT);
             let exports_baseline = !(contain_layout
                 || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
@@ -1639,8 +1653,18 @@ impl LayoutPassState<'_> {
                 ibox.height = 0.0;
                 ibox.baseline = None;
             } else {
-                let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
+                let mut box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
                 let child_id = NodeId::from_u64(ibox.id);
+                if track_replaced_min && is_replaced {
+                    let min_inputs = LayoutInput {
+                        available_space: Size { width: AvailableSpace::MinContent, ..box_inputs.available_space },
+                        ..box_inputs
+                    };
+                    let min_out = self.compute_child_layout(taffy::NodeId::from(ibox.id), min_inputs);
+                    let min_w = (margin.left + margin.right + min_out.size.width) * scale;
+                    replaced_min_widths.push((ibox.id, min_w));
+                    box_inputs.available_space.width = AvailableSpace::MaxContent;
+                }
                 let mut output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
                 // Flex size-only layout omits its baseline, and Taffy's measure
                 // cache strips baselines on ComputeSize cache hits (e.g. during
@@ -1709,6 +1733,8 @@ impl LayoutPassState<'_> {
                 // baseline (`alphabetic_atomics`).
                 let dominant = if !central_line || !exports_baseline {
                     None
+                } else if uses_last_baseline && own_last_baseline {
+                    output.baselines.dominant_last
                 } else if uses_last_baseline {
                     output.baselines.dominant_last.or(output.baselines.dominant_first)
                 } else {
@@ -1838,8 +1864,75 @@ impl LayoutPassState<'_> {
                 // sizes depend on whether this measures under a min-content or max-content
                 // constraint, they are measured here.
                 let content_sizes = inline_layout.content_widths(intrinsic_indent);
-                let min_content_width = content_sizes.min;
                 let max_content_width = content_sizes.max;
+                let mut min_content_width = if replaced_min_widths.is_empty() {
+                    content_sizes.min
+                } else {
+                    let mut saved = Vec::with_capacity(replaced_min_widths.len());
+                    for ibox in inline_layout.layout.inline_boxes_mut() {
+                        if ibox.kind.is_span_edge() {
+                            continue;
+                        }
+                        if let Some(&(_, min_w)) = replaced_min_widths.iter().find(|&&(id, _)| id == ibox.id) {
+                            saved.push((ibox.id, ibox.width));
+                            ibox.width = min_w;
+                        }
+                    }
+                    let min_w = inline_layout.content_widths(intrinsic_indent).min;
+                    for ibox in inline_layout.layout.inline_boxes_mut() {
+                        if ibox.kind.is_span_edge() {
+                            continue;
+                        }
+                        if let Some(&(_, max_w)) = saved.iter().find(|&&(id, _)| id == ibox.id) {
+                            ibox.width = max_w;
+                        }
+                    }
+                    min_w
+                };
+                // Quirks Mode §3.3 (The table cell width calculation quirk): in quirks mode,
+                // adjacent `<img>` boxes inside an auto-width table cell do not break between
+                // each other when calculating min-content width.
+                if self.nodes.quirks_mode
+                    && matches!(available_space.width, AvailableSpace::MinContent | AvailableSpace::Definite(_))
+                    && self.nodes[node_id].primary_styles().is_some_and(|s| {
+                        matches!(
+                            s.get_box().display.inside(),
+                            style::values::specified::box_::DisplayInside::TableCell
+                        ) && matches!(s.get_position().width, style::values::computed::Size::Auto)
+                    })
+                {
+                    let mut run_width = 0.0f32;
+                    let mut max_run_width = 0.0f32;
+                    let mut prev_end: Option<usize> = None;
+                    for ibox in inline_layout.layout.inline_boxes() {
+                        if ibox.kind != parley::InlineBoxKind::InFlow {
+                            continue;
+                        }
+                        let box_w = replaced_min_widths
+                            .iter()
+                            .find(|&&(id, _)| id == ibox.id)
+                            .map_or(ibox.width, |&(_, min_w)| min_w);
+                        let child_node = &self.nodes[NodeId::from_u64(ibox.id)];
+                        let is_img = child_node
+                            .element_data()
+                            .is_some_and(|el| el.name.local == markup5ever::local_name!("img"));
+                        if is_img {
+                            let adjacent = prev_end.is_some_and(|end| {
+                                inline_layout
+                                    .text
+                                    .get(end..ibox.index)
+                                    .is_some_and(|between| between.is_empty())
+                            });
+                            run_width = if adjacent { run_width + box_w } else { box_w };
+                            max_run_width = max_run_width.max(run_width);
+                            prev_end = Some(ibox.index);
+                        } else {
+                            run_width = 0.0;
+                            prev_end = None;
+                        }
+                    }
+                    min_content_width = min_content_width.max(max_run_width);
+                }
 
                 #[cfg(feature = "floats")]
                 let float_width = match available_space.width {
@@ -3749,13 +3842,13 @@ impl LayoutPassState<'_> {
                     // `flex-align-baseline-001..003`, text lines of 16, 20 and 30px). A line holding
                     // an inline-block is positioned by the box's own half height and keeps the half
                     // pixel (`flex-align-baseline-flex-002`, `-flex-004`, `-overflow-002`).
-                    let ascent = ((m.baseline - m.content_block_min_coord) / scale).round();
-                    let descent = ((m.content_block_max_coord - m.baseline) / scale).round();
+                    let ascent = (m.baseline_content_over / scale).round();
+                    let descent = (m.baseline_content_under / scale).round();
                     let half = (ascent + descent) / 2.0;
                     let atomic = line
                         .items()
                         .any(|item| matches!(item, parley::layout::PositionedLayoutItem::InlineBox(_)));
-                    let central = m.content_block_min_coord / scale + if atomic || inline_level { half } else { half.ceil() };
+                    let central = (m.baseline - m.baseline_content_over) / scale + if atomic || inline_level { half } else { half.ceil() };
                     let central = if wm.intersects(stylo_taffy::WritingMode::LINE_INVERTED) {
                         (m.block_min_coord + m.block_max_coord) / scale - central
                     } else {

@@ -124,8 +124,16 @@ where
         "ImageBitmap",
         "ImageBitmapRenderingContext",
         "OffscreenCanvas",
-        "createImageBitmap",
     );
+    def.method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
+}
+
+fn call_create_image_bitmap<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: Args<'s>) -> JsResult<Value<'s>> {
+    let f = MODULE.module(s, page)?.get("createImageBitmap")?;
+    let args: Vec<_> = (0..a.len()).map(|i| a.get(i)).collect();
+    f.as_object()
+        .ok_or_else(|| JsError::Type("createImageBitmap unavailable".into()))?
+        .call(None, &args)
 }
 
 /// The same names on a worker's global (no `WebKitCSSMatrix` there).
@@ -151,8 +159,8 @@ where
         "ImageBitmap",
         "ImageBitmapRenderingContext",
         "OffscreenCanvas",
-        "createImageBitmap",
     );
+    def.method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
     crate::lazy_module::lazy_globals!(
         def,
         crate::webxr::MODULE,
@@ -223,10 +231,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let offscreen = s.function("offscreenContext", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let (w, h) = (a.get(1).to_number()?, a.get(2).to_number()?);
-        let (space, float16, opaque) = context_settings(&a.get(4).to_string()?);
+        let settings = context_settings(&a.get(4).to_string()?);
         let lang = if a.get(5).is_string() { a.get(5).to_string()? } else { String::new() };
         let rtl = a.get(6).to_bool();
-        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16, opaque, lang, rtl)?;
+        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), settings, lang, rtl)?;
         s.set_hidden(context, OFFSCREEN, a.get(0))?;
         page.canvas_used.set(true);
         // An OffscreenCanvas of `transferControlToOffscreen`: its frames go
@@ -260,7 +268,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             },
             _ => None,
         };
-        bitmap_triple(s, ImageHandle { pixmap, width: w, height: h, clean: true, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes: None })
+        bitmap_triple(s, ImageHandle { pixmap, width: w, height: h, clean: true, space: Space::Srgb, display_p3: None, unoriented: None, float_pixels: None, svg_bytes: None })
     })?;
     natives.set_atom("transferWebGL", transfer_webgl.value())?;
     // offscreenElementImageSize(placeholder or null, elementImage or element): HTML-in-Canvas
@@ -316,6 +324,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 height: surface.height(),
                 clean: c.clean.get(),
                 space: c.space,
+                display_p3: None,
                 unoriented: None,
                 float_pixels: c.float_pixels.borrow().clone().map(Arc::new),
                 svg_bytes: None,
@@ -349,7 +358,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // bitmaprenderer OffscreenCanvas without a bitmap gives transferToImageBitmap).
     let blank = s.function("blankBitmap", |s, _this, a| {
         let (w, h) = (size_u32(a.get(0).to_number()?), size_u32(a.get(1).to_number()?));
-        bitmap_triple(s, ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes: None })
+        bitmap_triple(s, ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, display_p3: None, unoriented: None, float_pixels: None, svg_bytes: None })
     })?;
     natives.set_atom("blankBitmap", blank.value())?;
     // encodeImage(handle or null, width, height, type, quality): a bitmaprenderer OffscreenCanvas
@@ -439,14 +448,34 @@ fn parsed_color(value: &str) -> Option<pyro_dom::canvas_color::CanvasColor> {
 /// black (an OffscreenCanvas, a disconnected element).
 fn context_color(c: &ContextData, value: &str) -> Option<pyro_dom::canvas_color::CanvasColor> {
     let black = [0.0, 0.0, 0.0, 1.0];
-    let current = match c.target {
-        Target::Element(canvas) if value.to_ascii_lowercase().contains("currentcolor") => {
-            let color = c.page.try_layout().map(|layout| layout.computed_style_value(&c.page.dom.borrow(), canvas, "color"));
-            color.and_then(|v| pyro_dom::canvas_color::parse(&v, black)).map_or(black, |v| v.rgba)
+    let lower = value.to_ascii_lowercase();
+    let needs_current = lower.contains("currentcolor");
+    let needs_style = lower.contains("accentcolor");
+    if needs_current || needs_style {
+        if let Target::Element(canvas) = c.target {
+            if let Some(layout) = c.page.try_layout() {
+                let dom = c.page.dom.borrow();
+                let current = if needs_current {
+                    let color = layout.computed_style_value(&dom, canvas, "color");
+                    pyro_dom::canvas_color::parse(&color, black).map_or(black, |v| v.rgba)
+                } else {
+                    black
+                };
+                if needs_style {
+                    let style = layout.style().stylo_style(&dom, canvas);
+                    return pyro_dom::canvas_color::parse_in_with_style(
+                        value,
+                        current,
+                        c.space,
+                        style.as_deref(),
+                        Some(layout.viewport()),
+                    );
+                }
+                return pyro_dom::canvas_color::parse_in(value, current, c.space);
+            }
         }
-        _ => black,
-    };
-    pyro_dom::canvas_color::parse_in(value, current, c.space)
+    }
+    pyro_dom::canvas_color::parse_in(value, black, c.space)
 }
 
 /// The color of a [`canvas_color`] serialization.
@@ -643,6 +672,12 @@ pub struct ContextData {
     /// Optional unclamped straight-RGBA `f32` backing for `colorType: "float16"`
     /// canvases when float16 `ImageData` / `ImageBitmap` pixels are drawn or put.
     float_pixels: RefCell<Option<Vec<f32>>>,
+    /// `toneMapping.mode === "extended"`.
+    tone_extended: bool,
+    /// `desynchronized` setting requested at context creation.
+    desynchronized: bool,
+    /// `willReadFrequently` setting requested at context creation.
+    will_read_frequently: bool,
 }
 
 /// pyro: an open layer (HTML canvas layers): what `beginLayer` saved of the state, like a
@@ -717,6 +752,31 @@ impl ContextData {
 
 fn default_font() -> FontSpec {
     text_metrics::parse_font("10px sans-serif", 10.0).expect("default canvas font")
+}
+
+fn to_canvas_space(space: pyro_canvas::codec::DecodedColorSpace) -> Space {
+    match space {
+        pyro_canvas::codec::DecodedColorSpace::Srgb => Space::Srgb,
+        pyro_canvas::codec::DecodedColorSpace::SrgbLinear => Space::SrgbLinear,
+        pyro_canvas::codec::DecodedColorSpace::DisplayP3 => Space::DisplayP3,
+        pyro_canvas::codec::DecodedColorSpace::DisplayP3Linear => Space::DisplayP3Linear,
+    }
+}
+
+fn root_font_metrics(c: &ContextData) -> (f64, f64) {
+    let root = c.page.dom.borrow().document_element(c.page.document()).ok().flatten();
+    let Some(root) = root else { return (16.0, 16.0 * 1.2) };
+    crate::animation_events::layout_flush(&c.page, root);
+    let size = c
+        .page
+        .try_layout()
+        .map(|layout| layout.computed_style_value(&c.page.dom.borrow(), root, "font-size"))
+        .as_deref()
+        .and_then(|v| v.strip_suffix("px"))
+        .and_then(|n| n.parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(16.0);
+    (size, root_line_height(&c.page))
 }
 
 /// The size relative canvas `font` sizes resolve against: the computed
@@ -1225,21 +1285,29 @@ fn canvas_size(page: &PageDom, canvas: NodeId) -> (u32, u32) {
     (attr("width", 300), attr("height", 150))
 }
 
+#[derive(Clone, Copy)]
+struct CanvasSettings {
+    space: Space,
+    float16: bool,
+    opaque: bool,
+    tone_extended: bool,
+    desynchronized: bool,
+    will_read_frequently: bool,
+}
+
 fn new_context<'s>(
     s: &Scope<'s>,
     page: &Rc<PageDom>,
     target: Target,
     w: u32,
     h: u32,
-    space: Space,
-    float16: bool,
-    opaque: bool,
+    settings: CanvasSettings,
     inherited_lang: String,
     inherited_rtl: bool,
 ) -> JsResult<Object<'s>> {
     let mut surface = Surface::new(w, h);
     // `alpha: false`: an opaque bitmap, black until drawn on.
-    if opaque {
+    if settings.opaque {
         surface.set_opaque();
     }
     let data = ContextData {
@@ -1255,9 +1323,12 @@ fn new_context<'s>(
         path: RefCell::new(Path::default()),
         surface: Rc::new(RefCell::new(surface)),
         clean: Rc::new(Cell::new(true)),
-        space,
-        float16,
+        space: settings.space,
+        float16: settings.float16,
         float_pixels: RefCell::new(None),
+        tone_extended: settings.tone_extended,
+        desynchronized: settings.desynchronized,
+        will_read_frequently: settings.will_read_frequently,
     };
     match target {
         Target::Element(canvas) => {
@@ -1307,6 +1378,9 @@ pub(crate) fn new_paint_context<'s>(
         space: Space::Srgb,
         float16: false,
         float_pixels: RefCell::new(None),
+        tone_extended: false,
+        desynchronized: false,
+        will_read_frequently: false,
     };
     let obj = s.wrap::<PaintRenderingContext2D>(data, None)?;
     Ok((obj, surface_rc))
@@ -1394,7 +1468,7 @@ pub fn get_context<'s>(
     // CanvasRenderingContext2DSettings, converted member by member in
     // dictionary order on every call (canvas2d.js `contextSettings`); a cached
     // context ignores the result.
-    let (space, float16, opaque) = context_settings(&MODULE.helper(s, page, "contextSettings", &[settings])?.to_string()?);
+    let settings = context_settings(&MODULE.helper(s, page, "contextSettings", &[settings])?.to_string()?);
     let element = node_value(s, page, Some(canvas))?;
     let element = element.as_object().ok_or(JsError::ContextDestroyed)?;
     if let Some(existing) = s.get_hidden(element, CONTEXT_2D)? {
@@ -1404,7 +1478,7 @@ pub fn get_context<'s>(
         return Ok(s.null());
     }
     let (w, h) = canvas_size(page, canvas);
-    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16, opaque, String::new(), false)?;
+    let context = new_context(s, page, Target::Element(canvas), w, h, settings, String::new(), false)?;
     page.canvas_used.set(true);
     s.set_hidden(element, CONTEXT_2D, context.value())?;
     // The context lives on the element's wrapper, and the bitmap with it (the
@@ -1419,18 +1493,21 @@ pub fn get_context<'s>(
     Ok(context.value())
 }
 
-/// The color space, whether `colorType` is "float16" and whether the context is opaque
-/// (`alpha: false`), from canvas2d.js `contextSettings` ("display-p3", "srgb float16",
-/// "srgb opaque", ...).
-fn context_settings(settings: &str) -> (Space, bool, bool) {
+/// The parsed `CanvasRenderingContext2DSettings` from canvas2d.js `contextSettings`
+/// ("display-p3", "srgb float16", "srgb opaque tone-extended", ...).
+fn context_settings(settings: &str) -> CanvasSettings {
     let mut words = settings.split(' ');
     let space = words.next().and_then(Space::parse).unwrap_or_default();
-    let (mut float16, mut opaque) = (false, false);
+    let (mut float16, mut opaque, mut tone_extended, mut desynchronized, mut will_read_frequently) =
+        (false, false, false, false, false);
     for word in words {
         float16 |= word == "float16";
         opaque |= word == "opaque";
+        tone_extended |= word == "tone-extended";
+        desynchronized |= word == "desync";
+        will_read_frequently |= word == "will-read";
     }
-    (space, float16, opaque)
+    CanvasSettings { space, float16, opaque, tone_extended, desynchronized, will_read_frequently }
 }
 
 /// The `colorSpace` member of a settings dictionary (`default` when absent);
@@ -1464,6 +1541,13 @@ fn convert_bitmap(bitmap: Bitmap, from: Space, to: Space) -> Option<Bitmap> {
 
 /// `handle` with its pixels in `space`.
 fn handle_in(mut handle: ImageHandle, space: Space) -> ImageHandle {
+    if space == Space::DisplayP3 {
+        if let Some(p3) = handle.display_p3.take() {
+            handle.pixmap = Some(p3);
+            handle.space = Space::DisplayP3;
+            return handle;
+        }
+    }
     if handle.space != space {
         handle.pixmap = handle.pixmap.and_then(|p| convert_bitmap(p, handle.space, space));
         handle.space = space;
@@ -1622,8 +1706,11 @@ struct ImageHandle {
     height: u32,
     clean: bool,
     /// The color space of `pixmap`'s values (a canvas's, an ImageData's;
-    /// decoded images are sRGB).
+    /// decoded images are sRGB unless decoded directly to Display P3).
     space: Space,
+    /// Optional Display P3 pixels decoded directly from a non-sRGB, non-Display-P3 RGB ICC profile
+    /// (e.g., Adobe RGB), used when drawn onto a Display P3 canvas without sRGB intermediate loss.
+    display_p3: Option<Bitmap>,
     /// Unoriented pixels when created from an EXIF-oriented `<img>` via `createImageBitmap`,
     /// used when drawn onto a `<canvas style="image-orientation: none">`.
     unoriented: Option<Bitmap>,
@@ -1688,7 +1775,7 @@ fn frame_canvas_snapshot<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<
     let realm = value.as_object().and_then(|o| s.object_realm(o)).ok_or_else(invalid)?;
     let home = realm.scope()?;
     let source_page = crate::target::page_of(&home)?;
-    let source = image_source(&home, &source_page, home.rehome(value), "VideoFrame", false, None, true)?.ok_or_else(invalid)?;
+    let source = image_source(&home, &source_page, home.rehome(value), "VideoFrame", false, None, true, Space::Srgb, false)?.ok_or_else(invalid)?;
     // The frame's pixels are sRGB (its colorSpace says so).
     let source = handle_in(source, Space::Srgb);
     if !source.clean {
@@ -1729,6 +1816,139 @@ fn frame_canvas_snapshot<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<
     Ok(result.value())
 }
 
+/// Validates an `ImageBitmapSource` argument for Shape Detection (`FaceDetector`/`BarcodeDetector`/`TextDetector`).
+pub(crate) fn check_shape_detection_source(s: &Scope<'_>, page: &Rc<PageDom>, value: Value<'_>) -> JsResult<()> {
+    let not_source = || {
+        JsError::Type("Failed to execute 'detect': parameter 1 is not of type 'ImageBitmapSource'.".into())
+    };
+    if !value.is_object() {
+        return Err(not_source());
+    }
+    if s.unwrap::<crate::file::Blob>(value).is_some() {
+        return Err(JsError::dom("NotSupportedError", "Blob image sources are not supported."));
+    }
+    if let Some(n) = s.unwrap::<crate::node::Node>(value) {
+        let source_page = n.page().clone();
+        let (is_html, local) = {
+            let dom = source_page.dom.borrow();
+            let e = dom.element(n.id).map_err(|_| not_source())?;
+            (e.is_html(), e.name.local.to_string())
+        };
+        if !is_html && local == "image" {
+            return Err(JsError::dom("NotSupportedError", "SVGImageElement image sources are not supported."));
+        }
+        if is_html && local == "img" {
+            if !source_page.image_complete(n.id) {
+                return Err(JsError::dom("InvalidStateError", "The HTMLImageElement provided is not complete."));
+            }
+            let has_source = {
+                let dom = source_page.dom.borrow();
+                let in_picture = dom
+                    .parent(n.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| dom.element(p).ok())
+                    .is_some_and(|e| e.is_html() && &*e.name.local == "picture");
+                in_picture
+                    || ["src", "srcset"].iter().any(|name| {
+                        dom.get_attribute(n.id, name).ok().flatten().is_some_and(|v| !v.trim().is_empty())
+                    })
+            };
+            if !has_source {
+                return Err(JsError::dom("InvalidStateError", "The HTMLImageElement provided has no source."));
+            }
+            return match source_page.dom.borrow().natural_size(n.id) {
+                Some((w, h)) if w <= 0.0 || h <= 0.0 => Ok(()),
+                Some(_) => {
+                    source_page.adopt_available_image_bytes(n.id);
+                    if let Some((_, clean)) = source_page.image_pixmap_raw(n.id, false) {
+                        if !clean {
+                            return Err(JsError::dom("SecurityError", "The HTMLImageElement provided is not origin-clean."));
+                        }
+                    }
+                    Ok(())
+                }
+                None => Err(JsError::dom("InvalidStateError", "The HTMLImageElement provided is in the 'broken' state.")),
+            };
+        }
+        if is_html && local == "video" {
+            let Some((_, clean)) = crate::media::current_frame(&source_page, n.id) else {
+                return Err(JsError::dom("InvalidStateError", "The HTMLVideoElement has no current frame."));
+            };
+            if !clean {
+                return Err(JsError::dom("SecurityError", "The HTMLVideoElement provided is not origin-clean."));
+            }
+            return Ok(());
+        }
+        if is_html && local == "canvas" {
+            let (w, h) = canvas_size(&source_page, n.id);
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            if let Some(handle) = image_source(s, page, value, "detect", false, None, true, Space::Srgb, false)? {
+                if !handle.clean {
+                    return Err(JsError::dom("SecurityError", "The canvas image source is not origin-clean."));
+                }
+            }
+            return Ok(());
+        }
+        return Err(not_source());
+    }
+    let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)) else {
+        return Err(not_source());
+    };
+    let home = realm.scope()?;
+    let source_page = crate::target::page_of(&home)?;
+    let source = MODULE.helper(&home, &source_page, "sourceOf", &[home.rehome(value), home.boolean(true)])?;
+    if source.is_null() {
+        if let Some(module) = VIDEO_FRAMES.existing(&home, &source_page)? {
+            if let Some(source_of) = module.get("canvasSource")?.as_object() {
+                if !source_of.call(None, &[home.rehome(value), home.boolean(true)])?.is_null() {
+                    return Err(JsError::dom("NotSupportedError", "VideoFrame image sources are not supported."));
+                }
+            }
+        }
+        return Err(not_source());
+    }
+    let Some(desc) = source.as_object().filter(|_| source.is_array()) else {
+        return Err(not_source());
+    };
+    match desc.get_index(0)?.to_number()? as u32 {
+        0 => {
+            let Some(handle) = handle_of(desc.get_index(1)?)? else {
+                return Err(JsError::dom("InvalidStateError", "The ImageBitmap is closed."));
+            };
+            if !handle.clean {
+                return Err(JsError::dom("SecurityError", "The ImageBitmap provided is not origin-clean."));
+            }
+            Ok(())
+        }
+        1 => {
+            let (w, h) = (size_u32(desc.get_index(2)?.to_number()?), size_u32(desc.get_index(3)?.to_number()?));
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            if let Some(c) = home.unwrap::<OffscreenCanvasRenderingContext2D>(desc.get_index(1)?) {
+                if !c.clean.get() {
+                    return Err(JsError::dom("SecurityError", "The OffscreenCanvas provided is not origin-clean."));
+                }
+            }
+            Ok(())
+        }
+        2 => {
+            let data = desc.get_index(1)?;
+            let empty = data.as_object().is_none_or(|o| o.get_atom("byteLength").ok().and_then(|v| v.to_number().ok()).unwrap_or(0.0) == 0.0);
+            if empty {
+                return Err(JsError::dom("InvalidStateError", "The ImageData buffer has been detached."));
+            }
+            Ok(())
+        }
+        3 => Err(JsError::dom("NotSupportedError", "Blob image sources are not supported.")),
+        5 => Err(JsError::dom("NotSupportedError", "VideoFrame image sources are not supported.")),
+        _ => Err(not_source()),
+    }
+}
+
 /// An image argument's pixels: `Ok(None)` when it has none to give yet
 /// (an image still loading, a video), errors as HTML specifies.
 fn image_source(
@@ -1739,6 +1959,8 @@ fn image_source(
     image_data: bool,
     draw_target: Option<Target>,
     color_space_conversion: bool,
+    target_space: Space,
+    ignore_exif: bool,
 ) -> JsResult<Option<ImageHandle>> {
     let not_source = || {
         JsError::Type(format!(
@@ -1802,7 +2024,9 @@ fn image_source(
                 // createImageBitmap (`image_data`) takes the image's own media, as its EXIF
                 // orientation shows it, whatever the element's style (WPT
                 // imagebitmap-replication-exif-orientation).
-                let from_image = image_data || {
+                let from_image = if image_data {
+                    !ignore_exif
+                } else {
                     let src_oriented = {
                         let dom = source_page.dom.borrow();
                         source_page.layout.borrow().computed_style_value(&dom, n.id, "image-orientation") != "none"
@@ -1840,20 +2064,16 @@ fn image_source(
                         pixmap: Some(pixmap),
                         clean,
                         space: Space::Srgb,
+                        display_p3: None,
                         unoriented: None,
                         float_pixels: None,
                         svg_bytes: svg_bytes.clone(),
                     }));
                 }
-                Ok(source_page.image_pixmap_with_cicp(n.id, from_image).map(|(pixmap, clean, cicp)| {
-                    let space = match cicp {
-                        Some([1, 8, 0, 1]) => Space::SrgbLinear,
-                        Some([12, 13, 0, 1]) => Space::DisplayP3,
-                        Some([12, 8, 0, 1]) => Space::DisplayP3Linear,
-                        _ => Space::Srgb,
-                    };
-                    let unoriented = if image_data && !is_svg {
-                        source_page.image_pixmap_with_cicp(n.id, false).map(|(p, _, _)| p)
+                Ok(source_page.image_pixmap_with_space(n.id, from_image).map(|(pixmap, clean, decoded_space, display_p3)| {
+                    let space = to_canvas_space(decoded_space);
+                    let unoriented = if image_data && !is_svg && !ignore_exif {
+                        source_page.image_pixmap_with_space(n.id, false).map(|(p, _, _, _)| p)
                     } else {
                         None
                     };
@@ -1863,6 +2083,7 @@ fn image_source(
                         pixmap: Some(pixmap),
                         clean,
                         space,
+                        display_p3,
                         unoriented,
                         float_pixels: None,
                         svg_bytes,
@@ -1894,6 +2115,7 @@ fn image_source(
                             height: h,
                             clean: c.clean.get(),
                             space: c.space,
+                            display_p3: None,
                             unoriented: None,
                             float_pixels: c.float_pixels.borrow().clone().map(Arc::new),
                             svg_bytes: None,
@@ -1908,7 +2130,7 @@ fn image_source(
                             // A bitmaprenderer canvas is its bitmap, at the bitmap's size.
                             Some(Some(bitmap)) => bitmap,
                             Some(None) => {
-                                ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes: None }
+                                ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, display_p3: None, unoriented: None, float_pixels: None, svg_bytes: None }
                             }
                             // A placeholder shows its OffscreenCanvas's last frame.
                             None => match placeholder_frame(&source_page, n.id) {
@@ -1918,12 +2140,13 @@ fn image_source(
                                     height: frame.height,
                                     clean: frame.clean,
                                     space: Space::Srgb,
+                                    display_p3: None,
                                     unoriented: None,
                                     float_pixels: None,
                                     svg_bytes: None,
                                 },
                                 None => {
-                                    ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes: None }
+                                    ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, display_p3: None, unoriented: None, float_pixels: None, svg_bytes: None }
                                 }
                             },
                         }
@@ -1941,6 +2164,7 @@ fn image_source(
                     height: frame.height,
                     clean,
                     space: Space::Srgb,
+                    display_p3: None,
                     unoriented: None,
                     float_pixels: None,
                     svg_bytes: None,
@@ -1987,7 +2211,7 @@ fn image_source(
                 };
                 let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
                 let svg_bytes = (image_data && pyro_canvas::codec::is_svg(bytes.bytes())).then(|| SvgBytes::Lease(bytes.clone()));
-                Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes }))
+                Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb, display_p3: None, unoriented: None, float_pixels: None, svg_bytes }))
             }
             _ => Err(not_source()),
         };
@@ -2005,7 +2229,11 @@ fn image_source(
                     }
                     _ => true,
                 };
-                source = source_of.call(None, &[value, s.boolean(use_orientation)])?;
+                let space_arg = s.string(match target_space {
+                    Space::DisplayP3 => "display-p3",
+                    _ => "srgb",
+                });
+                source = source_of.call(None, &[value, s.boolean(use_orientation), space_arg])?;
             }
         }
     }
@@ -2045,12 +2273,13 @@ fn image_source(
                         height: h,
                         clean: c.clean.get(),
                         space: c.space,
+                        display_p3: None,
                         unoriented: None,
                         float_pixels: c.float_pixels.borrow().clone().map(Arc::new),
                         svg_bytes: None,
                     }
                 }
-                None => ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes: None },
+                None => ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb, display_p3: None, unoriented: None, float_pixels: None, svg_bytes: None },
             }))
         }
         // An ImageData or a buffer-backed VideoFrame, both with straight RGBA
@@ -2060,7 +2289,9 @@ fn image_source(
             let data = typed_bytes(s, desc.get_index(1)?)?;
             let pixmap = pyro_canvas::pixmap_from_straight(data, w, h).and_then(Bitmap::new);
             let (width, height, space, float_pixels) = if kind == 5 {
-                (size_u32(desc.get_index(4)?.to_number()?), size_u32(desc.get_index(5)?.to_number()?), Space::Srgb, None)
+                let space = desc.get_index(6)?;
+                let space = if space.is_string() { Space::parse(&space.to_string()?) } else { None };
+                (size_u32(desc.get_index(4)?.to_number()?), size_u32(desc.get_index(5)?.to_number()?), space.unwrap_or(Space::Srgb), None)
             } else {
                 // An ImageData's values are in its colorSpace.
                 let space = desc.get_index(4)?;
@@ -2077,46 +2308,34 @@ fn image_source(
                 };
                 (w, h, space.unwrap_or_default(), float_pixels)
             };
-            Ok(Some(ImageHandle { pixmap, width, height, clean: true, space, unoriented: None, float_pixels, svg_bytes: None }))
+            Ok(Some(ImageHandle { pixmap, width, height, clean: true, space, display_p3: None, unoriented: None, float_pixels, svg_bytes: None }))
         }
         3 => {
             let blob = s.unwrap::<crate::file::Blob>(desc.get_index(1)?).ok_or_else(not_source)?;
             let budget = page.raster_budget().ok_or_else(|| JsError::dom("InvalidStateError", "No active document."))?;
             let svg_bytes = (image_data && pyro_canvas::codec::is_svg(&blob.bytes))
                 .then(|| SvgBytes::Bytes(Arc::from(&*blob.bytes)));
-            let (pixmap, space) = if !color_space_conversion {
+            let oriented = !ignore_exif;
+            let (pixmap, space, display_p3) = if !color_space_conversion {
                 let pixmap = pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
-                    .or_else(|| pyro_canvas::codec::decode_bitmap(&blob.bytes, true, &budget))
+                    .or_else(|| pyro_canvas::codec::decode_bitmap(&blob.bytes, oriented, &budget))
                     .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?;
-                (pixmap, Space::Srgb)
+                (pixmap, Space::Srgb, None)
+            } else if let Some(wide) =
+                pyro_canvas::codec::decode_wide_gamut_bitmap(&blob.bytes, oriented, &budget)
+            {
+                (wide.pixmap, to_canvas_space(wide.space), wide.display_p3)
             } else {
-                let cicp = pyro_canvas::codec::png_cicp(&blob.bytes);
-                match cicp {
-                    Some([1, 8, 0, 1]) => (
-                        pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
-                            .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
-                        Space::SrgbLinear,
-                    ),
-                    Some([12, 13, 0, 1]) => (
-                        pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
-                            .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
-                        Space::DisplayP3,
-                    ),
-                    Some([12, 8, 0, 1]) => (
-                        pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
-                            .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
-                        Space::DisplayP3Linear,
-                    ),
-                    _ => (
-                        // As its EXIF orientation shows it (imageOrientation "from-image").
-                        pyro_canvas::codec::decode_bitmap(&blob.bytes, true, &budget)
-                            .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
-                        Space::Srgb,
-                    ),
-                }
+                // As its EXIF orientation shows it (unless imageOrientation is "none").
+                (
+                    pyro_canvas::codec::decode_bitmap(&blob.bytes, oriented, &budget)
+                        .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
+                    Space::Srgb,
+                    None,
+                )
             };
             let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean: true, space, unoriented: None, float_pixels: None, svg_bytes }))
+            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean: true, space, display_p3, unoriented: None, float_pixels: None, svg_bytes }))
         }
         // pyro: a CSSImageValue: the image of its `url()` from the list of available images
         // (nothing while it is not loaded), shown as its EXIF orientation says.
@@ -2131,9 +2350,64 @@ fn image_source(
             };
             let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
             let svg_bytes = (image_data && pyro_canvas::codec::is_svg(bytes.bytes())).then(|| SvgBytes::Lease(bytes));
-            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes }))
+            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb, display_p3: None, unoriented: None, float_pixels: None, svg_bytes }))
         }
         _ => Err(not_source()),
+    }
+}
+
+/// Validates an `ImageBitmapSource` for Shape Detection (`FaceDetector`, `BarcodeDetector`, `TextDetector`):
+/// returns `Ok(true)` for a usable non-empty image, `Ok(false)` for a zero-dimension SVG/image,
+/// or `Err(InvalidStateError / SecurityError / TypeError)`.
+pub(crate) fn inspect_image_bitmap_source<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    value: Value<'s>,
+    what: &str,
+) -> JsResult<bool> {
+    let mut is_svg_image = false;
+    if let Some(n) = s.unwrap::<crate::node::Node>(value) {
+        let source_page = n.page().clone();
+        let local = {
+            let dom = source_page.dom.borrow();
+            dom.element(n.id)
+                .ok()
+                .filter(|e| e.is_html() || &*e.name.local == "image")
+                .map(|e| e.name.local.to_string())
+        };
+        match local.as_deref() {
+            Some("img") => {
+                if !source_page.image_complete(n.id) || source_page.dom.borrow().natural_size(n.id).is_none() {
+                    return Err(JsError::dom(
+                        "InvalidStateError",
+                        "The HTMLImageElement provided is in an incomplete or broken state.",
+                    ));
+                }
+            }
+            Some("video") => {
+                if crate::media::current_frame(&source_page, n.id).is_none() {
+                    return Err(JsError::dom(
+                        "InvalidStateError",
+                        "The HTMLVideoElement provided has no decoded frame.",
+                    ));
+                }
+            }
+            Some("image") => is_svg_image = true,
+            _ => {}
+        }
+    }
+    match image_source(s, page, value, what, true, None, true, Space::Srgb, false)? {
+        Some(handle) => {
+            if !handle.clean {
+                return Err(JsError::dom("SecurityError", "The image source is cross-origin tainted."));
+            }
+            Ok(handle.width > 0 && handle.height > 0)
+        }
+        None if is_svg_image => Err(JsError::dom(
+            "InvalidStateError",
+            "The SVGImageElement provided is in an incomplete or broken state.",
+        )),
+        None => Ok(false),
     }
 }
 
@@ -2163,7 +2437,8 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     page.canvas_used.set(true);
     let what = "Window.createImageBitmap";
     let color_space_conversion = if a.len() > 6 { a.get(6).to_bool() } else { true };
-    let Some(source) = image_source(s, &page, a.get(0), what, true, None, color_space_conversion)? else {
+    let ignore_exif = a.len() > 7 && a.get(7).to_bool();
+    let Some(source) = image_source(s, &page, a.get(0), what, true, None, color_space_conversion, Space::Srgb, ignore_exif)? else {
         return Err(JsError::dom("InvalidStateError", "The source image could not be decoded."));
     };
     let crop = match a.get(1).as_object() {
@@ -2221,11 +2496,7 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     } else {
         None
     };
-    let pixmap = if svg_sized.is_some() {
-        svg_sized
-    } else if passthrough {
-        source.pixmap
-    } else if let Some(image) = source.pixmap {
+    let transform_bitmap = |image: Bitmap| {
         let mut surface = Surface::new(w, h);
         let mut state = State::new();
         state.image_smoothing = smooth;
@@ -2234,8 +2505,21 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
         }
         surface.draw_image(&image, crop, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), &state.draw_state());
         surface.snapshot()
+    };
+    let is_svg_sized = svg_sized.is_some();
+    let pixmap = if is_svg_sized {
+        svg_sized
+    } else if passthrough {
+        source.pixmap
     } else {
+        source.pixmap.and_then(&transform_bitmap)
+    };
+    let display_p3 = if is_svg_sized {
         None
+    } else if passthrough {
+        source.display_p3
+    } else {
+        source.display_p3.and_then(&transform_bitmap)
     };
     let unoriented = if passthrough { source.unoriented } else { None };
     let float_pixels = if whole && (w, h) == (source.width, source.height) && !flip {
@@ -2243,7 +2527,7 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     } else {
         None
     };
-    bitmap_triple(s, ImageHandle { pixmap, width: w, height: h, clean: source.clean, space: source.space, unoriented, float_pixels, svg_bytes: source.svg_bytes })
+    bitmap_triple(s, ImageHandle { pixmap, width: w, height: h, clean: source.clean, space: source.space, display_p3, unoriented, float_pixels, svg_bytes: source.svg_bytes })
 }
 
 /// A new `Float32Array` holding `floats`.
@@ -2728,15 +3012,40 @@ fn layout_text(c: &ContextData, text: &str, state: &State) -> pyro_canvas::text:
 /// family. The key names the set (no faces: plain layout); the faces are made once per key.
 pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyro_canvas::text::WebFace>>) {
     use std::hash::{Hash, Hasher};
+    // Unquoted generic keywords never match `@font-face` / `FontFace`; quoted ones (e.g. `"serif"`) can.
+    const GENERIC: [&str; 13] = [
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "math",
+        "emoji",
+        "fangsong",
+        "ui-serif",
+        "ui-sans-serif",
+        "ui-monospace",
+        "ui-rounded",
+    ];
     let wanted: Vec<String> = family
         .split(',')
-        .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase())
-        .filter(|f| !f.is_empty())
+        .filter_map(|f| {
+            let trimmed = f.trim();
+            let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\''));
+            let unquoted = trimmed
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_ascii_lowercase();
+            if unquoted.is_empty() || (!quoted && GENERIC.contains(&unquoted.as_str())) {
+                return None;
+            }
+            Some(unquoted)
+        })
         .collect();
     // Generic families only (the common case): no face can be named by them.
-    const GENERIC: [&str; 10] =
-        ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "emoji", "fangsong", "ui-monospace"];
-    if wanted.iter().all(|w| GENERIC.contains(&w.as_str())) {
+    if wanted.is_empty() {
         return (0, Rc::default());
     }
     let named = |name: &str| {
@@ -2796,7 +3105,7 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
     if !matches!(n, 3 | 5) && n < 9 {
         return Err(JsError::Type(format!("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': Valid arities are: [3, 5, 9], but {n} arguments provided.").into()));
     }
-    let Some(source) = image_source(s, &c.page, a.get(0), what, false, Some(c.target), true)? else { return Ok(s.undefined()) };
+    let Some(source) = image_source(s, &c.page, a.get(0), what, false, Some(c.target), true, c.space, false)? else { return Ok(s.undefined()) };
     let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
     let Some(v) = v else { return Ok(s.undefined()) };
     // HTML: the source is converted to the canvas's color space.
@@ -3527,8 +3836,11 @@ impl ContextData {
             o.set_atom("alpha", s.boolean(!c.surface.borrow().is_opaque()))?;
             o.set_atom("colorSpace", s.string(c.space.name()))?;
             o.set_atom("colorType", s.string(if c.float16 { "float16" } else { "unorm8" }))?;
-            o.set_atom("desynchronized", s.boolean(false))?;
-            o.set_atom("willReadFrequently", s.boolean(false))?;
+            o.set_atom("desynchronized", s.boolean(c.desynchronized))?;
+            let tone = s.object();
+            tone.set_atom("mode", s.string(if c.tone_extended { "extended" } else { "standard" }))?;
+            o.set_atom("toneMapping", tone.value())?;
+            o.set_atom("willReadFrequently", s.boolean(c.will_read_frequently))?;
             Ok(o.value())
         });
         def.pure_method("isContextLost", 0, |s, _c, _a| Ok(s.boolean(false)));
@@ -3548,9 +3860,15 @@ impl ContextData {
                 // shorthand also sets fontVariantCaps and fontStretch.
                 let value = dom_string(v)?;
                 let size = font_parent_size(c);
-                // The style read for `lh` is made only for a value that can use it.
-                let lh = if value.to_ascii_lowercase().contains("lh") { font_parent_line_height(c, size) } else { size * 1.2 };
-                if let Some(font) = text_metrics::parse_font_lh(&value, size, lh) {
+                let lower = value.to_ascii_lowercase();
+                // The style read for `lh` or root-relative units is made only when a value uses them.
+                let lh = if lower.contains("lh") { font_parent_line_height(c, size) } else { size * 1.2 };
+                let (root_size, root_lh) = if ["rem", "rlh", "rex", "rch", "rcap", "ric"].iter().any(|u| lower.contains(u)) {
+                    root_font_metrics(c)
+                } else {
+                    (16.0, 16.0 * 1.2)
+                };
+                if let Some(font) = text_metrics::parse_font_with_root(&value, size, lh, root_size, root_lh) {
                     c.state.borrow_mut().font = font;
                 }
                 Ok(())
@@ -4074,7 +4392,7 @@ impl ContextData {
         def.method("createPattern", 2, |s, c, a| {
             let what = "CanvasRenderingContext2D.createPattern";
             a.require(2, what)?;
-            let source = image_source(s, &c.page, a.get(0), what, false, None, true)?;
+            let source = image_source(s, &c.page, a.get(0), what, false, None, true, c.space, false)?;
             let repetition = if a.get(1).is_null() { String::new() } else { dom_string(a.get(1))? };
             let repetition = match repetition.as_str() {
                 "" | "repeat" => "repeat",
@@ -4371,7 +4689,14 @@ pub(crate) fn transfer_control_to_offscreen<'s>(
 /// thread (StructuredSerialize, or its transfer).
 #[derive(Clone)]
 pub(crate) enum CanvasObject {
-    Bitmap { pixmap: Option<Bitmap>, width: u32, height: u32 },
+    Bitmap {
+        pixmap: Option<Bitmap>,
+        width: u32,
+        height: u32,
+        space: Space,
+        display_p3: Option<Bitmap>,
+        float_pixels: Option<Arc<Vec<f32>>>,
+    },
     Offscreen { width: f64, height: f64, placeholder: Option<Arc<Placeholder>>, lang: String, rtl: bool },
     ElementImage {
         width: f64,
@@ -4432,7 +4757,14 @@ pub(crate) fn canvas_object_of(s: &Scope<'_>, value: Value<'_>, transfer: bool) 
         if !handle.clean {
             return Err(JsError::dom("DataCloneError", "An ImageBitmap that is not origin-clean could not be cloned."));
         }
-        return Ok(Some(CanvasObject::Bitmap { pixmap: handle.pixmap, width: handle.width, height: handle.height }));
+        return Ok(Some(CanvasObject::Bitmap {
+            pixmap: handle.pixmap,
+            width: handle.width,
+            height: handle.height,
+            space: handle.space,
+            display_p3: handle.display_p3,
+            float_pixels: handle.float_pixels,
+        }));
     }
     Ok(Some(CanvasObject::Offscreen {
         width: parts.get_index(1)?.to_number()?,
@@ -4462,15 +4794,16 @@ pub(crate) fn make_canvas_object<'s>(s: &Scope<'s>, object: &CanvasObject) -> Js
     let page = crate::target::page_of(s)?;
     page.canvas_used.set(true);
     match object {
-        CanvasObject::Bitmap { pixmap, width, height } => {
+        CanvasObject::Bitmap { pixmap, width, height, space, display_p3, float_pixels } => {
             let handle = ImageHandle {
                 pixmap: pixmap.clone(),
                 width: *width,
                 height: *height,
                 clean: true,
-                space: Space::Srgb,
+                space: *space,
+                display_p3: display_p3.clone(),
                 unoriented: None,
-                float_pixels: None,
+                float_pixels: float_pixels.clone(),
                 svg_bytes: None,
             };
             let made = bitmap_triple(s, handle)?;

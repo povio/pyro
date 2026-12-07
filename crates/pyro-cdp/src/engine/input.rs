@@ -315,10 +315,42 @@ impl EngineHost {
                     }
                     Some(_) => return Err(CdpError::invalid_params("Invalid pointer type")),
                 };
-                // A point over an iframe goes to its document, in its own
-                // viewport coordinates (recursively); only the innermost
-                // document receives the mouse events.
-                let frames = self.frame_chain(native_id, page, p.x, p.y);
+                let main_page = page.clone();
+                let modifiers_val = modifiers(p.modifiers)?;
+                // The left/active press's chain of documents (see `press_chain`): set by the press, spent by the release.
+                let press_chain = self.pages.get(&cmd.page).map(|state| state.press_chain.clone()).unwrap_or_default();
+                let mut frames = self.frame_chain(native_id, main_page.clone(), p.x, p.y);
+                if (p.buttons != 0 || kind == MouseKind::Released) && !press_chain.is_empty() {
+                    if let Some((press_doc, _)) = press_chain.last() {
+                        if !press_doc.is_disposed() {
+                            let left_press_doc = frames.last().is_some_and(|(d, _, _, _)| !Rc::ptr_eq(d, press_doc));
+                            if press_chain.len() == 1
+                                && left_press_doc
+                                && !input::mouse_pending_capture(press_doc)
+                                && input::mouse_has_capture(press_doc)
+                            {
+                                let flush_mouse = MouseInput {
+                                    x: p.x,
+                                    y: p.y,
+                                    button,
+                                    buttons: p.buttons,
+                                    click_count: p.click_count,
+                                    modifiers: modifiers_val,
+                                    delta_x: p.delta_x,
+                                    delta_y: p.delta_y,
+                                    pen,
+                                    ..MouseInput::default()
+                                };
+                                input::flush_mouse_capture_lost(press_doc, &flush_mouse);
+                            }
+                            if input::mouse_has_capture(press_doc) || press_chain.len() > 1 {
+                                if let Some(captured_frames) = self.transform_chain(&press_chain, p.x, p.y) {
+                                    frames = captured_frames;
+                                }
+                            }
+                        }
+                    }
+                }
                 let Some((page, x, y, _)) = frames.last().cloned() else { return Err(CdpError::server("page is gone")) };
                 let mouse = MouseInput {
                     x,
@@ -326,15 +358,15 @@ impl EngineHost {
                     button,
                     buttons: p.buttons,
                     click_count: p.click_count,
-                    modifiers: modifiers(p.modifiers)?,
+                    modifiers: modifiers_val,
                     delta_x: p.delta_x,
                     delta_y: p.delta_y,
                     pen,
                     ..MouseInput::default()
                 };
-                // The left press's chain of documents (see `press_chain`): set by the press, spent by the release.
-                let press_chain = self.pages.get(&cmd.page).map(|state| state.press_chain.clone()).unwrap_or_default();
-                if p.button.as_deref() == Some("left") && matches!(kind, MouseKind::Pressed | MouseKind::Released) {
+                if (kind == MouseKind::Pressed && (p.button.as_deref() == Some("left") || press_chain.is_empty()))
+                    || (kind == MouseKind::Released && p.buttons == 0)
+                {
                     if let Some(state) = self.pages.get_mut(&cmd.page) {
                         state.press_chain = if kind == MouseKind::Pressed {
                             frames.iter().map(|(d, _, _, owner)| (d.clone(), *owner)).collect()
@@ -440,6 +472,20 @@ impl EngineHost {
                     Some(data) => Some(data),
                     None => input::dispatch_mouse_intercepting_drags(&page, kind, &mouse, true).map_err(CdpError::server)?,
                 };
+                let moved_frame_gone = kind == MouseKind::Moved
+                    && (page.is_disposed()
+                        || (!Rc::ptr_eq(&page, &main_page)
+                            && self.with_frame_of_document(cmd.page, &page, |_| ()).is_none()));
+                if moved_frame_gone {
+                    let recovery = self.frame_chain(native_id, main_page, p.x, p.y);
+                    if let Some((r_page, rx, ry, _)) = recovery.last().cloned() {
+                        if !Rc::ptr_eq(&r_page, &page) {
+                            let r_mouse = MouseInput { x: rx, y: ry, ..mouse.clone() };
+                            self.update_frame_hover(cmd.page, &recovery, &r_mouse);
+                            let _ = input::dispatch_mouse_skip_raw(&r_page, &r_mouse);
+                        }
+                    }
+                }
                 if let Some(data) = dragged {
                     if intercept {
                         self.event("Input.dragIntercepted", &drag_data_json(&data), cmd.session_id);
@@ -531,7 +577,8 @@ impl EngineHost {
             return Err(CdpError::invalid_params("TouchCancel must not have any touch points."));
         }
         let state = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?;
-        let active = state.touches.is_active() && state.touch_document.as_ref().is_some_and(|(d, _)| !d.is_disposed());
+        let active = state.touches.is_active()
+            && state.touch_document.as_ref().is_some_and(|(d, _)| !d.is_disposed() || d.is_nested_frame());
         if kind != TouchKind::Start && !active {
             return Err(CdpError::invalid_params("Must send a TouchStart first to start a new touch."));
         }
@@ -596,11 +643,84 @@ impl EngineHost {
                 return Err(CdpError::server("Exceeded maximum touch points limit of 16"));
             }
         }
-        let (document, transforms) = match state.touch_document.clone().filter(|_| active) {
-            Some(found) => found,
+        let mods = Modifiers::from_cdp(p.modifiers & 15);
+        let raw_points = points.clone();
+        let state = self.pages.get_mut(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?;
+        let mut touches = std::mem::take(&mut state.touches);
+        let existing = state.touch_document.clone().filter(|_| active);
+        let mut transitioned = false;
+        let (document, transforms) = match existing {
+            Some((old_doc, old_transforms)) => {
+                if !old_doc.is_disposed() && matches!(kind, TouchKind::Move | TouchKind::End) {
+                    let mut old_points = raw_points.clone();
+                    for t in &mut old_points {
+                        for transform in old_transforms.iter().rev() {
+                            (t.x, t.y) = transform
+                                .inverse_point(t.x, t.y)
+                                .ok_or_else(|| CdpError::server("Touch frame transform is not invertible"))?;
+                        }
+                    }
+                    input::flush_touch_capture_lost(&old_doc, &mut touches, &old_points, mods);
+                }
+                let keep_doc = !old_doc.is_disposed()
+                    && (!matches!(kind, TouchKind::Move | TouchKind::End)
+                        || raw_points.is_empty()
+                        || input::touch_sequence_has_capture(&old_doc, &touches));
+                if keep_doc {
+                    (old_doc, old_transforms)
+                } else {
+                    let first = &raw_points[0];
+                    let frames = self.frame_chain(native_id, main.clone(), first.x, first.y);
+                    let new_doc = frames
+                        .last()
+                        .map(|(d, _, _, _)| d.clone())
+                        .unwrap_or_else(|| main.clone());
+                    if !old_doc.is_disposed() && Rc::ptr_eq(&new_doc, &old_doc) {
+                        (old_doc, old_transforms)
+                    } else {
+                        let frame = self
+                            .with_frame_of_document(cmd.page, &new_doc, |f| (f.parent.clone(), f.owner))
+                            .ok_or_else(|| CdpError::server("Touch frame is gone"))?;
+                        let new_transforms = self.frame_transforms(cmd.page, &frame)?;
+                        let mut new_points = raw_points.clone();
+                        for t in &mut new_points {
+                            for transform in new_transforms.iter().rev() {
+                                (t.x, t.y) = transform
+                                    .inverse_point(t.x, t.y)
+                                    .ok_or_else(|| CdpError::server("Touch frame transform is not invertible"))?;
+                            }
+                        }
+                        let old_live = !old_doc.is_disposed()
+                            && (!old_doc.is_nested_frame()
+                                || self.with_frame_of_document(cmd.page, &old_doc, |_| ()).is_some());
+                        let owner_in_old = if !old_live {
+                            None
+                        } else {
+                            frames.iter().find(|(d, _, _, _)| Rc::ptr_eq(d, &old_doc)).and_then(|(_, _, _, o)| *o)
+                        };
+                        let owner_in_new = if !old_live {
+                            None
+                        } else {
+                            self.ancestor_owner_of_doc(cmd.page, &old_doc, &new_doc)
+                        };
+                        input::cross_frame_touch_transition(
+                            old_live.then_some(&old_doc),
+                            &new_doc,
+                            &mut touches,
+                            &new_points,
+                            owner_in_old,
+                            owner_in_new,
+                            kind == TouchKind::Move,
+                            mods,
+                        );
+                        transitioned = true;
+                        (new_doc, new_transforms)
+                    }
+                }
+            }
             None => {
                 // Touches left down in a document since navigated away from.
-                state.touches.clear();
+                touches.clear();
                 let first = &points[0];
                 let (document, _, _) = self.descend_into_frames(native_id, main, first.x, first.y);
                 let frame = self
@@ -617,15 +737,56 @@ impl EngineHost {
                     .ok_or_else(|| CdpError::server("Touch frame transform is not invertible"))?;
             }
         }
-        let state = self.pages.get_mut(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?;
-        let mut touches = std::mem::take(&mut state.touches);
-        let result =
-            input::dispatch_touch(&document, &mut touches, kind, &points, Modifiers::from_cdp(p.modifiers & 15));
+        let result = if transitioned && kind == TouchKind::Move {
+            Ok(())
+        } else {
+            input::dispatch_touch(&document, &mut touches, kind, &points, mods)
+        };
         if let Some(state) = self.pages.get_mut(&cmd.page) {
             state.touch_document = touches.is_active().then_some((document, transforms));
             state.touches = touches;
         }
         result.map_err(CdpError::server)
+    }
+
+    fn transform_chain(
+        &self,
+        chain: &[(Rc<pyro_webapi::PageDom>, Option<pyro_dom::NodeId>)],
+        mut x: f64,
+        mut y: f64,
+    ) -> Option<Vec<(Rc<pyro_webapi::PageDom>, f64, f64, Option<pyro_dom::NodeId>)>> {
+        let mut out = Vec::with_capacity(chain.len());
+        for (i, (doc, owner)) in chain.iter().enumerate() {
+            if doc.is_disposed() {
+                return None;
+            }
+            out.push((doc.clone(), x, y, *owner));
+            if i + 1 < chain.len() {
+                let owner_id = (*owner)?;
+                (x, y) = super::dom::FrameTransform::of_owner(doc, owner_id)?.inverse_point(x, y)?;
+            }
+        }
+        Some(out)
+    }
+
+    fn ancestor_owner_of_doc(
+        &self,
+        page: crate::target::PageKey,
+        child_doc: &Rc<pyro_webapi::PageDom>,
+        target_parent: &Rc<pyro_webapi::PageDom>,
+    ) -> Option<pyro_dom::NodeId> {
+        let page_id = self.pages.get(&page)?.id;
+        let (mut parent_id, mut owner) = self.with_frame_of_document(page, child_doc, |f| (f.parent.clone(), f.owner))?;
+        while let (Some(pid), Some(own)) = (parent_id, owner) {
+            let (next_parent, next_owner, dom) =
+                self.thread.browser.with_frame(page_id, &pid, |f| (f.parent.clone(), f.owner, f.page_dom.clone()))?;
+            if dom.is_some_and(|d| Rc::ptr_eq(&d, target_parent)) {
+                return Some(own);
+            }
+            parent_id = next_parent;
+            owner = next_owner;
+        }
+        None
     }
 
     /// The documents of the frames under (x, y), outermost (the page's) first, each with the point in its own viewport

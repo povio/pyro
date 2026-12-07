@@ -43,6 +43,8 @@ pub struct ScriptInfo {
     pub inline_text: String,
     pub crossorigin: Option<String>,
     pub integrity: Option<String>,
+    /// The `signature` content attribute (Signature-Based SRI for inline scripts).
+    pub signature: Option<String>,
     /// The `referrerpolicy` content attribute.
     pub referrerpolicy: Option<String>,
     /// The `charset` content attribute of an HTML script (a classic script's
@@ -156,6 +158,8 @@ pub(crate) struct ResourceQueue {
     /// embedder last took them: their current request, and so `currentSrc`, changes in the
     /// microtask the mutation queues (`Dom::take_current_src_updates`).
     pub(crate) current_src_updates: Vec<NodeId>,
+    /// Whether a synchronous post-callback hook needs to inspect preload/web-bundle resource events.
+    pub(crate) hook_pending: bool,
 }
 
 impl Dom {
@@ -204,6 +208,25 @@ impl Dom {
         !self.resources.events.is_empty()
     }
 
+    /// Whether pending preload or web-bundle resource events need a synchronous post-callback pass.
+    pub fn has_pending_resource_hook(&self) -> bool {
+        self.resources.hook_pending
+    }
+
+    /// Marks synchronous preload / web-bundle resource hooks as handled for the events seen so far.
+    pub fn clear_pending_resource_hook(&mut self) {
+        self.resources.hook_pending = false;
+    }
+
+    /// Connected/changed `<style>` nodes still waiting in the resource-event queue.
+    pub fn pending_style_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.resources
+            .events
+            .iter()
+            .filter(|e| e.kind == ResourceKind::StyleText && e.reason != ResourceReason::Removed)
+            .map(|e| e.node)
+    }
+
     /// The `<img>` elements that had a relevant mutation (their `src`, `srcset`, `sizes`,
     /// `width`, `crossorigin` or `referrerpolicy` changed, or they or a `<source>` sibling came
     /// into or left a `<picture>` parent) since the last call, in order, repeated per mutation.
@@ -229,7 +252,7 @@ impl Dom {
     }
 
     /// `node` came into or is about to leave its parent: when that is a `<picture>`, a relevant
-    /// mutation of the `<img>` itself, or of the picture's `<img>` children for a `<source>`.
+    /// mutation of the `<img>` itself, or of following `<img>` siblings for a `<source>`.
     pub(crate) fn note_picture_child_change(&mut self, node: u32) {
         if !self.resources.enabled {
             return;
@@ -242,10 +265,13 @@ impl Dom {
         }
         if self.is_html_img(node) {
             self.note_current_src_update(node);
+            self.push_resource(node, ResourceKind::Img, ResourceReason::SourceChanged);
         } else if self.n(node).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("source")) {
-            let images: Vec<u32> = self.child_idx_iter(parent).filter(|&c| self.is_html_img(c)).collect();
+            let images: Vec<u32> =
+                self.child_idx_iter(parent).skip_while(|&c| c != node).skip(1).filter(|&c| self.is_html_img(c)).collect();
             for img in images {
                 self.note_current_src_update(img);
+                self.push_resource(img, ResourceKind::Img, ResourceReason::SourceChanged);
             }
         }
     }
@@ -270,9 +296,29 @@ impl Dom {
         out
     }
 
+    /// Peeks pending `<link>` preload/prefetch/modulepreload resource events for `document` in
+    /// order, returning `(node, is_removed)` without draining the queue.
+    pub fn peek_preload_events(&self, document: NodeId) -> Vec<(NodeId, bool)> {
+        let mut out = Vec::new();
+        for ev in &self.resources.events {
+            if ev.kind != ResourceKind::Preload {
+                continue;
+            }
+            if self.check(ev.node).is_err() {
+                continue;
+            }
+            if self.owner_document(ev.node).ok().flatten() != Some(document) {
+                continue;
+            }
+            out.push((ev.node, ev.reason == ResourceReason::Removed));
+        }
+        out
+    }
+
     /// Drains pending resource events. Node ids stay valid until the next
     /// `collect_garbage`.
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {
+        self.resources.hook_pending = false;
         let events = std::mem::take(&mut self.resources.events);
         for ev in &events {
             self.release(ev.node);
@@ -374,7 +420,9 @@ impl Dom {
         // pass and walk.
         if self.subtree_has_one_element_at_most(node) {
             self.details_after_insert(node);
-            if (self.iframe_seen || self.is_html_meta(node)) && self.is_connected_idx(node) {
+            if (self.iframe_seen || self.tool_forms_seen || self.is_html_meta(node) || self.is_webmcp_form_idx(node))
+                && self.is_connected_idx(node)
+            {
                 self.iframe_after_parser_insert(node);
             }
             self.media_after_insert(node);
@@ -455,11 +503,17 @@ impl Dom {
                 self.push_resource(node, k, ResourceReason::Connected);
             }
         }
-        if self.is_connected_idx(node) && self.is_autofocus_idx(node) {
-            self.resources.autofocus.push((self.id_of(node), self.id_of(self.n(node).owner_doc)));
-        }
+        self.note_raw_autofocus(node);
         if meta {
             self.process_viewport_meta(node);
+        }
+    }
+
+    /// Records `node` as an autofocus candidate if connected with an `autofocus` attribute
+    /// (shared by mutation connection steps and [`crate::xml::attach`]).
+    pub(crate) fn note_raw_autofocus(&mut self, node: u32) {
+        if self.is_connected_idx(node) && self.is_autofocus_idx(node) {
+            self.resources.autofocus.push((self.id_of(node), self.id_of(self.n(node).owner_doc)));
         }
     }
 
@@ -534,8 +588,7 @@ impl Dom {
                 let later: Vec<u32> = self.child_idx_iter(parent).skip_while(|&c| c != idx).skip(1).filter(|&c| self.is_html_img(c)).collect();
                 for img in later {
                     self.note_current_src_update(img);
-                    let id = self.id_of(img);
-                    self.queue_image_update(id);
+                    self.push_resource(img, ResourceKind::Img, ResourceReason::SourceChanged);
                 }
             }
         }
@@ -582,7 +635,7 @@ impl Dom {
         // An `<img>`'s CORS settings and referrer policy are relevant mutations too (HTML "update
         // the image data" restarts with them).
         let relevant = matches!(local, "src" | "href" | "rel" | "media" | "srcset" | "type" | "disabled" | "data")
-            || (matches!(local, "crossorigin" | "referrerpolicy" | "loading")
+            || (matches!(local, "crossorigin" | "referrerpolicy" | "loading" | "sizes")
                 && self.n(idx).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("img")))
             // pyro: an SVG `<image>`'s CORS settings are its request's mode too (a change is a new
             // request, with its own tainting).
@@ -600,7 +653,7 @@ impl Dom {
             // it is connected (`new Image()`, a tree built before insertion).
             // The loader drops events of a document without a browsing
             // context (template contents, createHTMLDocument).
-            if matches!(local, "src" | "srcset" | "loading")
+            if matches!(local, "src" | "srcset" | "sizes" | "loading")
                 && self.n(idx).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("img"))
             {
                 let reason =
@@ -617,7 +670,7 @@ impl Dom {
             if k == ResourceKind::Script && !script_src {
                 return;
             }
-            let reason = if k == ResourceKind::Img && matches!(local, "src" | "srcset") {
+            let reason = if k == ResourceKind::Img && matches!(local, "src" | "srcset" | "sizes") {
                 ResourceReason::SourceChanged
             } else {
                 ResourceReason::AttrChanged
@@ -720,6 +773,10 @@ impl Dom {
         if self.resources.events.last() != Some(&ev) {
             self.add_ref(ev.node).expect("live resource node");
             self.resources.events.push(ev);
+        }
+        if kind == ResourceKind::Preload || (kind == ResourceKind::Script && self.is_web_bundle_script(idx)) {
+            self.resources.hook_pending = true;
+            self.touch_hook();
         }
     }
 
@@ -853,6 +910,7 @@ impl Dom {
             inline_text,
             crossorigin: e.attr_local(&local_name!("crossorigin")).map(str::to_owned),
             integrity: e.attr_local(&local_name!("integrity")).map(str::to_owned),
+            signature: e.attr_local(&markup5ever::LocalName::from("signature")).map(str::to_owned),
             referrerpolicy: e.attr_local(&markup5ever::LocalName::from("referrerpolicy")).map(str::to_owned),
             charset: if svg { None } else { e.attr_local(&local_name!("charset")).map(str::to_owned) },
             node: script,

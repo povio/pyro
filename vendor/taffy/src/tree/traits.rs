@@ -325,14 +325,14 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
         crate::Rect::NONE
     }
 
-    /// pyro: the containing block's scrollable overflow size, for the positioning pass of a scroll
+    /// pyro: the containing block's scrollable overflow rect, for the positioning pass of a scroll
     /// container (`None` for any other): see [`oof_scrollable_area`](Self::oof_scrollable_area).
-    fn set_oof_scrollable_size(&mut self, _node: NodeId, _size: Option<Size<f32>>) {}
+    fn set_oof_scrollable_size(&mut self, _node: NodeId, _rect: Option<crate::Rect<f32>>) {}
 
-    /// pyro: the size of the scrollable containing block (css-position-4) of an out-of-flow box with a
+    /// pyro: the size and origin of the scrollable containing block (css-position-4) of an out-of-flow box with a
     /// valid default anchor whose containing block `container` is a scroll container, in place of its
-    /// padding box `area`.
-    fn oof_scrollable_area(&self, _node: NodeId, _container: NodeId, _area: Size<f32>) -> Option<Size<f32>> { None }
+    /// padding box `(area, offset)`.
+    fn oof_scrollable_area(&self, _node: NodeId, _container: NodeId, _area: Size<f32>, _offset: crate::Point<f32>) -> Option<(Size<f32>, crate::Point<f32>)> { None }
 
     /// Resolve the position-area rectangle and its normal alignment in the containing block.
     fn oof_anchor_area(&self, _node: NodeId, _container: NodeId, _size: Size<f32>, _offset: crate::Point<f32>, _trial: bool) -> Option<(Size<f32>, crate::Point<f32>, crate::Point<crate::AlignSelf>, crate::Point<f32>)> {
@@ -495,6 +495,43 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
 }
 
 #[cfg(feature = "grid")]
+/// pyro: row-group and row constraints for a table laid out as a grid (`grid_rows_are_table_rows`).
+#[derive(Debug, Clone, Copy)]
+pub struct TableRowGroupSpec {
+    /// First DOM row index belonging to this group (`row_start == row_end` when empty).
+    pub row_start: usize,
+    /// Exclusive end DOM row index belonging to this group.
+    pub row_end: usize,
+    /// Index in the DOM tree's `row_groups` list (`None` for implicit groups of direct `<tr>` children).
+    pub dom_index: Option<usize>,
+    /// Whether this section is a `tbody` (`DisplayInside::TableRowGroup`) or implicit body, which takes
+    /// priority over `thead`/`tfoot` when distributing excess table block size.
+    pub is_tbody: bool,
+    /// Specified CSS length block-size on this row group, if any.
+    pub length_height: Option<f32>,
+    /// Specified CSS percentage block-size on this row group (0.0..=1.0+), if any.
+    pub percent_height: Option<f32>,
+}
+
+#[cfg(feature = "grid")]
+/// pyro: row-group height plan passed into `taffy` grid track sizing for table rows.
+#[derive(Debug, Clone)]
+pub struct TableRowGroupsPlan {
+    /// Row group specifications in visual row order.
+    pub groups: crate::util::sys::Vec<TableRowGroupSpec>,
+    /// Per-DOM-row flag indicating whether the row or a single-row cell has a fixed length height.
+    pub row_constrained: crate::util::sys::Vec<bool>,
+    /// Per-DOM-row percentage height, if specified on the `<tr>`.
+    pub row_percent_height: crate::util::sys::Vec<Option<f32>>,
+    /// Per-DOM-row flag indicating whether `visibility: collapse` applies.
+    pub row_collapsed: crate::util::sys::Vec<bool>,
+    /// Collapsed border gutter subtracted from row track heights in uniform-gutter tables.
+    pub collapsed_gutter: f32,
+    /// Computed heights of empty (`row_start == row_end`) row groups, filled by track sizing.
+    pub empty_group_heights: crate::util::sys::Vec<f32>,
+}
+
+#[cfg(feature = "grid")]
 /// Extends [`LayoutPartialTree`] with getters for the styles required for CSS Grid layout
 pub trait LayoutGridContainer: LayoutPartialTree {
     /// The style type representing the CSS Grid container's styles
@@ -522,6 +559,17 @@ pub trait LayoutGridContainer: LayoutPartialTree {
         false
     }
 
+    /// Whether any in-flow child of this grid has an orthogonal writing mode (`writing-mode` axis
+    /// differs from the container's), so horizontal `ComputeSize` needs row sizing to determine its
+    /// inline available space.
+    fn has_orthogonal_grid_item(&self, _node_id: NodeId) -> bool {
+        false
+    }
+
+    /// pyro: after a table's rows have been sized from their cells, distribute each row group's
+    /// specified height (and resolve percentage row heights against it) across its row track base sizes.
+    fn distribute_table_row_group_heights(&self, _node_id: NodeId, _row_sizes: &mut [f32], _inner_height: Option<f32>) {}
+
     /// pyro: a table's grid as its last full layout left it (see `TableGridState`), and the
     /// items that changed since, for `compute_grid_layout` to lay out again only the rows those are in.
     /// Asked once per layout (`RunMode::PerformLayout`) of a grid whose rows are a table's. `None`
@@ -546,6 +594,15 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     fn table_has_baseline_cells(&self, _node_id: NodeId) -> bool {
         false
     }
+
+    /// pyro: row-group height plan for a table's rows (`grid_rows_are_table_rows`), when row-group or
+    /// multi-section height redistribution applies.
+    fn table_row_groups(&self, _node_id: NodeId) -> Option<TableRowGroupsPlan> {
+        None
+    }
+
+    /// pyro: stores `(start_y, height)` for each DOM row group in grid coordinates after layout (`PerformLayout`).
+    fn store_table_empty_group_boxes(&mut self, _node_id: NodeId, _boxes: crate::util::sys::Vec<(usize, f32, f32)>) {}
 
     /// pyro: whether the in-flow child `child_node_id` of a table's grid is a cell aligned on its row's
     /// baseline (`vertical-align: baseline`, CSS 2.1 §17.5.3): its content moves down by its row's baseline

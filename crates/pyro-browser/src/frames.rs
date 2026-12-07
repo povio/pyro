@@ -651,6 +651,9 @@ impl FrameHost {
         if let Some(creator) = self.page_dom(opener) {
             let inherited = pyro_webapi::csp::InheritedCsp::of(&creator);
             inherited.apply(&dom);
+            if !opaque && from.origin != "null" {
+                dom.share_document_domain(&creator);
+            }
             dom.set_document_isolation(creator.document_isolation());
             dom.inherit_initial_referrer(&creator);
             *host.creator_csp.borrow_mut() = Some(inherited);
@@ -1612,6 +1615,7 @@ impl FrameHost {
         if let Some(id) = key.child {
             // The proxies stay valid for whoever holds them (they reach the removed frame's last
             // document or a shield); only the frame's list of them goes.
+            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame.id.0);
             self.window_proxies.borrow_mut().remove(&id);
             let removed = self.children.borrow_mut().remove(&id);
             if let Some(state) = removed {
@@ -1724,6 +1728,9 @@ pub(crate) struct FullscreenContainer {
     /// For a sandboxed container, the origin its `src` (`'src'` in `allow`) names, which its opaque
     /// documents are matched against by the origin they were loaded from.
     pub sandbox_src_origin: Option<String>,
+    /// For a sandboxed container with `src` or `srcdoc`, the URL that initial `'src'` delegation applies to
+    /// (subsequent navigations inside the sandboxed frame get a distinct opaque origin and do not inherit `'src'`).
+    pub sandbox_src_url: Option<String>,
     /// Permissions Policy "declared origin": opaque (`None`) for a `sandbox` without
     /// `allow-same-origin`; the container document's origin with `srcdoc` or without `src`; else the
     /// origin of the `src` URL, resolved against the container document.
@@ -1746,23 +1753,33 @@ pub(crate) fn fullscreen_container(dom: &pyro_dom::Dom, owner: NodeId, parent_or
     let parent_origin = || parent_origin.map(str::to_owned);
     let sandboxed = attr("sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin")));
     let mut opaque_src = false;
+    let mut src_url = None;
     let declared_origin = if attr("srcdoc").is_some() {
+        src_url = Some("about:srcdoc".to_owned());
         parent_origin()
     } else {
         match attr("src").filter(|v| !v.trim().is_empty()) {
             Some(src) => {
-                let parsed = url::Url::parse(&pyro_webapi::html::resolve_url(dom, owner, &src)).ok();
+                let mut parsed = url::Url::parse(&pyro_webapi::html::resolve_url(dom, owner, &src)).ok();
                 let origin = parsed.as_ref().and_then(tuple);
                 if parsed.is_some() && origin.is_none() {
                     opaque_src = true;
                 }
+                src_url = parsed.as_mut().map(|u| {
+                    u.set_fragment(None);
+                    u.to_string()
+                });
                 origin
             }
             None => parent_origin(),
         }
     };
     // A sandboxed container's declared origin is opaque; what its `src` names is kept for `'src'`.
-    let (declared_origin, sandbox_src_origin) = if sandboxed { (None, declared_origin) } else { (declared_origin, None) };
+    let (declared_origin, sandbox_src_origin, sandbox_src_url) = if sandboxed {
+        (None, declared_origin, src_url)
+    } else {
+        (declared_origin, None, None)
+    };
     FullscreenContainer {
         allowfullscreen: attr("allowfullscreen").is_some(),
         allowpaymentrequest: attr("allowpaymentrequest").is_some(),
@@ -1770,6 +1787,7 @@ pub(crate) fn fullscreen_container(dom: &pyro_dom::Dom, owner: NodeId, parent_or
         src: attr("src"),
         sandboxed,
         sandbox_src_origin,
+        sandbox_src_url,
         declared_origin,
         credentialless: attr("credentialless").is_some(),
         opaque_src,
@@ -2266,6 +2284,24 @@ impl FrameHost {
         let value = pyro_js::Persistent::new(&scope, doc);
         Ok(value.get(s))
     }
+    pub(crate) fn window_value_for_incumbent<'s>(
+        self: &Rc<Self>,
+        s: &pyro_js::Scope<'s>,
+        source: FrameKey,
+        target: FrameKey,
+    ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
+        if let Some((inc_host, inc_key)) = incumbent_window() {
+            if Rc::ptr_eq(&inc_host, self) && inc_key != source {
+                if let Some(realm) = pyro_js::entry_realm().filter(|r| r.id() != s.realm().id() && !r.is_disposed()) {
+                    if let Ok(inc_scope) = realm.scope() {
+                        let v = self.window_value(&inc_scope, inc_key, target)?;
+                        return Ok(pyro_js::Persistent::new(&inc_scope, v).get(s));
+                    }
+                }
+            }
+        }
+        self.window_value(s, source, target)
+    }
     pub fn window_value<'s>(
         self: &Rc<Self>,
         s: &pyro_js::Scope<'s>,
@@ -2281,7 +2317,7 @@ impl FrameHost {
         let name = self.world_of(source, s.realm().id())?;
         let domain_modified = self.page_dom(source).and_then(|p| p.document_domain()).is_some()
             || self.page_dom(target).and_then(|p| p.document_domain()).is_some();
-        if self.same_origin_domain(source, target) && (!domain_modified || name.is_some()) {
+        if self.same_origin_domain(source, target) && (!domain_modified || name.is_some() || (name.is_none() && self.was_handed(target))) {
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
@@ -2301,12 +2337,15 @@ impl FrameHost {
                 }
             }
         }
+        let can_relax = self.frame(source).zip(self.frame(target)).is_some_and(|(a, b)| frames_can_relax_domain(&a, &b));
         let data = CrossWindowData {
             host: Rc::downgrade(self),
             source: Some(source),
             from: None,
             target,
             foreign: false,
+            dynamic: target.child.is_none() || domain_modified || can_relax,
+            require_domain_modified: target.child.is_some() && !domain_modified,
             holder: None,
         };
         cross_window(s, data, pyro_js::IdentityKey(0x4652414d45505258, target.child.unwrap_or(0)))
@@ -2318,6 +2357,14 @@ impl FrameHost {
         let proxies = self.window_proxies.borrow();
         let kept = proxies.get(&id)?.entries.iter().find(|e| e.shielded && e.handed.get() && e.key == key)?;
         Some(kept.proxy.get(s))
+    }
+    fn was_handed(&self, target: FrameKey) -> bool {
+        let Some(id) = target.child else { return false };
+        self.window_proxies
+            .borrow()
+            .get(&id)
+            .and_then(|p| p.entries.iter().find(|e| !e.shielded))
+            .is_some_and(|kept| kept.handed.get())
     }
     /// Notes that the proxy of child frame `target` that reaches its document now (the one that is not
     /// shielded) was handed to a script other than the document's own: `window_value` and its likes hand
@@ -2410,7 +2457,9 @@ impl FrameHost {
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
         // HTML `parent`/`top`: null once the window's navigable is gone (its container, or an
         // ancestor's, was removed: `detach` dropped the frame and its descendants).
-        if self.with_frame(key, |_| ()).is_none() || self.container_removed(key) {
+        if self.with_frame(key, |_| ()).is_none()
+            || (self.container_removed(key) && !self.page_dom(key).is_some_and(|d| d.in_unload()))
+        {
             return Ok(s.null());
         }
         self.window_value(s, key, if top { self.page.into() } else { self.parent_key(key) })
@@ -2476,6 +2525,11 @@ pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
     if isolation_of(a) != isolation_of(b) {
         return false;
     }
+    if a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+        || b.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+    {
+        return frames_same_origin(a, b);
+    }
     let da = a.page_dom.as_ref().and_then(|p| p.document_domain());
     let db = b.page_dom.as_ref().and_then(|p| p.document_domain());
     match (da, db) {
@@ -2487,6 +2541,25 @@ pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
         (None, None) => frames_same_origin(a, b),
         _ => false,
     }
+}
+
+/// Whether two cross-origin frames could become same origin-domain via `document.domain`:
+/// neither is opaque or origin-keyed, and they share a scheme and registrable domain.
+fn frames_can_relax_domain(a: &Frame, b: &Frame) -> bool {
+    if isolation_of(a) != isolation_of(b)
+        || a.origin == "null"
+        || b.origin == "null"
+        || a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+        || b.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+    {
+        return false;
+    }
+    let site = |origin: &str| {
+        pyro_net::Url::parse(origin)
+            .ok()
+            .and_then(|url| pyro_net::cookies::partition_key(&url))
+    };
+    site(&a.origin).is_some_and(|sa| Some(sa) == site(&b.origin))
 }
 
 impl FrameHost {
@@ -2529,6 +2602,8 @@ impl FrameHost {
             from: Some((Rc::downgrade(accessor.0), accessor.1)),
             target,
             foreign: true,
+            dynamic: false,
+            require_domain_modified: false,
             holder: None,
         };
         cross_window(s, data, key)
@@ -2594,7 +2669,7 @@ fn opener_proxy<'s>(
         None => pyro_js::IdentityKey(0x4f50454e45525758, u64::from(opener.page.0)),
         Some(child) => pyro_js::IdentityKey(0x4f50454e45524658, child),
     };
-    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, holder: None };
+    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, dynamic: false, require_domain_modified: false, holder: None };
     cross_window(s, data, key)
 }
 
@@ -2612,15 +2687,19 @@ fn cross_window<'s>(
             return Ok(proxy);
         }
     }
-    let dynamic_source = data.source;
+    let dynamic_source = data.source.filter(|_| data.dynamic);
     let dynamic_host = data.host.clone();
     let dynamic_target = data.target;
+    let require_domain = data.require_domain_modified;
     let stand_in = s.wrap::<CrossWindow>(data, Some(key))?;
-    let proxy = if let Some(source) = dynamic_source.filter(|_| dynamic_target.child.is_none()) {
+    let proxy = if let Some(source) = dynamic_source {
         let th = dynamic_host.clone();
         let target_fn = s.function("", move |s, _, _| {
             let Some(host) = th.upgrade() else { return Ok(s.string("null")) };
-            if host.same_origin_domain(source, dynamic_target) {
+            let relaxed_ready = !require_domain
+                || (host.page_dom(source).and_then(|p| p.document_domain()).is_some()
+                    && host.page_dom(dynamic_target).and_then(|p| p.document_domain()).is_some());
+            if relaxed_ready && host.same_origin_domain(source, dynamic_target) {
                 let world = host.world_of(source, s.realm().id()).ok().flatten();
                 if let Ok(realm) = host.realm(dynamic_target, world.as_deref()) {
                     if let Ok(ts) = realm.scope() {
@@ -2687,15 +2766,18 @@ fn message_source(
         let value = if Rc::ptr_eq(&th, &sh) {
             th.window_value(s, target, source)
         } else if source.child.is_none() && opener_of(&th).is_some_and(|o| Rc::ptr_eq(&o, &sh)) {
-            th.opener_window(s, target)
-        } else if target.child.is_none()
-            && source.child.is_none()
-            && opener_of(&sh).is_some_and(|o| Rc::ptr_eq(&o, &th))
-        {
-            let ticket = sh.popup.borrow().clone();
-            match (ticket, th.page_dom(target)) {
-                (Some(ticket), Some(dom)) => ticket.window_in(s, &dom),
-                _ => Ok(s.null()),
+            th.opener_window_as(s, target)
+        } else if opener_of(&sh).is_some_and(|o| Rc::ptr_eq(&o, &th)) {
+            if target.child.is_none() && source.child.is_none() {
+                let ticket = sh.popup.borrow().clone();
+                match (ticket, th.page_dom(target)) {
+                    (Some(ticket), Some(dom)) => ticket.window_in(s, &dom),
+                    _ => Ok(s.null()),
+                }
+            } else if source.child.is_some() {
+                sh.foreign_window(s, source, (&th, target))
+            } else {
+                Ok(s.null())
             }
         } else {
             Ok(s.null())
@@ -2753,10 +2835,19 @@ pub(crate) fn isolation_of(f: &Frame) -> u8 {
 }
 
 /// A frame's origin key (`PageDom::origin_key`'s): its tuple origin, or `opaque:<token>`.
-/// The key of a document's agent cluster within its browsing context group: its origin, plus its
-/// Document-Isolation-Policy (`isolation`, 0 none) so documents with different policies never share one.
-pub(crate) fn agent_cluster_key(f: &Frame, isolation: u8) -> String {
-    if isolation == 0 { frame_origin_key(f) } else { format!("{}#isolation{isolation}", frame_origin_key(f)) }
+/// The key of a document's agent cluster within its browsing context group: its origin when
+/// origin-keyed or cross-origin isolated (`isolation != 0`), else its site (`scheme://registrable-domain`).
+pub(crate) fn agent_cluster_key(host: &FrameHost, f: &Frame, isolation: u8) -> String {
+    if isolation != 0 {
+        format!("{}#isolation{isolation}", frame_origin_key(f))
+    } else if f.origin == "null" || host.origin_keyed(&f.origin) || f.page_dom.as_ref().is_some_and(|p| p.origin_keyed()) {
+        frame_origin_key(f)
+    } else {
+        pyro_net::Url::parse(&f.origin)
+            .ok()
+            .and_then(|url| pyro_net::cookies::partition_key(&url))
+            .unwrap_or_else(|| frame_origin_key(f))
+    }
 }
 
 pub(crate) fn frame_origin_key(f: &Frame) -> String {
@@ -2777,6 +2868,11 @@ pub(crate) struct CrossWindowData {
     /// A child window of a popup as its opener (`from`, another page) sees
     /// it (`FrameHost::foreign_window`), rather than the popup's opener.
     foreign: bool,
+    /// Whether this WindowProxy dynamically switches between same-origin-domain and cross-origin.
+    dynamic: bool,
+    /// When set on a child frame proxy, dynamic switching only unlocks after `document.domain`
+    /// is modified on both windows (preserving cross-origin shielding on same-origin navigation).
+    require_domain_modified: bool,
     /// For the stand-in a shielded WindowProxy reaches (`FrameHost::shield_proxy`): the `proxy_key` of the
     /// origin whose scripts hold that proxy. It has no accessor of its own: whichever script of that
     /// origin reads through the proxy is the accessor (`holder_get`).
@@ -2826,6 +2922,8 @@ fn shield_data(host: &Rc<FrameHost>, child: u64, holder: &str) -> CrossWindowDat
         from: None,
         target: FrameKey { page: host.page, child: Some(child) },
         foreign: false,
+        dynamic: false,
+        require_domain_modified: false,
         holder: Some(holder.to_owned()),
     }
 }
@@ -3067,7 +3165,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 let target = w.target;
                 s.function(name, move |s, _, _| {
                     if let Some(page) = weak.upgrade().and_then(|h| h.frame(target)).and_then(|f| f.page_dom) {
-                        pyro_webapi::input::focus_window(&page);
+                        pyro_webapi::input::focus_window_from_script(&page, None);
                     }
                     Ok(s.undefined())
                 })?
@@ -3127,6 +3225,8 @@ fn holder_read<'s>(
             from: None,
             target: w.target,
             foreign: false,
+            dynamic: false,
+            require_domain_modified: false,
             holder: None,
         };
         let window = cross_window(reader, data, pyro_js::IdentityKey(0x4652414d45505258, w.target.child.unwrap_or(0)))?;
@@ -3416,7 +3516,7 @@ impl Browser {
                     .page_dom
                     .as_ref()
                     .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
-                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, handling).map(|_| ())
+                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, None, None, NavigationReason::InitialFrameNavigation, handling).map(|_| ())
             }
         } else {
             let has_src = src.is_some();
@@ -3485,16 +3585,17 @@ impl Browser {
                     });
                     // A string result replaces the initial document (HTML "evaluate a javascript: URL").
                     let mut result = None;
-                    // CSP `script-src-elem` of the initiator and target frame: blocked, no script runs (the load
-                    // of the initial document still follows).
-                    let target_allowed = b
-                        .doc(key)
-                        .and_then(|d| d.main_frame.page_dom.clone())
-                        .is_none_or(|dom| {
+                    let same_origin_domain = parent_key.is_some_and(|pk| {
+                        b.page(key.page).is_some_and(|p| p.frames.same_origin_domain(pk, key))
+                    });
+                    // CSP `script-src-elem` of the initiator first, then the target frame (so an
+                    // initiator block fires on the embedding document rather than the embedee).
+                    let allowed = same_origin_domain
+                        && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url))
+                        && b.doc(key).and_then(|d| d.main_frame.page_dom.clone()).is_none_or(|dom| {
                             let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &dom));
                             same_doc || pyro_webapi::csp::NavigationInitiator::of(&dom).allows_javascript_url(&js_url)
                         });
-                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url)) && target_allowed;
                     if let (true, Some(realm), Some((parent_realm, parent_dom))) = (allowed, realm, checker) {
                         if let (Ok(scope), Ok(parent_scope)) = (realm.scope(), parent_realm.scope()) {
                             let script = pyro_webapi::trusted_types::javascript_url_script(&parent_scope, &parent_dom, &source);
@@ -3804,20 +3905,28 @@ impl Browser {
         html: String,
         referrer: String,
         about_base_url: Option<String>,
+        referrer_policy: Option<pyro_net::ReferrerPolicy>,
+        initiator_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
+        reason: NavigationReason,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
         let loader = LoaderId(format!("{:032X}", self.next()));
+        let policy = if history == HistoryHandling::Traverse {
+            referrer_policy.or_else(|| crate::loader::parent_referrer_policy(self, key))
+        } else {
+            crate::loader::parent_referrer_policy(self, key)
+        };
         let opts = NavigateOpts {
             post: None,
             url: "about:srcdoc".into(),
-            reason: NavigationReason::InitialFrameNavigation,
+            reason,
             cdp_request_id: None,
             referrer: Some(referrer),
             referrer_policy: None,
             // `about:srcdoc` is no request.
             initiator_origin: None,
             initiator_document: None,
-            initiator_csp: None,
+            initiator_csp,
             initiator_base_url: about_base_url,
         };
         self.emit(
@@ -3859,7 +3968,7 @@ impl Browser {
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,
-            referrer_policy: crate::loader::parent_referrer_policy(self, key),
+            referrer_policy: policy,
             origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
@@ -3879,6 +3988,11 @@ impl Browser {
             crate::ca_embedded::judge(self, key, required_allowlist.as_deref(), resource).map_err(JsError::type_error)?;
         self.prepare_required_csp(key, requirement.map(|r| r.policy), enforce);
         self.begin_document(key, &opts, loader.clone(), resource, history)?;
+        if !matches!(history, HistoryHandling::Traverse) {
+            if let Some(d) = self.doc(key) {
+                d.nav.set_current_local_referrer_policy(policy);
+            }
+        }
         Ok(loader)
     }
 

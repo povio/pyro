@@ -263,6 +263,20 @@
     const deliver = () => {
       queue(() => {
         if (s.closed) return;
+        if (s.announce) {
+          s.announce = null;
+          if (st.mimeType === '') {
+            let codec = '';
+            try {
+              codec = s.videoTrack ? s.handle('codec') || 'avc1.42c01e' : '';
+            } catch (e) {
+              codec = s.videoTrack ? 'avc1.42c01e' : '';
+            }
+            st.mimeType = defaultType(codec, !!s.audioTrack);
+            s.mime = st.mimeType;
+          }
+          fire(st, new EventC('start'));
+        }
         s.closed = true;
         let chunk = null;
         try {
@@ -612,16 +626,20 @@
       queue(() => {
         if (st.session !== s) {
           // Stopped before it began: `start` still comes before the data and `stop` of that.
-          s.announce = null;
-          fire(st, new EventC('start'));
+          if (!s.closed && s.announce) {
+            s.announce = null;
+            fire(st, new EventC('start'));
+          }
           return;
         }
         tick(st, s);
         if (st.session !== s) {
           // The recording ended in that first tick (its tracks were already stopped): `start` still comes
           // before the data and `stop` that finish() queued.
-          s.announce = null;
-          fire(st, new EventC('start'));
+          if (!s.closed && s.announce) {
+            s.announce = null;
+            fire(st, new EventC('start'));
+          }
           return;
         }
         if (s.inflight === 0) settled(s);

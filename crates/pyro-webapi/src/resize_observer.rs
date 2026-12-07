@@ -930,6 +930,13 @@ fn broadcast(page: &Rc<PageDom>) -> Option<usize> {
                 s.get_hidden(wrapper, CALLBACK)?.and_then(|v| v.as_object()).ok_or(JsError::ContextDestroyed)?;
             let list = entries(&s, page, records)?;
             callback_realm = s.object_realm(callback).filter(|r| r.id() != s.realm_id());
+            let _span = crate::perf::script::ScriptSpan::begin(
+                page,
+                &s,
+                crate::perf::script::ScriptKind::UserCallback,
+                crate::perf::script::Invoker::Fixed("ResizeObserverCallback"),
+                Some(callback),
+            );
             callback.call(Some(wrapper), &[list, wrapper.value()])?;
             Ok(())
         })();

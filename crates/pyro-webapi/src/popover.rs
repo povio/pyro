@@ -143,12 +143,14 @@ fn fire_toggle(
     cancelable: bool,
     source: Option<NodeId>,
 ) -> bool {
+    let source_present = source.is_some();
     let (key, source) = {
         let dom = page.dom.borrow();
         (dom.node_key(el), source.and_then(|s| dom.node_key(s)))
     };
     let Some(key) = key else { return true };
     let ev = EventCore::trusted(page, EventInterface::ToggleEvent, ty, false, cancelable);
+    ev.state.borrow_mut().composed = source_present;
     {
         let mut f = ev.fields.borrow_mut();
         f.old_state = state_name(old).into();
@@ -218,13 +220,18 @@ pub(crate) fn detach_pending_toggle(page: &PageDom, el: NodeId) {
 
 /// Queues the `toggle` events of the details elements pyro-dom recorded.
 pub(crate) fn flush_details_toggles(page: &Rc<PageDom>) {
+    flush_details_toggles_with_source(page, None, None);
+}
+
+fn flush_details_toggles_with_source(page: &Rc<PageDom>, target: Option<NodeId>, source: Option<NodeId>) {
     let toggles = match page.dom.try_borrow_mut() {
         Ok(mut dom) if dom.has_details_toggles() => dom.take_details_toggles(page.document()),
         _ => return,
     };
     for (el, was_open) in toggles {
         let open = is_open(&page.dom.borrow(), el);
-        queue_toggle(page, el, was_open, open, None);
+        let src = if target == Some(el) { source } else { None };
+        queue_toggle(page, el, was_open, open, src);
         // The pending task keeps the node by id; a node collected first
         // fires nothing.
         page.dom.borrow_mut().release(el);
@@ -330,14 +337,37 @@ fn nearest_open_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn command_invoked_popover(dom: &Dom, button: NodeId) -> Option<NodeId> {
+    if !is_html(dom, button, "button") || dom.is_disabled(button).unwrap_or(false) {
+        return None;
+    }
+    // A button with a form owner only invokes commands when its type is explicitly "button".
+    if dom.form_owner(button).ok().flatten().is_some()
+        && !dom
+            .get_attribute(button, "type")
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.eq_ignore_ascii_case("button"))
+    {
+        return None;
+    }
+    let command = dom
+        .get_attribute(button, "command")
+        .ok()
+        .flatten()
+        .and_then(command_state)?;
+    if !matches!(command, Command::TogglePopover | Command::ShowPopover | Command::HidePopover) {
+        return None;
+    }
+    command_for_element(dom, button)
+}
+
 /// HTML "nearest inclusive target popover for invoker": the showing
 /// popover a flat-tree inclusive ancestor of `node` invokes.
 fn nearest_invoked_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
     let mut cur = Some(node);
     while let Some(n) = cur {
-        let target = popover_target_with(dom, n)
-            // A disabled command button invokes nothing (as a disabled popovertarget one).
-            .or_else(|| command_for_element(dom, n).filter(|_| !dom.is_disabled(n).unwrap_or(false)));
+        let target = popover_target_with(dom, n).or_else(|| command_invoked_popover(dom, n));
         if let Some(t) = target.filter(|&t| dom.is_popover_showing(t)) {
             if matches!(popover_type(dom, t), Some(PopoverType::Auto | PopoverType::Hint)) {
                 return Some(t);
@@ -653,7 +683,7 @@ pub(crate) fn hide_popover(
     if !check_popover_validity(page, el, true, throw)? {
         return Ok(());
     }
-    hide_showing_popover(page, el, focus_previous, fire_events, source)
+    hide_showing_popover(page, el, focus_previous, fire_events, throw, source)
 }
 
 /// Run the closing steps even when the mutation that triggered them removed the attribute.
@@ -662,12 +692,23 @@ pub(crate) fn hide_showing_popover(
     el: NodeId,
     focus_previous: bool,
     fire_events: bool,
+    throw: bool,
     source: Option<NodeId>,
 ) -> JsResult<()> {
     let still_showing = || page.dom.borrow().is_popover_showing(el);
     if !still_showing() {
         return Ok(());
     }
+    let original_document = page.dom.borrow().node_document(el).ok();
+    let moved_document = || -> JsResult<bool> {
+        if page.dom.borrow().node_document(el).ok() != original_document {
+            if throw {
+                return Err(JsError::dom("InvalidStateError", "The popover was moved to another document."));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    };
     let nested = !page.popover.busy.borrow_mut().insert(el);
     let _busy = Busy(page, el, !nested);
     let fire_events = fire_events && !nested;
@@ -678,6 +719,9 @@ pub(crate) fn hide_showing_popover(
         // The popovers above it in its stack close first.
         close_stack_until(page, stack, Some(el), focus_previous, fire_events);
         if !still_showing() {
+            return Ok(());
+        }
+        if moved_document()? {
             return Ok(());
         }
         // An auto popover's hidden with the hint popovers nested in it (shown inside it or
@@ -693,6 +737,9 @@ pub(crate) fn hide_showing_popover(
                 if !still_showing() {
                     return Ok(());
                 }
+                if moved_document()? {
+                    return Ok(());
+                }
             }
         }
     }
@@ -704,12 +751,18 @@ pub(crate) fn hide_showing_popover(
         if !still_showing() {
             return Ok(());
         }
+        if moved_document()? {
+            return Ok(());
+        }
     }
     // Interest invokers whose target this is lose interest (`loseinterest` first, when events
     // fire; a silent hide, as by the attribute changing during `beforetoggle`, fires none),
     // while the popover still shows. Its listener may open a popover above this one, closed next.
     crate::interest::popover_hiding(page, el, fire_events);
     if !still_showing() {
+        return Ok(());
+    }
+    if moved_document()? {
         return Ok(());
     }
     if fire_events {
@@ -1577,6 +1630,25 @@ enum Command {
     Close,
     RequestClose,
     ShowModal,
+    Toggle,
+    Open,
+    PlayPause,
+    Play,
+    Pause,
+    ToggleMuted,
+    StepUp,
+    StepDown,
+    PageUp,
+    PageDown,
+    PageLeft,
+    PageRight,
+    PageBlockStart,
+    PageBlockEnd,
+    PageInlineStart,
+    PageInlineEnd,
+    ToggleFullscreen,
+    RequestFullscreen,
+    ExitFullscreen,
     Custom,
 }
 
@@ -1592,6 +1664,25 @@ fn command_state(v: &str) -> Option<Command> {
         "close" => Command::Close,
         "request-close" => Command::RequestClose,
         "show-modal" => Command::ShowModal,
+        "toggle" => Command::Toggle,
+        "open" => Command::Open,
+        "play-pause" => Command::PlayPause,
+        "play" => Command::Play,
+        "pause" => Command::Pause,
+        "toggle-muted" => Command::ToggleMuted,
+        "step-up" => Command::StepUp,
+        "step-down" => Command::StepDown,
+        "page-up" => Command::PageUp,
+        "page-down" => Command::PageDown,
+        "page-left" => Command::PageLeft,
+        "page-right" => Command::PageRight,
+        "page-block-start" => Command::PageBlockStart,
+        "page-block-end" => Command::PageBlockEnd,
+        "page-inline-start" => Command::PageInlineStart,
+        "page-inline-end" => Command::PageInlineEnd,
+        "toggle-fullscreen" => Command::ToggleFullscreen,
+        "request-fullscreen" => Command::RequestFullscreen,
+        "exit-fullscreen" => Command::ExitFullscreen,
         _ => return None,
     })
 }
@@ -1607,18 +1698,42 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
         popover_target_activation(page, button, event_target);
         return;
     };
-    let (raw, command, html_target, is_dialog) = {
+    let (raw, command, target_allowed, is_dialog, is_details) = {
         let dom = page.dom.borrow();
         let raw = dom.get_attribute(button, "command").ok().flatten().unwrap_or("").to_owned();
         let command = command_state(&raw);
-        (raw, command, dom.element(target).is_ok_and(|e| e.is_html()), is_html(&dom, target, "dialog"))
+        let html_target = dom.element(target).is_ok_and(|e| e.is_html());
+        let is_dialog = is_html(&dom, target, "dialog");
+        let is_details = is_html(&dom, target, "details");
+        let is_media = is_html(&dom, target, "audio") || is_html(&dom, target, "video");
+        let is_number = is_html(&dom, target, "input")
+            && dom.input_type(target) == Ok(pyro_dom::forms::InputType::Number);
+        let allowed = match command {
+            None => false,
+            Some(Command::Custom | Command::ToggleFullscreen | Command::RequestFullscreen | Command::ExitFullscreen) => true,
+            Some(
+                Command::TogglePopover
+                | Command::ShowPopover
+                | Command::HidePopover
+                | Command::PageUp
+                | Command::PageDown
+                | Command::PageLeft
+                | Command::PageRight
+                | Command::PageBlockStart
+                | Command::PageBlockEnd
+                | Command::PageInlineStart
+                | Command::PageInlineEnd,
+            ) => html_target,
+            Some(Command::ShowModal | Command::RequestClose) => is_dialog,
+            Some(Command::Close) => is_dialog || is_details,
+            Some(Command::Toggle | Command::Open) => is_details,
+            Some(Command::PlayPause | Command::Play | Command::Pause | Command::ToggleMuted) => is_media,
+            Some(Command::StepUp | Command::StepDown) => is_number,
+        };
+        (raw, command, allowed, is_dialog, is_details)
     };
     let Some(command) = command else { return };
-    let popover_command = matches!(command, Command::TogglePopover | Command::ShowPopover | Command::HidePopover);
-    let dialog_command = matches!(command, Command::Close | Command::RequestClose | Command::ShowModal);
-    // Popover commands dispatch on any HTML element. A listener can
-    // add or remove its popover attribute before the default action.
-    if (popover_command && !html_target) || (dialog_command && !is_dialog) {
+    if !target_allowed {
         return;
     }
     let (key, source) = {
@@ -1648,6 +1763,18 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
             }
         }
         Command::HidePopover => {}
+        Command::Close if is_details && !is_dialog => {
+            let _ = page.dom.borrow_mut().toggle_attribute(target, "open", Some(false));
+            flush_details_toggles_with_source(page, Some(target), Some(button));
+        }
+        Command::Toggle => {
+            let _ = page.dom.borrow_mut().toggle_attribute(target, "open", None);
+            flush_details_toggles_with_source(page, Some(target), Some(button));
+        }
+        Command::Open => {
+            let _ = page.dom.borrow_mut().toggle_attribute(target, "open", Some(true));
+            flush_details_toggles_with_source(page, Some(target), Some(button));
+        }
         Command::ShowModal | Command::Close | Command::RequestClose if showing => {}
         Command::ShowModal => {
             let _ = show_modal_dialog(page, target, false, Some(button));
@@ -1660,6 +1787,27 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
                 request_close_dialog(page, target, value, Some(button));
             }
         }
+        Command::PlayPause => crate::media::command_play_pause(page, target),
+        Command::Play => crate::media::command_play(page, target),
+        Command::Pause => crate::media::command_pause(page, target),
+        Command::ToggleMuted => crate::media::command_toggle_muted(page, target),
+        Command::StepUp | Command::StepDown => {
+            let mut dom = page.dom.borrow_mut();
+            if !dom.is_disabled(target).unwrap_or(true) && !dom.has_attribute(target, "readonly").unwrap_or(false) {
+                let _ = dom.step_value(target, 1.0, command == Command::StepUp);
+            }
+        }
+        Command::PageUp => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Up),
+        Command::PageDown => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Down),
+        Command::PageLeft => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Left),
+        Command::PageRight => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::Right),
+        Command::PageBlockStart => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::BlockStart),
+        Command::PageBlockEnd => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::BlockEnd),
+        Command::PageInlineStart => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::InlineStart),
+        Command::PageInlineEnd => crate::layout_api::command_page_scroll(page, target, crate::layout_api::PageScrollDir::InlineEnd),
+        Command::ToggleFullscreen => crate::fullscreen::command_toggle(page, target),
+        Command::RequestFullscreen => crate::fullscreen::command_request(page, target),
+        Command::ExitFullscreen => crate::fullscreen::command_exit(page),
     }
 }
 

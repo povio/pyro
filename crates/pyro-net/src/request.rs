@@ -17,7 +17,7 @@ impl std::fmt::Display for RequestId {
 }
 
 /// Fetch "destination" / CDP resource type.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     Document,
     Iframe,
@@ -314,6 +314,10 @@ pub struct Request {
     /// Trusted outermost document's schemeful site, used for CHIPS on
     /// subresource/iframe requests. Unknown contexts cannot select a partition.
     pub top_level_site: Option<String>,
+    /// Network partition key for socket connection pooling: `top_level_site` when non-opaque,
+    /// or an `"opaque:<id>"` key per opaque top-level document so sandboxed / opaque popups
+    /// never share sockets without polluting CHIPS `top_level_site`.
+    pub pool_partition: Option<String>,
     /// The initiator is nested below a cross-site ancestor, independently
     /// of its own origin's equality with the outermost site's key.
     pub cross_site_ancestor: bool,
@@ -383,6 +387,16 @@ pub struct Request {
     pub is_history_navigation: bool,
     /// True for a user-activated document navigation (`Sec-Fetch-User: ?1`).
     pub user_activated: bool,
+    /// True once a cross-origin redirect tainted `Origin` to serialize as `"null"`.
+    pub origin_tainted: bool,
+    /// True when a service worker's `fetch(event.request)` relays a top-level document
+    /// navigation (`Sec-Fetch-Dest: empty`, but SameSite cookies still treat it as top-level).
+    pub is_top_level_navigation: bool,
+    /// Cumulative `Sec-Fetch-Site` floor carried across external navigation hops (service worker
+    /// routing splits hops across `NetClient::fetch` calls).
+    pub initial_site: crate::referrer::FetchSite,
+    /// True once any hop in a multi-hop navigation redirect chain crossed sites.
+    pub cross_site_redirect: bool,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -531,10 +545,11 @@ impl Request {
             body: None,
             destination,
             mode,
-            credentials: Credentials::SameOrigin,
+            credentials: if mode == RequestMode::Navigate { Credentials::Include } else { Credentials::SameOrigin },
             redirect: RedirectMode::Follow,
             origin: None,
             top_level_site: None,
+            pool_partition: None,
             cross_site_ancestor: false,
             timing_origin: None,
             referrer: None,
@@ -559,7 +574,36 @@ impl Request {
             is_reload_navigation: false,
             is_history_navigation: false,
             user_activated: false,
+            origin_tainted: false,
+            is_top_level_navigation: false,
+            initial_site: crate::referrer::FetchSite::None,
+            cross_site_redirect: false,
         }
+    }
+
+    /// Computes this hop's `Sec-Fetch-Site` from `origin` / `referrer` / `initiator_origin`.
+    pub fn hop_site(&self) -> crate::referrer::FetchSite {
+        if (self.destination == Destination::WebIdentity && self.cross_site_ancestor) || self.cross_site_redirect {
+            return crate::referrer::FetchSite::CrossSite;
+        }
+        match (&self.origin, &self.referrer, &self.initiator_origin) {
+            (Some(origin), _, _) => {
+                let origin_url = Url::parse(origin).ok();
+                crate::referrer::FetchSite::of(origin_url.as_ref(), &self.url)
+            }
+            (None, _, Some(init)) => {
+                let init_url = Url::parse(init).ok();
+                crate::referrer::FetchSite::of(init_url.as_ref(), &self.url)
+            }
+            (None, Some(referrer), None) => crate::referrer::FetchSite::of(Some(referrer), &self.url),
+            (None, None, None) => crate::referrer::FetchSite::None,
+        }
+    }
+
+    /// Records the current hop's `FetchSite` into `initial_site` before updating `url`/`referrer`
+    /// for a redirect hop.
+    pub fn record_hop_site(&mut self) {
+        self.initial_site = self.initial_site.max(self.hop_site());
     }
 }
 
@@ -622,6 +666,9 @@ pub enum NetError {
     Cors(String),
     TooLarge,
     Decode(String),
+    /// Body ended early (e.g. truncated before `Content-Length`): carries the wire and decoded
+    /// byte counts received so Resource Timing still reports them.
+    Incomplete { encoded: u64, decoded: u64, message: String },
     /// Request blocked or failed by CDP Fetch.failRequest.
     Blocked(String),
     /// The server certificate did not verify; message is diagnostic only.
@@ -647,6 +694,7 @@ impl NetError {
             NetError::Cors(_) => "net::ERR_FAILED",
             NetError::TooLarge => "net::ERR_INSUFFICIENT_RESOURCES",
             NetError::Decode(_) => "net::ERR_CONTENT_DECODING_FAILED",
+            NetError::Incomplete { .. } => "net::ERR_CONTENT_LENGTH_MISMATCH",
             NetError::Blocked(r) => r,
             NetError::Certificate(_) => "net::ERR_CERT_AUTHORITY_INVALID",
             NetError::Proxy(text) => text,
@@ -658,7 +706,11 @@ impl NetError {
 impl std::fmt::Display for NetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NetError::Cors(m) | NetError::Decode(m) | NetError::Certificate(m) | NetError::Other(m) => {
+            NetError::Cors(m)
+            | NetError::Decode(m)
+            | NetError::Incomplete { message: m, .. }
+            | NetError::Certificate(m)
+            | NetError::Other(m) => {
                 write!(f, "{}: {m}", self.error_text())
             }
             NetError::UnsupportedScheme(s) => write!(f, "{}: {s}", self.error_text()),
@@ -782,7 +834,7 @@ fn split_header_value(value: &str) -> Vec<&str> {
 
 /// MIME Sniffing "parse a MIME type", as (lowercased essence, lowercased charset parameter);
 /// None on failure (a type or subtype that is not an HTTP token).
-fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
     let token = |s: &str| {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     };
@@ -840,7 +892,10 @@ fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
             }
             value
         };
-        if name == "charset" && charset.is_none() && token(&name) {
+        let quoted_token = |s: &str| {
+            s.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
+        };
+        if name == "charset" && charset.is_none() && token(&name) && quoted_token(&value) {
             charset = Some(value.to_ascii_lowercase());
         }
     }

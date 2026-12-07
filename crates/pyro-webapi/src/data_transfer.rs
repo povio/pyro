@@ -305,7 +305,7 @@ impl JsClass for DataTransfer {
             a.require(2, "DataTransfer.setData")?;
             let format = normalize_format(&dom_string(a.get(0))?);
             let data = dom_string(a.get(1))?;
-            if !d.store.writable() {
+            if !d.store.writable() || format == "downloadurl-list" {
                 return Ok(s.undefined());
             }
             d.store.retain_text(|e| e.ty != format);
@@ -467,6 +467,21 @@ impl JsClass for DataTransferItem {
                 None => None,
             };
             Ok(file.map_or(s.null(), |f| f.value()))
+        });
+        def.pure_method("webkitGetAsEntry", 0, |s, it, _a| {
+            let entries = it.store.entries.borrow();
+            let file = match entries.iter().find(|e| e.id == it.id).filter(|_| it.store.readable()) {
+                Some(e) => it.store.file(s, e)?,
+                None => None,
+            };
+            let Some(file) = file else {
+                return Ok(s.null());
+            };
+            let page = page_of(s)?;
+            let make = crate::navigator_extras::member(s, &page, "makeFileSystemEntry")?
+                .as_object()
+                .ok_or(JsError::ContextDestroyed)?;
+            make.call(None, &[file.value()])
         });
         def.promise_method("getAsFileSystemHandle", 0, |s, _it, _a| {
             let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise unavailable".into()))?;

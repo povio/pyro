@@ -502,6 +502,109 @@ impl ContainerCondition {
             name_kind
         }
     }
+
+    /// Evaluates this container condition against candidate ancestors ordered from
+    /// nearest flat-tree parent outward (`(style, content_size, inherited_style)`).
+    pub fn matches_computed_ancestors<I>(
+        &self,
+        device: &crate::device::Device,
+        mut ancestors: I,
+    ) -> bool
+    where
+        I: Iterator<
+            Item = (
+                Arc<ComputedValues>,
+                Option<Size2D<Au>>,
+                Option<Arc<ComputedValues>>,
+            ),
+        >,
+    {
+        let mut selected = None;
+        while let Some((style, size, inherited_style)) = ancestors.next() {
+            let wm = style.writing_mode;
+            let box_style = style.get_box();
+            let container_type = *box_style.get_container_type();
+            let available_axes = container_type_axes(container_type, wm);
+            let anchored = self.flags.contains(FeatureFlags::ANCHORED);
+            if anchored && !container_type.contains(ContainerType::ANCHORED) {
+                continue;
+            }
+            let scroll_state = self.flags.contains(FeatureFlags::SCROLL_STATE);
+            if scroll_state && !container_type.contains(ContainerType::SCROLL_STATE) {
+                continue;
+            }
+            if !available_axes.contains(self.flags.container_axes()) {
+                continue;
+            }
+            let container_name = box_style.get_container_name();
+            if !self.name.0.iter().all(|n| container_name.0.contains(n)) {
+                continue;
+            }
+            let info = ContainerInfo {
+                fallback: None,
+                anchored_cb_wm: wm,
+                scrollable: ScrollableEdges::empty(),
+                scrolled: ScrollableEdges::empty(),
+                snapped: SnappedAxes::empty(),
+                stuck: ScrollableEdges::empty(),
+                size: Size2D::new(size.map(|s| s.width), size.map(|s| s.height)),
+                wm,
+                inherited_style,
+            };
+            selected = Some((info, style));
+            break;
+        }
+        let Some(condition) = &self.condition else {
+            return selected.is_some();
+        };
+        if self.has_unknown {
+            return false;
+        }
+        let Some(info) = selected else {
+            return false;
+        };
+        let mut cq = ContainerSizeQueryResult::default();
+        for (style, size, _) in ancestors {
+            if let Some(size) = size {
+                let ct = *style.get_box().get_container_type();
+                let wm = style.writing_mode;
+                if ct.intersects(ContainerType::SIZE) {
+                    cq = cq.merge(ContainerSizeQueryResult {
+                        width: Some(size.width),
+                        height: Some(size.height),
+                    });
+                } else if ct.intersects(ContainerType::INLINE_SIZE) {
+                    cq = cq.merge(if wm.is_horizontal() {
+                        ContainerSizeQueryResult {
+                            width: Some(size.width),
+                            height: None,
+                        }
+                    } else {
+                        ContainerSizeQueryResult {
+                            width: None,
+                            height: Some(size.height),
+                        }
+                    });
+                }
+                if cq.is_complete() {
+                    break;
+                }
+            }
+        }
+        let mut tracker = AttributeTracker::new(&crate::dom::DummyElementContext);
+        Context::for_container_query_evaluation(
+            device,
+            None,
+            Some((info.0, info.1)),
+            ContainerSizeQuery::Evaluated(cq),
+            &crate::dom::DummyElementContext,
+            |context| {
+                condition
+                    .matches(context, &mut CustomMediaEvaluator::none(), &mut tracker)
+                    .to_bool(false)
+            },
+        )
+    }
 }
 
 /// Information needed to evaluate an individual container query.

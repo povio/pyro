@@ -109,9 +109,87 @@ pub fn bbox(dom: &Dom, style: &StyleEngine, el: NodeId) -> Rect {
     bbox_animated(dom, style, el, &Still)
 }
 
+/// Options for `SVGGraphicsElement.getBBox(options)` (`SVGBoundingBoxOptions`).
+#[derive(Copy, Clone, Debug)]
+pub struct BBoxOptions {
+    pub fill: bool,
+    pub stroke: bool,
+    pub markers: bool,
+    pub clipped: bool,
+}
+
+impl Default for BBoxOptions {
+    fn default() -> Self {
+        Self { fill: true, stroke: false, markers: false, clipped: false }
+    }
+}
+
+
 /// [`bbox`] with the SMIL animations of `animated` applied to the descendants of `el`.
 pub fn bbox_animated(dom: &Dom, style: &StyleEngine, el: NodeId, animated: &dyn Animated) -> Rect {
     bounds(dom, style, animated, el, 0).map_or(Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, Bounds::rect)
+}
+
+/// `SVGGraphicsElement.getBBox(options)` with `fill`, `stroke`, `markers`, and `clipped` support.
+pub fn bbox_with_options(
+    dom: &Dom,
+    layout: &crate::layout::Layout,
+    el: NodeId,
+    animated: &dyn Animated,
+    options: BBoxOptions,
+    text_rect: Option<Rect>,
+) -> Rect {
+    let empty = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    if !options.fill && !options.stroke && !options.markers {
+        return empty;
+    }
+    let style = layout.style();
+    if style.has_display_none(dom, el) {
+        return empty;
+    }
+    let tag = local_name(dom, el);
+    if tag.as_deref() == Some("use") {
+        let Some(mut acc) = use_bbox_with_options(dom, layout, el, animated, options) else {
+            return empty;
+        };
+        if options.clipped {
+            let shift = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+            let fill_ref = bounds(dom, style, animated, el, 0).unwrap_or(acc);
+            let Some(clipped) = apply_clips(dom, style, el, acc, fill_ref, shift) else {
+                return empty;
+            };
+            acc = clipped;
+        }
+        return acc.rect();
+    }
+    let fill_bounds = match tag.as_deref() {
+        Some("text" | "tspan") => text_rect
+            .map(|r| Bounds { min_x: r.x, min_y: r.y, max_x: r.x + r.width, max_y: r.y + r.height })
+            .or_else(|| bounds(dom, style, animated, el, 0)),
+        _ => bounds(dom, style, animated, el, 0),
+    };
+    let Some(fill_b) = fill_bounds else { return empty };
+    let mut acc: Option<Bounds> = if options.fill || options.markers { Some(fill_b) } else { None };
+    if options.stroke {
+        if let Some(sb) = stroke_bounds(dom, layout, el) {
+            acc = Some(Bounds::union(acc, sb));
+        } else if acc.is_none() {
+            acc = Some(fill_b);
+        }
+    }
+    if options.markers {
+        if let Some(mb) = marker_bounds(dom, layout, el) {
+            acc = Some(Bounds::union(acc, mb));
+        }
+    }
+    let Some(mut acc) = acc else { return empty };
+    if options.clipped {
+        let Some(clipped) = apply_clips(dom, style, el, acc, fill_b, (0.0, 0.0)) else {
+            return empty;
+        };
+        acc = clipped;
+    }
+    acc.rect()
 }
 
 /// Whether an SVG `systemLanguage` attribute value matches the user's language (`en-US`) per
@@ -272,7 +350,9 @@ fn len_attr(dom: &Dom, style: &StyleEngine, el: NodeId, name: &str) -> Option<f6
             };
             if let style::values::generics::length::GenericSize::LengthPercentage(lp) = size {
                 if let Some(len) = lp.0.to_length() {
-                    return Some(f64::from(len.px()));
+                    let zoom = f64::from(computed.effective_zoom.value());
+                    let px = f64::from(len.px());
+                    return Some(if zoom > 0.0 { px / zoom } else { px });
                 }
             }
         }
@@ -309,18 +389,29 @@ fn local_name(dom: &Dom, el: NodeId) -> Option<String> {
     (e.name.ns == markup5ever::ns!(svg)).then(|| e.name.local.to_string())
 }
 
+/// Optional length attribute (animated if SMIL applies, None when missing, `auto`, or negative).
+fn nonneg_len_animated(
+    dom: &Dom,
+    style: &StyleEngine,
+    animated: &dyn Animated,
+    el: NodeId,
+    name: &str,
+) -> Option<f64> {
+    animated
+        .number(el, name)
+        .or_else(|| len_attr(dom, style, el, name))
+        .filter(|&v| v >= 0.0)
+}
+
 fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, depth: u8) -> Option<Bounds> {
-    if depth > 64 {
+    if depth > 64 || style.has_display_none(dom, el) {
         return None;
     }
     let tag = local_name(dom, el)?;
     match tag.as_str() {
         "rect" | "foreignObject" => {
             let (w, h) = (num_animated(dom, style, animated, el, "width"), num_animated(dom, style, animated, el, "height"));
-            if w < 0.0 || h < 0.0 {
-                return None;
-            }
-            if depth > 0 && tag == "foreignObject" && (w <= 0.0 || h <= 0.0) {
+            if w <= 0.0 || h <= 0.0 {
                 return None;
             }
             let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
@@ -329,22 +420,54 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
             Some(b)
         }
         "image" => {
-            let natural = dom.natural_size(el);
-            let resolve_dim = |name: &str, nat: Option<f64>| -> f64 {
+            let specified_dim = |name: &str| -> Option<f64> {
                 if let Some(a) = animated.number(el, name) {
-                    return a;
+                    return (a >= 0.0).then_some(a);
                 }
-                if style.computed_value(dom, el, name).as_deref() == Some("auto") {
-                    return nat.unwrap_or(0.0);
+                if let Some(computed) = style.stylo_style(dom, el) {
+                    let size = if name == "width" {
+                        &computed.get_position().width
+                    } else {
+                        &computed.get_position().height
+                    };
+                    return match size {
+                        style::values::generics::length::GenericSize::LengthPercentage(lp) => {
+                            lp.0.to_length().map(|len| {
+                                let zoom = f64::from(computed.effective_zoom.value());
+                                let px = f64::from(len.px());
+                                if zoom > 0.0 { px / zoom } else { px }
+                            })
+                        }
+                        _ => None,
+                    };
                 }
-                len_attr(dom, style, el, name).or(nat).unwrap_or(0.0)
+                attr(dom, el, name).filter(|v| *v >= 0.0)
             };
-            let w = resolve_dim("width", natural.map(|(w, _)| w));
-            let h = resolve_dim("height", natural.map(|(_, h)| h));
-            if w < 0.0 || h < 0.0 {
-                return None;
-            }
-            if depth > 0 && (w <= 0.0 || h <= 0.0) {
+            let sw = specified_dim("width");
+            let sh = specified_dim("height");
+            let (w, h) = if let Some(nat) = dom.intrinsic_dims(el) {
+                let ratio = nat.ratio.or_else(|| {
+                    nat.width.zip(nat.height).and_then(|(w, h)| (w > 0.0 && h > 0.0).then_some(w / h))
+                });
+                match (sw, sh) {
+                    (Some(w), Some(h)) => (w, h),
+                    (Some(w), None) => (w, ratio.map_or_else(|| nat.height.unwrap_or(150.0), |r| w / r)),
+                    (None, Some(h)) => (ratio.map_or_else(|| nat.width.unwrap_or(300.0), |r| h * r), h),
+                    (None, None) => match (nat.width, nat.height) {
+                        (Some(w), Some(h)) => (w, h),
+                        (Some(w), None) => (w, ratio.map_or(150.0, |r| w / r)),
+                        (None, Some(h)) => (ratio.map_or(300.0, |r| h * r), h),
+                        (None, None) => match ratio {
+                            Some(r) if r > 2.0 => (300.0, 300.0 / r),
+                            Some(r) => (150.0 * r, 150.0),
+                            None => (300.0, 150.0),
+                        },
+                    },
+                }
+            } else {
+                (sw.unwrap_or(0.0), sh.unwrap_or(0.0))
+            };
+            if w <= 0.0 || h <= 0.0 {
                 return None;
             }
             let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
@@ -383,7 +506,7 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
                 }
             }
             let (w, h) = (num_animated(dom, style, animated, el, "width"), num_animated(dom, style, animated, el, "height"));
-            if w < 0.0 || h < 0.0 {
+            if w <= 0.0 || h <= 0.0 {
                 return None;
             }
             let mut b = Bounds::point(x, y);
@@ -392,13 +515,30 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
         }
         "circle" => {
             let (cx, cy, r) = (num_animated(dom, style, animated, el, "cx"), num_animated(dom, style, animated, el, "cy"), num_animated(dom, style, animated, el, "r"));
+            if r <= 0.0 {
+                return None;
+            }
             let mut b = Bounds::point(cx - r, cy - r);
             b.add(cx + r, cy + r);
             Some(b)
         }
         "ellipse" => {
             let (cx, cy) = (num_animated(dom, style, animated, el, "cx"), num_animated(dom, style, animated, el, "cy"));
-            let (rx, ry) = (num_animated(dom, style, animated, el, "rx"), num_animated(dom, style, animated, el, "ry"));
+            let valid_radius = |name: &str| {
+                animated
+                    .number(el, name)
+                    .or_else(|| len_attr(dom, style, el, name))
+                    .filter(|v| *v >= 0.0)
+            };
+            let (rx, ry) = match (valid_radius("rx"), valid_radius("ry")) {
+                (Some(rx), Some(ry)) => (rx, ry),
+                (Some(rx), None) => (rx, rx),
+                (None, Some(ry)) => (ry, ry),
+                (None, None) => return None,
+            };
+            if rx <= 0.0 || ry <= 0.0 {
+                return None;
+            }
             let mut b = Bounds::point(cx - rx, cy - ry);
             b.add(cx + rx, cy + ry);
             Some(b)
@@ -440,12 +580,15 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
 fn text_bounds(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<Bounds> {
     let text = dom.text_content(el).ok().flatten().unwrap_or_default();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (x, y) = (num_len(dom, style, el, "x"), num_len(dom, style, el, "y"));
+    if text.is_empty() {
+        return Some(Bounds::point(x, y));
+    }
     let size = style.computed_font_size(dom, Some(el));
     let weight =
         style.stylo_style(dom, el).map_or(400, |s| (s.get_font().font_weight.value() as f64).clamp(1.0, 1000.0) as u16);
     let width = crate::text_metrics::text_width(&text, size, weight);
     let (ascent, descent) = crate::text_metrics::vertical_metrics(size);
-    let (x, y) = (num_len(dom, style, el, "x"), num_len(dom, style, el, "y"));
     let x = match style.used_value(dom, el, "text-anchor").as_deref().map(str::trim) {
         Some("middle") => x - width / 2.0,
         Some("end") => x - width,
@@ -577,10 +720,18 @@ fn path_bounds(d: &str) -> Option<Bounds> {
     let mut b: Option<Bounds> = None;
     let (mut x, mut y) = (0.0f64, 0.0f64);
     let (mut sx, mut sy) = (0.0f64, 0.0f64);
+    // Standalone MoveTo segments without following draw commands contribute only the final M position.
+    let mut last_moveto: Option<(f64, f64)> = None;
+    let mut pending_moveto: Option<(f64, f64)> = None;
     // Last control point, for S/s and T/t reflection.
     let mut last_cubic: Option<(f64, f64)> = None;
     let mut last_quad: Option<(f64, f64)> = None;
     let add = |b: &mut Option<Bounds>, px: f64, py: f64| *b = Some(Bounds::union(*b, Bounds::point(px, py)));
+    let flush_start = |b: &mut Option<Bounds>, pending: &mut Option<(f64, f64)>| {
+        if let Some((mx, my)) = pending.take() {
+            add(b, mx, my);
+        }
+    };
     for (cmd, args) in path_segments(d) {
         let rel = cmd.is_ascii_lowercase();
         match cmd.to_ascii_uppercase() {
@@ -589,11 +740,15 @@ fn path_bounds(d: &str) -> Option<Bounds> {
                     let (px, py) = if rel { (x + p[0], y + p[1]) } else { (p[0], p[1]) };
                     x = px;
                     y = py;
+                    last_moveto = Some((x, y));
                     if i == 0 {
                         sx = x;
                         sy = y;
+                        pending_moveto = Some((x, y));
+                    } else {
+                        flush_start(&mut b, &mut pending_moveto);
+                        add(&mut b, x, y);
                     }
-                    add(&mut b, x, y);
                 }
                 last_cubic = None;
                 last_quad = None;
@@ -601,6 +756,7 @@ fn path_bounds(d: &str) -> Option<Bounds> {
             }
             'L' => {
                 for p in args.as_chunks::<2>().0 {
+                    flush_start(&mut b, &mut pending_moveto);
                     if rel {
                         x += p[0];
                         y += p[1];
@@ -613,12 +769,14 @@ fn path_bounds(d: &str) -> Option<Bounds> {
             }
             'H' => {
                 for &v in &args {
+                    flush_start(&mut b, &mut pending_moveto);
                     x = if rel { x + v } else { v };
                     add(&mut b, x, y);
                 }
             }
             'V' => {
                 for &v in &args {
+                    flush_start(&mut b, &mut pending_moveto);
                     y = if rel { y + v } else { v };
                     add(&mut b, x, y);
                 }
@@ -627,6 +785,7 @@ fn path_bounds(d: &str) -> Option<Bounds> {
                 let smooth = cmd.eq_ignore_ascii_case(&'S');
                 let n = if smooth { 4 } else { 6 };
                 for p in args.chunks_exact(n) {
+                    flush_start(&mut b, &mut pending_moveto);
                     let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
                     let (c1x, c1y) = if smooth {
                         last_cubic.map_or((x, y), |(lx, ly)| (2.0 * x - lx, 2.0 * y - ly))
@@ -651,6 +810,7 @@ fn path_bounds(d: &str) -> Option<Bounds> {
                 let smooth = cmd.eq_ignore_ascii_case(&'T');
                 let n = if smooth { 2 } else { 4 };
                 for p in args.chunks_exact(n) {
+                    flush_start(&mut b, &mut pending_moveto);
                     let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
                     let (cx, cy) = if smooth {
                         last_quad.map_or((x, y), |(lx, ly)| (2.0 * x - lx, 2.0 * y - ly))
@@ -672,6 +832,7 @@ fn path_bounds(d: &str) -> Option<Bounds> {
             }
             'A' => {
                 for p in args.as_chunks::<7>().0 {
+                    flush_start(&mut b, &mut pending_moveto);
                     let (ex, ey) = if rel { (x + p[5], y + p[6]) } else { (p[5], p[6]) };
                     for (px, py) in arc_extrema(x, y, p[0], p[1], p[2], p[3] != 0.0, p[4] != 0.0, ex, ey) {
                         add(&mut b, px, py);
@@ -682,15 +843,16 @@ fn path_bounds(d: &str) -> Option<Bounds> {
                 }
             }
             'Z' => {
+                flush_start(&mut b, &mut pending_moveto);
                 x = sx;
                 y = sy;
             }
-            _ => return b,
+            _ => return b.or_else(|| last_moveto.map(|(mx, my)| Bounds::point(mx, my))),
         }
         last_cubic = None;
         last_quad = None;
     }
-    b
+    b.or_else(|| last_moveto.map(|(mx, my)| Bounds::point(mx, my)))
 }
 
 fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
@@ -1441,6 +1603,10 @@ fn svg_chain(dom: &Dom, el: NodeId) -> Vec<NodeId> {
     let mut chain = Vec::new();
     let mut current = Some(el);
     while let Some(id) = current.filter(|&id| local_name(dom, id).is_some()) {
+        // `<foreignObject>` creates a CSS layout boundary; an `<svg>` inside it is outermost.
+        if !chain.is_empty() && local_name(dom, id).as_deref() == Some("foreignObject") {
+            break;
+        }
         chain.push(id);
         current = dom.parent_element(id).ok().flatten();
         if chain.len() > 4096 {
@@ -1860,15 +2026,7 @@ fn visit_graphics(
 /// The user-space box of the `clipPath` that `el`'s `clip-path` names (the union of its
 /// children's boxes), None without one (or without any shape in it).
 fn clip_box(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<Bounds> {
-    let value = style.used_value(dom, el, "clip-path").filter(|v| v.contains('#'))
-        .or_else(|| dom.get_attribute(el, "clip-path").ok().flatten().map(str::to_owned))?;
-    let start = value.find('#')? + 1;
-    let end = value[start..].find(['"', '\'', ')']).map_or(value.len(), |n| start + n);
-    let doc = dom.node_document(el).ok()?;
-    let clip = dom.get_element_by_id(doc, &value[start..end]).ok().flatten()?;
-    if local_name(dom, clip).as_deref() != Some("clipPath") {
-        return None;
-    }
+    let clip = resolve_clip_path_node(dom, style, el)?;
     let mut union: Option<Bounds> = None;
     for child in dom.element_children(clip).ok()? {
         let Some(b) = bounds(dom, style, &Still, child, 0) else { continue };
@@ -1879,6 +2037,338 @@ fn clip_box(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<Bounds> {
         union = Some(Bounds::union(union, b));
     }
     union
+}
+
+fn use_bbox_with_options(
+    dom: &Dom,
+    layout: &crate::layout::Layout,
+    el: NodeId,
+    animated: &dyn Animated,
+    options: BBoxOptions,
+) -> Option<Bounds> {
+    let style = layout.style();
+    let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+    let shadow_target = dom
+        .shadow_root(el)
+        .ok()
+        .flatten()
+        .and_then(|shadow| dom.element_children(shadow).ok()?.into_iter().next());
+    let target = shadow_target.or_else(|| {
+        let xlink = dom.get_attribute_ns(el, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten();
+        let href = dom.get_attribute(el, "href").ok().flatten().or(xlink);
+        href.and_then(|h| h.trim().strip_prefix('#')).and_then(|id| {
+            let root = dom.root_node(el, false).ok()?;
+            dom.get_element_by_id(root, id).ok().flatten()
+        })
+    });
+    if let Some(target) = target.filter(|&t| t != el) {
+        let mut tb = bounds(dom, style, animated, target, 1)?;
+        let mut acc: Option<Bounds> = if options.fill || options.markers { Some(tb) } else { None };
+        if options.stroke {
+            if let Some(sb) = stroke_bounds(dom, layout, target) {
+                acc = Some(Bounds::union(acc, sb));
+            } else if acc.is_none() {
+                acc = Some(tb);
+            }
+        }
+        if options.markers {
+            if let Some(mb) = marker_bounds(dom, layout, target) {
+                acc = Some(Bounds::union(acc, mb));
+            }
+        }
+        let mut out = acc?;
+        if let Some(m) = dom.get_attribute(target, "transform").ok().flatten().and_then(parse_transform) {
+            out = transform_bounds(m, out);
+            tb = transform_bounds(m, tb);
+        }
+        let _ = tb;
+        return Some(Bounds { min_x: out.min_x + x, min_y: out.min_y + y, max_x: out.max_x + x, max_y: out.max_y + y });
+    }
+    bounds(dom, style, animated, el, 0)
+}
+
+fn stroke_bounds(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<Bounds> {
+    use kurbo::{Cap, PathEl, Shape};
+    let path = metric_path(dom, layout, el)?;
+    let computed = layout.style().stylo_style(dom, el)?;
+    let paint = &computed.get_inherited_svg().stroke.kind;
+    if matches!(paint, style::values::generics::svg::SVGPaintKind::None) {
+        return None;
+    }
+    let outline = stroke_style(&computed, path_length_scale(dom, el, &path))?;
+    let stroked = kurbo::stroke(path.iter(), &outline, &Default::default(), 0.05);
+    let r = stroked.bounding_box();
+    let mut out = (!stroked.elements().is_empty()
+        && !(r.is_zero_area() && r.x0 == 0.0 && r.y0 == 0.0 && r.x1 == 0.0 && r.y1 == 0.0 && path.elements().len() <= 1))
+    .then_some(Bounds { min_x: r.x0, min_y: r.y0, max_x: r.x1, max_y: r.y1 });
+    // SVG 2: a zero-length draw subpath with non-butt linecap renders a cap of diameter `stroke-width`.
+    if !matches!(outline.start_cap, Cap::Butt) || !matches!(outline.end_cap, Cap::Butt) {
+        let half = outline.width / 2.0;
+        let mut sub_start = None;
+        let mut cur = None;
+        let mut has_draw = false;
+        let mut all_same = true;
+        let flush_sub = |out: &mut Option<Bounds>, has_draw: bool, all_same: bool, pt: Option<kurbo::Point>| {
+            if has_draw && all_same {
+                if let Some(p) = pt {
+                    let mut b = Bounds::point(p.x - half, p.y - half);
+                    b.add(p.x + half, p.y + half);
+                    *out = Some(Bounds::union(*out, b));
+                }
+            }
+        };
+        for seg in path.elements() {
+            match *seg {
+                PathEl::MoveTo(p) => {
+                    flush_sub(&mut out, has_draw, all_same, sub_start);
+                    sub_start = Some(p);
+                    cur = Some(p);
+                    has_draw = false;
+                    all_same = true;
+                }
+                PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => {
+                    has_draw = true;
+                    if cur.is_some_and(|c| (c.x - p.x).abs() > 1e-9 || (c.y - p.y).abs() > 1e-9) {
+                        all_same = false;
+                    }
+                    cur = Some(p);
+                }
+                PathEl::ClosePath => {
+                    if let (Some(c), Some(s)) = (cur, sub_start) {
+                        has_draw = true;
+                        if (c.x - s.x).abs() > 1e-9 || (c.y - s.y).abs() > 1e-9 {
+                            all_same = false;
+                        }
+                        cur = Some(s);
+                    }
+                }
+            }
+        }
+        flush_sub(&mut out, has_draw, all_same, sub_start);
+    }
+    out
+}
+
+fn resolve_url_fragment_id(dom: &Dom, style: &StyleEngine, el: NodeId, prop: &str) -> Option<(bool, Option<NodeId>)> {
+    let raw = style
+        .used_value(dom, el, prop)
+        .filter(|v| !v.trim().is_empty() && v.trim() != "none")
+        .or_else(|| dom.get_attribute(el, prop).ok().flatten().filter(|v| !v.trim().is_empty() && v.trim() != "none").map(str::to_owned))?;
+    let Some(start) = raw.find('#') else { return Some((true, None)) };
+    let id = &raw[start + 1..];
+    let end = id.find(['"', '\'', ')']).unwrap_or(id.len());
+    let doc = dom.node_document(el).ok()?;
+    Some((true, dom.get_element_by_id(doc, &id[..end]).ok().flatten()))
+}
+
+fn resolve_clip_path_node(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<NodeId> {
+    let (_, target) = resolve_url_fragment_id(dom, style, el, "clip-path")?;
+    target.filter(|&c| local_name(dom, c).as_deref() == Some("clipPath"))
+}
+
+fn marker_bounds(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<Bounds> {
+    let style = layout.style();
+    let path = metric_path(dom, layout, el)?;
+    let vertices = path_vertices(&path);
+    if vertices.is_empty() {
+        return None;
+    }
+    let marker_for = |prop: &str| {
+        let (_, node) = resolve_url_fragment_id(dom, style, el, prop)?;
+        node.filter(|&n| local_name(dom, n).as_deref() == Some("marker"))
+    };
+    let start_m = marker_for("marker-start");
+    let mid_m = marker_for("marker-mid");
+    let end_m = marker_for("marker-end");
+    if start_m.is_none() && mid_m.is_none() && end_m.is_none() {
+        return None;
+    }
+    let stroke_w = style
+        .stylo_style(dom, el)
+        .and_then(|c| crate::stylo::serialize(&c, "stroke-width"))
+        .and_then(|s| s.trim_end_matches("px").parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let mut out: Option<Bounds> = None;
+    for (i, &(vx, vy)) in vertices.iter().enumerate() {
+        let marker = if i == 0 {
+            start_m
+        } else if i + 1 == vertices.len() {
+            end_m
+        } else {
+            mid_m
+        };
+        let Some(m) = marker else { continue };
+        let Some(mb) = single_marker_bounds(dom, style, m, stroke_w, vx, vy) else { continue };
+        out = Some(Bounds::union(out, mb));
+    }
+    out
+}
+
+fn path_vertices(path: &kurbo::BezPath) -> Vec<(f64, f64)> {
+    use kurbo::PathEl;
+    let mut pts = Vec::new();
+    let mut start = None;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                start = Some((p.x, p.y));
+                pts.push((p.x, p.y));
+            }
+            PathEl::LineTo(p) => pts.push((p.x, p.y)),
+            PathEl::QuadTo(_, p) => pts.push((p.x, p.y)),
+            PathEl::CurveTo(_, _, p) => pts.push((p.x, p.y)),
+            PathEl::ClosePath => {
+                if let Some(s) = start {
+                    pts.push(s);
+                }
+            }
+        }
+    }
+    pts
+}
+
+fn single_marker_bounds(
+    dom: &Dom,
+    style: &StyleEngine,
+    marker: NodeId,
+    stroke_w: f64,
+    vx: f64,
+    vy: f64,
+) -> Option<Bounds> {
+    let mut children: Option<Bounds> = None;
+    for c in dom.element_children(marker).ok()? {
+        if style.has_display_none(dom, c) {
+            continue;
+        }
+        let Some(mut cb) = bounds(dom, style, &Still, c, 0) else { continue };
+        if let Some(m) = placement(dom, style, &Still, c) {
+            cb = transform_bounds(m, cb);
+        }
+        children = Some(Bounds::union(children, cb));
+    }
+    let cb = children?;
+    let unit_scale = if dom.get_attribute(marker, "markerUnits").ok().flatten().is_some_and(|u| u.trim() == "userSpaceOnUse") {
+        1.0
+    } else {
+        stroke_w
+    };
+    let mw = attr(dom, marker, "markerWidth").unwrap_or(3.0) * unit_scale;
+    let mh = attr(dom, marker, "markerHeight").unwrap_or(3.0) * unit_scale;
+    if mw <= 0.0 || mh <= 0.0 {
+        return None;
+    }
+    let vb = view_box_transform(dom, marker, (mw, mh)).unwrap_or([unit_scale, 0.0, 0.0, unit_scale, 0.0, 0.0]);
+    let ref_x = attr(dom, marker, "refX").unwrap_or(0.0);
+    let ref_y = attr(dom, marker, "refY").unwrap_or(0.0);
+    let mapped_ref_x = vb[0] * ref_x + vb[2] * ref_y + vb[4];
+    let mapped_ref_y = vb[1] * ref_x + vb[3] * ref_y + vb[5];
+    let m = [vb[0], vb[1], vb[2], vb[3], vb[4] - mapped_ref_x + vx, vb[5] - mapped_ref_y + vy];
+    Some(transform_bounds(m, cb))
+}
+
+fn apply_clips_depth(
+    dom: &Dom,
+    style: &StyleEngine,
+    el: NodeId,
+    mut acc: Bounds,
+    fill_b: Bounds,
+    use_shift: (f64, f64),
+    depth: u8,
+) -> Option<Bounds> {
+    if depth > 16 {
+        return Some(acc);
+    }
+    // CSS `clip: rect(top, right, bottom, left)` (relative to element geometry origin).
+    let clip_css = style
+        .used_value(dom, el, "clip")
+        .filter(|v| v.contains("rect("))
+        .or_else(|| dom.get_attribute(el, "clip").ok().flatten().filter(|v| v.contains("rect(")).map(str::to_owned));
+    if let Some(raw) = clip_css {
+        if let Some(inner) = raw.find("rect(").and_then(|s| raw[s + 5..].split(')').next()) {
+            let parts: Vec<&str> = inner.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|s| !s.is_empty()).collect();
+            if parts.len() == 4 {
+                let parse_edge = |s: &str| s.trim_end_matches("px").parse::<f64>().ok();
+                let (ox, oy) = (fill_b.min_x, fill_b.min_y);
+                let top = if parts[0] == "auto" { acc.min_y } else { oy + parse_edge(parts[0]).unwrap_or(0.0) };
+                let right = if parts[1] == "auto" { acc.max_x } else { ox + parse_edge(parts[1]).unwrap_or(0.0) };
+                let bottom = if parts[2] == "auto" { acc.max_y } else { oy + parse_edge(parts[2]).unwrap_or(0.0) };
+                let left = if parts[3] == "auto" { acc.min_x } else { ox + parse_edge(parts[3]).unwrap_or(0.0) };
+                acc = intersect_bounds(acc, Bounds { min_x: left, min_y: top, max_x: right, max_y: bottom })?;
+            }
+        }
+    }
+    // SVG `clip-path`.
+    if let Some((has_ref, target)) = resolve_url_fragment_id(dom, style, el, "clip-path") {
+        if !has_ref {
+            return Some(acc);
+        }
+        let Some(clip) = target.filter(|&c| local_name(dom, c).as_deref() == Some("clipPath")) else {
+            return None;
+        };
+        let mut union: Option<Bounds> = None;
+        for child in dom.element_children(clip).ok()? {
+            if style.has_display_none(dom, child) {
+                continue;
+            }
+            let Some(raw_cb) = bounds(dom, style, &Still, child, 0) else { continue };
+            let child_shift = if local_name(dom, child).as_deref() == Some("use") {
+                (num(dom, child, "x"), num(dom, child, "y"))
+            } else {
+                (0.0, 0.0)
+            };
+            let Some(mut cb) = apply_clips_depth(dom, style, child, raw_cb, raw_cb, child_shift, depth + 1) else {
+                continue;
+            };
+            if let Some(m) = dom.get_attribute(child, "transform").ok().flatten().and_then(parse_transform) {
+                cb = transform_bounds(m, cb);
+            }
+            union = Some(Bounds::union(union, cb));
+        }
+        let mut cb = union?;
+        cb = apply_clips_depth(dom, style, clip, cb, cb, (0.0, 0.0), depth + 1)?;
+        let obj_bbox = dom
+            .get_attribute(clip, "clipPathUnits")
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.trim() == "objectBoundingBox");
+        if obj_bbox {
+            let (fw, fh) = (fill_b.max_x - fill_b.min_x, fill_b.max_y - fill_b.min_y);
+            cb = Bounds {
+                min_x: fill_b.min_x + cb.min_x * fw,
+                min_y: fill_b.min_y + cb.min_y * fh,
+                max_x: fill_b.min_x + cb.max_x * fw,
+                max_y: fill_b.min_y + cb.max_y * fh,
+            };
+        } else {
+            cb = Bounds {
+                min_x: cb.min_x + use_shift.0,
+                min_y: cb.min_y + use_shift.1,
+                max_x: cb.max_x + use_shift.0,
+                max_y: cb.max_y + use_shift.1,
+            };
+        }
+        acc = intersect_bounds(acc, cb)?;
+    }
+    Some(acc)
+}
+
+fn apply_clips(
+    dom: &Dom,
+    style: &StyleEngine,
+    el: NodeId,
+    acc: Bounds,
+    fill_b: Bounds,
+    use_shift: (f64, f64),
+) -> Option<Bounds> {
+    apply_clips_depth(dom, style, el, acc, fill_b, use_shift, 0)
+}
+
+fn intersect_bounds(a: Bounds, b: Bounds) -> Option<Bounds> {
+    let min_x = a.min_x.max(b.min_x);
+    let min_y = a.min_y.max(b.min_y);
+    let max_x = a.max_x.min(b.max_x);
+    let max_y = a.max_y.min(b.max_y);
+    (max_x >= min_x && max_y >= min_y).then_some(Bounds { min_x, min_y, max_x, max_y })
 }
 
 fn leaf_matches(

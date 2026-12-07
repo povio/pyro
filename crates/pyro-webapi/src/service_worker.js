@@ -316,7 +316,7 @@
           value: function register(tag) {
             if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'SyncManager': 1 argument required."));
             void String(tag);
-            return PromiseC.resolve(undefined);
+            return native.whenActivated(() => PromiseC.resolve(undefined));
           },
           configurable: true, writable: true, enumerable: true,
         });
@@ -338,10 +338,12 @@
             if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'PeriodicSyncManager': 1 argument required."));
             void String(tag);
             void options;
-            if (d.active === null) {
-              return PromiseC.reject(new DOMExceptionC("Failed to execute 'register' on 'PeriodicSyncManager': No active worker.", 'InvalidStateError'));
-            }
-            return PromiseC.resolve(undefined);
+            return native.whenActivated(() => {
+              if (d.active === null) {
+                return PromiseC.reject(new DOMExceptionC("Failed to execute 'register' on 'PeriodicSyncManager': No active worker.", 'InvalidStateError'));
+              }
+              return PromiseC.resolve(undefined);
+            });
           },
           configurable: true, writable: true, enumerable: true,
         });
@@ -371,37 +373,39 @@
             if (arguments.length < 2) return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': 2 arguments required."));
             const idStr = String(id);
             if (!idStr) return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': id cannot be empty."));
-            if (d.active === null) {
-              return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': No active worker."));
-            }
-            const opts = options == null ? {} : options;
-            const downloadTotal = opts.downloadTotal === undefined ? 0 : Number(opts.downloadTotal) || 0;
-            const entry = {
-              id: idStr,
-              uploadTotal: 0,
-              uploaded: 0,
-              downloadTotal,
-              downloaded: 0,
-              result: '',
-              failureReason: '',
-              recordsAvailable: true,
-            };
-            d.bgFetches.set(idStr, entry);
-            const makeReg = () => {
-              const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
-              for (const [k, v] of Object.entries(entry)) {
-                defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
+            return native.whenActivated(() => {
+              if (d.active === null) {
+                return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': No active worker."));
               }
-              defineProperty(r, 'abort', {
-                value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
-                enumerable: true, configurable: true, writable: true,
-              });
-              defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
-              defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
-              return r;
-            };
-            void requests;
-            return PromiseC.resolve(makeReg());
+              const opts = options == null ? {} : options;
+              const downloadTotal = opts.downloadTotal === undefined ? 0 : Number(opts.downloadTotal) || 0;
+              const entry = {
+                id: idStr,
+                uploadTotal: 0,
+                uploaded: 0,
+                downloadTotal,
+                downloaded: 0,
+                result: '',
+                failureReason: '',
+                recordsAvailable: true,
+              };
+              d.bgFetches.set(idStr, entry);
+              const makeReg = () => {
+                const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
+                for (const [k, v] of Object.entries(entry)) {
+                  defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
+                }
+                defineProperty(r, 'abort', {
+                  value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
+                  enumerable: true, configurable: true, writable: true,
+                });
+                defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
+                defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
+                return r;
+              };
+              void requests;
+              return PromiseC.resolve(makeReg());
+            });
           },
           configurable: true, writable: true, enumerable: true,
         });
@@ -444,6 +448,31 @@
       }
       return d.paymentManager;
     }
+    get index() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.index');
+      if (!d.index) {
+        d.index = native.makeContentIndex({
+          scope: d.scope,
+          baseURL: globalThis.location ? globalThis.location.href : d.scope,
+          add(entry) {
+            if (!d.active) {
+              return PromiseC.reject(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': No active registration available."));
+            }
+            native.contentIndexAdd(d.id, entry.id, JSON.stringify(entry));
+            return PromiseC.resolve(undefined);
+          },
+          delete(id) {
+            native.contentIndexDelete(d.id, id);
+            return PromiseC.resolve(undefined);
+          },
+          getAll() {
+            return PromiseC.resolve(JSON.parse(native.contentIndexGetAll(d.id)));
+          },
+        });
+      }
+      return d.index;
+    }
     update() {
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
@@ -475,11 +504,9 @@
         if (n.image) opts.image = n.image;
         if (n.icon) opts.icon = n.icon;
         if (n.badge) opts.badge = n.badge;
-        if (n.vibrate && n.vibrate.length) opts.vibrate = Array.from(n.vibrate);
-        if (n.data !== null && n.data !== undefined) {
-          try { opts.data = JSON.parse(JSON.stringify(n.data)); } catch (_) {}
-        }
-        native.addNotification(d.id, n.title, n.tag, JSON.stringify(opts));
+        if (n.navigate) opts.navigate = n.navigate;
+        if (n.actions && n.actions.length) opts.actions = Array.from(n.actions);
+        native.addNotification(d.id, n.title, n.tag, JSON.stringify(opts), n.data);
         for (const url of [n.icon, n.image, n.badge]) {
           if (url) {
             PromiseC.resolve(native.fetchImage(url, { mode: 'no-cors', credentials: 'include' })).catch(() => {});
@@ -494,7 +521,7 @@
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       const tag = filter != null && filter.tag !== undefined ? String(filter.tag) : '';
-      const stored = JSON.parse(native.listNotifications(d.id, tag));
+      const stored = native.listNotifications(d.id, tag);
       const out = stored.map((item) => {
         const n = new globalThis.Notification(item.title, item.options);
         const origClose = n.close;
@@ -512,6 +539,7 @@
     }
   }
   defineProperty(ServiceWorkerRegistration.prototype, 'cookies', { enumerable: true });
+  defineProperty(ServiceWorkerRegistration.prototype, 'index', { enumerable: true });
   tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
   handler(ServiceWorkerRegistration, 'updatefound');
 
@@ -554,7 +582,7 @@
   // The client message queue (ServiceWorker spec): disabled until `startMessages()`, an `onmessage`
   // assignment or the end of DOMContentLoaded; enabling it queues a task that dispatches what waits, so
   // the microtasks of the script that enabled it run first, and so do the other DOMContentLoaded listeners.
-  let messagesEnabled = false;
+  let messagesEnabled = Boolean(initial.started);
   let flushing = false;
   const queued = [];
   function flush() {
@@ -707,6 +735,9 @@
     message(json, event) {
       defineProperty(event, 'source', { value: workerOf(parse(json)), configurable: true });
       deliver(event);
+    },
+    startMessages() {
+      startMessages();
     },
   };
 })

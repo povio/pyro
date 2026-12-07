@@ -388,15 +388,19 @@ pub(crate) fn construct<'s>(
         name = dom_string(options)?;
     }
     let resolved = crate::html::resolve_url(&page.dom.borrow(), page.document(), &input);
-    let Ok(url) = pyro_net::Url::parse(&resolved) else {
+    let Ok(mut url) = pyro_net::Url::parse(&resolved) else {
         return Err(JsError::dom(
             "SyntaxError",
             format!("Failed to construct 'SharedWorker': The URL '{input}' is invalid."),
         ));
     };
-    crate::worker::check_script_url(&page, s, &input, &url)?;
+    let same_origin = crate::worker::check_script_url(&page, s, &mut url);
+    let resolved = url.to_string();
     // CSP `worker-src`: a blocked script fails to load, as a network error (below).
     let mut csp = crate::worker::csp_check(&page, &url, pyro_net::csp::RequestDest::SharedWorker);
+    if !same_origin {
+        csp = Err(crate::csp::Blocked);
+    }
     // A handle's worker takes only a first-party blob URL (its script is of the first-party key): the
     // document's own (partitioned) blob URL fails to load as a blocked script does.
     if unpartitioned

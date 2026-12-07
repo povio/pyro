@@ -695,12 +695,36 @@ thread_local! {
     /// Microseconds this thread spent bringing a geometry source up to its document (style and
     /// layout): Long Animation Frames' `forcedStyleAndLayoutDuration` is the share a script made.
     static SYNC_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SYNC_STYLE_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SYNC_LAYOUT_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static STYLE_LAYOUT_TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables per-phase style and layout microsecond tracking for LoAF.
+pub fn set_style_layout_timing(on: bool) {
+    STYLE_LAYOUT_TIMING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether LoAF style and layout tracking is enabled.
+pub fn style_layout_timing() -> bool {
+    STYLE_LAYOUT_TIMING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Microseconds all geometry-source syncs of this thread took so far; the difference around a
 /// script is the style and layout work it forced.
 pub fn sync_micros() -> u64 {
     SYNC_MICROS.with(|t| t.get())
+}
+
+/// Cumulative `(style_micros, layout_micros)` recorded on this thread.
+pub fn sync_style_and_layout_micros() -> (u64, u64) {
+    (SYNC_STYLE_MICROS.with(|t| t.get()), SYNC_LAYOUT_MICROS.with(|t| t.get()))
+}
+
+pub(crate) fn record_sync_style_micros(us: u64) {
+    SYNC_STYLE_MICROS.with(|t| t.set(t.get().saturating_add(us)));
+    SYNC_MICROS.with(|t| t.set(t.get().saturating_add(us)));
 }
 
 /// Installs the factory of geometry sources for this thread's new documents.
@@ -851,13 +875,21 @@ impl Layout {
         }
         if self.external_synced.get() != Some(key) || source.layout_stale() || self.style.animations_changed_for_layout() {
             let started = std::time::Instant::now();
+            let (s0, l0) = source.style_and_layout_nanos();
             self.style.before_recalc(dom);
             source.sync(dom, self);
+            let (s1, l1) = source.style_and_layout_nanos();
             self.external_synced.set(Some(key));
             self.syncs.set(self.syncs.get() + 1);
             self.style.engine_synced(dom);
             self.style.animations_laid_out();
-            SYNC_MICROS.with(|t| t.set(t.get().saturating_add(started.elapsed().as_micros() as u64)));
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            let ds = (s1.saturating_sub(s0) / 1000).min(elapsed_us);
+            let style_us = ds;
+            let layout_us = if l1 > l0 || ds == 0 { elapsed_us - style_us } else { 0 };
+            SYNC_STYLE_MICROS.with(|t| t.set(t.get().saturating_add(style_us)));
+            SYNC_LAYOUT_MICROS.with(|t| t.set(t.get().saturating_add(layout_us)));
+            SYNC_MICROS.with(|t| t.set(t.get().saturating_add(elapsed_us)));
             if self.mobile.is_some() {
                 // Blink's contents size is whole px (`LayoutView::DocumentRect`).
                 self.contents_width.set(source.document_size().map(|(w, _)| w.round() as f32));
@@ -1198,6 +1230,21 @@ impl Layout {
         self.style.viewport()
     }
 
+    /// The used color scheme of an embedding `<iframe>` element (`color-scheme`), if explicit
+    /// (`light` or `dark` alone; `normal` or `light dark` returns `None` so the child keeps its
+    /// inherited preferred scheme).
+    pub fn frame_color_scheme(&self, dom: &Dom, el: NodeId) -> Option<crate::media::ColorScheme> {
+        use style::values::specified::color::ColorSchemeFlags;
+        let s = self.style.stylo_style(dom, el)?;
+        let bits = s.get_inherited_ui().color_scheme.bits;
+        let (dark, light) = (bits.contains(ColorSchemeFlags::DARK), bits.contains(ColorSchemeFlags::LIGHT));
+        if dark != light {
+            Some(if dark { crate::media::ColorScheme::Dark } else { crate::media::ColorScheme::Light })
+        } else {
+            None
+        }
+    }
+
     /// The viewport as emulated (`screen`, `outerWidth`/`outerHeight`).
     pub fn device_viewport(&self) -> &Viewport {
         &self.device
@@ -1342,6 +1389,24 @@ impl Layout {
         opts: CheckVisibilityOptions,
         content_visibility_auto: bool,
     ) -> bool {
+        // An element outside the flat tree (an unslotted light-DOM child of a shadow host, or a
+        // descendant of one) or inside a closed `<details>` element's hidden content generates no
+        // visible box and is never visible.
+        {
+            let mut cur = Some(el);
+            while let Some(node) = cur {
+                if is_unslotted_light_child(dom, node)
+                    || dom
+                        .parent_element(node)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| crate::style::is_closed_details_hidden_child(dom, p, node))
+                {
+                    return false;
+                }
+                cur = flat_parent_element(dom, node);
+            }
+        }
         // Fast path when there are no author stylesheets: if `el` and all of its
         // flat-tree ancestors are plain visible HTML elements (no `style`,
         // `hidden`, `popover`, `<slot>`, hidden-by-default tag, or closed
@@ -1530,6 +1595,33 @@ impl Layout {
         size
     }
 
+    fn is_text_entry_input(&self, dom: &Dom, el: NodeId) -> bool {
+        let Ok(idx) = dom.check(el) else { return false };
+        if self.html_local(dom, idx) != Some("input") {
+            return false;
+        }
+        let ty = dom.get_attribute(el, "type").ok().flatten().unwrap_or_default();
+        !matches!(
+            ty.to_ascii_lowercase().as_str(),
+            "hidden"
+                | "checkbox"
+                | "radio"
+                | "range"
+                | "button"
+                | "submit"
+                | "reset"
+                | "image"
+                | "color"
+                | "file"
+                | "date"
+                | "datetime-local"
+                | "month"
+                | "week"
+                | "time"
+                | "number"
+        )
+    }
+
     fn text_input_vertical(&self, dom: &Dom, el: NodeId) -> Option<bool> {
         let idx = dom.check(el).ok()?;
         if self.html_local(dom, idx) != Some("input") {
@@ -1608,7 +1700,12 @@ impl Layout {
             return false;
         }
         let scrolls = |idx: u32| self.style.computed(dom, dom.id_of(idx)).is_some_and(|c| c.scroll_container);
-        scrolls(idx) && scrolls(parent) && self.layout_box(dom, el).is_some()
+        let clips = |idx: u32| {
+            self.style
+                .computed(dom, dom.id_of(idx))
+                .is_some_and(|c| c.overflow_x_clips || c.overflow_y_clips)
+        };
+        scrolls(idx) && clips(parent) && self.layout_box(dom, el).is_some()
     }
 
     /// What `el`'s scroll offsets and `scroll*()` methods are (CSSOM View "Element.scrollTop",
@@ -1680,9 +1777,19 @@ impl Layout {
                     return content_scroll.max(content_client).max(text.unwrap_or(0.0));
                 }
             }
+            let floor = if self.style.stylo_style(dom, el).is_some_and(|style| {
+                style.slow_clone_display().inside() == style::values::specified::box_::DisplayInside::Table
+            }) {
+                self.client_axis(dom, el, axis)
+            } else {
+                match axis {
+                    Axis::Width => b.client_width,
+                    Axis::Height => b.client_height,
+                }
+            };
             match axis {
-                Axis::Width => b.scroll_width.max(b.client_width).max(text.unwrap_or(0.0)),
-                Axis::Height => b.scroll_height.max(b.client_height).max(text.unwrap_or(0.0)),
+                Axis::Width => b.scroll_width.max(floor).max(text.unwrap_or(0.0)),
+                Axis::Height => b.scroll_height.max(floor).max(text.unwrap_or(0.0)),
             }
         })
     }
@@ -1868,12 +1975,24 @@ impl Layout {
         let sticky = self.sticky_map(dom);
         let (kx, ky) = self.sticky_shift_in(dom, &sticky, el);
         // Transforms move neither box (CSSOM View: offsets are in layout coordinates).
-        let origin = |b: &LayoutBox| b.layout_origin.map_or((b.rect.x, b.rect.y), |[x, y]| (x, y));
-        let (bx, by) = origin(&b);
+        // When a box is split into fragments (columns/lines), CSSOM View reports the first
+        // fragment's border-box origin rather than the bounding union's min corner.
+        let origin = |id: NodeId, b: &LayoutBox| {
+            if let Some([x, y]) = b.layout_origin {
+                return (x, y);
+            }
+            if let Some(q) = self.box_quads(dom, id) {
+                if let Some(first) = q.fragments.first() {
+                    return (first[0], first[1]);
+                }
+            }
+            (b.rect.x, b.rect.y)
+        };
+        let (bx, by) = origin(el, &b);
         match parent.and_then(|p| Some((p, self.layout_box(dom, p)?))) {
             Some((parent, p)) => {
                 let (px, py) = self.sticky_shift_in(dom, &sticky, parent);
-                let (ox, oy) = origin(&p);
+                let (ox, oy) = origin(parent, &p);
                 (bx + kx - ox - px - p.border[LEFT], by + ky - oy - py - p.border[TOP])
             }
             None => (bx + kx, by + ky),
@@ -1975,6 +2094,11 @@ impl Layout {
 
     fn client_border(&self, dom: &Dom, el: NodeId, side: usize) -> f64 {
         if !self.is_visible(dom, el) {
+            return 0.0;
+        }
+        if self.style.stylo_style(dom, el).is_some_and(|style| {
+            style.slow_clone_display().inside() == style::values::specified::box_::DisplayInside::Table
+        }) {
             return 0.0;
         }
         // (In the element's own CSS px: less its effective `zoom`.)
@@ -2080,7 +2204,7 @@ impl Layout {
 
     /// `el`'s memoized computed style (the default without one: static,
     /// not `display: contents`, ...).
-    fn computed(&self, dom: &Dom, el: NodeId) -> ComputedStyle {
+    pub(crate) fn computed(&self, dom: &Dom, el: NodeId) -> ComputedStyle {
         self.style.computed(dom, el).unwrap_or_default()
     }
 
@@ -2105,7 +2229,7 @@ impl Layout {
         self.sync_before_rect_query(dom);
         // (Its box first: it renders skipped `content-visibility: auto` contents it is in.)
         let _ = self.layout_box(dom, el);
-        if !self.is_visible(dom, el) {
+        if !self.is_visible(dom, el) || crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
             return Rect::default();
         }
         self.bounding_client_rect_for_visible(dom, el)
@@ -2256,7 +2380,17 @@ impl Layout {
             let Some(rect) = covered else { continue };
             let same_line = lines.last().is_some_and(|&(prev, vertical)| {
                 vertical == run.vertical_edges
-                    && if vertical { prev.x == rect.x && prev.width == rect.width } else { prev.y == rect.y && prev.height == rect.height }
+                    && if vertical {
+                        prev.x == rect.x
+                            && prev.width == rect.width
+                            && rect.top() <= prev.bottom() + 0.05
+                            && prev.top() <= rect.bottom() + 0.05
+                    } else {
+                        prev.y == rect.y
+                            && prev.height == rect.height
+                            && rect.left() <= prev.right() + 0.05
+                            && prev.left() <= rect.right() + 0.05
+                    }
             });
             if let (true, Some((prev, _))) = (same_line, lines.last_mut()) {
                 let x = prev.left().min(rect.left());
@@ -2517,7 +2651,10 @@ impl Layout {
     /// The bounding rect, or `None` when the element isn't rendered.
     pub fn client_rect(&self, dom: &Dom, el: NodeId) -> Option<Rect> {
         self.sync_before_rect_query(dom);
-        self.is_visible(dom, el).then(|| self.bounding_client_rect_for_visible(dom, el))
+        if !self.is_visible(dom, el) || crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
+            return None;
+        }
+        Some(self.bounding_client_rect_for_visible(dom, el))
     }
 
     /// `el`'s CSS boxes as quads in client coordinates (CDP
@@ -4023,6 +4160,33 @@ impl Layout {
             {
                 continue;
             }
+            if geometry.has_fragments {
+                let b_rect = result.boxes[&el].rect;
+                let fragments = geometry
+                    .fragments
+                    .entry(el)
+                    .or_insert_with(|| {
+                        let source = self.external.as_ref()?;
+                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
+                        let (dx, dy) = (r.x - b_rect.x, r.y - b_rect.y);
+                        Some(
+                            pieces
+                                .iter()
+                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
+                                .collect(),
+                        )
+                    })
+                    .clone();
+                if let Some(frags) = fragments {
+                    for frag in &*frags {
+                        if !frag.x.is_nan() && !frag.y.is_nan() && frag.width >= 0.0 && frag.height >= 0.0 {
+                            els.push(el);
+                            rects.push(*frag);
+                        }
+                    }
+                    continue;
+                }
+            }
             els.push(el);
             rects.push(r);
             if r.width == 0.0 || r.height == 0.0 {
@@ -4231,9 +4395,36 @@ impl Layout {
                 continue;
             }
             let r = self.hit_test_client_rect(dom, result, el, geometry);
+            // A box split into fragments (columns, repeated table headers/footers) is hit in one
+            // of them; repeated sections can fall outside `b.rect`, so resolve fragments first.
+            let fragments = if geometry.has_fragments {
+                geometry
+                    .fragments
+                    .entry(el)
+                    .or_insert_with(|| {
+                        let source = self.external.as_ref()?;
+                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
+                        let (dx, dy) = (r.x - b.rect.x, r.y - b.rect.y);
+                        Some(
+                            pieces
+                                .iter()
+                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
+                                .collect(),
+                        )
+                    })
+                    .clone()
+            } else {
+                None
+            };
             // (Nor is a box a line clamp discarded: `ExternalBox::hidden`.)
-            let hit = inside(&r) || ((r.width == 0.0 || r.height == 0.0)
-                && self.overflowing_text_hits(el, b.rect, r, geometry).iter().any(inside));
+            let hit = match fragments.as_ref() {
+                Some(f) => f.iter().any(|frag| inside(frag)),
+                None => {
+                    inside(&r)
+                        || ((r.width == 0.0 || r.height == 0.0)
+                            && self.overflowing_text_hits(el, b.rect, r, geometry).iter().any(inside))
+                }
+            };
             if b.hidden || !hit || !self.is_visible(dom, el) {
                 continue;
             }
@@ -4248,28 +4439,6 @@ impl Layout {
             // is never hit: Chrome's elementFromPoint answers the cell or table under it.
             if self.style.computed(dom, el).is_some_and(|c| c.box_kind == crate::style::BoxKind::TableColumn) {
                 continue;
-            }
-            // A box split into fragments (columns) is hit in one of them: its rect is their union.
-            if geometry.has_fragments {
-                let fragments = geometry
-                    .fragments
-                    .entry(el)
-                    .or_insert_with(|| {
-                        let source = self.external.as_ref()?;
-                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
-                        // Moved as the union is (scroll and sticky offsets, the window scroll).
-                        let (dx, dy) = (r.x - b.rect.x, r.y - b.rect.y);
-                        Some(
-                            pieces
-                                .iter()
-                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
-                                .collect(),
-                        )
-                    })
-                    .clone();
-                if fragments.is_some_and(|f| !f.iter().any(|f| inside(f))) {
-                    continue;
-                }
             }
             if self.is_table_row_box(dom, el) {
                 continue;
@@ -7152,6 +7321,50 @@ impl Layout {
         self.activate_marker_target(dom, &source, key, column)
     }
 
+    /// pyro: the target element and column index (if a `::column::scroll-marker`) of the
+    /// `::scroll-marker` at viewport point `point`.
+    pub fn scroll_marker_target_at(&self, dom: &Dom, point: (f64, f64)) -> Option<(NodeId, Option<u32>)> {
+        let source = self.synced_geometry_source(dom)?;
+        let doc_point = (point.0 + self.window_scroll.0 as f64, point.1 + self.window_scroll.1 as f64);
+        let (key, column) = source.scroll_marker_at(doc_point.0, doc_point.1)?;
+        Some((crate::geometry::node_of(dom, key)?, column))
+    }
+
+    /// pyro: the 0-based column ordinal in multi-column `container` where `node`'s first fragment
+    /// starts, in strip/column box coordinates.
+    pub fn node_starts_in_column(&self, dom: &Dom, container: NodeId, node: NodeId) -> Option<u32> {
+        let source = self.synced_geometry_source(dom)?;
+        let c_key = crate::snapshot::render_key(container);
+        let cols = source.column_boxes(c_key);
+        if cols.is_empty() {
+            return None;
+        }
+        let c_box = self.layout_box(dom, container)?;
+        let n_key = crate::snapshot::render_key(node);
+        let first = source
+            .element_fragments(n_key)
+            .and_then(|mut frags| (!frags.is_empty()).then(|| frags.remove(0)))
+            .or_else(|| self.layout_box(dom, node).map(|b| [b.rect.x, b.rect.y, b.rect.width, b.rect.height]))?;
+        let sx = self.scroll_left(container) as f64;
+        let sy = self.scroll_top(container) as f64;
+        let fx = first[0] - c_box.rect.x + sx;
+        let fy = first[1] - c_box.rect.y + sy;
+        let px = fx + (first[2] * 0.5).min(1.0);
+        let py = fy + (first[3] * 0.5).min(1.0);
+        if let Some(i) = cols.iter().position(|&[cx, cy, cw, ch]| px >= cx && px < cx + cw && py >= cy && py < cy + ch) {
+            return Some(i as u32);
+        }
+        cols.iter()
+            .enumerate()
+            .min_by(|(_, &[ax, ay, aw, ah]), (_, &[bx, by, bw, bh])| {
+                let dist = |v: f64, lo: f64, size: f64| {
+                    if v < lo { lo - v } else if v >= lo + size { v - (lo + size) } else { 0.0 }
+                };
+                dist(py, ay, ah).total_cmp(&dist(py, by, bh)).then_with(|| dist(px, ax, aw).total_cmp(&dist(px, bx, bw)))
+            })
+            .map(|(i, _)| i as u32)
+    }
+
     /// pyro: the scroll container whose `::scroll-marker-group` holds the marker at the client point
     /// (the group the press on it focuses), and whether the group is in tabs mode (its markers
     /// take the focus: CSS Overflow 5 § 3.1, `scroll-marker-group: tabs`).
@@ -7217,22 +7430,61 @@ impl Layout {
         let Some(index) = column else {
             return self.scroll_marker_target_into_view(dom, target);
         };
-        let Some(&[cx, _cy, cw, _ch]) = source.column_boxes(key).get(index as usize) else { return Vec::new() };
-        let value = |name: &str| self.style.computed_value(dom, target, name).unwrap_or_default();
-        let border_left = value("border-left-width").trim_end_matches("px").parse::<f64>().unwrap_or(0.0);
+        let Some(&[cx, cy, cw, ch]) = source.column_boxes(key).get(index as usize) else { return Vec::new() };
+        let mut cur = Some(target);
+        while let Some(node) = cur {
+            if self.is_root_container(dom, node) || self.is_scroll_container(dom, node) {
+                break;
+            }
+            cur = flat_parent_element(dom, node);
+        }
         let align = self.computed_pseudo_style_value(dom, target, &style::selector_parser::PseudoElement::Column, "scroll-snap-align");
-        let mut parts = align.split_whitespace();
-        let block = parts.next().unwrap_or("none").to_owned();
-        let inline = parts.next().map(str::to_owned).unwrap_or(block);
-        let width = self.client_width(dom, target) as f64;
-        let left = cx - border_left;
-        let x = match inline.as_str() {
-            "center" => left + cw / 2.0 - width / 2.0,
-            "end" => left + cw - width,
-            _ => left,
+        let align_offsets = |mode| {
+            let [align_x, align_y] = snap_alignment(&align, mode);
+            let pick = |keyword: &str| -> ScrollOffsetFn {
+                match keyword {
+                    "center" => ScrollAlign::Center,
+                    "end" => ScrollAlign::End,
+                    _ => ScrollAlign::Start,
+                }
+                .offset_fn()
+            };
+            (pick(align_x), pick(align_y))
         };
-        if self.element_scroll_to(dom, target, Some(x.round().max(0.0) as i32), None) {
-            vec![ScrollTarget::Container(target)]
+        let Some(node) = cur.filter(|&node| !self.is_root_container(dom, node)) else {
+            let mode = self.style.stylo_style(dom, target).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |s| s.writing_mode);
+            let (ox, oy) = align_offsets(mode);
+            let b = self.bounding_client_rect(dom, target);
+            let (vw, vh) = (self.inner_width() as f64, self.inner_height() as f64);
+            let left = ox(b.left() + cx, cw, vw, self.window_scroll.0 as i64);
+            let top = oy(b.top() + cy, ch, vh, self.window_scroll.1 as i64);
+            return if self.window_scroll_to(dom, left, top) {
+                vec![ScrollTarget::Viewport]
+            } else {
+                Vec::new()
+            };
+        };
+        let mode = self.style.stylo_style(dom, node).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |s| s.writing_mode);
+        let (ox, oy) = align_offsets(mode);
+        let (x, width, y, height) = if node == target {
+            (
+                cx - self.client_left(dom, node) - self.scroll_left(node) as f64,
+                cw,
+                cy - self.client_top(dom, node) - self.scroll_top(node) as f64,
+                ch,
+            )
+        } else {
+            let target_box = self.bounding_client_rect(dom, target);
+            let col_rect = Rect { x: target_box.left() + cx, y: target_box.top() + cy, width: cw, height: ch };
+            self.rect_in_scrollport(dom, node, col_rect)
+        };
+        let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
+        let alignment = RevealAlignment::logical(ScrollAlign::Start, ScrollAlign::Start);
+        let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
+        let left = ox(x - pl, width, (port_width - pl - pr).max(0.0), self.scroll_left(node) as i64);
+        let top = oy(y - pt, height, (port_height - pt - pb).max(0.0), self.scroll_top(node) as i64);
+        if self.element_scroll_to(dom, node, left, top) {
+            vec![ScrollTarget::Container(node)]
         } else {
             Vec::new()
         }
@@ -7745,6 +7997,32 @@ impl Layout {
         self.style.css_content_in(dom, el, Some(pseudo), chrome).unwrap_or_default()
     }
 
+    /// Whether `el` is an HTML replaced element or form control that generates no box for
+    /// pseudo-elements (`pseudo == true`) or for child elements (`pseudo == false`).
+    /// `<input type="checkbox|radio">` with `appearance: none` is non-replaced (WPT `pseudo-replaced-elements`).
+    fn is_replaced_or_control_element(&self, dom: &Dom, el: NodeId, pseudo: bool) -> bool {
+        let Ok(e) = dom.element(el) else { return false };
+        if !e.is_html() {
+            return false;
+        }
+        match &*e.name.local {
+            "input" => {
+                let checkbox_or_radio = matches!(
+                    dom.input_type_idx(el.index()),
+                    crate::forms::InputType::Checkbox | crate::forms::InputType::Radio
+                );
+                !(checkbox_or_radio
+                    && self.style.stylo_style(dom, el).is_some_and(|s| {
+                        matches!(s.get_box().get_appearance(), style::computed_values::appearance::T::None)
+                    }))
+            }
+            "textarea" | "video" | "audio" | "img" | "embed" | "iframe" | "progress" | "meter" | "br" | "hr"
+            | "wbr" => true,
+            "select" | "button" | "canvas" | "object" => pseudo,
+            _ => false,
+        }
+    }
+
     /// `getComputedStyle(el, pseudo).getPropertyValue(name)`: the computed
     /// value in the pseudo-element's style (Stylo's, from the layout
     /// engine). A `::before` / `::after` no rule generates reads `content:
@@ -7778,6 +8056,7 @@ impl Layout {
         let timing_pseudo = match pseudo {
             style::selector_parser::PseudoElement::Before => Some(crate::style::PseudoElement::Before),
             style::selector_parser::PseudoElement::After => Some(crate::style::PseudoElement::After),
+            style::selector_parser::PseudoElement::Marker => Some(crate::style::PseudoElement::Marker),
             _ => None,
         };
         // Fast path for `getComputedStyle(el, '::before' | '::after').content`
@@ -7786,7 +8065,8 @@ impl Layout {
         // `content`), `content` is always `"none"` without running a full Stylo
         // pseudo-element cascade.
         if let Some(p) = timing_pseudo {
-            if name.eq_ignore_ascii_case("content")
+            if matches!(p, crate::style::PseudoElement::Before | crate::style::PseudoElement::After)
+                && name.eq_ignore_ascii_case("content")
                 && self.style.has_no_author_sheets(dom)
                 && self.style.pseudo_transition_value(el, p, "content").is_none()
             {
@@ -7839,32 +8119,38 @@ impl Layout {
         // `auto`-sized `display: inline-block` pseudo-element; WPT css-conditional
         // `container-queries/counters-flex-circular` reads it). One that generates no box, or an
         // inline one, keeps its computed value, where the engine reports no used size.
+        let is_marker = *pseudo == style::selector_parser::PseudoElement::Marker;
         if matches!(&*name, "width" | "height") && !value.ends_with("px") && !self.style.style_overridden() && {
             use style::values::specified::box_::{DisplayInside, DisplayOutside};
             let display = style.get_box().display;
-            // (A box of its own: not `display: none` or `contents`, nor a plain inline; and on an element
-            // whose pseudo-elements the engine makes no box for, a replaced element or form control:
-            // WPT css-pseudo `pseudo-replaced-elements`, cssom `getComputedStyle-pseudo`.)
+            // (A box of its own: not `display: none` or `contents`, nor a plain inline unless an
+            // outside `::marker`; and not on an element whose pseudo-elements the engine makes no
+            // box for, a replaced element or form control: WPT css-pseudo `pseudo-replaced-elements`,
+            // `marker-computed-size`, cssom `getComputedStyle-pseudo`.)
             !display.is_none()
                 && !display.is_contents()
-                && !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow)
-                && dom.element(el).is_ok_and(|e| {
-                    e.is_html()
-                        && !matches!(
-                            &*e.name.local,
-                            "input" | "textarea" | "select" | "button" | "video" | "audio" | "canvas" | "img" | "object" | "embed"
-                                | "iframe" | "progress" | "meter" | "br" | "hr" | "wbr"
-                        )
-                })
+                && (is_marker || !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow))
+                && dom.element(el).is_ok_and(|e| e.is_html())
+                && !self.is_replaced_or_control_element(dom, el, true)
         } {
-            let key = match pseudo {
-                style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
-                style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
-                _ => None,
-            };
-            let used = key.zip(self.synced_geometry_source(dom)).and_then(|(key, source)| source.resolved_style_value(key, &name));
-            if let Some(used) = used.filter(|used| used.ends_with("px")) {
-                return used;
+            if is_marker {
+                if let Some(used) = self
+                    .synced_geometry_source(dom)
+                    .and_then(|source| source.marker_used_size(crate::snapshot::render_key(el), &name))
+                    .filter(|used| used.ends_with("px"))
+                {
+                    return used;
+                }
+            } else {
+                let key = match pseudo {
+                    style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
+                    style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
+                    _ => None,
+                };
+                let used = key.zip(self.synced_geometry_source(dom)).and_then(|(key, source)| source.resolved_style_value(key, &name));
+                if let Some(used) = used.filter(|used| used.ends_with("px")) {
+                    return used;
+                }
             }
         }
         // A view-transition pseudo-element whose size is `auto` (`::view-transition` fills the
@@ -7887,7 +8173,11 @@ impl Layout {
                 // A unitless line-height stays a number in Typed OM.
                 return self.style.used_value(dom, el, name);
             }
-            let mut css = self.style.computed_value(dom, el, name)?;
+            let mut css = if name.ends_with("-color") || name == "color" || name.ends_with("-width") {
+                self.style.typed_om_computed_value(dom, el, name)?
+            } else {
+                self.style.computed_value(dom, el, name)?
+            };
             // `anchor()` / `anchor-size()` compute to pixels (css-anchor-position-1 § anchor-pos): the
             // used value of the layout engine, as getComputedStyle reports it.
             let mut used_value = false;
@@ -8002,6 +8292,18 @@ impl Layout {
             return v;
         }
         let (declared, zoom) = self.style.computed_value_with_zoom(dom, el, name).unzip();
+        if name == "line-height"
+            && declared.as_deref().is_some_and(|value| value != "normal")
+            && self.is_text_entry_input(dom, el)
+        {
+            if let Some(value) = self
+                .synced_geometry_source(dom)
+                .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), "line-height"))
+                .filter(|value| !value.is_empty())
+            {
+                return value;
+            }
+        }
         if !self.style.style_overridden()
             && matches!(name, "margin" | "margin-inline" | "margin-block" | "margin-inline-start" | "margin-inline-end"
                 | "margin-block-start" | "margin-block-end" | "margin-left" | "margin-right" | "margin-top" | "margin-bottom"
@@ -8113,11 +8415,15 @@ impl Layout {
             if self.computed(dom, el).display_contents {
                 return declared.unwrap_or_else(|| "auto".into());
             }
-            // Descendants of an element replaced via CSS `content: <image>` generate no box (css-content-3).
+            // Descendants of a replaced element (via CSS `content: <image>` or HTML replaced/void
+            // controls/media) generate no box (css-content-3, css-pseudo `pseudo-replaced-elements`).
             {
                 use style::values::generics::counters::{Content, ContentItem};
                 let mut cur = dom.parent_element(el).ok().flatten();
                 while let Some(anc) = cur {
+                    if self.is_replaced_or_control_element(dom, anc, false) {
+                        return declared.unwrap_or_else(|| "auto".into());
+                    }
                     if let Some(anc_style) = self.style.stylo_style(dom, anc) {
                         if matches!(
                             &anc_style.get_counters().content,
@@ -8193,6 +8499,18 @@ impl Layout {
             // `position-try-004`)
             if value == "auto" || value.contains('%') || value.contains('(')
                 || (matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el)) {
+                if self.style.style_overridden() {
+                    if let Some(used) = self
+                        .synced_geometry_source(dom)
+                        .and_then(|source| {
+                            let sampled = self.style.stylo_style(dom, el)?;
+                            source.resolved_transform_value(crate::snapshot::render_key(el), name, &sampled)
+                        })
+                        .filter(|used| !used.is_empty())
+                    {
+                        return used;
+                    }
+                }
                 // An `auto` margin of a position-area / anchor-center box with a valid anchor is 0.
                 if value == "auto" && matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) {
                     let zero = self.synced_geometry_source(dom)
@@ -8380,7 +8698,14 @@ impl Layout {
                     unrendered = self.style.has_display_none(dom, dom.id_of(a));
                     ancestor = crate::style::flat_tree_parent_element(dom, a);
                 }
-                (!item || out_of_flow || unrendered).then(|| "0px".into())
+                let has_aspect_ratio = self.style.stylo_style(dom, el).is_some_and(|s| {
+                    !matches!(
+                        s.get_position().aspect_ratio.ratio,
+                        style::values::generics::position::PreferredRatio::None
+                    )
+                });
+                let preserves_auto = !unrendered && ((item && !out_of_flow) || has_aspect_ratio);
+                (!preserves_auto).then(|| "0px".into())
             }
             "top" | "bottom" | "left" | "right" if value == "auto" || value.contains('%') || value.contains("anchor(") || value.contains("anchor-size(") || self.has_position_try_fallbacks(dom, el) => {
                 self.resolved_inset(dom, el, name, value, position()).or_else(|| clamp_layout_units(value))
@@ -8695,6 +9020,15 @@ fn flat_parent_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
     }
 }
 
+fn is_unslotted_light_child(dom: &Dom, node: NodeId) -> bool {
+    dom.flat_tree_slot(node).is_none()
+        && dom
+            .parent_element(node)
+            .ok()
+            .flatten()
+            .is_some_and(|parent| dom.shadow_root(parent).ok().flatten().is_some())
+}
+
 /// pyro: `root` and its descendants in flat tree order: a shadow host's children are its shadow
 /// root's, a slot's its assigned nodes (its own children when it has none).
 fn flat_tree_nodes(dom: &Dom, root: NodeId) -> Vec<NodeId> {
@@ -8992,6 +9326,58 @@ pub(crate) mod flow_stats {
                 s.window = Duration::ZERO;
             }
         });
+    }
+}
+
+impl Layout {
+    /// Evaluates a parsed `Element.matchContainer` condition list against `el`'s
+    /// flat-tree ancestors in this rendered document.
+    pub fn matches_container_list(&self, dom: &Dom, el: NodeId, list: &crate::cssom::ContainerQueryList) -> bool {
+        use style::values::specified::box_::Display;
+        if !dom.is_connected(el).unwrap_or(false) {
+            return false;
+        }
+        self.sync_before_rect_query(dom);
+        let source = self.synced_geometry_source(dom);
+        let flat_parent = |node: NodeId| -> Option<NodeId> {
+            dom.assigned_slot_any(node).or_else(|| {
+                let p = dom.parent(node).ok()??;
+                if dom.is_shadow_root(p).unwrap_or(false) {
+                    dom.fragment_host(p).ok().flatten()
+                } else {
+                    dom.element(p).ok().map(|_| p)
+                }
+            })
+        };
+        let mut ancestors = Vec::new();
+        let mut cur = flat_parent(el);
+        while let Some(anc) = cur {
+            cur = flat_parent(anc);
+            if self.style.engine_displayed(dom, anc) == Some(false) {
+                continue;
+            }
+            let Some(anc_style) = self.style.stylo_style(dom, anc) else { continue };
+            if anc_style.get_box().display == Display::None {
+                continue;
+            }
+            let size = source
+                .as_ref()
+                .and_then(|src| src.element_box(crate::snapshot::render_key(anc)))
+                .map(|b| {
+                    let cw = (b.width - b.border[1] - b.border[3] - b.padding[1] - b.padding[3]).max(0.0);
+                    let ch = (b.height - b.border[0] - b.border[2] - b.padding[0] - b.padding[2]).max(0.0);
+                    euclid::default::Size2D::new(
+                        style::values::computed::Au::from_f64_px(cw),
+                        style::values::computed::Au::from_f64_px(ch),
+                    )
+                });
+            let parent_style = flat_parent(anc).and_then(|p| self.style.stylo_style(dom, p));
+            ancestors.push((anc_style, size, parent_style));
+        }
+        let device = self.style.device();
+        list.conditions()
+            .iter()
+            .any(|c| c.matches_computed_ancestors(device, ancestors.iter().cloned()))
     }
 }
 

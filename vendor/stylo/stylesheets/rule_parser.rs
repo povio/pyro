@@ -672,9 +672,11 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
                 AtRulePrelude::Keyframes(name, prefix)
             },
             AtRuleType::Page => AtRulePrelude::Page(
-                input
-                    .try_parse(|i| PageSelectors::parse(&self.context, i))
-                    .unwrap_or_default(),
+                if input.is_exhausted() {
+                    PageSelectors::default()
+                } else {
+                    PageSelectors::parse(&self.context, input)?
+                },
             ),
             AtRuleType::Property => {
                 let name = input.expect_ident_cloned()?;

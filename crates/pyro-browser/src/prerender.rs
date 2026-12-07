@@ -420,6 +420,10 @@ impl Browser {
         let id = self.prerenders.next_id;
         self.prerenders.next_id += 1;
         self.prerenders.stats.started += 1;
+        let session_snapshot = self
+            .page(page.page)
+            .map(|src| src.session_storage.clone_snapshot())
+            .unwrap_or_default();
         if let Some(state) = self.page_mut(p) {
             state.prerender = Some(PrerenderTag { id, tags: RefCell::new(tags), origin: url.origin(), guard: RefCell::new(guard) });
             // What the tab had set when the prerender started runs in the prerender's documents too
@@ -431,12 +435,14 @@ impl Browser {
             state.bypass_csp = tab_state.2.bypass_csp;
             state.max_touch_points = tab_state.2.max_touch_points;
             state.bypass_service_worker = tab_state.2.bypass_service_worker;
+            state.session_storage = session_snapshot.clone();
             {
                 let mut settings = state.frames.settings.borrow_mut();
                 settings.scripts = state.init_scripts.clone();
                 settings.bindings = state.bindings.clone();
                 settings.max_touch_points = state.max_touch_points;
                 settings.bypass_service_worker = state.bypass_service_worker;
+                settings.session = session_snapshot;
             }
             // The initiator made this page: a prefetch it asked for first answers the prerender's
             // navigation (`claim_prefetch` takes a popup's creator for the page that asked).
@@ -769,7 +775,9 @@ impl Browser {
             return Some(Err(JsError::ContextDestroyed));
         }
         let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
-        if url.origin() == origin {
+        let opaque_sandbox = page.child.is_some()
+            && self.page(page.page).is_some_and(|p| p.frames.frame(page).is_some_and(|f| f.sandbox.opaque));
+        if url.origin() == origin && !opaque_sandbox {
             return None;
         }
         if page.child.is_none() {
@@ -1014,9 +1022,12 @@ impl Browser {
         let opener_frame = old.frames.opener_frame.get();
         let creator_secure = old.frames.creator_secure.get();
         let creator_csp = old.frames.creator_csp.borrow_mut().take();
+        let old_session = old.session_storage.clone();
+        let old_local = old.frames.settings.borrow().local.clone();
         let old_nav = old.document.nav.clone();
         let viewport = old.viewport.clone();
         let Some(p) = self.page_mut(into) else { return };
+        p.session_storage = old_session.clone();
         p.prerender = None;
         p.init_scripts = std::mem::take(&mut old.init_scripts);
         p.bindings = std::mem::take(&mut old.bindings);
@@ -1040,6 +1051,12 @@ impl Browser {
             settings.scripts = p.init_scripts.clone();
             settings.bindings = p.bindings.clone();
             settings.window_chrome = old.frames.settings.borrow().window_chrome;
+            settings.session = old_session.clone();
+        }
+        for key in p.frames.keys() {
+            if let Some(dom) = p.frames.page_dom(key) {
+                dom.set_storage_namespaces(old_local.clone(), old_session.clone());
+            }
         }
         *p.frames.opener.borrow_mut() = opener;
         p.frames.opener_frame.set(opener_frame);

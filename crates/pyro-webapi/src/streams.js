@@ -2513,9 +2513,9 @@
     // A byte stream over a native source: read() -> {value, done}, cancel().
     // Once the body is open, one native read runs ahead of the reader: Fetch errors the
     // stream when the network fails, whether or not a read is pending (`reader.closed`).
-    fromBody(source, read, cancel) {
+    fromBody(source, read, cancel, setError) {
       let ahead;
-      return byteBody((c) => {
+      const stream = byteBody((c) => {
         const p = ahead || apply(read, source, []);
         ahead = undefined;
         return then(p, (r) => {
@@ -2537,6 +2537,14 @@
         ahead = undefined;
         return then(apply(cancel, source, [reason]), noop);
       });
+      if (setError) {
+        const ctrl = rsOf(stream).controller;
+        apply(setError, source, [(err) => {
+          ahead = undefined;
+          if (rcCanClose(ctrl)) rcError(ctrl, err);
+        }]);
+      }
+      return stream;
     },
     // A byte stream of bytes already in memory (Blob.stream()).
     fromBytes: bytesBody,

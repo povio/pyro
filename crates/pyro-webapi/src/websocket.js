@@ -50,17 +50,31 @@
     }
   }
 
-  // `(sequence<DOMString> or DOMString or WebSocketInit) protocols`.
-  function protocolList(protocols) {
-    if (protocols === undefined) return [];
-    if (isObject(protocols)) {
-      if (typeof protocols[iterator] === 'function') return strings(protocols);
-      const member = protocols.protocols;
-      if (member === undefined) return [];
-      if (isObject(member)) return strings(member);
-      return [S(member)];
+  function parseTargetAddressSpace(value, ctorName) {
+    if (value === undefined) return undefined;
+    const space = S(value);
+    if (space !== 'loopback' && space !== 'local' && space !== 'public') {
+      throw new TE(`Failed to construct '${ctorName}': The provided value '${space}' is not a valid enum value of type IPAddressSpace.`);
     }
-    return [S(protocols)];
+    return space;
+  }
+
+  // `(sequence<DOMString> or DOMString or WebSocketInit) protocols`.
+  function wsOptions(protocols) {
+    if (protocols === undefined) return { list: [], targetAddressSpace: undefined };
+    if (isObject(protocols)) {
+      if (typeof protocols[iterator] === 'function') {
+        return { list: strings(protocols), targetAddressSpace: undefined };
+      }
+      const member = protocols.protocols;
+      let list;
+      if (member === undefined) list = [];
+      else if (isObject(member)) list = strings(member);
+      else list = [S(member)];
+      const targetAddressSpace = parseTargetAddressSpace(protocols.targetAddressSpace, 'WebSocket');
+      return { list, targetAddressSpace };
+    }
+    return { list: [S(protocols)], targetAddressSpace: undefined };
   }
 
   // WebIDL `[Clamp] unsigned short`.
@@ -100,11 +114,11 @@
 
     constructor(url, protocols = undefined) {
       if (arguments.length < 1) throw new TE("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
-      // WebIDL converts the arguments in order: url, then protocols.
+      // WebIDL converts the arguments in order: url, then protocols/WebSocketInit.
       const href = S(url);
-      const list = protocolList(protocols);
+      const { list, targetAddressSpace } = wsOptions(protocols);
       super();
-      const result = connect(this, href, list);
+      const result = connect(this, href, list, false, undefined, targetAddressSpace);
       this.#id = result[0];
       this.#url = result[1];
       this.#origin = result[2];
@@ -345,12 +359,13 @@
         for (const protocol of protocols) list.push(S(protocol));
       }
       const signal = dict?.signal;
+      const targetAddressSpace = parseTargetAddressSpace(dict?.targetAddressSpace, 'WebSocketStream');
       const st = {
         id: 0, url: '', phase: CONNECTING, opened: promiseProperty(), closed: promiseProperty(),
         reader: null, writer: null, read: null, write: null, readerCancelled: false, writerClosing: false,
       };
       streamSlot.set(this, st);
-      const result = connect(this, href, list, true, signal);
+      const result = connect(this, href, list, true, signal, targetAddressSpace);
       st.id = result[0];
       st.url = result[1];
       if (st.id === 0) abortedHandshake(st);

@@ -15,8 +15,8 @@ fn units_and_spread_method_reflect_as_animated_enumerations() {
               const clip = document.createElementNS(ns, "clipPath");
               const out = [clip instanceof SVGClipPathElement, clip.clipPathUnits === clip.clipPathUnits, clip.clipPathUnits.baseVal];
               clip.setAttribute("clipPathUnits", "objectBoundingBox");
-              out.push(clip.clipPathUnits.baseVal, clip.clipPathUnits.animVal);
-              clip.clipPathUnits.baseVal = SVGClipPathElement.SVG_UNIT_TYPE_USERSPACEONUSE;
+              out.push(clip.clipPathUnits.baseVal, clip.clipPathUnits.animVal, SVGClipPathElement.SVG_UNIT_TYPE_USERSPACEONUSE === undefined);
+              clip.clipPathUnits.baseVal = SVGUnitTypes.SVG_UNIT_TYPE_USERSPACEONUSE;
               out.push(clip.getAttribute("clipPathUnits"));
               try { clip.clipPathUnits.baseVal = 0; out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
               const mask = document.createElementNS(ns, "mask");
@@ -29,7 +29,7 @@ fn units_and_spread_method_reflect_as_animated_enumerations() {
               return out.join("|");
             })()"#
         ),
-        "true|true|1|2|2|userSpaceOnUse|TypeError|2|1|true|1|repeat|2"
+        "true|true|1|2|2|true|userSpaceOnUse|TypeError|2|1|true|1|repeat|2"
     );
 }
 
@@ -784,7 +784,8 @@ fn media_devices_list_no_device() {
     assert_eq!(env.eval("mediaDone"), "true|true|[object MediaDevices]|[]|NotFoundError|TypeError|function|true");
 }
 
-/// With the embedder's fake devices: one entry per kind without identifying data before any capture, and a
+/// With the embedder's fake devices: one entry per capture input kind (audioinput before videoinput, no
+/// unexposed audiooutput) without identifying data before any capture, and a
 /// getUserMedia() that does not read the page's `performance` (this window has none, as a page may have deleted
 /// or replaced its own: the module's clock is the document's, read natively) and then lists the camera by id.
 #[test]
@@ -809,7 +810,7 @@ fn media_devices_with_the_fake_devices_list_per_kind_and_capture() {
     env.until("globalThis.fakeDone !== undefined");
     assert_eq!(
         env.eval("fakeDone"),
-        "undefined|videoinput:\"\",audioinput:\"\",audiooutput:\"\"|1|live|2"
+        "undefined|audioinput:\"\",videoinput:\"\"|1|live|2"
     );
 }
 

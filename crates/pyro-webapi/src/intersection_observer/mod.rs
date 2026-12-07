@@ -274,6 +274,7 @@ impl JsClass for IntersectionObserverEntry {
     type Data = EntryData;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
+        def.constructor(1, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
         def.getter("target", |s, d| Ok(crate::node::wrap_node(s, &d.target.page, d.target.id)?.value()));
         def.getter("time", |s, d| Ok(s.number(d.time)));
         def.getter("isIntersecting", |s, d| Ok(s.boolean(d.geometry.intersecting)));
@@ -441,6 +442,13 @@ fn notify(page: &Rc<PageDom>) {
                 s.get_hidden(wrapper, CALLBACK)?.and_then(|v| v.as_object()).ok_or(JsError::ContextDestroyed)?;
             let list = entries(&s, records)?;
             callback_realm = s.object_realm(callback).filter(|r| r.id() != s.realm_id());
+            let _span = crate::perf::script::ScriptSpan::begin(
+                page,
+                &s,
+                crate::perf::script::ScriptKind::UserCallback,
+                crate::perf::script::Invoker::Fixed("IntersectionObserverCallback"),
+                Some(callback),
+            );
             callback.call(Some(wrapper), &[list, wrapper.value()])?;
             Ok(())
         })();

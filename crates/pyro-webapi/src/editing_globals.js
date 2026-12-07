@@ -58,8 +58,8 @@
     return apply(wmGet, carets, [p]);
   };
   class CaretPosition {
-    constructor(key) {
-      if (key !== KEY) throw new TypeError('Illegal constructor');
+    constructor(...args) {
+      if (args[0] !== KEY) throw new TypeError('Illegal constructor');
     }
     get offsetNode() { return caretOf(this).node; }
     get offset() { return caretOf(this).offset; }

@@ -50,7 +50,6 @@ pub enum NumberOrAuto<N> {
 
 /// A generic value for the `hyphenate-limit-lines` property.
 #[derive(
-    Animate,
     Clone,
     ComputeSquaredDistance,
     Copy,
@@ -73,6 +72,25 @@ pub enum GenericHyphenateLimitLines<Integer> {
     NoLimit,
     /// Maximum number of consecutive hyphenated lines.
     Number(Integer),
+}
+
+impl<Integer: crate::values::animated::Animate + Ord + Default> crate::values::animated::Animate
+    for GenericHyphenateLimitLines<Integer>
+{
+    #[inline]
+    fn animate(
+        &self,
+        other: &Self,
+        procedure: crate::values::animated::Procedure,
+    ) -> Result<Self, ()> {
+        match (self, other) {
+            (Self::NoLimit, Self::NoLimit) => Ok(Self::NoLimit),
+            (Self::Number(this), Self::Number(other)) => {
+                Ok(Self::Number(this.animate(other, procedure)?.max(Integer::default())))
+            },
+            _ => Err(()),
+        }
+    }
 }
 
 /// A generic value for the `hyphenate-limit-chars` property.

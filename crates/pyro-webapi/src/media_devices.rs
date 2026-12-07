@@ -33,7 +33,9 @@ pub(crate) fn fake_devices() -> bool {
 
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
-    let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
+    let active = s.function("active", |s, _, _| {
+        Ok(s.boolean(crate::target::page_of(s).is_ok_and(|p| p.is_fully_active())))
+    })?;
     native.set_atom("active", active.value())?;
     // The media stream module's helpers (getUserMedia, the device list, ...), called as `stream(name, ...args)`.
     let stream = s.function("stream", |s, _, a| {
@@ -43,6 +45,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::media_stream::stream_helper(s, &page, &name, &rest)
     })?;
     native.set_atom("stream", stream.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     Ok(native)
 }
 

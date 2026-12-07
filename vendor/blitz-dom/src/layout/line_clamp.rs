@@ -631,7 +631,7 @@ impl LayoutPassState<'_> {
                         parley::PositionedLayoutItem::GlyphRun(run) => {
                             let root = run.style_index() == root_style;
                             let mut x = run.offset();
-                            for cluster in run.run().visual_clusters() {
+                            for cluster in run.visual_clusters() {
                                 let advance = cluster.advance();
                                 let space = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || advance <= 0.0;
                                 atoms.push((x, x + advance, space, cluster.is_soft_wrap_opportunity(), root));
@@ -871,7 +871,7 @@ impl LayoutPassState<'_> {
             match item {
                 parley::PositionedLayoutItem::GlyphRun(run) => {
                     let mut x = run.offset();
-                    for cluster in run.run().visual_clusters() {
+                    for cluster in run.visual_clusters() {
                         let advance = cluster.advance();
                         let space = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || advance <= 0.0;
                         let opportunity = cluster.is_soft_wrap_opportunity().then_some(cluster.text_range().start);

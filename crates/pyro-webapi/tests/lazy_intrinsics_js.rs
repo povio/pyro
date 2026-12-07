@@ -30,7 +30,7 @@ const PRISTINE_PRIMITIVES: &[&str] = &["highlights.js"];
 
 /// Converted: they take the language from the pristine intrinsics bundle (install.js `intrinsics`), keep what is secret
 /// natively, and are linted and exercised below.
-const CONVERTED: &[&str] = &["subtle.js", "trusted_types.js"];
+const CONVERTED: &[&str] = &["subtle.js", "trusted_types.js", "bluetooth.js", "sframe.js"];
 
 /// Not converted yet: (file relative to `crates/pyro-webapi/src`, rank for the follow-up lanes, why it is still on the
 /// list). Rank 1 is a confirmed finding of the r10 sweep owned by another lane, 2 a module with a weaker finding or
@@ -82,6 +82,7 @@ const NOT_CONVERTED: &[(&str, u8, &str)] = &[
     ("audio_encoder.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
     ("battery.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
     ("canvas2d.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("css_parser_api.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
     ("decoder_queue.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
     ("editing_globals.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
     ("font_loading.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
@@ -203,7 +204,7 @@ fn every_embedded_script_is_classified_and_the_list_only_shrinks() {
         assert!(!CONVERTED.contains(name) && !EAGER.contains(name), "{name} is converted or eager: remove it from NOT_CONVERTED");
     }
     // A converted module leaves CONVERTED only by being deleted: moving it to the allowlist would hide it from the lint.
-    assert_eq!(CONVERTED, ["subtle.js", "trusted_types.js"]);
+    assert_eq!(CONVERTED, ["subtle.js", "trusted_types.js", "bluetooth.js", "sframe.js"]);
 }
 
 /// The language globals a converted module must take from the bundle.
@@ -759,7 +760,7 @@ fn lazy_interface_names() -> Vec<String> {
 const SHAPE_DIFFERS: &[&str] = &[
     "Animation", "AnimationEffect", "AnimationPlaybackEvent", "AnimationTimeline", "CSSAnimation", "CSSTransition", "DOMMatrix",
     "DocumentTimeline", "KeyframeEffect", "ML", "MLContext", "MLGraph", "MLGraphBuilder", "MLOperand", "MLTensor", "MediaError",
-    "ScrollTimeline", "TimelineTrigger", "ViewTimeline", "WebKitCSSMatrix", "WorkletAnimation",
+    "ScrollTimeline", "ShadowAnimation", "TimelineTrigger", "ViewTimeline", "WebKitCSSMatrix", "WorkletAnimation",
 ];
 
 /// Every interface a lazy module adds to the window is made here by its first read, after hostile page script (the

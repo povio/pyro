@@ -185,6 +185,8 @@ pub(crate) struct WorkerStart {
     /// source and policy (HTML "fetch a classic/module worker script" uses
     /// the outside settings). None: no `Referer` is sent.
     pub(crate) referrer: Option<(pyro_net::Url, pyro_net::ReferrerPolicy)>,
+    /// Creator's referrer policy (inherited by `data:` and `blob:` workers).
+    pub(crate) owner_referrer_policy: pyro_net::ReferrerPolicy,
     /// A worker started by a worker: its place under
     /// `worker::MAX_NESTED_WORKERS`, held by the worker's thread until it
     /// exits (`run`), or given back with this if the thread never starts.
@@ -261,6 +263,7 @@ impl WorkerStart {
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
+            owner_referrer_policy: page.referrer_policy(),
             nested: None,
             early: Vec::new(),
             service: None,
@@ -328,6 +331,7 @@ impl WorkerStart {
             module,
             credentials: if module { Credentials::Omit } else { Credentials::SameOrigin },
             referrer: None,
+            owner_referrer_policy: service.referrer_policy.unwrap_or_default(),
             nested: None,
             early: Vec::new(),
             service: Some(service),
@@ -804,6 +808,9 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
                     }
                     (None, _) => evaluated(ok),
                 }
+                if service.is_none() {
+                    crate::service_worker::start_worker_messages(&state.realm, &state.page);
+                }
                 run_collecting_when_quiet(&mut event_loop, &mut state, &shared);
                 if module_pending.replace(false) {
                     evaluated(false);
@@ -934,6 +941,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     if matches!(start.url.scheme(), "data" | "blob") || start.service.is_some() {
         page.set_connection_allowlist(start.csp.inherited_allowlist.clone());
     }
+    if matches!(start.url.scheme(), "data" | "blob") {
+        page.set_referrer_policy_header(Some(start.owner_referrer_policy));
+    }
     // Dedicated workers, including data/blob workers and nested workers, use
     // their creator's cluster. Shared and service workers own a distinct cluster.
     if !start.shared_worker {
@@ -1027,6 +1037,10 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         response_url: RefCell::new(response_url),
         script_resource_map: RefCell::new(HashMap::new()),
         sw_installed: Cell::new(false),
+        sw_cache_mode: Cell::new(start.service.as_ref().map_or(
+            pyro_net::CacheMode::Default,
+            |svc| if svc.update_via_cache == "none" { pyro_net::CacheMode::NoCache } else { pyro_net::CacheMode::Default },
+        )),
     };
     if start.service.is_some() {
         realm.set_global_data::<ServiceWorkerGlobalScope>(scope)?;
@@ -1067,6 +1081,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
             "DedicatedWorkerGlobalScope"
         };
         install(&s, &page, global)?;
+        if start.service.is_none() {
+            crate::service_worker::attach_worker_sw_link(&s, &page);
+        }
         if let Some(service) = &start.service {
             crate::service_worker_scope::install(&s, service, start.poster.clone(), start.shared.clone())?;
             crate::cookie_store::bind_environment(&s, &page)?;
@@ -1148,10 +1165,16 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
                 Some(main),
                 start.csp.guard.clone(),
                 if start.service.is_none() && !start.shared_worker {
-                    Some((start.id, start.poster.clone()))
+                    let initiator = if start.module {
+                        crate::resource_timing::Initiator::Script
+                    } else {
+                        crate::resource_timing::Initiator::Other
+                    };
+                    Some((start.id, start.poster.clone(), initiator))
                 } else {
                     None
                 },
+                pyro_net::CacheMode::Default,
             );
             // A redirect (or a final response URL) the owner's CSP blocked or reported is
             // reported at the owner.
@@ -1722,6 +1745,9 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                             let import = referrer_url
                                                 .clone()
                                                 .map(|url| MainRequest { referrer: Some((url, policy)), response_url: RefCell::new(None), inherit_embedder: false, coep_only: false, insecure: false });
+                                            let cache_mode = s
+                                                .global_data::<WorkerGlobalScope>()
+                                                .map_or(pyro_net::CacheMode::Default, |g| g.sw_cache_mode.get());
                                             fetch_script(
                                                 &page,
                                                 &net,
@@ -1735,6 +1761,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                                 import.as_ref(),
                                                 guard.clone(),
                                                 None,
+                                                cache_mode,
                                             )
                                             .map(|(bytes, mime, _)| {
                                                 if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
@@ -1784,7 +1811,9 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
 /// The VM goes last: everything holding handles into it is released first.
 fn tear_down(event_loop: EventLoop<WorkerLoop>, state: WorkerLoop) {
     crate::media_source::worker_gone();
+    crate::media_stream::worker_gone();
     state.events.release();
+    crate::service_worker::detach_worker_sw_link();
     crate::service_worker_scope::tear_down();
     // Ends the nested workers this worker started (`worker::dispose`).
     state.page.dispose();
@@ -1818,11 +1847,13 @@ fn fetch_script(
     main: bool,
     main_request: Option<&MainRequest>,
     csp: Option<Arc<pyro_net::csp::RequestCsp>>,
-    owner_timing: Option<(u64, RemotePoster)>,
+    owner_timing: Option<(u64, RemotePoster, crate::resource_timing::Initiator)>,
+    cache_mode: pyro_net::CacheMode,
 ) -> Result<(Bytes, String, pyro_net::Url), String> {
     let mut request = Request::get(url, destination);
     request.mode = mode;
     request.credentials = credentials;
+    request.cache = cache_mode;
     request.csp = csp;
     if let Some((referrer, policy)) = main_request.and_then(|m| m.referrer.clone()) {
         request.referrer = Some(referrer);
@@ -1840,10 +1871,10 @@ fn fetch_script(
     // its document's); the entry is added when the timeline is next read.
     let request_url = request.url.clone();
     let sink = if main {
-        if let Some((worker_id, poster)) = owner_timing {
+        if let Some((worker_id, poster, initiator)) = owner_timing {
             let url = request.url.clone();
             crate::resource_timing::timed_sink_callback(
-                crate::resource_timing::Initiator::Other,
+                initiator,
                 &url,
                 move |report| {
                     poster(Box::new(move || deliver_up(worker_id, Up::ResourceTiming(report))));
@@ -1881,6 +1912,14 @@ fn fetch_script(
                     net.cancel(id);
                     return Err(format!("MIME type ('{}') is not executable", head.mime));
                 }
+                if main
+                    && matches!(head.url.scheme(), "http" | "https")
+                    && !head.mime.is_empty()
+                    && !pyro_net::is_javascript_mime(&head.mime)
+                {
+                    net.cancel(id);
+                    return Err(format!("MIME type ('{}') is not executable", head.mime));
+                }
                 if let Some(main_request) = main_request {
                     *main_request.response_url.borrow_mut() = Some(head.url.clone());
                 }
@@ -1896,9 +1935,11 @@ fn fetch_script(
                         page.set_embedder_policy(policy);
                         page.set_embedder_reporting(reporting);
                     }
-                    page.set_referrer_policy_header(pyro_net::ReferrerPolicy::from_header(
-                        head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
-                    ));
+                    if matches!(head.url.scheme(), "http" | "https") {
+                        page.set_referrer_policy_header(pyro_net::ReferrerPolicy::from_header(
+                            head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+                        ));
+                    }
                     // The worker's own CSP list is its script's response's (CSP3 §4.2.2).
                     let (enforce, report_only) = crate::csp::response_policies(&head.headers);
                     if !enforce.is_empty() || !report_only.is_empty() {
@@ -1964,6 +2005,8 @@ pub struct ScopeData {
     script_resource_map: RefCell<HashMap<String, (String, bool)>>,
     /// Service Worker "installed" flag: once true, `importScripts` rejects uncached URLs with NetworkError.
     sw_installed: Cell<bool>,
+    /// Cache mode for `importScripts` in a Service Worker (`NoCache` when `updateViaCache === 'none'`).
+    sw_cache_mode: Cell<pyro_net::CacheMode>,
 }
 
 pub(crate) fn mark_sw_installed(s: &Scope<'_>) {
@@ -2207,6 +2250,7 @@ impl JsClass for WorkerGlobalScope {
                         None,
                         guard.clone(),
                         None,
+                        g.sw_cache_mode.get(),
                     )
                     .map(|(b, mime, final_url)| (b, Some((mime, final_url)))),
                 };
@@ -2299,11 +2343,24 @@ impl JsClass for WorkerGlobalScope {
             "Serial",
             "SerialPort",
             "HID",
+            "HIDDevice",
+            "HIDConnectionEvent",
+            "HIDInputReportEvent",
             "SyncManager",
             "PeriodicSyncManager",
             "BackgroundFetchManager",
             "BackgroundFetchRegistration",
             "BackgroundFetchRecord",
+            "FaceDetector",
+            "BarcodeDetector",
+            "TextDetector",
+            "MIDIInputMap",
+            "MIDIOutputMap",
+            "MIDIPort",
+            "MIDIInput",
+            "MIDIOutput",
+            "MIDIConnectionEvent",
+            "ContentIndex",
         );
         def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
     }
@@ -2316,6 +2373,7 @@ impl JsClass for DedicatedWorkerGlobalScope {
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
         crate::canvas::define_video_globals(def);
+        crate::media_stream::define_worker_globals(def);
         // [Replaceable]: assignment shadows it; the worker's name stays.
         def.accessor(
             "name",
@@ -2447,7 +2505,10 @@ impl JsClass for ServiceWorkerGlobalScope {
             "onpaymentrequest" => "paymentrequest",
             "onsync" => "sync",
             "onpush" => "push",
-            "onpushsubscriptionchange" => "pushsubscriptionchange"
+            "onpushsubscriptionchange" => "pushsubscriptionchange",
+            "onnotificationclick" => "notificationclick",
+            "onnotificationclose" => "notificationclose",
+            "oncontentdelete" => "contentdelete"
         );
         handlers!("oninstall" => "install", "onactivate" => "activate", "onfetch" => "fetch",
             "onmessage" => "message", "onmessageerror" => "messageerror");
@@ -2509,6 +2570,7 @@ impl JsClass for WorkerNavigator {
         def.getter("storageBuckets", |s, _ua| crate::storage_buckets::manager(s, &crate::target::page_of(s)?));
         def.getter("mediaCapabilities", |s, _ua| crate::media_capabilities::media_capabilities(s, &crate::target::page_of(s)?));
         def.getter("connection", |s, _ua| crate::network_information::connection(s, &crate::target::page_of(s)?));
+        def.getter("serviceWorker", |s, _ua| crate::service_worker::worker_container(s));
         // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
         def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
         def.promise_method("setAppBadge", 0, |s, _ua, a| crate::window::set_app_badge(s, a));
@@ -2595,10 +2657,8 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::url_search_params::ParamsIterator>();
     engine.register::<crate::response::Response>();
     engine.register::<crate::response::BodySource>();
-    engine.register::<crate::xhr::XMLHttpRequestEventTarget>();
-    engine.register::<crate::xhr::WorkerXMLHttpRequest>();
-    engine.register::<crate::xhr::XMLHttpRequestUpload>();
     engine.register::<crate::indexeddb::IdbFactory>();
+    engine.register::<crate::collections::DomStringList>();
     crate::storage_buckets::register(engine);
     crate::opfs::register(engine);
     engine.register::<crate::cache_storage::CacheHandle>();
@@ -2614,13 +2674,15 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     if service {
         return engine.register::<ServiceWorkerGlobalScope>();
     }
+    engine.register::<crate::xhr::XMLHttpRequestEventTarget>();
+    engine.register::<crate::xhr::WorkerXMLHttpRequest>();
+    engine.register::<crate::xhr::XMLHttpRequestUpload>();
     engine.register::<crate::file_reader::FileReaderSync>();
+    // Nested dedicated workers (`Worker` is `[Exposed=(Window,DedicatedWorker,SharedWorker)]`).
+    crate::worker::register(engine);
     if shared_worker {
         return engine.register::<SharedWorkerGlobalScope>();
     }
-    // Nested dedicated workers (HTML: `Worker` is exposed in dedicated
-    // workers). Not yet in shared workers: see docs/webapi/WORKER.md.
-    crate::worker::register(engine);
     crate::audio_data::register(engine);
     crate::encoded_chunks::register(engine);
     crate::media_source::register(engine);
@@ -2687,7 +2749,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     crate::url_search_params::install(s, helpers.get_atom("urlSearchParams")?)?;
     crate::form_data::install(s, helpers.get_atom("formData")?)?;
     crate::fetch::install_wasm_streaming(s, helpers.get_atom("wasmStreaming")?)?;
-    crate::xhr::install(s, page)?;
+    if s.global_data::<ServiceWorkerGlobalScope>().is_none() {
+        crate::xhr::install(s, page)?;
+    }
     crate::structured_clone::install(s, page, helpers.get_atom("structuredClone")?)?;
     // What the lazy globals (streams, CryptoKey) replace themselves with.
     if let Some(define) =
@@ -2729,6 +2793,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             proto.delete("storageBuckets")?;
             proto.delete("deviceMemory")?;
             proto.delete("userAgentData")?;
+            proto.delete("serviceWorker")?;
         }
     }
     if !page.is_cross_origin_isolated() {
@@ -2751,11 +2816,197 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         s.global().delete("StorageBucketManager")?;
         s.global().delete("StorageBucket")?;
         s.global().delete("NavigatorUAData")?;
+        s.global().delete("FaceDetector")?;
+        s.global().delete("BarcodeDetector")?;
+        s.global().delete("TextDetector")?;
+        s.global().delete("HIDDevice")?;
+        s.global().delete("HIDConnectionEvent")?;
+        s.global().delete("HIDInputReportEvent")?;
         // `[SecureContext]` Web Crypto: an insecure worker has no `crypto.subtle`, `SubtleCrypto` or `CryptoKey`.
         crate::secure_context::hide_subtle_crypto(s)?;
     }
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some_and(|g| !g.secure) {
         s.global().delete("VideoDecoder")?;
+    }
+    if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
+        s.eval(
+            "(() => {
+               const g = globalThis;
+               const dcTok = Symbol('workerRtcDataChannel');
+               const dcMap = new WeakMap();
+               const utf8Enc = new TextEncoder();
+               const dcHandlers = new WeakMap();
+               const wireHandler = (cls, type, check) => {
+                 Object.defineProperty(cls.prototype, 'on' + type, {
+                   configurable: true, enumerable: true,
+                   get() { check(this, 'on' + type); const h = dcHandlers.get(this); return (h && h[type] && h[type].cb) || null; },
+                   set(f) {
+                     check(this, 'on' + type);
+                     let all = dcHandlers.get(this);
+                     if (!all) { all = {}; dcHandlers.set(this, all); }
+                     if (all[type]) { this.removeEventListener(type, all[type].fn); all[type] = null; }
+                     if (typeof f === 'function' || (f && typeof f === 'object')) {
+                       const fn = (ev) => { if (typeof f === 'function') f.call(this, ev); };
+                       all[type] = { cb: f, fn };
+                       this.addEventListener(type, fn);
+                     }
+                   },
+                 });
+               };
+               const getDc = (o, what) => {
+                 const d = dcMap.get(o);
+                 if (!d) throw new TypeError(`Failed to execute '${what}' on 'RTCDataChannel': Illegal invocation`);
+                 return d;
+               };
+               class RTCDataChannel extends EventTarget {
+                 constructor(t, snap, port) {
+                   if (t !== dcTok) throw new TypeError(\"Failed to construct 'RTCDataChannel': Illegal constructor\");
+                   super();
+                   const d = {
+                     obj: this, port, label: snap.label || '', ordered: !!snap.ordered,
+                     maxPacketLifeTime: snap.maxPacketLifeTime ?? null, maxRetransmits: snap.maxRetransmits ?? null,
+                     protocol: snap.protocol || '', negotiated: !!snap.negotiated, id: snap.id ?? null,
+                     state: snap.readyState || 'connecting', buffered: 0, threshold: snap.threshold || 0,
+                     binaryType: snap.binaryType || 'arraybuffer', maxMsg: snap.maxMsg || 262144, detached: false,
+                   };
+                   dcMap.set(this, d);
+                   const bindPort = (p) => {
+                     p.onmessage = (ev) => {
+                       const m = ev.data;
+                       if (!m || typeof m !== 'object' || d.detached) return;
+                       if (m.t === 'open') {
+                         if (m.id !== undefined) d.id = m.id;
+                         if (m.maxMsg) d.maxMsg = m.maxMsg;
+                         if (d.state === 'connecting') {
+                           d.state = 'open';
+                           this.dispatchEvent(new Event('open'));
+                         }
+                       } else if (m.t === 'ack') {
+                         const prev = d.buffered;
+                         d.buffered = Math.max(0, d.buffered - (m.bytes || 0));
+                         if (prev > d.threshold && d.buffered <= d.threshold && d.state === 'open') {
+                           this.dispatchEvent(new Event('bufferedamountlow'));
+                         }
+                       } else if (m.t === 'msg') {
+                         if (d.state !== 'open' && d.state !== 'closing') return;
+                         let payload = m.data;
+                         if (m.kind === 'binary') {
+                           payload = d.binaryType === 'blob' ? new Blob([payload]) : payload;
+                         }
+                         this.dispatchEvent(new MessageEvent('message', { data: payload, origin: m.origin || '' }));
+                       } else if (m.t === 'closing') {
+                         if (d.state === 'open' || d.state === 'connecting') {
+                           d.state = 'closing';
+                           this.dispatchEvent(new Event('closing'));
+                         }
+                       } else if (m.t === 'close') {
+                         if (d.state !== 'closed') {
+                           d.state = 'closed';
+                           this.dispatchEvent(new Event('close'));
+                         }
+                         try { d.port.close(); } catch (_) {}
+                       }
+                     };
+                     p.start();
+                   };
+                   bindPort(port);
+                 }
+                 get label() { return getDc(this, 'label').label; }
+                 get ordered() { return getDc(this, 'ordered').ordered; }
+                 get maxPacketLifeTime() { return getDc(this, 'maxPacketLifeTime').maxPacketLifeTime; }
+                 get maxRetransmits() { return getDc(this, 'maxRetransmits').maxRetransmits; }
+                 get protocol() { return getDc(this, 'protocol').protocol; }
+                 get negotiated() { return getDc(this, 'negotiated').negotiated; }
+                 get id() { return getDc(this, 'id').id; }
+                 get priority() { getDc(this, 'priority'); return 'low'; }
+                 get readyState() { const d = getDc(this, 'readyState'); return d.detached ? 'closed' : d.state; }
+                 get bufferedAmount() { return getDc(this, 'bufferedAmount').buffered; }
+                 get bufferedAmountLowThreshold() { return getDc(this, 'bufferedAmountLowThreshold').threshold; }
+                 set bufferedAmountLowThreshold(v) {
+                   const d = getDc(this, 'bufferedAmountLowThreshold');
+                   const n = Number(v);
+                   d.threshold = Number.isFinite(n) && n >= 0 ? Math.min(0xffffffff, Math.trunc(n)) : 0;
+                 }
+                 get binaryType() { return getDc(this, 'binaryType').binaryType; }
+                 set binaryType(v) {
+                   const d = getDc(this, 'binaryType');
+                   const s = typeof v === 'symbol' ? '' : String(v);
+                   if (s === 'blob' || s === 'arraybuffer') d.binaryType = s;
+                 }
+                 send(data) {
+                   const d = getDc(this, 'send');
+                   if (arguments.length < 1) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': 1 argument required.\");
+                   if (d.detached || d.state !== 'open') throw new DOMException(\"Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'\", 'InvalidStateError');
+                   let msg;
+                   if (typeof data === 'string') {
+                     const text = typeof data.toWellFormed === 'function' ? data.toWellFormed() : data;
+                     const size = utf8Enc.encode(text).length;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'string', text, size };
+                   } else if (typeof Blob === 'function' && data instanceof Blob) {
+                     const size = data.size;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'blob', blob: data, size };
+                   } else if (Object.prototype.toString.call(data) === '[object ArrayBuffer]') {
+                     const size = data.byteLength;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'binary', ab: data.slice(0), size };
+                   } else if (ArrayBuffer.isView(data)) {
+                     const size = data.byteLength;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     const copy = new Uint8Array(size);
+                     copy.set(new Uint8Array(data.buffer, data.byteOffset, size));
+                     msg = { t: 'send', kind: 'binary', ab: copy.buffer, size };
+                   } else {
+                     const raw = String(data);
+                     const text = typeof raw.toWellFormed === 'function' ? raw.toWellFormed() : raw;
+                     const size = utf8Enc.encode(text).length;
+                     if (size > d.maxMsg) throw new TypeError(\"Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.\");
+                     msg = { t: 'send', kind: 'string', text, size };
+                   }
+                   d.buffered += msg.size;
+                   d.port.postMessage(msg, msg.ab ? [msg.ab] : []);
+                 }
+                 close() {
+                   const d = getDc(this, 'close');
+                   if (d.detached || d.state === 'closing' || d.state === 'closed') return;
+                   d.state = 'closing';
+                   try { d.port.postMessage({ t: 'close' }); } catch (_) {}
+                 }
+               }
+               for (const n of ['open', 'message', 'bufferedamountlow', 'error', 'closing', 'close']) wireHandler(RTCDataChannel, n, getDc);
+               Object.defineProperty(RTCDataChannel.prototype, Symbol.toStringTag, { value: 'RTCDataChannel', configurable: true });
+               Object.defineProperty(g, 'RTCDataChannel', { value: RTCDataChannel, writable: true, enumerable: false, configurable: true });
+               Object.defineProperty(g, '__pyroDcBridge', {
+                 value: {
+                   canTransferDataChannel(v) {
+                     const d = dcMap.get(v);
+                     if (!d) return undefined;
+                     if (d.detached || d.state !== 'connecting') throw new DOMException('RTCDataChannel is not transferable.', 'DataCloneError');
+                     return 'DC';
+                   },
+                   prepareDataChannelTransfer(v) {
+                     const d = dcMap.get(v);
+                     if (!d || d.detached || d.state !== 'connecting') return undefined;
+                     d.detached = true;
+                     d.port.onmessage = null;
+                     const snap = JSON.stringify({
+                       label: d.label, ordered: d.ordered, maxPacketLifeTime: d.maxPacketLifeTime,
+                       maxRetransmits: d.maxRetransmits, protocol: d.protocol, negotiated: d.negotiated,
+                       id: d.id, readyState: d.state, maxMsg: d.maxMsg, threshold: d.threshold, binaryType: d.binaryType,
+                     });
+                     return [snap, d.port];
+                   },
+                   completeDataChannelTransfer(snapJson, port) {
+                     return new RTCDataChannel(dcTok, JSON.parse(snapJson), port);
+                   },
+                 },
+                 configurable: true,
+               });
+             })()",
+            Some("pyro://internal/worker-scope.js"),
+            1,
+        )?;
     }
     // Before the worker's script can change the intrinsics they capture.
     crate::structured_clone::prepare_wire(s)?;
@@ -2804,45 +3055,65 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                for (const name of Object.keys(methods)) {
                  Object.defineProperty(g, name, { value: methods[name], writable: true, enumerable: true, configurable: true });
                }
+               const abSlice = ArrayBuffer.prototype.slice;
+               const abTransfer = ArrayBuffer.prototype.transfer;
+               const objTag = Object.prototype.toString;
+               const cloneMeta = (m) => {
+                 const out = Object.assign({}, m);
+                 if (Array.isArray(out.contributingSources)) out.contributingSources = out.contributingSources.slice();
+                 if (Array.isArray(out.dependencies)) out.dependencies = out.dependencies.slice();
+                 return out;
+               };
                const efMap = new WeakMap();
                const efTok = Symbol('rtcEncodedFrame');
                class RTCEncodedVideoFrame {
                  constructor(orig, opts = {}) {
                    if (orig === efTok) {
-                     efMap.set(this, { kind: 'video', type: opts.type || 'key', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     efMap.set(this, { kind: 'video', type: opts.type || 'key', data: opts.data || new ArrayBuffer(0), meta: cloneMeta(opts.meta || {}), written: false });
                      return;
                    }
                    const fi = efMap.get(orig);
                    if (!fi || fi.kind !== 'video') throw new TypeError(\"Failed to construct 'RTCEncodedVideoFrame': parameter 1 is not of type 'RTCEncodedVideoFrame'.\");
-                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
-                   efMap.set(this, { kind: 'video', type: fi.type, data: fi.data.slice(0), meta, written: false });
+                   if (fi.data.detached) throw new DOMException(\"Failed to construct 'RTCEncodedVideoFrame': Frame data is detached.\", 'DataCloneError');
+                   const meta = cloneMeta(fi.meta);
+                   if (opts && opts.metadata) {
+                     for (const k of Object.keys(opts.metadata)) {
+                       const val = opts.metadata[k];
+                       if (val !== undefined) meta[k] = Array.isArray(val) ? val.slice() : val;
+                     }
+                   }
+                   efMap.set(this, { kind: 'video', type: fi.type, data: abSlice.call(fi.data, 0), meta, written: false });
                  }
                  get type() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.type; }
                  get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
                  get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
-                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
-                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (objTag.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeError('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return cloneMeta(fi.meta); }
                }
                Object.defineProperty(RTCEncodedVideoFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedVideoFrame', configurable: true });
                Object.defineProperty(RTCEncodedVideoFrame, '__fromWire', { value: (type, data, meta) => new RTCEncodedVideoFrame(efTok, { type, data, meta }) });
                class RTCEncodedAudioFrame {
                  constructor(orig, opts = {}) {
                    if (orig === efTok) {
-                     efMap.set(this, { kind: 'audio', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     efMap.set(this, { kind: 'audio', data: opts.data || new ArrayBuffer(0), meta: cloneMeta(opts.meta || {}), written: false });
                      return;
                    }
                    const fi = efMap.get(orig);
                    if (!fi || fi.kind !== 'audio') throw new TypeError(\"Failed to construct 'RTCEncodedAudioFrame': parameter 1 is not of type 'RTCEncodedAudioFrame'.\");
-                   if (opts && opts.metadata && opts.metadata.synchronizationSource !== undefined && opts.metadata.synchronizationSource !== fi.meta.synchronizationSource) {
-                     throw new DOMException(\"Failed to construct 'RTCEncodedAudioFrame': Invalid modification of metadata.\", 'InvalidModificationError');
+                   if (fi.data.detached) throw new DOMException(\"Failed to construct 'RTCEncodedAudioFrame': Frame data is detached.\", 'DataCloneError');
+                   const meta = cloneMeta(fi.meta);
+                   if (opts && opts.metadata) {
+                     for (const k of Object.keys(opts.metadata)) {
+                       const val = opts.metadata[k];
+                       if (val !== undefined) meta[k] = Array.isArray(val) ? val.slice() : val;
+                     }
                    }
-                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
-                   efMap.set(this, { kind: 'audio', data: fi.data.slice(0), meta, written: false });
+                   efMap.set(this, { kind: 'audio', data: abSlice.call(fi.data, 0), meta, written: false });
                  }
                  get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
                  get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
-                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
-                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (objTag.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeError('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return cloneMeta(fi.meta); }
                }
                Object.defineProperty(RTCEncodedAudioFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedAudioFrame', configurable: true });
                Object.defineProperty(RTCEncodedAudioFrame, '__fromWire', { value: (data, meta) => new RTCEncodedAudioFrame(efTok, { data, meta }) });
@@ -2852,6 +3123,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                    this._options = options;
                    this._role = null;
                    this._kind = null;
+                   this._wasVideoSender = false;
                    this._wasVideoReceiver = false;
                    this._readCtrl = null;
                    this._kfWaiters = [];
@@ -2873,10 +3145,13 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                        }
                        this._lastWrittenSeq = seq;
                        fi.written = true;
+                       if (fi.data.detached) {
+                         return Promise.resolve();
+                       }
+                       const transferred = abTransfer.call(fi.data);
                        const outFrame = fi.kind === 'video'
-                         ? new RTCEncodedVideoFrame(efTok, { type: fi.type, data: fi.data.slice(0), meta: Object.assign({}, fi.meta) })
-                         : new RTCEncodedAudioFrame(efTok, { data: fi.data.slice(0), meta: Object.assign({}, fi.meta) });
-                       fi.data = new ArrayBuffer(0);
+                         ? new RTCEncodedVideoFrame(efTok, { type: fi.type, data: transferred, meta: cloneMeta(fi.meta) })
+                         : new RTCEncodedAudioFrame(efTok, { data: transferred, meta: cloneMeta(fi.meta) });
                        this._port.postMessage({ __kind: 'frame', frame: outFrame });
                        return Promise.resolve();
                      },
@@ -2887,12 +3162,16 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                      if (m.__ctl === 'attach') {
                        this._role = m.role;
                        this._kind = m.kind;
+                       if (m.role === 'sender' && m.kind === 'video') this._wasVideoSender = true;
                        if (m.role === 'receiver' && m.kind === 'video') this._wasVideoReceiver = true;
                      } else if (m.__ctl === 'detach') {
                        this._role = null;
                      } else if (m.__ctl === 'keyframe-ack') {
                        const w = this._kfWaiters.shift();
-                       if (w) w(m.timestamp);
+                       if (w) w.resolve(m.timestamp);
+                     } else if (m.__ctl === 'keyframe-err') {
+                       const w = this._kfWaiters.shift();
+                       if (w) w.reject(new DOMException(m.message || 'NotFoundError', m.name || 'NotFoundError'));
                      } else if (m.__kind === 'frame' && m.frame && this._readCtrl) {
                        const fi = efMap.get(m.frame);
                        if (fi && fi.meta && typeof m.timeOrigin === 'number') {
@@ -2916,12 +3195,22 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                  get writable() { return this._writable; }
                  get options() { return this._options; }
                  generateKeyFrame(rid) {
+                   let ridStr = null;
+                   if (rid !== undefined) {
+                     ridStr = String(rid);
+                     if (!/^[A-Za-z0-9]{1,255}$/.test(ridStr)) {
+                       return Promise.reject(new DOMException('Invalid rid.', 'NotAllowedError'));
+                     }
+                   }
+                   if (this._wasVideoSender && this._role === null) {
+                     return new Promise(() => {});
+                   }
                    if (this._role !== 'sender' || this._kind !== 'video') {
                      return Promise.reject(new DOMException('generateKeyFrame is only valid on a video sender.', 'InvalidStateError'));
                    }
-                   return new Promise((resolve) => {
-                     this._kfWaiters.push(resolve);
-                     this._port.postMessage({ __ctl: 'keyframe', rid: rid === undefined ? null : String(rid) });
+                   return new Promise((resolve, reject) => {
+                     this._kfWaiters.push({ resolve, reject });
+                     this._port.postMessage({ __ctl: 'keyframe', rid: ridStr });
                    });
                  }
                  sendKeyFrameRequest() {
@@ -2959,6 +3248,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             Some("pyro://internal/worker-scope.js"),
             1,
         )?;
+        crate::sframe::install_worker(s)?;
     }
     // `origin` is WorkerGlobalScope's (not [Global]), so it is inherited, not
     // the global's own: assignment shadows it ([Replaceable]) and deleting

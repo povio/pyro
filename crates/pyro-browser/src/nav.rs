@@ -62,6 +62,8 @@ struct DocFacts {
     local_referrer_policy: Option<pyro_net::ReferrerPolicy>,
     /// Snapshotted base URL for `about:srcdoc` / `about:blank` entries restored on history traversal.
     about_base_url: Option<String>,
+    /// Inherited CSP policy container stored with a local-scheme session history entry.
+    local_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -809,7 +811,8 @@ impl PageNav {
                 let local_required_csp = e.facts.local_required_csp.take();
                 let local_referrer_policy = e.facts.local_referrer_policy;
                 let about_base_url = e.facts.about_base_url.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url };
+                let local_csp = e.facts.local_csp.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -826,6 +829,13 @@ impl PageNav {
         };
         st.doc_seq += 1;
         let id = st.next_entry_id();
+        // HTML / Prerendering: navigations in a prerendering navigable always use "replace" history handling.
+        let prerendering = self.page_dom.borrow().upgrade().is_some_and(|p| p.is_prerendering());
+        let history = if prerendering && history == HistoryHandling::Push {
+            HistoryHandling::Replace
+        } else {
+            history
+        };
         // A push to the current entry's URL replaces it (HTML navigate step:
         // "url equals the active document's URL" -> replace).
         let keeps_push = self.push_same_url.take();
@@ -1062,7 +1072,8 @@ impl PageNav {
                     let local_required_csp = e.facts.local_required_csp.take();
                     let local_referrer_policy = e.facts.local_referrer_policy;
                     let about_base_url = e.facts.about_base_url.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url };
+                    let local_csp = e.facts.local_csp.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1194,6 +1205,14 @@ impl PageNav {
         let idx = st.index;
         if let Some(entry) = st.entries.get_mut(idx) {
             entry.facts.about_base_url = base_url;
+        }
+    }
+
+    pub(crate) fn set_current_local_csp(&self, csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.local_csp = csp;
         }
     }
 
@@ -1365,7 +1384,8 @@ impl PageNav {
         // too).
         // pushState too (HTML "URL and history update steps": the initial about:blank document
         // makes the history handling "replace").
-        let kind = if kind != SameDocumentKind::Replace && self.state.borrow().initial {
+        let prerendering = self.page_dom.borrow().upgrade().is_some_and(|p| p.is_prerendering());
+        let kind = if kind != SameDocumentKind::Replace && (self.state.borrow().initial || prerendering) {
             SameDocumentKind::Replace
         } else {
             kind
@@ -1492,8 +1512,17 @@ impl PageNav {
                 finish(b);
                 return;
             }
+            let source = if Rc::ptr_eq(&initiator.page, &page_dom) {
+                let Ok(scope) = realm.scope() else { finish(b); return };
+                pyro_webapi::trusted_types::javascript_url_script(&scope, &initiator.page, &source)
+            } else if let Some(init_realm) = initiator.page.main_world_realm() {
+                let Ok(init_scope) = init_realm.scope() else { finish(b); return };
+                pyro_webapi::trusted_types::javascript_url_script(&init_scope, &initiator.page, &source)
+            } else {
+                Some(source)
+            };
+            let Some(source) = source else { finish(b); return };
             let Ok(scope) = realm.scope() else { finish(b); return };
-            let Some(source) = pyro_webapi::trusted_types::javascript_url_script(&scope, &page_dom, &source) else { finish(b); return };
             // HTML "evaluate a javascript: URL": a string result replaces the document
             // (a load the container sees, as for an iframe's src).
             let started = page_dom.navigation_started();
@@ -2064,9 +2093,13 @@ impl PageNav {
     /// invokes its text `directives` (the first matching one is scrolled to, centered, and the
     /// text is painted as `::target-text`); the element the fragment names is the fallback.
     fn scroll_to_fragment_or_text(&self, target: &Url, directives: Option<&str>) {
+        let page = self.page_dom.borrow().upgrade();
         if let Some(directives) = directives {
-            let page = self.page_dom.borrow().upgrade();
-            if page.is_some_and(|page| pyro_webapi::highlights::invoke_text_directives(&page, directives)) {
+            if page.as_ref().is_some_and(|page| pyro_webapi::highlights::invoke_text_directives(page, directives)) {
+                return;
+            }
+            if let Some(page) = page.as_ref().filter(|p| !p.is_completely_loaded()) {
+                pyro_webapi::highlights::begin_same_doc_fragment_scroll(page, target.fragment(), Some(directives.to_owned()));
                 return;
             }
         }
@@ -2611,8 +2644,14 @@ fn apply_traversal(
             asked.extend(std::iter::once(own.clone()).chain(below.into_iter().filter(|d| !Rc::ptr_eq(&own, d))));
         }
         for document in &asked {
+            document.enter_ignore_opens_during_unload();
+        }
+        for document in &asked {
             pyro_webapi::lifecycle::before_unload(document);
             document.mark_before_unload_fired(!document.is_disposed());
+        }
+        for document in &asked {
+            document.leave_ignore_opens_during_unload();
         }
     }
     if nav.state.borrow().doc_seq == current_doc && nav.state.borrow().entries.get(index) == Some(&entry) {
@@ -2700,7 +2739,7 @@ fn apply_traversal(
             // (`Sec-Fetch-Site`), while browser-initiated traversals have `None`.
             initiator_origin,
             initiator_document: source_doc,
-            initiator_csp: None,
+            initiator_csp: entry.facts.local_csp.clone(),
             initiator_base_url: entry.facts.about_base_url.clone(),
         };
         if let Some(policy) = entry.facts.local_required_csp.clone() {
@@ -2765,7 +2804,7 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
     {
         return false;
     }
-    matches!(target.scheme(), "http" | "https") || document.path() == target.path()
+    matches!(target.scheme(), "http" | "https") || (document.path() == target.path() && document.query() == target.query())
 }
 
 /// Whether a document with URL `document` may take `target` as its URL without a fetch
@@ -3059,7 +3098,7 @@ fn set_url_part(s: &Scope<'_>, nav: &PageNav, change: impl FnOnce(&mut Url) -> J
 /// parent first, while the Location's document is the frame's fully active
 /// one; empty once it is not (the frame removed, or navigated away). The
 /// same list on every read until then, a new empty one after. Chrome's list
-/// is a DOMStringList (an array here: the length, the indices, iteration).
+/// is a `DOMStringList`.
 fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
     let window = s.global_data::<crate::Window>();
     let active = window.is_some_and(|w| {
@@ -3067,14 +3106,23 @@ fn ancestor_origins<'s>(s: &Scope<'s>, nav: &Rc<PageNav>, this: pyro_js::Object<
         page.is_fully_active() && nav.page_dom.borrow().upgrade().is_some_and(|p| Rc::ptr_eq(&p, page))
     });
     let key = if active { "lpAncestorOrigins" } else { "lpAncestorOriginsInactive" };
-    if let Some(list) = s.get_hidden(this, key)? {
+    let doc_seq = nav.state.borrow().doc_seq as f64;
+    if active {
+        if let Some(list) = s.get_hidden(this, key)? {
+            if s.get_hidden(this, "lpAncestorOriginsDoc")?.and_then(|v| v.to_number().ok()) == Some(doc_seq) {
+                return Ok(list);
+            }
+        }
+    } else if let Some(list) = s.get_hidden(this, key)? {
         return Ok(list);
     }
     // The list the document got when it committed (`FrameHost::store_ancestor_origins`).
     let stored = if active { nav.ancestor_origins.borrow().clone() } else { Vec::new() };
-    let origins: Vec<Value<'s>> = stored.iter().map(|o| s.string(o)).collect();
-    let list = s.array(&origins)?.value();
+    let list = pyro_webapi::collections::dom_string_list(s, stored)?;
     s.set_hidden(this, key, list)?;
+    if active {
+        s.set_hidden(this, "lpAncestorOriginsDoc", s.number(doc_seq))?;
+    }
     Ok(list)
 }
 
@@ -3378,8 +3426,15 @@ fn change_state<'s>(s: &Scope<'s>, n: &PageNav, a: pyro_js::Args<'s>, kind: Same
                     ),
                 )
             };
-            // HTML: a URL that fails to parse is a SecurityError here.
-            let target = parse_str(n, &href).map_err(|_| rejected(&href))?;
+            // HTML: encoding-parse a URL relative to the History object's relevant settings object.
+            let target = n
+                .document
+                .borrow()
+                .as_ref()
+                .map(|(dom, doc)| pyro_webapi::html::resolve_url(&dom.borrow(), *doc, &href))
+                .and_then(|resolved| Url::parse(&resolved).ok())
+                .map_or_else(|| parse_str(n, &href), Ok)
+                .map_err(|_| rejected(&href))?;
             if !current.as_ref().is_some_and(|c| same_document_url_allowed(c, &target)) || !n.origin_allows(&target) {
                 return Err(rejected(target.as_str()));
             }
@@ -3803,6 +3858,7 @@ impl JsClass for Performance {
             let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
             resolve.call(Some(promise), &[result.value()])
         });
+        def.method("bind", 1, |s, p, a| pyro_webapi::performance::bind_callback(s, &p.target.page, &a));
     }
 }
 

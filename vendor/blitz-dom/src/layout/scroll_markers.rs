@@ -322,8 +322,9 @@ struct Containers {
 /// What a pass found an element generates.
 struct Found {
     /// The group of each scroll container that has one: the container, whether it goes before,
-    /// and the elements whose markers it holds, in tree order, with their marker styles.
-    groups: Vec<(NodeId, bool, Vec<(NodeId, Arc<ComputedValues>)>)>,
+    /// and the entries whose markers it holds in tree order (`true` = `::column::scroll-marker`
+    /// on a multi-column container, `false` = `::scroll-marker` on an element).
+    groups: Vec<(NodeId, bool, Vec<(NodeId, bool)>)>,
     /// The elements with buttons, with the style of each (by direction).
     buttons: Vec<(NodeId, [Option<Arc<ComputedValues>>; 4])>,
     /// Each element with `scroll-target-group: auto`, with the links in it (whose nearest such
@@ -423,7 +424,7 @@ impl BaseDocument {
             && let Some(marker_style) = self.probe_pseudo_style(node_id, &style, PseudoElement::ScrollMarker, None)
             && generates(&marker_style)
         {
-            found.groups[index].2.push((node_id, marker_style));
+            found.groups[index].2.push((node_id, false));
         }
 
         // Its group.
@@ -431,6 +432,17 @@ impl BaseDocument {
         if scrolls && marker_group.generates_group() {
             group_index.insert(node_id, found.groups.len());
             found.groups.push((node_id, marker_group.is_before(), Vec::new()));
+        }
+
+        // Multi-column `::column::scroll-marker`s belong either to the element's own group (when
+        // it is the scroll container) or to its enclosing scroll container's group.
+        if has_box && super::multicol::is_multicol_style(&style) {
+            let group_holder = if scrolls { Some(node_id) } else { container };
+            if let Some(holder) = group_holder
+                && let Some(&index) = group_index.get(&holder)
+            {
+                found.groups[index].2.push((node_id, true));
+            }
         }
 
         // Its buttons (a `display: contents` element's too: they follow its contents).
@@ -596,6 +608,7 @@ impl BaseDocument {
         let mut owners = std::collections::HashSet::new();
         // Groups and their markers.
         let mut grouped = std::collections::HashSet::new();
+        let mut column_owners = std::collections::HashSet::new();
         let mut marked = std::collections::HashSet::new();
         for (container, before, markers) in found.groups {
             grouped.insert(container);
@@ -619,12 +632,18 @@ impl BaseDocument {
             if let Some(style) = self.pseudo_node_style(group) {
                 self.set_scroll_pseudo_style(group, style);
             }
-            // The markers, in tree order: its columns' first.
-            let mut children = self.column_markers(container, group);
-            for (element, _) in &markers {
-                marked.insert(*element);
-                owners.insert(*element);
-                let existing = self.nodes[*element].scroll_pseudos().and_then(|pseudos| pseudos.marker);
+            // The markers, in tree order (columns at their multi-column container's position).
+            let mut children = Vec::new();
+            for (element, is_column) in markers {
+                if is_column {
+                    column_owners.insert(element);
+                    owners.insert(element);
+                    children.extend(self.column_markers(element, group));
+                    continue;
+                }
+                marked.insert(element);
+                owners.insert(element);
+                let existing = self.nodes[element].scroll_pseudos().and_then(|pseudos| pseudos.marker);
                 let marker = match existing {
                     Some(marker) if self.nodes.contains_key(marker) => {
                         // A marker moving from another group leaves that group's children
@@ -635,9 +654,9 @@ impl BaseDocument {
                         }
                         marker
                     }
-                    _ => self.create_scroll_pseudo_node(PseudoElement::ScrollMarker, *element, group, 0),
+                    _ => self.create_scroll_pseudo_node(PseudoElement::ScrollMarker, element, group, 0),
                 };
-                self.nodes[*element].element_data_mut().unwrap().rare_mut().scroll.get_or_insert_with(Default::default).marker = Some(marker);
+                self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.get_or_insert_with(Default::default).marker = Some(marker);
                 if let Some(style) = self.pseudo_node_style(marker) {
                     self.set_scroll_pseudo_style(marker, style);
                 }
@@ -712,6 +731,9 @@ impl BaseDocument {
                 siblings_changed = true;
                 let pseudos = self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.as_mut().unwrap();
                 pseudos.group = None;
+            }
+            if !column_owners.contains(&element) && (pseudos.column.is_some() || pseudos.column_markers.is_some()) {
+                let pseudos = self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.as_mut().unwrap();
                 pseudos.column_markers = None;
                 if let Some(column) = pseudos.column.take() {
                     self.drop_scroll_pseudo_node(column);
@@ -1245,7 +1267,11 @@ impl BaseDocument {
             .iter()
             .map(|&(_, (id, column))| {
                 let mut chain = Vec::new();
-                if column.is_some() {
+                if column.is_some()
+                    && self.nodes[id].primary_styles().is_some_and(|s| {
+                        self.nodes[id].is_root_element() || (is_scroll_container(&s) && !self.body_overflow_goes_to_viewport(id))
+                    })
+                {
                     chain.push(id);
                 }
                 let mut current = self.nearest_scroll_container(id);
@@ -1308,12 +1334,18 @@ impl BaseDocument {
         let Some(index) = column else {
             return self.rect_in_scroller(scroller, id);
         };
-        let border = self.nodes[id].final_layout().border;
+        let (mx, my) = if id == scroller {
+            let border = self.nodes[id].final_layout().border;
+            (-border.left, -border.top)
+        } else {
+            let (x, y, _, _) = self.rect_in_scroller(scroller, id);
+            (x, y)
+        };
         let fragment = self.nodes[id]
             .column_fragments()
             .and_then(|columns| columns.fragments.iter().filter(|fragment| !fragment.spanner).nth(index as usize).copied());
         match fragment {
-            Some(f) => (f.x - border.left, f.top - border.top, f.width, f.height),
+            Some(f) => (mx + f.x, my + f.top, f.width, f.height),
             None => (0.0, 0.0, 0.0, 0.0),
         }
     }
@@ -1908,7 +1940,7 @@ impl BaseDocument {
             None
         };
         let path = self.tree_path(target);
-        let multicol = candidates.iter().find_map(|&(_, col)| col.and(Some(scroller))).filter(|&c| {
+        let multicol = candidates.iter().find_map(|&(c, col)| col.and(Some(c))).filter(|&c| {
             self.nodes[c].column_fragments().is_some()
         });
         let target_col = multicol.and_then(|c| column_of(c, target));

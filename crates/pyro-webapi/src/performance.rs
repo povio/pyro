@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, NoParent, Persistent, Scope, Value};
@@ -24,6 +25,7 @@ use crate::server_timing::PerformanceServerTiming;
 use crate::target::EventTargetData;
 
 pub struct PerformanceEntryData {
+    pub id: u64,
     pub name: String,
     pub entry_type: &'static str,
     pub start: f64,
@@ -67,9 +69,16 @@ pub(crate) fn current_navigation_id(s: &Scope<'_>) -> u64 {
     crate::target::page_of(s).map_or(0, |page| page.timeline().navigation_id())
 }
 
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_entry_id() -> u64 {
+    NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl PerformanceEntryData {
     pub fn new(name: &str, entry_type: &'static str, start: f64, duration: f64) -> PerformanceEntryData {
         PerformanceEntryData {
+            id: next_entry_id(),
             name: name.to_owned(),
             entry_type,
             start,
@@ -145,6 +154,7 @@ impl NavigationValues {
 
 fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsResult<Value<'s>> {
     let o = s.object();
+    o.set("id", s.number(e.id as f64))?;
     o.set("name", s.string(&e.name))?;
     o.set("entryType", s.string(e.entry_type))?;
     o.set("startTime", s.number(e.start))?;
@@ -264,16 +274,21 @@ pub fn navigation_fields(n: &NavigationValues) -> [(&'static str, f64); 10] {
 
 pub struct PerformanceEntry;
 
+fn define_entry_core_getters<C: JsClass<Data = PerformanceEntryData>>(def: &mut ClassDef<C>) {
+    def.getter("name", |s, e| Ok(s.string(&e.name)));
+    def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
+    def.getter("startTime", |s, e| Ok(s.number(e.start)));
+    def.getter("duration", |s, e| Ok(s.number(e.duration)));
+}
+
 impl JsClass for PerformanceEntry {
     const NAME: &'static str = "PerformanceEntry";
     type Data = PerformanceEntryData;
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("name", |s, e| Ok(s.string(&e.name)));
-        def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
-        def.getter("startTime", |s, e| Ok(s.number(e.start)));
-        def.getter("duration", |s, e| Ok(s.number(e.duration)));
+        def.getter("id", |s, e| Ok(s.number(e.id as f64)));
+        define_entry_core_getters(def);
         def.getter("navigationId", |s, e| Ok(s.number(e.navigation_id as f64)));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
@@ -290,7 +305,10 @@ impl JsClass for VisibilityStateEntry {
     type Data = PerformanceEntryData;
     type Parent = PerformanceEntry;
 
-    fn define(_def: &mut ClassDef<Self>) {}
+    fn define(def: &mut ClassDef<Self>) {
+        // HTML `VisibilityStateEntry` re-declares the core entry attributes on its interface.
+        define_entry_core_getters(def);
+    }
 }
 
 impl JsClass for PerformancePaintTiming {
@@ -580,6 +598,7 @@ pub fn mark_data<'s>(s: &Scope<'s>, name: &str, options: Value<'s>, now: f64) ->
     };
     let detail = clone_detail(s, member(options, "detail")?)?;
     Ok(PerformanceEntryData {
+        id: next_entry_id(),
         name: name.to_owned(),
         entry_type: "mark",
         start,
@@ -725,6 +744,7 @@ impl UserTiming {
             _ => 0.0,
         };
         let data = PerformanceEntryData {
+            id: next_entry_id(),
             name: name.clone(),
             entry_type: "measure",
             start: start_time,
@@ -898,6 +918,51 @@ pub fn observer_module<'s>(
         Ok(s.number(f64::from(page.timeline().dropped(&ty))))
     })?;
     natives.set_atom("dropped", dropped_of.value())?;
+    let weak = Rc::downgrade(&page_rc);
+    let queue_deliver = s.function("queueDeliver", move |s, _this, a| {
+        let Some(page) = weak.upgrade() else { return Ok(s.undefined()) };
+        if page.is_disposed() {
+            return Ok(s.undefined());
+        }
+        let cb = Persistent::new(s, a.get(0));
+        let realm = s.realm().downgrade();
+        let page_clone = Rc::clone(&page);
+        page.post_task(Box::new(move || {
+            if page_clone.is_disposed() {
+                return;
+            }
+            let Some(realm) = realm.upgrade() else { return };
+            let Ok(s) = realm.scope() else { return };
+            if let Some(f) = cb.get(&s).as_object() {
+                if let Err(e) = f.call(None, &[]) {
+                    s.report_exception(&e);
+                }
+            }
+        }));
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("queueDeliver", queue_deliver.value())?;
+    let weak = Rc::downgrade(&page_rc);
+    let invoke_cb = s.function("invokeCallback", move |s, _this, a| {
+        let Some(cb) = a.get(3).as_object() else { return Ok(s.undefined()) };
+        let observer = a.get(0);
+        let list = a.get(1);
+        let options = a.get(2);
+        if let Some(page) = weak.upgrade() {
+            let _span = crate::perf::script::ScriptSpan::begin_always(
+                &page,
+                s,
+                crate::perf::script::ScriptKind::UserCallback,
+                crate::perf::script::Invoker::Fixed("PerformanceObserverCallback"),
+                Some(cb),
+            );
+            cb.call(observer.as_object(), &[list, observer, options])?;
+        } else {
+            cb.call(observer.as_object(), &[list, observer, options])?;
+        }
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("invokeCallback", invoke_cb.value())?;
     let weak = Rc::downgrade(&page_rc);
     let observing = s.function("observing", move |s, _this, a| {
         let Some(page) = weak.upgrade() else { return Ok(s.undefined()) };
@@ -1089,6 +1154,43 @@ impl JsClass for WorkerPerformance {
             Ok(promise)
         });
     }
+}
+
+/// `performance.bind(callback, thisArg, ...args)` (`user-entry-point` LoAF attribution).
+pub fn bind_callback<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    a.require(1, "Performance.bind")?;
+    let Some(cb) = a.get(0).as_object().filter(|f| f.is_function()) else {
+        return Err(JsError::Type(
+            "Failed to execute 'bind' on 'Performance': parameter 1 is not of type 'Function'.".into(),
+        ));
+    };
+    let cb = Persistent::new(s, cb.value());
+    let this_arg = a.opt(1).map(|v| Persistent::new(s, v));
+    let mut preset = Vec::new();
+    for i in 2..a.len() {
+        preset.push(Persistent::new(s, a.get(i)));
+    }
+    let page = Rc::downgrade(page);
+    let wrapped = s.function("bound", move |s, _this, call_args| {
+        let Some(cb_obj) = cb.get(s).as_object() else {
+            return Ok(s.undefined());
+        };
+        let this_obj = this_arg.as_ref().and_then(|t| t.get(s).as_object());
+        let mut args = Vec::with_capacity(preset.len() + call_args.len());
+        for p in &preset {
+            args.push(p.get(s));
+        }
+        for i in 0..call_args.len() {
+            args.push(call_args.get(i));
+        }
+        if let Some(page) = page.upgrade() {
+            let _span = crate::perf::script::ScriptSpan::begin_user_entry_point(&page, s, Some(cb_obj));
+            cb_obj.call(this_obj, &args)
+        } else {
+            cb_obj.call(this_obj, &args)
+        }
+    })?;
+    Ok(wrapped.value())
 }
 
 /// Identity of a worker realm's `performance` when its target has none.

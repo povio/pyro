@@ -11,17 +11,294 @@ pub(super) fn for_input(page: &Rc<PageDom>, host: NodeId, input_type: &str) -> O
         if editing_host(&dom, start.0) != Some(host) || editing_host(&dom, end.0) != Some(host) {
             return None;
         }
-        if matches!(input_type, "deleteContentBackward" | "deleteContentForward") {
+        if matches!(input_type, "deleteContentBackward" | "deleteContentForward" | "insertText") {
             let backward = input_type == "deleteContentBackward";
-            if let Some(plan) = child_line::Deletion::plan(page, &dom, host, start, end, backward) {
+            let child_plan = (input_type != "insertText")
+                .then(|| child_line::Deletion::plan(page, &dom, host, start, end, backward))
+                .flatten();
+            if let Some(plan) = child_plan {
                 plan.range
             } else if start == end {
-                let (caret, span) = deletion_plan(page, &dom, host, start, backward);
-                span.unwrap_or((caret, caret))
-            } else { (start, end) }
+                if let Some(range) = empty_sole_list_item_range(&dom, host, start) {
+                    range
+                } else {
+                    let (caret, span) = deletion_plan(page, &dom, host, start, backward);
+                    let (from, to) = span.unwrap_or((caret, caret));
+                    expand_sole_inline(page, &dom, host, start, backward, (from, to))
+                }
+            } else {
+                normalize_non_collapsed(page, &dom, host, start, end)
+            }
+        } else if let Some((s, e)) = span_target_range(host).filter(|_| {
+            matches!(
+                input_type,
+                "deleteWordBackward"
+                    | "deleteWordForward"
+                    | "deleteSoftLineBackward"
+                    | "deleteSoftLineForward"
+                    | "deleteByCut"
+            )
+        }) {
+            (s, e)
         } else { (start, end) }
     };
     crate::range::StaticRangeData::from_points(page, start, end).ok()
+}
+
+fn empty_sole_list_item_range(dom: &Dom, host: NodeId, point: Point) -> Option<(Point, Point)> {
+    if is_text(dom, point.0) || point.1 != 0 || local(dom, point.0) != "li" || !placeholder_block(dom, point.0) {
+        return None;
+    }
+    let list = dom.parent(point.0).ok()??;
+    if !matches!(local(dom, list).as_str(), "ul" | "ol") || dom.child_count(list).ok()? != 1 {
+        return None;
+    }
+    let parent = dom.parent(list).ok()??;
+    if matches!(local(dom, parent).as_str(), "td" | "th") || !(parent == host || editing_host(dom, parent) == Some(host)) {
+        return None;
+    }
+    let idx = dom.index_in_parent(list).ok()?;
+    Some(((parent, idx), (parent, idx + 1)))
+}
+
+fn rendered_edge_text(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> bool {
+    is_text(dom, node)
+        && is_editable(dom, node)
+        && editing_host(dom, node) == Some(host)
+        && (dom.char_data(node).ok().is_some_and(|s| !s.trim().is_empty())
+            || page.layout().text_rect(dom, node).is_some_and(|r| r.width > 0.0))
+}
+
+fn normalize_non_collapsed(page: &PageDom, dom: &Dom, host: NodeId, mut start: Point, mut end: Point) -> (Point, Point) {
+    let mut stepped_into_mixed_list = false;
+    if start.0 == end.0 && !is_text(dom, start.0) && end.1 == start.1 + 1 {
+        if let Ok(Some(child)) = dom.child_at(start.0, start.1) {
+            if matches!(local(dom, child).as_str(), "ul" | "ol")
+                && dom.children(child).ok().is_some_and(|mut c| c.any(|n| !is_editable(dom, n)))
+            {
+                start = (child, 0);
+                end = (child, len(dom, child));
+                stepped_into_mixed_list = true;
+            }
+        }
+    }
+    if !stepped_into_mixed_list && start.0 == end.0 && !is_text(dom, start.0) && end.1 == start.1 + 1 {
+        if let Ok(Some(child)) = dom.child_at(start.0, start.1) {
+            if matches!(local(dom, start.0).as_str(), "ul" | "ol")
+                && local(dom, child) == "li"
+                && end.1 == len(dom, start.0)
+                && is_editable(dom, child)
+            {
+                start = (child, 0);
+                end = (child, len(dom, child));
+            } else if matches!(local(dom, child).as_str(), "ul" | "ol")
+                && is_editable(dom, child)
+                && dom.child_count(child).ok() == Some(1)
+            {
+                if let Ok(Some(li)) = dom.child_at(child, 0) {
+                    if local(dom, li) == "li" && is_editable(dom, li) && !placeholder_block(dom, li) {
+                        start = (li, 0);
+                        end = (li, len(dom, li));
+                    }
+                }
+            }
+        }
+    }
+    if stepped_into_mixed_list && matches!(local(dom, start.0).as_str(), "ul" | "ol") {
+        if let Ok(Some(first)) = dom.child_at(start.0, start.1) {
+            if local(dom, first) == "li" && is_editable(dom, first) {
+                if dom.child_count(first).ok() == Some(1)
+                    && dom.first_child(first).ok().flatten().is_some_and(|br| local(dom, br) == "br")
+                {
+                    if let Ok(Some(br)) = dom.first_child(first) {
+                        start = (br, 0);
+                    }
+                } else {
+                    start = (first, 0);
+                }
+            }
+        }
+        if let Some(last_idx) = end.1.checked_sub(1) {
+            if let Ok(Some(last)) = dom.child_at(end.0, last_idx) {
+                if local(dom, last) == "li" && is_editable(dom, last) {
+                    end = (last, len(dom, last));
+                }
+            }
+        }
+    }
+    if !is_text(dom, start.0) {
+        if let Ok(Some(child)) = dom.child_at(start.0, start.1) {
+            if rendered_edge_text(page, dom, host, child) {
+                start = (child, 0);
+            }
+        }
+    }
+    if !is_text(dom, end.0) {
+        if let Some(idx) = end.1.checked_sub(1) {
+            if let Ok(Some(child)) = dom.child_at(end.0, idx) {
+                if rendered_edge_text(page, dom, host, child) {
+                    end = (child, len(dom, child));
+                }
+            }
+        }
+    }
+    trim_collapsed_boundary_ws(page, dom, host, start, end)
+}
+
+/// When a non-collapsed range crosses a block boundary or an `<hr>`, expand
+/// into adjacent collapsible trailing/leading whitespace that would otherwise
+/// remain orphaned once the boundary is deleted.
+pub(super) fn trim_collapsed_boundary_ws(
+    page: &PageDom,
+    dom: &Dom,
+    host: NodeId,
+    mut start: Point,
+    mut end: Point,
+) -> (Point, Point) {
+    let start_block = layout_block_of(page, dom, start.0, host);
+    let end_block = layout_block_of(page, dom, end.0, host);
+    let hr_between = start_block == end_block
+        && dom.descendants(start_block).ok().is_some_and(|mut ds| {
+            ds.any(|n| {
+                local(dom, n) == "hr"
+                    && editing_host(dom, n) == Some(host)
+                    && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
+                    && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
+            })
+        });
+    if start_block != end_block || hr_between {
+        if is_text(dom, start.0) {
+            if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, start.0) {
+                if start.1 >= ws_start {
+                    start.1 = ws_start;
+                }
+            }
+        } else {
+            let prev = deep_backward(dom, start);
+            if is_text(dom, prev.0) && prev.1 == len(dom, prev.0) && editing_host(dom, prev.0) == Some(host) {
+                if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, prev.0) {
+                    start = (prev.0, ws_start);
+                }
+            }
+        }
+        if is_text(dom, end.0) {
+            if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, end.0) {
+                if end.1 <= ws_end {
+                    end.1 = ws_end;
+                }
+            }
+        } else {
+            let next = deep_forward(dom, end);
+            if is_text(dom, next.0) && next.1 == 0 && editing_host(dom, next.0) == Some(host) {
+                if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, next.0) {
+                    end = (next.0, ws_end);
+                }
+            }
+        }
+    }
+    (start, end)
+}
+
+fn collapsible_ws_byte(b: u8, sig_nl: bool) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r') || (!sig_nl && b == b'\n')
+}
+
+fn block_edge_side(page: &PageDom, dom: &Dom, host: NodeId, mut node: NodeId, forward: bool) -> bool {
+    let block = layout_block_of(page, dom, node, host);
+    loop {
+        let sib = if forward { dom.next_sibling(node) } else { dom.prev_sibling(node) }.ok().flatten();
+        if let Some(mut s) = sib {
+            loop {
+                if !rendered(page, dom, s) {
+                    break;
+                }
+                if is_text(dom, s) {
+                    let sig = crate::edit_commands::newlines_significant_in(page, dom, s);
+                    let empty = dom.char_data(s).ok().is_some_and(|t| {
+                        t.is_empty()
+                            || (super::whitespace::collapses(page, dom, s)
+                                && t.bytes().all(|b| collapsible_ws_byte(b, sig)))
+                    });
+                    if empty {
+                        break;
+                    }
+                    return false;
+                }
+                if dom.node_type(s).ok() != Some(NodeType::Element) {
+                    break;
+                }
+                if is_block(dom, s) || !is_container(dom, s) {
+                    let tag = local(dom, s);
+                    return is_block(dom, s) || tag == "hr" || (!forward && tag == "br");
+                }
+                if let Some(child) = if forward { dom.first_child(s) } else { dom.last_child(s) }.ok().flatten() {
+                    s = child;
+                } else {
+                    break;
+                }
+            }
+            node = sib.unwrap();
+        } else {
+            let Ok(Some(p)) = dom.parent(node) else { return true };
+            if p == block || p == host || is_block(dom, p) {
+                return true;
+            }
+            node = p;
+        }
+    }
+}
+
+fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+    if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, false) {
+        return None;
+    }
+    let text = dom.char_data(node).ok()?;
+    let sig = crate::edit_commands::newlines_significant_in(page, dom, node);
+    let end = text.bytes().take_while(|&b| collapsible_ws_byte(b, sig)).count();
+    (end > 0).then(|| pyro_dom::dom::utf16_len(&text[..end]))
+}
+
+fn trailing_collapsed_ws_start(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+    if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, true) {
+        return None;
+    }
+    let text = dom.char_data(node).ok()?;
+    let sig = crate::edit_commands::newlines_significant_in(page, dom, node);
+    let trail = text.bytes().rev().take_while(|&b| collapsible_ws_byte(b, sig)).count();
+    (trail > 0).then(|| pyro_dom::dom::utf16_len(&text[..text.len() - trail]))
+}
+
+/// Expand a single-text-node deletion spanning the entire text node across any
+/// sole-child inline wrappers (`<p>a<span>b[]</span>c</p>` -> `<p>a[<span>b</span>]c</p>`).
+fn expand_sole_inline(page: &PageDom, dom: &Dom, host: NodeId, caret: Point, backward: bool, (mut from, mut to): (Point, Point)) -> (Point, Point) {
+    if from.0 != to.0 || !is_text(dom, from.0) || from.1 != 0 || to.1 != len(dom, from.0) {
+        return (from, to);
+    }
+    let block = layout_block_of(page, dom, from.0, host);
+    let mut cur = from.0;
+    while let Ok(Some(parent)) = dom.parent(cur) {
+        if parent == host || parent == block || is_layout_block(page, dom, parent) || dom.child_count(parent).ok() != Some(1) {
+            break;
+        }
+        let Ok(Some(gp)) = dom.parent(parent) else { break };
+        let Ok(idx) = dom.index_in_parent(parent) else { break };
+        let inside = dom.contains(parent, caret.0).unwrap_or(false);
+        if backward || inside {
+            from = (gp, idx);
+        }
+        if !backward || inside {
+            to = (gp, idx + 1);
+        }
+        if !inside {
+            if backward {
+                to = caret;
+            } else {
+                from = caret;
+            }
+        }
+        cur = parent;
+    }
+    (from, to)
 }
 
 fn character(dom: &Dom, p: Point, backward: bool) -> Option<(Point, Point)> {
@@ -65,13 +342,62 @@ pub(super) fn deletion_plan(
         p = caret;
     }
     let mut normalized = caret;
+    let mut right_ws_end = None;
+    let mut left_ws_start = None;
     if is_text(dom, p.0) {
         if !rendered(page, dom, p.0) || editing_host(dom, p.0) != Some(host) {
             return (caret, Some((caret, caret)));
         }
         if let Ok(text) = dom.char_data(p.0) {
+            let collapses = super::whitespace::collapses(page, dom, p.0);
+            let sig_nl = crate::edit_commands::newlines_significant_in(page, dom, p.0);
+            if collapses && sig_nl {
+                if let Ok((byte, _)) = pyro_dom::dom::utf16_range(text, p.1, 0) {
+                    if backward && byte > 0 {
+                        let trimmed = text[..byte].trim_end_matches([' ', '\t']);
+                        if trimmed.ends_with('\n') {
+                            let from_b = trimmed[..trimmed.len() - 1].trim_end_matches([' ', '\t']).len();
+                            let from_u16 = pyro_dom::dom::utf16_len(&text[..from_b]);
+                            return (normalized, Some(((p.0, from_u16), (p.0, p.1))));
+                        }
+                    } else if !backward && byte < text.len() {
+                        let trimmed = text[byte..].trim_start_matches([' ', '\t']);
+                        if trimmed.starts_with('\n') {
+                            let nl_at = byte + text[byte..].len() - trimmed.len();
+                            let after = &text[nl_at + 1..];
+                            let to_b = nl_at + 1 + (after.len() - after.trim_start_matches([' ', '\t']).len());
+                            let to_u16 = pyro_dom::dom::utf16_len(&text[..to_b]);
+                            return (normalized, Some(((p.0, p.1), (p.0, to_u16))));
+                        }
+                    }
+                }
+            }
+            if backward {
+                if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, p.0) {
+                    if p.1 <= ws_end {
+                        right_ws_end = Some(ws_end);
+                        p.1 = 0;
+                    }
+                }
+            } else if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, p.0) {
+                if p.1 >= ws_start {
+                    left_ws_start = Some(ws_start);
+                    p.1 = len(dom, p.0);
+                }
+            }
+            if collapses && right_ws_end.is_none() && left_ws_start.is_none() {
+                if let Ok((byte, _)) = pyro_dom::dom::utf16_range(text, p.1, 0) {
+                    let before_run = text[..byte].bytes().rev().take_while(|&b| collapsible_ws_byte(b, sig_nl)).count();
+                    let after_run = text[byte..].bytes().take_while(|&b| collapsible_ws_byte(b, sig_nl)).count();
+                    if ((backward && before_run > 0) || (!backward && after_run > 0)) && before_run + after_run >= 2 {
+                        let from_u16 = pyro_dom::dom::utf16_len(&text[..byte - before_run]);
+                        let to_u16 = pyro_dom::dom::utf16_len(&text[..byte + after_run]);
+                        return (normalized, Some(((p.0, from_u16), (p.0, to_u16))));
+                    }
+                }
+            }
             let (offset, span) = super::character::step(text, p.1, backward);
-            if p == caret {
+            if p == caret && right_ws_end.is_none() && left_ws_start.is_none() {
                 normalized = (p.0, offset);
             }
             p.1 = offset;
@@ -83,7 +409,7 @@ pub(super) fn deletion_plan(
                     && from == 0
                     && to == 1
                     && text.starts_with(' ')
-                    && super::whitespace::collapses(page, dom, p.0)
+                    && collapses
                 {
                     if let Some(prev) = dom.prev_sibling(p.0).ok().flatten().filter(|&n| {
                         is_text(dom, n)
@@ -101,16 +427,97 @@ pub(super) fn deletion_plan(
             }
         }
     }
-    let span = at_edge(page, dom, host, p, backward).map(|(from, to)| {
+    let span = at_edge(page, dom, host, p, backward).map(|(mut from, mut to)| {
         // A paragraph boundary cannot merge through text-only elements or
         // across a table cell. Keep the advertised range collapsed there.
-        if from.0 != to.0
-            && (in_text_only_element(dom, from.0)
-                || in_text_only_element(dom, to.0)
-                || cell(dom, host, from.0) != cell(dom, host, to.0))
+        let child_text_only = from.0 == to.0
+            && to.1 == from.1 + 1
+            && dom
+                .child_at(from.0, from.1)
+                .ok()
+                .flatten()
+                .is_some_and(|c| matches!(local(dom, c).as_str(), "script" | "style" | "title"));
+        if in_text_only_element(dom, p.0)
+            || child_text_only
+            || (from.0 != to.0
+                && (in_text_only_element(dom, from.0)
+                    || in_text_only_element(dom, to.0)
+                    || cell(dom, host, from.0) != cell(dom, host, to.0)))
         {
             (p, p)
         } else {
+            if from.0 == to.0 && to.1 == from.1 + 1 {
+                if let Ok(Some(child)) = dom.child_at(from.0, from.1) {
+                    let tag = local(dom, child);
+                    if tag == "hr" {
+                        if backward {
+                            if from.1 > 0 && dom.child_at(from.0, from.1 - 1).ok().flatten().is_some_and(|c| local(dom, c) == "br") {
+                                from.1 -= 1;
+                            } else {
+                                let prev = editable_edge(dom, from, false);
+                                if is_text(dom, prev.0) && prev.1 == len(dom, prev.0) {
+                                    if let Some(ws) = trailing_collapsed_ws_start(page, dom, host, prev.0) {
+                                        from = (prev.0, ws);
+                                    }
+                                }
+                            }
+                            if let Some(ws) = right_ws_end {
+                                if to.0 != p.0 || to.1 <= ws {
+                                    to = (p.0, ws);
+                                }
+                            } else {
+                                let next = editable_edge(dom, to, true);
+                                if is_text(dom, next.0) && next.1 == 0 {
+                                    if let Some(ws) = leading_collapsed_ws_end(page, dom, host, next.0) {
+                                        to = (next.0, ws);
+                                    }
+                                }
+                            }
+                        }
+                    } else if tag == "br" {
+                        if backward {
+                            if let Some(ws) = right_ws_end {
+                                to = (p.0, ws);
+                            }
+                        } else {
+                            if dom.child_at(to.0, to.1).ok().flatten().is_some_and(|c| local(dom, c) == "hr") {
+                                to.1 += 1;
+                            } else {
+                                let next = editable_edge(dom, to, true);
+                                if is_text(dom, next.0) && next.1 == 0 {
+                                    if let Some(ws) = leading_collapsed_ws_end(page, dom, host, next.0) {
+                                        to = (next.0, ws);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if layout_block_of(page, dom, from.0, host) != layout_block_of(page, dom, to.0, host) {
+                if let Some(ws) = left_ws_start {
+                    if !backward && from.0 == p.0 {
+                        from.1 = from.1.min(ws);
+                    }
+                } else if is_text(dom, from.0) {
+                    if let Some(ws) = trailing_collapsed_ws_start(page, dom, host, from.0) {
+                        if from.1 >= ws {
+                            from.1 = ws;
+                        }
+                    }
+                }
+                if let Some(ws) = right_ws_end {
+                    if backward && to.0 == p.0 {
+                        to.1 = to.1.max(ws);
+                    }
+                } else if is_text(dom, to.0) {
+                    if let Some(ws) = leading_collapsed_ws_end(page, dom, host, to.0) {
+                        if to.1 <= ws {
+                            to.1 = ws;
+                        }
+                    }
+                }
+            }
             (from, to)
         }
     });
@@ -119,7 +526,7 @@ pub(super) fn deletion_plan(
 
 fn cell(dom: &Dom, host: NodeId, mut n: NodeId) -> Option<NodeId> {
     loop {
-        if matches!(local(dom, n).as_str(), "td" | "th") {
+        if matches!(local(dom, n).as_str(), "td" | "th" | "caption") {
             return Some(n);
         }
         if n == host {
@@ -183,17 +590,31 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         }
         let Some(candidate) = sibling else {
             if backward {
-                let block = block_of(dom, p.0, host);
-                if block != host && placeholder_block(dom, block) {
+                let block = layout_block_of(page, dom, p.0, host);
+                if block != host && placeholder_block_in(page, dom, block) {
                     if let Some(parent) = dom.parent(block).ok().flatten() {
-                        if let Ok(idx) = dom.index_in_parent(block) {
-                            return Some(((parent, idx), (block, len(dom, block))));
+                        let flex_grid_first = parent != host
+                            && dom.prev_sibling(block).ok().flatten().is_none()
+                            && matches!(
+                                page.layout().computed_style_value(dom, parent, "display").as_str(),
+                                "flex" | "inline-flex" | "grid" | "inline-grid"
+                            );
+                        if !flex_grid_first {
+                            if let Ok(idx) = dom.index_in_parent(block) {
+                                return Some(((parent, idx), (block, len(dom, block))));
+                            }
                         }
                     }
                 }
             }
             return skipped.then_some((p, p));
         };
+        if !is_text(dom, candidate) && dom.node_type(candidate).ok() != Some(NodeType::Element) {
+            skipped = true;
+            node = candidate;
+            sibling = None;
+            continue;
+        }
         if !rendered(page, dom, candidate) {
             // visibility can be overridden on descendants. Continue at a
             // visible leaf if this subtree has one; display:none cannot.
@@ -234,13 +655,13 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
                 && !is_editable(dom, candidate)
                 && dom.node_type(candidate).ok() == Some(NodeType::Element)
             {
-                let block = block_of(dom, p.0, host);
+                let block = layout_block_of(page, dom, p.0, host);
                 if backward
-                    && is_block(dom, candidate)
+                    && is_layout_block(page, dom, candidate)
                     && block != host
                     && dom.parent(block).ok()? == Some(parent)
                     && dom.next_sibling(candidate).ok()? == Some(block)
-                    && placeholder_block(dom, block)
+                    && placeholder_block_in(page, dom, block)
                 {
                     return Some(((parent, dom.index_in_parent(block).ok()?), (block, len(dom, block))));
                 }
@@ -257,9 +678,25 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             }
             return Some((p, p));
         }
-        let edge = editable_edge(dom, (candidate, if backward { len(dom, candidate) } else { 0 }), !backward);
+        if is_container(dom, candidate)
+            && !is_atomic_replaced(dom, candidate)
+            && dom.child_count(candidate).ok() == Some(0)
+            && is_editable(dom, candidate)
+            && editing_host(dom, candidate) == Some(host)
+            && !matches!(local(dom, candidate).as_str(), "td" | "th" | "li" | "dt" | "dd" | "caption")
+        {
+            skipped = true;
+            node = candidate;
+            sibling = None;
+            continue;
+        }
+        let edge = if is_text(dom, candidate) || (is_container(dom, candidate) && !is_atomic_replaced(dom, candidate)) {
+            editable_edge(dom, (candidate, if backward { len(dom, candidate) } else { 0 }), !backward)
+        } else {
+            (candidate, 0)
+        };
         let collapsed_inter_block_ws = is_text(dom, edge.0)
-            && block_of(dom, edge.0, host) != block_of(dom, p.0, host)
+            && layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host)
             && super::whitespace::collapses(page, dom, edge.0)
             && dom.char_data(edge.0).ok().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
             && page.layout().text_rect(dom, edge.0).is_none_or(|r| r.width == 0.0);
@@ -269,36 +706,101 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             sibling = None;
             continue;
         }
-        if !is_text(dom, edge.0) && is_container(dom, edge.0) && block_of(dom, edge.0, host) == block_of(dom, p.0, host)
-        {
-            // An inline formatting shell can end at an empty child or at
-            // a non-editable/replaced child. Continue from that boundary.
+        if !is_text(dom, edge.0) && is_container(dom, edge.0) && !is_atomic_replaced(dom, edge.0) {
             let at = if backward { edge.1.checked_sub(1) } else { Some(edge.1) };
-            sibling = at.and_then(|i| dom.child_at(edge.0, i).ok().flatten());
-            node = edge.0;
-            skipped = true;
-            continue;
+            let adj = at.and_then(|i| dom.child_at(edge.0, i).ok().flatten());
+            let same_block = layout_block_of(page, dom, edge.0, host) == layout_block_of(page, dom, p.0, host);
+            let noneditable_adj = matches!(local(dom, edge.0).as_str(), "ul" | "ol")
+                && adj.is_some_and(|c| editing_host(dom, c) != Some(host) && !is_editable(dom, c));
+            let non_element_adj = adj.is_some_and(|c| !is_text(dom, c) && dom.node_type(c).ok() != Some(NodeType::Element));
+            if same_block || noneditable_adj || non_element_adj {
+                // An inline formatting shell or list container can end at an empty child or at
+                // a non-editable/replaced/comment child. Continue from that boundary.
+                sibling = adj;
+                node = edge.0;
+                skipped = true;
+                continue;
+            }
         }
         break (candidate, edge);
     };
-    if block_of(dom, edge.0, host) != block_of(dom, p.0, host) {
-        return Some(if backward { (edge, p) } else { (p, edge) });
+    if layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host) {
+        let edge = if backward
+            && super::is_user_input()
+            && !is_text(dom, edge.0)
+            && edge.1 > 0
+            && !super::placeholder_block_in(page, dom, layout_block_of(page, dom, edge.0, host))
+            && dom.child_at(edge.0, edge.1 - 1).ok().flatten().is_some_and(|br| {
+                local(dom, br) == "br" && editing_host(dom, br) == Some(host)
+            })
+        {
+            (edge.0, edge.1 - 1)
+        } else {
+            edge
+        };
+        let to_p = if backward {
+            let to_block = layout_block_of(page, dom, p.0, host);
+            let from_block = layout_block_of(page, dom, edge.0, host);
+            if to_block != host
+                && super::placeholder_block_in(page, dom, to_block)
+                && !super::placeholder_block_in(page, dom, from_block)
+            {
+                (to_block, len(dom, to_block))
+            } else {
+                p
+            }
+        } else {
+            p
+        };
+        return Some(if backward { (edge, to_p) } else { (p, edge) });
     }
     if is_text(dom, edge.0) {
         return character(dom, edge, backward);
     }
-    if !is_container(dom, sibling) {
+    if !is_container(dom, sibling) || is_atomic_replaced(dom, sibling) {
         // A trailing break holding open its block is not a character. A
         // forward deletion can instead cross the next paragraph boundary.
-        if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_block(dom, n)) {
-            let block = block_of(dom, sibling, host);
-            if !backward && block != host {
-                let parent = dom.parent(block).ok()??;
-                let after = (parent, dom.index_in_parent(block).ok()? + 1);
-                if let Some((from, to)) = at_edge(page, dom, host, after, false) {
-                    let next_block = block_of(dom, to.0, host);
-                    if from != to && next_block != host && next_block != block {
-                        return Some((p, to));
+        if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n)) {
+            let block = layout_block_of(page, dom, sibling, host);
+            if !backward {
+                let after = {
+                    let mut cur = sibling;
+                    loop {
+                        let Some(p_cur) = dom.parent(cur).ok().flatten() else { break None };
+                        if p_cur == host || dom.next_sibling(cur).ok().flatten().is_some() {
+                            break dom.index_in_parent(cur).ok().map(|i| (p_cur, i + 1));
+                        }
+                        cur = p_cur;
+                    }
+                };
+                if let Some(after) = after {
+                    if let Some((from, to)) = at_edge(page, dom, host, after, false) {
+                        // Crossing from <p>abc<br></p> into anonymous text `def` hits `at_edge`'s
+                        // single-character branch `("def", 0)->("def", 1)`. Stop at `from` (`("def", 0)`).
+                        let dest = if from != to && is_text(dom, from.0) && from.0 == to.0 && from.1 == 0
+                            && layout_block_of(page, dom, from.0, host) != block
+                        {
+                            from
+                        } else {
+                            to
+                        };
+                        let dest_block = layout_block_of(page, dom, dest.0, host);
+                        if from != to && dest_block != block {
+                            let nested = dom.contains(block, dest_block).unwrap_or(false)
+                                || dom.contains(dest_block, block).unwrap_or(false);
+                            let start_at = if block != host && super::placeholder_block_in(page, dom, block) {
+                                (block, 0)
+                            } else if nested && super::is_user_input() {
+                                dom.parent(sibling)
+                                    .ok()
+                                    .flatten()
+                                    .zip(dom.index_in_parent(sibling).ok())
+                                    .unwrap_or(p)
+                            } else {
+                                p
+                            };
+                            return Some((start_at, dest));
+                        }
                     }
                 }
             }

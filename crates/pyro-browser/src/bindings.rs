@@ -229,6 +229,17 @@ impl PageHooks for Hooks {
         crate::update_same_origin_frame_documents_of(&host, top.as_ref(), self.page, owners);
     }
 
+    fn fetch_css_module(&self, url: &str) {
+        let page = self.page;
+        let loader = self.loader.clone();
+        let url = url.to_owned();
+        self.sched.post(TaskSource::Networking, move |b| {
+            if b.doc(page).is_some_and(|d| d.main_frame.loader_id == loader) {
+                b.fetch_css_module_for_shadow(page, url);
+            }
+        });
+    }
+
     fn refresh_transition_frame_documents(&self) -> Vec<pyro_dom::geometry::TransitionFrame> {
         let Some(host) = self.frames.upgrade() else { return Vec::new() };
         if !host.matches(self.page, &self.loader) {
@@ -255,12 +266,46 @@ impl PageHooks for Hooks {
         self.frames.upgrade().is_some_and(|host| host.is_focused(self.page, &self.loader))
     }
 
+    fn ancestor_origins(&self) -> Vec<String> {
+        self.frames
+            .upgrade()
+            .filter(|host| host.matches(self.page, &self.loader))
+            .and_then(|host| host.nav(self.page))
+            .map(|nav| nav.ancestor_origins())
+            .unwrap_or_default()
+    }
+
     fn window_has_focus(&self) -> bool {
         self.frames.upgrade().is_some_and(|host| host.document_has_focus(self.page, &self.loader))
     }
 
     fn request_focus(&self, target: pyro_webapi::FocusTarget, token: &pyro_webapi::FocusTransition) -> bool {
         self.frames.upgrade().is_some_and(|host| host.request_focus(self.page, &self.loader, target, token))
+    }
+
+    fn focus_child_frame(&self, owner: pyro_dom::NodeId, backward: bool) -> bool {
+        let Some(host) = self.frames.upgrade().filter(|host| host.matches(self.page, &self.loader)) else {
+            return false;
+        };
+        let Some(child_key) = host.owner(owner) else { return false };
+        let Some(child_dom) = host.page_dom(child_key).filter(|p| !p.is_disposed()) else {
+            return false;
+        };
+        pyro_webapi::input::focus_next_from(&child_dom, None, backward)
+    }
+
+    fn exit_frame_focus(&self, backward: bool) -> bool {
+        let Some(host) = self.frames.upgrade().filter(|host| host.matches(self.page, &self.loader)) else {
+            return false;
+        };
+        let Some((Some(parent_id), Some(owner))) = host.with_frame(self.page, |f| (f.parent.clone(), f.owner)) else {
+            return false;
+        };
+        let Some(parent_key) = host.key(&parent_id) else { return false };
+        let Some(parent_dom) = host.page_dom(parent_key).filter(|p| !p.is_disposed()) else {
+            return false;
+        };
+        pyro_webapi::input::focus_next_from(&parent_dom, Some(owner), backward)
     }
 
     fn wants_link_hover(&self) -> bool {
@@ -379,6 +424,98 @@ impl PageHooks for Hooks {
                 b.maybe_fire_load(page);
             }
         });
+    }
+
+    fn claim_preload_resource(
+        &self,
+        request: pyro_webapi::PreloadClaimRequest,
+        done: Box<dyn FnOnce(Option<Result<pyro_webapi::PreloadClaimResponse, String>>)>,
+    ) -> bool {
+        let page = self.page;
+        let loader = self.loader.clone();
+        self.sched.post(TaskSource::Networking, move |b| {
+            let Some(frame) = b
+                .doc(page)
+                .filter(|p| p.main_frame.loader_id == loader)
+                .map(|p| p.main_frame.clone())
+            else {
+                done(None);
+                return;
+            };
+            let kind = match request.destination {
+                pyro_net::csp::RequestDest::Font => crate::ResourceKind::Font,
+                _ => crate::ResourceKind::Fetch,
+            };
+            let fetch_req = crate::FetchRequest {
+                csp: request.csp,
+                required_csp: None,
+                required_connection_allowlist: None,
+                initiator_origin: None,
+                purpose: None,
+                parser_priority: false,
+                render_blocking: false,
+                credentials: Some(request.credentials),
+                post: None,
+                url: request.url,
+                kind,
+                page: page.page,
+                referrer: request.referrer,
+                referrer_policy: Some(request.referrer_policy),
+                frame_id: Some(frame.id.0),
+                loader_id: Some(frame.loader_id.0),
+                crossorigin: request.crossorigin.clone(),
+                initiator: None,
+                module: None,
+                part: None,
+                accept_signature: None,
+                ch_width: None,
+                integrity: request.integrity,
+            };
+            let done_cell = Rc::new(std::cell::RefCell::new(Some(done)));
+            let make_completion = || -> crate::loader::FetchDone {
+                let done_cb = done_cell.clone();
+                Box::new(move |_, res| {
+                    let Some(done) = done_cb.borrow_mut().take() else { return };
+                    match res {
+                        Ok(r) => done(Some(Ok(pyro_webapi::PreloadClaimResponse {
+                            url: r.url,
+                            status: r.status,
+                            mime: r.mime,
+                            charset: r.charset,
+                            body: r.body.as_ref().clone(),
+                            cors_same_origin: r.cors_same_origin,
+                            opaque: r.opaque,
+                        }))),
+                        Err(e) => done(Some(Err(e))),
+                    }
+                })
+            };
+            let retry_anonymous = kind == crate::ResourceKind::Fetch
+                && fetch_req.crossorigin.is_none()
+                && request.credentials == pyro_net::Credentials::SameOrigin;
+            match b.claim_preload(page, &fetch_req, make_completion()) {
+                Ok(Some(cancel)) => cancel.disarm(),
+                Ok(None) => {}
+                Err(_) if retry_anonymous => {
+                    let anon_req = crate::FetchRequest { crossorigin: Some("anonymous".to_owned()), ..fetch_req };
+                    match b.claim_preload(page, &anon_req, make_completion()) {
+                        Ok(Some(cancel)) => cancel.disarm(),
+                        Ok(None) => {}
+                        Err(_) => {
+                            if let Some(done) = done_cell.borrow_mut().take() {
+                                done(None);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    if let Some(done) = done_cell.borrow_mut().take() {
+                        done(None);
+                    }
+                }
+            }
+        });
+        true
     }
 
     fn navigate(&self, request: NavigationRequest) {
@@ -807,6 +944,19 @@ impl PageHooks for Hooks {
         };
         (parse("marginwidth"), parse("marginheight"))
     }
+    fn frame_scrolling_disabled(&self) -> bool {
+        let Some(host) = self.frames.upgrade() else { return false };
+        let Some((parent_id, owner)) = host.frame(self.page).and_then(|f| Some((f.parent.clone()?, f.owner?))) else {
+            return false;
+        };
+        let Some(parent_key) = host.key(&parent_id) else { return false };
+        let Some(parent_page) = host.page_dom(parent_key) else { return false };
+        let Ok(dom) = parent_page.dom.try_borrow() else { return false };
+        dom.get_attribute(owner, "scrolling").ok().flatten().is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("noscroll")
+        })
+    }
     fn autofocus_same_origin_ancestors(&self) -> bool {
         let Some(host) = self.frames.upgrade() else { return true };
         let Some(my_origin) = host.frame(self.page).map(|f| f.origin.clone()) else {
@@ -937,7 +1087,7 @@ impl PageHooks for Hooks {
             .flatten()
             .is_some_and(|owner| host.dom.borrow().get_attribute(owner, "name").ok().flatten() == Some(name));
         if has_name_attr || host.same_origin_domain(self.page, child) {
-            host.window_value(scope, self.page, child).ok().map(Some)
+            host.window_value_for_incumbent(scope, self.page, child).ok().map(Some)
         } else {
             Some(None)
         }
@@ -1609,6 +1759,14 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 return;
             }
         }
+        let source = if let Some(init) = initiator.as_ref() {
+            let Some(init_realm) = init.page.main_world_realm() else { return };
+            let Ok(init_scope) = init_realm.scope() else { return };
+            let Some(s) = pyro_webapi::trusted_types::javascript_url_script(&init_scope, &init.page, &source) else { return };
+            s
+        } else {
+            source
+        };
         let started = target_dom.as_ref().map(|d| d.navigation_started());
         let result = realm
             .as_ref()
@@ -1748,8 +1906,13 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 .doc(page)
                 .and_then(|p| p.main_frame.page_dom.clone())
                 .and_then(|dom| {
-                    let list = pyro_webapi::csp::policy_list(&dom)?;
                     let url = url::Url::parse(&request.url).ok()?;
+                    if let Some(allow_guard) = pyro_webapi::csp::allowlist_guard(&dom, &url) {
+                        if allow_guard.blocks_request() {
+                            return Some((target, dom, allow_guard));
+                        }
+                    }
+                    let list = pyro_webapi::csp::policy_list(&dom)?;
                     let guard = pyro_net::csp::RequestCsp::new(
                         list,
                         pyro_net::csp::CspRequest::new(url, pyro_net::csp::RequestDest::FormAction),
@@ -1895,6 +2058,10 @@ fn permissions_policy_in(
     } else {
         Some(crate::loader::origin_of(url)).filter(|o| o != "null")
     };
+    let sandbox_src_matches = container
+        .sandbox_src_url
+        .as_deref()
+        .is_none_or(|src| src == url.split('#').next().unwrap_or(url));
     let container_arg = Container {
         allowfullscreen: container.allowfullscreen,
         allowpaymentrequest: container.allowpaymentrequest,
@@ -1902,7 +2069,7 @@ fn permissions_policy_in(
         parent_origin: parent_origin.as_deref(),
         declared_origin: container.declared_origin.as_deref(),
         sandboxed: container.sandboxed,
-        sandbox_src_origin: container.sandbox_src_origin.as_deref(),
+        sandbox_src_origin: container.sandbox_src_origin.as_deref().filter(|_| sandbox_src_matches),
         child_precursor: child_precursor.as_deref(),
         opaque_src: container.opaque_src,
     };
@@ -2044,7 +2211,8 @@ pub(crate) fn create(
     bindings.set_cookie_context(top_level_site, if same_site { pyro_net::cookies::SiteContext::SameSite } else { pyro_net::cookies::SiteContext::CrossSite });
     // The origin's identity, which an opaque origin needs (`PageDom::origin_key`).
     bindings.set_opaque_origin_token(frame.opaque_origin);
-    bindings.set_window_agent_cluster(host.cluster_group.get(), crate::frames::frame_origin_key(&frame));
+    bindings.set_origin_keyed(host.origin_keyed(&frame.origin));
+    bindings.set_window_agent_cluster(host.cluster_group.get(), crate::frames::agent_cluster_key(&host, &frame, 0));
     // Fetch deferred-fetch quota: a frame of its parent's origin shares the parent's control
     // document's; any other (a sandboxed one without allow-same-origin included) has its own
     // minimal one.
@@ -2100,12 +2268,17 @@ pub(crate) fn create(
     bindings.set_popups_sandboxed(frame.sandbox.popups_blocked);
     bindings.set_navigation_sandboxed(frame.sandbox.navigation_blocked);
     bindings.set_document_domain_sandboxed(frame.sandbox.document_domain_blocked);
-    // HTML: `about:blank` / `about:srcdoc` inherits its initiator/parent's origin including
-    // its `document.domain` (when not sandboxed with an opaque origin).
+    // HTML: `about:blank` / `about:srcdoc` aliases its parent's origin including
+    // live `document.domain` mutations (when not sandboxed with an opaque origin).
     if page.child.is_some() && !frame.sandbox.opaque && (url == "about:blank" || url == "about:srcdoc") {
         let parent_key = host.parent_key(page);
-        if let Some(domain) = host.page_dom(parent_key).and_then(|p| p.document_domain()) {
-            bindings.set_document_domain(domain);
+        let same_origin = host
+            .with_frame(parent_key, |pf| pf.origin == frame.origin && pf.origin != "null")
+            .unwrap_or(false);
+        if same_origin {
+            if let Some(parent_dom) = host.page_dom(parent_key) {
+                bindings.share_document_domain(&parent_dom);
+            }
         }
     }
     bindings.set_forms_sandboxed(frame.sandbox.forms_blocked);
@@ -2174,6 +2347,9 @@ fn frame_viewport_source(
             }
         }
         let mut viewport = layout.viewport().clone();
+        if let Some(scheme) = layout.frame_color_scheme(&dom, owner) {
+            viewport.color_scheme = scheme;
+        }
         viewport.screen_width.get_or_insert(viewport.width);
         viewport.screen_height.get_or_insert(viewport.height);
         viewport.width = width.round() as u32;

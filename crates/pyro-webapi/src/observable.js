@@ -222,15 +222,17 @@
     if (typeof f !== 'function') throw new TypeError(`${String(key)} is not a function`);
     return f;
   }
-  function getIteratorFromMethod(object, method) {
+  function getIteratorFromMethod(object, method, deferredNext = false) {
     const iterator = apply(method, object, []);
     if (!isObject(iterator)) throw new TypeError('The iterator is not an Object');
-    return { iterator, next: iterator.next, done: false };
+    return deferredNext
+      ? { iterator, next: undefined, getNext: true, done: false }
+      : { iterator, next: iterator.next, done: false };
   }
   function getIterator(object, async) {
     if (async) {
       const method = getMethod(object, Symbol.asyncIterator);
-      if (method !== undefined) return getIteratorFromMethod(object, method);
+      if (method !== undefined) return getIteratorFromMethod(object, method, true);
       const syncMethod = getMethod(object, Symbol.iterator);
       if (syncMethod === undefined) throw new TypeError('The object is not async iterable');
       return asyncFromSyncIterator(getIteratorFromMethod(object, syncMethod));
@@ -240,6 +242,10 @@
     return getIteratorFromMethod(object, method);
   }
   function iteratorNext(record) {
+    if (record.getNext) {
+      record.getNext = false;
+      record.next = record.iterator.next;
+    }
     let result;
     try { result = apply(record.next, record.iterator, []); } catch (e) { record.done = true; throw e; }
     if (!isObject(result)) { record.done = true; throw new TypeError('The iterator result is not an Object'); }

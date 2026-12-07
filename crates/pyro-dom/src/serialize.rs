@@ -106,7 +106,7 @@ impl XmlNamespaces {
         self.bindings.iter().rev().find(|(p, _)| p == prefix).map(|(_, uri)| uri.as_str())
     }
 
-    fn preferred(&self, uri: &str, prefix: &str) -> Option<String> {
+    fn preferred(&self, uri: &str, prefix: &str, allow_rebound: bool) -> Option<String> {
         if uri.is_empty() {
             return None;
         }
@@ -116,18 +116,14 @@ impl XmlNamespaces {
         self.bindings
             .iter()
             .rev()
-            .find(|(p, ns)| ns == uri && !p.is_empty() && self.bound(p) == Some(uri))
+            .find(|(p, ns)| ns == uri && !p.is_empty() && (allow_rebound || self.bound(p) == Some(uri)))
             .map(|(p, _)| p.clone())
     }
 
     fn generate(&mut self) -> String {
-        loop {
-            let prefix = format!("ns{}", self.next_prefix);
-            self.next_prefix += 1;
-            if self.bound(&prefix).is_none() {
-                return prefix;
-            }
-        }
+        let prefix = format!("ns{}", self.next_prefix);
+        self.next_prefix += 1;
+        prefix
     }
 
     fn bind(&mut self, prefix: &str, uri: &str) {
@@ -148,26 +144,30 @@ impl XmlNamespaces {
 
     fn start_tag(&mut self, out: &mut String, element: &ElementData) -> String {
         let uri = &*element.name.ns;
-        let inherits_namespace = self.bound("").unwrap_or("") == uri;
+        let inherited_default = self.bound("").map(str::to_owned);
+        let inherits_namespace = inherited_default.as_deref().unwrap_or("") == uri;
         let scope_start = self.bindings.len();
         let mut local_default = None;
         for attr in &element.attrs {
-            if attr.name.ns != ns!(xmlns) || &*attr.value == &*ns!(xml) {
+            let is_xmlns = attr.name.ns == ns!(xmlns) || (attr.name.ns == ns!() && attr.name.local == local_name!("xmlns"));
+            if !is_xmlns || &*attr.value == &*ns!(xml) {
                 continue;
             }
             if unprefixed(&attr.name) {
                 local_default = Some(attr.value.as_ref());
-            } else {
+            } else if attr.name.ns == ns!(xmlns) {
                 self.bind(&attr.name.local, &attr.value);
             }
         }
 
         let original = element.name.prefix.as_ref().map_or("", |p| &**p);
         let mut declare_prefix = false;
-        let prefix = if inherits_namespace || (original.is_empty() && local_default == Some(uri)) {
+        let prefix = if inherits_namespace {
             String::new()
-        } else if let Some(prefix) = self.preferred(uri, original) {
+        } else if let Some(prefix) = self.preferred(uri, original, false) {
             prefix
+        } else if original.is_empty() && local_default == Some(uri) {
+            String::new()
         } else if original.is_empty() {
             String::new()
         } else {
@@ -184,8 +184,10 @@ impl XmlNamespaces {
         out.push('<');
         out.push_str(&tag);
         // An unprefixed element determines its own default namespace. Emit a
-        // correction only when the inherited default does not already match.
-        let skip_default = prefix.is_empty() && local_default.is_some_and(|local| local != uri);
+        // correction only when the inherited default does not already match,
+        // and drop redundant or inconsistent explicit `xmlns="..."` attributes.
+        let skip_default = prefix.is_empty()
+            && (inherited_default.as_deref() == Some(uri) || local_default.is_some_and(|local| local != uri));
         if prefix.is_empty() && !inherits_namespace && local_default != Some(uri) {
             self.declare(out, "", uri);
         } else if let Some(local) = local_default.filter(|_| !skip_default) {
@@ -198,6 +200,9 @@ impl XmlNamespaces {
         for attr in &element.attrs {
             let name = &attr.name;
             let prefix = if name.ns == ns!() {
+                if unprefixed(name) && name.local == local_name!("xmlns") && skip_default {
+                    continue;
+                }
                 String::new()
             } else if name.ns == ns!(xmlns) {
                 if &*attr.value == &*ns!(xml) || (unprefixed(name) && skip_default) {
@@ -206,10 +211,10 @@ impl XmlNamespaces {
                 name.prefix.as_ref().map_or_else(String::new, ToString::to_string)
             } else {
                 let original = name.prefix.as_ref().map_or("", |p| &**p);
-                if let Some(prefix) = self.preferred(&name.ns, original) {
+                if let Some(prefix) = self.preferred(&name.ns, original, original.is_empty()) {
                     prefix
                 } else {
-                    let prefix = if !original.is_empty() && self.bound(original).is_none() {
+                    let prefix = if !original.is_empty() && self.bound(original).is_none() && name.ns == ns!(xlink) {
                         original.to_owned()
                     } else {
                         self.generate()
@@ -454,6 +459,11 @@ impl Dom {
                     if let Some(target) = f.reference_target.as_deref() {
                         out.push_str(" shadowrootreferencetarget=\"");
                         escape(out, target, true);
+                        out.push('"');
+                    }
+                    if let Some(sheets) = f.ids.as_deref().and_then(|s| s.adopted_stylesheets.as_deref()) {
+                        out.push_str(" shadowrootadoptedstylesheets=\"");
+                        escape(out, sheets, true);
                         out.push('"');
                     }
                     use crate::RegistryAssociation::{Default, Null};

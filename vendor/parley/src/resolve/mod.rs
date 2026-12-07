@@ -256,6 +256,7 @@ impl ResolveContext {
             annotation_space: raw_style.annotation_space.scale(scale),
             text_box_trim: raw_style.text_box_trim,
             separate_snap: raw_style.separate_snap,
+            is_contents: raw_style.is_contents,
         }
     }
 
@@ -590,6 +591,8 @@ pub(crate) struct ResolvedStyle<B: Brush> {
     pub(crate) text_box_trim: TextBoxTrim,
     /// pyro: whether aligned line snapping keeps this span separate (`TextStyle::separate_snap`).
     pub(crate) separate_snap: bool,
+    /// pyro: whether this style belongs to a `display: contents` element (`TextStyle::is_contents`).
+    pub(crate) is_contents: bool,
 }
 
 impl<B: Brush> ResolvedStyle<B> {

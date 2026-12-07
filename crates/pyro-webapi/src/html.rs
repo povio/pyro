@@ -727,6 +727,7 @@ pub enum ElClass {
     IFrame,
     Template,
     Slot,
+    SelectedContent,
     Canvas,
     Video,
     Audio,
@@ -772,6 +773,8 @@ pub enum ElClass {
     SvgSwitch,
     SvgDesc,
     SvgMetadata,
+    SvgTitle,
+    SvgMPath,
     SvgImage,
     SvgForeignObject,
     SvgUse,
@@ -829,6 +832,7 @@ pub enum ElClass {
     SvgAnimateMotion,
     SvgAnimateTransform,
     MathMl,
+    MathMlA,
     Other,
 }
 
@@ -856,6 +860,8 @@ pub fn class_for(dom: &Dom, id: NodeId) -> ElClass {
             "switch" => ElClass::SvgSwitch,
             "desc" => ElClass::SvgDesc,
             "metadata" => ElClass::SvgMetadata,
+            "title" => ElClass::SvgTitle,
+            "mpath" => ElClass::SvgMPath,
             "image" => ElClass::SvgImage,
             "foreignObject" => ElClass::SvgForeignObject,
             "use" => ElClass::SvgUse,
@@ -902,7 +908,7 @@ pub fn class_for(dom: &Dom, id: NodeId) -> ElClass {
         };
     }
     if e.namespace() == &markup5ever::ns!(mathml) {
-        return ElClass::MathMl;
+        return if &*e.name.local == "a" { ElClass::MathMlA } else { ElClass::MathMl };
     }
     if !e.is_html() {
         return ElClass::Other;
@@ -957,6 +963,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "iframe" => IFrame,
         "template" => Template,
         "slot" => Slot,
+        "selectedcontent" => SelectedContent,
         "canvas" => Canvas,
         "video" => Video,
         "audio" => Audio,
@@ -998,10 +1005,10 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "applet" | "bgsound" | "blink" | "isindex" | "keygen" | "multicol" | "nextid" | "spacer" => Unknown,
         "abbr" | "address" | "article" | "aside" | "b" | "bdi" | "bdo" | "cite" | "code" | "dd" | "dfn" | "dt"
         | "em" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "i" | "kbd" | "main" | "mark" | "nav"
-        | "noscript" | "rp" | "rt" | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strong" | "sub"
+        | "noscript" | "rb" | "rp" | "rt" | "rtc" | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strong" | "sub"
         | "summary" | "sup" | "u" | "var" | "wbr" | "center" | "nobr" | "noembed" | "noframes" | "plaintext"
         | "big" | "strike" | "tt" | "acronym" | "basefont" => Generic,
-        l if l.contains('-') => Generic,
+        l if pyro_dom::dom::is_valid_custom_element_name(l) => Generic,
         _ => Unknown,
     }
 }
@@ -1045,6 +1052,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         IFrame => s.wrap::<HtmlIFrameElement>(d, k),
         Template => s.wrap::<HtmlTemplateElement>(d, k),
         Slot => s.wrap::<HtmlSlotElement>(d, k),
+        SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
         Canvas => s.wrap::<HtmlCanvasElement>(d, k),
         Video => s.wrap::<HtmlVideoElement>(d, k),
         Audio => s.wrap::<HtmlAudioElement>(d, k),
@@ -1090,6 +1098,8 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         SvgSwitch => s.wrap::<SvgSwitchElement>(d, k),
         SvgDesc => s.wrap::<SvgDescElement>(d, k),
         SvgMetadata => s.wrap::<SvgMetadataElement>(d, k),
+        SvgTitle => s.wrap::<SvgTitleElement>(d, k),
+        SvgMPath => s.wrap::<SvgMPathElement>(d, k),
         SvgImage => s.wrap::<SvgImageElement>(d, k),
         SvgForeignObject => s.wrap::<SvgForeignObjectElement>(d, k),
         SvgUse => s.wrap::<SvgUseElement>(d, k),
@@ -1147,6 +1157,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         SvgAnimateMotion => s.wrap::<crate::svg_animation_element::SvgAnimateMotionElement>(d, k),
         SvgAnimateTransform => s.wrap::<crate::svg_animation_element::SvgAnimateTransformElement>(d, k),
         MathMl => s.wrap::<MathMlElement>(d, k),
+        MathMlA => s.wrap::<MathMlAnchorElement>(d, k),
         Other => s.wrap::<Element>(d, k),
     }
 }
@@ -1268,6 +1279,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         IFrame => HtmlIFrameElement::NAME,
         Template => HtmlTemplateElement::NAME,
         Slot => HtmlSlotElement::NAME,
+        SelectedContent => HtmlSelectedContentElement::NAME,
         Canvas => HtmlCanvasElement::NAME,
         Video => HtmlVideoElement::NAME,
         Audio => HtmlAudioElement::NAME,
@@ -1313,6 +1325,8 @@ pub fn interface_name(class: ElClass) -> &'static str {
         SvgSwitch => SvgSwitchElement::NAME,
         SvgDesc => SvgDescElement::NAME,
         SvgMetadata => SvgMetadataElement::NAME,
+        SvgTitle => SvgTitleElement::NAME,
+        SvgMPath => SvgMPathElement::NAME,
         SvgImage => SvgImageElement::NAME,
         SvgForeignObject => SvgForeignObjectElement::NAME,
         SvgUse => SvgUseElement::NAME,
@@ -1370,6 +1384,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         SvgAnimateMotion => crate::svg_animation_element::SvgAnimateMotionElement::NAME,
         SvgAnimateTransform => crate::svg_animation_element::SvgAnimateTransformElement::NAME,
         MathMl => MathMlElement::NAME,
+        MathMlA => MathMlAnchorElement::NAME,
         Other => Element::NAME,
     }
 }
@@ -1432,6 +1447,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         IFrame => crate::node::wrap_new_node::<HtmlIFrameElement>(s, page, el, new_target),
         Template => crate::node::wrap_new_node::<HtmlTemplateElement>(s, page, el, new_target),
         Slot => crate::node::wrap_new_node::<HtmlSlotElement>(s, page, el, new_target),
+        SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
         Canvas => crate::node::wrap_new_node::<HtmlCanvasElement>(s, page, el, new_target),
         Video => crate::node::wrap_new_node::<HtmlVideoElement>(s, page, el, new_target),
         Audio => crate::node::wrap_new_node::<HtmlAudioElement>(s, page, el, new_target),
@@ -1477,6 +1493,8 @@ pub(crate) fn wrap_new_html_element<'s>(
         SvgSwitch => crate::node::wrap_new_node::<SvgSwitchElement>(s, page, el, new_target),
         SvgDesc => crate::node::wrap_new_node::<SvgDescElement>(s, page, el, new_target),
         SvgMetadata => crate::node::wrap_new_node::<SvgMetadataElement>(s, page, el, new_target),
+        SvgTitle => crate::node::wrap_new_node::<SvgTitleElement>(s, page, el, new_target),
+        SvgMPath => crate::node::wrap_new_node::<SvgMPathElement>(s, page, el, new_target),
         SvgImage => crate::node::wrap_new_node::<SvgImageElement>(s, page, el, new_target),
         SvgForeignObject => crate::node::wrap_new_node::<SvgForeignObjectElement>(s, page, el, new_target),
         SvgUse => crate::node::wrap_new_node::<SvgUseElement>(s, page, el, new_target),
@@ -1534,6 +1552,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         SvgAnimateMotion => crate::node::wrap_new_node::<crate::svg_animation_element::SvgAnimateMotionElement>(s, page, el, new_target),
         SvgAnimateTransform => crate::node::wrap_new_node::<crate::svg_animation_element::SvgAnimateTransformElement>(s, page, el, new_target),
         MathMl => crate::node::wrap_new_node::<MathMlElement>(s, page, el, new_target),
+        MathMlA => crate::node::wrap_new_node::<MathMlAnchorElement>(s, page, el, new_target),
         Other => crate::node::wrap_new_node::<Element>(s, page, el, new_target),
     }
 }
@@ -1706,6 +1725,34 @@ fn reflect_aria_elements(def: &mut ClassDef<Element>) {
     aria_elements!("ariaFlowToElements", "aria-flowto");
     aria_elements!("ariaLabelledByElements", "aria-labelledby");
     aria_elements!("ariaOwnsElements", "aria-owns");
+    def.method("ariaNotify", 1, |s, _, a| aria_notify(s, a, "Element"));
+}
+
+/// Shared `ARIANotifyMixin.ariaNotify(announcement, options)` validation for `Document` and `Element`.
+pub(crate) fn aria_notify<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>, where_name: &str) -> JsResult<Value<'s>> {
+    a.require(1, &format!("{where_name}.ariaNotify"))?;
+    let _announcement = dom_string(a.get(0))?;
+    if let Some(opts) = a.opt(1) {
+        if !opts.is_undefined() && !opts.is_null() {
+            let obj = opts.as_object().ok_or_else(|| {
+                JsError::Type(
+                    format!("Failed to execute 'ariaNotify' on '{where_name}': The provided value is not of type 'AriaNotificationOptions'.")
+                        .into(),
+                )
+            })?;
+            let p = obj.get_atom("priority")?;
+            if !p.is_undefined() {
+                let s_val = dom_string(p)?;
+                if s_val != "normal" && s_val != "high" {
+                    return Err(JsError::Type(
+                        format!("Failed to execute 'ariaNotify' on '{where_name}': The provided value '{s_val}' is not a valid enum value of type AriaNotifyPriority.")
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(s.undefined())
 }
 
 /// `FrozenArray<Element>?` getter: null without the attribute (or explicit IDL elements);
@@ -1744,22 +1791,62 @@ fn aria_elements_frozen<'s>(
 }
 
 /// `ElementInternals` element-reference reflection (`ariaActionsElements`, etc.):
-/// stores explicit elements without mutating content attributes.
+/// stores explicit elements without mutating content attributes, validating against
+/// `el`'s shadow-including root.
+fn internals_aria_reference_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
+    matches!(
+        (dom.root_node(el, true), dom.root_node(target, true)),
+        (Ok(er), Ok(tr)) if er == tr
+    )
+}
+
+fn internals_aria_valid_elements(page: &PageDom, el: NodeId, key: &'static str) -> Option<Vec<NodeId>> {
+    let explicit = page.aria_refs.borrow().get(&(el, key)).and_then(|r| r.explicit.clone())?;
+    let dom = page.dom.borrow();
+    Some(
+        explicit
+            .into_iter()
+            .filter(|&t| dom.element(t).is_ok() && internals_aria_reference_valid(&dom, el, t))
+            .collect(),
+    )
+}
+
+fn set_internals_aria_explicit(page: &PageDom, el: NodeId, key: &'static str, elements: Option<Vec<NodeId>>) {
+    let mirrored = elements.clone();
+    page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = elements;
+    page.dom.borrow_mut().set_aria_explicit_refs(el, key, mirrored);
+}
+
+pub(crate) fn internals_aria_element_get<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+) -> JsResult<Value<'s>> {
+    let found = internals_aria_valid_elements(page, el, key).and_then(|v| v.into_iter().next());
+    node_value(s, page, found)
+}
+
+pub(crate) fn internals_aria_element_set(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+    v: Value<'_>,
+) -> JsResult<()> {
+    let elements = if v.is_null() || v.is_undefined() { None } else { Some(vec![aria_element_arg(s, v, page)?]) };
+    set_internals_aria_explicit(page, el, key, elements);
+    Ok(())
+}
+
 pub(crate) fn internals_aria_elements_get<'s>(
     s: &Scope<'s>,
     page: &Rc<PageDom>,
     el: NodeId,
     key: &'static str,
 ) -> JsResult<Value<'s>> {
-    let Some(explicit) = page.aria_refs.borrow().get(&(el, key)).and_then(|r| r.explicit.clone()) else {
+    let Some(elements) = internals_aria_valid_elements(page, el, key) else {
         return Ok(s.null());
-    };
-    let elements = {
-        let dom = page.dom.borrow();
-        explicit
-            .into_iter()
-            .filter(|&t| dom.element(t).is_ok() && aria_reference_valid(&dom, el, t))
-            .collect()
     };
     aria_elements_frozen(s, page, el, key, elements)
 }
@@ -1772,33 +1859,24 @@ pub(crate) fn internals_aria_elements_set(
     v: Value<'_>,
 ) -> JsResult<()> {
     if v.is_null() || v.is_undefined() {
-        page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = None;
+        set_internals_aria_explicit(page, el, key, None);
         return Ok(());
     }
-    let list = v
-        .as_object()
-        .ok_or_else(|| JsError::Type("Failed to set the property: the value is not a sequence.".into()))?;
-    let len = to_u32(list.get_atom("length")?)?;
-    let mut elements = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        elements.push(aria_element_arg(s, list.get_index(i)?, page)?);
-    }
-    page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = Some(elements);
+    let elements = parse_aria_elements_list(s, page, v)?;
+    set_internals_aria_explicit(page, el, key, Some(elements));
     Ok(())
+}
+
+fn parse_aria_elements_list(s: &Scope<'_>, page: &Rc<PageDom>, v: Value<'_>) -> JsResult<Vec<NodeId>> {
+    let page = page.clone();
+    s.convert_sequence(v, "Failed to set ARIA element array", move |s, item| aria_element_arg(s, item, &page))
 }
 
 fn aria_elements_set(s: &Scope<'_>, page: &Rc<PageDom>, el: NodeId, attr: &'static str, v: Value<'_>) -> JsResult<()> {
     if v.is_null() || v.is_undefined() {
         return set_aria_explicit(page, el, attr, None);
     }
-    let list = v
-        .as_object()
-        .ok_or_else(|| JsError::Type("Failed to set the property: the value is not a sequence.".into()))?;
-    let len = to_u32(list.get_atom("length")?)?;
-    let mut elements = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        elements.push(aria_element_arg(s, list.get_index(i)?, page)?);
-    }
+    let elements = parse_aria_elements_list(s, page, v)?;
     set_aria_explicit(page, el, attr, Some(elements))
 }
 
@@ -1824,6 +1902,9 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     }
     macro_rules! aria_enum {
         ($prop:literal, $attr:literal, $keywords:expr, $invalid:expr) => {
+            aria_enum!($prop, $attr, $keywords, None::<&str>, $invalid);
+        };
+        ($prop:literal, $attr:literal, $keywords:expr, $empty:expr, $invalid:expr) => {
             def.accessor(
                 $prop,
                 |s, n| {
@@ -1831,6 +1912,11 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
                     let Some(raw) = dom.get_attribute(n.id, $attr).js()? else {
                         return Ok(s.null());
                     };
+                    if raw.is_empty() {
+                        if let Some(v) = $empty {
+                            return Ok(s.string(v));
+                        }
+                    }
                     for &kw in $keywords {
                         if raw.eq_ignore_ascii_case(kw) {
                             return Ok(s.string(kw));
@@ -1855,36 +1941,42 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     }
     aria!("role", "role");
     aria_enum!("ariaAtomic", "aria-atomic", &["true", "false"], Some("false"));
-    aria!("ariaAutoComplete", "aria-autocomplete");
+    aria_enum!("ariaAutoComplete", "aria-autocomplete", &["inline", "list", "both", "none"], Some("none"));
     aria!("ariaBrailleLabel", "aria-braillelabel");
     aria!("ariaBrailleRoleDescription", "aria-brailleroledescription");
-    aria!("ariaBusy", "aria-busy");
+    aria_enum!("ariaBusy", "aria-busy", &["true", "false"], Some("false"));
     aria_enum!("ariaChecked", "aria-checked", &["true", "false", "mixed"], None::<&str>);
     aria!("ariaColCount", "aria-colcount");
     aria!("ariaColIndex", "aria-colindex");
     aria!("ariaColIndexText", "aria-colindextext");
     aria!("ariaColSpan", "aria-colspan");
-    aria!("ariaCurrent", "aria-current");
+    aria_enum!(
+        "ariaCurrent",
+        "aria-current",
+        &["page", "step", "location", "date", "time", "true", "false"],
+        Some("false"),
+        Some("true")
+    );
     aria!("ariaDescription", "aria-description");
-    aria!("ariaDisabled", "aria-disabled");
+    aria_enum!("ariaDisabled", "aria-disabled", &["true", "false"], Some("false"));
     aria_enum!("ariaExpanded", "aria-expanded", &["true", "false"], None::<&str>);
     aria_enum!("ariaHasPopup", "aria-haspopup", &["true", "false", "menu", "dialog", "listbox", "tree", "grid"], Some("false"));
-    aria!("ariaHidden", "aria-hidden");
-    aria!("ariaInvalid", "aria-invalid");
+    aria_enum!("ariaHidden", "aria-hidden", &["true", "false"], Some("false"));
+    aria_enum!("ariaInvalid", "aria-invalid", &["true", "false", "spelling", "grammar"], Some("false"), Some("true"));
     aria!("ariaKeyShortcuts", "aria-keyshortcuts");
     aria!("ariaLabel", "aria-label");
     aria!("ariaLevel", "aria-level");
-    aria!("ariaLive", "aria-live");
-    aria!("ariaModal", "aria-modal");
-    aria!("ariaMultiLine", "aria-multiline");
-    aria!("ariaMultiSelectable", "aria-multiselectable");
+    aria_enum!("ariaLive", "aria-live", &["polite", "assertive", "off"], Some("off"));
+    aria_enum!("ariaModal", "aria-modal", &["true", "false"], Some("false"));
+    aria_enum!("ariaMultiLine", "aria-multiline", &["true", "false"], Some("false"));
+    aria_enum!("ariaMultiSelectable", "aria-multiselectable", &["true", "false"], Some("false"));
     aria_enum!("ariaOrientation", "aria-orientation", &["horizontal", "vertical"], None::<&str>);
     aria!("ariaPlaceholder", "aria-placeholder");
     aria!("ariaPosInSet", "aria-posinset");
     aria_enum!("ariaPressed", "aria-pressed", &["true", "false", "mixed"], None::<&str>);
-    aria!("ariaReadOnly", "aria-readonly");
+    aria_enum!("ariaReadOnly", "aria-readonly", &["true", "false"], Some("false"));
     aria!("ariaRelevant", "aria-relevant");
-    aria!("ariaRequired", "aria-required");
+    aria_enum!("ariaRequired", "aria-required", &["true", "false"], Some("false"));
     aria!("ariaRoleDescription", "aria-roledescription");
     aria!("ariaRowCount", "aria-rowcount");
     aria!("ariaRowIndex", "aria-rowindex");
@@ -1892,7 +1984,7 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     aria!("ariaRowSpan", "aria-rowspan");
     aria_enum!("ariaSelected", "aria-selected", &["true", "false"], None::<&str>);
     aria!("ariaSetSize", "aria-setsize");
-    aria!("ariaSort", "aria-sort");
+    aria_enum!("ariaSort", "aria-sort", &["ascending", "descending", "other", "none"], Some("none"));
     aria!("ariaValueMax", "aria-valuemax");
     aria!("ariaValueMin", "aria-valuemin");
     aria!("ariaValueNow", "aria-valuenow");
@@ -1913,6 +2005,20 @@ impl JsClass for HtmlElement {
         reflect_str!(def, "lang", "lang");
         reflect_enum!(def, "dir", "dir", DIR);
         reflect_str!(def, "accessKey", "accesskey");
+        def.getter("accessKeyLabel", |s, n| {
+            let label = n.page().dom.borrow().get_attribute(n.id, "accesskey").js()?.and_then(|raw| {
+                let mut tokens = raw.split_ascii_whitespace();
+                let key = tokens.next()?;
+                (tokens.next().is_none() && key.chars().count() == 1).then(|| {
+                    if cfg!(target_os = "macos") {
+                        format!("Control+Option+{key}")
+                    } else {
+                        format!("Alt+{key}")
+                    }
+                })
+            });
+            Ok(s.string(label.as_deref().unwrap_or("")))
+        });
         reflect_enum!(def, "inputMode", "inputmode", INPUT_MODE);
         reflect_enum!(def, "enterKeyHint", "enterkeyhint", ENTER_KEY_HINT);
         reflect_enum!(def, "virtualKeyboardPolicy", "virtualkeyboardpolicy", VIRTUAL_KEYBOARD_POLICY);
@@ -2241,10 +2347,8 @@ simple_class!(HtmlLinkElement, "HTMLLinkElement", HtmlElement, |def| {
     reflect_tokens!(def, "blocking", "blocking");
     def.getter("sheet", crate::css::element_sheet);
 });
-simple_class!(HtmlStyleElement, "HTMLStyleElement", HtmlElement, |def| {
-    reflect_str!(def, "media", "media");
-    reflect_str!(def, "type", "type");
-    // Not a reflected attribute: its sheet's disabled flag (HTML § 4.2.6; a `<link>`'s is).
+/// Shared `<style>` `disabled` accessor: backed by the element's CSS stylesheet flag (LinkStyle).
+fn style_sheet_disabled<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.accessor(
         "disabled",
         // pyro: the same flag as its sheet object's `disabled` (one flag per sheet object).
@@ -2254,6 +2358,12 @@ simple_class!(HtmlStyleElement, "HTMLStyleElement", HtmlElement, |def| {
             Ok(())
         },
     );
+}
+simple_class!(HtmlStyleElement, "HTMLStyleElement", HtmlElement, |def| {
+    reflect_str!(def, "media", "media");
+    reflect_str!(def, "type", "type");
+    // Not a reflected attribute: its sheet's disabled flag (HTML § 4.2.6; a `<link>`'s is).
+    style_sheet_disabled(def);
     reflect_tokens!(def, "blocking", "blocking");
     def.getter("sheet", crate::css::element_sheet);
 });
@@ -2323,7 +2433,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
         },
     );
     def.static_method("supports", 1, |s, a| {
-        let t = dom_string(a.get(0))?;
+        let t = arg_string(&a, 0, "HTMLScriptElement.supports")?;
         Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap" | "webbundle") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
     });
 });
@@ -2354,22 +2464,9 @@ pub(crate) fn hyperlink_url(dom: &Dom, n: &NodeData, svg: bool) -> JsResult<Opti
     Ok(href.and_then(|h| pyro_net::Url::parse(&resolve_url(dom, n.id, h)).ok()))
 }
 
-fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
-    reflect_url!(def, "href", "href");
-    reflect_str!(def, "target", "target");
-    reflect_str!(def, "download", "download");
-    reflect_str!(def, "rel", "rel");
-    reflect_str!(def, "hreflang", "hreflang");
-    reflect_str!(def, "type", "type");
-    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
-    reflect_str!(def, "ping", "ping");
-    reflect_tokens!(def, "relList", "rel");
-    def.pure_method("toString", 0, |s, n, _a| {
-        let dom = n.page().dom.borrow();
-        Ok(s.string(&dom.get_attribute(n.id, "href").js()?.map(|h| resolve_url(&dom, n.id, h)).unwrap_or_default()))
-    });
+fn define_hyperlink_url_parts<C: JsClass<Data = NodeData>, const SVG: bool>(def: &mut ClassDef<C>) {
     def.getter("origin", |s, n| {
-        let url = hyperlink_url(&n.page().dom.borrow(), n, false)?;
+        let url = hyperlink_url(&n.page().dom.borrow(), n, SVG)?;
         Ok(s.string(&url.map(|u| quirks::origin(&u)).unwrap_or_default()))
     });
     // A null URL reads as ":" for protocol and "" otherwise, and ignores writes.
@@ -2378,15 +2475,21 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             def.accessor(
                 $prop,
                 |s, n| {
-                    let url = hyperlink_url(&n.page().dom.borrow(), n, false)?;
+                    let url = hyperlink_url(&n.page().dom.borrow(), n, SVG)?;
                     Ok(s.string(url.as_ref().map_or($null, |u| quirks::$get(u))))
                 },
                 |_s, n, v| {
                     let value = dom_string(v)?;
                     let mut dom = n.page().dom.borrow_mut();
-                    let Some(mut url) = hyperlink_url(&dom, n, false)? else { return Ok(()) };
+                    let Some(mut url) = hyperlink_url(&dom, n, SVG)? else { return Ok(()) };
                     let _ = quirks::$set(&mut url, &value);
-                    dom.set_attribute(n.id, "href", url.as_str()).js()
+                    if SVG && dom.get_attribute_ns(n.id, None, "href").js()?.is_none()
+                        && dom.get_attribute_ns(n.id, Some("http://www.w3.org/1999/xlink"), "href").js()?.is_some()
+                    {
+                        dom.set_attribute_ns(n.id, Some("http://www.w3.org/1999/xlink"), "href", url.as_str()).js()
+                    } else {
+                        dom.set_attribute_ns(n.id, None, "href", url.as_str()).js()
+                    }
                 },
             );
         };
@@ -2400,6 +2503,26 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     part!("hash", hash, set_hash, "");
     part!("username", username, set_username, "");
     part!("password", password, set_password, "");
+}
+
+fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>, stringifier: bool) {
+    reflect_url!(def, "href", "href");
+    reflect_str!(def, "target", "target");
+    reflect_str!(def, "download", "download");
+    reflect_str!(def, "rel", "rel");
+    reflect_str!(def, "hreflang", "hreflang");
+    reflect_str!(def, "type", "type");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
+    reflect_str!(def, "ping", "ping");
+    reflect_tokens!(def, "relList", "rel");
+    if stringifier {
+        def.pure_method("toString", 0, |s, n, _a| {
+            let dom = n.page().dom.borrow();
+            let href = dom.get_attribute_ns(n.id, None, "href").js()?;
+            Ok(s.string(&href.map(|h| resolve_url(&dom, n.id, h)).unwrap_or_default()))
+        });
+    }
+    define_hyperlink_url_parts::<C, false>(def);
 }
 
 fn define_interest_invoker<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
@@ -2428,7 +2551,7 @@ fn define_interest_invoker<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
 
 simple_class!(HtmlAnchorElement, "HTMLAnchorElement", HtmlElement, |def| {
     define_interest_invoker(def);
-    define_hyperlink(def);
+    define_hyperlink(def, true);
     reflect_str!(def, "coords", "coords");
     reflect_str!(def, "charset", "charset");
     reflect_str!(def, "name", "name");
@@ -2445,7 +2568,7 @@ simple_class!(HtmlAnchorElement, "HTMLAnchorElement", HtmlElement, |def| {
 });
 simple_class!(HtmlAreaElement, "HTMLAreaElement", HtmlElement, |def| {
     define_interest_invoker(def);
-    define_hyperlink(def);
+    define_hyperlink(def, true);
     reflect_str!(def, "alt", "alt");
     reflect_str!(def, "coords", "coords");
     reflect_str!(def, "shape", "shape");
@@ -2476,6 +2599,7 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
     reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_bool!(def, "isMap", "ismap");
+    reflect_bool!(def, "controls", "controls");
     def.getter("x", |s, n| Ok(s.number(f64::from(img_position(n).0))));
     def.getter("y", |s, n| Ok(s.number(f64::from(img_position(n).1))));
     // HTML: the rendered width and height when the image is being rendered, else (as browsers
@@ -2528,7 +2652,7 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
         drop(state);
         Ok(s.string(&live))
     });
-    def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
+    def.promise_method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
 });
 
 /// `currentSrc` of `<img>` elements with a relevant mutation whose microtask has not run yet.
@@ -2706,7 +2830,7 @@ fn define_validation<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.method("checkValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, false))));
     def.method("reportValidity", 0, |s, n, _a| Ok(s.boolean(crate::validity::check(n.page(), n.id, true))));
     def.method("setCustomValidity", 1, |s, n, a| {
-        crate::validity::set_custom(n.page(), n.id, dom_string(a.get(0))?);
+        crate::validity::set_custom(n.page(), n.id, arg_string(&a, 0, "setCustomValidity")?);
         Ok(s.undefined())
     });
 }
@@ -2824,12 +2948,13 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         },
     );
     def.method("setSelectionRange", 2, |s, n, a| {
-        if !has_selection(n) {
-            return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
-        }
+        a.require(2, "setSelectionRange")?;
         let arg0 = to_u32(a.get(0))?;
         let arg1 = to_u32(a.get(1))?;
         let direction = if a.get(2).is_undefined() { None } else { selection_direction(&dom_string(a.get(2))?) };
+        if !has_selection(n) {
+            return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
+        }
         let before = selection_state(n);
         {
             let mut dom = n.page().dom.borrow_mut();
@@ -2968,7 +3093,11 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_str!(def, "dirName", "dirname");
     reflect_str!(def, "formTarget", "formtarget");
     reflect_str!(def, "align", "align");
+    reflect_ulong!(def, "hspace", "hspace", 0);
+    reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_str!(def, "useMap", "usemap");
+    reflect_ulong!(def, "hspace", "hspace", 0);
+    reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_url!(def, "src", "src");
     reflect_action!(def, "formAction", "formaction");
     reflect_enum!(def, "formEnctype", "formenctype", FORM_ENCTYPE_OVERRIDE);
@@ -2977,6 +3106,13 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_bool!(def, "readOnly", "readonly");
     reflect_bool!(def, "required", "required");
     reflect_bool!(def, "multiple", "multiple");
+    reflect_bool!(def, "switch", "switch");
+    reflect_bool!(def, "webkitdirectory", "webkitdirectory");
+    def.getter("webkitEntries", |s, _n| {
+        let arr = s.array(&[])?.value();
+        let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
+        freeze.as_object().expect("Object.freeze").call(None, &[arr])
+    });
     reflect_bool!(def, "formNoValidate", "formnovalidate");
     reflect_bool!(def, "alpha", "alpha");
     reflect_enum!(def, "colorSpace", "colorspace", COLOR_SPACE);
@@ -3012,6 +3148,7 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
             let arg0 = null_to_empty(v)?;
             let page = n.page();
             page.dom.borrow_mut().set_value(n.id, &arg0).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
             // `value = ''` on a file input empties its selected files too.
             if page.dom.borrow().input_type(n.id).js()? == InputType::File {
                 page.clear_input_files(n.id);
@@ -3052,7 +3189,10 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
                         .into(),
                 ));
             }
-            n.page().dom.borrow_mut().set_value_as_number(n.id, x).js()
+            let page = n.page();
+            page.dom.borrow_mut().set_value_as_number(n.id, x).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
+            Ok(())
         },
     );
     def.accessor(
@@ -3075,7 +3215,10 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
                         .into(),
                 ));
             };
-            n.page().dom.borrow_mut().set_value_as_date(n.id, time).js()
+            let page = n.page();
+            page.dom.borrow_mut().set_value_as_date(n.id, time).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
+            Ok(())
         },
     );
     def.accessor("files", crate::file::input_files, crate::file::set_input_files);
@@ -3125,7 +3268,10 @@ simple_class!(HtmlTextAreaElement, "HTMLTextAreaElement", HtmlElement, |def| {
         |s, n| Ok(s.string(&n.page().dom.borrow().value(n.id).js()?)),
         |_s, n, v| {
             let arg0 = null_to_empty(v)?;
-            n.page().dom.borrow_mut().set_value(n.id, &arg0).js()
+            let page = n.page();
+            page.dom.borrow_mut().set_value(n.id, &arg0).js()?;
+            crate::edit_commands::forget_control_undo(&page, n.id);
+            Ok(())
         },
     );
     def.accessor(
@@ -3189,6 +3335,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
         },
     );
     def.pure_method("item", 1, |s, n, a| {
+        a.require(1, "HTMLSelectElement.item")?;
         let i = to_u32(a.get(0))? as usize;
         let o = n.page().dom.borrow().select_options(n.id).js()?.get(i).copied();
         node_value(s, n.page(), o)
@@ -3202,8 +3349,15 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
             None => Ok(None),
         }
     });
+    def.named_setter(|s, n, name, v| {
+        let Some(index) = collections::parse_array_index(name) else {
+            return Ok(false);
+        };
+        collections::options_set_index(s, n.page(), n.id, index, v, "HTMLSelectElement")?;
+        Ok(true)
+    });
     def.pure_method("namedItem", 1, |s, n, a| {
-        let name = dom_string(a.get(0))?;
+        let name = arg_string(&a, 0, "HTMLSelectElement.namedItem")?;
         // HTMLCollection's namedItem: the empty string names nothing.
         if name.is_empty() {
             return Ok(s.null());
@@ -3919,6 +4073,7 @@ simple_class!(HtmlTemplateElement, "HTMLTemplateElement", HtmlElement, |def| {
     reflect_bool!(def, "shadowRootClonable", "shadowrootclonable");
     reflect_bool!(def, "shadowRootSerializable", "shadowrootserializable");
     reflect_str!(def, "shadowRootCustomElementRegistry", "shadowrootcustomelementregistry");
+    reflect_str!(def, "shadowRootAdoptedStyleSheets", "shadowrootadoptedstylesheets");
 });
 
 fn slot_assigned<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, elements_only: bool) -> JsResult<Value<'s>> {
@@ -3957,6 +4112,7 @@ simple_class!(HtmlSlotElement, "HTMLSlotElement", HtmlElement, |def| {
         Ok(s.undefined())
     });
 });
+simple_class!(HtmlSelectedContentElement, "HTMLSelectedContentElement", HtmlElement, |_def| {});
 simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
     // HTML-in-Canvas: a paint event in the next frame, and its handler.
     def.method("requestPaint", 0, |s, n, _a| {
@@ -4046,6 +4202,9 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
     def.accessor(
         "preload",
         |s, n| {
+            if crate::media::has_stream(n.page(), n.id) {
+                return Ok(s.string("none"));
+            }
             // The empty string is a synonym of "auto"; the missing and invalid
             // value defaults are "metadata", as in Chromium.
             const PRELOAD: EnumAttr =
@@ -4054,7 +4213,13 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
             let value = dom.get_attribute(n.id, "preload").js()?;
             Ok(s.string(if value == Some("") { "auto" } else { PRELOAD.state(value) }))
         },
-        |_s, n, v| set_attr(n, "preload", &dom_string(v)?),
+        |_s, n, v| {
+            let value = dom_string(v)?;
+            if crate::media::has_stream(n.page(), n.id) {
+                return Ok(());
+            }
+            set_attr(n, "preload", &value)
+        },
     );
     crate::media::define(def);
 });
@@ -4268,6 +4433,9 @@ simple_class!(HtmlEmbedElement, "HTMLEmbedElement", HtmlElement, |def| {
 });
 simple_class!(HtmlMapElement, "HTMLMapElement", HtmlElement, |def| {
     reflect_str!(def, "name", "name");
+    def.getter("areas", |s, n| {
+        Ok(crate::collections::collection(s, &n.page(), n.id, crate::collections::CollectionKind::MapAreas)?.value())
+    });
 });
 simple_class!(HtmlModElement, "HTMLModElement", HtmlElement, |def| {
     reflect_url!(def, "cite", "cite");
@@ -4303,6 +4471,8 @@ simple_class!(HtmlMarqueeElement, "HTMLMarqueeElement", HtmlElement, |def| {
     reflect_bool!(def, "trueSpeed", "truespeed");
     reflect_ulong!(def, "vspace", "vspace", 0);
     reflect_str!(def, "width", "width");
+    def.method("start", 0, |s, _n, _a| Ok(s.undefined()));
+    def.method("stop", 0, |s, _n, _a| Ok(s.undefined()));
 });
 simple_class!(HtmlFrameSetElement, "HTMLFrameSetElement", HtmlElement, |def| {
     crate::handlers::define_window_reflecting(def);
@@ -4597,6 +4767,11 @@ impl JsClass for MathMlElement {
         });
     }
 }
+simple_class!(MathMlAnchorElement, "MathMLAnchorElement", MathMlElement, |def| {
+    // MathML Core § 3.2.1: MathMLAnchorElement includes HyperlinkElementUtils
+    // (no `stringifier` on href, unlike HTMLHyperlinkElementUtils).
+    define_hyperlink(def, false);
+});
 /// The nearest `<svg>` ancestor of an SVG element (SVG 2 `ownerSVGElement`): none for the outermost
 /// one, and not through a `foreignObject` or a non-SVG ancestor (an `<svg>` in HTML content is outermost).
 fn svg_owner(dom: &Dom, el: NodeId) -> Option<NodeId> {
@@ -4624,23 +4799,47 @@ simple_class!(SvgGraphicsElement, "SVGGraphicsElement", SvgElement, |def| {
     def.getter("transform", |s, n| Ok(collections::animated_transform_list(s, n.page(), n.id, "transform")?.value()));
     // No rasterizer, but geometry is attribute-defined: the user-space box
     // of shapes, paths, text and containers (pyro_dom::svg_geometry).
-    def.method("getBBox", 0, |s, n, _a| {
+    def.method("getBBox", 0, |s, n, a| {
+        let options = if a.get(0).is_nullish() {
+            pyro_dom::svg_geometry::BBoxOptions::default()
+        } else {
+            let Some(obj) = a.get(0).as_object() else {
+                return Err(JsError::Type("Failed to execute 'getBBox' on 'SVGGraphicsElement': parameter 1 is not of type 'SVGBoundingBoxOptions'.".into()));
+            };
+            let flag = |key: &'static str, default: bool| -> JsResult<bool> {
+                let v = obj.get_atom(key)?;
+                Ok(if v.is_undefined() { default } else { v.to_bool() })
+            };
+            pyro_dom::svg_geometry::BBoxOptions {
+                fill: flag("fill", true)?,
+                stroke: flag("stroke", false)?,
+                markers: flag("markers", false)?,
+                clipped: flag("clipped", false)?,
+            }
+        };
         let page = n.page();
         // (What SMIL animation changes, sampled before the layout is borrowed.)
         let animated = collections::SmilGeometry::new(page);
         let dom = page.dom.borrow();
         let layout = page.layout();
+        if layout.style().has_display_none(&dom, n.id) {
+            return crate::canvas::svg_rect_value(s, page, pyro_dom::layout::Rect::default());
+        }
         // A `text` or `tspan` is the union of its characters' glyph cells from the text layout
         // (`svg_text`: the shaped advances, `x`/`dx`/`text-anchor`/`textLength`), the same
         // numbers `getExtentOfChar` reports.
-        if dom.element(n.id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && matches!(&*e.name.local, "text" | "tspan")) {
+        let text_rect = if dom.element(n.id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && matches!(&*e.name.local, "text" | "tspan")) {
             let text = crate::svg_text::layout_of(page, &dom, &layout, n.id);
             let (from, to) = text.range(n.id);
-            if let Some(rect) = text.bbox(from, to) {
-                return crate::canvas::svg_rect_value(s, page, rect);
-            }
-        }
-        crate::canvas::svg_rect_value(s, page, pyro_dom::svg_geometry::bbox_animated(&dom, layout.style(), n.id, &animated))
+            text.bbox(from, to)
+        } else {
+            None
+        };
+        crate::canvas::svg_rect_value(
+            s,
+            page,
+            pyro_dom::svg_geometry::bbox_with_options(&dom, &layout, n.id, &animated, options, text_rect),
+        )
     });
     // The matrices to the outermost viewport and to the screen (client) space.
     def.method("getCTM", 0, |s, n, _a| {
@@ -4667,21 +4866,28 @@ simple_class!(SvgGraphicsElement, "SVGGraphicsElement", SvgElement, |def| {
 simple_class!(SvgGElement, "SVGGElement", SvgGraphicsElement);
 simple_class!(SvgDefsElement, "SVGDefsElement", SvgGraphicsElement);
 simple_class!(SvgSwitchElement, "SVGSwitchElement", SvgGraphicsElement);
-// SVG 2: `<desc>` and `<metadata>` have their own interfaces, plain SVGElements (not graphics).
+// SVG 2 `<desc>`, `<metadata>`, `<title>`, `<mpath>` interfaces.
 simple_class!(SvgDescElement, "SVGDescElement", SvgElement);
+simple_class!(SvgTitleElement, "SVGTitleElement", SvgElement);
+simple_class!(SvgMPathElement, "SVGMPathElement", SvgElement, |def| {
+    svg_href(def);
+});
 // `SVGScriptElement`: `href` (an SVGAnimatedString whose `baseVal` setter is a Trusted Types sink, see `SvgAnimatedString`),
-// `type` (a reflected string) and `async` (Chrome's SVGScriptElement has these three; no `defer`, no `crossOrigin`).
+// `type`, `async`, `crossOrigin`, `referrerPolicy`, and `fetchPriority`.
 simple_class!(SvgScriptElement, "SVGScriptElement", SvgElement, |def| {
     svg_href(def);
     reflect_str!(def, "type", "type");
+    reflect_cors!(def, "crossOrigin", "crossorigin");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
+    reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
     script_async(def);
 });
-// SVG 2 `<style>`: `type`, `media` and `title` as reflected strings (a missing one is ""), and its sheet
-// (LinkStyle), as HTMLStyleElement's.
+// SVG 2 `<style>`: `type`, `media`, `title`, `disabled`, and `sheet` (LinkStyle), as HTMLStyleElement's.
 simple_class!(SvgStyleElement, "SVGStyleElement", SvgElement, |def| {
     reflect_str!(def, "type", "type");
     reflect_str!(def, "media", "media");
     reflect_str!(def, "title", "title");
+    style_sheet_disabled(def);
     def.getter("sheet", crate::css::element_sheet);
 });
 simple_class!(SvgMetadataElement, "SVGMetadataElement", SvgElement);
@@ -4728,7 +4934,15 @@ fn svg_rect_check<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, enclosure: bool)
 }
 simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
     svg_fit_to_view_box(def);
+    def.pure_method("getElementById", 1, |s, n, a| {
+        let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
+        node_value(s, n.page(), r)
+    });
     def.method("createSVGRect", 0, |s, _n, _a| collections::detached_rect(s));
+    def.pure_method("getElementById", 1, |s, n, a| {
+        let r = with_arg_str(&a, 0, "SVGSVGElement.getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
+        node_value(s, n.page(), r)
+    });
     // Hit-testing of graphics against a rectangle in the user space of this element (SVG 1.1).
     def.method("getIntersectionList", 2, |s, n, a| svg_rect_list(s, n, a, false));
     def.method("getEnclosureList", 2, |s, n, a| svg_rect_list(s, n, a, true));
@@ -5058,8 +5272,10 @@ simple_class!(SvgImageElement, "SVGImageElement", SvgGraphicsElement, |def| {
     svg_aspect_ratio(def);
     svg_href(def);
     reflect_cors!(def, "crossOrigin", "crossorigin");
+    reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
+    reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
     // As HTMLImageElement's, for the request of its href (SVG 2 / HTML image decode).
-    def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
+    def.promise_method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_327)?.value()));
     def.getter("width", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_330)?.value()));
@@ -5142,13 +5358,9 @@ simple_class!(SvgTextContentElement, "SVGTextContentElement", SvgGraphicsElement
         let i = svg_text_char(range, to_u32(a.get(0))? as usize)?;
         Ok(s.number(layout.chars[i].rotate))
     });
-    // `SVGPoint` (or any object with `x` and `y`): the character whose glyph cell holds it, -1 for none.
-    def.method("getCharNumAtPosition", 1, |s, n, a| {
-        a.require(1, "SVGTextContentElement.getCharNumAtPosition")?;
-        let Some(point) = a.get(0).as_object() else {
-            return Err(JsError::Type("Failed to execute 'getCharNumAtPosition' on 'SVGTextContentElement': parameter 1 is not of type 'SVGPoint'.".into()));
-        };
-        let (x, y) = (point.get_atom("x")?.to_number()?, point.get_atom("y")?.to_number()?);
+    // `optional DOMPointInit point = {}`: the character whose glyph cell holds it, -1 for none.
+    def.method("getCharNumAtPosition", 0, |s, n, a| {
+        let Some((x, y)) = dom_point_init(a.get(0))? else { return Ok(s.number(-1.0)) };
         let (layout, range) = svg_text_range(n);
         Ok(s.number(f64::from(layout.char_at(range.0, range.1, x, y))))
     });
@@ -5282,7 +5494,6 @@ impl JsClass for SvgUnitTypes {
 }
 
 simple_class!(SvgClipPathElement, "SVGClipPathElement", SvgElement, |def| {
-    unit_type_constants(def);
     svg_enum!(def, "clipPathUnits", CLIP_PATH_UNITS);
     def.getter("transform", |s, n| Ok(collections::animated_transform_list(s, n.page(), n.id, "transform")?.value()));
 });
@@ -5291,7 +5502,6 @@ simple_class!(SvgMaskElement, "SVGMaskElement", SvgElement, |def| {
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_315)?.value()));
     def.getter("width", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_318)?.value()));
     def.getter("height", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_321)?.value()));
-    unit_type_constants(def);
     svg_enum!(def, "maskUnits", MASK_UNITS);
     svg_enum!(def, "maskContentUnits", MASK_CONTENT_UNITS);
 });
@@ -5302,14 +5512,12 @@ simple_class!(SvgPatternElement, "SVGPatternElement", SvgElement, |def| {
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_327)?.value()));
     def.getter("width", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_330)?.value()));
     def.getter("height", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_333)?.value()));
-    unit_type_constants(def);
     svg_enum!(def, "patternUnits", PATTERN_UNITS);
     svg_enum!(def, "patternContentUnits", PATTERN_CONTENT_UNITS);
     def.getter("patternTransform", |s, n| Ok(collections::animated_transform_list(s, n.page(), n.id, "patternTransform")?.value()));
 });
 simple_class!(SvgGradientElement, "SVGGradientElement", SvgElement, |def| {
     svg_href(def);
-    unit_type_constants(def);
     def.constant("SVG_SPREADMETHOD_UNKNOWN", 0.0);
     def.constant("SVG_SPREADMETHOD_PAD", 1.0);
     def.constant("SVG_SPREADMETHOD_REFLECT", 2.0);
@@ -5337,7 +5545,6 @@ simple_class!(SvgFilterElement, "SVGFilterElement", SvgElement, |def| {
     def.getter("y", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_315)?.value()));
     def.getter("width", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_318)?.value()));
     def.getter("height", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_321)?.value()));
-    unit_type_constants(def);
     svg_enum!(def, "filterUnits", FILTER_UNITS);
     svg_enum!(def, "primitiveUnits", PRIMITIVE_UNITS);
 });
@@ -5387,7 +5594,7 @@ static FE_COLOR_MATRIX_TYPE: collections::SvgEnum =
 static FE_TRANSFER_TYPE: collections::SvgEnum =
     collections::SvgEnum { attr: "type", keywords: &["identity", "table", "discrete", "linear", "gamma"], initial: 1, slot: 42 };
 static FE_COMPOSITE_OPERATOR: collections::SvgEnum =
-    collections::SvgEnum { attr: "operator", keywords: &["over", "in", "out", "atop", "xor", "arithmetic"], initial: 1, slot: 43 };
+    collections::SvgEnum { attr: "operator", keywords: &["over", "in", "out", "atop", "xor", "arithmetic", "lighter"], initial: 1, slot: 43 };
 static FE_CONVOLVE_EDGE_MODE: collections::SvgEnum =
     collections::SvgEnum { attr: "edgeMode", keywords: &["duplicate", "wrap", "none"], initial: 1, slot: 44 };
 static FE_BLUR_EDGE_MODE: collections::SvgEnum =
@@ -5534,6 +5741,7 @@ simple_class!(SvgFeCompositeElement, "SVGFECompositeElement", SvgElement, |def| 
     def.constant("SVG_FECOMPOSITE_OPERATOR_ATOP", 4.0);
     def.constant("SVG_FECOMPOSITE_OPERATOR_XOR", 5.0);
     def.constant("SVG_FECOMPOSITE_OPERATOR_ARITHMETIC", 6.0);
+    def.constant("SVG_FECOMPOSITE_OPERATOR_LIGHTER", 7.0);
     def.getter("in1", |s, n| Ok(collections::animated_attr::<collections::SvgAnimatedString>(s, n.page(), n.id, &FE_ATTR_100)?.value()));
     def.getter("in2", |s, n| Ok(collections::animated_attr::<collections::SvgAnimatedString>(s, n.page(), n.id, &FE_ATTR_101)?.value()));
     svg_enum!(def, "operator", FE_COMPOSITE_OPERATOR);
@@ -5765,6 +5973,7 @@ simple_class!(SvgAElement, "SVGAElement", SvgGraphicsElement, |def| {
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
+    define_hyperlink_url_parts::<Self, true>(def);
 });
 
 // ----- document helpers ---------------------------------------------------------------
@@ -5857,8 +6066,7 @@ pub(crate) fn create_event<'s>(s: &Scope<'s>, page: &Rc<PageDom>, iface: &str) -
         "deviceorientationevent" => EventInterface::DeviceOrientationEvent,
         "storageevent" => EventInterface::StorageEvent,
         "textevent" => EventInterface::TextEvent,
-        "errorevent" => EventInterface::ErrorEvent,
-        "popstateevent" => EventInterface::PopStateEvent,
+        "timeevent" | "timeevents" => EventInterface::TimeEvent,
         _ => return Err(JsError::dom("NotSupportedError", format!("The provided event type ('{iface}') is invalid."))),
     };
     let core = EventCore::new(page, i, "", false, false, false);
@@ -5951,6 +6159,10 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
                 || writes_to_network_parser(page, n.id))
                 && page.script_nesting.get() > 0))
     {
+        return Ok(document);
+    }
+    // HTML document open steps step 6: ignore opens during unload.
+    if n.id == page.document() && page.ignore_opens_during_unload() {
         return Ok(document);
     }
     open_document(page, n.id)?;
@@ -6093,7 +6305,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     if (!page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id)) && !writes_to_network_parser(page, n.id) {
         // No insertion point: ignored from an external or module script, else
         // an implicit open on a loaded document.
-        if page.ignore_destructive_writes.get() > 0 {
+        if page.ignore_destructive_writes.get() > 0 || (n.id == page.document() && page.ignore_opens_during_unload()) {
             return Ok(s.undefined());
         }
         open_document(page, n.id)?;
@@ -6321,9 +6533,16 @@ fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom:
     let base = page.dom.borrow().document_base_url(doc).map(str::to_owned).unwrap_or_default();
     let resolved = scope.resolved_modules();
     let filtered = preprocess_import_map(&info.inline_text, &base, &resolved);
-    match scope.add_import_map(filtered.as_deref().unwrap_or(&info.inline_text), &base) {
-        Ok(warnings) => warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}"))),
-        Err(JsError::Unsupported(what)) => scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}")),
+    let raw_map = filtered.as_deref().unwrap_or(&info.inline_text);
+    match scope.add_import_map(raw_map, &base) {
+        Ok(warnings) => {
+            crate::css_modules::record_import_map(page, raw_map, &base);
+            warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}")));
+        }
+        Err(JsError::Unsupported(what)) => {
+            crate::css_modules::record_import_map(page, raw_map, &base);
+            scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}"));
+        }
         Err(e) => scope.report_exception(&e),
     }
 }
@@ -6594,6 +6813,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlIFrameElement>();
     engine.register::<HtmlTemplateElement>();
     engine.register::<HtmlSlotElement>();
+    engine.register::<HtmlSelectedContentElement>();
     engine.register::<HtmlCanvasElement>();
     engine.register::<HtmlMediaElement>();
     engine.register::<HtmlVideoElement>();
@@ -6633,12 +6853,15 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlMicrophoneElement>();
     engine.register::<SvgElement>();
     engine.register::<MathMlElement>();
+    engine.register::<MathMlAnchorElement>();
     engine.register::<SvgGraphicsElement>();
     engine.register::<SvgGElement>();
     engine.register::<SvgDefsElement>();
     engine.register::<SvgSwitchElement>();
     engine.register::<SvgDescElement>();
     engine.register::<SvgMetadataElement>();
+    engine.register::<SvgTitleElement>();
+    engine.register::<SvgMPathElement>();
     engine.register::<SvgSvgElement>();
     engine.register::<SvgSymbolElement>();
     engine.register::<SvgViewElement>();

@@ -508,6 +508,9 @@ impl DocumentMutator<'_> {
         }
         if shadow_marker {
             self.doc.sync_shadow_markers(node_id);
+            if self.doc.nodes[node_id].data.is_element_with_tag_name(&local_name!("slot")) {
+                self.doc.invalidate_slot_dependents(node_id);
+            }
         }
         if let Some(change) = change.and_then(|c| c.after(self.doc, node_id)) {
             self.doc.invalidate_relative_attribute(node_id, change);
@@ -784,7 +787,14 @@ impl DocumentMutator<'_> {
         }
         match tag.as_deref() {
             Some("iframe" | "frame") if set || node_is_in_document => self.load_iframe(node_id),
-            Some("object" | "embed") if set => self.load_iframe(node_id),
+            Some("object" | "embed") if set => {
+                self.load_iframe(node_id);
+                if node_is_in_document {
+                    let node = &mut self.doc.nodes[node_id];
+                    node.insert_damage(ALL_DAMAGE);
+                    node.mark_ancestors_dirty();
+                }
+            }
             Some("object" | "embed") => {
                 self.remove_sub_document(node_id);
                 self.load_image(node_id);
@@ -838,6 +848,9 @@ impl DocumentMutator<'_> {
         }
         if shadow_marker {
             self.doc.sync_shadow_markers(node_id);
+            if self.doc.nodes[node_id].data.is_element_with_tag_name(&local_name!("slot")) {
+                self.doc.invalidate_slot_dependents(node_id);
+            }
         }
         if let Some(change) = change.and_then(|c| c.after(self.doc, node_id)) {
             self.doc.invalidate_relative_attribute(node_id, change);
@@ -1104,6 +1117,9 @@ impl DocumentMutator<'_> {
             if node_is_in_document {
                 let removed_element = self.doc.nodes[node_id].is_element();
                 self.restyle_for_child_list_change(parent_id, index..index, removed_element);
+                if self.doc.nodes[parent_id].data.is_element_with_tag_name(&local_name!("slot")) {
+                    self.doc.invalidate_slot_dependents(parent_id);
+                }
                 devtools!(
                     self,
                     MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
@@ -1503,7 +1519,12 @@ impl DocumentMutator<'_> {
                 .is_some_and(|e| e.name.ns == markup5ever::ns!(html) && e.name.local == local_name!("picture"));
         if element_changed {
             self.doc.counters_dirty = true;
-            if is_picture {
+            // pyro: a `<slot>` whose child list changed (including text nodes `' '`) may flip `:has-slotted`
+        // and any sibling combinators (`slot:not(:has-slotted) + p`).
+        if self.doc.nodes[parent_id].data.is_element_with_tag_name(&local_name!("slot")) {
+            self.doc.invalidate_slot_dependents(parent_id);
+        }
+        if is_picture {
                 hint |= RestyleHint::RESTYLE_DESCENDANTS;
             }
         }
@@ -1607,6 +1628,11 @@ impl DocumentMutator<'_> {
         // The traversal only descends into an element flagged as having dirty descendants.
         parent.set_dirty_descendants();
         parent.mark_ancestors_dirty();
+        // pyro: a `<slot>` whose child list changed (including text nodes `' '`) may flip `:has-slotted`
+        // and any sibling combinators (`slot:not(:has-slotted) + p`).
+        if self.doc.nodes[parent_id].data.is_element_with_tag_name(&local_name!("slot")) {
+            self.doc.invalidate_slot_dependents(parent_id);
+        }
         if is_picture {
             let children = self.doc.nodes[parent_id].children.clone();
             for child_id in children {

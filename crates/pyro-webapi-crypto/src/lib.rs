@@ -26,6 +26,8 @@ use crypto_bigint::zeroize::Zeroizing;
 use std::rc::Rc;
 
 pub mod dbsc;
+mod argon2;
+mod curve448;
 mod hybrid;
 #[cfg(test)]
 mod hybrid_vectors;
@@ -529,10 +531,21 @@ fn hmac_verify(hash: Hash, key: &[u8], data: &[u8], signature: &[u8]) -> bool {
     })
 }
 
-fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, bytes: usize) -> Vec<u8> {
+fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, bytes: usize) -> JsResult<Vec<u8>> {
+    let Some(iters) = std::num::NonZeroU32::new(iterations) else {
+        return Err(operation_error("The PBKDF2 iterations must not be zero"));
+    };
     let mut out = vec![0u8; bytes];
-    with_hash!(hash, D => pbkdf2::pbkdf2_hmac::<D>(password, salt, iterations, &mut out));
-    out
+    if bytes > 0 {
+        let alg = match hash {
+            Hash::Sha1 => ring::pbkdf2::PBKDF2_HMAC_SHA1,
+            Hash::Sha256 => ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            Hash::Sha384 => ring::pbkdf2::PBKDF2_HMAC_SHA384,
+            Hash::Sha512 => ring::pbkdf2::PBKDF2_HMAC_SHA512,
+        };
+        ring::pbkdf2::derive(alg, iters, salt, password, &mut out);
+    }
+    Ok(out)
 }
 
 fn hkdf(hash: Hash, ikm: &[u8], salt: &[u8], info: &[u8], bytes: usize) -> JsResult<Vec<u8>> {
@@ -684,34 +697,56 @@ fn ecdsa_prehash(curve: &str, hash: Hash, data: &[u8]) -> Vec<u8> {
     padded
 }
 
-// ----- Ed25519 / X25519 ----------------------------------------------------
+// ----- Ed25519 / Ed448 / X25519 / X448 -------------------------------------
 
 use p256::pkcs8::der::Decode as _;
 use p256::pkcs8::ObjectIdentifier;
 
-const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const OID_X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
+const OID_X448: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.111");
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const OID_ED448: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.113");
 
 fn okp_oid(kind: &str) -> ObjectIdentifier {
-    if kind == "Ed25519" {
-        OID_ED25519
-    } else {
-        OID_X25519
+    match kind {
+        "Ed25519" => OID_ED25519,
+        "Ed448" => OID_ED448,
+        "X25519" => OID_X25519,
+        _ => OID_X448,
     }
 }
 
-/// RFC 8410 SPKI of a 32-byte public key.
+fn okp_oid_last(kind: &str) -> u8 {
+    match kind {
+        "X25519" => 0x6e,
+        "X448" => 0x6f,
+        "Ed25519" => 0x70,
+        _ => 0x71,
+    }
+}
+
+fn okp_len(kind: &str) -> usize {
+    match kind {
+        "Ed448" => 57,
+        "X448" => 56,
+        _ => 32,
+    }
+}
+
+/// RFC 8410 SPKI of an OKP public key.
 fn okp_spki(kind: &str, public: &[u8]) -> Vec<u8> {
-    let last = if kind == "Ed25519" { 0x70 } else { 0x6e };
-    let mut out = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x03, 0x21, 0x00];
+    let last = okp_oid_last(kind);
+    let len = public.len() as u8;
+    let mut out = vec![0x30, len + 10, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x03, len + 1, 0x00];
     out.extend_from_slice(public);
     out
 }
 
-/// RFC 8410 PKCS #8 (version 1, no public key) of a 32-byte private key.
+/// RFC 8410 PKCS #8 (version 1, no public key) of an OKP private key.
 fn okp_pkcs8(kind: &str, private: &[u8]) -> Vec<u8> {
-    let last = if kind == "Ed25519" { 0x70 } else { 0x6e };
-    let mut out = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x04, 0x22, 0x04, 0x20];
+    let last = okp_oid_last(kind);
+    let len = private.len() as u8;
+    let mut out = vec![0x30, len + 14, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x04, len + 2, 0x04, len];
     out.extend_from_slice(private);
     out
 }
@@ -725,7 +760,7 @@ fn okp_import_pkcs8(kind: &str, der: &[u8]) -> JsResult<Vec<u8>> {
     let key = p256::pkcs8::der::asn1::OctetStringRef::from_der(info.private_key)
         .map_err(|_| data_error("Invalid PKCS #8 key data"))?;
     let key = key.as_bytes();
-    if key.len() != 32 {
+    if key.len() != okp_len(kind) {
         return Err(data_error("Invalid private key length"));
     }
     Ok(key.to_vec())
@@ -742,22 +777,28 @@ fn okp_import_spki(kind: &str, der: &[u8]) -> JsResult<Vec<u8>> {
     Ok(key.to_vec())
 }
 
-/// Only the length: as in Chromium, any 32 bytes import, and a point that does
-/// not decode (or has small order) fails at verification instead.
-fn okp_check_public(_kind: &str, key: &[u8]) -> JsResult<()> {
-    if key.len() != 32 {
+/// Only the length: as in Chromium, any key of the expected byte length imports, and a point that does
+/// not decode (or has small order) fails at verification or derivation instead.
+fn okp_check_public(kind: &str, key: &[u8]) -> JsResult<()> {
+    if key.len() != okp_len(kind) {
         return Err(data_error("Invalid public key length"));
     }
     Ok(())
 }
 
 fn okp_public_of(kind: &str, private: &[u8]) -> JsResult<Vec<u8>> {
-    let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
-    Ok(if kind == "Ed25519" {
-        ed25519_dalek::SigningKey::from_bytes(&bytes).verifying_key().to_bytes().to_vec()
-    } else {
-        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(bytes)).to_bytes().to_vec()
-    })
+    match kind {
+        "Ed25519" => {
+            let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
+            Ok(ed25519_dalek::SigningKey::from_bytes(&bytes).verifying_key().to_bytes().to_vec())
+        }
+        "X25519" => {
+            let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
+            Ok(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(bytes)).to_bytes().to_vec())
+        }
+        "Ed448" => curve448::ed448_public_of(private),
+        _ => curve448::x448_public_of(private),
+    }
 }
 
 // ----- RSA (rsa.rs) -------------------------------------------------------
@@ -841,20 +882,24 @@ fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: V
                 None => imported(s, false, &on_curve!(curve, import_jwk_public(&x, &y))?, None),
             }
         }
-        ("Ed25519" | "X25519", "pkcs8") => imported(s, true, &okp_import_pkcs8(kind, &bytes_or_key(s, data)?)?, None),
-        ("Ed25519" | "X25519", "spki") => imported(s, false, &okp_import_spki(kind, &bytes_or_key(s, data)?)?, None),
-        ("Ed25519" | "X25519", "raw") => {
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "pkcs8") => {
+            imported(s, true, &okp_import_pkcs8(kind, &bytes_or_key(s, data)?)?, None)
+        }
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "spki") => {
+            imported(s, false, &okp_import_spki(kind, &bytes_or_key(s, data)?)?, None)
+        }
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "raw") => {
             let key = bytes_or_key(s, data)?;
             okp_check_public(kind, &key)?;
             imported(s, false, &key, None)
         }
-        ("Ed25519" | "X25519", "jwk") => {
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "jwk") => {
             let parts = jwk_parts(s, data, 2)?;
             let x = required(&parts[1], "x")?;
             okp_check_public(kind, &x)?;
             match &parts[0] {
                 Some(d) => {
-                    if d.len() != 32 || okp_public_of(kind, d)? != x {
+                    if d.len() != okp_len(kind) || okp_public_of(kind, d)? != x {
                         return Err(data_error("The JWK d member does not match x"));
                     }
                     imported(s, true, d, None)
@@ -960,11 +1005,11 @@ fn export_asym<'s>(
             let (d, x, y) = on_curve!(curve, jwk_private(material))?;
             strings(s, &[&d, &x, &y])
         }
-        ("Ed25519" | "X25519", "raw", false) => buffer(s, material),
-        ("Ed25519" | "X25519", "spki", false) => buffer(s, &okp_spki(kind, material)),
-        ("Ed25519" | "X25519", "pkcs8", true) => buffer(s, &okp_pkcs8(kind, material)),
-        ("Ed25519" | "X25519", "jwk", false) => strings(s, &[material]),
-        ("Ed25519" | "X25519", "jwk", true) => strings(s, &[material, &okp_public_of(kind, material)?]),
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "raw", false) => buffer(s, material),
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "spki", false) => buffer(s, &okp_spki(kind, material)),
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "pkcs8", true) => buffer(s, &okp_pkcs8(kind, material)),
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "jwk", false) => strings(s, &[material]),
+        ("Ed25519" | "Ed448" | "X25519" | "X448", "jwk", true) => strings(s, &[material, &okp_public_of(kind, material)?]),
         // The AKP JWK members `[pub, priv]` (`priv`, the seed, only for a private key).
         ("KEM", "jwk", false) => strings(s, &[material]),
         ("KEM", "jwk", true) => strings(s, &[&kem_public_of(curve, material)?, material]),
@@ -994,11 +1039,11 @@ fn export_asym<'s>(
 fn generate_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, bits: u32, exponent: &[u8]) -> JsResult<Value<'s>> {
     let (private, public) = match kind {
         "EC" => on_curve!(curve, generate())?,
-        "Ed25519" | "X25519" => {
-            let mut seed = [0u8; 32];
+        "Ed25519" | "Ed448" | "X25519" | "X448" => {
+            let mut seed = vec![0u8; okp_len(kind)];
             getrandom::fill(&mut seed).map_err(|e| operation_error(e.to_string()))?;
             let public = okp_public_of(kind, &seed)?;
-            (seed.to_vec(), public)
+            (seed, public)
         }
         "KEM" => {
             let seed = if hybrid::is_hybrid(curve) { hybrid::random_seed()? } else { mlkem::random_seed()? };
@@ -1036,6 +1081,7 @@ fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data:
             let seed: [u8; 32] = der.try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
             Ok(ed25519_dalek::SigningKey::from_bytes(&seed).sign(data).to_bytes().to_vec())
         }
+        "Ed448" => curve448::ed448_sign(der, data, context),
         "ML-DSA" => mldsa::sign(curve, der, data, context),
         "PKCS1" | "PSS" => rsa::sign(kind, hash, salt, &rsa_private(der)?, data),
         _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
@@ -1061,6 +1107,7 @@ fn verify_asym(
             // Strict: small-order keys and R values do not verify, as in Chromium.
             Ok(key.verify_strict(data, &signature).is_ok())
         }
+        "Ed448" => curve448::ed448_verify(der, signature, data, context),
         "ML-DSA" => mldsa::verify(curve, der, signature, data, context),
         "PKCS1" | "PSS" => Ok(rsa::verify(kind, hash, salt, &rsa_public(der)?, signature, data)),
         _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
@@ -1079,6 +1126,7 @@ fn derive_asym(kind: &str, curve: &str, private: &[u8], public: &[u8]) -> JsResu
             }
             Ok(shared.as_bytes().to_vec())
         }
+        "X448" => curve448::x448_derive(private, public),
         _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
     }
 }
@@ -1140,7 +1188,7 @@ pub fn public_material(kind: &str, curve: &str, material: &[u8]) -> JsResult<Vec
         "RSA" => rsa_private(material)?.public().to_spki(),
         "KEM" => kem_public_of(curve, material),
         "ML-DSA" => mldsa::public_of(curve, material),
-        "Ed25519" | "X25519" => okp_public_of(kind, material),
+        "Ed25519" | "Ed448" | "X25519" | "X448" => okp_public_of(kind, material),
         _ => Err(operation_error("Unsupported public key type")),
     }
 }
@@ -1283,7 +1331,7 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             &bytes_arg(s, a.get(2))?,
             u32_arg(a.get(3))?,
             u32_arg(a.get(4))? as usize,
-        );
+        )?;
         emit(s, out, a.get(5))
     });
     native!("hkdf", |s, a| {
@@ -1295,6 +1343,21 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             u32_arg(a.get(4))? as usize,
         )?;
         emit(s, out, a.get(5))
+    });
+    native!("argon2", |s, a| {
+        let out = argon2::derive(
+            &str_arg(a.get(0))?,
+            &key_bytes(s, a.get(1))?,
+            &bytes_arg(s, a.get(2))?,
+            u32_arg(a.get(3))?,
+            u32_arg(a.get(4))?,
+            u32_arg(a.get(5))?,
+            u32_arg(a.get(6))?,
+            &bytes_arg(s, a.get(7))?,
+            &bytes_arg(s, a.get(8))?,
+            u32_arg(a.get(9))? as usize,
+        )?;
+        emit(s, out, a.get(10))
     });
     native!("importAsym", |s, a| {
         import_asym(s, &str_arg(a.get(0))?, &str_arg(a.get(1))?, &str_arg(a.get(2))?, a.get(3))
@@ -1488,7 +1551,7 @@ mod tests {
         .unwrap();
         assert_eq!(okm, hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
         // RFC 6070 test case 2.
-        assert_eq!(pbkdf2(Hash::Sha1, b"password", b"salt", 2, 20), hex("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"));
+        assert_eq!(pbkdf2(Hash::Sha1, b"password", b"salt", 2, 20).unwrap(), hex("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"));
     }
 
     #[test]

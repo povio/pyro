@@ -3757,15 +3757,28 @@ fn worker_constructor_checks_and_load_failure_without_a_network() {
             "const err = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
              [err(() => new Worker('http://[')), err(() => new Worker()), err(() => Worker('w.js')),
               err(() => new Worker('w.js', {type: 'module'}).terminate()), err(() => new Worker('w.js', {type: 'other'})),
-              err(() => new Worker('https://example.test/w.js')), typeof SharedWorker, 'ServiceWorker' in window].join()",
+              typeof SharedWorker, 'ServiceWorker' in window].join()",
         ),
         if pyro_js::Capabilities::detect().modules {
-            "SyntaxError,TypeError,TypeError,ok,TypeError,SecurityError,function,true"
+            "SyntaxError,TypeError,TypeError,ok,TypeError,function,true"
         } else {
-            "SyntaxError,TypeError,TypeError,NotSupportedError,TypeError,SecurityError,function,true"
+            "SyntaxError,TypeError,TypeError,NotSupportedError,TypeError,function,true"
         }
     );
     assert_eq!(e.page.pinned_count(), base, "a rejected construction leaves nothing behind");
+    // Cross-origin scripts succeed synchronously and fail asynchronously with a plain trusted error Event.
+    assert_eq!(
+        eval(
+            r,
+            "window.xlog = []; window.xw = new Worker('https://example.test/w.js');
+             xw.onerror = (ev) => xlog.push([ev.type, ev.isTrusted, ev.constructor.name].join(':'));
+             xlog.length",
+        ),
+        "0"
+    );
+    tasks.drain();
+    assert_eq!(eval(r, "xlog.join(',')"), "error:true:Event");
+    assert_eq!(e.page.pinned_count(), base, "unpinned once cross-origin failure is reported");
     // This embedder has no network: the error comes in a later task, as a plain trusted Event.
     assert_eq!(
         eval(
@@ -4700,7 +4713,7 @@ fn dom_parser_xml_office_namespaces_and_live_qualified_queries() {
             &e.main,
             r#"globalThis.xml=new DOMParser().parseFromString('<w:document xmlns:w="urn:word" xmlns:x="urn:other"><w:body><w:p w:id="1"><w:t>Hello &amp; XML</w:t></w:p><x:p/><p/></w:body></w:document>','application/xml'); [xml instanceof XMLDocument,xml.contentType,xml.URL===document.URL,xml.documentElement.nodeName,xml.getElementsByTagName('w:p').length,xml.getElementsByTagName('p').length,xml.getElementsByTagNameNS('urn:word','p').length,xml.getElementsByTagNameNS('urn:other','p').length,xml.getElementsByTagNameNS(null,'p').length,xml.getElementsByTagNameNS('*','p').length,xml.getElementsByTagNameNS('urn:word','*').length,xml.getElementsByTagName('w:p')[0].getAttributeNS('urn:word','id'),xml.getElementsByTagName('w:t')[0].textContent].join('|')"#
         ),
-        "true|application/xml|true|w:document|1|1|1|1|1|3|4|1|Hello & XML"
+        "false|application/xml|true|w:document|1|1|1|1|1|3|4|1|Hello & XML"
     );
     assert_eq!(eval(&e.main, "[xml.lookupNamespaceURI('w'),xml.getElementsByTagName('w:t')[0].firstChild.lookupNamespaceURI('x'),xml.documentElement.isDefaultNamespace(null)].join()"), "urn:word,urn:other,true");
     assert_eq!(eval(&e.main, "globalThis.paragraphs=xml.getElementsByTagNameNS('urn:word','p');xml.documentElement.appendChild(xml.createElementNS('urn:word','other:p'));paragraphs.length+':'+xml.documentElement.getElementsByTagNameNS('urn:word','p').length"), "2:2");

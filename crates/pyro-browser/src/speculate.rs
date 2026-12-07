@@ -126,6 +126,20 @@ impl Shape {
             && self.credentials == other.credentials
     }
 
+    /// Whether `other` matches this preload's key (ignoring referrer, referrer source, and referrer
+    /// policy, which may differ between the preload and the element consuming it).
+    pub(crate) fn matches_preload(&self, other: &Shape) -> bool {
+        self.url == other.url
+            && self.frame == other.frame
+            && self.loader == other.loader
+            && self.kind == other.kind
+            && self.cors == other.cors
+            && self.credentials == other.credentials
+            && self.module == other.module
+            && self.accept_signature == other.accept_signature
+            && (self.ch_width.is_none() || self.ch_width == other.ch_width)
+    }
+
     pub(crate) fn of(browser: &Browser, request: &FetchRequest) -> Option<Shape> {
         if request.post.is_some() || request.part.is_some() {
             return None;
@@ -445,7 +459,10 @@ impl Browser {
                     }
                     let dest = crate::loader::csp_dest(&request)?;
                     let parsed = url::Url::parse(&request.url).ok()?;
-                    if list.pre_request(&pyro_net::csp::CspRequest::new(parsed, dest)).blocked {
+                    if list.pre_request(&pyro_net::csp::CspRequest::new(parsed, dest)).blocked
+                        || pyro_net::csp::effective_directive(dest)
+                            .is_some_and(|e| list.policies.iter().any(|p| p.directive_for(e).is_some()))
+                    {
                         return None;
                     }
                 }

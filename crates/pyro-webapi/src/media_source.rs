@@ -24,7 +24,24 @@ pub(crate) fn define_globals<W: JsClass>(def: &mut ClassDef<W>)
 where
     W::Data: crate::window::WindowHost,
 {
-    lazy_globals!(def, MODULE, "SourceBuffer", "SourceBufferList");
+    lazy_globals!(
+        def,
+        MODULE,
+        "SourceBuffer",
+        "SourceBufferList",
+        "ManagedMediaSource",
+        "ManagedSourceBuffer",
+        "BufferedChangeEvent",
+        "AudioTrack",
+        "VideoTrack",
+        "AudioTrackList",
+        "VideoTrackList",
+    );
+}
+
+pub(crate) fn element_tracks<'s>(s: &Scope<'s>, n: &crate::node::NodeData, is_video: bool) -> JsResult<Value<'s>> {
+    let el = crate::node::node_value(s, n.page(), Some(n.id))?;
+    MODULE.helper(s, n.page(), "elementTracks", &[el, s.boolean(is_video)])
 }
 
 pub(crate) type SharedBuffer = Arc<Mutex<CodedBuffer>>;
@@ -147,7 +164,7 @@ fn handle_worker_command(key: usize, attach_flag: bool) {
         }) else {
             return;
         };
-        let _ = attach(&s, source_obj, notify.value());
+        let _ = attach(&s, source_obj, notify.value(), s.null());
     } else {
         let _ = detach(&s, source_obj);
     }
@@ -249,8 +266,8 @@ fn control<'s>(s: &Scope<'s>, source: Object<'s>, op: &str, args: &[Value<'s>]) 
     f.call(None, &values)
 }
 
-pub(crate) fn attach<'s>(s: &Scope<'s>, source: Object<'s>, notify: Value<'s>) -> JsResult<bool> {
-    Ok(control(s, source, "attach", &[notify])?.to_bool())
+pub(crate) fn attach<'s>(s: &Scope<'s>, source: Object<'s>, notify: Value<'s>, element: Value<'s>) -> JsResult<bool> {
+    Ok(control(s, source, "attach", &[notify, element])?.to_bool())
 }
 
 pub(crate) fn detach<'s>(s: &Scope<'s>, source: Object<'s>) -> JsResult<()> {
@@ -383,6 +400,9 @@ pub(crate) fn install_worker_handle(s: &Scope<'_>) -> JsResult<()> {
     }
     lazy_if!(SourceBuffer);
     lazy_if!(SourceBufferList);
+    lazy_if!(ManagedMediaSource);
+    lazy_if!(ManagedSourceBuffer);
+    lazy_if!(BufferedChangeEvent);
 
     let hook = s.function("workerMediaSourceHook", |s, _, a| {
         let proto = a.get(0);
@@ -426,7 +446,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
 
 fn make_buffer<'s>(s: &Scope<'s>, source: Value<'s>, ty: &str) -> JsResult<Value<'s>> {
     let source = s.unwrap::<MediaSource>(source).ok_or(JsError::ContextDestroyed)?;
-    let ty = MediaType::parse(ty).ok_or_else(|| JsError::dom("NotSupportedError", "Unsupported SourceBuffer type."))?;
+    let ty = MediaType::parse_for_buffer(ty).ok_or_else(|| JsError::dom("NotSupportedError", "Unsupported SourceBuffer type."))?;
     let state = Arc::new(Mutex::new(CodedBuffer::new(ty)));
     let registered = Arc::downgrade(&source.buffers);
     let model = state.clone();
@@ -452,7 +472,7 @@ fn make_buffer<'s>(s: &Scope<'s>, source: Value<'s>, ty: &str) -> JsResult<Value
                 s.undefined()
             }
             "change" => {
-                let ty = MediaType::parse(&a.get(1).to_string()?)
+                let ty = MediaType::parse_for_buffer(&a.get(1).to_string()?)
                     .ok_or_else(|| JsError::dom("NotSupportedError", "Unsupported type."))?;
                 model.lock().unwrap_or_else(|e| e.into_inner()).change_type(ty);
                 s.undefined()
@@ -481,6 +501,16 @@ fn make_buffer<'s>(s: &Scope<'s>, source: Value<'s>, ty: &str) -> JsResult<Value
                     .iter()
                     .fold(0u8, |kinds, track| kinds | if track.track().width > 0 { 2 } else { 1 });
                 s.number(f64::from(kinds))
+            }
+            "tracksMeta" => {
+                let flat: Vec<_> = model
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .track_buffers()
+                    .iter()
+                    .flat_map(|track| [s.string(&track.track().id.to_string()), s.boolean(track.track().width > 0)])
+                    .collect();
+                s.array(&flat)?.value()
             }
             "initialized" => s.boolean(model.lock().unwrap_or_else(|e| e.into_inner()).initialized()),
             "initDuration" => model.lock().unwrap_or_else(|e| e.into_inner()).init_duration().map_or_else(|| s.null(), |t| s.number(t)),
@@ -515,7 +545,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     methods.set_atom(
         "typeKinds",
         s.function("typeKinds", |s, _, a| {
-            let kinds = MediaType::parse(&a.get(0).to_string()?)
+            let kinds = MediaType::parse_for_buffer(&a.get(0).to_string()?)
                 .map_or(0, |ty| u8::from(ty.has_audio()) | (u8::from(ty.has_video()) << 1));
             Ok(s.number(f64::from(kinds)))
         })?
@@ -524,7 +554,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     methods.set_atom(
         "generatesTimestamps",
         s.function("generatesTimestamps", |s, _, a| {
-            let gen_ts = MediaType::parse(&a.get(0).to_string()?).is_some_and(|ty| ty.generates_timestamps());
+            let gen_ts = MediaType::parse_for_buffer(&a.get(0).to_string()?).is_some_and(|ty| ty.generates_timestamps());
             Ok(s.boolean(gen_ts))
         })?
         .value(),
@@ -536,6 +566,18 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     methods.set_atom(
         "timeRanges",
         s.function("timeRanges", |s, _, a| crate::media::mse_time_ranges(s, a.get(0)))?.value(),
+    )?;
+    methods.set_atom(
+        "updateTimeRanges",
+        s.function("updateTimeRanges", |s, _, a| crate::media::mse_update_time_ranges(s, a.get(0), a.get(1)))?.value(),
+    )?;
+    methods.set_atom(
+        "textTrackList",
+        s.function("textTrackList", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            crate::text_tracks::helper(s, &page, "bufferList", &[])
+        })?
+        .value(),
     )?;
     methods.set_atom(
         "fire",

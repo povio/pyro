@@ -8,7 +8,7 @@
 //   process(handle, frame, inputs, outputCounts, names, values) -> { ok, active, outputs, error }
 // Nothing here throws into the caller: errors come back as values so webaudio.js can fire
 // `processorerror` with the same details a browser reports.
-(function (global, sampleRate, renderQuantumSize, reportException) {
+(function (global, sampleRate, renderQuantumSize, reportException, sendGlobal, closeGlobal) {
   'use strict';
   const definitions = new Map();
   const TypeErrorC = TypeError;
@@ -239,6 +239,7 @@
       return port;
     }
   }
+  const globalPort = new MessagePort(secret, sendGlobal || (() => {}), closeGlobal || (() => {}));
   defineProperty(AudioWorkletProcessor.prototype, 'port', { enumerable: true });
   defineProperty(AudioWorkletProcessor.prototype, Symbol.toStringTag, { value: 'AudioWorkletProcessor', configurable: true });
   defineProperty(global, 'AudioWorkletProcessor', { value: AudioWorkletProcessor, writable: true, configurable: true });
@@ -249,10 +250,12 @@
   getter('currentFrame', () => currentFrame());
   getter('currentTime', () => currentFrame() / sampleRate);
   getter('renderQuantumSize', () => renderQuantumSize);
+  getter('port', () => globalPort);
 
   // ---- The host webaudio.js drives -------------------------------------------------------------------
   return {
     setClock(fn) { clock = fn; },
+    deliverGlobal(data) { deliverTo(globalPort, data); },
     lookup(name) {
       const definition = definitions.get(`${name}`);
       return definition === undefined ? undefined : definition.parameters;

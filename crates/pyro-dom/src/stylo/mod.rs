@@ -119,6 +119,7 @@ pub(crate) fn enable_features() {
         style_config::set_pref!("layout.css.color-mix-multi-color.enabled", true);
         style_config::set_pref!("layout.css.cross-fade.enabled", true);
         style_config::set_pref!("layout.css.background-clip.border-area.enabled", true);
+        style_config::set_pref!("layout.css.revert-rule.enabled", true);
     });
 }
 
@@ -147,6 +148,16 @@ pub(crate) fn property_id(name: &str) -> Option<style::properties::PropertyId> {
 /// longhand directly, a shorthand from its resolved longhands, a
 /// custom property as specified. `None` for unknown properties.
 pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
+    serialize_inner(style, name, true)
+}
+
+/// Serializes `name` for CSS Typed OM `computedStyleMap()`, keeping `currentcolor` and
+/// border/outline widths uncollapsed when `border-style` / `outline-style` is `none`.
+pub fn serialize_typed_computed(style: &ComputedValues, name: &str) -> Option<String> {
+    serialize_inner(style, name, false)
+}
+
+fn serialize_inner(style: &ComputedValues, name: &str, resolve_used: bool) -> Option<String> {
     let id = property_id(name)?;
     match id.as_shorthand() {
         Ok(shorthand) => {
@@ -158,16 +169,64 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
                 for_property: id.clone(),
                 current_longhand: None,
             };
-            let declarations: Vec<_> = shorthand
-                .longhands()
-                .map(|longhand| style.computed_or_resolved_declaration(longhand, Some(&mut context)))
-                .collect();
+            let mut has_ctx = resolve_used.then_some(&mut context);
+            if shorthand == style::properties::ShorthandId::Outline {
+                use style::properties::LonghandId;
+                let mut out = String::new();
+                for (i, longhand) in [
+                    LonghandId::OutlineWidth,
+                    LonghandId::OutlineStyle,
+                    LonghandId::OutlineColor,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let decl = style.computed_or_resolved_declaration(longhand, has_ctx.as_deref_mut());
+                    decl.to_css(&mut out).ok()?;
+                }
+                return Some(out);
+            }
+            let mut declarations = Vec::new();
+            for longhand in shorthand.longhands() {
+                declarations.push(style.computed_or_resolved_declaration(
+                    longhand,
+                    has_ctx.as_deref_mut(),
+                ));
+            }
             let mut out = String::new();
             let declarations: Vec<_> = declarations.iter().collect();
             shorthand.longhands_to_css(&declarations, &mut out).ok()?;
             Some(resolved_alignment(shorthand.name(), out))
         }
         Err(declaration) => {
+            if !resolve_used {
+                if let style::properties::PropertyDeclarationId::Longhand(longhand) = declaration {
+                    if name.ends_with("-color")
+                        || matches!(
+                            longhand,
+                            style::properties::LonghandId::Color
+                                | style::properties::LonghandId::BorderTopWidth
+                                | style::properties::LonghandId::BorderRightWidth
+                                | style::properties::LonghandId::BorderBottomWidth
+                                | style::properties::LonghandId::BorderLeftWidth
+                                | style::properties::LonghandId::BorderBlockStartWidth
+                                | style::properties::LonghandId::BorderBlockEndWidth
+                                | style::properties::LonghandId::BorderInlineStartWidth
+                                | style::properties::LonghandId::BorderInlineEndWidth
+                                | style::properties::LonghandId::OutlineWidth
+                                | style::properties::LonghandId::ColumnRuleWidth
+                        )
+                    {
+                        let mut out = String::new();
+                        if style.computed_or_resolved_value(longhand, None, &mut out).is_ok() && !out.is_empty() {
+                            return Some(out);
+                        }
+                    }
+                }
+            }
             // The computed `d` has absolute commands (SVG 2 "The d property": relative ones are
             // converted, `H`, `V`, `S`, `T`, `A` and `Z` stay what they are), as Chrome serializes it.
             if name.eq_ignore_ascii_case("d") {

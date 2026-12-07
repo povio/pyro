@@ -499,6 +499,8 @@ impl BlitzGeometry {
             frame_layout_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
+            iso_8859_8: dom.is_iso_8859_8(style.document()),
+            charset: Some(dom.charset(style.document()).to_owned()),
             quirks_mode,
             limited_quirks_mode,
             frame_margin_width: dom.frame_margins(style.document()).0,
@@ -593,6 +595,8 @@ impl BlitzGeometry {
             frame_layout_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
+            iso_8859_8: dom.is_iso_8859_8(style.document()),
+            charset: Some(dom.charset(style.document()).to_owned()),
             quirks_mode,
             limited_quirks_mode,
             frame_margin_width: dom.frame_margins(style.document()).0,
@@ -1004,13 +1008,11 @@ impl BlitzGeometry {
         // Told before every sync, so the first restyle after the engine
         // learns to track (and the first sync, which creates the document)
         // records what it replaces.
-        if style.track_style_changes() {
-            RENDERER.with(|r| {
-                if let Some(r) = r.try_borrow_mut().ok().as_deref_mut().and_then(Option::as_mut) {
-                    r.set_track_style_changes(self.page, true);
-                }
-            });
-        }
+        RENDERER.with(|r| {
+            if let Some(r) = r.try_borrow_mut().ok().as_deref_mut().and_then(Option::as_mut) {
+                r.set_track_style_changes(self.page, style.track_style_changes());
+            }
+        });
         // The page's animated values now, sampled at this sync.
         if let Some(frame) = style.take_animation_frame() {
             let frame = Arc::new(animation_frame(&frame));
@@ -1179,6 +1181,9 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn sync(&self, dom: &Dom, layout: &Layout) {
+        if pyro_dom::layout::style_layout_timing() {
+            pyro_render::blitz_set_style_layout_timing(true);
+        }
         let t = profile::on().then(Instant::now);
         self.sync_inner(dom, layout.style(), false);
         if let Some(t) = t {
@@ -1257,11 +1262,18 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn sync_styles(&self, dom: &Dom, style: &StyleEngine) {
+        if pyro_dom::layout::style_layout_timing() {
+            pyro_render::blitz_set_style_layout_timing(true);
+        }
         let t = profile::on().then(Instant::now);
         self.sync_inner(dom, style, true);
         if let Some(t) = t {
             profile::add(0, t.elapsed());
         }
+    }
+
+    fn style_and_layout_nanos(&self) -> (u64, u64) {
+        pyro_render::blitz_style_and_layout_nanos()
     }
 
     fn resolved_style_value(&self, key: u64, property: &str) -> Option<String> {
@@ -1854,6 +1866,10 @@ impl GeometrySource for BlitzGeometry {
         property: &str,
     ) -> Option<String> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.transition_pseudo_used_size(self.page, key, pseudo, property))
+    }
+
+    fn marker_used_size(&self, key: u64, property: &str) -> Option<String> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.marker_used_size(self.page, key, property))
     }
 
     fn may_have_generated_before_after(&self) -> bool {
@@ -2529,5 +2545,32 @@ mod tests {
         assert_eq!(at(305.0, 5.0), id("#over"));
         assert_eq!(at(75.0, 50.0), id("#high"));
         assert_eq!(at(75.0, 230.0), id("body"));
+    }
+
+    #[test]
+    fn has_slotted_replace_all() {
+        super::install(std::sync::Arc::new(NoFetch));
+        let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = pyro_dom::parse::parse_html_unsafe(
+            &dom,
+            r#"<!doctype html><html><body><div id="test"><template shadowrootmode="open"><style>slot { color: rgb(0, 0, 255); } slot:has-slotted { color: rgb(0, 255, 0); }</style><slot></slot></template></div></body></html>"#,
+        );
+        dom.borrow_mut().set_document_active(doc, true).unwrap();
+        let mut layout = Layout::new(doc);
+        layout.style_mut().discover_style_elements(&dom.borrow());
+        let (host, slot) = {
+            let d = dom.borrow();
+            let host = find(&d, doc, "#test");
+            let root = d.shadow_root(host).unwrap().unwrap();
+            let slot = d.query_selector(root, &parse_selectors("slot").unwrap()).unwrap().unwrap();
+            (host, slot)
+        };
+        let color = |layout: &Layout| layout.computed_style_value(&dom.borrow(), slot, "color");
+        assert_eq!(color(&layout), "rgb(0, 0, 255)", "initial");
+        let child = dom.borrow_mut().create_element(doc, "div").unwrap();
+        dom.borrow_mut().replace_all(host, Some(child)).unwrap();
+        assert_eq!(color(&layout), "rgb(0, 255, 0)", "after replace_all(child)");
+        dom.borrow_mut().replace_all(host, None).unwrap();
+        assert_eq!(color(&layout), "rgb(0, 0, 255)", "after replace_all(None)");
     }
 }

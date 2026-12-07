@@ -60,13 +60,14 @@ pub use self::background::{
 };
 pub use self::basic_shape::FillRule;
 pub use self::border::{
-    BorderCornerRadius, BorderImageRepeat, BorderImageSideWidth, BorderImageSlice,
+    BorderClip, BorderCornerRadius, BorderImageRepeat, BorderImageSideWidth, BorderImageSlice,
     BorderImageWidth, BorderRadius, BorderSideOffset, BorderSideWidth, OutlineOffset, BorderSpacing,
     BoxDecorationBreak, FloatEdge, LineWidth,
 };
 pub use self::box_::{
     AlignmentBaseline, Appearance, BackfaceVisibility, BaselineShift, BaselineSource, BoxAlign,
     BoxCollapse, BoxDirection, BoxOrient, BoxPack, BreakBetween, BreakWithin, Clear, Contain,
+    BlockStepAlign, BlockStepInsert, BlockStepRound,
     WrapFlow, WrapThrough,
     ContainIntrinsicSize, ContainerName, ContainerType, ContentVisibility, DirectionProperty,
     Display, DominantBaseline, Float, ImageOrientation, InterpolateSize, Isolation, ReadingFlow, Speak, LineClamp, Continue, BlockEllipsisProp, MaxLinesProp, MarginTrim, Orient, ViewTransitionGroup, ViewTransitionScope,
@@ -82,7 +83,7 @@ pub use self::column::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
 pub use self::corner_shape::{CornerShape, CornerShapeRect};
 pub use self::counters::{Content, ContentItem, CounterIncrement, CounterReset, CounterSet};
 pub use self::easing::TimingFunction;
-pub use self::effects::{Blend, BoxShadow, Filter, SimpleShadow};
+pub use self::effects::{Blend, BoxShadow, BoxShadowOffset, BoxShadowPosition, Filter, SimpleShadow};
 pub use self::flex::FlexBasis;
 pub use self::font::{
     FontFamily, FontKerning, FontLanguageOverride, FontOpticalSizing, FontPalette, FontSmoothing,
@@ -123,7 +124,7 @@ pub use self::svg::{
     ColorInterpolation, DProperty, MaskComposite, MaskMode, MaskType, MozContextProperties,
     ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
 };
-pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind, SVGPathLength};
+pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind, SVGPathLength, TextDecorationPaint};
 pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
 pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
 pub use self::text::{

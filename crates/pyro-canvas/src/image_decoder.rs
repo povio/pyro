@@ -12,6 +12,7 @@ pub enum ImageType {
     Png,
     Jpeg,
     Gif,
+    Webp,
 }
 
 impl ImageType {
@@ -22,6 +23,8 @@ impl ImageType {
             Some(Self::Jpeg)
         } else if mime.eq_ignore_ascii_case("image/gif") {
             Some(Self::Gif)
+        } else if mime.eq_ignore_ascii_case("image/webp") {
+            Some(Self::Webp)
         } else {
             None
         }
@@ -94,6 +97,7 @@ fn track(kind: ImageType, bytes: &[u8], finished: bool, index: u32) -> Result<Op
     match kind {
         ImageType::Png => png_track(bytes, finished),
         ImageType::Gif => gif_track(bytes, finished, index),
+        ImageType::Webp => webp_track(bytes, finished, index),
         ImageType::Jpeg => {
             signature(bytes, &[0xff, 0xd8])?;
             let (w, h, orientation) = match pyro_raster::jpeg_geometry(bytes) {
@@ -291,6 +295,54 @@ fn gif_track(bytes: &[u8], finished: bool, index: u32) -> Result<Option<Track>, 
     Ok(Some(Track { metadata, ready }))
 }
 
+fn webp_track(bytes: &[u8], finished: bool, index: u32) -> Result<Option<Track>, String> {
+    signature(bytes, b"RIFF")?;
+    if bytes.len() < 12 {
+        return incomplete(finished);
+    }
+    if &bytes[8..12] != b"WEBP" {
+        return Err("image data does not match its declared type".into());
+    }
+    let mut decoder = match image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
+        Ok(d) => d,
+        Err(_) if !finished => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let (width, height) = decoder.dimensions();
+    let orientation = decoder.orientation().map_or(1, |o| o.to_exif());
+    let mut metadata = Metadata::still(width, height, orientation)?;
+    if !decoder.has_animation() {
+        return Ok(Some(Track { metadata, ready: (index == 0).then_some((0, None)) }));
+    }
+    let mut count = 0u32;
+    let mut timestamp = 0i64;
+    let mut ready = None;
+    for frame in decoder.into_frames() {
+        let frame = match frame {
+            Ok(f) => f,
+            Err(_) if !finished => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay = if den == 0 { 0 } else { (u64::from(num) * 1000) / u64::from(den) };
+        if count == index {
+            ready = Some((timestamp, Some(delay)));
+        }
+        timestamp += delay as i64;
+        count = count.checked_add(1).ok_or("too many WebP frames")?;
+    }
+    if count == 0 {
+        return incomplete(finished);
+    }
+    metadata.animated = count > 1;
+    metadata.frame_count = count;
+    metadata.repetition_count = if metadata.animated { f64::INFINITY } else { 0.0 };
+    if !metadata.animated {
+        ready = ready.map(|_| (0, None));
+    }
+    Ok(Some(Track { metadata, ready }))
+}
+
 /// Decode one complete frame. A pending frame in an unfinished stream
 /// returns None. The optional target size is a codec hint; these paths
 /// produce the original coded dimensions, as permitted by WebCodecs.
@@ -351,6 +403,25 @@ pub fn decode(
                     frames.next().ok_or("missing preceding GIF frame")?.map_err(|e| e.to_string())?;
                 }
                 frames.next().ok_or("missing GIF frame")?.map_err(|e| e.to_string())?.into_buffer()
+            }
+            ImageType::Webp => {
+                let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+                decoder.set_limits(limits).map_err(|e| e.to_string())?;
+                let profile = if color_convert { decoder.icc_profile().map_err(|e| e.to_string())? } else { None };
+                orientation = decoder.orientation().map_or(1, |o| o.to_exif());
+                let mut rgba = if decoder.has_animation() {
+                    let mut frames = decoder.into_frames();
+                    for _ in 0..index {
+                        frames.next().ok_or("missing preceding WebP frame")?.map_err(|e| e.to_string())?;
+                    }
+                    frames.next().ok_or("missing WebP frame")?.map_err(|e| e.to_string())?.into_buffer()
+                } else {
+                    DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?.into_rgba8()
+                };
+                if let Some(profile) = profile {
+                    pyro_raster::apply_icc_to_srgb(&profile, &mut rgba);
+                }
+                rgba
             }
         })
     }))

@@ -18,7 +18,7 @@ const KEY: &str = "lpStorageManager";
 /// grants an origin on a typical disk.
 const QUOTA: f64 = crate::storage_buckets::catalog::DEFAULT_QUOTA as f64;
 
-const SCRIPT: &str = r#"((estimate, directory, directorySlot, window, secure) => {
+const SCRIPT: &str = r#"((estimate, directory, directorySlot, window, secure, whenActivated) => {
   'use strict';
   const token = Symbol('pyro');
   const PromiseC = Promise;
@@ -59,7 +59,8 @@ const SCRIPT: &str = r#"((estimate, directory, directorySlot, window, secure) =>
       }
     }
     persist() {
-      return StorageManager.#check(this, 'persist');
+      if (!(#brand in this)) return PromiseC.reject(new TypeErrorC("Failed to execute 'persist' on 'StorageManager': Illegal invocation"));
+      return whenActivated(() => StorageManager.#check(this, 'persist'));
     }
     // Static, so a call on a foreign receiver rejects instead of throwing on `this.#check`.
     static #check(self, name) {
@@ -130,6 +131,11 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         module.get_atom("getDirectory")?.as_object().ok_or_else(unavailable)?.call(None, &[])
     })?;
     let directory = Persistent::new(s, directory.value());
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    let when_activated = Persistent::new(s, when_activated.value());
     let factory = s.eval(SCRIPT, Some("pyro://internal/storage-manager.js"), 1)?;
     let window = s.boolean(!crate::worker_scope::is_worker(s));
     let secure = crate::worker_scope::secure_worker(s).unwrap_or_else(|| crate::secure_context::secure(s, page));
@@ -139,7 +145,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         s.null()
     };
     let module = factory.as_object().ok_or_else(unavailable)?.call(None,
-        &[estimate.get(s), directory.get(s), slot, window, s.boolean(secure)])?;
+        &[estimate.get(s), directory.get(s), slot, window, s.boolean(secure), when_activated.get(s)])?;
     s.set_hidden(holder, KEY, module)?;
     module.as_object().ok_or_else(unavailable)
 }

@@ -75,6 +75,8 @@ pub enum ResourceKind {
     Stylesheet,
     Iframe,
     Image,
+    /// A `<link rel=icon>` favicon fetch (`Sec-Fetch-Dest: empty`, `no-cors`, CSP `img-src`).
+    Icon,
     /// A web font (a renderer's `@font-face` source).
     Font,
     /// An `<audio>` element's media resource.
@@ -141,6 +143,8 @@ pub enum Purpose {
         prerender: bool,
         user_activated: bool,
     },
+    /// A `<link rel=prefetch as=...>` hint whose `as` overrides the `Sec-Fetch-Dest` header.
+    PrefetchAs(pyro_net::Destination),
 }
 
 /// The response head of a speculation-rules prefetch, left by the loader for the prefetch cache.
@@ -240,10 +244,13 @@ impl FetchRequest {
         // (scripts, stylesheets, images, media, objects, prefetch without `crossorigin`).
         if matches!(
             self.kind,
-            ResourceKind::Stylesheet
+            ResourceKind::Document
+                | ResourceKind::Iframe
+                | ResourceKind::Stylesheet
                 | ResourceKind::Script
                 | ResourceKind::Prefetch
                 | ResourceKind::Image
+                | ResourceKind::Icon
                 | ResourceKind::Audio
                 | ResourceKind::Video
                 | ResourceKind::SvgImage
@@ -603,8 +610,12 @@ impl ResourceLoader for NetLoader {
             // Opaque Response Blocking judges what its decoder would be given.
             ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
+            ResourceKind::Icon => pyro_net::Destination::Other,
             // Destination "": `Other` sends `Sec-Fetch-Dest: empty` in no-cors mode.
-            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
+            ResourceKind::Prefetch => match &request.purpose {
+                Some(Purpose::PrefetchAs(dest)) => *dest,
+                _ => pyro_net::Destination::Prefetch,
+            },
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
             ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
@@ -641,6 +652,7 @@ impl ResourceLoader for NetLoader {
         }
         if let Some(page) = browser.page(request.page) {
             req.defaults = page.request_defaults.clone();
+            req.defaults.ch_viewport = Some((page.viewport.width, page.viewport.height));
             // Mixed Content / Upgrade Insecure Requests: the requesting document's state (for a
             // nested navigation the embedding document's); a top-level navigation has none.
             if request.kind != ResourceKind::Document {
@@ -694,10 +706,18 @@ impl ResourceLoader for NetLoader {
             }
             if request.kind == ResourceKind::Document {
                 req.top_level_site = pyro_net::cookies::partition_key(&req.url);
+                req.pool_partition = req.top_level_site.clone().or_else(|| Some(format!("opaque-page:{}", request.page.0)));
             } else {
                 // Nested navigations use their embedding document. Other
                 // resources use the initiating document's complete frame chain.
                 req.top_level_site = document.as_ref().and_then(|d| d.cookie_partition_key());
+                req.pool_partition = document.as_ref().map(|d| {
+                    if d.has_opaque_origin() || d.main_world_realm().is_some_and(|r| r.origin().is_none()) {
+                        d.origin_key()
+                    } else {
+                        d.cookie_partition_key().unwrap_or_else(|| format!("opaque:{}", d.storage_top_id()))
+                    }
+                });
                 req.cross_site_ancestor = document.is_none_or(|d| d.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite);
             }
         }
@@ -705,10 +725,11 @@ impl ResourceLoader for NetLoader {
             req.mode = pyro_net::RequestMode::Cors;
         } else if request.kind == ResourceKind::Track {
             req.mode = pyro_net::RequestMode::SameOrigin;
-        } else if request.kind == ResourceKind::Fetch {
-            // `<link rel=preload as=fetch>` without `crossorigin`: HTML "create a potential-CORS
-            // request" makes it no-cors (destination "" alone would make it CORS, as for
-            // `fetch()`), so a service worker may answer it with an opaque response, as in Chrome.
+        } else if matches!(request.kind, ResourceKind::Fetch | ResourceKind::Prefetch) {
+            // `<link rel=preload as=fetch>` or `<link rel=prefetch>` without `crossorigin`: HTML
+            // "create a potential-CORS request" makes it no-cors (even when `PrefetchAs` sets a
+            // destination such as `fetch` or `document`), so a service worker may answer with an
+            // opaque response, as in Chrome.
             req.mode = pyro_net::RequestMode::NoCors;
         }
         req.credentials = request.effective_credentials();
@@ -717,7 +738,14 @@ impl ResourceLoader for NetLoader {
             // share it): a navigation resolves it (a frame's only within its embedding
             // document's top-level site), any other fetch only for a document of the URL's
             // origin and top-level site; else it fails as a revoked URL.
-            req.blob = blob_body(browser, &request, req.url.as_str());
+            req.blob = blob_body(browser, &request, req.url.as_str()).or_else(|| {
+                let frame = request
+                    .frame_id
+                    .as_deref()
+                    .and_then(|id| browser.page(request.page)?.frames.key_of(id))?;
+                let (bytes, mime) = browser.doc(frame)?.preloads.pending_blob(req.url.as_str())?;
+                Some(pyro_net::BlobBody { bytes, mime })
+            });
         }
         if !matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
             req.origin = Some(
@@ -781,6 +809,8 @@ impl ResourceLoader for NetLoader {
                     req.headers.insert(pyro_net::http::HeaderName::from_static("sec-speculation-tags"), value);
                 }
             }
+        } else if request.kind == ResourceKind::Prefetch {
+            req.headers.insert(pyro_net::http::HeaderName::from_static("sec-purpose"), pyro_net::http::HeaderValue::from_static("prefetch"));
         }
         let prefetch_head = match &request.purpose {
             Some(Purpose::Prefetch { head, .. }) => Some(head.clone()),
@@ -789,6 +819,9 @@ impl ResourceLoader for NetLoader {
         if let Some(Purpose::Navigation { reload, history, prerender, user_activated }) = &request.purpose {
             req.is_reload_navigation = *reload;
             req.is_history_navigation = *history;
+            if *reload {
+                req.cache = pyro_net::CacheMode::NoCache;
+            }
             req.user_activated = *user_activated;
             if *prerender {
                 req.headers.insert(
@@ -819,7 +852,7 @@ impl ResourceLoader for NetLoader {
                         || (d.main_frame.owner.is_none()
                             && browser.page(request.page).and_then(|p| p.popup_sandbox).is_some_and(|f| f.downloads_blocked))
                 });
-        if let Some(start) = part.map(|p| p.start).filter(|&s| s > 0) {
+        if let Some(start) = part.map(|p| p.start) {
             if let Ok(value) = pyro_net::http::HeaderValue::from_str(&format!("bytes={start}-")) {
                 req.headers.insert(pyro_net::http::header::RANGE, value);
             }
@@ -919,17 +952,6 @@ impl ResourceLoader for NetLoader {
                 }
                 req.prefetch_redirect_stop = Some(std::sync::Arc::new(stop));
             }
-        } else if request.kind == ResourceKind::Document {
-            if let Some(route) = service_worker.take() {
-                let initiator = browser
-                    .page(request.page)
-                    .filter(|p| !p.nav.is_initial_blank())
-                    .and_then(|p| p.main_frame.page_dom.clone());
-                service_worker = Some(match initiator {
-                    Some(initiator) => route.with_initiator_client(&initiator),
-                    None => route,
-                });
-            }
         }
         // A preloaded static file: answered here, on the browser thread, with
         // no I/O-thread round trip. Observers still get the Network events.
@@ -1022,6 +1044,15 @@ impl ResourceLoader for NetLoader {
         if request.kind == ResourceKind::ModuleScript {
             module_trace!("sent to the network {}", req.url);
         }
+        let link_target = (!document
+            && !matches!(
+                request.kind,
+                ResourceKind::Prefetch
+                    | ResourceKind::Download
+                    | ResourceKind::SpeculationRules
+                    | ResourceKind::Dictionary
+            ))
+        .then(|| (request.page, req.frame_id.clone(), req.loader_id.clone()));
         let mut head: Option<pyro_net::ResponseHead> = None;
         let mut body: Vec<u8> = Vec::new();
         // A navigation's Cross-Origin-Opener-Policy per redirect response (the final one joins at the end).
@@ -1200,6 +1231,18 @@ impl ResourceLoader for NetLoader {
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
                         )
+                    } else if link_target.is_some() && h.headers.contains_key(http::header::LINK) {
+                        let mut links = crate::preload::link_header_fetches(
+                            h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                            &h.url,
+                        );
+                        // Fetch / HTML: Link headers on subresources ignore `referrerpolicy` and use
+                        // `no-referrer` (and do not trigger prefetch).
+                        links.retain(|l| l.kind != ResourceKind::Prefetch);
+                        for l in &mut links {
+                            l.referrer_policy = Some(pyro_net::ReferrerPolicy::NoReferrer);
+                        }
+                        links
                     } else {
                         Vec::new()
                     },
@@ -1296,9 +1339,27 @@ impl ResourceLoader for NetLoader {
                     let referrer_policy = pyro_net::ReferrerPolicy::from_header(
                         eh_headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
                     );
+                    let eh_allowlist = {
+                        let joined = |name: &str| {
+                            let values: Vec<&str> =
+                                eh_headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                            (!values.is_empty()).then(|| values.join(", "))
+                        };
+                        let (enforce, report_only) =
+                            (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
+                        if enforce.is_none() && report_only.is_none() {
+                            None
+                        } else {
+                            pyro_net::connection_allowlist::ConnectionPolicy::from_headers(
+                                enforce.as_deref(),
+                                report_only.as_deref(),
+                                &eh_url,
+                            )
+                        }
+                    };
                     if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
                         let _ = handle.post(move |b: &mut Browser| {
-                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy);
+                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy, eh_allowlist);
                         });
                     }
                 }
@@ -1505,7 +1566,20 @@ impl ResourceLoader for NetLoader {
                 };
                 // Err: the browser thread has exited; nothing to deliver.
                 let priority = priority.clone();
-                let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, result));
+                let link_target = link_target.clone();
+                let _ = handle.post(move |b: &mut Browser| {
+                    if let (Some((page_id, frame_id, loader_id)), Ok(ref res)) = (&link_target, &result) {
+                        if !res.link_fetches.is_empty() {
+                            b.subresource_link_headers(
+                                *page_id,
+                                frame_id.as_deref(),
+                                loader_id.as_deref(),
+                                res.link_fetches.clone(),
+                            );
+                        }
+                    }
+                    b.fetch_ready(priority, id, result);
+                });
             }
             pyro_net::ResponseEvent::Failed(e) => {
                 if streaming {
@@ -1580,7 +1654,7 @@ impl ResourceLoader for NetLoader {
                 }));
             }
         }
-        let hop_eligible = document && request.purpose.is_none() && part.is_none();
+        let hop_eligible = document && !matches!(request.purpose, Some(Purpose::Prefetch { .. })) && part.is_none();
         let stop = if hop_eligible && service_worker.is_none() { navigation_redirect_stop(browser, request.page) } else { None };
         let mut hops: Option<std::sync::Arc<NavigationHops>> = None;
         let sink = if hop_eligible && (service_worker.is_some() || stop.is_some()) {
@@ -1691,13 +1765,15 @@ fn navigation_redirect_stop(browser: &Browser, page: PageId) -> Option<std::sync
 fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
     let mut redirect: Option<pyro_net::ResponseHead> = None;
     Box::new(move |event| match event {
-        pyro_net::ResponseEvent::Response(head) => {
-            let is_followable_redirect = head.kind == pyro_net::ResponseKind::OpaqueRedirect
-                || (matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
-                    && head.headers.contains_key(pyro_net::http::header::LOCATION));
+        pyro_net::ResponseEvent::Response(mut head) => {
+            let is_followable_redirect = matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && head.headers.contains_key(pyro_net::http::header::LOCATION);
             if is_followable_redirect {
                 redirect = Some(head);
             } else {
+                if head.kind == pyro_net::ResponseKind::OpaqueRedirect {
+                    head.kind = pyro_net::ResponseKind::Basic;
+                }
                 forward_hop_event(&hops, pyro_net::ResponseEvent::Response(head));
             }
         }
@@ -1715,8 +1791,12 @@ fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
                 // request the next hop continues from has the method and body that hop left,
                 // not the loader's original (a POST a 302 turned into GET stays a GET).
                 let mut inner = hops.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                carry_redirect(&mut inner.req, *status, from.origin() != to.origin());
+                inner.req.record_hop_site();
+                carry_redirect(&mut inner.req, *status, from, to);
                 inner.chain.redirect(from, headers);
+                inner.req.referrer = inner.chain.referrer.clone();
+                inner.req.referrer_policy = inner.chain.policy;
+                inner.req.url = to.clone();
             }
             forward_hop_event(&hops, other);
         }
@@ -1764,8 +1844,19 @@ fn redirect_location(bytes: &[u8]) -> String {
 /// (301/302) or any other non-GET/HEAD method (303) into a body-less GET, and a cross-origin hop
 /// drops `Authorization` and `Cookie`. Applied to `req`, the request the hop that got the redirect
 /// sent, so the next hop continues from that hop's method and body.
-fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCode, cross_origin: bool) {
+fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCode, from: &url::Url, to: &url::Url) {
     use pyro_net::http::{header, Method, StatusCode};
+    let cross_origin = from.origin() != to.origin();
+    let prev_cross = req
+        .origin
+        .as_deref()
+        .or(req.initiator_origin.as_deref())
+        .and_then(|o| url::Url::parse(o).ok())
+        .or_else(|| req.referrer.clone())
+        .is_some_and(|u| pyro_net::referrer::FetchSite::of(Some(&u), from) == pyro_net::referrer::FetchSite::CrossSite);
+    if prev_cross || pyro_net::referrer::FetchSite::of(Some(from), to) == pyro_net::referrer::FetchSite::CrossSite {
+        req.cross_site_redirect = true;
+    }
     if (status == StatusCode::SEE_OTHER && req.method != Method::HEAD && req.method != Method::GET)
         || (matches!(status.as_u16(), 301 | 302) && req.method == Method::POST)
     {
@@ -1776,6 +1867,14 @@ fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCod
         }
     }
     if cross_origin {
+        let same_origin_hop = req
+            .origin
+            .as_deref()
+            .and_then(|o| url::Url::parse(o).ok())
+            .is_some_and(|o| pyro_net::cors::same_origin(&o, from));
+        if !same_origin_hop && (req.mode == pyro_net::RequestMode::Cors || !matches!(req.method, Method::GET | Method::HEAD)) {
+            req.origin_tainted = true;
+        }
         req.headers.remove(header::AUTHORIZATION);
         req.headers.remove(header::COOKIE);
     }
@@ -1824,7 +1923,8 @@ fn advance_hop(inner: &mut HopInner, head: pyro_net::ResponseHead) -> Hop {
     // The loader's bookkeeping of the redirect (opener policies, referrer chain).
     (inner.sink)(pyro_net::ResponseEvent::Redirect { from: from.clone(), to: target.clone(), status, headers: head.headers.clone() });
     let req = &mut inner.req;
-    carry_redirect(req, status, cross_origin);
+    req.record_hop_site();
+    carry_redirect(req, status, &from, &target);
     inner.chain.redirect(&from, &head.headers);
     req.referrer = inner.chain.referrer.clone();
     req.referrer_policy = inner.chain.policy;
@@ -1860,7 +1960,7 @@ fn run_hop(browser: &mut Browser, hops: std::sync::Arc<NavigationHops>, head: py
                         inner.last_client.as_ref().filter(|(last, _)| *last == origin).map(|(_, id)| id.clone())
                     };
                     if let (Some(id), Some(page)) = (kept, browser.page(page)) {
-                        route.keep_resulting_client(&page.frames.settings.borrow().services, &id, req.frame_id.as_deref());
+                        route.keep_resulting_client(&page.frames.settings.borrow().services, &id, req.frame_id.as_deref(), &origin);
                     }
                     hops.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_client =
                         Some((origin, route.resulting_client().to_owned()));
@@ -2247,7 +2347,7 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
         ResourceKind::ModuleScript => request.module.map_or(RequestDest::Script, pyro_webapi::csp::module_dest),
         ResourceKind::Stylesheet => RequestDest::Style,
         ResourceKind::Iframe => RequestDest::Frame,
-        ResourceKind::Image => RequestDest::Image,
+        ResourceKind::Image | ResourceKind::Icon => RequestDest::Image,
         ResourceKind::Font => RequestDest::Font,
         ResourceKind::Audio | ResourceKind::Video | ResourceKind::Track => RequestDest::Media,
         ResourceKind::Object | ResourceKind::SvgImage => RequestDest::Object,
@@ -2263,6 +2363,13 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
         // `out-of-document-rule-set` CSPExemption case).
         ResourceKind::SpeculationRules | ResourceKind::WebBundle => return None,
     })
+}
+
+pub(crate) fn csp_request_for(request: &FetchRequest, url: url::Url, dest: pyro_net::csp::RequestDest) -> pyro_net::csp::CspRequest {
+    let mut check = pyro_net::csp::CspRequest::new(url, dest);
+    check.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
+    check.is_track = request.kind == ResourceKind::Track;
+    check
 }
 
 impl Browser {
@@ -2282,7 +2389,7 @@ impl Browser {
         let Some(dest) = csp_dest(request) else { return Some(done) };
         let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return Some(done) };
         let Ok(url) = url::Url::parse(&request.url) else { return Some(done) };
-        let mut check = pyro_net::csp::CspRequest::new(url, dest);
+        let mut check = csp_request_for(request, url, dest);
         check.initiator = pyro_net::csp::ScriptInitiator::Element { nonce: nonce.to_owned(), parser_inserted: false };
         match pyro_webapi::csp::check_request(&bindings, check, None) {
             Ok(None) => Some(done),
@@ -2311,8 +2418,14 @@ impl Browser {
         let Some(dest) = csp_dest(request) else { return Some(done) };
         let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return Some(done) };
         let Ok(url) = url::Url::parse(&request.url) else { return Some(done) };
-        let mut check = pyro_net::csp::CspRequest::new(url, dest);
-        check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, false);
+        let mut check = csp_request_for(request, url, dest);
+        let parser_inserted = request.kind != ResourceKind::ModuleScript
+            && bindings
+                .dom
+                .borrow()
+                .element(el)
+                .is_ok_and(|e| e.flags & pyro_dom::node::element_flags::PARSER_INSERTED != 0);
+        check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, parser_inserted);
         match pyro_webapi::csp::check_request(&bindings, check, None) {
             Ok(None) => Some(done),
             Ok(Some(guard)) => {
@@ -2360,7 +2473,7 @@ fn csp_precheck(browser: &mut Browser, mut request: FetchRequest, done: FetchDon
     let Some(list) = pyro_webapi::csp::policy_list(&document) else { return Some((request, done)) };
     let Ok(url) = url::Url::parse(&request.url) else { return Some((request, done)) };
     let silent = matches!(request.kind, ResourceKind::Script | ResourceKind::ModuleScript);
-    let check = pyro_net::csp::CspRequest::new(url, dest);
+    let check = csp_request_for(&request, url, dest);
     let outcome = list.pre_request(&check);
     if !silent {
         pyro_webapi::csp::report(&document, outcome.violations, None);
@@ -3136,12 +3249,13 @@ impl ModuleFetcher for PageModuleFetcher {
                     ..ScriptFetch::default()
                 };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
-            } else if ty != ModuleType::JavaScript || opts.credentials.is_some() {
+            } else if opts.credentials.is_some() {
                 let opts = ScriptFetch { module: Some(ty), ..opts };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
             } else {
                 // A modulepreload of this URL already fetched (or is fetching) it
-                // as a JavaScript module.
+                // as this module type.
+                let opts = ScriptFetch { module: Some(ty), ..opts };
                 b.fetch_imported_module(page, url, opts, Box::new(complete));
             }
         });
@@ -3277,7 +3391,7 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
     let header = &body[..body.len().min(1445)];
     let start = header.iter().position(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ')).unwrap_or(header.len());
     let rest = &header[start..];
-    const HTML: [&[u8]; 17] = [
+    const HTML: [&[u8]; 16] = [
         b"<!DOCTYPE HTML",
         b"<HTML",
         b"<HEAD",
@@ -3294,7 +3408,6 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
         b"<BODY",
         b"<BR",
         b"<P",
-        b"<!--",
     ];
     for pattern in HTML {
         if rest.len() > pattern.len()
@@ -3303,6 +3416,9 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
         {
             return Some("text/html");
         }
+    }
+    if rest.starts_with(b"<!--") {
+        return Some("text/html");
     }
     if rest.starts_with(b"<?xml") {
         return Some("text/xml");
@@ -3314,6 +3430,24 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
     // Binary data bytes (MIME Sniffing § 3): an image, media or archive keeps its type.
     let binary = |b: &u8| matches!(b, 0x00..=0x08 | 0x0B | 0x0E..=0x1A | 0x1C..=0x1F);
     (!header.iter().any(binary)).then_some("text/plain")
+}
+
+/// MIME Sniffing § 7.2 "rules for distinguishing if a resource is text or binary":
+/// when the supplied type is `text/plain` (without `nosniff` and without a non-Apache-bug
+/// charset), binary bytes without a UTF-8/UTF-16 BOM sniff to `application/octet-stream`.
+fn sniff_text_plain_is_binary(resource: &Resource) -> bool {
+    if resource.nosniff
+        || resource.mime != "text/plain"
+        || !resource.charset.as_deref().is_none_or(|c| matches!(c, "iso-8859-1" | "utf-8"))
+    {
+        return false;
+    }
+    let header = &resource.body[..resource.body.len().min(1445)];
+    if header.starts_with(&[0xFE, 0xFF]) || header.starts_with(&[0xFF, 0xFE]) || header.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        return false;
+    }
+    header.iter().any(|b| matches!(b, 0x00..=0x08 | 0x0B | 0x0E..=0x1A | 0x1C..=0x1F))
 }
 
 /// `scheme://host[:port]` of an absolute URL, or `"null"`.
@@ -3820,7 +3954,9 @@ impl Browser {
                     }
                     Ok(resource)
                         if (200..300).contains(&resource.status)
-                            && resource.content_disposition.as_deref().is_some_and(is_attachment) =>
+                            && (resource.content_disposition.as_deref().is_some_and(is_attachment)
+                                || resource.mime == "application/octet-stream"
+                                || sniff_text_plain_is_binary(&resource)) =>
                     {
                         // A Content-Disposition: attachment response turns the
                         // navigation into a download: nothing commits (Chrome
@@ -4427,7 +4563,23 @@ impl Browser {
         if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) || !is_local_scheme(url) {
             return self.local_scheme_csp(page, url);
         }
-        if !url.starts_with("about:srcdoc") {
+        // HTML / Fetch: a `blob:` URL's policy container comes from the environment that created it
+        // (its blob URL entry's creator), rather than a same-origin initiator that later navigates to it.
+        if url.starts_with("blob:") {
+            if let Some(creator) = blob_creator(self, page.page, url)
+                .and_then(|(host, key)| host.page_dom(key))
+                .map(|dom| pyro_webapi::csp::InheritedCsp::of(&dom))
+            {
+                return Some(creator);
+            }
+        }
+        if url.starts_with("about:srcdoc") {
+            if opts.reason == crate::NavigationReason::History {
+                if let Some(csp) = opts.initiator_csp.as_ref() {
+                    return Some((**csp).clone());
+                }
+            }
+        } else {
             let from = opts
                 .initiator_csp
                 .as_ref()
@@ -4502,8 +4654,12 @@ impl Browser {
     /// navigation) or one started with a user activation, of a top-level document that has no
     /// opener (a popup `window.open` made keeps one unless `noopener`), or of a frame
     /// same-origin with its top-level document. A traversal and a frame's `src` never do.
-    fn text_directive_allowed(&self, page: FrameKey, opts: &NavigateOpts, url: &str) -> bool {
+    fn text_directive_allowed(&self, page: FrameKey, opts: &NavigateOpts, url: &str, mime: &str) -> bool {
         use crate::NavigationReason;
+        let essence = pyro_net::parse_content_type(mime).0;
+        if !essence.eq_ignore_ascii_case("text/html") && !essence.eq_ignore_ascii_case("text/plain") {
+            return false;
+        }
         let Some(state) = self.doc(page) else { return false };
         let gesture = state.nav.directive_gesture.get();
         let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return false };
@@ -4511,12 +4667,16 @@ impl Browser {
             let top_origin = self.doc(FrameKey::from(page.page)).map(|d| d.main_frame.origin.clone());
             return matches!(opts.reason, NavigationReason::Script | NavigationReason::Anchor | NavigationReason::FormGet) && gesture == Some(true) && top_origin.as_deref() == Some(origin_of(url).as_str());
         }
-        // A window that kept its opener invokes none (the opener could read the scroll position
-        // through the document).
-        let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some()
-            && !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
-        if has_opener {
-            return false;
+        // A window that kept a cross-origin opener invokes none (the opener could read the scroll
+        // position through a cross-origin side channel). A same-origin opener already shares access.
+        let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+        let opener_cleared = host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
+        if let (Some(opener_host), false) = (has_opener, opener_cleared) {
+            let opener_origin = opener_host.frame(FrameKey::from(opener_host.page)).map(|f| f.origin);
+            let same_origin_opener = opener_origin.as_deref().is_some_and(|o| o != "null" && o == origin_of(url));
+            if !same_origin_opener {
+                return false;
+            }
         }
         match opts.reason {
             NavigationReason::AddressBar => opts.cdp_request_id.is_some() || gesture != Some(false),
@@ -4567,7 +4727,7 @@ impl Browser {
         let mut text_directive = None;
         if unreachable.is_none() {
             if let Some((url, directives)) = strip_fragment_directive(&resource.url) {
-                let allowed = self.text_directive_allowed(page, opts, &resource.url);
+                let allowed = self.text_directive_allowed(page, opts, &resource.url, &resource.mime);
                 text_directive = Some((directives, allowed));
                 resource.url = url.clone();
                 stripped = NavigateOpts { url, ..opts.clone() };
@@ -4713,12 +4873,25 @@ impl Browser {
         if group_switch {
             self.view_transition_blocked_next = Some(page);
         }
+        let js_prior_dom = if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) {
+            self.doc(page).and_then(|d| d.main_frame.page_dom.clone())
+        } else {
+            None
+        };
+        let prev_top_frame = (page.child.is_none() && !error_document)
+            .then(|| self.doc(page).map(|d| (d.main_frame.origin.clone(), d.nav.is_initial_blank())))
+            .flatten();
         let committed = self.commit_document(page, opts, loader_id.clone(), &origin, history, unreachable);
         if let Some(nav) = &nav {
             nav.set_incoming_fetch(None);
         }
         committed?;
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()).ok_or(JsError::ContextDestroyed)?;
+        if let Some(prior) = js_prior_dom {
+            if !page_dom.has_opaque_origin() && prior.origin_key() == page_dom.origin_key() {
+                page_dom.share_document_domain(&prior);
+            }
+        }
         if !(200..300).contains(&resource.status) {
             page_dom.add_bfcache_blocking_reason("response-status-not-ok");
         }
@@ -4741,9 +4914,13 @@ impl Browser {
         // (`window.originAgentCluster`); a sandboxed document's origin is opaque, so it decides nothing.
         if origin != "null" && !page_dom.has_opaque_origin() {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                let requested =
-                    resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
+                let requested = resource.origin_agent_cluster
+                    && crate::window::top_level_origin_keying_secure(&host, page, &resource.url);
                 host.record_origin_keying(&origin, requested);
+                page_dom.set_origin_keyed(host.origin_keyed(&origin));
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
+                    page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
+                }
             }
         }
         // HTML "enforce a response's cross-origin opener policy": a top-level document whose
@@ -4762,10 +4939,11 @@ impl Browser {
                             // `bindings.rs` keyed it before the COOP decision, with the old group.
                             host.enter_new_browsing_context_group();
                             if origin != "null" && !page_dom.has_opaque_origin() {
-                                let requested = resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
+                                let requested = resource.origin_agent_cluster
+                                    && crate::window::top_level_origin_keying_secure(&host, page, &resource.url);
                                 host.record_origin_keying(&origin, requested);
                             }
-                            if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
+                            if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
                                 page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
                             }
                         }
@@ -4796,6 +4974,24 @@ impl Browser {
                         p.main_frame.name.clear();
                     }
                     self.sync_root(page.page);
+                } else if let Some((old_origin, was_initial_blank)) = prev_top_frame {
+                    // HTML "commit a navigation" / "reset the browsing context name":
+                    // clear window.name on a cross-origin navigation in a top-level
+                    // browsing context without a live opener (not from initial about:blank
+                    // and not to about:blank).
+                    let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some()
+                        && !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
+                    if !has_opener
+                        && !was_initial_blank
+                        && resource.url != "about:blank"
+                        && (old_origin == "null" || origin == "null" || old_origin != origin)
+                    {
+                        host.root.borrow_mut().name.clear();
+                        if let Some(p) = self.page_mut(page.page) {
+                            p.main_frame.name.clear();
+                        }
+                        self.sync_root(page.page);
+                    }
                 }
             }
         }
@@ -4828,6 +5024,14 @@ impl Browser {
             ),
         }
         page_dom.set_last_modified(resource.last_modified);
+        let http_status = if !error_document
+            && (resource.url.starts_with("http://") || resource.url.starts_with("https://"))
+        {
+            resource.status
+        } else {
+            0
+        };
+        page_dom.set_document_status(http_status);
         let dom = page_dom.dom.clone();
         let doc = page_dom.document();
         // A page that bypasses CSP (`Page.setBypassCSP`) records no policy, from a header or a
@@ -4861,7 +5065,7 @@ impl Browser {
         page_dom.set_document_isolation(isolation);
         if isolation != 0 {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
                     page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
                 }
             }
@@ -4873,6 +5077,11 @@ impl Browser {
         let inherited_integrity = inherited.as_ref().and_then(|i| i.integrity_policy.clone());
         if let Some(inherited) = inherited.filter(|_| !bypass_csp && resource.header_csp.is_none()) {
             inherited.apply(&page_dom);
+        }
+        if resource.url == "about:srcdoc" && !matches!(history, HistoryHandling::Traverse) {
+            if let Some(d) = self.doc(page) {
+                d.nav.set_current_local_csp(Some(std::sync::Arc::new(pyro_webapi::csp::InheritedCsp::of(&page_dom))));
+            }
         }
         // The document's own `Connection-Allowlist` (a local-scheme document's, inherited just above,
         // stands: its resource carries none).
@@ -4966,10 +5175,18 @@ impl Browser {
         // inherited one was set when the document was made (`bindings::create`).
         page_dom.set_permissions_policy_headers(resource.permissions_policy.as_deref());
         let coi_allowed = pyro_webapi::permissions_policy::feature_allowed(&page_dom, "cross-origin-isolated");
-        let coep_isolated = coi_allowed
-            && embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
+        let coop_coep_isolated = embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
             && self.page(page.page).is_some_and(|p| p.frames.coop_value() == CoopValue::SameOriginPlusCoep);
-        let cross_origin_isolated = secure && (coep_isolated || isolation != 0);
+        let cluster_isolated = secure && (coop_coep_isolated || isolation != 0);
+        let cross_origin_isolated = coi_allowed && cluster_isolated;
+        if cluster_isolated {
+            page_dom.set_origin_keyed(true);
+            if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
+                    page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
+                }
+            }
+        }
         page_dom.set_cross_origin_isolated(cross_origin_isolated);
         if cross_origin_isolated {
             if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
@@ -5292,6 +5509,7 @@ impl Browser {
     /// cryptographic nonce were taken at its end tag (`source`, `nonce`),
     /// before blocking stylesheets held it.
     fn prepare_script_with(&mut self, page: FrameKey, node: NodeId, source: Option<String>, nonce: Option<String>) {
+        self.flush_pending_shadow_adopted(page);
         let Some(load) = self.doc(page).and_then(|p| p.filter_map(|p| p.load.as_ref())) else { return };
         let dom = load.dom.clone();
         let base = load.url.clone();
@@ -5433,7 +5651,14 @@ impl Browser {
         };
         // CSP: an inline script runs only if `script-src-elem` allows it (its nonce, a hash of
         // its text, 'unsafe-inline'); a blocked one is skipped, with no event.
-        if src_url.is_none() && !self.inline_script_allowed(page, &info, nonce.as_deref()) {
+        if src_url.is_none()
+            && (!self.inline_script_allowed(page, &info, nonce.as_deref())
+                || !pyro_webapi::signature_sri::inline_script_allowed(
+                    info.signature.as_deref(),
+                    info.integrity.as_deref(),
+                    &info.inline_text,
+                ))
+        {
             return;
         }
         if src_url.is_some() || ty == ScriptType::Module {
@@ -5547,14 +5772,13 @@ impl Browser {
             && opts.integrity.is_none()
             && opts.referrer_policy.is_none()
             && opts.credentials.is_none()
-            && opts.module.is_none_or(|ty| ty == ModuleType::JavaScript)
-            && opts.crossorigin.as_deref().is_none_or(|c| !c.eq_ignore_ascii_case("use-credentials"));
+            && opts.module.is_none_or(|ty| ty == ModuleType::JavaScript);
         if shared {
             // HTML / CSP3: if `<link rel="modulepreload">` already fetched this URL into the
             // document's module map, `<script type="module" src="...">` reuses that entry without
             // starting a new fetch or running a second `script-src` check (which would fail
             // `'strict-dynamic'` on a parser-inserted `<script>`).
-            let already_preloaded = self.doc(page).is_some_and(|d| d.preloads.has_module(&url));
+            let already_preloaded = self.doc(page).is_some_and(|d| d.preloads.has_module(&url, ModuleType::JavaScript));
             let guard = if already_preloaded {
                 None
             } else {
@@ -5571,7 +5795,12 @@ impl Browser {
             };
             let options = self.script_fetch_options(page, &opts);
             self.note_script_fetch_options(page, &url, options);
-            let shared_opts = ScriptFetch { csp_checked: guard, element: opts.element, ..ScriptFetch::default() };
+            let shared_opts = ScriptFetch {
+                csp_checked: guard,
+                element: opts.element,
+                crossorigin: opts.crossorigin,
+                ..ScriptFetch::default()
+            };
             self.fetch_imported_module(page, url, shared_opts, Box::new(done));
         } else {
             self.fetch_script(page, url, kind, opts, done);
@@ -5650,7 +5879,10 @@ impl Browser {
         let dest = module.map_or(pyro_net::csp::RequestDest::Script, pyro_webapi::csp::module_dest);
         let mut check = pyro_net::csp::CspRequest::new(parsed, dest);
         match (element, descendant_nonce) {
-            (Some(el), _) => check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, parser_inserted),
+            (Some(el), _) => {
+                check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, parser_inserted);
+                check.raw_url = bindings.dom.borrow().get_attribute(el, "src").ok().flatten().map(str::to_owned);
+            }
             (None, Some(nonce)) => check.initiator = pyro_net::csp::ScriptInitiator::Descendant { nonce: nonce.to_owned() },
             (None, None) => {}
         }
@@ -5751,9 +5983,15 @@ impl Browser {
         // JSON and CSS modules have the destinations `json` and `style`, which the policy does not block
         // (Chrome loads both under an enforced `blocked-destinations=(script)` with no report).
         let script_destination = !matches!(module, Some(ModuleType::Json | ModuleType::Css));
-        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked && script_destination) {
+        let style_destination = module == Some(ModuleType::Css);
+        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked && (script_destination || style_destination)) {
             let metadata = integrity.as_deref().unwrap_or_default();
-            if pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors) {
+            let blocked = if style_destination {
+                pyro_webapi::integrity_policy::blocks_style(bindings, &url, metadata, cors)
+            } else {
+                pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors)
+            };
+            if blocked {
                 let error = format!(
                     "Integrity Policy: the script '{url}' has no valid integrity metadata (or is not a CORS request) and was blocked."
                 );
@@ -6281,7 +6519,14 @@ impl Browser {
             }
         };
         // A script the parser did not insert: 'strict-dynamic' trusts it (prepare_inserted_script).
-        if src_url.is_none() && !self.inserted_inline_script_allowed(page, &info) {
+        if src_url.is_none()
+            && (!self.inserted_inline_script_allowed(page, &info)
+                || !pyro_webapi::signature_sri::inline_script_allowed(
+                    info.signature.as_deref(),
+                    info.integrity.as_deref(),
+                    &info.inline_text,
+                ))
+        {
             return;
         }
         match (ty, src_url) {
@@ -6664,6 +6909,7 @@ impl Browser {
             || !state.main_frame.dom_content_loaded
             || state.stylesheets.pending() != 0
             || state.stylesheets.styles_pending()
+            || state.preloads.pending_headers != 0
             || state.images.blocking_load() != 0
             || state.main_frame.page_dom.as_ref().is_some_and(|d| d.media_delays_load())
             || state.main_frame.page_dom.as_ref().is_some_and(|d| d.fonts_delay_load())
@@ -6774,6 +7020,7 @@ impl Browser {
             }
         }
         if let (true, Some(dom)) = (container_load, &frame.page_dom) {
+            self.flush_pending_shadow_adopted(page);
             pyro_webapi::lifecycle::finish_load(dom, dom.document());
         }
         if let Some(parent) = parent_key {
@@ -7441,7 +7688,7 @@ impl Browser {
 fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi::PageDom>>, url: &str, reported_error: Rc<dyn Fn()>) {
     // Long Animation Frames: the module's evaluation (and the microtasks after it) is one entry.
     let _span = bindings.map(|dom| {
-        pyro_webapi::perf::script::ScriptSpan::begin(
+        pyro_webapi::perf::script::ScriptSpan::begin_always(
             dom,
             scope,
             pyro_webapi::perf::script::ScriptKind::ModuleScript,
@@ -7552,10 +7799,16 @@ fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::Scri
 fn register_import_map_str(scope: &pyro_js::Scope<'_>, source: &str, base: &str) -> bool {
     match scope.add_import_map(source, base) {
         Ok(warnings) => {
+            if let Ok(page) = pyro_webapi::target::page_of(scope) {
+                pyro_webapi::css_modules::record_import_map(&page, source, base);
+            }
             warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}")));
             true
         }
         Err(JsError::Unsupported(what)) => {
+            if let Ok(page) = pyro_webapi::target::page_of(scope) {
+                pyro_webapi::css_modules::record_import_map(&page, source, base);
+            }
             scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}"));
             false
         }
@@ -7563,6 +7816,69 @@ fn register_import_map_str(scope: &pyro_js::Scope<'_>, source: &str, base: &str)
             scope.report_exception(&e);
             false
         }
+    }
+}
+
+impl Browser {
+    pub(crate) fn flush_pending_shadow_adopted(&mut self, page: FrameKey) {
+        if self
+            .doc(page)
+            .is_some_and(|d| d.main_frame.page_dom.as_ref().is_some_and(|dom| dom.dom.borrow().has_pending_shadow_adopted()))
+        {
+            self.flush_pending_import_maps(page);
+            if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+                pyro_webapi::css_modules::drain_shadow_adopted(&dom);
+            }
+        }
+    }
+
+    pub(crate) fn fetch_css_module_for_shadow(&mut self, page: FrameKey, url: String) {
+        let Some((bindings, loader_id, base)) = self.doc(page).and_then(|d| {
+            let p = d.main_frame.page_dom.clone()?;
+            Some((p, d.main_frame.loader_id.clone(), d.main_frame.base_url.clone()))
+        }) else {
+            return;
+        };
+        if bindings.is_disposed() || pyro_webapi::css_modules::has_css_module(&bindings, &url) {
+            return;
+        }
+        let doc_id = bindings.document();
+        let opts = ScriptFetch {
+            module: Some(ModuleType::Css),
+            referrer: Some(base),
+            ..ScriptFetch::default()
+        };
+        let fetch_url = url.clone();
+        self.fetch_imported_module(
+            page,
+            url,
+            opts,
+            Box::new(move |b, res| {
+                if b.doc(page).is_none_or(|d| d.main_frame.loader_id != loader_id)
+                    || bindings.is_disposed()
+                    || bindings.document() != doc_id
+                {
+                    return;
+                }
+                match res {
+                    Ok(text) => {
+                        let response_base = b
+                            .doc(page)
+                            .and_then(|p| p.preloads.script_response_url(&fetch_url))
+                            .unwrap_or_else(|| fetch_url.clone());
+                        pyro_webapi::css_modules::complete_css_module(
+                            &bindings,
+                            &fetch_url,
+                            &text,
+                            Some(&response_base),
+                        );
+                    }
+                    Err(_) => {
+                        pyro_webapi::css_modules::fail_css_module(&bindings, &fetch_url);
+                    }
+                }
+            }),
+        );
     }
 }
 

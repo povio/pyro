@@ -344,7 +344,13 @@ input:not([type="range" i], [type="checkbox" i], [type="radio" i]) {
 }
 
 input[type="image" i] {
-    overflow-clip-margin: content-box;
+    overflow: clip !important;
+    overflow-clip-margin: content-box !important;
+}
+
+input[type="color" i] {
+    overflow: clip !important;
+    overflow-clip-margin: 0 !important;
 }
 
 input[type="search" i] {
@@ -513,6 +519,7 @@ input[type="submit"],
 input[type="reset"],
 input[type="button"] {
     overflow: clip !important;
+    overflow-clip-margin: 0 !important;
     white-space: pre;
 }
 
@@ -871,11 +878,20 @@ select option br {
    content to render. */
 
 /* https://html.spec.whatwg.org/multipage/rendering.html#hidden-elements: a hidden embed (any
-   `hidden` value) is an inline box of no size. */
+   `hidden` value) is an inline box of no size; table columns/rows/groups collapse. */
 embed[hidden] {
     display: inline;
     height: 0;
     width: 0;
+}
+
+colgroup[hidden],
+col[hidden],
+thead[hidden],
+tbody[hidden],
+tfoot[hidden],
+tr[hidden] {
+    visibility: collapse;
 }
 
 /* To ensure http://www.w3.org/TR/REC-html40/struct/dirlang.html#style-bidi:
@@ -1835,7 +1851,7 @@ video>img:-moz-native-anonymous {
 }
 
 audio:not([controls]) {
-    display: none !important;
+    display: none;
 }
 
 audio[controls] {

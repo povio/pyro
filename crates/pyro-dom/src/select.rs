@@ -25,7 +25,7 @@ use crate::error::{DomError, DomErrorKind, DomResult};
 use crate::node::{Atom, NodeId, NodeKind, NIL};
 use crate::select_query::FastList;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Impl;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -149,12 +149,16 @@ pub enum PseudoClass {
     Granted,
     XrOverlay,
     AnimatedImage,
+    ToolFormActive,
+    ToolSubmitActive,
     InRange,
     OutOfRange,
     UserValid,
     UserInvalid,
     /// `:state(ident)`: a custom state of the element's `CustomStateSet`.
     State(Atom),
+    /// `:has-slotted` / `:has-slotted(<compound-selector>)`.
+    HasSlotted(Option<Box<SelectorList<Impl>>>),
 }
 
 impl ToCss for PseudoClass {
@@ -178,10 +182,16 @@ impl ToCss for PseudoClass {
                 cssparser::serialize_identifier(s, dest)?;
                 return dest.write_str(")");
             }
+            HasSlotted(None) => return dest.write_str(":has-slotted"),
+            HasSlotted(Some(list)) => {
+                dest.write_str(":has-slotted(")?;
+                list.to_css(dest)?;
+                return dest.write_str(")");
+            }
             _ => {}
         }
         dest.write_str(match self {
-            Lang(_) | Dir(_) | State(_) => unreachable!(),
+            Lang(_) | Dir(_) | State(_) | HasSlotted(_) => unreachable!(),
             AnyLink => ":any-link",
             Link => ":link",
             Visited => ":visited",
@@ -213,6 +223,8 @@ impl ToCss for PseudoClass {
             Granted => ":granted",
             XrOverlay => ":xr-overlay",
             AnimatedImage => ":animated-image",
+            ToolFormActive => ":tool-form-active",
+            ToolSubmitActive => ":tool-submit-active",
             InRange => ":in-range",
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
@@ -320,10 +332,13 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("granted", Granted),
                 ("xr-overlay", XrOverlay),
                 ("animated-image", AnimatedImage),
+                ("tool-form-active", ToolFormActive),
+                ("tool-submit-active", ToolSubmitActive),
                 ("in-range", InRange),
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
                 ("user-invalid", UserInvalid),
+                ("has-slotted", HasSlotted(None)),
             ],
         );
         pc.ok_or_else(|| ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))
@@ -350,6 +365,18 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
         }
         if name.eq_ignore_ascii_case("state") {
             return Ok(PseudoClass::State(Atom::from(parser.expect_ident()?.as_ref())));
+        }
+        if name.eq_ignore_ascii_case("has-slotted") {
+            let list = SelectorList::parse(self, parser, ParseRelative::No)?;
+            let ancestor = list.slice().iter().any(|selector| {
+                selector.iter_raw_match_order().any(|component| {
+                    matches!(component, selectors::parser::Component::Combinator(c) if !c.is_sibling())
+                })
+            });
+            if ancestor {
+                return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
+            }
+            return Ok(PseudoClass::HasSlotted(Some(Box::new(list))));
         }
         Err(ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))
     }
@@ -896,7 +923,18 @@ impl selectors::Element for ElemRef<'_> {
                 && operation.eval_str(&a.value)
         })
     }
-    fn match_non_ts_pseudo_class(&self, pc: &PseudoClass, _ctx: &mut MatchingContext<Impl>) -> bool {
+    fn match_non_ts_pseudo_class(&self, pc: &PseudoClass, ctx: &mut MatchingContext<Impl>) -> bool {
+        if let PseudoClass::HasSlotted(arg) = pc {
+            let Some(slottables) = self.dom.has_slotted_items(self.idx) else {
+                return false;
+            };
+            return match arg {
+                None => true,
+                Some(list) => slottables.into_iter().any(|item| {
+                    self.wrap(item).is_some_and(|el| ctx.nest(|ctx| matches_selector_list(list, el, ctx)))
+                }),
+            };
+        }
         self.dom.matches_state(self.idx, pc)
     }
     fn match_pseudo_element(&self, _pe: &PseudoElement, _ctx: &mut MatchingContext<Impl>) -> bool {
@@ -917,14 +955,17 @@ impl selectors::Element for ElemRef<'_> {
         })
     }
     fn has_class(&self, name: &CssIdent, cs: CaseSensitivity) -> bool {
-        let classes = self.data().classes();
+        let classes = self.dom.effective_classes_idx(self.idx, self.data());
         match cs {
             CaseSensitivity::CaseSensitive => classes.contains(&name.0),
             CaseSensitivity::AsciiCaseInsensitive => classes.iter().any(|c| c.eq_ignore_ascii_case(&name.0)),
         }
     }
     fn has_class_prefix(&self, prefix: &CssIdent, quirks: bool) -> bool {
-        self.data().classes().iter().any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
+        self.dom
+            .effective_classes_idx(self.idx, self.data())
+            .iter()
+            .any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
     }
     fn has_custom_state(&self, name: &CssIdent) -> bool {
         self.dom.has_custom_state_idx(self.idx, &name.0)
@@ -969,6 +1010,11 @@ impl Dom {
     /// fragment, which the document keeps as an atom (`DocumentData::url_target`).
     fn is_url_target(&self, idx: u32) -> bool {
         let n = self.n(idx);
+        if let NodeKind::Document(d) = &self.n(n.owner_doc).kind {
+            if let Some(target_idx) = d.text_target {
+                return idx == target_idx;
+            }
+        }
         let Some(id) = n.element().and_then(|e| e.id_atom()) else { return false };
         if !n.in_document_tree() {
             return false;
@@ -1114,6 +1160,9 @@ impl Dom {
             Granted => self.is_granted_idx(idx),
             XrOverlay => self.is_xr_overlay_idx(idx),
             AnimatedImage => self.is_animated_image_idx(idx),
+            ToolFormActive => self.is_tool_form_active_idx(idx),
+            ToolSubmitActive => self.is_tool_submit_active_idx(idx),
+            HasSlotted(_) => false,
         }
     }
 
@@ -1320,8 +1369,8 @@ impl Dom {
                         let want = if html_doc && e.is_html() { lower } else { name };
                         e.name.local == **want
                     }
-                    // The class atoms parsed when the attribute was written.
-                    Some(Simple::Class(name)) => e.has_class(name),
+                    // The class atoms parsed when the attribute was written (or SMIL-animated).
+                    Some(Simple::Class(name)) => self.effective_has_class(cur, e, name),
                     Some(Simple::Attr(name, lower)) => {
                         let want = if html_doc && e.is_html() { lower } else { name };
                         e.attrs.iter().any(|a| a.name.ns == ns!() && a.name.local == **want)

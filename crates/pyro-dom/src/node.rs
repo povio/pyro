@@ -82,6 +82,9 @@ pub struct DocumentData {
     pub(crate) preferred_sheet_name: Option<Box<str>>,
     pub raster_budget: pyro_raster::PageRasters,
     pub kind: DocumentKind,
+    /// When true, JS wraps this document as `Document` rather than `XMLDocument`
+    /// (HTML `DOMParser.parseFromString` for XML types).
+    pub plain_interface: bool,
     pub quirks: QuirksMode,
     pub content_type: Box<str>,
     /// Encoding name (`document.characterSet`).
@@ -99,8 +102,12 @@ pub struct DocumentData {
     /// The URL's fragment, percent-decoded, as an id (`:target`); `None`
     /// without one (or when it does not decode to UTF-8).
     pub(crate) url_target: Option<Atom>,
+    /// Node index of the element matched by a URL text directive (`:~:text=...`), if any (`:target`).
+    pub(crate) text_target: Option<u32>,
     /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
     pub(crate) frame_margins: (Option<f32>, Option<f32>),
+    /// Container `<iframe>`/`<frame>` `scrolling="no"` suppresses viewport scrollbars.
+    pub(crate) frame_scrolling_disabled: bool,
     /// Elements of the document tree by id (`getElementById`) and labels
     /// by `for`.
     pub(crate) ids: crate::tree_scope::ScopeIndex,
@@ -425,7 +432,7 @@ pub(crate) struct InlineStyleBacking {
 /// Inline storage for parsed `class` attribute tokens: zero heap allocation
 /// for 0 or 1 class (the overwhelming majority of elements).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum ClassAtoms {
+pub(crate) enum ClassAtoms {
     #[default]
     Empty,
     One(Atom),
@@ -434,7 +441,7 @@ enum ClassAtoms {
 
 impl ClassAtoms {
     #[inline]
-    fn as_slice(&self) -> &[Atom] {
+    pub(crate) fn as_slice(&self) -> &[Atom] {
         match self {
             ClassAtoms::Empty => &[],
             ClassAtoms::One(a) => std::slice::from_ref(a),
@@ -902,7 +909,7 @@ fn derives(name: &QualName) -> bool {
     name.ns == markup5ever::ns!() && (name.local == local_name!("id") || name.local == local_name!("class"))
 }
 
-fn parse_classes(value: &str) -> ClassAtoms {
+pub(crate) fn parse_classes(value: &str) -> ClassAtoms {
     if value.is_empty() {
         return ClassAtoms::Empty;
     }

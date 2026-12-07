@@ -2489,7 +2489,14 @@ impl Browser {
                 }
                 if let Some(dom) = &p.main_frame.page_dom {
                     dom.set_document_isolation(opener_isolation);
-                    dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::agent_cluster_key(&p.main_frame, opener_isolation));
+                    let opener_key = p.frames.opener_frame.get().unwrap_or_else(|| crate::frames::FrameKey::from(opener));
+                    if !p.main_frame.sandbox.opaque && origin.0 != "null" {
+                        if let Some(creator) = p.frames.opener.borrow().as_ref().and_then(|w| w.upgrade()).and_then(|h| h.page_dom(opener_key)) {
+                            dom.share_document_domain(&creator);
+                        }
+                    }
+                    dom.set_origin_keyed(p.frames.origin_keyed(&p.main_frame.origin));
+                    dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::agent_cluster_key(&p.frames, &p.main_frame, opener_isolation));
                     dom.set_base_url(&origin.2);
                     let site = pyro_net::Url::parse(&origin.0).ok().and_then(|url| pyro_net::cookies::partition_key(&url));
                     let context = if site.is_some() { pyro_net::cookies::SiteContext::SameSite } else { pyro_net::cookies::SiteContext::CrossSite };
@@ -2873,7 +2880,7 @@ impl Browser {
     pub(crate) fn navigate_frame_with_handling(
         &mut self,
         page: FrameKey,
-        opts: NavigateOpts,
+        mut opts: NavigateOpts,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
         // A tab a prerender was activated in is named by its old id from outside: the documents
@@ -2883,21 +2890,65 @@ impl Browser {
         if let Some(result) = self.prerender_gate(page, &opts, history) {
             return result;
         }
+        // Upgrade Insecure Requests §3.2: upgrade `http:` top-level navigations when the target
+        // or initiator document enforces `upgrade-insecure-requests` on the same host.
+        if page.child.is_none()
+            && opts.initiator_document.is_some()
+            && opts.reason != NavigationReason::History
+            && !matches!(history, HistoryHandling::Traverse)
+        {
+            if let Ok(mut parsed) = url::Url::parse(&opts.url) {
+                if parsed.scheme() == "http" {
+                    let target_host = parsed.host_str().map(str::to_owned);
+                    let matches_upgrade_doc = |dom: &pyro_webapi::PageDom| {
+                        dom.insecure_policy().upgrade
+                            && url::Url::parse(&dom.document_url())
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_owned))
+                                == target_host
+                    };
+                    let target_upgrades = self
+                        .doc(page)
+                        .and_then(|d| d.main_frame.page_dom.clone())
+                        .is_some_and(|dom| matches_upgrade_doc(&dom));
+                    let initiator_upgrades = !target_upgrades
+                        && opts.initiator_document.is_some_and(|init_id| {
+                            self.pages.iter().any(|p| {
+                                p.frames.keys().into_iter().any(|k| {
+                                    p.frames.page_dom(k).is_some_and(|dom| dom.id() == init_id && matches_upgrade_doc(&dom))
+                                })
+                            })
+                        });
+                    if target_upgrades || initiator_upgrades {
+                        let _ = parsed.set_scheme("https");
+                        opts.url = parsed.into();
+                    }
+                }
+            }
+        }
         // HTML "navigate" ("checking if unloading is canceled"): the document being left and the
         // documents of its descendant frames are asked first, in tree order (`beforeunload` at
         // their Windows). The navigation goes on whatever their listeners answer
         // (`pyro_webapi::lifecycle::before_unload`).
         let own = self.doc(page).and_then(|doc| doc.main_frame.page_dom.clone());
         let descendants = self.page(page.page).map(|p| p.frames.subtree_documents(page)).unwrap_or_default();
-        let leaving = own.iter().cloned().chain(
-            descendants.into_iter().filter(|d| !own.as_ref().is_some_and(|own| Rc::ptr_eq(own, d))),
-        );
-        for document in leaving {
+        let leaving: Vec<Rc<pyro_webapi::PageDom>> = own
+            .iter()
+            .cloned()
+            .chain(descendants.into_iter().filter(|d| !own.as_ref().is_some_and(|own| Rc::ptr_eq(own, d))))
+            .collect();
+        for document in &leaving {
+            document.enter_ignore_opens_during_unload();
+        }
+        for document in &leaving {
             // A script navigation fired the document's own `beforeunload` when it was asked for
             // (`PageNav::navigate_from`).
             if !document.take_before_unload_fired() {
-                pyro_webapi::lifecycle::before_unload(&document);
+                pyro_webapi::lifecycle::before_unload(document);
             }
+        }
+        for document in &leaving {
+            document.leave_ignore_opens_during_unload();
         }
         self.cancel_lazy_frame(page);
         // A speculation-rules prerender of this URL, made by this tab's document (or by the tab's
@@ -2931,7 +2982,6 @@ impl Browser {
         };
         // Reloading an error document (its URL is Chrome's error page)
         // fetches the URL it could not reach, as Chrome does.
-        let mut opts = opts;
         if opts.url == ERROR_DOCUMENT_URL {
             if let Some(unreachable) = self.doc(page).and_then(|doc| doc.main_frame.unreachable.clone()) {
                 opts.url = unreachable.url;
@@ -2945,7 +2995,17 @@ impl Browser {
             if let Some((frame_id, html)) = self.srcdoc_of(page) {
                 self.cancel_pending_document(page);
                 let referrer = opts.referrer.clone().unwrap_or_default();
-                return self.begin_srcdoc(page, frame_id, html, referrer, opts.initiator_base_url, history);
+                return self.begin_srcdoc(
+                    page,
+                    frame_id,
+                    html,
+                    referrer,
+                    opts.initiator_base_url,
+                    opts.referrer_policy,
+                    opts.initiator_csp,
+                    opts.reason,
+                    history,
+                );
             }
             let loader_id = LoaderId(format!("{:032X}", self.next()));
             self.cancel_pending_document(page);
@@ -3141,8 +3201,14 @@ impl Browser {
         }
         let mut documents = Vec::new();
         collect(self, &host, frame, &mut documents);
-        for dom in documents {
-            pyro_webapi::lifecycle::unload(&dom);
+        for dom in &documents {
+            dom.enter_ignore_opens_during_unload();
+        }
+        for dom in &documents {
+            pyro_webapi::lifecycle::unload(dom);
+        }
+        for dom in &documents {
+            dom.leave_ignore_opens_during_unload();
         }
     }
 

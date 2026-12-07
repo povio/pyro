@@ -195,8 +195,8 @@ impl LayoutPassState<'_> {
 
     /// pyro: the content block size of the grid container `node_id` is an item of, when its
     /// `height` (in its own axes) is a length: the space an orthogonal item has in its inline axis
-    /// while the grid's rows are not sized yet (as Blink; WPT css-grid
-    /// `grid-with-orthogonal-child-within-flexbox`).
+    /// while the grid's rows are not sized yet (used for inline-axis measurement when rows are
+    /// unsized, e.g. `grid-self-baseline-not-applied-if-sizing-cyclic-dependency-002`).
     fn grid_parent_definite_block_size(&self, node_id: NodeId) -> Option<f32> {
         let parent = self.nodes[dom_node_id(node_id)].layout_parent.get()?;
         let parent_node = &self.nodes[parent];
@@ -303,6 +303,8 @@ impl LayoutPassState<'_> {
             && inputs.known_dimensions.width.is_none()
             && is_intrinsic_inline_measurement
             && !placed_by_block_container
+            && !(inputs.sizing_mode == taffy::SizingMode::ContentSize
+                && self.nodes[dom_node_id(node_id)].flags.is_table_root())
         {
             // pyro: the parent measures the box in its own block axis, the box's inline axis (a
             // table's row heights, a grid's or a flex row's cross sizes): the box contributes the
@@ -326,6 +328,10 @@ impl LayoutPassState<'_> {
         if inputs.run_mode != RunMode::PerformHiddenLayout
             && inputs.known_dimensions.width.is_none()
             && !is_intrinsic_inline_measurement
+            && !(inputs.known_dimensions.height.is_some()
+                && self.nodes[dom_node_id(node_id)]
+                    .element_data()
+                    .is_some_and(crate::layout::replaced::is_replaced))
         {
             let inline_size_is_auto =
                 taffy::CoreStyle::size(&self.nodes[dom_node_id(node_id)].layout_style())

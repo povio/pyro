@@ -4,7 +4,7 @@
   'use strict';
   const decoders = new WeakMap(), lists = new WeakMap(), tracks = new WeakMap();
   const token = Symbol('image track'), U8 = Uint8Array, P = Promise, DE = DOMException;
-  const reject = P.reject.bind(P), TypeErrorC = TypeError;
+  const reject = P.reject.bind(P), pCatch = P.prototype.catch, TypeErrorC = TypeError;
   const {defineProperty, getOwnPropertyDescriptor, getPrototypeOf} = Object;
   const apply = Reflect.apply;
   const typed = getPrototypeOf(U8.prototype);
@@ -15,6 +15,7 @@
   const typeOfView = getOwnPropertyDescriptor(typed, Symbol.toStringTag).get;
   const getReader = ReadableStream.prototype.getReader;
   const readerRead = ReadableStreamDefaultReader.prototype.read;
+  const readerCancel = ReadableStreamDefaultReader.prototype.cancel;
   const byteLength = value => apply(lengthOf, value, []);
   const invalid = () => new DE('The image decoder is closed or has no selected track.', 'InvalidStateError');
   const aborted = () => new DE('Image decoding was aborted.', 'AbortError');
@@ -69,6 +70,7 @@
   function close(state, reason) {
     if (state.closed) return;
     state.closed = true;
+    state.type = '';
     abortRequests(state, reason);
     if (!state.track) state.ready.reject(reason);
     else tracks.get(state.track).decoder = null;
@@ -76,9 +78,9 @@
     state.selected = false;
     state.source.close();
     if (!state.complete) state.completed.reject(reason);
-    // Close releases decoder resources; it does not cancel the caller's stream.
-    // An outstanding read observes closed before appending any further data.
+    const reader = state.reader;
     state.reader = null;
+    if (reader) apply(pCatch, apply(readerCancel, reader, [reason]), [() => {}]);
   }
 
   function process(state) {

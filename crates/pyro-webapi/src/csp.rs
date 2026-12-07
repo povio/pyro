@@ -787,6 +787,12 @@ pub fn report(page: &Rc<PageDom>, violations: Vec<Violation>, target: Option<Nod
             // cross-origin frame or object by its origin alone.
             let mut violation = violation;
             violation.blocked_url = blocked_uri_for_report(&page, &violation);
+            if violation.status_code == 0 {
+                let url = page.document_url();
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    violation.status_code = page.document_status();
+                }
+            }
             let Some(realm) = page.main_world_realm() else { return };
             let Ok(s) = realm.scope() else { return };
             if let Err(e) = dispatch(&s, &page, &violation, target) {

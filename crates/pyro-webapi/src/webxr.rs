@@ -64,6 +64,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("markDrawn", mark_drawn.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     Ok(native)
 }
 
@@ -143,12 +148,16 @@ where
         "XRMediaCylinderLayer",
         "XRMediaEquirectLayer",
         "XRDOMOverlayState",
+        "XRVisibilityMaskChangeEvent",
+        "XRPermissionStatus",
+        "XRLayerEvent",
     );
     crate::lazy_module::lazy_globals!(
         def,
         MODULE,
         "WebGLRenderingContext",
         "WebGL2RenderingContext",
+        "WebGLObject",
         "WebGLFramebuffer",
         "WebGLTexture",
         "WebGLRenderbuffer",
@@ -157,6 +166,13 @@ where
         "WebGLProgram",
         "WebGLUniformLocation",
         "WebGLActiveInfo",
+        "WebGLShaderPrecisionFormat",
+        "WebGLContextEvent",
+        "WebGLQuery",
+        "WebGLSampler",
+        "WebGLSync",
+        "WebGLTransformFeedback",
+        "WebGLVertexArrayObject",
     );
 }
 

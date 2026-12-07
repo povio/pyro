@@ -331,6 +331,14 @@ pub fn blitz_phases() -> [f64; 9] {
     blitz_dom::phase_profile::peek()
 }
 
+pub fn blitz_set_style_layout_timing(on: bool) {
+    blitz_dom::phase_profile::set_style_layout_timing(on);
+}
+
+pub fn blitz_style_and_layout_nanos() -> (u64, u64) {
+    blitz_dom::phase_profile::style_and_layout_nanos()
+}
+
 /// Content digest for caching baselines (xxh3).
 pub fn digest(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(bytes)
@@ -426,6 +434,11 @@ pub struct Snapshot {
     /// attribute names case-sensitively. A [`Live`] document whose value
     /// changes is built anew.
     pub xml_document: bool,
+    /// Document encoding is visual `ISO-8859-8`: applies the HTML § 15.3.5 ISO-8859-8
+    /// `unicode-bidi` UA rules. A [`Live`] document whose value changes is built anew.
+    pub iso_8859_8: bool,
+    /// Document character encoding label (e.g. `"windows-1252"`, `"windows-1251"`). `None` / `"UTF-8"` uses UTF-8.
+    pub charset: Option<String>,
     /// A document in quirks mode: percentage heights look through `auto`-height blocks for
     /// their basis (Quirks Mode §3.5). A [`Live`] document whose value changes is built anew.
     pub quirks_mode: bool,
@@ -1054,6 +1067,27 @@ static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sy
         r#"input[type="file" i] { box-sizing: border-box; width: 253px; height: 21px; }"#,
     )
 });
+/// HTML § 15.3.5 bidi UA rules for documents whose encoding is visual `ISO-8859-8`:
+/// block/tabular/list elements get `bidi-override` (even with `dir`), while `textarea` and
+/// non-button `<input>`s get `normal` (even with `dir`).
+pub(crate) static ISO_8859_8_BIDI: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> =
+    std::sync::LazyLock::new(|| {
+        blitz_dom::UserAgentStylesheet::parse(concat!(
+            "@namespace url(http://www.w3.org/1999/xhtml);\n",
+            ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
+            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
+            "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li), ",
+            ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
+            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
+            "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li)[dir] { unicode-bidi: bidi-override; }\n",
+            "textarea, textarea[dir], ",
+            "input:not([type=\"submit\" i]):not([type=\"reset\" i]):not([type=\"button\" i]), ",
+            "input:not([type=\"submit\" i]):not([type=\"reset\" i]):not([type=\"button\" i])[dir] ",
+            "{ unicode-bidi: normal; }",
+        ))
+    });
 
 static HYPHEN_DIGIT_BREAKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2322,6 +2356,9 @@ impl Renderer {
         config.ua_stylesheets.push(FILE_INPUT.clone());
         if !config.xml_document {
             config.ua_stylesheets.push(HTML_ONLY.clone());
+            if snap.iso_8859_8 {
+                config.ua_stylesheets.push(ISO_8859_8_BIDI.clone());
+            }
         }
         config
     }
@@ -2359,6 +2396,8 @@ impl Renderer {
                     || m.facts.1 != snap.content_language
                     || m.facts.2 != snap.quirks_mode
                     || m.facts.3 != (snap.quirks_mode || snap.limited_quirks_mode)
+                    || m.facts.4 != (!snap.xml_document && snap.iso_8859_8)
+                    || m.charset != snap.charset
                     || m.doc.tree().frame_margin_width != snap.frame_margin_width
                     || m.doc.tree().frame_margin_height != snap.frame_margin_height
                     || m.doc.line_break_override().is_some() != self.hyphen_digit_breaks =>
@@ -2400,6 +2439,7 @@ impl Renderer {
                 snap.resource_scope.clone(),
                 snap.sheets.clone(),
                 key,
+                snap.charset.clone(),
             ),
             None => mirror::Mirror::build(
                 live.tree.clone(),
@@ -2408,6 +2448,7 @@ impl Renderer {
                 snap.resource_scope.clone(),
                 snap.sheets.clone(),
                 key,
+                snap.charset.clone(),
             ),
         };
         match built {
@@ -2687,6 +2728,7 @@ impl Renderer {
                 let bridge = net::Bridge::new(snap, fetcher.clone(), self.resources.scoped(&snap.resource_scope));
                 let doc = blitz_html::HtmlDocument::from_html(&snap.html, self.config(snap, bridge.provider(), style_only));
                 let mut doc = doc.into_inner();
+                doc.set_url_query_encoder(snap.charset.as_deref().and_then(pyro_dom::Dom::url_query_encoder));
                 doc.set_visited_urls(&snap.visited_urls);
                 // pyro: the scrolled elements and stuck sticky boxes, by their engine attributes
                 // (with this snapshot's nonce: `engine_nodes`; selectors never see the reserved
@@ -4919,6 +4961,73 @@ impl Renderer {
         m.doc.transition_box_used_size(m.node(key)?, pseudo, property)
     }
 
+    /// The used `width` / `height` of an outside `::marker` box of the list item keyed `key`
+    /// (`ListItemLayoutPosition::Outside`; CSS Pseudo-Elements 4 / WPT `marker-computed-size`).
+    pub fn marker_used_size(&self, page: u64, key: u64, property: &str) -> Option<String> {
+        use blitz_dom::node::{ListItemLayoutPosition, Marker};
+        use style::values::generics::counters::{Content, ContentItem};
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        let list_item_data = m.doc.get_node(id)?.element_data()?.list_item_data();
+        let item = list_item_data.as_deref()?;
+        let marker_style = m.doc.pseudo_element_style(id, &style::selector_parser::PseudoElement::Marker, true);
+        if marker_style
+            .as_ref()
+            .is_some_and(|s| matches!(s.get_counters().content, Content::None))
+        {
+            return None;
+        }
+        let ListItemLayoutPosition::Outside(ref layout) = item.position else {
+            return None;
+        };
+        let scale = layout.scale().max(1e-6);
+        let descent = layout
+            .lines()
+            .next()
+            .map_or(0.0, |line| {
+                let lm = line.metrics();
+                (lm.line_height - lm.baseline).max(0.0) / scale
+            });
+        let mixed_items = marker_style.as_ref().and_then(|ms| {
+            let Content::Items(items) = &ms.get_counters().content else { return None };
+            let active = &items.items[..items.alt_start.min(items.items.len())];
+            active
+                .iter()
+                .any(|it| matches!(it, ContentItem::Image(_)))
+                .then_some((ms, active))
+        });
+        let (w, h) = if let Some((ms, active)) = mixed_items {
+            let mut text = String::new();
+            let mut img_w = 0.0_f32;
+            let mut img_h_max = 0.0_f32;
+            for it in active {
+                match it {
+                    ContentItem::String(s) => text.push_str(s),
+                    ContentItem::Image(img) => {
+                        let (iw, ih) = marker_content_image_size(&m.doc, &item.marker, img)?;
+                        img_w += iw;
+                        img_h_max = img_h_max.max(ih);
+                    }
+                    _ => {}
+                }
+            }
+            let text_w = if text.is_empty() {
+                0.0
+            } else {
+                measure_marker_text_width(layout, ms, scale, &text)
+            };
+            (text_w + img_w, (img_h_max + descent).max(layout.height() / scale))
+        } else {
+            match item.marker {
+                Marker::Image { width, height } => (width, (height + descent).max(layout.height() / scale)),
+                Marker::Char(_) | Marker::String(_) => (layout.full_width() / scale, layout.height() / scale),
+            }
+        };
+        let px = if property == "width" { w } else { h };
+        px.is_finite()
+            .then(|| format!("{}px", pyro_dom::computed::fmt_num(f64::from(px))))
+    }
+
     /// `false` while no element of `page`'s persistent document has been
     /// styled with a generated `::before` / `::after`: then
     /// [`Renderer::element_pseudo_style`] with `generated_only` answers
@@ -4973,6 +5082,9 @@ impl Renderer {
         let (g, id) = (&m.geometry, m.node(key)?);
         let node = m.doc.get_node(id)?;
         if !g.in_layout_tree(&m.doc, id) {
+            if let Some(pieces) = g.row_or_group_pieces(&m.doc, id, true) {
+                return Some(pieces.into_iter().map(|r| [r.x0, r.y0, r.width(), r.height()]).collect());
+            }
             let quads = g.element_quads(&m.doc, id)?;
             if quads.fragments.len() > 1 {
                 let rects = quads
@@ -9240,6 +9352,7 @@ impl blitz_dom::HtmlParserProvider for SvgImageParser {
         config.ua_stylesheets.push(NO_TRANSITIONS.clone());
         config.ua_stylesheets.push(FILE_INPUT.clone());
         let is_xml_svg = is_xml_svg_snapshot(html);
+        config.ua_stylesheets.retain(|sheet| sheet != &*ISO_8859_8_BIDI);
         if is_xml_svg {
             config.xml_document = true;
             config.ua_stylesheets.retain(|sheet| sheet != &*HTML_ONLY);
@@ -9270,6 +9383,9 @@ fn is_xml_svg_snapshot(html: &str) -> bool {
         if rest.starts_with("<link") && rest.as_bytes().get(5).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/') {
             let Some(end) = rest.find('>') else { return false };
             rest = rest[end + 1..].trim_start();
+            if let Some(after) = rest.strip_prefix("</link>") {
+                rest = after.trim_start();
+            }
         } else if rest.starts_with("<style") && rest.as_bytes().get(6).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') {
             let Some(end) = rest.find("</style>") else { return false };
             rest = rest[end + 8..].trim_start();
@@ -9279,6 +9395,88 @@ fn is_xml_svg_snapshot(html: &str) -> bool {
     }
     rest.starts_with("<svg")
         && rest.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+}
+
+/// Natural CSS-pixel `(width, height)` of an image item in a `::marker` `content` list.
+fn marker_content_image_size(
+    doc: &blitz_dom::BaseDocument,
+    marker: &blitz_dom::node::Marker,
+    img: &style::values::computed::Image,
+) -> Option<(f32, f32)> {
+    use blitz_dom::node::{ImageData, Marker, Status};
+    use style::url::ComputedUrl;
+    use style::values::computed::Image;
+    let url = match img {
+        Image::Url(ComputedUrl::Valid(url, _)) => url.as_str(),
+        _ => {
+            return match *marker {
+                Marker::Image { width, height } => Some((width, height)),
+                _ => None,
+            };
+        }
+    };
+    let image_size = |data: &ImageData| match data {
+        ImageData::Raster(r) => {
+            let (dx, dy) = r.shown_density(false);
+            Some((r.width as f32 / dx, r.height as f32 / dy))
+        }
+        ImageData::Svg(s) => Some((s.tree.size().width(), s.tree.size().height())),
+        ImageData::None => None,
+    };
+    let mut stack = vec![doc.root_node().id];
+    while let Some(nid) = stack.pop() {
+        let Some(node) = doc.get_node(nid) else { continue };
+        stack.extend(node.children.iter().copied());
+        stack.extend(node.before());
+        stack.extend(node.after());
+        let Some(el) = node.element_data() else { continue };
+        for res in el
+            .list_style_images()
+            .iter()
+            .chain(el.background_images().iter())
+            .flatten()
+        {
+            if matches!(res.status, Status::Ok) && res.url.as_str() == url {
+                if let Some(size) = image_size(&res.image) {
+                    return Some(size);
+                }
+            }
+        }
+        if el.content_image().as_ref().is_some_and(|(cu, _)| cu == url) {
+            if let Some(size) = el.image_data().and_then(image_size) {
+                return Some(size);
+            }
+        }
+    }
+    match *marker {
+        Marker::Image { width, height } => Some((width, height)),
+        _ => None,
+    }
+}
+
+/// CSS-pixel advance width of `text` in a `::marker` whose `content` mixes strings and images.
+fn measure_marker_text_width(
+    layout: &parley::Layout<blitz_dom::node::TextBrush>,
+    style: &style::properties::ComputedValues,
+    scale: f32,
+    text: &str,
+) -> f32 {
+    let Some(font_data) = layout
+        .lines()
+        .next()
+        .and_then(|l| l.runs().next())
+        .map(|r| r.font().data.clone())
+    else {
+        return 0.0;
+    };
+    let mut fcx = blitz_dom::build_single_font_ctx(font_data.as_ref());
+    let mut lcx = parley::LayoutContext::<blitz_dom::node::TextBrush>::new();
+    let mut builder = lcx.ranged_builder(&mut fcx, text, scale, false);
+    builder.push_default(parley::StyleProperty::FontSize(
+        style.get_font().font_size.computed_size().px(),
+    ));
+    let built = builder.build(text);
+    built.calculate_content_widths().max / scale
 }
 
 #[cfg(test)]

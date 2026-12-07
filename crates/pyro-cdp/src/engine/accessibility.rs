@@ -26,7 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::dom::NodeParams;
-use super::driver::{ax_name_in, aria_attr, aria_true, attr, id_refs, implicit_role, labels, local, normalize, role_of, text_of};
+use super::driver::{
+    ax_name_in, aria_attr, aria_true, attr, has_aria_labelledby, has_explicit_name, has_minimum_group_attr, id_refs,
+    implicit_role, labels, local, normalize, role_of, role_of_str, text_of,
+};
 use super::{EngineHost, Queued};
 use crate::msg::{self, CdpError, CdpResult};
 use crate::target::PageCommand;
@@ -280,8 +283,7 @@ fn known_role(token: &str) -> bool {
 
 /// `aria-label` with text or an `aria-labelledby`: what makes a `region` or `form` a landmark.
 fn has_aria_name(dom: &Dom, el: NodeId) -> bool {
-    aria_attr(dom, el, "aria-label").is_some_and(|l| !l.trim().is_empty())
-        || aria_attr(dom, el, "aria-labelledby").is_some_and(|l| !l.trim().is_empty())
+    has_explicit_name(dom, el)
 }
 
 /// A global ARIA attribute, which keeps `role=none`/`presentation` from removing the element's native role
@@ -379,6 +381,10 @@ struct Builder<'a> {
     over_budget: bool,
     /// Shared by every name the tree computes.
     pseudo_content: super::driver::PseudoContent,
+    /// When set, only compute `describe()` for this DOM node (partial AX queries).
+    describe_target: Option<NodeId>,
+    /// When set, only walk DOM nodes along this ancestor path (non-relative partial AX queries).
+    only_path: Option<Vec<NodeId>>,
 }
 
 /// A DOM node waiting to be added under tree node `parent`.
@@ -388,7 +394,14 @@ enum Work {
 }
 
 impl<'a> Builder<'a> {
-    fn new(dom: &'a Dom, layout: &'a Layout, doc: NodeId, track: bool) -> Self {
+    fn new(
+        dom: &'a Dom,
+        layout: &'a Layout,
+        doc: NodeId,
+        track: bool,
+        describe_target: Option<NodeId>,
+        only_path: Option<Vec<NodeId>>,
+    ) -> Self {
         let focused = dom.focused(doc).ok().flatten();
         Builder {
             dom,
@@ -400,6 +413,8 @@ impl<'a> Builder<'a> {
             stack: Vec::new(),
             over_budget: false,
             pseudo_content: Default::default(),
+            describe_target,
+            only_path,
         }
     }
 
@@ -446,6 +461,17 @@ impl<'a> Builder<'a> {
     /// Queues the children of `of` under tree node `parent`, in order.
     fn children(&mut self, parent: usize, of: NodeId, ctx: Ctx) {
         let dom = self.dom;
+        if let Some(path) = &self.only_path {
+            if Some(&of) == path.last() {
+                return;
+            }
+            for c in dom.children(of).into_iter().flatten() {
+                if path.contains(&c) && matches!(dom.node(c).map(|n| &n.kind), Ok(NodeKind::Element(_))) {
+                    self.stack.push(Work::Element { parent, id: c, ctx });
+                }
+            }
+            return;
+        }
         let kids: Vec<NodeId> = dom.children(of).into_iter().flatten().collect();
         let start = self.stack.len();
         for (i, &c) in kids.iter().enumerate() {
@@ -650,7 +676,7 @@ impl<'a> Builder<'a> {
         n.internal = internal_role;
         n.custom_role = custom;
         n.ignored = why;
-        if why.is_none() {
+        if why.is_none() && self.describe_target.is_none_or(|t| t == el) {
             self.describe(&mut n, tag, ctx);
         }
         let idx = self.push(Some(parent), n);
@@ -736,12 +762,19 @@ impl<'a> Builder<'a> {
                 "presentation" | "none" => {
                     if self.focusable(el, tag) || has_global_aria_attr(dom, el) {
                         native_only = true;
+                    } else if has_minimum_group_attr(dom, el) && tag != Some("cite") {
+                        return node("group");
                     } else {
                         return Class::Flatten;
                     }
                 }
                 "img" => return node("image"),
-                "generic" => return node("generic"),
+                "generic" => {
+                    if has_minimum_group_attr(dom, el) && tag != Some("cite") {
+                        return node("group");
+                    }
+                    return node("generic");
+                }
                 // Deprecated in ARIA 1.2: a list.
                 "directory" => return node("list"),
                 other => return from_role(other),
@@ -773,6 +806,7 @@ impl<'a> Builder<'a> {
             {
                 return internal("DisclosureTriangle")
             }
+            Some("cite") => return internal("html-cite"),
             Some("s") => return node("deletion"),
             Some("form") => return node("form"),
             Some("dir") => return node("list"),
@@ -781,15 +815,18 @@ impl<'a> Builder<'a> {
             Some("footer") if self.in_sectioning(el) => return node("sectionfooter"),
             // An `<aside>` in `<article>`, `<aside>`, `<nav>` or `<section>` is generic unless named (HTML-AAM).
             Some("aside") if !has_aria_name(dom, el) && self.in_sectioning_element(el) => return node("generic"),
-            Some("tbody") if has_aria_name(dom, el) => return node("rowgroup"),
-            Some("tbody") => return ignored(Ignored::Uninteresting),
+            Some("tbody") => return node("rowgroup"),
             _ => {}
         }
         if self.is_svg_root(el) {
             return node("image");
         }
-        // HTML-AAM: an element with the `popover` attribute and no other role is a `group` (as in `role_of`).
-        let native = if native_only { implicit_role(dom, el).or_else(|| attr(dom, el, "popover").map(|_| "group".to_owned())) } else { role_of(dom, el) };
+        // HTML-AAM: an element with `autofocus`/`draggable`/`popover` and no other role is a `group`.
+        let native = if native_only {
+            implicit_role(dom, el).or_else(|| (has_minimum_group_attr(dom, el) && tag != Some("cite")).then(|| "group".to_owned()))
+        } else {
+            role_of(dom, el)
+        };
         // Scoped focusgroup implied roles (Open UI focusgroup v2): an element with no role of its own, or
         // a button (not a feed item), takes the role its focusgroup gives its items, and an owner with no role
         // the role of its behaviour.
@@ -969,7 +1006,16 @@ impl<'a> Builder<'a> {
         let role = n.role().to_owned();
         let role = role.as_str();
         n.name = match role {
-            "LineBreak" => "\n".into(),
+            "LineBreak" => {
+                if aria_attr(dom, el, "aria-label").is_some()
+                    || aria_attr(dom, el, "aria-labelledby").is_some()
+                    || attr(dom, el, "title").is_some()
+                {
+                    ax_name_in(dom, self.layout, self.doc, el, &self.pseudo_content)
+                } else {
+                    "\n".into()
+                }
+            }
             // Options of a `<select>` have no box; name them from their label
             // or text as Chromium does.
             "option" if self.focusable(el, tag) || dom.is_disabled(el).unwrap_or(false) => aria_attr(dom, el, "aria-label")
@@ -978,19 +1024,17 @@ impl<'a> Builder<'a> {
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| normalize(&text_of(dom, el))),
             "group" if tag == Some("optgroup") && aria_attr(dom, el, "aria-label").is_none() => {
-                attr(dom, el, "label").map(normalize).unwrap_or_default()
+                attr(dom, el, "label")
+                    .or_else(|| attr(dom, el, "title"))
+                    .map(normalize)
+                    .unwrap_or_default()
             }
-            // Chromium names these only from aria-label/labelledby: rows not
-            // from their cells, generics not from title, figures not from
-            // their caption.
-            // Their `title` still names them, though (a figure, or a `<section>` without a role).
-            "row" | "generic" | "figure"
+            // Chromium names rows from aria-label/labelledby or title (not cell text).
+            "row"
                 if aria_attr(dom, el, "aria-label").is_none()
-                    && aria_attr(dom, el, "aria-labelledby").is_none()
-                    && tag != Some("input")
-                    && !(attr(dom, el, "title").is_some() && matches!(tag, Some("figure" | "section"))) =>
+                    && !has_aria_labelledby(dom, el) =>
             {
-                String::new()
+                attr(dom, el, "title").map(normalize).unwrap_or_default()
             }
             _ => ax_name_in(dom, self.layout, self.doc, el, &self.pseudo_content),
         };
@@ -1528,14 +1572,33 @@ impl EngineHost {
     }
 
     /// The tree of one document, plus its frame id.
-    fn build_ax(&self, cmd: &PageCommand<'_, '_>, page: &Rc<PageDom>, track: bool) -> CdpResult<BuiltTree> {
+    fn build_ax(
+        &self,
+        cmd: &PageCommand<'_, '_>,
+        page: &Rc<PageDom>,
+        track: bool,
+        describe_target: Option<NodeId>,
+    ) -> CdpResult<BuiltTree> {
         let (frame_id, frame_url) = self
             .with_frame_of_document(cmd.page, page, |f| (f.id.0.clone(), f.url.clone()))
             .ok_or_else(|| CdpError::server("Could not find node with given id"))?;
         let title = page.document_title();
         let dom = page.dom.borrow();
         let layout = page.layout();
-        let mut b = Builder::new(&dom, &layout, page.document(), track);
+        let only_path = describe_target.and_then(|t| {
+            let mut path = Vec::new();
+            let mut cur = Some(t);
+            while let Some(c) = cur {
+                path.push(c);
+                if c == page.document() {
+                    path.reverse();
+                    return Some(path);
+                }
+                cur = dom.parent(c).ok().flatten();
+            }
+            None
+        });
+        let mut b = Builder::new(&dom, &layout, page.document(), track, describe_target, only_path);
         b.build(title, Some(frame_url).filter(|u| !u.is_empty()));
         if b.over_budget {
             return Err(CdpError::server("Accessibility tree exceeds node budget"));
@@ -1558,7 +1621,7 @@ impl EngineHost {
         }
         .ok_or_else(|| CdpError::invalid_params("Frame with the given frameId is not found."))?;
         let page = frame.page_dom.ok_or_else(|| CdpError::invalid_params("No document for given frame found"))?;
-        let (tree, _, frame) = self.build_ax(cmd, &page, false)?;
+        let (tree, _, frame) = self.build_ax(cmd, &page, false, None)?;
         let order = walk_to_depth(&tree, p.depth.map(|d| d.clamp(0, u32::MAX as i64) as u32));
         let nodes = {
             let mut out = Out::new(self, cmd.page, page);
@@ -1597,8 +1660,38 @@ impl EngineHost {
             cur = dom.parent(c).ok().flatten();
         };
         let mut n = blank(node, "none");
+        let tag = local(&dom, node);
+        let allow_unrendered = (matches!(tag, Some("dialog" | "audio" | "rp")) || attr(&dom, node, "popover").is_some())
+            && attr(&dom, node, "hidden").is_none()
+            && !aria_true(&dom, node, "aria-hidden")
+            && attr(&dom, node, "inert").is_none();
         n.parent = Some(parent);
-        n.ignored = Some(if rendered { Ignored::Uninteresting } else { Ignored::NotRendered });
+        if allow_unrendered {
+            n.role = match role_of_str(&dom, node) {
+                Some("img") => "image",
+                Some(r) => r,
+                None if tag == Some("dialog") => "dialog",
+                None => "generic",
+            };
+            let doc = dom.root_node(node, true).unwrap_or(node);
+            if let Some(refs) = id_refs(&dom, doc, node, "aria-labelledby").filter(|r| !r.is_empty()) {
+                let parts: Vec<String> = refs.iter().map(|r| text_of(&dom, *r)).collect();
+                let joined = normalize(&parts.join(" "));
+                if !joined.is_empty() {
+                    n.name = joined;
+                }
+            }
+            if n.name.is_empty() {
+                if let Some(l) = aria_attr(&dom, node, "aria-label").filter(|s| !s.trim().is_empty()) {
+                    n.name = normalize(l);
+                } else if let Some(t) = attr(&dom, node, "title").filter(|s| !s.trim().is_empty()) {
+                    n.name = normalize(t);
+                }
+            }
+            n.ignored = None;
+        } else {
+            n.ignored = Some(if rendered { Ignored::Uninteresting } else { Ignored::NotRendered });
+        }
         // Its content attaches to the parent: list what came from it.
         if rendered {
             n.children = tree[parent]
@@ -1627,7 +1720,8 @@ impl EngineHost {
             cmd,
             &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
         )?;
-        let (mut tree, flattened, frame) = self.build_ax(cmd, &page, true)?;
+        let describe_target = (!p.fetch_relatives.unwrap_or(true)).then_some(node);
+        let (mut tree, flattened, frame) = self.build_ax(cmd, &page, true, describe_target)?;
         let flattened = flattened.unwrap_or_default();
         let idx = self.ax_target(&page, &mut tree, &flattened, node);
         let mut order = vec![idx];
@@ -1678,7 +1772,7 @@ impl EngineHost {
             cmd,
             &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
         )?;
-        let (tree, _, frame) = self.build_ax(cmd, &page, false)?;
+        let (tree, _, frame) = self.build_ax(cmd, &page, false, None)?;
         let want_name = p.accessible_name.as_deref().map(normalize);
         let matches: Vec<usize> = {
             let dom = page.dom.borrow();

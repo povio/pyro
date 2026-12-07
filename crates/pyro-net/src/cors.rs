@@ -399,6 +399,10 @@ impl PreflightCache {
         self.map.insert(Self::key(req, origin), entry);
         Ok(())
     }
+    /// Removes the cached entry matching `(origin, url, credentials)` (Fetch "clear" on network error).
+    pub fn clear(&mut self, req: &Request, origin: &str) {
+        self.map.remove(&Self::key(req, origin));
+    }
 }
 
 /// CORS-safelisted response header names plus Access-Control-Expose-Headers,

@@ -134,7 +134,11 @@ impl Node {
         self.children.iter().any(|&id| {
             let child = self.with(id);
             match child.element_data() {
-                Some(data) if data.name.ns == markup5ever::ns!(html) && &*data.name.local == "slot" => {
+                Some(data)
+                    if data.name.ns == markup5ever::ns!(html)
+                        && &*data.name.local == "slot"
+                        && child.containing_shadow_host_id().is_some() =>
+                {
                     crate::util::ensure_stack(|| child.any_flattened_slottable(found))
                 }
                 Some(_) => found(child),
@@ -261,20 +265,49 @@ impl BaseDocument {
 
     /// pyro: `:has-slotted(<selector>)` matches a slot by its assigned elements (`stylo.rs`), whose
     /// attributes and states Stylo's invalidation does not relate to the slot: a change of one of
-    /// an element assigned to a slot restyles that slot, and the slots it is assigned to in turn
-    /// (`:has-slotted` takes flattened slottables). Assignment changes restyle the slot as a
-    /// change of its children (`restyle_for_child_list_change`).
+    /// an element assigned to a slot restyles that slot, its later siblings, and the slots it is
+    /// assigned to in turn (`:has-slotted` takes flattened slottables).
     pub(crate) fn invalidate_has_slotted(&self, node_id: NodeId) {
         if !self.nodes.has_shadow_hosts {
             return;
         }
         let Some(mut current) = self.nodes.get(node_id).filter(|node| node.is_element()) else { return };
         while let Some(slot) = current.assigned_slot_id().and_then(|id| self.nodes.get(id)) {
-            if let Some(mut data) = style::dom::TElement::mutate_data(&slot) {
-                data.hint.insert(RestyleHint::RESTYLE_SELF);
-            }
-            slot.mark_ancestors_dirty();
+            self.restyle_slot_and_later_siblings(slot);
             current = slot;
+        }
+    }
+
+    /// pyro: invalidates a `<slot>` whose assignment/children changed and any enclosing slots it is
+    /// assigned to (including later siblings for `slot:has-slotted + ...` / `~ ...`).
+    pub(crate) fn invalidate_slot_dependents(&self, slot_id: NodeId) {
+        if !self.nodes.has_shadow_hosts {
+            return;
+        }
+        if let Some(slot) = self.nodes.get(slot_id).filter(|node| node.is_element()) {
+            self.restyle_slot_and_later_siblings(slot);
+            self.invalidate_has_slotted(slot_id);
+        }
+    }
+
+    fn restyle_slot_and_later_siblings(&self, slot: &Node) {
+        if let Some(mut data) = style::dom::TElement::mutate_data(&slot) {
+            data.hint.insert(RestyleHint::RESTYLE_SELF);
+        }
+        // Mark ancestors before `parent.set_dirty_descendants()` below, since `mark_ancestors_dirty`
+        // stops as soon as an ancestor already has `dirty_descendants` set.
+        slot.mark_ancestors_dirty();
+        if let Some(parent) = slot.parent.and_then(|id| self.nodes.get(id)) {
+            if let Some(pos) = parent.children.iter().position(|&id| id == slot.id) {
+                for &sib_id in &parent.children[pos + 1..] {
+                    if let Some(sib) = self.nodes.get(sib_id).filter(|n| n.is_element()) {
+                        if let Some(mut data) = style::dom::TElement::mutate_data(&sib) {
+                            data.hint.insert(RestyleHint::restyle_subtree());
+                        }
+                    }
+                }
+            }
+            parent.set_dirty_descendants();
         }
     }
 

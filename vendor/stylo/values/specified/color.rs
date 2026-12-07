@@ -72,12 +72,6 @@ impl ColorMix {
                     percentage = try_parse_percentage(input);
                 }
 
-                // TODO(Bug 2037742) - Enable calc()-expressions that can only be resolved at
-                // computed value time (due to relative lengths, sibling-index(), etc.).
-                if matches!(percentage, Some(ref p) if p.to_percentage().is_none()) {
-                    return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-                }
-
                 items.push((color, percentage));
 
                 if input.try_parse(|i| i.expect_comma()).is_err() {
@@ -99,23 +93,20 @@ impl ColorMix {
 
             // Normalize percentages per:
             // https://drafts.csswg.org/css-values-5/#normalize-mix-percentages
-            let (mut sum_specified, mut missing) = (0.0, 0);
-            for (_, percentage) in items.iter() {
-                if let Some(p) = percentage {
-                    // Percentage was enforced to be resolvable at parse time.
-                    sum_specified += p.to_percentage().unwrap();
-                } else {
-                    missing += 1;
-                }
-            }
-
-            // When any specified percentage is a calc(), omitted percentages are left
-            // unresolved so they serialize to nothing per
-            // https://drafts.csswg.org/css-color-5/#serial-color-mix, and are filled in
-            // at mix time instead.
             let any_calc = items
                 .iter()
                 .any(|(_, p)| matches!(p, Some(p) if p.is_calc()));
+
+            let (mut sum_specified, mut missing) = (0.0, 0);
+            if !any_calc {
+                for (_, percentage) in items.iter() {
+                    if let Some(p) = percentage {
+                        sum_specified += p.to_percentage().unwrap();
+                    } else {
+                        missing += 1;
+                    }
+                }
+            }
 
             let default_for_missing_items = if any_calc {
                 None
@@ -177,6 +168,58 @@ impl ToCss for Absolute {
     }
 }
 
+/// `<blend-mode>` accepted by `color-layers()`.
+/// https://drafts.csswg.org/css-color-6/#color-layers
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    ToAnimatedValue,
+    ToCss,
+    ToShmem,
+)]
+#[repr(u8)]
+pub enum ColorBlendMode {
+    /// `normal`
+    #[default]
+    Normal,
+    /// `multiply`
+    Multiply,
+    /// `screen`
+    Screen,
+    /// `overlay`
+    Overlay,
+    /// `darken`
+    Darken,
+    /// `lighten`
+    Lighten,
+    /// `color-dodge`
+    ColorDodge,
+    /// `color-burn`
+    ColorBurn,
+    /// `hard-light`
+    HardLight,
+    /// `soft-light`
+    SoftLight,
+    /// `difference`
+    Difference,
+    /// `exclusion`
+    Exclusion,
+    /// `hue`
+    Hue,
+    /// `saturation`
+    Saturation,
+    /// `color`
+    Color,
+    /// `luminosity`
+    Luminosity,
+}
+
 /// Specified color value
 #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
 pub enum Color {
@@ -196,7 +239,7 @@ pub enum Color {
     /// The contrast-color function.
     ContrastColor(Box<Color>),
     /// The color-layers() function (CSS Color 6).
-    ColorLayers(Box<OwnedSlice<Color>>),
+    ColorLayers(Box<crate::values::generics::color::GenericColorLayers<Color>>),
     /// Quirksmode-only rule for inheriting color from the body
     MozInheritFromBody,
 }
@@ -522,6 +565,23 @@ pub enum SystemColor {
 impl SystemColor {
     #[inline]
     fn compute(&self, cx: &Context) -> ComputedColor {
+        if matches!(self, SystemColor::Accentcolor | SystemColor::Accentcolortext) {
+            if cx.for_non_inherited_property {
+                cx.rule_cache_conditions.borrow_mut().set_uncacheable();
+            }
+            if let crate::values::generics::color::GenericColorOrAuto::Color(ref accent) =
+                cx.builder.get_inherited_ui().accent_color
+            {
+                return match self {
+                    SystemColor::Accentcolor => accent.clone(),
+                    SystemColor::Accentcolortext => match accent.as_absolute() {
+                        Some(abs) => ComputedColor::Absolute(ComputedColor::resolve_contrast_color(abs)),
+                        None => ComputedColor::ContrastColor(Box::new(accent.clone())),
+                    },
+                    _ => unreachable!(),
+                };
+            }
+        }
         if cx.for_non_inherited_property {
             cx.rule_cache_conditions
                 .borrow_mut()
@@ -605,17 +665,28 @@ impl Color {
                     return Ok(Color::ContrastColor(Box::new(c)));
                 }
 
-                if let Ok(layers) = input.try_parse(|i| {
+                if let Ok((blend_mode, layers)) = input.try_parse(|i| {
                     i.expect_function_matching("color-layers")?;
                     i.parse_nested_block(|i| {
-                        let _ = i.try_parse(|i| {
-                            i.expect_ident_matching("normal")?;
-                            i.expect_comma()
-                        });
-                        i.parse_comma_separated(|i| Self::parse_internal(context, i, preserve_authored))
+                        let blend_mode = i
+                            .try_parse(|i| {
+                                let mode = ColorBlendMode::parse(i)?;
+                                i.expect_comma()?;
+                                Ok::<_, ParseError>(mode)
+                            })
+                            .unwrap_or(ColorBlendMode::Normal);
+                        let layers = i.parse_comma_separated(|i| {
+                            Self::parse_internal(context, i, preserve_authored)
+                        })?;
+                        Ok((blend_mode, layers))
                     })
                 }) {
-                    return Ok(Color::ColorLayers(Box::new(OwnedSlice::from_slice(&layers))));
+                    return Ok(Color::ColorLayers(Box::new(
+                        crate::values::generics::color::GenericColorLayers {
+                            blend_mode,
+                            layers: OwnedSlice::from_slice(&layers),
+                        },
+                    )));
                 }
 
                 Err(e)
@@ -653,6 +724,33 @@ impl Color {
             None => specified.to_computed_color(None),
         }
     }
+
+    /// Parse and compute a color using an optional element's computed style (`accent-color`,
+    /// `color-scheme`) against `device` (for `<canvas>` `fillStyle` / `strokeStyle`).
+    #[cfg(feature = "servo")]
+    pub fn parse_and_compute_with_style(
+        context: &ParserContext,
+        input: &mut Parser,
+        device: &Device,
+        style: Option<&crate::properties::ComputedValues>,
+    ) -> Result<ComputedColor, ()> {
+        let specified = input
+            .parse_entirely(|input| Self::parse_internal(context, input, PreserveAuthored::No))
+            .map_err(|_| ())?;
+        let mut conditions = crate::rule_cache::RuleCacheConditions::default();
+        let mut tree_counting_caches = crate::context::TreeCountingCaches::default();
+        let builder = crate::properties::StyleBuilder::for_inheritance(device, None, style, None);
+        let computed_ctx = Context::new(
+            builder,
+            device.quirks_mode(),
+            &mut conditions,
+            crate::stylesheets::container_rule::ContainerSizeQuery::none(),
+            crate::rule_tree::RuleCascadeFlags::empty(),
+            &crate::dom::DummyElementContext {},
+            &mut tree_counting_caches,
+        );
+        specified.to_computed_color(Some(&computed_ctx))
+    }
 }
 
 impl ToCss for Color {
@@ -673,7 +771,11 @@ impl ToCss for Color {
             },
             Color::ColorLayers(ref layers) => {
                 dest.write_str("color-layers(")?;
-                for (i, layer) in layers.iter().enumerate() {
+                if layers.blend_mode != ColorBlendMode::Normal {
+                    layers.blend_mode.to_css(dest)?;
+                    dest.write_str(", ")?;
+                }
+                for (i, layer) in layers.layers.iter().enumerate() {
                     if i > 0 {
                         dest.write_str(", ")?;
                     }
@@ -738,6 +840,7 @@ impl Color {
                 c.honored_in_forced_colors_mode(context, allow_transparent)
             },
             Self::ColorLayers(ref layers) => layers
+                .layers
                 .iter()
                 .all(|c| c.honored_in_forced_colors_mode(context, allow_transparent)),
         }
@@ -933,8 +1036,8 @@ impl Color {
                 }
             },
             Color::ColorLayers(ref layers) => {
-                let mut computed = Vec::with_capacity(layers.len());
-                for c in layers.iter() {
+                let mut computed = Vec::with_capacity(layers.layers.len());
+                for c in layers.layers.iter() {
                     computed.push(c.to_computed_color(context)?);
                 }
                 if computed.iter().all(|c| c.as_absolute().is_some()) {
@@ -942,9 +1045,17 @@ impl Color {
                         .iter()
                         .map(|c| *c.as_absolute().unwrap())
                         .collect();
-                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(&abs))
+                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(
+                        layers.blend_mode,
+                        &abs,
+                    ))
                 } else {
-                    ComputedColor::ColorLayers(Box::new(OwnedSlice::from_slice(&computed)))
+                    ComputedColor::ColorLayers(Box::new(
+                        crate::values::generics::color::GenericColorLayers {
+                            blend_mode: layers.blend_mode,
+                            layers: OwnedSlice::from_slice(&computed),
+                        },
+                    ))
                 }
             },
             Color::System(system) => system.compute(context.ok_or(())?),
@@ -986,10 +1097,16 @@ impl ToComputedValue for Color {
             },
             ComputedColor::ColorLayers(ref layers) => {
                 let specified: Vec<Color> = layers
+                    .layers
                     .iter()
                     .map(ToComputedValue::from_computed_value)
                     .collect();
-                Self::ColorLayers(Box::new(OwnedSlice::from_slice(&specified)))
+                Self::ColorLayers(Box::new(
+                    crate::values::generics::color::GenericColorLayers {
+                        blend_mode: layers.blend_mode,
+                        layers: OwnedSlice::from_slice(&specified),
+                    },
+                ))
             },
         }
     }

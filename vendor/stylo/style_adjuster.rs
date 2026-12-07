@@ -212,7 +212,13 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             return;
         }
         let vertical = box_style.slow_clone__webkit_box_orient() == BoxOrient::Vertical;
-        let clamps = vertical && !box_style.slow_clone_line_clamp().is_none();
+        let clamps = vertical
+            && (!box_style.slow_clone_line_clamp().is_none()
+                || matches!(
+                    box_style.slow_clone_continue_(),
+                    crate::values::computed::Continue::Collapse
+                        | crate::values::computed::Continue::Discard
+                ));
         let new_display = match (clamps, block) {
             (true, true) => Display::FlowRoot,
             (true, false) => Display::InlineBlock,
@@ -1587,7 +1593,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         self.adjust_for_math_float(element);
         #[cfg(feature = "servo")]
         if self.style.get_box().get_display().is_pyro_math()
-            && !element.is_some_and(|e| e.is_mathml_element())
+            && (!element.is_some_and(|e| e.is_mathml_element()) || self.style.pseudo.is_some())
         {
             let d = self.style.get_box().get_display().without_math();
             self.style.mutate_box().set_display(d);

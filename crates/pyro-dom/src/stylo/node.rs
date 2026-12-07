@@ -562,6 +562,8 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::Granted => self.matches(PseudoClass::Granted),
             N::XrOverlay => self.matches(PseudoClass::XrOverlay),
             N::AnimatedImage => self.matches(PseudoClass::AnimatedImage),
+            N::ToolFormActive => self.matches(PseudoClass::ToolFormActive),
+            N::ToolSubmitActive => self.matches(PseudoClass::ToolSubmitActive),
             N::InRange => self.matches(PseudoClass::InRange),
             N::OutOfRange => self.matches(PseudoClass::OutOfRange),
             N::UserValid => self.matches(PseudoClass::UserValid),
@@ -574,6 +576,20 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
                 _ => false,
             },
             N::CustomState(state) => self.cx().dom.has_custom_state_idx(self.i(), &state.0 .0),
+            N::HasSlotted(argument) => {
+                let Some(slottables) = self.cx().dom.has_slotted_items(self.i()) else {
+                    return false;
+                };
+                match argument {
+                    None => true,
+                    Some(argument) => slottables.into_iter().any(|idx| {
+                        self.cx().dom.n(idx).is_element()
+                            && ctx.nest(|ctx| {
+                                selectors::matching::matches_selector_list(&argument.0, self.at(idx), ctx)
+                            })
+                    }),
+                }
+            }
             N::Heading(levels) => {
                 let Some(level) = self.heading_level() else { return false };
                 match levels {
@@ -617,14 +633,18 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
         })
     }
     fn has_class(&self, name: &AtomIdent, cs: CaseSensitivity) -> bool {
-        let classes = self.element().classes();
+        let classes = self.cx().dom.effective_classes_idx(self.i(), self.element());
         match cs {
             CaseSensitivity::CaseSensitive => classes.contains(&name.0),
             CaseSensitivity::AsciiCaseInsensitive => classes.iter().any(|c| c.eq_ignore_ascii_case(&name.0)),
         }
     }
     fn has_class_prefix(&self, prefix: &AtomIdent, quirks: bool) -> bool {
-        self.element().classes().iter().any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
+        self.cx()
+            .dom
+            .effective_classes_idx(self.i(), self.element())
+            .iter()
+            .any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
     }
     fn imported_part(&self, _name: &AtomIdent) -> Option<AtomIdent> {
         None
@@ -755,6 +775,8 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         set(PseudoClass::Granted, style::selector_parser::GRANTED);
         set(PseudoClass::XrOverlay, style::selector_parser::XR_OVERLAY);
         set(PseudoClass::AnimatedImage, style::selector_parser::ANIMATED_IMAGE);
+        set(PseudoClass::ToolFormActive, style::selector_parser::TOOL_FORM_ACTIVE);
+        set(PseudoClass::ToolSubmitActive, style::selector_parser::TOOL_SUBMIT_ACTIVE);
         if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
             s |= ElementState::POPOVER_OPEN;
         }
@@ -789,7 +811,7 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
     where
         F: FnMut(&AtomIdent),
     {
-        for a in self.element().classes() {
+        for a in self.cx().dom.effective_classes_idx(self.i(), self.element()) {
             callback(AtomIdent::cast(a));
         }
     }

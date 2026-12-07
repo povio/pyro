@@ -351,6 +351,7 @@ pub enum CollectionKind {
     RowCells,
     SectionRows,
     Labels,
+    MapAreas,
 }
 
 pub struct CollectionData {
@@ -389,6 +390,7 @@ fn watch(kind: &CollectionKind) -> Option<CollectionWatch> {
         CollectionKind::WindowNamed(_) | CollectionKind::DocumentNamed(_) => subtree(&["id", "name"]),
         CollectionKind::Links => subtree(&["href"]),
         CollectionKind::Anchors => subtree(&["name"]),
+        CollectionKind::MapAreas => subtree(&[]),
         _ => return None,
     })
 }
@@ -433,6 +435,7 @@ fn matches_kind(dom: &Dom, root: NodeId, id: NodeId, kind: &CollectionKind) -> b
         }
         CollectionKind::Links => html && matches!(local, "a" | "area") && e.attr("href").is_some(),
         CollectionKind::Anchors => html && local == "a" && e.attr("name").is_some(),
+        CollectionKind::MapAreas => html && local == "area",
         CollectionKind::Empty => false,
         CollectionKind::FormElements => {
             let listed = html
@@ -770,6 +773,7 @@ impl JsClass for HtmlOptionsCollection {
             Ok(s.undefined())
         });
         def.method("remove", 1, |s, c, a| {
+            a.require(1, "HTMLOptionsCollection.remove")?;
             let i = to_i32(a.get(0))?;
             let mut dom = c.root.page.dom.borrow_mut();
             let opts = dom.select_options(c.root.id).js()?;
@@ -783,53 +787,66 @@ impl JsClass for HtmlOptionsCollection {
         // written. Other names: a visible named property stays read-only,
         // anything else becomes an own property.
         def.named_setter(|s, c, name, v| {
-            let Some(index) = name.parse::<u32>().ok().filter(|i| *i != u32::MAX && i.to_string() == name) else {
+            let Some(index) = parse_array_index(name) else {
                 return Ok(c.named(name).is_some());
             };
-            let index = index as usize;
-            // Browsers refuse to grow a select past this many options.
-            const MAX_OPTIONS: usize = 100_000;
-            let mut dom = c.root.page.dom.borrow_mut();
-            let options = dom.select_options(c.root.id).js()?;
-            if index >= MAX_OPTIONS && index >= options.len() {
-                return Ok(true);
-            }
-            if v.is_nullish() {
-                if let Some(&option) = options.get(index) {
-                    dom.remove_node(option).js()?;
-                }
-                return Ok(true);
-            }
-            let option = s
-                .unwrap::<crate::node::Node>(v)
-                .map(|n| n.id)
-                .filter(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "option"))
-                .ok_or_else(|| {
-                    JsError::Type(
-                        "Failed to set an indexed property on 'HTMLOptionsCollection': not an HTMLOptionElement."
-                            .into(),
-                    )
-                })?;
-            match options.get(index) {
-                Some(&old) => {
-                    if old != option {
-                        let parent = dom.parent(old).js()?.unwrap_or(c.root.id);
-                        dom.replace_child(parent, option, old).js()?;
-                    }
-                }
-                None => {
-                    // Options without attributes or children fill the gap.
-                    let doc = dom.node_document(c.root.id).js()?;
-                    for _ in options.len()..index {
-                        let filler = dom.create_element_ns(doc, Some("http://www.w3.org/1999/xhtml"), "option").js()?;
-                        dom.insert_before(c.root.id, filler, None).js()?;
-                    }
-                    dom.insert_before(c.root.id, option, None).js()?;
-                }
-            }
+            options_set_index(s, &c.root.page, c.root.id, index, v, "HTMLOptionsCollection")?;
             Ok(true)
         });
     }
+}
+
+pub(crate) fn parse_array_index(name: &str) -> Option<usize> {
+    name.parse::<u32>()
+        .ok()
+        .filter(|i| *i != u32::MAX && i.to_string() == name)
+        .map(|i| i as usize)
+}
+
+pub(crate) fn options_set_index(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    select: NodeId,
+    index: usize,
+    v: Value<'_>,
+    iface: &str,
+) -> JsResult<()> {
+    // Browsers refuse to grow a select past this many options.
+    const MAX_OPTIONS: usize = 100_000;
+    let mut dom = page.dom.borrow_mut();
+    let options = dom.select_options(select).js()?;
+    if index >= MAX_OPTIONS && index >= options.len() {
+        return Ok(());
+    }
+    if v.is_nullish() {
+        if let Some(&option) = options.get(index) {
+            dom.remove_node(option).js()?;
+        }
+        return Ok(());
+    }
+    let option = s
+        .unwrap::<crate::node::Node>(v)
+        .map(|n| n.id)
+        .filter(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "option"))
+        .ok_or_else(|| JsError::Type(format!("Failed to set an indexed property on '{iface}': not an HTMLOptionElement.").into()))?;
+    match options.get(index) {
+        Some(&old) => {
+            if old != option {
+                let parent = dom.parent(old).js()?.unwrap_or(select);
+                dom.replace_child(parent, option, old).js()?;
+            }
+        }
+        None => {
+            // Options without attributes or children fill the gap.
+            let doc = dom.node_document(select).js()?;
+            for _ in options.len()..index {
+                let filler = dom.create_element_ns(doc, Some("http://www.w3.org/1999/xhtml"), "option").js()?;
+                dom.insert_before(select, filler, None).js()?;
+            }
+            dom.insert_before(select, option, None).js()?;
+        }
+    }
+    Ok(())
 }
 
 fn kind_slot(kind: &CollectionKind) -> Option<u64> {
@@ -844,6 +861,7 @@ fn kind_slot(kind: &CollectionKind) -> Option<u64> {
         CollectionKind::SectionRows => 9,
         CollectionKind::Labels => 10,
         CollectionKind::Links => 11,
+        CollectionKind::MapAreas => 12,
         // pyro: `document.anchors` and `document.applets` are [SameObject].
         CollectionKind::Anchors => 62,
         CollectionKind::Empty => 63,
@@ -1133,8 +1151,10 @@ impl JsClass for DomTokenList {
             // `rel` per element, as Chromium answers: a `<link>`'s fetch and resource types;
             // `<a>`, `<area>` and `<form>`'s opener and referrer types.
             let rel_of = |t: &TokenListData| {
-                // (An SVG `<a>` has `<a>`'s: SVGAElement.relList is the same DOMTokenList.)
-                t.el.page.dom.borrow().element(t.el.id).ok().filter(|e| e.is_html() || (e.namespace() == &markup5ever::ns!(svg) && &*e.name.local == "a")).map(|e| match &*e.name.local {
+                // (SVG `<a>` and MathML `<a>` have `<a>`'s: SVGAElement/MathMLAnchorElement.relList.)
+                t.el.page.dom.borrow().element(t.el.id).ok().filter(|e| {
+                    e.is_html() || (matches!(e.namespace(), ns if *ns == markup5ever::ns!(svg) || *ns == markup5ever::ns!(mathml)) && &*e.name.local == "a")
+                }).map(|e| match &*e.name.local {
                     "link" => 0,
                     "a" | "area" | "form" => 1,
                     _ => 2,
@@ -1641,11 +1661,19 @@ impl JsClass for DomStringMap {
 
 pub fn dataset<'s>(s: &Scope<'s>, page: &PageDom, id: NodeId) -> JsResult<Object<'s>> {
     let key = coll_identity(page, 21, id);
-    if let Some(o) = s.lookup_identity(key) {
-        return Ok(o);
-    }
-    let page = page_rc(s)?;
-    s.wrap::<DomStringMap>(StringMapData { el: NodeHold::new(&page, id)? }, Some(key))
+    let real = match s.lookup_identity(key) {
+        Some(o) => o,
+        None => {
+            let page = page_rc(s)?;
+            s.wrap::<DomStringMap>(StringMapData { el: NodeHold::new(&page, id)? }, Some(key))?
+        }
+    };
+    let Some(wrap) = s.kept_value("dataset proxy").and_then(|v| v.as_object()) else {
+        return Ok(real);
+    };
+    wrap.call(None, &[real.value()])?
+        .as_object()
+        .ok_or_else(|| JsError::Type("dataset proxy produced no object".into()))
 }
 
 // ----- SVGStringList -----------------------------------------------------------
@@ -1807,7 +1835,7 @@ impl AnimatedEnumData {
             return self.value();
         }
         let base = self.el.page.dom.borrow().get_attribute_ns(self.el.id, None, self.e.attr).ok().flatten().map(str::to_owned);
-        let text = crate::smil::fold(&TextSpace, &contributions, base.unwrap_or_default());
+        let text = crate::smil::fold(&crate::smil::TextSpace, &contributions, base.unwrap_or_default());
         match self.e.keywords.iter().position(|w| *w == text) {
             Some(i) => i as u16 + 1,
             None if self.e.attr == "orient" => self.e.initial,
@@ -1925,7 +1953,7 @@ impl AnimatedAttrData {
         if contributions.is_empty() {
             return None;
         }
-        Some(crate::smil::fold(&TextSpace, &contributions, self.text().unwrap_or_default()))
+        Some(crate::smil::fold(&crate::smil::TextSpace, &contributions, self.text().unwrap_or_default()))
     }
     /// The numbers the SMIL animations in effect give the attribute (`None` without one).
     fn animated_numbers(&self) -> Option<Vec<f64>> {
@@ -2542,12 +2570,14 @@ impl SvgLengthData {
                     .ok()
                     .flatten()
                     .map(str::to_owned);
+                let non_negative = matches!(a.attr, "width" | "height" | "r" | "rx" | "ry" | "fr");
                 let base = raw.as_deref()
                     .and_then(|raw| {
                         parse_svg_length(raw)
                             .or_else(|| {
                                 eval_svg_calc(raw, &|k| Self::attribute_factor(el, a.dir, k)).map(|v| (v, 0))
                             })
+                            .filter(|(v, _)| !non_negative || *v >= 0.0)
                             .or_else(|| is_css_var_length(raw).then_some((0.0, 0)))
                     })
                     .or_else(|| parse_svg_length(a.initial))
@@ -2967,23 +2997,44 @@ pub fn matrix_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<[f64; 6]> {
     Ok(matrix.get())
 }
 
-/// `createSVGTransformFromMatrix`'s `optional DOMMatrix2DInit`: an `SVGMatrix` (or any object with
-/// the members `a` .. `f`, the identity's by default; `undefined` is the identity).
+/// `optional DOMMatrix2DInit` (`SVGSVGElement.createSVGTransformFromMatrix`,
+/// `SVGTransform.setMatrix`, `SVGMatrix.multiply`): an `SVGMatrix`, `undefined`/`null` (the
+/// identity), or any object with `a`..`f` and/or `m11`..`m42` (validated with SameValueZero).
 pub fn matrix_init_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<[f64; 6]> {
     if let Some(matrix) = s.unwrap::<SvgMatrix>(value) {
         return Ok(matrix.get());
     }
-    if value.is_undefined() {
+    if value.is_nullish() {
         return Ok(IDENTITY_MATRIX);
     }
     let Some(init) = value.as_object() else {
         return Err(JsError::Type("The provided value is not of type 'DOMMatrix2DInit'.".into()));
     };
-    let mut matrix = IDENTITY_MATRIX;
-    for (slot, name) in matrix.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
+    const SHORT: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    const LONG: [&str; 6] = ["m11", "m12", "m21", "m22", "m41", "m42"];
+    let mut short = [None; 6];
+    for (slot, name) in short.iter_mut().zip(SHORT) {
         let member = init.get_atom(name)?;
         if !member.is_undefined() {
-            *slot = transform_number(member)?;
+            *slot = Some(member.to_number()?);
+        }
+    }
+    let mut matrix = IDENTITY_MATRIX;
+    for (i, ((slot, short_val), long_name)) in matrix.iter_mut().zip(short).zip(LONG).enumerate() {
+        let member = init.get_atom(long_name)?;
+        let long_val = if !member.is_undefined() { Some(member.to_number()?) } else { None };
+        match (short_val, long_val) {
+            (Some(a), Some(m)) => {
+                // SameValueZero: 0 == -0 is true, NaN == NaN is true.
+                if !(a == m || (a.is_nan() && m.is_nan())) {
+                    return Err(JsError::Type(
+                        format!("Failed to parse 'DOMMatrix2DInit': '{}' and '{}' disagree.", SHORT[i], long_name).into(),
+                    ));
+                }
+                *slot = a;
+            }
+            (Some(v), None) | (None, Some(v)) => *slot = v,
+            (None, None) => {}
         }
     }
     Ok(matrix)
@@ -3028,9 +3079,8 @@ impl JsClass for SvgTransform {
             }
             Ok(w.value())
         });
-        def.method("setMatrix", 1, |s, t, a| {
-            a.require(1, "SVGTransform.setMatrix")?;
-            let matrix = matrix_argument(s, a.get(0))?;
+        def.method("setMatrix", 0, |s, t, a| {
+            let matrix = matrix_init_argument(s, a.get(0))?;
             t.set_value(TransformValue::from_matrix(matrix)).js()?;
             Ok(s.undefined())
         });
@@ -3092,9 +3142,8 @@ impl JsClass for SvgMatrix {
         def.accessor("d", |s, m| Ok(s.number(m.get()[3])), |_s, m, v| set_matrix_component(m, 3, v));
         def.accessor("e", |s, m| Ok(s.number(m.get()[4])), |_s, m, v| set_matrix_component(m, 4, v));
         def.accessor("f", |s, m| Ok(s.number(m.get()[5])), |_s, m, v| set_matrix_component(m, 5, v));
-        def.method("multiply", 1, |s, m, a| {
-            a.require(1, "SVGMatrix.multiply")?;
-            let other = matrix_argument(s, a.get(0))?;
+        def.method("multiply", 0, |s, m, a| {
+            let other = matrix_init_argument(s, a.get(0))?;
             matrix_then(s, m, other)
         });
         def.method("inverse", 0, |s, m, _a| {
@@ -3384,33 +3433,6 @@ fn numbers_distance(a: &[f64], b: &[f64]) -> Option<f64> {
 }
 
 /// Strings, keywords and booleans: they do not interpolate (the first half of a interval is the
-/// first value) and do not add.
-struct TextSpace;
-impl Space for TextSpace {
-    type V = String;
-    fn parse(&self, text: &str, _kind: Option<&str>) -> Option<String> {
-        Some(text.trim().to_owned())
-    }
-    fn lerp(&self, a: &String, b: &String, t: f64) -> String {
-        if t < 0.5 { a.clone() } else { b.clone() }
-    }
-    fn add(&self, _a: &String, b: &String) -> String {
-        b.clone()
-    }
-    fn scale(&self, a: &String, _k: f64) -> String {
-        a.clone()
-    }
-    fn zero(&self, _like: &String) -> String {
-        String::new()
-    }
-    fn additive(&self) -> bool {
-        false
-    }
-    fn interpolates(&self) -> bool {
-        false
-    }
-}
-
 /// A `<number>`, a pair of them (`pair`: `<number-optional-number>`, one number being that number
 /// twice), or a list.
 struct NumberSpace {
@@ -3609,6 +3631,41 @@ impl Space for AngleSpace {
     }
 }
 
+pub struct DomStringList;
+
+impl JsClass for DomStringList {
+    const NAME: &'static str = "DOMStringList";
+    type Data = Vec<crate::util::DomText>;
+    type Parent = NoParent;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("length", |s, list| Ok(s.number(list.len() as f64)));
+        def.pure_method("item", 1, |s, list, a| {
+            a.require(1, "DOMStringList.item")?;
+            let index = to_u32(a.get(0))? as usize;
+            Ok(match list.get(index) {
+                Some(item) => item.to_value(s),
+                None => s.null(),
+            })
+        });
+        def.pure_method("contains", 1, |s, list, a| {
+            a.require(1, "DOMStringList.contains")?;
+            let target = crate::util::DomText::from_value(a.get(0))?;
+            Ok(s.boolean(list.iter().any(|item| item == &target)))
+        });
+        def.indexed(|s, list, index| Ok(list.get(index as usize).map(|item| item.to_value(s))));
+        def.indexed_iterator();
+    }
+}
+
+pub fn dom_string_list<'s>(s: &Scope<'s>, items: Vec<String>) -> JsResult<Value<'s>> {
+    dom_string_list_text(s, items.into_iter().map(crate::util::DomText::Utf8).collect())
+}
+
+pub fn dom_string_list_text<'s>(s: &Scope<'s>, items: Vec<crate::util::DomText>) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<DomStringList>(items, None)?.value())
+}
+
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<SvgStringList>();
     engine.register::<SvgAnimatedTransformList>();
@@ -3642,6 +3699,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<NamedNodeMap>();
     engine.register::<Attr>();
     engine.register::<DomStringMap>();
+    engine.register::<DomStringList>();
 }
 
 #[cfg(test)]
@@ -3695,6 +3753,20 @@ impl SvgPointData {
             }
             Self::Translate(node) => {
                 let mut dom = node.page.dom.borrow_mut();
+                let mut cur = dom.parent_element(node.id).ok().flatten();
+                while let Some(pid) = cur {
+                    let Ok(pe) = dom.element(pid) else { break };
+                    if pe.namespace() != &markup5ever::ns!(svg) || &*pe.name.local == "foreignObject" {
+                        break;
+                    }
+                    if &*pe.name.local == "svg" {
+                        return Err(JsError::dom(
+                            "NoModificationAllowedError",
+                            "SVGSVGElement.currentTranslate is read-only on non-outermost SVG elements.",
+                        ));
+                    }
+                    cur = dom.parent_element(pid).ok().flatten();
+                }
                 let (x, y, scale) = dom.svg_pan(node.id);
                 let position = if horizontal { (f64::from(value), y, scale) } else { (x, f64::from(value), scale) };
                 dom.set_svg_pan(node.id, position);

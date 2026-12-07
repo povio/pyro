@@ -88,6 +88,8 @@ PRIORITARY_PROPERTY_DEPENDENCIES = {
     # It depends on forced-color-adjust because it's one of the
     # "ignored_when_colors_disabled" properties.
     "color-scheme": ["forced-color-adjust"],
+    # accent-color resolves AccentColor / AccentColorText system colors.
+    "accent-color": ["forced-color-adjust", "color-scheme"],
     # Affects all lengths.
     "zoom": [],
     # Affects the `math` keyword font-size.
@@ -137,8 +139,12 @@ VISITED_DEPENDENT_PROPERTIES = set([
     "-webkit-text-fill-color",
     "-webkit-text-stroke-color",
     "text-decoration-color",
+    "text-decoration-fill",
+    "text-decoration-stroke",
     "fill",
+    "fill-color",
     "stroke",
+    "stroke-color",
     "caret-color",
     "background-color",
     "border-top-color",
@@ -150,6 +156,7 @@ VISITED_DEPENDENT_PROPERTIES = set([
     "border-block-end-color",
     "border-inline-start-color",
     "outline-color",
+    "box-shadow-color",
     "color",
 ])
 
@@ -615,6 +622,9 @@ class Longhand(Property):
         if self.predefined_type:
             return self.predefined_type in {
                 "BackgroundOrigin",
+                "BlockStepAlign",
+                "BlockStepInsert",
+                "BlockStepRound",
                 "WhiteSpaceCollapse",
                 "FontVariantCaps",
                 "FontVariantPosition",
@@ -1249,7 +1259,6 @@ def _remove_common_first_line_and_first_letter_properties(props, engine):
 
     props.remove("overflow-wrap")
     props.remove("text-align")
-    props.remove("text-justify")
     props.remove("white-space-collapse")
     props.remove("text-wrap-mode")
     props.remove("word-break")
@@ -1321,6 +1330,7 @@ class PropertyRestrictions:
                 "background-blend-mode",
                 # Not yet in css-text spec, but coming
                 "text-autospace-size",
+                "animation-timing-function",
             ]
             + PropertyRestrictions.shorthand(data, "padding")
             + PropertyRestrictions.shorthand(data, "margin")
@@ -1329,6 +1339,7 @@ class PropertyRestrictions:
             + PropertyRestrictions.spec(data, "css-text")
             + PropertyRestrictions.spec(data, "css-shapes")
             + PropertyRestrictions.spec(data, "css-text-decor")
+            + PropertyRestrictions.spec(data, "css-animations")
         )
         props = props.union(PropertyRestrictions.svg_text_properties())
         props = props.union(PropertyRestrictions.webkit_text_properties())
@@ -1357,11 +1368,13 @@ class PropertyRestrictions:
                 "background-blend-mode",
                 # Not yet in css-text spec, but coming
                 "text-autospace-size",
+                "animation-timing-function",
             ]
             + PropertyRestrictions.spec(data, "css-fonts")
             + PropertyRestrictions.spec(data, "css-backgrounds")
             + PropertyRestrictions.spec(data, "css-text")
             + PropertyRestrictions.spec(data, "css-text-decor")
+            + PropertyRestrictions.spec(data, "css-animations")
         )
         props = props.union(PropertyRestrictions.svg_text_properties())
         props = props.union(PropertyRestrictions.webkit_text_properties())

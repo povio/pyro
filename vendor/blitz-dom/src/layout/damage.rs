@@ -350,6 +350,9 @@ impl BaseDocument {
             if !node.anonymous_blocks.is_empty() {
                 self.clear_anonymous_table_box_caches(node_id);
             }
+            if own_damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX | CONSTRUCT_FC) {
+                self.clear_stretch_wrapper_caches(node_id);
+            }
         }
         let node = &mut self.nodes[node_id];
 
@@ -490,6 +493,45 @@ impl BaseDocument {
             }
         }
         self.nodes[node_id].anonymous_blocks = owned;
+    }
+
+    /// pyro: clears the layout caches of wrapper boxes (`is_split_inline`,
+    /// `is_inline_with_only_block_children`, anonymous) directly below `node_id`, since
+    /// `block_container_stretch_margins_adjoin` reads `node_id`'s border, padding, and BFC state.
+    fn clear_stretch_wrapper_caches(&mut self, node_id: NodeId) {
+        let mut to_clear = Vec::new();
+        let mut stack = vec![node_id];
+        while let Some(cur) = stack.pop() {
+            let Some(node) = self.nodes.get(cur) else { continue };
+            let child_iter = if node.is_anonymous() { None } else { Some(node.children.iter()) };
+            let pseudo_iter = [node.before(), node.after()].into_iter().flatten();
+            for child in node
+                .anonymous_blocks
+                .iter()
+                .copied()
+                .chain(child_iter.into_iter().flatten().copied())
+                .chain(pseudo_iter)
+            {
+                let Some(cnode) = self.nodes.get(child) else { continue };
+                if cnode.is_split_inline()
+                    || cnode.is_inline_with_only_block_children()
+                    || cnode.is_anonymous()
+                {
+                    to_clear.push(child);
+                    stack.push(child);
+                } else if cnode
+                    .display_style()
+                    .is_some_and(|d| d.inside() == DisplayInside::Contents)
+                {
+                    stack.push(child);
+                }
+            }
+        }
+        for id in to_clear {
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.clear_layout_cache();
+            }
+        }
     }
 
     /// Refresh owned anonymous boxes without revisiting their DOM children.
@@ -906,7 +948,8 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
                 || old_text.text_emphasis_position != new_text.text_emphasis_position
                 || old_text.ruby_position != new_text.ruby_position
                 || old_text.ruby_overhang != new_text.ruby_overhang
-                || old_text.ruby_align != new_text.ruby_align)
+                || old_text.ruby_align != new_text.ruby_align
+                || old_text.hyphenate_limit_lines != new_text.hyphenate_limit_lines)
         {
             return true;
         }

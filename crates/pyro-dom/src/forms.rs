@@ -2429,10 +2429,26 @@ impl Dom {
         if e.namespace() == &markup5ever::ns!(mathml) && e.name.local == local_name!("a") {
             return Ok(e.attr_local(&local_name!("href")).is_some());
         }
-        // An SVG `a` with an `href` (or `xlink:href`) is a link, focusable as an HTML one.
-        if e.namespace() == &markup5ever::ns!(svg) && e.name.local == local_name!("a") {
-            return Ok(e.attr_local(&local_name!("href")).is_some()
-                || e.attrs.iter().any(|a| a.name.ns == markup5ever::ns!(xlink) && &*a.name.local == "href"));
+        // The root `<svg>` element of an SVG document and an SVG `<a>` with `href`/`xlink:href` are focusable.
+        if e.namespace() == &markup5ever::ns!(svg) {
+            if e.name.local == local_name!("svg") {
+                if let Ok(doc) = self.node_document(id) {
+                    if self.document_element(doc).ok().flatten() == Some(id) {
+                        return Ok(true);
+                    }
+                }
+            }
+            if e.name.local == local_name!("a") {
+                return Ok(e.attr_local(&local_name!("href")).is_some()
+                    || e.attrs.iter().any(|a| a.name.ns == markup5ever::ns!(xlink) && &*a.name.local == "href"));
+            }
+        }
+        // The outermost root `<svg>` element is focusable (SVG 2 Focus).
+        if e.namespace() == &markup5ever::ns!(svg) && e.name.local == local_name!("svg") {
+            let doc = self.n(i).owner_doc;
+            if doc != NIL && matches!(&self.n(doc).kind, NodeKind::Document(d) if d.document_element == i) {
+                return Ok(true);
+            }
         }
         Ok(e.is_html()
             && match &*e.name.local {

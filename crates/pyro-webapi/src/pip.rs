@@ -81,6 +81,9 @@ pub(crate) fn enabled(n: &NodeData) -> bool {
 pub(crate) fn element_for<'s>(s: &Scope<'s>, page: &Rc<PageDom>, root: NodeId) -> JsResult<Value<'s>> {
     let found = {
         let dom = page.dom.borrow();
+        if root != page.document() && !dom.is_connected(root).unwrap_or(false) {
+            return Ok(s.null());
+        }
         let Some(el) = dom.picture_in_picture_element(page.document()) else { return Ok(s.null()) };
         dom.retarget_node(el, root).filter(|&c| {
             let Ok(top) = dom.root_node(c, false) else { return false };

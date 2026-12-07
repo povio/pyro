@@ -93,12 +93,12 @@
   tag(NavigatorUAData, 'NavigatorUAData');
 
   const NAMES = new Set([
-    'accelerometer', 'ambient-light-sensor', 'background-fetch', 'background-sync', 'camera', 'captured-surface-control',
+    'accelerometer', 'ambient-light-sensor', 'background-fetch', 'background-sync', 'bluetooth', 'camera', 'captured-surface-control',
     'clipboard-read', 'clipboard-write', 'display-capture', 'fullscreen', 'geolocation', 'gyroscope', 'idle-detection',
     'keyboard-lock', 'local-fonts', 'magnetometer', 'microphone', 'midi', 'nfc', 'notifications',
     'payment-handler', 'periodic-background-sync', 'persistent-storage', 'pointer-lock', 'push',
     'screen-wake-lock', 'speaker-selection', 'storage-access', 'system-wake-lock',
-    'top-level-storage-access', 'window-management',
+    'top-level-storage-access', 'window-management', 'xr-spatial-tracking',
   ]);
 
   const statusData = new WeakMap();
@@ -204,37 +204,107 @@
   // Same-origin realms share their ClipboardItems (a native slot, not a per-realm WeakMap).
   const itemData = native.itemSlot;
   const itemError = (rest) => new TypeErrorC(`Failed to construct 'ClipboardItem': ${rest}`);
+  const MIME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  const SUPPORTS = new Set(['text/plain', 'text/html', 'image/png', 'text/uri-list', 'image/svg+xml']);
+  const isValidMimeEssence = (essence) => {
+    const slash = essence.indexOf('/');
+    if (slash <= 0 || slash === essence.length - 1 || essence.indexOf('/', slash + 1) !== -1) return false;
+    return MIME_TOKEN.test(essence.slice(0, slash)) && MIME_TOKEN.test(essence.slice(slash + 1));
+  };
+  const parseClipboardMime = (raw, allowParams) => {
+    const str = String(raw);
+    const isCustom = str.startsWith('web ');
+    const rest = isCustom ? str.slice(4) : str;
+    const semi = rest.indexOf(';');
+    if (semi === -1) return isValidMimeEssence(rest) ? { isCustom, essence: rest } : null;
+    if (!allowParams) return null;
+    const essence = rest.slice(0, semi);
+    return isValidMimeEssence(essence) ? { isCustom, essence } : null;
+  };
   class ClipboardItem {
-    constructor(items) {
+    constructor(items, options = {}) {
       if (arguments.length === 0) throw itemError('1 argument required, but only 0 present.');
       if (items === null || typeof items !== 'object') {
         throw itemError('Only objects can be converted to record<K,V> types');
       }
-      const entries = O.keys(items).map((type) => [type, items[type]]);
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw itemError("The provided value is not of type 'ClipboardItemOptions'.");
+      }
+      const ps = options == null || options.presentationStyle === undefined ? 'unspecified' : String(options.presentationStyle);
+      if (ps !== 'unspecified' && ps !== 'inline' && ps !== 'attachment') {
+        throw itemError(`Failed to read the 'presentationStyle' property from 'ClipboardItemOptions': The provided value '${ps}' is not a valid enum value of type PresentationStyle.`);
+      }
+      const entries = [];
+      for (const type of O.keys(items)) {
+        if (!parseClipboardMime(type, true)) {
+          throw itemError(`Invalid MIME type '${type}'.`);
+        }
+        entries.push([type, items[type]]);
+      }
       if (entries.length === 0) throw itemError('Empty dictionary argument');
-      itemData.set(this, { entries, types: freeze(entries.map((e) => e[0])) });
+      itemData.set(this, { entries, types: freeze(entries.map((e) => e[0])), presentationStyle: ps });
+    }
+    get presentationStyle() {
+      if (!itemData.has(this)) throw illegalOp('presentationStyle', 'ClipboardItem');
+      return itemData.get(this).presentationStyle;
     }
     get types() {
+      if (!itemData.has(this)) throw illegalOp('types', 'ClipboardItem');
       return itemData.get(this).types;
     }
     getType(type) {
+      if (!itemData.has(this)) return rejected(illegalOp('getType', 'ClipboardItem'));
       const data = itemData.get(this);
       // An item read from the clipboard is stale once the clipboard changed, even for a type read before.
       if (data.generation !== undefined && data.generation !== native.clipboardGeneration()) {
         return rejected(new DOMExceptionC("Failed to execute 'getType' on 'ClipboardItem': The clipboard changed since this item was read.", 'InvalidStateError'));
       }
-      const entry = data.entries.find((e) => e[0] === String(type));
+      const typeStr = String(type);
+      if (!parseClipboardMime(typeStr, true)) {
+        return rejected(new TypeErrorC(`Failed to execute 'getType' on 'ClipboardItem': Invalid MIME type '${typeStr}'.`));
+      }
+      const entry = data.entries.find((e) => e[0] === typeStr);
       if (!entry) {
         return rejected(new DOMExceptionC("Failed to execute 'getType' on 'ClipboardItem': The type was not found", 'NotFoundError'));
       }
       return resolved(entry[1]).then((v) => (v instanceof BlobC ? v : new BlobC([String(v)], { type: entry[0] })));
     }
     static supports(type) {
-      type = String(type);
-      return type === 'text/plain' || type === 'text/html' || type === 'image/png' || type === 'image/svg+xml' || type.startsWith('web ');
+      const parsed = parseClipboardMime(type, false);
+      return parsed !== null && (parsed.isCustom || SUPPORTS.has(parsed.essence));
     }
   }
+  defineProperty(ClipboardItem, 'supports', { value: ClipboardItem.supports, enumerable: true, writable: true, configurable: true });
   tag(ClipboardItem, 'ClipboardItem');
+
+  const changeEventData = new WeakMap();
+  class ClipboardChangeEvent extends EventC {
+    constructor(type, init = {}) {
+      if (arguments.length === 0) {
+        throw new TypeErrorC("Failed to construct 'ClipboardChangeEvent': 1 argument required, but only 0 present.");
+      }
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'ClipboardChangeEvent': The provided value is not of type 'ClipboardChangeEventInit'.");
+      }
+      super(type, init ?? undefined);
+      const typesRaw = init && init.types !== undefined ? Array.from(init.types, String) : [];
+      const rawId = init && init.changeId !== undefined ? init.changeId : 0n;
+      let changeId;
+      if (typeof rawId === 'bigint') changeId = rawId;
+      else if (typeof rawId === 'number' || typeof rawId === 'string' || typeof rawId === 'boolean') changeId = BigInt(rawId);
+      else changeId = BigInt(String(rawId));
+      changeEventData.set(this, { types: freeze(typesRaw), changeId });
+    }
+    get types() {
+      if (!changeEventData.has(this)) throw illegalOp('types', 'ClipboardChangeEvent');
+      return changeEventData.get(this).types;
+    }
+    get changeId() {
+      if (!changeEventData.has(this)) throw illegalOp('changeId', 'ClipboardChangeEvent');
+      return changeEventData.get(this).changeId;
+    }
+  }
+  tag(ClipboardChangeEvent, 'ClipboardChangeEvent');
 
   const bytesToString = (buffer) => {
     const bytes = new Uint8Array(buffer);
@@ -262,9 +332,9 @@
     }
     return new DOMExceptionC(`Failed to execute '${method}' on 'Clipboard': ${what} permission denied.`, 'NotAllowedError');
   };
-  const store = (method, entries) => {
+  const store = (method, entries, seq) => {
     if (!native.clipboardWritable()) return rejected(denied(method, 'Write'));
-    native.clipboardWrite(stringify(entries));
+    native.clipboardWrite(stringify(entries), seq);
     return undefined;
   };
 
@@ -277,6 +347,7 @@
       clipboards.add(this);
     }
     readText() {
+      if (!clipboards.has(this)) return rejected(illegalOp('readText', 'Clipboard'));
       if (native.detached()) return resolved(undefined);
       const json = native.clipboardRead();
       if (json === null) return rejected(denied('readText', 'Read'));
@@ -284,14 +355,17 @@
       return resolved(entry ? entry[1] : '');
     }
     writeText(text) {
+      if (!clipboards.has(this)) return rejected(illegalOp('writeText', 'Clipboard'));
       if (arguments.length === 0) {
         return rejected(new TypeErrorC("Failed to execute 'writeText' on 'Clipboard': 1 argument required, but only 0 present."));
       }
       text = String(text);
       if (native.detached()) return resolved();
+      native.clipboardCancelPending();
       return resolved().then(() => store('writeText', [['text/plain', text, false]]));
     }
-    read(options) {
+    read(options = {}) {
+      if (!clipboards.has(this)) return rejected(illegalOp('read', 'Clipboard'));
       // ClipboardUnsanitizedFormats: `unsanitized` is a sequence (null is not one); only text/html
       // may be asked for unsanitized.
       try {
@@ -325,6 +399,7 @@
       return resolved([item]);
     }
     write(items) {
+      if (!clipboards.has(this)) return rejected(illegalOp('write', 'Clipboard'));
       if (arguments.length === 0) {
         return rejected(new TypeErrorC("Failed to execute 'write' on 'Clipboard': 1 argument required, but only 0 present."));
       }
@@ -335,25 +410,67 @@
       if (list.some((item) => !itemData.has(item))) {
         return rejected(new TypeErrorC("Failed to execute 'write' on 'Clipboard': Failed to convert value to 'ClipboardItem'."));
       }
+      if (list.length > 1) {
+        return rejected(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Support for multiple ClipboardItems is not implemented.", 'NotAllowedError'));
+      }
       if (native.detached()) return resolved();
       const pending = [];
+      let customCount = 0;
       for (const item of list) {
-        for (const type of item.types) {
+        const data = itemData.get(item);
+        for (const [type, raw] of data.entries) {
           if (!ClipboardItem.supports(type)) {
             return rejected(new DOMExceptionC(`Failed to execute 'write' on 'Clipboard': Type ${type} not supported on write.`, 'NotAllowedError'));
           }
-          pending.push(item.getType(type).then((blob) => (isText(type)
-            ? blob.text().then((data) => [type, data, false])
-            : blob.arrayBuffer().then((buffer) => {
-              // An image is decoded before it is stored: bytes that are not one are a DataError.
-              if (type === 'image/png' && !isPng(buffer)) {
-                throw new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Failed to decode the image/png data.", 'DataError');
+          if (type.startsWith('web ') && ++customCount > 100) {
+            return rejected(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Too many custom formats.", 'NotAllowedError'));
+          }
+          pending.push(resolved(raw).then((v) => {
+            if (!(v instanceof BlobC)) {
+              if (!isText(type) && !type.startsWith('web ')) {
+                throw new TypeErrorC("Failed to execute 'write' on 'Clipboard': Failed to convert value to 'Blob'.");
               }
-              return [type, bytesToString(buffer), true];
-            }))));
+              v = new BlobC([String(v)], { type });
+            } else if (type.startsWith('web ') && v.type !== type && v.type !== type.slice(4)) {
+              throw new DOMExceptionC(`Failed to execute 'write' on 'Clipboard': Blob type ${v.type} does not match custom format ${type}.`, 'NotAllowedError');
+            }
+            return isText(type) || type.startsWith('web text/')
+              ? v.text().then((text) => [type, text, false])
+              : v.arrayBuffer().then((buffer) => {
+                // An image is decoded before it is stored: bytes that are not one are a DataError.
+                if (type === 'image/png' && !isPng(buffer)) {
+                  throw new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Failed to decode the image/png data.", 'DataError');
+                }
+                return [type, bytesToString(buffer), true];
+              });
+          }));
         }
       }
-      return PromiseC.all(pending).then((entries) => store('write', entries));
+      let rejectPending;
+      let resolvePending;
+      const out = new PromiseC((resolve, reject) => {
+        resolvePending = resolve;
+        rejectPending = reject;
+      });
+      const seq = native.clipboardStartWrite(() => {
+        rejectPending(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Clipboard write was superseded.", 'NotAllowedError'));
+      });
+      PromiseC.all(pending).then(
+        (entries) => {
+          if (!native.clipboardIsPending(seq)) {
+            rejectPending(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Clipboard write was superseded.", 'NotAllowedError'));
+            return;
+          }
+          const res = store('write', entries, seq);
+          if (res && typeof res.then === 'function') res.then(resolvePending, rejectPending);
+          else resolvePending(res);
+        },
+        (err) => {
+          native.clipboardClearPending(seq);
+          rejectPending(err);
+        },
+      );
+      return out;
     }
   }
   const clipboardHandlers = new WeakMap();
@@ -472,10 +589,18 @@
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') {
         throw new TypeErrorC(`${where}: parameter 3 ('options') is not an object.`);
       }
-      // PositionOptions members are read in lexicographic order; only `timeout` changes the outcome here
-      // (enableHighAccuracy and maximumAge: there is one source and no cache of positions).
+      // PositionOptions members are read in lexicographic order; only `accuracyMode` and `timeout`
+      // change the outcome here (enableHighAccuracy and maximumAge: there is one source and no cache).
+      let accuracyMode = 'precise';
       let timeout = 4294967295;
       if (options !== undefined && options !== null) {
+        if (options.accuracyMode !== undefined) {
+          const mode = `${options.accuracyMode}`;
+          if (mode !== 'precise' && mode !== 'approximate') {
+            throw new TypeErrorC(`${where}: Failed to read the 'accuracyMode' property from 'PositionOptions': The provided value '${mode}' is not a valid enum value of type GeolocationAccuracyMode.`);
+          }
+          accuracyMode = mode;
+        }
         void options.enableHighAccuracy;
         void options.maximumAge;
         const limit = options.timeout;
@@ -483,11 +608,13 @@
       }
       // Permissions Policy `geolocation`: asked (and a refusal reported) in the call, where the caller is on the stack.
       const policyAllows = native.policy('geolocation');
-      resolved().then(() => {
+      const isDetached = native.detached();
+      resolved().then(() => native.whenActivated(() => {
         if (!stillWanted()) return;
         const fail = (code, message) => {
           if (typeof error === 'function') error(new GeolocationPositionError(token, code, message));
         };
+        if (isDetached) return fail(2, 'Document is not fully active');
         if (!policyAllows) return fail(1, 'Geolocation has been disabled in this document by permissions policy.');
         if (native.permissionState('geolocation') !== 'granted') return fail(1, 'User denied Geolocation');
         // Request a position (Geolocation API): a timeout of 0 has run out before any position can be
@@ -495,8 +622,15 @@
         if (timeout === 0) return fail(3, 'Timeout expired');
         const position = native.geolocationPosition();
         if (position === null) return fail(2, 'Position update is unavailable');
+        if (accuracyMode === 'approximate') {
+          position.altitude = null;
+          position.altitudeAccuracy = null;
+          position.heading = null;
+          position.speed = null;
+        }
         success(new GeolocationPosition(token, new GeolocationCoordinates(token, position)));
-      });
+      }));
+      return !isDetached;
     }
     getCurrentPosition(success, error = undefined, options = undefined) {
       this.#request('getCurrentPosition', arguments.length, success, error, options, () => true);
@@ -505,8 +639,9 @@
     watchPosition(success, error = undefined, options = undefined) {
       const watches = this.#watches;
       const id = this.#next;
-      this.#request('watchPosition', arguments.length, success, error, options, () => watches.has(id));
-      // The id is taken only once the arguments were accepted.
+      const active = this.#request('watchPosition', arguments.length, success, error, options, () => !active || watches.has(id));
+      if (!active) return 0;
+      // The id is taken only once the arguments were accepted and the document is fully active.
       this.#next++;
       watches.add(id);
       return id;
@@ -536,6 +671,7 @@
     // Notifications API "permission state": a non-secure context never has the permission
     // ('denied', as Chrome reports; the Notification interface itself stays exposed).
     if (!native.secure()) return 'denied';
+    if (!native.worker && native.prerendering()) return 'default';
     const state = native.permissionState('notifications');
     return state === 'prompt' ? 'default' : state;
   };
@@ -563,29 +699,94 @@
   const notificationObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
   const apply = Reflect.apply, iteratorKey = Symbol.iterator;
   // WebIDL sequence conversion propagates a member conversion error directly.
-  // A non-persistent notification needs only the resulting list's emptiness.
-  const hasActions = value => {
-    if (value === undefined) return false;
+  const readActions = value => {
+    if (value === undefined) return [];
     if (!notificationObject(value)) throw notificationError('NotificationOptions.actions must be a sequence.');
     const iterator = apply(value[iteratorKey], value, []);
     if (!notificationObject(iterator)) throw notificationError('Invalid notification action iterator.');
     const next = iterator.next;
-    let any = false;
+    const out = [];
     for (;;) {
       const step = apply(next, iterator, []);
       if (!notificationObject(step)) throw notificationError('Invalid notification action iterator result.');
-      if (step.done) return any;
+      if (step.done) return out;
       const item = step.value;
       if (!notificationObject(item)) throw notificationError('Invalid notification action.');
-      if (optionalString(item.action) === undefined) throw notificationError('NotificationAction.action is required.');
-      optionalString(item.icon);
-      optionalString(item.navigate);
-      if (optionalString(item.title) === undefined) throw notificationError('NotificationAction.title is required.');
-      any = true;
+      const action = optionalString(item.action);
+      if (action === undefined) throw notificationError('NotificationAction.action is required.');
+      const icon = urlMember(optionalString(item.icon));
+      const navigate = urlMember(optionalString(item.navigate));
+      const title = optionalString(item.title);
+      if (title === undefined) throw notificationError('NotificationAction.title is required.');
+      if (out.length < 2) {
+        const entry = { action, title };
+        if (icon !== '') entry.icon = icon;
+        if (navigate !== '') entry.navigate = navigate;
+        out.push(freeze(entry));
+      }
     }
   };
+  const validLang = (lang) => {
+    if (lang === '') return '';
+    // Check BCP-47 well-formedness & validity; reject unregistered singletons like -1- or -a-.
+    const beforePriv = lang.split(/-(?:x|X)(?:-|$)/)[0];
+    if (/(?:^|-)(?![tuTU](?:-|$))[0-9a-zA-Z](?:-|$)/.test(beforePriv)) return '';
+    try {
+      Intl.getCanonicalLocales(lang);
+      return lang;
+    } catch (_) {
+      return '';
+    }
+  };
+  const isValidBcp47 = (tag) => {
+    if (tag === '') return true;
+    if (typeof tag !== 'string') return false;
+    const parts = tag.split('-');
+    if (parts.some((p) => !/^[A-Za-z0-9]{1,8}$/.test(p))) return false;
+    let i = 0;
+    if (!/^([A-Za-z]{2,3}|[A-Za-z]{5,8})$/.test(parts[i])) return false;
+    const primaryLen = parts[i].length;
+    i++;
+    const seen = new Set();
+    if (primaryLen <= 3) {
+      let ext = 0;
+      while (i < parts.length && ext < 3 && /^[A-Za-z]{3}$/.test(parts[i])) {
+        const k = parts[i].toLowerCase();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        i++;
+        ext++;
+      }
+    }
+    if (i < parts.length && /^[A-Za-z]{4}$/.test(parts[i])) i++;
+    if (i < parts.length && /^([A-Za-z]{2}|[0-9]{3})$/.test(parts[i])) i++;
+    while (i < parts.length && /^([A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3})$/.test(parts[i])) {
+      const k = parts[i].toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      i++;
+    }
+    while (i < parts.length && /^[tuTU]$/.test(parts[i])) {
+      const k = parts[i].toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      i++;
+      let n = 0;
+      while (i < parts.length && /^[A-Za-z0-9]{2,8}$/.test(parts[i])) {
+        i++;
+        n++;
+      }
+      if (n === 0) return false;
+    }
+    if (i < parts.length && /^[xX]$/.test(parts[i])) {
+      i++;
+      if (i >= parts.length) return false;
+      while (i < parts.length && /^[A-Za-z0-9]{1,8}$/.test(parts[i])) i++;
+    }
+    return i === parts.length;
+  };
   class Notification extends EventTargetC {
-    constructor(title, options) {
+    constructor(title, options = {}) {
       if (new.target === undefined) {
         throw new TypeErrorC("Failed to construct 'Notification': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
       }
@@ -597,14 +798,14 @@
       }
       // WebIDL converts dictionary members in lexicographic order before
       // the constructor steps, including the service-worker restriction.
-      const actionsPresent = hasActions(options.actions);
+      const actions = readActions(options.actions);
       const badge = optionalString(options.badge), body = stringMember(options.body), data = options.data;
       const rawDir = options.dir, dir = rawDir === undefined ? 'auto' : `${rawDir}`;
       if (!DIRECTIONS.includes(dir)) {
         throw notificationError(`Failed to read the 'dir' property from 'NotificationOptions': The provided value '${dir}' is not a valid enum value of type NotificationDirection.`);
       }
-      const icon = optionalString(options.icon), image = optionalString(options.image), lang = stringMember(options.lang);
-      optionalString(options.navigate);
+      const icon = optionalString(options.icon), image = optionalString(options.image), lang = validLang(stringMember(options.lang));
+      const navigate = optionalString(options.navigate);
       const renotify = !!options.renotify, requireInteraction = !!options.requireInteraction;
       const rawSilent = options.silent, silent = rawSilent == null ? null : !!rawSilent;
       const tagName = stringMember(options.tag), rawTimestamp = options.timestamp;
@@ -615,9 +816,6 @@
       if (native.serviceWorker) {
         throw notificationError("Use ServiceWorkerRegistration.showNotification() in a service worker.");
       }
-      if (actionsPresent) {
-        throw notificationError('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
-      }
       if (silent === true && vibrate.length > 0) {
         throw notificationError('Silent notifications must not specify vibration patterns.');
       }
@@ -627,18 +825,19 @@
       super();
       ownTag(this, 'Notification');
       const d = {
-        title, dir, lang, body, tag: tagName,
+        title, dir, lang, body, navigate: urlMember(navigate), tag: tagName,
         image: urlMember(image), icon: urlMember(icon), badge: urlMember(badge),
-        vibrate: freeze(vibrate), timestamp: timestamp === undefined ? DateC.now() : timestamp,
-        renotify, silent, requireInteraction, actions: freeze([]),
+        timestamp: timestamp === undefined ? DateC.now() : timestamp,
+        renotify, silent, requireInteraction, actions: freeze(actions),
         data: data === undefined ? null : native.cloneNotificationData(data),
         handlers: { click: null, show: null, error: null, close: null },
-        shown: false, closed: false,
+        shown: false, closed: false, granted: false,
       };
       notificationData.set(this, d);
-      const granted = notificationPermission() === 'granted';
-      queueTask(() => {
+      const show = () => queueTask(() => {
         if (d.closed) return;
+        const granted = notificationPermission() === 'granted';
+        d.granted = granted;
         if (granted) {
           if (d.tag !== '') {
             const prev = notificationsByTag.get(d.tag);
@@ -655,6 +854,8 @@
         }
         this.dispatchEvent(new EventC(granted ? 'show' : 'error'));
       });
+      if (!native.worker && native.prerendering()) native.whenActivated(show);
+      else show();
     }
     static get permission() {
       return notificationPermission();
@@ -662,45 +863,52 @@
     static get maxActions() {
       return 2;
     }
-    static requestPermission(callback) {
-      const state = notificationPermission();
-      if (typeof callback === 'function') queueTask(() => callback(state));
-      return resolved(state);
+    static requestPermission(callback = undefined) {
+      const finish = () => {
+        const state = notificationPermission();
+        if (typeof callback === 'function') queueTask(() => callback(state));
+        return resolved(state);
+      };
+      return !native.worker && native.prerendering() ? native.whenActivated(finish) : finish();
     }
     close() {
       const d = notificationData.get(this);
-      if (d === undefined || d.closed) return;
+      if (d === undefined) throw new TypeErrorC("Failed to execute 'close' on 'Notification': Illegal invocation");
+      if (d.closed) return;
       d.closed = true;
       if (d.tag !== '' && notificationsByTag.get(d.tag) === this) {
         notificationsByTag.delete(d.tag);
       }
-      if (d.shown) queueTask(() => this.dispatchEvent(new EventC('close')));
+      if (d.shown || d.granted || notificationPermission() === 'granted') queueTask(() => this.dispatchEvent(new EventC('close')));
     }
     get actions() {
       const d = notificationData.get(this);
-      if (!d) throw new TypeErrorC('Illegal invocation');
+      if (!d) throw illegalOp('actions', 'Notification');
       return d.actions;
     }
   }
-  for (const key of ['title', 'dir', 'lang', 'body', 'tag', 'image', 'icon', 'badge', 'vibrate', 'timestamp', 'renotify', 'silent', 'requireInteraction', 'data']) {
-    defineProperty(Notification.prototype, key, {
-      get() {
+  for (const key of ['title', 'dir', 'lang', 'body', 'navigate', 'tag', 'image', 'icon', 'badge', 'timestamp', 'renotify', 'silent', 'requireInteraction', 'data']) {
+    const desc = O.getOwnPropertyDescriptor({
+      get [key]() {
         const d = notificationData.get(this);
-        if (d === undefined) throw new TypeErrorC('Illegal invocation');
+        if (d === undefined) throw illegalOp(key, 'Notification');
         return d[key];
       },
-      enumerable: true,
-      configurable: true,
-    });
+    }, key);
+    desc.enumerable = true;
+    defineProperty(Notification.prototype, key, desc);
   }
   for (const type of ['click', 'show', 'error', 'close']) {
-    defineProperty(Notification.prototype, 'on' + type, {
-      get() {
-        return notificationData.get(this)?.handlers[type] ?? null;
-      },
-      set(v) {
+    const prop = 'on' + type;
+    const desc = O.getOwnPropertyDescriptor({
+      get [prop]() {
         const d = notificationData.get(this);
-        if (d === undefined) return;
+        if (d === undefined) throw new TypeErrorC(`Failed to read the '${prop}' property from 'Notification': Illegal invocation`);
+        return d.handlers[type];
+      },
+      set [prop](v) {
+        const d = notificationData.get(this);
+        if (d === undefined) throw new TypeErrorC(`Failed to set the '${prop}' property from 'Notification': Illegal invocation`);
         const had = d.handlers[type] !== null;
         d.handlers[type] = typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null;
         if (!had && d.handlers[type] !== null && !d['installed_' + type]) {
@@ -711,24 +919,40 @@
           });
         }
       },
-      enumerable: true,
-      configurable: true,
-    });
+    }, prop);
+    desc.enumerable = true;
+    defineProperty(Notification.prototype, prop, desc);
+  }
+  for (const k of O.getOwnPropertyNames(Notification.prototype)) {
+    if (k === 'constructor') continue;
+    const d = O.getOwnPropertyDescriptor(Notification.prototype, k);
+    d.enumerable = true;
+    defineProperty(Notification.prototype, k, d);
+  }
+  for (const k of ['permission', 'maxActions', 'requestPermission']) {
+    const d = O.getOwnPropertyDescriptor(Notification, k);
+    if (d) { d.enumerable = true; defineProperty(Notification, k, d); }
   }
   if (native.worker) delete Notification.requestPermission;
   tag(Notification, 'Notification');
 
   // WebIDL: operations and attributes of an interface are enumerable properties of its prototype, and an interface
   // without a constructor operation has an interface object of length 0 (these classes take a private token).
-  const enumerate = (C) => {
+  const enumerateProto = (C) => {
     for (const k of O.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
       const d = O.getOwnPropertyDescriptor(C.prototype, k);
       d.enumerable = true;
       defineProperty(C.prototype, k, d);
     }
-    defineProperty(C, 'length', { value: 0, configurable: true });
   };
+  const enumerate = (C, length = 0) => {
+    enumerateProto(C);
+    defineProperty(C, 'length', { value: length, configurable: true });
+  };
+  enumerateProto(ClipboardItem);
+  enumerateProto(ClipboardChangeEvent);
+  enumerate(Clipboard);
   // An `on<type>` EventHandler attribute of an EventTarget of this module; `records` maps each instance to
   // its `{ handler, installed }`. The accessors are made with computed names so they read `get on<type>`.
   const defineHandler = (C, type, records) => {
@@ -1107,12 +1331,18 @@
     item(index) {
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('item', 'SpeechGrammarList');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'item' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
+      }
       const i = index >>> 0;
       return i < list.length ? list[i] : null;
     }
-    addFromURI(src, weight = 1) {
+    addFromUri(src, weight = 1) {
       const list = grammarListData.get(this);
-      if (!list) throw illegalOp('addFromURI', 'SpeechGrammarList');
+      if (!list) throw illegalOp('addFromUri', 'SpeechGrammarList');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'addFromUri' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
+      }
       const g = new SpeechGrammar();
       g.src = String(src);
       g.weight = weight === undefined ? 1 : Number(weight);
@@ -1123,6 +1353,9 @@
     addFromString(string, weight = 1) {
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('addFromString', 'SpeechGrammarList');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'addFromString' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
+      }
       const g = new SpeechGrammar();
       g.src = 'data:application/xml,' + encodeURIComponent(String(string));
       g.weight = weight === undefined ? 1 : Number(weight);
@@ -1139,13 +1372,27 @@
   enumerate(SpeechGrammarList);
   tag(SpeechGrammarList, 'SpeechGrammarList');
 
+  const SPEECH_RECO_ERRORS = new Set([
+    'no-speech', 'aborted', 'audio-capture', 'network',
+    'not-allowed', 'service-not-allowed', 'language-not-supported', 'phrases-not-supported',
+  ]);
   const recoErrorData = new WeakMap();
   class SpeechRecognitionErrorEvent extends EventC {
-    constructor(type, init = undefined) {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'SpeechRecognitionErrorEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || init === undefined || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionErrorEvent': parameter 2 is not of type 'SpeechRecognitionErrorEventInit'.");
+      }
+      const err = init.error;
+      if (err === undefined || !SPEECH_RECO_ERRORS.has(String(err))) {
+        throw new TypeErrorC(`Failed to construct 'SpeechRecognitionErrorEvent': Failed to read the 'error' property from 'SpeechRecognitionErrorEventInit': The provided value '${err}' is not a valid enum value of type SpeechRecognitionErrorCode.`);
+      }
       super(type, init);
       ownTag(this, 'SpeechRecognitionErrorEvent');
-      const error = init != null && init.error !== undefined ? String(init.error) : '';
-      const message = init != null && init.message !== undefined ? String(init.message) : '';
+      const error = String(err);
+      const message = init.message !== undefined ? String(init.message) : '';
       recoErrorData.set(this, { error, message });
     }
     get error() {
@@ -1159,8 +1406,201 @@
       return d.message;
     }
   }
-  enumerate(SpeechRecognitionErrorEvent);
+  enumerate(SpeechRecognitionErrorEvent, 2);
   tag(SpeechRecognitionErrorEvent, 'SpeechRecognitionErrorEvent');
+
+  const recoAltData = new WeakMap();
+  class SpeechRecognitionAlternative {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechRecognitionAlternative');
+      ownTag(this, 'SpeechRecognitionAlternative');
+      const opts = args[1] || {};
+      recoAltData.set(this, {
+        transcript: opts.transcript ?? '',
+        confidence: opts.confidence ?? 0,
+      });
+    }
+    get transcript() {
+      const d = recoAltData.get(this);
+      if (!d) throw illegalOp('transcript', 'SpeechRecognitionAlternative');
+      return d.transcript;
+    }
+    get confidence() {
+      const d = recoAltData.get(this);
+      if (!d) throw illegalOp('confidence', 'SpeechRecognitionAlternative');
+      return d.confidence;
+    }
+  }
+  enumerate(SpeechRecognitionAlternative);
+  tag(SpeechRecognitionAlternative, 'SpeechRecognitionAlternative');
+
+  const recoResultData = new WeakMap();
+  class SpeechRecognitionResult {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechRecognitionResult');
+      ownTag(this, 'SpeechRecognitionResult');
+      const opts = args[1] || {};
+      const items = opts.items || [];
+      recoResultData.set(this, {
+        items,
+        isFinal: Boolean(opts.isFinal),
+        speechStartTime: opts.speechStartTime ?? 0,
+        speechEndTime: opts.speechEndTime ?? 0,
+      });
+      for (let i = 0; i < items.length; i++) this[i] = items[i];
+    }
+    get length() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('length', 'SpeechRecognitionResult');
+      return d.items.length;
+    }
+    item(index) {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('item', 'SpeechRecognitionResult');
+      const i = index >>> 0;
+      return i < d.items.length ? d.items[i] : null;
+    }
+    get isFinal() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('isFinal', 'SpeechRecognitionResult');
+      return d.isFinal;
+    }
+    get speechStartTime() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('speechStartTime', 'SpeechRecognitionResult');
+      return d.speechStartTime;
+    }
+    get speechEndTime() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('speechEndTime', 'SpeechRecognitionResult');
+      return d.speechEndTime;
+    }
+    [Symbol.iterator]() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp(Symbol.iterator, 'SpeechRecognitionResult');
+      return d.items[Symbol.iterator]();
+    }
+  }
+  enumerate(SpeechRecognitionResult);
+  tag(SpeechRecognitionResult, 'SpeechRecognitionResult');
+
+  const recoResultListData = new WeakMap();
+  class SpeechRecognitionResultList {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechRecognitionResultList');
+      ownTag(this, 'SpeechRecognitionResultList');
+      const list = args[1] || [];
+      recoResultListData.set(this, list);
+      for (let i = 0; i < list.length; i++) this[i] = list[i];
+    }
+    get length() {
+      const list = recoResultListData.get(this);
+      if (!list) throw illegalOp('length', 'SpeechRecognitionResultList');
+      return list.length;
+    }
+    item(index) {
+      const list = recoResultListData.get(this);
+      if (!list) throw illegalOp('item', 'SpeechRecognitionResultList');
+      const i = index >>> 0;
+      return i < list.length ? list[i] : null;
+    }
+    [Symbol.iterator]() {
+      const list = recoResultListData.get(this);
+      if (!list) throw illegalOp(Symbol.iterator, 'SpeechRecognitionResultList');
+      return list[Symbol.iterator]();
+    }
+  }
+  enumerate(SpeechRecognitionResultList);
+  tag(SpeechRecognitionResultList, 'SpeechRecognitionResultList');
+
+  const recoEventData = new WeakMap();
+  class SpeechRecognitionEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'SpeechRecognitionEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || init === undefined || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionEvent': parameter 2 is not of type 'SpeechRecognitionEventInit'.");
+      }
+      const results = init.results;
+      if (!recoResultListData.has(results)) {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionEvent': Failed to read the 'results' property from 'SpeechRecognitionEventInit': Failed to convert value to 'SpeechRecognitionResultList'.");
+      }
+      super(type, init);
+      ownTag(this, 'SpeechRecognitionEvent');
+      recoEventData.set(this, {
+        resultIndex: init.resultIndex === undefined ? 0 : (init.resultIndex >>> 0),
+        results,
+      });
+    }
+    get resultIndex() {
+      const d = recoEventData.get(this);
+      if (!d) throw illegalOp('resultIndex', 'SpeechRecognitionEvent');
+      return d.resultIndex;
+    }
+    get results() {
+      const d = recoEventData.get(this);
+      if (!d) throw illegalOp('results', 'SpeechRecognitionEvent');
+      return d.results;
+    }
+  }
+  enumerate(SpeechRecognitionEvent, 2);
+  tag(SpeechRecognitionEvent, 'SpeechRecognitionEvent');
+
+  const recoPhraseData = new WeakMap();
+  class SpeechRecognitionPhrase {
+    constructor(phrase, boost = 1.0) {
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionPhrase': 1 argument required, but only 0 present.");
+      }
+      const b = boost === undefined ? 1.0 : Number(boost);
+      if (!Number.isFinite(b)) {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionPhrase': The provided float value is non-finite.");
+      }
+      ownTag(this, 'SpeechRecognitionPhrase');
+      recoPhraseData.set(this, { phrase: String(phrase), boost: b });
+    }
+    get phrase() {
+      const d = recoPhraseData.get(this);
+      if (!d) throw illegalOp('phrase', 'SpeechRecognitionPhrase');
+      return d.phrase;
+    }
+    get boost() {
+      const d = recoPhraseData.get(this);
+      if (!d) throw illegalOp('boost', 'SpeechRecognitionPhrase');
+      return d.boost;
+    }
+  }
+  enumerate(SpeechRecognitionPhrase, 1);
+  tag(SpeechRecognitionPhrase, 'SpeechRecognitionPhrase');
+
+  const installedOnDeviceSpeechLangs = new Set();
+  const parseRecognitionOptions = (options, op) => {
+    if (options === null || options === undefined || typeof options !== 'object') {
+      throw new TypeErrorC(`Failed to execute '${op}' on 'SpeechRecognition': 1 argument required.`);
+    }
+    if (!iterable(options.langs)) {
+      throw new TypeErrorC(`Failed to execute '${op}' on 'SpeechRecognition': Failed to read the 'langs' property from 'SpeechRecognitionOptions': Required member is undefined.`);
+    }
+    const langs = [];
+    for (const raw of options.langs) {
+      const tagStr = String(raw);
+      if (!tagStr || /\s/.test(tagStr)) {
+        throw new DOMExceptionC(`Invalid BCP-47 language tag '${tagStr}'.`, 'SyntaxError');
+      }
+      try {
+        Intl.getCanonicalLocales(tagStr);
+      } catch (_e) {
+        throw new DOMExceptionC(`Invalid BCP-47 language tag '${tagStr}'.`, 'SyntaxError');
+      }
+      langs.push(tagStr);
+    }
+    return {
+      langs,
+      processLocally: Boolean(options.processLocally),
+      quality: options.quality === undefined ? 'command' : String(options.quality),
+    };
+  };
 
   const recoData = new WeakMap();
   class SpeechRecognition extends EventTargetC {
@@ -1172,6 +1612,7 @@
         lang: '',
         continuous: false,
         interimResults: false,
+        unspokenPunctuation: false,
         maxAlternatives: 1,
         processLocally: false,
         phrases: [],
@@ -1219,6 +1660,16 @@
       if (!d) throw illegalOp('interimResults', 'SpeechRecognition');
       d.interimResults = Boolean(v);
     }
+    get unspokenPunctuation() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('unspokenPunctuation', 'SpeechRecognition');
+      return d.unspokenPunctuation;
+    }
+    set unspokenPunctuation(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('unspokenPunctuation', 'SpeechRecognition');
+      d.unspokenPunctuation = Boolean(v);
+    }
     get maxAlternatives() {
       const d = recoData.get(this);
       if (!d) throw illegalOp('maxAlternatives', 'SpeechRecognition');
@@ -1249,7 +1700,8 @@
       if (!d) throw illegalOp('phrases', 'SpeechRecognition');
       d.phrases = Array.from(v);
     }
-    start() {
+    start(audioTrack = undefined) {
+      void audioTrack;
       const d = recoData.get(this);
       if (!d) throw illegalOp('start', 'SpeechRecognition');
       if (!native.active()) {
@@ -1289,11 +1741,73 @@
         self.dispatchEvent(new EventC('end'));
       }, 0);
     }
+    static available(options) {
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'available' on 'SpeechRecognition': 1 argument required, but only 0 present."));
+      }
+      let parsed;
+      try {
+        parsed = parseRecognitionOptions(options, 'available');
+      } catch (e) {
+        return rejected(e);
+      }
+      if (!native.active()) {
+        return rejected(new DOMExceptionC("Failed to execute 'available' on 'SpeechRecognition': The document is not fully active.", 'InvalidStateError'));
+      }
+      const cross = native.crossOriginSubframe();
+      const policyOk = native.onDeviceSpeechAllowed();
+      return new PromiseC((resolve) => {
+        globalThis.setTimeout(() => {
+          if (parsed.processLocally && (cross || !policyOk)) {
+            resolve('unavailable');
+          } else if (!parsed.processLocally || parsed.langs.length === 0) {
+            resolve('available');
+          } else {
+            const allInstalled = parsed.langs.every((l) => installedOnDeviceSpeechLangs.has(l.split('-')[0].toLowerCase()));
+            resolve(allInstalled ? 'available' : 'downloadable');
+          }
+        }, 0);
+      });
+    }
+    static install(options) {
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'install' on 'SpeechRecognition': 1 argument required, but only 0 present."));
+      }
+      let parsed;
+      try {
+        parsed = parseRecognitionOptions(options, 'install');
+      } catch (e) {
+        return rejected(e);
+      }
+      if (!native.active()) {
+        return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': The document is not fully active.", 'InvalidStateError'));
+      }
+      if (parsed.processLocally) {
+        if (native.crossOriginSubframe()) {
+          return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': On-device speech recognition cannot be installed in a cross-origin iframe.", 'NotAllowedError'));
+        }
+        if (!native.onDeviceSpeechAllowed()) {
+          return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': Access to the feature 'on-device-speech-recognition' is disallowed by permissions policy.", 'NotAllowedError'));
+        }
+        const allInstalled = parsed.langs.every((l) => installedOnDeviceSpeechLangs.has(l.split('-')[0].toLowerCase()));
+        if (!allInstalled && !native.hasActivation()) {
+          return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': Must be handling a user gesture to install on-device speech recognition.", 'NotAllowedError'));
+        }
+        for (const l of parsed.langs) installedOnDeviceSpeechLangs.add(l.split('-')[0].toLowerCase());
+      }
+      return new PromiseC((resolve) => {
+        globalThis.setTimeout(() => resolve(true), 0);
+      });
+    }
   }
   for (const ev of ['audiostart', 'soundstart', 'speechstart', 'speechend', 'soundend', 'audioend', 'result', 'nomatch', 'error', 'start', 'end']) {
     speechHandler(SpeechRecognition.prototype, ev, recoData, 'SpeechRecognition');
   }
   enumerate(SpeechRecognition);
+  for (const k of ['available', 'install']) {
+    const d = O.getOwnPropertyDescriptor(SpeechRecognition, k);
+    if (d) { d.enumerable = true; defineProperty(SpeechRecognition, k, d); }
+  }
   tag(SpeechRecognition, 'SpeechRecognition');
 
   const utteranceData = new WeakMap();
@@ -1338,7 +1852,10 @@
     set voice(v) {
       const d = utteranceData.get(this);
       if (!d) throw illegalOp('voice', 'SpeechSynthesisUtterance');
-      d.voice = v === null ? null : v;
+      if (v !== null && v !== undefined && !speechVoiceData.has(v)) {
+        throw new TypeErrorC("Failed to set the 'voice' property on 'SpeechSynthesisUtterance': Failed to convert value to 'SpeechSynthesisVoice'.");
+      }
+      d.voice = v === null || v === undefined ? null : v;
     }
     get volume() {
       const d = utteranceData.get(this);
@@ -1426,7 +1943,7 @@
       return d.name;
     }
   }
-  enumerate(SpeechSynthesisEvent);
+  enumerate(SpeechSynthesisEvent, 2);
   tag(SpeechSynthesisEvent, 'SpeechSynthesisEvent');
 
   const SPEECH_SYNTH_ERRORS = new Set([
@@ -1457,8 +1974,185 @@
       return e;
     }
   }
-  enumerate(SpeechSynthesisErrorEvent);
+  enumerate(SpeechSynthesisErrorEvent, 2);
   tag(SpeechSynthesisErrorEvent, 'SpeechSynthesisErrorEvent');
+
+  const speechVoiceData = new WeakMap();
+  class SpeechSynthesisVoice {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechSynthesisVoice');
+      ownTag(this, 'SpeechSynthesisVoice');
+      const opts = args[1] || {};
+      speechVoiceData.set(this, {
+        voiceURI: opts.voiceURI || 'System',
+        name: opts.name || 'System',
+        lang: opts.lang || 'en-US',
+        localService: opts.localService !== undefined ? Boolean(opts.localService) : true,
+        default: opts.default !== undefined ? Boolean(opts.default) : true,
+      });
+    }
+    get voiceURI() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('voiceURI', 'SpeechSynthesisVoice');
+      return d.voiceURI;
+    }
+    get name() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('name', 'SpeechSynthesisVoice');
+      return d.name;
+    }
+    get lang() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('lang', 'SpeechSynthesisVoice');
+      return d.lang;
+    }
+    get localService() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('localService', 'SpeechSynthesisVoice');
+      return d.localService;
+    }
+    get default() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('default', 'SpeechSynthesisVoice');
+      return d.default;
+    }
+  }
+  enumerate(SpeechSynthesisVoice);
+  tag(SpeechSynthesisVoice, 'SpeechSynthesisVoice');
+
+  const defaultSpeechVoice = new SpeechSynthesisVoice(token, {
+    voiceURI: 'System',
+    name: 'System',
+    lang: 'en-US',
+    localService: true,
+    default: true,
+  });
+
+  const speechSynthData = new WeakMap();
+  const scheduleSpeechSynthesisNext = (st) => {
+    if (st.current || st.paused || st.queue.length === 0) return;
+    const item = st.queue.shift();
+    st.current = item;
+    st.speaking = true;
+    globalThis.setTimeout(() => {
+      if (item.canceled || st.current !== item) {
+        if (st.current === item) st.current = null;
+        if (!st.current) st.speaking = st.queue.length > 0;
+        return;
+      }
+      item.started = true;
+      item.utterance.dispatchEvent(new SpeechSynthesisEvent('start', { utterance: item.utterance }));
+      if (!item.canceled && !st.paused && !item.pausePending && st.current === item) {
+        globalThis.setTimeout(() => finishSpeechSynthesisItem(st, item), 20);
+      }
+    }, 0);
+  };
+  const finishSpeechSynthesisItem = (st, item) => {
+    if (item.canceled || st.paused || item.pausePending || st.current !== item) return;
+    st.current = null;
+    st.speaking = st.queue.length > 0;
+    item.utterance.dispatchEvent(new SpeechSynthesisEvent('end', { utterance: item.utterance }));
+    scheduleSpeechSynthesisNext(st);
+  };
+  class SpeechSynthesis extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechSynthesis');
+      super();
+      ownTag(this, 'SpeechSynthesis');
+      speechSynthData.set(this, {
+        speaking: false,
+        paused: false,
+        queue: [],
+        current: null,
+      });
+    }
+    get pending() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('pending', 'SpeechSynthesis');
+      return st.queue.length > 0;
+    }
+    get speaking() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('speaking', 'SpeechSynthesis');
+      return st.speaking || st.current !== null;
+    }
+    get paused() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('paused', 'SpeechSynthesis');
+      return st.paused;
+    }
+    speak(utterance) {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('speak', 'SpeechSynthesis');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'speak' on 'SpeechSynthesis': 1 argument required, but only 0 present.");
+      }
+      if (!utteranceData.has(utterance)) {
+        throw new TypeErrorC("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'.");
+      }
+      if (!native.hasStickyActivation() && !native.hasActivation()) {
+        globalThis.setTimeout(() => {
+          utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance, error: 'not-allowed' }));
+        }, 0);
+        return;
+      }
+      st.queue.push({ utterance, canceled: false, started: false, pausePending: false });
+      scheduleSpeechSynthesisNext(st);
+    }
+    cancel() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('cancel', 'SpeechSynthesis');
+      const cur = st.current;
+      st.current = null;
+      st.speaking = false;
+      st.paused = false;
+      st.queue.length = 0;
+      if (cur) {
+        cur.canceled = true;
+        if (cur.started) {
+          globalThis.setTimeout(() => {
+            cur.utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance: cur.utterance, error: 'canceled' }));
+          }, 0);
+        }
+      }
+    }
+    pause() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('pause', 'SpeechSynthesis');
+      const cur = st.current;
+      if (!cur || cur.canceled || st.paused || cur.pausePending) return;
+      cur.pausePending = true;
+      globalThis.setTimeout(() => {
+        if (cur.canceled || st.current !== cur) return;
+        cur.pausePending = false;
+        st.paused = true;
+        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('pause', { utterance: cur.utterance }));
+      }, 0);
+    }
+    resume() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('resume', 'SpeechSynthesis');
+      const cur = st.current;
+      if (!cur || cur.canceled) return;
+      if (!st.paused && !cur.pausePending) return;
+      globalThis.setTimeout(() => {
+        if (cur.canceled || st.current !== cur) return;
+        st.paused = false;
+        cur.pausePending = false;
+        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('resume', { utterance: cur.utterance }));
+        globalThis.setTimeout(() => finishSpeechSynthesisItem(st, cur), 0);
+      }, 0);
+    }
+    getVoices() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('getVoices', 'SpeechSynthesis');
+      return [defaultSpeechVoice];
+    }
+  }
+  speechHandler(SpeechSynthesis.prototype, 'voiceschanged', speechSynthData, 'SpeechSynthesis');
+  enumerate(SpeechSynthesis);
+  tag(SpeechSynthesis, 'SpeechSynthesis');
+  const speechSynthesisInstance = new SpeechSynthesis(token);
 
   enumerate(NavigatorUAData);
 
@@ -1931,23 +2625,27 @@
     }
     getPorts() {
       if (!serialData.has(this)) return rejected(illegalOp('getPorts', 'Serial'));
-      if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
-        return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      return resolved([]);
+      return native.whenActivated(() => {
+        if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
+          return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        return resolved([]);
+      });
     }
     requestPort(options = undefined) {
       if (!serialData.has(this)) return rejected(illegalOp('requestPort', 'Serial'));
       if (options !== undefined && options !== null && typeof options !== 'object') {
         return rejected(new TypeErrorC("Failed to execute 'requestPort' on 'Serial': parameter 1 is not an object."));
       }
-      if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
-        return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      if (!native.hasActivation()) {
-        return rejected(new DOMExceptionC("Must be handling a user gesture to show a permission request.", 'SecurityError'));
-      }
-      return rejected(new DOMExceptionC('No port selected by the user.', 'NotFoundError'));
+      return native.whenActivated(() => {
+        if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
+          return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        if (!native.hasActivation()) {
+          return rejected(new DOMExceptionC("Must be handling a user gesture to show a permission request.", 'SecurityError'));
+        }
+        return rejected(new DOMExceptionC('No port selected by the user.', 'NotFoundError'));
+      });
     }
   }
   speechHandler(Serial.prototype, 'connect', serialData, 'Serial');
@@ -1958,7 +2656,6 @@
   enumerate(Serial);
   tag(Serial, 'Serial');
 
-  // WebHID API (https://wicg.github.io/webhid/)
   const hidData = new WeakSet();
   class HID extends EventTargetC {
     constructor(...args) {
@@ -1969,24 +2666,31 @@
     }
     getDevices() {
       if (!hidData.has(this)) return rejected(illegalOp('getDevices', 'HID'));
-      if (!native.hasTupleOrigin() || !native.policy('hid')) {
-        return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      return resolved([]);
+      return native.whenActivated(() => {
+        if (!native.hasTupleOrigin() || !native.policy('hid')) {
+          return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        return resolved([]);
+      });
     }
     requestDevice(options) {
       if (!hidData.has(this)) return rejected(illegalOp('requestDevice', 'HID'));
       if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
         return rejected(new TypeErrorC("Failed to execute 'requestDevice' on 'HID': 1 argument required."));
       }
-      if (!native.hasTupleOrigin() || !native.policy('hid')) {
-        return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
-      }
-      return resolved([]);
+      return native.whenActivated(() => {
+        if (!native.hasTupleOrigin() || !native.policy('hid')) {
+          return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
+        }
+        return resolved([]);
+      });
     }
   }
   speechHandler(HID.prototype, 'connect', hidData, 'HID');
   speechHandler(HID.prototype, 'disconnect', hidData, 'HID');
+  if (native.worker) {
+    delete HID.prototype.requestDevice;
+  }
   enumerate(HID);
   tag(HID, 'HID');
 
@@ -2185,14 +2889,552 @@
   enumerate(PermissionStatus);
 
   // The navigator's [SameObject] members, made when first read.
+  // Audio Session API (https://w3c.github.io/audio-session/)
+  const AUDIO_SESSION_TYPES = ['auto', 'playback', 'transient', 'transient-solo', 'ambient', 'play-and-record'];
+  const audioSessionData = new WeakMap();
+  class AudioSession extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('AudioSession');
+      super();
+      ownTag(this, 'AudioSession');
+      audioSessionData.set(this, { type: 'auto', state: 'inactive' });
+    }
+    get type() {
+      const s = audioSessionData.get(this);
+      if (!s) throw illegalOp('type', 'AudioSession');
+      return s.type;
+    }
+    set type(v) {
+      const s = audioSessionData.get(this);
+      if (!s) throw illegalOp('type', 'AudioSession');
+      const next = String(v);
+      if (AUDIO_SESSION_TYPES.includes(next)) s.type = next;
+    }
+    get state() {
+      const s = audioSessionData.get(this);
+      if (!s) throw illegalOp('state', 'AudioSession');
+      return s.state;
+    }
+  }
+  speechHandler(AudioSession.prototype, 'statechange', audioSessionData, 'AudioSession');
+  enumerate(AudioSession);
+  tag(AudioSession, 'AudioSession');
+
+  // Web Share API (https://w3c.github.io/web-share/)
+  const URLC = URL;
+  const FileC = File;
+  function convertShareData(data) {
+    if (data !== undefined && data !== null && typeof data !== 'object') {
+      throw new TypeErrorC("Failed to execute share operation on 'Navigator': The provided value is not of type 'ShareData'.");
+    }
+    const d = data == null ? {} : data;
+    let files;
+    if (d.files !== undefined) {
+      if (d.files === null || typeof d.files !== 'object' || typeof d.files[Symbol.iterator] !== 'function') {
+        throw new TypeErrorC("Failed to read the 'files' property from 'ShareData': The provided value cannot be converted to a sequence.");
+      }
+      files = [];
+      for (const item of d.files) {
+        if (!(item instanceof FileC)) {
+          throw new TypeErrorC("Failed to read the 'files' property from 'ShareData': Failed to convert value to 'File'.");
+        }
+        files.push(item);
+      }
+    }
+    const title = d.title === undefined ? undefined : String(d.title);
+    const text = d.text === undefined ? undefined : String(d.text);
+    const url = d.url === undefined ? undefined : String(d.url);
+    return { files, title, text, url };
+  }
+  function isValidShareData(s) {
+    const hasFiles = s.files !== undefined && s.files.length > 0;
+    if (!hasFiles && s.title === undefined && s.text === undefined && s.url === undefined) {
+      return false;
+    }
+    if (s.url !== undefined) {
+      let parsed;
+      try {
+        parsed = new URLC(s.url, native.baseURL());
+      } catch (_) {
+        return false;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    }
+    if (hasFiles) {
+      let total = 0;
+      for (const f of s.files) {
+        total += f.size;
+        if (total > 50 * 1024 * 1024) return false;
+      }
+    }
+    return true;
+  }
+  const canShare = (data = {}) => {
+    const s = convertShareData(data);
+    if (!native.active() || !native.policy('web-share')) return false;
+    return isValidShareData(s);
+  };
+  let sharePending = false;
+  const share = (data = {}) => {
+    let s;
+    try {
+      s = convertShareData(data);
+    } catch (e) {
+      return rejected(e);
+    }
+    if (!native.active()) {
+      return rejected(new DOMExceptionC("Failed to execute 'share' on 'Navigator': Document is not fully active.", 'InvalidStateError'));
+    }
+    if (!native.policy('web-share')) {
+      return rejected(new DOMExceptionC("Access to the feature 'web-share' is disallowed by permissions policy.", 'NotAllowedError'));
+    }
+    if (sharePending) {
+      return rejected(new DOMExceptionC("Failed to execute 'share' on 'Navigator': An earlier share has not yet completed.", 'InvalidStateError'));
+    }
+    if (!native.consumeActivation()) {
+      return rejected(new DOMExceptionC("Failed to execute 'share' on 'Navigator': Must be handling a user gesture to perform a share request.", 'NotAllowedError'));
+    }
+    if (!isValidShareData(s)) {
+      return rejected(new TypeErrorC("Failed to execute 'share' on 'Navigator': Invalid share data."));
+    }
+    sharePending = true;
+    return new PromiseC((resolve) => {
+      globalThis.setTimeout(() => {
+        sharePending = false;
+        resolve(undefined);
+      }, 0);
+    });
+  };
+
+  // File and Directory Entries API (https://wicg.github.io/entries-api/)
+  const fsData = new WeakMap();
+  const fsEntryData = new WeakMap();
+  const fsReaderData = new WeakMap();
+  const queueCb = (cb, arg) => {
+    if (typeof cb === 'function') globalThis.setTimeout(() => cb(arg), 0);
+  };
+  class FileSystem {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('FileSystem');
+      ownTag(this, 'FileSystem');
+      fsData.set(this, { name: args[1], root: args[2] });
+    }
+    get name() {
+      const d = fsData.get(this);
+      if (!d) throw illegalOp('name', 'FileSystem');
+      return d.name;
+    }
+    get root() {
+      const d = fsData.get(this);
+      if (!d) throw illegalOp('root', 'FileSystem');
+      return d.root;
+    }
+  }
+  enumerate(FileSystem);
+  tag(FileSystem, 'FileSystem');
+
+  class FileSystemEntry {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('FileSystemEntry');
+      fsEntryData.set(this, args[1]);
+    }
+    get isFile() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('isFile', 'FileSystemEntry');
+      return d.isFile;
+    }
+    get isDirectory() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('isDirectory', 'FileSystemEntry');
+      return !d.isFile;
+    }
+    get name() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('name', 'FileSystemEntry');
+      return d.name;
+    }
+    get fullPath() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('fullPath', 'FileSystemEntry');
+      return d.fullPath;
+    }
+    get filesystem() {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('filesystem', 'FileSystemEntry');
+      return d.filesystem;
+    }
+    getParent(successCallback = undefined, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d) throw illegalOp('getParent', 'FileSystemEntry');
+      queueCb(successCallback, d.parent || d.filesystem.root);
+    }
+  }
+  enumerate(FileSystemEntry);
+  tag(FileSystemEntry, 'FileSystemEntry');
+
+  class FileSystemFileEntry extends FileSystemEntry {
+    file(successCallback, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d || !d.isFile) throw illegalOp('file', 'FileSystemFileEntry');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'file' on 'FileSystemFileEntry': 1 argument required, but only 0 present.");
+      queueCb(successCallback, d.file);
+    }
+  }
+  enumerate(FileSystemFileEntry);
+  tag(FileSystemFileEntry, 'FileSystemFileEntry');
+
+  class FileSystemDirectoryReader {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('FileSystemDirectoryReader');
+      ownTag(this, 'FileSystemDirectoryReader');
+      fsReaderData.set(this, { entries: args[1] || [], read: false, reading: false });
+    }
+    readEntries(successCallback, errorCallback = undefined) {
+      const d = fsReaderData.get(this);
+      if (!d) throw illegalOp('readEntries', 'FileSystemDirectoryReader');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'readEntries' on 'FileSystemDirectoryReader': 1 argument required, but only 0 present.");
+      if (d.reading) {
+        queueCb(errorCallback, new DOMExceptionC("Failed to execute 'readEntries' on 'FileSystemDirectoryReader': A read is already in progress.", 'InvalidStateError'));
+        return;
+      }
+      d.reading = true;
+      const batch = d.read ? [] : d.entries.slice();
+      d.read = true;
+      globalThis.setTimeout(() => {
+        d.reading = false;
+        if (typeof successCallback === 'function') successCallback(batch);
+      }, 0);
+    }
+  }
+  enumerate(FileSystemDirectoryReader);
+  tag(FileSystemDirectoryReader, 'FileSystemDirectoryReader');
+
+  class FileSystemDirectoryEntry extends FileSystemEntry {
+    createReader() {
+      const d = fsEntryData.get(this);
+      if (!d || d.isFile) throw illegalOp('createReader', 'FileSystemDirectoryEntry');
+      return new FileSystemDirectoryReader(token, d.children || []);
+    }
+    getFile(path = null, options = {}, successCallback = undefined, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d || d.isFile) throw illegalOp('getFile', 'FileSystemDirectoryEntry');
+      const name = path == null ? '' : String(path);
+      const found = (d.children || []).find((c) => c.isFile && (c.name === name || c.fullPath === name));
+      if (found) {
+        queueCb(successCallback, found);
+      } else if (options && options.create) {
+        const file = new FileC([], name);
+        const child = new FileSystemFileEntry(token, { isFile: true, name, fullPath: '/' + name, filesystem: d.filesystem, parent: this, file });
+        d.children.push(child);
+        queueCb(successCallback, child);
+      } else {
+        queueCb(errorCallback, new DOMExceptionC('File not found.', 'NotFoundError'));
+      }
+    }
+    getDirectory(path = null, options = {}, successCallback = undefined, errorCallback = undefined) {
+      const d = fsEntryData.get(this);
+      if (!d || d.isFile) throw illegalOp('getDirectory', 'FileSystemDirectoryEntry');
+      const name = path == null ? '' : String(path);
+      if (name === '/' || name === '.' || name === '') {
+        queueCb(successCallback, this);
+        return;
+      }
+      const found = (d.children || []).find((c) => c.isDirectory && (c.name === name || c.fullPath === name));
+      if (found) {
+        queueCb(successCallback, found);
+      } else if (options && options.create) {
+        const child = new FileSystemDirectoryEntry(token, { isFile: false, name, fullPath: '/' + name, filesystem: d.filesystem, parent: this, children: [] });
+        d.children.push(child);
+        queueCb(successCallback, child);
+      } else {
+        queueCb(errorCallback, new DOMExceptionC('Directory not found.', 'NotFoundError'));
+      }
+    }
+  }
+  enumerate(FileSystemDirectoryEntry);
+  tag(FileSystemDirectoryEntry, 'FileSystemDirectoryEntry');
+
+  const makeFileSystemEntry = (file) => {
+    if (!(file instanceof FileC)) return null;
+    const rootInfo = { isFile: false, name: '', fullPath: '/', filesystem: null, parent: null, children: [] };
+    const root = new FileSystemDirectoryEntry(token, rootInfo);
+    const fs = new FileSystem(token, 'isolated', root);
+    rootInfo.filesystem = fs;
+    rootInfo.parent = root;
+    const entry = new FileSystemFileEntry(token, {
+      isFile: true,
+      name: file.name,
+      fullPath: '/' + file.name,
+      filesystem: fs,
+      parent: root,
+      file,
+    });
+    rootInfo.children.push(entry);
+    return entry;
+  };
+
+  // Content Index API (https://wicg.github.io/content-index/)
+  const CONTENT_CATEGORIES = ['', 'homepage', 'article', 'video', 'audio'];
+  const contentIndexData = new WeakMap();
+  class ContentIndex {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('ContentIndex');
+      ownTag(this, 'ContentIndex');
+      contentIndexData.set(this, args[1]);
+    }
+    add(description) {
+      const ops = contentIndexData.get(this);
+      if (!ops) return rejected(illegalOp('add', 'ContentIndex'));
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': 1 argument required, but only 0 present."));
+      }
+      if (description == null || typeof description !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': The provided value is not of type 'ContentDescription'."));
+      }
+      for (const field of ['id', 'title', 'description', 'url']) {
+        if (description[field] === undefined) {
+          return rejected(new TypeErrorC(`Failed to execute 'add' on 'ContentIndex': Failed to read the '${field}' property from 'ContentDescription': Required member is undefined.`));
+        }
+      }
+      const id = String(description.id);
+      const title = String(description.title);
+      const descText = String(description.description);
+      const rawUrl = String(description.url);
+      if (!id || !title || !descText || !rawUrl) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': ID, title, description and url must be non-empty."));
+      }
+      const category = description.category === undefined ? '' : String(description.category);
+      if (!CONTENT_CATEGORIES.includes(category)) {
+        return rejected(new TypeErrorC(`Failed to execute 'add' on 'ContentIndex': The provided value '${category}' is not a valid enum value of type ContentCategory.`));
+      }
+      let resolvedUrl;
+      try {
+        resolvedUrl = new URLC(rawUrl, ops.baseURL);
+      } catch (_) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid URL."));
+      }
+      const scopeUrl = new URLC(ops.scope);
+      if (resolvedUrl.origin !== scopeUrl.origin || !resolvedUrl.href.startsWith(scopeUrl.href)) {
+        return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': URL must be within service worker scope."));
+      }
+      const icons = [];
+      if (description.icons !== undefined) {
+        if (description.icons === null || typeof description.icons !== 'object' || typeof description.icons[Symbol.iterator] !== 'function') {
+          return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Failed to read the 'icons' property from 'ContentDescription': The provided value cannot be converted to a sequence."));
+        }
+        for (const icon of description.icons) {
+          if (icon == null || typeof icon !== 'object') {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid ImageResource."));
+          }
+          if (icon.src === undefined) {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Failed to read the 'src' property from 'ImageResource': Required member is undefined."));
+          }
+          const src = String(icon.src);
+          let iconUrl;
+          try {
+            iconUrl = new URLC(src, ops.baseURL);
+          } catch (_) {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid icon URL."));
+          }
+          if (iconUrl.protocol !== 'http:' && iconUrl.protocol !== 'https:' && iconUrl.protocol !== 'data:' && iconUrl.protocol !== 'blob:') {
+            return rejected(new TypeErrorC("Failed to execute 'add' on 'ContentIndex': Invalid icon URL scheme."));
+          }
+          const entry = { src };
+          if (icon.sizes !== undefined) entry.sizes = String(icon.sizes);
+          if (icon.type !== undefined) entry.type = String(icon.type);
+          icons.push(entry);
+        }
+      }
+      return ops.add({ id, title, description: descText, category, icons, url: rawUrl });
+    }
+    delete(id) {
+      const ops = contentIndexData.get(this);
+      if (!ops) return rejected(illegalOp('delete', 'ContentIndex'));
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'delete' on 'ContentIndex': 1 argument required, but only 0 present."));
+      }
+      return ops.delete(String(id));
+    }
+    getAll() {
+      const ops = contentIndexData.get(this);
+      if (!ops) return rejected(illegalOp('getAll', 'ContentIndex'));
+      return ops.getAll();
+    }
+  }
+  enumerate(ContentIndex);
+  tag(ContentIndex, 'ContentIndex');
+  const makeContentIndex = (ops) => new ContentIndex(token, ops);
+
   // Web MIDI API (https://webaudio.github.io/web-midi-api/)
+  const readonlyMaplike = (name) => {
+    const data = new WeakMap();
+    const mapOf = (self, what) => {
+      const m = data.get(self);
+      if (!m) throw illegalOp(what, name);
+      return m;
+    };
+    class ReadOnlyMap {
+      constructor(...args) {
+        if (args[0] !== token) throw illegal(name);
+        data.set(this, new MapC(args[1] || []));
+      }
+      get size() {
+        return mapOf(this, 'size').size;
+      }
+      entries() {
+        return mapOf(this, 'entries').entries();
+      }
+      keys() {
+        return mapOf(this, 'keys').keys();
+      }
+      values() {
+        return mapOf(this, 'values').values();
+      }
+      forEach(callback, thisArg = undefined) {
+        const m = mapOf(this, 'forEach');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'forEach' on '${name}': 1 argument required, but only 0 present.`);
+        if (typeof callback !== 'function') throw new TypeErrorC(`Failed to execute 'forEach' on '${name}': The callback provided as parameter 1 is not a function.`);
+        for (const [k, v] of m) callback.call(thisArg, v, k, this);
+      }
+      get(key) {
+        const m = mapOf(this, 'get');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'get' on '${name}': 1 argument required, but only 0 present.`);
+        return m.get(`${key}`);
+      }
+      has(key) {
+        const m = mapOf(this, 'has');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'has' on '${name}': 1 argument required, but only 0 present.`);
+        return m.has(`${key}`);
+      }
+    }
+    defineProperty(ReadOnlyMap, 'name', { value: name, configurable: true });
+    defineProperty(ReadOnlyMap.prototype, Symbol.iterator, {
+      value: ReadOnlyMap.prototype.entries, writable: true, configurable: true,
+    });
+    enumerate(ReadOnlyMap);
+    tag(ReadOnlyMap, name);
+    return ReadOnlyMap;
+  };
+  const MIDIInputMap = readonlyMaplike('MIDIInputMap');
+  const MIDIOutputMap = readonlyMaplike('MIDIOutputMap');
+
+  const midiPortData = new WeakMap();
+  class MIDIPort extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIPort');
+      super();
+      const opts = args[1] || {};
+      ownTag(this, opts.tag || 'MIDIPort');
+      midiPortData.set(this, {
+        id: opts.id || '',
+        manufacturer: opts.manufacturer ?? null,
+        name: opts.name ?? null,
+        type: opts.type || 'input',
+        version: opts.version ?? null,
+        state: opts.state || 'connected',
+        connection: opts.connection || 'closed',
+      });
+    }
+    get id() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('id', 'MIDIPort');
+      return d.id;
+    }
+    get manufacturer() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('manufacturer', 'MIDIPort');
+      return d.manufacturer;
+    }
+    get name() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('name', 'MIDIPort');
+      return d.name;
+    }
+    get type() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('type', 'MIDIPort');
+      return d.type;
+    }
+    get version() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('version', 'MIDIPort');
+      return d.version;
+    }
+    get state() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('state', 'MIDIPort');
+      return d.state;
+    }
+    get connection() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('connection', 'MIDIPort');
+      return d.connection;
+    }
+    open() {
+      const d = midiPortData.get(this);
+      if (!d) return rejected(illegalOp('open', 'MIDIPort'));
+      d.connection = 'open';
+      return resolved(this);
+    }
+    close() {
+      const d = midiPortData.get(this);
+      if (!d) return rejected(illegalOp('close', 'MIDIPort'));
+      d.connection = 'closed';
+      return resolved(this);
+    }
+  }
+  speechHandler(MIDIPort.prototype, 'statechange', midiPortData, 'MIDIPort');
+  enumerate(MIDIPort);
+  tag(MIDIPort, 'MIDIPort');
+
+  const midiInputData = new WeakSet();
+  class MIDIInput extends MIDIPort {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIInput');
+      super(token, { ...(args[1] || {}), type: 'input', tag: 'MIDIInput' });
+      midiInputData.add(this);
+    }
+  }
+  speechHandler(MIDIInput.prototype, 'midimessage', midiInputData, 'MIDIInput');
+  enumerate(MIDIInput);
+  tag(MIDIInput, 'MIDIInput');
+
+  const midiOutputData = new WeakSet();
+  class MIDIOutput extends MIDIPort {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIOutput');
+      super(token, { ...(args[1] || {}), type: 'output', tag: 'MIDIOutput' });
+      midiOutputData.add(this);
+    }
+    send(data, timestamp = 0) {
+      if (!midiOutputData.has(this)) throw illegalOp('send', 'MIDIOutput');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'send' on 'MIDIOutput': 1 argument required, but only 0 present.");
+      }
+      if (!iterable(data)) {
+        throw new TypeErrorC("Failed to execute 'send' on 'MIDIOutput': The provided value cannot be converted to a sequence.");
+      }
+      for (const _b of data) { /* validate sequence iteration */ }
+      void timestamp;
+    }
+    clear() {
+      if (!midiOutputData.has(this)) throw illegalOp('clear', 'MIDIOutput');
+    }
+  }
+  enumerate(MIDIOutput);
+  tag(MIDIOutput, 'MIDIOutput');
+
   const midiAccessData = new WeakMap();
   class MIDIAccess extends EventTargetC {
     constructor(...args) {
       if (args[0] !== token) throw illegal('MIDIAccess');
       super();
       ownTag(this, 'MIDIAccess');
-      midiAccessData.set(this, { inputs: new Map(), outputs: new Map(), sysexEnabled: !!args[1] });
+      midiAccessData.set(this, {
+        inputs: new MIDIInputMap(token),
+        outputs: new MIDIOutputMap(token),
+        sysexEnabled: !!args[1],
+      });
     }
     get inputs() {
       const s = midiAccessData.get(this);
@@ -2242,23 +3484,54 @@
       return s.data;
     }
   }
-  enumerate(MIDIMessageEvent);
+  enumerate(MIDIMessageEvent, 1);
   tag(MIDIMessageEvent, 'MIDIMessageEvent');
+
+  const midiConnectionEventData = new WeakMap();
+  class MIDIConnectionEvent extends EventC {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': 1 argument required, but only 0 present.");
+      }
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': The provided value is not of type 'MIDIConnectionEventInit'.");
+      }
+      let port = null;
+      if (init != null && init.port !== undefined && init.port !== null) {
+        if (!midiPortData.has(init.port)) {
+          throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': Failed to read the 'port' property from 'MIDIConnectionEventInit': Failed to convert value to 'MIDIPort'.");
+        }
+        port = init.port;
+      }
+      super(type, init);
+      ownTag(this, 'MIDIConnectionEvent');
+      midiConnectionEventData.set(this, { port });
+    }
+    get port() {
+      const d = midiConnectionEventData.get(this);
+      if (!d) throw illegalOp('port', 'MIDIConnectionEvent');
+      return d.port;
+    }
+  }
+  enumerate(MIDIConnectionEvent, 1);
+  tag(MIDIConnectionEvent, 'MIDIConnectionEvent');
 
   const requestMIDIAccess = (options = undefined) => {
     if (options !== undefined && options !== null && typeof options !== 'object') {
       return rejected(new TypeErrorC("Failed to execute 'requestMIDIAccess' on 'Navigator': The provided value is not of type 'MIDIOptions'."));
     }
-    if (!native.policy('midi')) {
-      return rejected(new DOMExceptionC("Access to the feature 'midi' is disallowed by permissions policy.", 'SecurityError'));
-    }
-    return resolved(new MIDIAccess(token, !!(options && options.sysex)));
+    const sysex = !!(options && options.sysex);
+    return native.whenActivated(() => {
+      if (!native.policy('midi')) {
+        return rejected(new DOMExceptionC("Access to the feature 'midi' is disallowed by permissions policy.", 'SecurityError'));
+      }
+      return resolved(new MIDIAccess(token, sysex));
+    });
   };
 
   const clipboardInstance = new Clipboard(token);
-  const fireClipboardChange = (types) => {
-    const ev = new EventC('clipboardchange');
-    defineProperty(ev, 'types', { value: freeze(types), enumerable: true, configurable: true });
+  const fireClipboardChange = (types, changeId) => {
+    const ev = new ClipboardChangeEvent('clipboardchange', { types, changeId });
     clipboardInstance.dispatchEvent(ev);
   };
 
@@ -2271,6 +3544,739 @@
   let serial = null;
   let hid = null;
   let managed = null;
+  let audioSessionInst = null;
+  // Web NFC API (https://w3c.github.io/web-nfc/)
+  const NDEF_MAX_DEPTH = 32;
+  const NDEF_TEXT_ENCODINGS = new Set(['utf-8', 'utf-16', 'utf-16be', 'utf-16le']);
+  const NDEF_KNOWN_TYPES = new Set(['empty', 'text', 'url', 'absolute-url', 'mime', 'unknown', 'smart-poster']);
+  const ndefIsExternal = (t) => {
+    if (typeof t !== 'string' || t.length > 255) return false;
+    const colon = t.indexOf(':');
+    if (colon <= 0 || colon === t.length - 1) return false;
+    const domain = t.slice(0, colon);
+    const local = t.slice(colon + 1);
+    return /^[A-Za-z0-9.-]+$/.test(domain) && /^[A-Za-z0-9()+.,:=@;$_!*'-]+$/.test(local);
+  };
+  const ndefIsLocal = (t) => {
+    if (typeof t !== 'string' || t.length < 2 || t.length - 1 > 255 || t[0] !== ':') return false;
+    return /^:[a-z0-9][A-Za-z0-9()+.,:=@;$_!*'-]*$/.test(t);
+  };
+  const ndefCopyBuffer = (v) => {
+    if (v instanceof ArrayBuffer) {
+      const out = new Uint8Array(new ArrayBuffer(v.byteLength));
+      out.set(new Uint8Array(v));
+      return new DataView(out.buffer);
+    }
+    if (ArrayBuffer.isView(v)) {
+      if (!(v.buffer instanceof ArrayBuffer)) {
+        throw new TypeErrorC('The provided ArrayBufferView value must not be shared.');
+      }
+      const out = new Uint8Array(new ArrayBuffer(v.byteLength));
+      out.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+      return new DataView(out.buffer);
+    }
+    return null;
+  };
+  const ndefIsMessageInit = (v) => v !== null && typeof v === 'object' && !(v instanceof ArrayBuffer) && !ArrayBuffer.isView(v) && 'records' in v;
+  const ndefRecordData = new WeakMap();
+  class NDEFRecord {
+    constructor(...args) {
+      let init, depth = 0, embedded = false;
+      if (args[0] === token) {
+        init = args[1];
+        depth = args[2] || 0;
+        embedded = !!args[3];
+      } else {
+        if (args.length < 1) throw new TypeErrorC("Failed to construct 'NDEFRecord': 1 argument required, but only 0 present.");
+        init = args[0];
+      }
+      if (init === null || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': The provided value is not of type 'NDEFRecordInit'.");
+      }
+      if (init.recordType === undefined) {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': Failed to read the 'recordType' property from 'NDEFRecordInit': Required member is undefined.");
+      }
+      const recordType = String(init.recordType);
+      const isKnown = NDEF_KNOWN_TYPES.has(recordType);
+      const isExternal = !isKnown && ndefIsExternal(recordType);
+      const isLocal = !isKnown && !isExternal && ndefIsLocal(recordType);
+      if (!isKnown && !isExternal && !isLocal) {
+        throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid recordType '${recordType}'.`);
+      }
+      if (isLocal && !embedded) {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': A local type record must be embedded in another record.");
+      }
+      if (init.mediaType !== undefined && recordType !== 'mime') {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': mediaType only applies to 'mime' records.");
+      }
+      if (recordType === 'empty' && init.id !== undefined) {
+        throw new TypeErrorC("Failed to construct 'NDEFRecord': id does not apply to 'empty' records.");
+      }
+      const id = init.id === undefined ? null : String(init.id);
+      let mediaType = null;
+      let encoding = null;
+      let lang = null;
+      let data = null;
+      let embeddedRecords = null;
+      if (recordType === 'empty') {
+        // All fields stay null.
+      } else if (recordType === 'text') {
+        const raw = init.data;
+        if (typeof raw === 'string') {
+          encoding = init.encoding === undefined ? 'utf-8' : String(init.encoding);
+          if (encoding !== 'utf-8') {
+            throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid encoding '${encoding}' for string text record.`);
+          }
+          const bytes = new TextEncoder().encode(raw);
+          const buf = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+          buf.set(bytes);
+          data = new DataView(buf.buffer);
+        } else {
+          const dv = ndefCopyBuffer(raw);
+          if (!dv) throw new TypeErrorC("Failed to construct 'NDEFRecord': Invalid data for 'text' record.");
+          encoding = init.encoding === undefined ? 'utf-8' : String(init.encoding);
+          if (!NDEF_TEXT_ENCODINGS.has(encoding)) {
+            throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid encoding '${encoding}' for 'text' record.`);
+          }
+          data = dv;
+        }
+        if (init.lang !== undefined) {
+          lang = String(init.lang);
+          if (lang.length >= 64) {
+            throw new DOMExceptionC("Failed to construct 'NDEFRecord': lang length must be less than 64.", 'SyntaxError');
+          }
+        } else {
+          const dl = typeof document !== 'undefined' && document.documentElement ? document.documentElement.getAttribute('lang') : null;
+          lang = dl || 'en';
+        }
+      } else if (recordType === 'url' || recordType === 'absolute-url') {
+        if (typeof init.data !== 'string') {
+          throw new TypeErrorC(`Failed to construct 'NDEFRecord': data must be a string for '${recordType}' record.`);
+        }
+        try {
+          new URL(init.data);
+        } catch (_) {
+          throw new DOMExceptionC(`Failed to construct 'NDEFRecord': Invalid URL '${init.data}'.`, 'SyntaxError');
+        }
+        const bytes = new TextEncoder().encode(init.data);
+        const buf = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+        buf.set(bytes);
+        data = new DataView(buf.buffer);
+      } else if (recordType === 'mime') {
+        mediaType = init.mediaType === undefined ? 'application/octet-stream' : String(init.mediaType);
+        const dv = ndefCopyBuffer(init.data);
+        if (!dv) throw new TypeErrorC("Failed to construct 'NDEFRecord': data must be a BufferSource for 'mime' record.");
+        data = dv;
+      } else if (recordType === 'unknown') {
+        const dv = ndefCopyBuffer(init.data);
+        if (!dv) throw new TypeErrorC("Failed to construct 'NDEFRecord': data must be a BufferSource for 'unknown' record.");
+        data = dv;
+      } else if (recordType === 'smart-poster') {
+        if (!ndefIsMessageInit(init.data)) {
+          throw new TypeErrorC("Failed to construct 'NDEFRecord': data must be an NDEFMessageInit for 'smart-poster' record.");
+        }
+        const msg = new NDEFMessage(token, init.data, depth + 1, true);
+        const recs = msg.records;
+        let uriCount = 0, typeCount = 0, sizeCount = 0, actCount = 0;
+        for (const r of recs) {
+          if (r.recordType === 'url' || r.recordType === 'absolute-url') uriCount++;
+          else if (r.recordType === ':t') typeCount++;
+          else if (r.recordType === ':s') {
+            sizeCount++;
+            if (!r.data || r.data.byteLength !== 4) throw new TypeErrorC("Smart-poster size record must be 4 bytes.");
+          } else if (r.recordType === ':act') {
+            actCount++;
+            if (!r.data || r.data.byteLength !== 1) throw new TypeErrorC("Smart-poster action record must be 1 byte.");
+          }
+        }
+        if (uriCount !== 1 || typeCount > 1 || sizeCount > 1 || actCount > 1) {
+          throw new TypeErrorC("Invalid embedded records for 'smart-poster' record.");
+        }
+        embeddedRecords = recs;
+      } else {
+        const dv = ndefCopyBuffer(init.data);
+        if (dv) {
+          data = dv;
+        } else if (ndefIsMessageInit(init.data)) {
+          const msg = new NDEFMessage(token, init.data, depth + 1, true);
+          embeddedRecords = msg.records;
+        } else {
+          throw new TypeErrorC(`Failed to construct 'NDEFRecord': Invalid data for '${recordType}' record.`);
+        }
+      }
+      ownTag(this, 'NDEFRecord');
+      ndefRecordData.set(this, { recordType, mediaType, id, data, encoding, lang, embeddedRecords });
+    }
+    get recordType() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('recordType', 'NDEFRecord');
+      return d.recordType;
+    }
+    get mediaType() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('mediaType', 'NDEFRecord');
+      return d.mediaType;
+    }
+    get id() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('id', 'NDEFRecord');
+      return d.id;
+    }
+    get data() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('data', 'NDEFRecord');
+      return d.data;
+    }
+    get encoding() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('encoding', 'NDEFRecord');
+      return d.encoding;
+    }
+    get lang() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('lang', 'NDEFRecord');
+      return d.lang;
+    }
+    toRecords() {
+      const d = ndefRecordData.get(this);
+      if (!d) throw illegalOp('toRecords', 'NDEFRecord');
+      if (d.recordType !== 'smart-poster' && !ndefIsExternal(d.recordType) && !ndefIsLocal(d.recordType)) {
+        throw new DOMExceptionC('Only smart-poster, external type and local type records could have embedded records.', 'NotSupportedError');
+      }
+      return d.embeddedRecords ? [...d.embeddedRecords] : null;
+    }
+  }
+  enumerate(NDEFRecord);
+  tag(NDEFRecord, 'NDEFRecord');
+  defineProperty(NDEFRecord, 'length', { value: 1, configurable: true });
+
+  const ndefMessageData = new WeakMap();
+  class NDEFMessage {
+    constructor(...args) {
+      let init, depth = 1, embedded = false;
+      if (args[0] === token) {
+        init = args[1];
+        depth = args[2];
+        embedded = !!args[3];
+      } else {
+        if (args.length < 1) throw new TypeErrorC("Failed to construct 'NDEFMessage': 1 argument required, but only 0 present.");
+        init = args[0];
+      }
+      if (depth > NDEF_MAX_DEPTH) {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': Exceeded maximum NDEFMessage nesting limit.");
+      }
+      if (init === null || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': The provided value is not of type 'NDEFMessageInit'.");
+      }
+      if (!iterable(init.records)) {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': Failed to read the 'records' property from 'NDEFMessageInit': The provided value cannot be converted to a sequence.");
+      }
+      const records = [];
+      for (const r of init.records) {
+        records.push(new NDEFRecord(token, r, depth, embedded));
+      }
+      if (records.length === 0) {
+        throw new TypeErrorC("Failed to construct 'NDEFMessage': NDEFMessageInit#records cannot be empty.");
+      }
+      ownTag(this, 'NDEFMessage');
+      ndefMessageData.set(this, freeze(records));
+    }
+    get records() {
+      const recs = ndefMessageData.get(this);
+      if (!recs) throw illegalOp('records', 'NDEFMessage');
+      return recs;
+    }
+  }
+  enumerate(NDEFMessage);
+  tag(NDEFMessage, 'NDEFMessage');
+  defineProperty(NDEFMessage, 'length', { value: 1, configurable: true });
+
+  const ndefReadingEventData = new WeakMap();
+  class NDEFReadingEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'NDEFReadingEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'NDEFReadingEvent': The provided value is not of type 'NDEFReadingEventInit'.");
+      }
+      const msg = new NDEFMessage(token, init.message, 1, false);
+      const serialNumber = init.serialNumber === undefined || init.serialNumber === null ? '' : String(init.serialNumber);
+      super(String(type), init);
+      ownTag(this, 'NDEFReadingEvent');
+      ndefReadingEventData.set(this, { serialNumber, message: msg });
+    }
+    get serialNumber() {
+      const d = ndefReadingEventData.get(this);
+      if (!d) throw illegalOp('serialNumber', 'NDEFReadingEvent');
+      return d.serialNumber;
+    }
+    get message() {
+      const d = ndefReadingEventData.get(this);
+      if (!d) throw illegalOp('message', 'NDEFReadingEvent');
+      return d.message;
+    }
+  }
+  enumerate(NDEFReadingEvent, 2);
+  tag(NDEFReadingEvent, 'NDEFReadingEvent');
+
+  const ndefReaderSet = new WeakSet();
+  const checkNdefSignal = (options, allowNull, iface, op) => {
+    if (options === undefined || options === null) return null;
+    if (typeof options !== 'object') {
+      throw new TypeErrorC(`Failed to execute '${op}' on '${iface}': The provided value is not of type 'object'.`);
+    }
+    const sig = options.signal;
+    if (sig === undefined) return null;
+    if (sig === null && allowNull) return null;
+    if (typeof AbortSignal !== 'function' || !(sig instanceof AbortSignal)) {
+      throw new TypeErrorC(`Failed to execute '${op}' on '${iface}': Failed to read the 'signal' property: Failed to convert value to 'AbortSignal'.`);
+    }
+    return sig;
+  };
+  const runNdefOp = (sig) => {
+    if (sig && sig.aborted) {
+      return rejected(new DOMExceptionC('The NFC operation was aborted.', 'AbortError'));
+    }
+    if (!native.topLevel()) {
+      return rejected(new DOMExceptionC('WebNFC is only allowed in a top-level browsing context.', 'InvalidStateError'));
+    }
+    if (native.permissionState('nfc') === 'denied') {
+      return rejected(new DOMExceptionC('NFC permission denied.', 'NotAllowedError'));
+    }
+    return rejected(new DOMExceptionC('NFC operations are not supported.', 'NotSupportedError'));
+  };
+  class NDEFReader extends EventTargetC {
+    constructor() {
+      super();
+      ownTag(this, 'NDEFReader');
+      ndefReaderSet.add(this);
+    }
+    scan(options = {}) {
+      if (!ndefReaderSet.has(this)) return rejected(illegalOp('scan', 'NDEFReader'));
+      try {
+        const sig = checkNdefSignal(options, false, 'NDEFReader', 'scan');
+        return runNdefOp(sig);
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+    write(message, options = {}) {
+      if (!ndefReaderSet.has(this)) return rejected(illegalOp('write', 'NDEFReader'));
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'write' on 'NDEFReader': 1 argument required, but only 0 present."));
+      }
+      try {
+        const sig = checkNdefSignal(options, true, 'NDEFReader', 'write');
+        if (typeof message === 'string') {
+          new NDEFRecord({ recordType: 'text', data: message });
+        } else if (message instanceof ArrayBuffer || ArrayBuffer.isView(message)) {
+          if (!ndefCopyBuffer(message)) throw new TypeErrorC("Failed to execute 'write' on 'NDEFReader': Invalid BufferSource.");
+        } else if (message !== null && typeof message === 'object') {
+          new NDEFMessage(message);
+        } else {
+          throw new TypeErrorC("Failed to execute 'write' on 'NDEFReader': The provided value is not of type 'NDEFMessageSource'.");
+        }
+        return runNdefOp(sig);
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+    makeReadOnly(options = {}) {
+      if (!ndefReaderSet.has(this)) return rejected(illegalOp('makeReadOnly', 'NDEFReader'));
+      try {
+        const sig = checkNdefSignal(options, true, 'NDEFReader', 'makeReadOnly');
+        return runNdefOp(sig);
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+  }
+  speechHandler(NDEFReader.prototype, 'reading', ndefReaderSet, 'NDEFReader');
+  speechHandler(NDEFReader.prototype, 'readingerror', ndefReaderSet, 'NDEFReader');
+  enumerate(NDEFReader);
+  tag(NDEFReader, 'NDEFReader');
+
+  // Shape Detection API (https://wicg.github.io/shape-detection-api/)
+  const BARCODE_FORMATS = new Set([
+    'aztec', 'code_128', 'code_39', 'code_93', 'codabar', 'data_matrix',
+    'ean_13', 'ean_8', 'itf', 'pdf417', 'qr_code', 'unknown', 'upc_a', 'upc_e',
+  ]);
+  const detectShape = (self, set, iface, args) => {
+    if (!set.has(self)) return rejected(illegalOp('detect', iface));
+    if (args.length < 1) {
+      return rejected(new TypeErrorC(`Failed to execute 'detect' on '${iface}': 1 argument required, but only 0 present.`));
+    }
+    const img = args[0];
+    if (typeof globalThis.VideoFrame === 'function' && img instanceof globalThis.VideoFrame) {
+      return rejected(new DOMExceptionC('VideoFrame image sources are not supported.', 'NotSupportedError'));
+    }
+    if (typeof globalThis.ImageData === 'function' && img instanceof globalThis.ImageData) {
+      try {
+        if (!img.data || img.data.buffer.byteLength === 0) {
+          return rejected(new DOMExceptionC('The ImageData buffer has been detached.', 'InvalidStateError'));
+        }
+      } catch (_) {
+        return rejected(new DOMExceptionC('The ImageData buffer has been detached.', 'InvalidStateError'));
+      }
+    }
+    try {
+      native.checkImageSource(img);
+    } catch (e) {
+      return rejected(e);
+    }
+    return resolved([]);
+  };
+
+  const faceDetectorSet = new WeakSet();
+  class FaceDetector {
+    constructor(options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeErrorC("Failed to construct 'FaceDetector': The provided value is not of type 'FaceDetectorOptions'.");
+      }
+      ownTag(this, 'FaceDetector');
+      faceDetectorSet.add(this);
+    }
+    detect(image) {
+      return detectShape(this, faceDetectorSet, 'FaceDetector', arguments);
+    }
+  }
+  enumerate(FaceDetector);
+  tag(FaceDetector, 'FaceDetector');
+
+  const barcodeDetectorSet = new WeakSet();
+  class BarcodeDetector {
+    constructor(options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeErrorC("Failed to construct 'BarcodeDetector': The provided value is not of type 'BarcodeDetectorOptions'.");
+      }
+      if (options != null && options.formats !== undefined) {
+        if (!iterable(options.formats)) {
+          throw new TypeErrorC("Failed to construct 'BarcodeDetector': Failed to read the 'formats' property from 'BarcodeDetectorOptions': The provided value cannot be converted to a sequence.");
+        }
+        const formats = [];
+        for (const f of options.formats) {
+          const s = String(f);
+          if (!BARCODE_FORMATS.has(s) || s === 'unknown') {
+            throw new TypeErrorC(`Failed to construct 'BarcodeDetector': Invalid BarcodeFormat '${s}'.`);
+          }
+          formats.push(s);
+        }
+        if (formats.length === 0) {
+          throw new TypeErrorC("Failed to construct 'BarcodeDetector': 'formats' sequence must not be empty.");
+        }
+      }
+      ownTag(this, 'BarcodeDetector');
+      barcodeDetectorSet.add(this);
+    }
+    static getSupportedFormats() {
+      return resolved([]);
+    }
+    detect(image) {
+      return detectShape(this, barcodeDetectorSet, 'BarcodeDetector', arguments);
+    }
+  }
+  enumerate(BarcodeDetector);
+  tag(BarcodeDetector, 'BarcodeDetector');
+  defineProperty(BarcodeDetector, 'getSupportedFormats', { enumerable: true });
+
+  const textDetectorSet = new WeakSet();
+  class TextDetector {
+    constructor() {
+      ownTag(this, 'TextDetector');
+      textDetectorSet.add(this);
+    }
+    static availability(options) {
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'availability' on 'TextDetector': 1 argument required, but only 0 present."));
+      }
+      if (options === null || typeof options !== 'object' || !iterable(options.languages)) {
+        return rejected(new TypeErrorC("Failed to execute 'availability' on 'TextDetector': Invalid 'TextDetectorOptions'."));
+      }
+      return resolved('unavailable');
+    }
+    static create(options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'create' on 'TextDetector': The provided value is not of type 'TextDetectorCreateOptions'."));
+      }
+      if (options != null && options.signal !== undefined) {
+        if (typeof AbortSignal !== 'function' || !(options.signal instanceof AbortSignal)) {
+          return rejected(new TypeErrorC("Failed to execute 'create' on 'TextDetector': Invalid 'signal'."));
+        }
+        if (options.signal.aborted) {
+          return rejected(new DOMExceptionC('The operation was aborted.', 'AbortError'));
+        }
+      }
+      return resolved(new TextDetector());
+    }
+    detect(image) {
+      return detectShape(this, textDetectorSet, 'TextDetector', arguments);
+    }
+  }
+  enumerate(TextDetector);
+  tag(TextDetector, 'TextDetector');
+  defineProperty(TextDetector, 'availability', { enumerable: true });
+  defineProperty(TextDetector, 'create', { enumerable: true });
+
+  // WebHID Device and Event interfaces (https://wicg.github.io/webhid/)
+  const hidDeviceData = new WeakMap();
+  class HIDDevice extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('HIDDevice');
+      super();
+      ownTag(this, 'HIDDevice');
+      hidDeviceData.set(this, { opened: false, vendorId: 0, productId: 0, productName: '', collections: freeze([]) });
+    }
+    get opened() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('opened', 'HIDDevice');
+      return d.opened;
+    }
+    get vendorId() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('vendorId', 'HIDDevice');
+      return d.vendorId;
+    }
+    get productId() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('productId', 'HIDDevice');
+      return d.productId;
+    }
+    get productName() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('productName', 'HIDDevice');
+      return d.productName;
+    }
+    get collections() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('collections', 'HIDDevice');
+      return d.collections;
+    }
+    open() {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('open', 'HIDDevice'));
+      return rejected(new DOMExceptionC('Failed to open HID device.', 'NotAllowedError'));
+    }
+    close() {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('close', 'HIDDevice'));
+      d.opened = false;
+      return resolved(undefined);
+    }
+    forget() {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('forget', 'HIDDevice'));
+      return resolved(undefined);
+    }
+    sendReport(reportId, data) {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('sendReport', 'HIDDevice'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'sendReport' on 'HIDDevice': 2 arguments required."));
+      return rejected(new DOMExceptionC('The device must be opened first.', 'InvalidStateError'));
+    }
+    sendFeatureReport(reportId, data) {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('sendFeatureReport', 'HIDDevice'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'sendFeatureReport' on 'HIDDevice': 2 arguments required."));
+      return rejected(new DOMExceptionC('The device must be opened first.', 'InvalidStateError'));
+    }
+    receiveFeatureReport(reportId) {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('receiveFeatureReport', 'HIDDevice'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'receiveFeatureReport' on 'HIDDevice': 1 argument required."));
+      return rejected(new DOMExceptionC('The device must be opened first.', 'InvalidStateError'));
+    }
+  }
+  speechHandler(HIDDevice.prototype, 'inputreport', hidDeviceData, 'HIDDevice');
+  enumerate(HIDDevice);
+  tag(HIDDevice, 'HIDDevice');
+
+  const hidConnData = new WeakMap();
+  class HIDConnectionEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'HIDConnectionEvent': 2 arguments required, but only ${arguments.length} present.`);
+      if (init === null || typeof init !== 'object') throw new TypeErrorC("Failed to construct 'HIDConnectionEvent': The provided value is not of type 'HIDConnectionEventInit'.");
+      if (!hidDeviceData.has(init.device)) throw new TypeErrorC("Failed to construct 'HIDConnectionEvent': Failed to read the 'device' property from 'HIDConnectionEventInit': Failed to convert value to 'HIDDevice'.");
+      super(String(type), init);
+      ownTag(this, 'HIDConnectionEvent');
+      hidConnData.set(this, init.device);
+    }
+    get device() {
+      const d = hidConnData.get(this);
+      if (!d) throw illegalOp('device', 'HIDConnectionEvent');
+      return d;
+    }
+  }
+  enumerate(HIDConnectionEvent);
+  tag(HIDConnectionEvent, 'HIDConnectionEvent');
+  defineProperty(HIDConnectionEvent, 'length', { value: 2, configurable: true });
+
+  const hidInputData = new WeakMap();
+  class HIDInputReportEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'HIDInputReportEvent': 2 arguments required, but only ${arguments.length} present.`);
+      if (init === null || typeof init !== 'object') throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': The provided value is not of type 'HIDInputReportEventInit'.");
+      if (!hidDeviceData.has(init.device)) throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': Failed to read the 'device' property from 'HIDInputReportEventInit': Failed to convert value to 'HIDDevice'.");
+      if (!(init.data instanceof DataView)) throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': Failed to read the 'data' property from 'HIDInputReportEventInit': Failed to convert value to 'DataView'.");
+      super(String(type), init);
+      ownTag(this, 'HIDInputReportEvent');
+      hidInputData.set(this, { device: init.device, reportId: Number(init.reportId) & 0xff, data: init.data });
+    }
+    get device() {
+      const d = hidInputData.get(this);
+      if (!d) throw illegalOp('device', 'HIDInputReportEvent');
+      return d.device;
+    }
+    get reportId() {
+      const d = hidInputData.get(this);
+      if (!d) throw illegalOp('reportId', 'HIDInputReportEvent');
+      return d.reportId;
+    }
+    get data() {
+      const d = hidInputData.get(this);
+      if (!d) throw illegalOp('data', 'HIDInputReportEvent');
+      return d.data;
+    }
+  }
+  enumerate(HIDInputReportEvent);
+  tag(HIDInputReportEvent, 'HIDInputReportEvent');
+  defineProperty(HIDInputReportEvent, 'length', { value: 2, configurable: true });
+
+  // Gamepad API (https://w3c.github.io/gamepad/ and extensions)
+  const gamepadButtonData = new WeakMap();
+  class GamepadButton {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('GamepadButton');
+      ownTag(this, 'GamepadButton');
+      gamepadButtonData.set(this, { pressed: false, touched: false, value: 0 });
+    }
+    get pressed() {
+      const d = gamepadButtonData.get(this);
+      if (!d) throw illegalOp('pressed', 'GamepadButton');
+      return d.pressed;
+    }
+    get touched() {
+      const d = gamepadButtonData.get(this);
+      if (!d) throw illegalOp('touched', 'GamepadButton');
+      return d.touched;
+    }
+    get value() {
+      const d = gamepadButtonData.get(this);
+      if (!d) throw illegalOp('value', 'GamepadButton');
+      return d.value;
+    }
+  }
+  enumerate(GamepadButton);
+  tag(GamepadButton, 'GamepadButton');
+
+  const gamepadHapticData = new WeakMap();
+  class GamepadHapticActuator {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('GamepadHapticActuator');
+      ownTag(this, 'GamepadHapticActuator');
+      gamepadHapticData.set(this, freeze([]));
+    }
+    get effects() {
+      const e = gamepadHapticData.get(this);
+      if (!e) throw illegalOp('effects', 'GamepadHapticActuator');
+      return e;
+    }
+    playEffect(type, params = {}) {
+      if (!gamepadHapticData.has(this)) return rejected(illegalOp('playEffect', 'GamepadHapticActuator'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'playEffect' on 'GamepadHapticActuator': 1 argument required."));
+      const s = String(type);
+      if (s !== 'dual-rumble' && s !== 'trigger-rumble') {
+        return rejected(new TypeErrorC(`Invalid GamepadHapticEffectType '${s}'.`));
+      }
+      return resolved('complete');
+    }
+    reset() {
+      if (!gamepadHapticData.has(this)) return rejected(illegalOp('reset', 'GamepadHapticActuator'));
+      return resolved('complete');
+    }
+    pulse(value, duration) {
+      if (!gamepadHapticData.has(this)) return rejected(illegalOp('pulse', 'GamepadHapticActuator'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'pulse' on 'GamepadHapticActuator': 2 arguments required."));
+      return resolved(false);
+    }
+  }
+  enumerate(GamepadHapticActuator);
+  tag(GamepadHapticActuator, 'GamepadHapticActuator');
+
+  const gamepadPoseData = new WeakMap();
+  class GamepadPose {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('GamepadPose');
+      ownTag(this, 'GamepadPose');
+      gamepadPoseData.set(this, {
+        hasOrientation: false, hasPosition: false,
+        position: null, linearVelocity: null, linearAcceleration: null,
+        orientation: null, angularVelocity: null, angularAcceleration: null,
+      });
+    }
+    get hasOrientation() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('hasOrientation', 'GamepadPose'); return d.hasOrientation; }
+    get hasPosition() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('hasPosition', 'GamepadPose'); return d.hasPosition; }
+    get position() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('position', 'GamepadPose'); return d.position; }
+    get linearVelocity() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('linearVelocity', 'GamepadPose'); return d.linearVelocity; }
+    get linearAcceleration() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('linearAcceleration', 'GamepadPose'); return d.linearAcceleration; }
+    get orientation() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('orientation', 'GamepadPose'); return d.orientation; }
+    get angularVelocity() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('angularVelocity', 'GamepadPose'); return d.angularVelocity; }
+    get angularAcceleration() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('angularAcceleration', 'GamepadPose'); return d.angularAcceleration; }
+  }
+  enumerate(GamepadPose);
+  tag(GamepadPose, 'GamepadPose');
+
+  const gamepadData = new WeakMap();
+  class Gamepad {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('Gamepad');
+      ownTag(this, 'Gamepad');
+      gamepadData.set(this, {
+        id: '', index: 0, connected: false, timestamp: 0, mapping: '',
+        axes: freeze([]), buttons: freeze([]), touches: freeze([]),
+        vibrationActuator: new GamepadHapticActuator(token),
+        hand: '', hapticActuators: freeze([]), pose: null,
+      });
+    }
+    get id() { const d = gamepadData.get(this); if (!d) throw illegalOp('id', 'Gamepad'); return d.id; }
+    get index() { const d = gamepadData.get(this); if (!d) throw illegalOp('index', 'Gamepad'); return d.index; }
+    get connected() { const d = gamepadData.get(this); if (!d) throw illegalOp('connected', 'Gamepad'); return d.connected; }
+    get timestamp() { const d = gamepadData.get(this); if (!d) throw illegalOp('timestamp', 'Gamepad'); return d.timestamp; }
+    get mapping() { const d = gamepadData.get(this); if (!d) throw illegalOp('mapping', 'Gamepad'); return d.mapping; }
+    get axes() { const d = gamepadData.get(this); if (!d) throw illegalOp('axes', 'Gamepad'); return d.axes; }
+    get buttons() { const d = gamepadData.get(this); if (!d) throw illegalOp('buttons', 'Gamepad'); return d.buttons; }
+    get touches() { const d = gamepadData.get(this); if (!d) throw illegalOp('touches', 'Gamepad'); return d.touches; }
+    get vibrationActuator() { const d = gamepadData.get(this); if (!d) throw illegalOp('vibrationActuator', 'Gamepad'); return d.vibrationActuator; }
+    get hand() { const d = gamepadData.get(this); if (!d) throw illegalOp('hand', 'Gamepad'); return d.hand; }
+    get hapticActuators() { const d = gamepadData.get(this); if (!d) throw illegalOp('hapticActuators', 'Gamepad'); return d.hapticActuators; }
+    get pose() { const d = gamepadData.get(this); if (!d) throw illegalOp('pose', 'Gamepad'); return d.pose; }
+  }
+  enumerate(Gamepad);
+  tag(Gamepad, 'Gamepad');
+
+  const gamepadEventData = new WeakMap();
+  class GamepadEvent extends EventC {
+    constructor(type, init = {}) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'GamepadEvent': 1 argument required, but only 0 present.");
+      if (init !== undefined && init !== null && typeof init !== 'object') throw new TypeErrorC("Failed to construct 'GamepadEvent': The provided value is not of type 'GamepadEventInit'.");
+      let gamepad = null;
+      if (init != null && init.gamepad !== undefined && init.gamepad !== null) {
+        if (!gamepadData.has(init.gamepad)) throw new TypeErrorC("Failed to construct 'GamepadEvent': Failed to read the 'gamepad' property from 'GamepadEventInit': Failed to convert value to 'Gamepad'.");
+        gamepad = init.gamepad;
+      }
+      super(String(type), init);
+      ownTag(this, 'GamepadEvent');
+      gamepadEventData.set(this, gamepad);
+    }
+    get gamepad() {
+      if (!gamepadEventData.has(this)) throw illegalOp('gamepad', 'GamepadEvent');
+      return gamepadEventData.get(this);
+    }
+  }
+  enumerate(GamepadEvent);
+  tag(GamepadEvent, 'GamepadEvent');
+  defineProperty(GamepadEvent, 'length', { value: 1, configurable: true });
+
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -2282,6 +4288,26 @@
     permissions: new Permissions(token),
     clipboard: clipboardInstance,
     fireClipboardChange,
+    get audioSession() {
+      return audioSessionInst ??= new AudioSession(token);
+    },
+    AudioSession,
+    canShare,
+    share,
+    FileSystem,
+    FileSystemEntry,
+    FileSystemFileEntry,
+    FileSystemDirectoryEntry,
+    FileSystemDirectoryReader,
+    makeFileSystemEntry,
+    ContentIndex,
+    makeContentIndex,
+    MIDIInputMap,
+    MIDIOutputMap,
+    MIDIPort,
+    MIDIInput,
+    MIDIOutput,
+    MIDIConnectionEvent,
     get keyboard() {
       return keyboard ??= new Keyboard(token);
     },
@@ -2311,6 +4337,7 @@
       return managed ??= new NavigatorManagedData(token);
     },
     ClipboardItem,
+    ClipboardChangeEvent,
     Notification,
     Clipboard,
     Permissions,
@@ -2334,8 +4361,14 @@
     Serial,
     SerialPort,
     HID,
+    MIDIInputMap,
+    MIDIOutputMap,
+    MIDIPort,
+    MIDIInput,
+    MIDIOutput,
     MIDIAccess,
     MIDIMessageEvent,
+    MIDIConnectionEvent,
     requestMIDIAccess,
     NavigatorManagedData,
     SyncManager,
@@ -2347,8 +4380,26 @@
     SpeechGrammarList,
     SpeechRecognition,
     SpeechRecognitionErrorEvent,
+    SpeechRecognitionAlternative,
+    SpeechRecognitionResult,
+    SpeechRecognitionResultList,
+    SpeechRecognitionEvent,
+    SpeechRecognitionPhrase,
+    SpeechSynthesis,
+    SpeechSynthesisVoice,
     SpeechSynthesisUtterance,
     SpeechSynthesisEvent,
     SpeechSynthesisErrorEvent,
+    speechSynthesis: speechSynthesisInstance,
+    NDEFMessage,
+    NDEFRecord,
+    NDEFReader,
+    NDEFReadingEvent,
+    FaceDetector,
+    BarcodeDetector,
+    TextDetector,
+    HIDDevice,
+    HIDConnectionEvent,
+    HIDInputReportEvent,
   };
 })

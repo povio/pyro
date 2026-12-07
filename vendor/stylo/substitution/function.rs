@@ -51,7 +51,9 @@ pub(crate) struct Frame {
 }
 
 fn owned(v: Substitution, source: &VariableValue) -> Value {
-    (VariableValue::new(v.css.into_owned(), &source.url_data, v.first_token_type, v.last_token_type), v.attr_tainted)
+    let mut value = VariableValue::new(v.css.into_owned(), &source.url_data, v.first_token_type, v.last_token_type);
+    value.preserve_whitespace = v.preserve_whitespace;
+    (value, v.attr_tainted)
 }
 
 impl Frame {
@@ -244,7 +246,7 @@ fn collect_statements(
                 }
             }
             FunctionStatement::Result(val) => *result = Some(val.clone()),
-            FunctionStatement::Supports(ok, nested) => {
+            FunctionStatement::Supports(_, ok, nested) => {
                 if *ok {
                     collect_statements(nested, cx, locals, result);
                 }
@@ -336,7 +338,12 @@ impl FunctionCall {
         });
         for (index, param) in frame.rule.parameters.iter().enumerate() {
             let previous_units = std::mem::take(&mut cx.function_units);
-            let supplied = self.arguments.get(index)
+            let arg = self.arguments.get(index);
+            if arg.is_none() && param.default.is_none() {
+                cx.function_units = previous_units;
+                return Err(());
+            }
+            let supplied = arg
                 .and_then(|arg| cx.substitute_declaration_value(arg, source).ok())
                 .and_then(|substitution| {
                     let (mut value, taint) = owned(substitution, source);

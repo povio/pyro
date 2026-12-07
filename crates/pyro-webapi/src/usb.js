@@ -636,8 +636,14 @@
     getDevices() {
       try {
         const U = brand(usbs, this, () => new TypeErrorC("Failed to execute 'getDevices' on 'USB': Illegal invocation"));
-        access();
-        return PromiseC.resolve([...U.known.values()].filter((d) => !devices.get(d).forgotten));
+        return native.whenActivated(() => {
+          try {
+            access();
+            return PromiseC.resolve([...U.known.values()].filter((d) => !devices.get(d).forgotten));
+          } catch (e) {
+            return PromiseC.reject(e);
+          }
+        });
       } catch (e) {
         return PromiseC.reject(e);
       }
@@ -651,19 +657,25 @@
         if (options.filters === undefined) throw new TypeErrorC(`${what}: required member filters is undefined.`);
         const filters = filterList(options.filters, what);
         const exclusions = options.exclusionFilters === undefined ? undefined : filterList(options.exclusionFilters, what);
-        access();
-        // "Must be handling a user gesture to show a permission request."
-        if (!native.activation()) throw dom('SecurityError', 'Must be handling a user gesture to show a permission request.');
-        const converted = filters.map((f) => convertFilter(f, what));
-        const convertedExclusions = exclusions === undefined ? [] : exclusions.map((f) => convertFilter(f, what));
-        if (exclusions !== undefined && exclusions.length === 0) throw new TypeErrorC(`${what}: exclusionFilters must contain at least one filter if present.`);
-        // The chooser is the Testing API's `onrequestdevice`: with none installed, nothing is chosen.
-        const answer = choose(U, converted, convertedExclusions);
-        return answer.then((id) => {
-          const device = id === null ? undefined : U.known.get(id);
-          if (device === undefined) throw dom('NotFoundError', 'No device selected.');
-          devices.get(device).forgotten = false;
-          return device;
+        return native.whenActivated(() => {
+          try {
+            access();
+            // "Must be handling a user gesture to show a permission request."
+            if (!native.activation()) throw dom('SecurityError', 'Must be handling a user gesture to show a permission request.');
+            const converted = filters.map((f) => convertFilter(f, what));
+            const convertedExclusions = exclusions === undefined ? [] : exclusions.map((f) => convertFilter(f, what));
+            if (exclusions !== undefined && exclusions.length === 0) throw new TypeErrorC(`${what}: exclusionFilters must contain at least one filter if present.`);
+            // The chooser is the Testing API's `onrequestdevice`: with none installed, nothing is chosen.
+            const answer = choose(U, converted, convertedExclusions);
+            return answer.then((id) => {
+              const device = id === null ? undefined : U.known.get(id);
+              if (device === undefined) throw dom('NotFoundError', 'No device selected.');
+              devices.get(device).forgotten = false;
+              return device;
+            });
+          } catch (e) {
+            return PromiseC.reject(e);
+          }
         });
       } catch (e) {
         return PromiseC.reject(e);

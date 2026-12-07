@@ -134,6 +134,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native.set_atom("testApis", s.function("testApis", |s, _, _| Ok(s.boolean(test_apis())))?.value())?;
     // active(): the realm's document is fully active (a worker's page always is until it is torn down).
     native.set_atom("active", s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?.value())?;
+    native.set_atom(
+        "whenActivated",
+        s.function("whenActivated", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+        })?
+        .value(),
+    )?;
     // allowed(): Permissions Policy `usb` allows this realm. A refused use in a window is also reported
     // (`permissions-policy-violation`); a worker has the policy of the document that started it.
     native.set_atom(
