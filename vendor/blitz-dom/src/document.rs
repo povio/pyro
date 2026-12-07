@@ -1763,16 +1763,16 @@ impl BaseDocument {
         // pyro: a freed box leaves the hoisted list of its containing block, and the boxes it
         // was the containing block of stop pointing at it: either id would be a stale key there.
         if let Some(node) = self.nodes.get(node_id) {
-            let cb = node.oof_containing_block.take();
+            let cb = node.take_oof_containing_block();
             let hoisted = std::mem::take(&mut *node.hoisted_children.borrow_mut());
             if let Some(cb) = cb {
                 self.unlist_hoisted(cb, node_id);
             }
             for id in hoisted {
                 if let Some(child) = self.nodes.get(id)
-                    && child.oof_containing_block.get() == Some(node_id)
+                    && child.oof_containing_block() == Some(node_id)
                 {
-                    child.oof_containing_block.set(None);
+                    child.set_oof_containing_block(None);
                     self.oof_hoisted.remove(&id);
                 }
             }
@@ -1992,7 +1992,7 @@ impl BaseDocument {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             let Some(node) = self.nodes.get(id) else { continue };
-            if let Some(cb) = node.oof_containing_block.get() {
+            if let Some(cb) = node.oof_containing_block() {
                 // Inside the subtree: `cb` is `id` or one of its ancestors up to `root`.
                 let mut inside = false;
                 let mut at = Some(id);
@@ -2016,7 +2016,7 @@ impl BaseDocument {
         }
         for (cb, id) in leaving {
             if let Some(node) = self.nodes.get(id) {
-                node.oof_containing_block.set(None);
+                node.set_oof_containing_block(None);
             }
             self.unlist_hoisted(cb, id);
         }

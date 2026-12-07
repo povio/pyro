@@ -236,6 +236,11 @@ pub struct ElementRareData {
     /// pyro: the lines of this flex container from its last layout, kept only while it paints gap
     /// decorations (`Node::paints_gap_rules`; css-gaps-1).
     pub flex_lines: Option<Box<taffy::FlexLinesInfo>>,
+    /// pyro: WebVTT cue overlay document painted on top of a `<video>` element's content box.
+    pub vtt_overlay: Option<Box<crate::BaseDocument>>,
+    /// Data associated with display: list-item. Note that this display mode
+    /// does not exclude inline_layout_data
+    pub list_item_data: Option<Box<ListItemLayout>>,
 }
 
 impl Default for ElementRareData {
@@ -279,6 +284,8 @@ impl Default for ElementRareData {
             scroll: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
             flex_lines: None,
+            vtt_overlay: None,
+            list_item_data: None,
         }
     }
 }
@@ -304,6 +311,7 @@ impl ElementRareData {
             || self.source_image_request.is_some()
             || self.template_contents.is_some()
             || self.style_attribute.is_some()
+            || self.list_item_data.is_some()
     }
 }
 
@@ -331,15 +339,9 @@ pub struct ElementData {
     ///   - The parley Layout for inline roots.
     ///   - The text editor for input/textarea elements
     pub special_data: SpecialElementData,
-    /// pyro: WebVTT cue overlay document painted on top of a `<video>` element's content box.
-    pub vtt_overlay: Option<Box<crate::BaseDocument>>,
 
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
-
-    /// Data associated with display: list-item. Note that this display mode
-    /// does not exclude inline_layout_data
-    pub list_item_data: Option<Box<ListItemLayout>>,
 
     /// Cold per-element state (images, math layout, select label, template contents).
     pub rare: Option<Box<ElementRareData>>,
@@ -624,7 +626,7 @@ impl std::fmt::Debug for ElementData {
             .field("cursor_images", &self.cursor_images())
             .field("reference_images", &self.reference_images())
             .field("inline_layout_data", &self.inline_layout_data)
-            .field("list_item_data", &self.list_item_data)
+            .field("list_item_data", &self.list_item_data())
             .field("template_contents", &self.template_contents())
             .field("element_state", &self.element_state)
             .field("display_constructed_as", &self.display_constructed_as)
@@ -646,9 +648,7 @@ impl Clone for ElementData {
             attrs: self.attrs.clone(),
             flags: self.flags - ElementFlags::HAS_SNAPSHOT - ElementFlags::ANIMATION_STACKING_CONTEXT,
             special_data: self.special_data.clone(),
-            vtt_overlay: None,
             inline_layout_data: self.inline_layout_data.clone(),
-            list_item_data: self.list_item_data.clone(),
             rare: self.rare.as_ref().and_then(|r| {
                 r.has_cloned_content().then(|| {
                     Box::new(ElementRareData {
@@ -665,6 +665,7 @@ impl Clone for ElementData {
                         source_image_request: r.source_image_request.clone(),
                         template_contents: r.template_contents,
                         style_attribute: r.style_attribute.clone(),
+                        list_item_data: r.list_item_data.clone(),
                         ..Default::default()
                     })
                 })
@@ -783,9 +784,7 @@ impl ElementData {
             attrs: Attributes::new(attrs),
             flags: ElementFlags::empty(),
             inline_layout_data: None,
-            list_item_data: None,
             special_data: SpecialElementData::None,
-            vtt_overlay: None,
             rare: None,
 
             stylo_element_data: Default::default(),
@@ -968,6 +967,39 @@ impl ElementData {
     #[inline]
     pub fn scroll(&self) -> Option<&crate::layout::scroll_markers::ScrollPseudos> {
         self.rare().and_then(|r| r.scroll.as_deref())
+    }
+
+    #[inline]
+    pub fn vtt_overlay(&self) -> Option<&crate::BaseDocument> {
+        self.rare().and_then(|r| r.vtt_overlay.as_deref())
+    }
+
+    #[inline]
+    pub fn set_vtt_overlay(&mut self, value: Option<Box<crate::BaseDocument>>) {
+        if let Some(v) = value {
+            self.rare_mut().vtt_overlay = Some(v);
+        } else if let Some(r) = self.rare.as_deref_mut() {
+            r.vtt_overlay = None;
+        }
+    }
+
+    #[inline]
+    pub fn list_item_data(&self) -> Option<&ListItemLayout> {
+        self.rare().and_then(|r| r.list_item_data.as_deref())
+    }
+
+    #[inline]
+    pub fn set_list_item_data(&mut self, value: Option<Box<ListItemLayout>>) {
+        if let Some(v) = value {
+            self.rare_mut().list_item_data = Some(v);
+        } else if let Some(r) = self.rare.as_deref_mut() {
+            r.list_item_data = None;
+        }
+    }
+
+    #[inline]
+    pub fn take_list_item_data(&mut self) -> Option<Box<ListItemLayout>> {
+        self.rare.as_deref_mut().and_then(|r| r.list_item_data.take())
     }
 
     #[inline]

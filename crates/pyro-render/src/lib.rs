@@ -1971,7 +1971,7 @@ impl Renderer {
                 stack.push(before);
             }
             let Some(el) = node.element_data() else { continue };
-            let Some(item) = el.list_item_data.as_deref() else { continue };
+            let Some(item) = el.list_item_data() else { continue };
             let ListItemLayoutPosition::Outside(ref layout) = item.position else { continue };
             let Some(style) = node.primary_styles() else { continue };
             if style.get_inherited_ui().pointer_events == PointerEvents::None
@@ -8953,8 +8953,8 @@ fn clear_vtt_overlays(doc: &mut blitz_dom::BaseDocument, depth: usize) {
         if let Some(node) = doc.get_node_mut(id) {
             stack.extend(node.children.iter().copied());
             if let Some(el) = node.element_data_mut() {
-                if el.vtt_overlay.is_some() {
-                    el.vtt_overlay = None;
+                if el.vtt_overlay().is_some() {
+                    el.set_vtt_overlay(None);
                 }
             }
         }
@@ -9099,7 +9099,7 @@ fn attach_vtt_overlays_for_doc<'a>(
     };
     for (node_id, overlay) in overlays {
         if let Some(el) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
-            el.vtt_overlay = overlay;
+            el.set_vtt_overlay(overlay);
         }
     }
 }

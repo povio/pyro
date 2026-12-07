@@ -430,6 +430,11 @@ pub struct NodeRareData {
     pub anchor_hidden: Cell<bool>,
     pub(crate) anchor_visibility_target: Cell<Option<NodeId>>,
     pub(crate) anchor_invalid: Cell<bool>,
+    /// For an out-of-flow box that was hoisted by Taffy's out-of-flow positioning
+    /// pass, the node whose `hoisted_children` list contains it (its containing
+    /// block). The box's `Layout.location` is relative to this node rather than
+    /// to its `layout_parent`. `None` for in-flow boxes.
+    pub oof_containing_block: Cell<Option<NodeId>>,
 }
 
 impl Default for NodeRareData {
@@ -440,6 +445,7 @@ impl Default for NodeRareData {
             anchor_hidden: Cell::new(false),
             anchor_visibility_target: Cell::new(None),
             anchor_invalid: Cell::new(false),
+            oof_containing_block: Cell::new(None),
         }
     }
 }
@@ -467,11 +473,6 @@ pub struct Node {
     /// containing block. Recorded by Taffy's out-of-flow positioning pass. The
     /// `Layout.location` of these boxes is relative to this node's border box.
     pub hoisted_children: RefCell<ThinVec<NodeId>>,
-    /// For an out-of-flow box that was hoisted by Taffy's out-of-flow positioning
-    /// pass, the node whose `hoisted_children` list contains it (its containing
-    /// block). The box's `Layout.location` is relative to this node rather than
-    /// to its `layout_parent`. `None` for in-flow boxes.
-    pub oof_containing_block: Cell<Option<NodeId>>,
     rare: AtomicPtr<NodeRareData>,
     /// Anonymous block boxes created for this node during layout construction.
     ///
@@ -988,7 +989,6 @@ impl Node {
             children: ThinVec::new(),
             layout_parent: Cell::new(None),
             layout_child_of: Cell::new(None),
-            oof_containing_block: Cell::new(None),
             rare: AtomicPtr::new(std::ptr::null_mut()),
             layout_children: RefCell::new(None),
             hoisted_children: RefCell::new(ThinVec::new()),
@@ -1810,6 +1810,25 @@ impl Node {
     #[inline]
     pub fn inline_table(&self) -> Option<NodeId> {
         self.rare().and_then(|r| r.inline_table.get())
+    }
+
+    #[inline]
+    pub fn oof_containing_block(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.oof_containing_block.get())
+    }
+
+    #[inline]
+    pub fn set_oof_containing_block(&self, value: Option<NodeId>) {
+        if let Some(v) = value {
+            self.rare_or_init().oof_containing_block.set(Some(v));
+        } else if let Some(r) = self.rare() {
+            r.oof_containing_block.set(None);
+        }
+    }
+
+    #[inline]
+    pub fn take_oof_containing_block(&self) -> Option<NodeId> {
+        self.rare().and_then(|r| r.oof_containing_block.take())
     }
 
     #[inline]
@@ -3692,8 +3711,7 @@ impl Node {
     /// `oof_containing_block` for a hoisted out-of-flow box, otherwise the
     /// `layout_parent`.
     pub fn containing_block(&self) -> Option<NodeId> {
-        self.oof_containing_block
-            .get()
+        self.oof_containing_block()
             .or_else(|| self.layout_parent.get())
     }
 

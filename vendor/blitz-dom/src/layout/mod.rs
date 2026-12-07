@@ -4671,8 +4671,8 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             // A box which has since been claimed by another containing block
             // must keep pointing at that one.
             if let Some(node) = self.nodes.get(hoisted_id) {
-                if node.oof_containing_block.get() == Some(containing_block) {
-                    node.oof_containing_block.set(None);
+                if node.oof_containing_block() == Some(containing_block) {
+                    node.set_oof_containing_block(None);
                     self.doc.oof_hoisted.remove(&hoisted_id);
                 }
             }
@@ -4753,8 +4753,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
                 }
             }
             self.node_from_id(hoisted_id)
-                .oof_containing_block
-                .set(Some(containing_block));
+                .set_oof_containing_block(Some(containing_block));
             self.doc.oof_hoisted.insert(dom_node_id(hoisted_id));
         }
     }
@@ -4769,7 +4768,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 
 impl LayoutPassState<'_> {
     pub(crate) fn clear_oof_hoisted(&mut self, id: crate::NodeId) {
-        self.nodes[id].oof_containing_block.set(None);
+        self.nodes[id].set_oof_containing_block(None);
         self.doc.oof_hoisted.remove(&id);
     }
 

@@ -449,7 +449,7 @@ impl Geometry {
         let Some(node) = doc.get_node(id) else { return false };
         let Some(parent) = node.layout_parent.get() else { return false };
         let found = doc.get_node(parent).is_some()
-            && (node.layout_child_of.get() == Some(parent) || node.oof_containing_block.get() == Some(parent));
+            && (node.layout_child_of.get() == Some(parent) || node.oof_containing_block() == Some(parent));
         debug_assert_eq!(found, in_layout_tree(doc, id), "layout tree membership of {id:?} under {parent:?}");
         found
     }

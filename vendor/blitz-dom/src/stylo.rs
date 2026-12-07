@@ -2288,7 +2288,7 @@ impl<'a> TElement for BlitzNode<'a> {
     /// answered after that layout (`resolve::refresh_anchored_query_choices`), and the
     /// containing block is an ancestor, so its style is complete by now.
     fn query_anchored_containing_block_writing_mode(&self) -> Option<style::logical_geometry::WritingMode> {
-        let id = self.oof_containing_block.get()?;
+        let id = self.oof_containing_block()?;
         let node = self.tree().get(id)?;
         node.primary_styles().map(|style| style.writing_mode)
     }

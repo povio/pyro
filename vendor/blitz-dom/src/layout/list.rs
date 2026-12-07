@@ -53,12 +53,12 @@ pub(super) fn collect_list_item_children(
             let inside = matches!(layout.position, ListItemLayoutPosition::Inside);
             // (A marker styled by `::marker` is built again: its style may have changed.)
             let same = layout.style_node.is_none()
-                && element_data.list_item_data.as_ref().is_some_and(|old| {
+                && element_data.list_item_data().is_some_and(|old| {
                     old.style_node.is_none()
                         && old.marker == layout.marker
                         && matches!(old.position, ListItemLayoutPosition::Inside) == inside
                 });
-            element_data.list_item_data = Some(Box::new(layout));
+            element_data.set_list_item_data(Some(Box::new(layout)));
             if !same {
                 marker_changed(node);
             }
@@ -68,7 +68,7 @@ pub(super) fn collect_list_item_children(
             // Unset marker in case it was previously set
             let node = &mut doc.nodes[child];
             if let Some(element_data) = node.element_data_mut() {
-                if element_data.list_item_data.take().is_some() {
+                if element_data.take_list_item_data().is_some() {
                     marker_changed(node);
                 }
             }

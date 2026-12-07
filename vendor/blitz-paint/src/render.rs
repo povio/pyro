@@ -762,7 +762,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 || !self.rendered(id)
                 || (id != root_id
                     && node.layout_parent.get().is_none()
-                    && node.oof_containing_block.get().is_none())
+                    && node.oof_containing_block().is_none())
             {
                 continue;
             }
@@ -1410,7 +1410,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             && (collapsed_span
                 || (element.and_then(|e| e.raster_image_data()).is_some()
                     && !overflows_visibly
-                    && !element.is_some_and(|e| e.vtt_overlay.is_some()))
+                    && !element.is_some_and(|e| e.vtt_overlay().is_some()))
                 || element.and_then(|e| e.sub_doc_data()).is_some()
                 || element.and_then(|e| e.text_input_data()).is_some()
                 || contain_paint
@@ -3964,7 +3964,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 _ => None,
             },
             text_input: element.text_input_data(),
-            list_item: element.list_item_data.as_deref(),
+            list_item: element.list_item_data(),
             devtools: self.dom.devtools(),
             custom_widget_scene,
         }
@@ -10194,7 +10194,7 @@ impl ElementCx<'_, '_> {
         let p = self.frame.padding_width;
         let clipped_by_element = self.element.raster_image_data().is_some()
             && !replaced_overflow_is_visible(self.element, &self.style)
-            && self.element.vtt_overlay.is_none()
+            && self.element.vtt_overlay().is_none()
             && p.x0 == 0.0
             && p.y0 == 0.0
             && p.x1 == 0.0
@@ -10726,7 +10726,7 @@ impl ElementCx<'_, '_> {
                 },
             );
         }
-        if let Some(overlay) = self.element.vtt_overlay.as_deref() {
+        if let Some(overlay) = self.element.vtt_overlay() {
             self.paint_overlay_document(overlay, scene);
         }
     }

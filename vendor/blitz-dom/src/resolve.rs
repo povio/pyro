@@ -2359,7 +2359,7 @@ impl BaseDocument {
     /// edge, with its padding (8px) for a symbol.
     fn outside_marker_after_right_edge(&self, node_id: NodeId) -> Option<(f64, f64)> {
         let element = self.nodes[node_id].element_data()?;
-        let item = element.list_item_data.as_deref()?;
+        let item = element.list_item_data()?;
         let crate::node::ListItemLayoutPosition::Outside(marker) = &item.position else { return None };
         let style = self.nodes[node_id].primary_styles()?;
         if style.writing_mode.is_bidi_ltr() || style.writing_mode.is_vertical() {

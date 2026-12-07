@@ -479,7 +479,7 @@ impl BaseDocument {
     /// parent chain instead, adding the in-flow parent's offset. A box that `container` claims and
     /// that sits in its layout subtree is laid out relative to `container` (css-position-3 §3).
     fn unhoisted_containing_block(&self, current: &Node, container: &Node) -> Option<crate::NodeId> {
-        if current.oof_containing_block.get().is_some() { return None; }
+        if current.oof_containing_block().is_some() { return None; }
         // The root's own pass is the initial containing block's: it claims every absolute and fixed box left
         // over, whatever the root element's own `position` (taffy `perform_oof_layout`, `ContainingBlockClaims::ALL`).
         // Without this, an anchor of the root pass that sits below an in-flow `body` was measured through

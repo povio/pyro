@@ -926,7 +926,7 @@ fn place_inside_marker(doc: &mut BaseDocument, item: NodeId, out: &mut LayoutChi
     }
     let Some(marker) = node
         .element_data()
-        .and_then(|element| element.list_item_data.as_deref())
+        .and_then(|element| element.list_item_data())
         .filter(|data| matches!(data.position, ListItemLayoutPosition::Inside))
         .cloned()
     else {
@@ -947,7 +947,7 @@ fn place_inside_marker(doc: &mut BaseDocument, item: NodeId, out: &mut LayoutChi
         }
     };
     if let Some(element) = doc.nodes[block].element_data_mut() {
-        element.list_item_data = Some(Box::new(marker));
+        element.set_list_item_data(Some(Box::new(marker)));
     }
 }
 
@@ -1386,7 +1386,7 @@ fn collect_layout_children_with_wrap(
     // of the item's strut (`inline::build`).
     let inside_marker = doc.nodes[container_node_id]
         .element_data()
-        .and_then(|element| element.list_item_data.as_deref())
+        .and_then(|element| element.list_item_data())
         .is_some_and(|item| match item.position {
             crate::node::ListItemLayoutPosition::Inside => {
                 matches!(

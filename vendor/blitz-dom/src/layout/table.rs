@@ -3704,7 +3704,7 @@ fn drop_part_box(doc: &mut BaseDocument, node_id: NodeId) {
     // pyro: nor a container: what it was a layout child of (an anonymous cell it was a block in,
     // freed since) is no containing block of it.
     doc.nodes[node_id].layout_parent.set(None);
-    doc.nodes[node_id].oof_containing_block.set(None);
+    doc.nodes[node_id].set_oof_containing_block(None);
     leave_layout_children(doc, node_id);
     *doc.nodes[node_id].layout_children.borrow_mut() = None;
     *doc.nodes[node_id].paint_children.borrow_mut() = None;
