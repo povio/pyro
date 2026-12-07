@@ -1292,10 +1292,14 @@
     if (!native.fakeDevices()) return [];
     const list = devices_();
     const allowOutput = native.policy('speaker-selection');
+    const allowCamera = native.policy('camera');
+    const allowMic = native.policy('microphone');
     const out = [];
     const seenKind = {};
     for (const d of list) {
       if (d.kind === 'audiooutput' && !allowOutput) continue;
+      if (d.kind === 'videoinput' && !allowCamera) continue;
+      if (d.kind === 'audioinput' && !allowMic) continue;
       const id = deviceId(d);
       const isExposed = d.kind === 'audiooutput'
         ? (exposed.audiooutput || exposedOutputs.has(id))

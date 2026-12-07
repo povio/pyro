@@ -949,13 +949,40 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
     for t in animations.iter().filter(|t| t.is_live()) {
         let Some((own_timing, style)) = css_animation_timing(t) else { continue };
         // Driven by a scroll or view progress timeline: the layout engine places it at the scroll
-        // position (`TimelineDriven`); its time does not matter.
+        // position (`TimelineDriven`); its time does not matter. `animation-timeline: none` holds
+        // the animation at current time 0 without a timeline.
         if t.driven && !overrides.contains_key(&t.id()) {
+            let index = t.timing().map_or(0, |timing| timing.index);
+            let pseudo = Pseudo::of(t.pseudo());
+            let level = match pseudo {
+                Pseudo::PickerSelect => Level::PickerAnimation,
+                p => match p.generated_index() {
+                    Some(i) => Level::PseudoAnimation(i),
+                    None => Level::Animation,
+                },
+            };
+            if t.timeline_none {
+                if let Some(p) = progress(&own_timing, 0.0, 1.0) {
+                    let effect = Effect {
+                        keyframes: Keyframes::Css {
+                            name: Arc::from(t.name()),
+                            easing: style.easing.as_deref().map(Arc::from),
+                            composite: Composite::parse(&style.composition).unwrap_or_default(),
+                        },
+                        progress: p.progress,
+                        before: p.before,
+                        easing: None,
+                        composite: Composite::Replace,
+                        iteration_accumulate: 0,
+                        timeline: None,
+                    };
+                    visit(t.el(), level, effect);
+                }
+                continue;
+            }
             if !t.snapshotted.get() {
                 continue;
             }
-            let pseudo = Pseudo::of(t.pseudo());
-            let index = t.timing().map_or(0, |timing| timing.index);
             let effect = Effect {
                 keyframes: Keyframes::Css {
                     name: Arc::from(t.name()),
@@ -993,13 +1020,6 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
                         _ => 0,
                     },
                 }),
-            };
-            let level = match pseudo {
-                Pseudo::PickerSelect => Level::PickerAnimation,
-                p => match p.generated_index() {
-                    Some(i) => Level::PseudoAnimation(i),
-                    None => Level::Animation,
-                },
             };
             visit(t.el(), level, effect);
             continue;
