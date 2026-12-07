@@ -2947,6 +2947,7 @@ pub(crate) struct DocumentLoad {
     /// A deferred module is evaluating; wait for its promise.
     awaiting_module: bool,
     parsing_done: bool,
+    dcl_queued: bool,
     dcl_fired: bool,
     load_fired: bool,
     async_pending: usize,
@@ -5305,6 +5306,7 @@ impl Browser {
             deferred: VecDeque::new(),
             awaiting_module: false,
             parsing_done: false,
+            dcl_queued: false,
             dcl_fired: false,
             load_fired: false,
             async_pending: 0,
@@ -6620,7 +6622,14 @@ impl Browser {
         if self.doc(page).is_some_and(|d| d.stylesheets.style_events_queued()) {
             return;
         }
-        self.fire_dom_content_loaded(page);
+        if self.doc(page).is_some_and(|d| d.load.as_ref().is_some_and(|l| !l.dcl_queued && !l.dcl_fired)) {
+            if let Some(mut load) = self.load_mut(page) {
+                load.dcl_queued = true;
+            }
+            self.sched.post(pyro_runtime::TaskSource::DomManipulation, move |b| {
+                b.fire_dom_content_loaded(page);
+            });
+        }
     }
 
     /// HTML "download the hyperlink": blob:/data: bytes arrive with the
@@ -6716,6 +6725,7 @@ impl Browser {
         state.main_frame.dom_content_loaded = false;
         state.main_frame.loaded = false;
         if let Some(load) = &mut state.load {
+            load.dcl_queued = false;
             load.dcl_fired = false;
             load.load_fired = false;
             // HTML "abort" the document: the old document's deferred scripts

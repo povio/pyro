@@ -3554,16 +3554,34 @@ fn style_value<'s>(s: &Scope<'s>, style: &Style) -> Value<'s> {
     }
 }
 
+fn color_object_rgba(v: Value<'_>) -> JsResult<Option<[f32; 4]>> {
+    let Some(obj) = v.as_object() else { return Ok(None) };
+    let r = obj.get("r")?;
+    let g = obj.get("g")?;
+    let b = obj.get("b")?;
+    if r.is_undefined() || g.is_undefined() || b.is_undefined() {
+        return Ok(None);
+    }
+    let a = obj.get("a")?;
+    let rn = r.to_number()?;
+    let gn = g.to_number()?;
+    let bn = b.to_number()?;
+    let an = if a.is_undefined() { 1.0 } else { a.to_number()? };
+    if !(rn.is_finite() && gn.is_finite() && bn.is_finite() && an.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some([
+        (rn as f32).clamp(0.0, 1.0),
+        (gn as f32).clamp(0.0, 1.0),
+        (bn as f32).clamp(0.0, 1.0),
+        (an as f32).clamp(0.0, 1.0),
+    ]))
+}
+
 fn set_style(s: &Scope<'_>, c: &ContextData, v: Value<'_>, fill: bool) -> JsResult<()> {
     let color = |text: String| context_color(c, &text).map(|c| Style::Color(c.css, Color::new(c.rgba)));
     let style = if v.is_object() {
-        if !module_helper(s, c, "isFillStyle", &[v])?.to_bool() {
-            // Any other object is converted to a string, as for a color.
-            match color(dom_string(v)?) {
-                Some(style) => style,
-                None => return Ok(()),
-            }
-        } else {
+        if module_helper(s, c, "isFillStyle", &[v])?.to_bool() {
             let style = Style::Object(Persistent::new(s, v), Rc::default());
             // HTML: setting a style to a pattern that is not origin-clean
             // makes the canvas origin-unclean at once (not when it paints).
@@ -3571,6 +3589,20 @@ fn set_style(s: &Scope<'_>, c: &ContextData, v: Value<'_>, fill: bool) -> JsResu
                 c.clean.set(false);
             }
             style
+        } else if let Some(rgba) = color_object_rgba(v)? {
+            let [r, g, b, a] = rgba;
+            let css = if a == 1.0 {
+                format!("color(srgb {r} {g} {b})")
+            } else {
+                format!("color(srgb {r} {g} {b} / {a})")
+            };
+            Style::Color(css, Color::new(rgba))
+        } else {
+            // Any other object is converted to a string, as for a color.
+            match color(dom_string(v)?) {
+                Some(style) => style,
+                None => return Ok(()),
+            }
         }
     } else {
         match color(dom_string(v)?) {
