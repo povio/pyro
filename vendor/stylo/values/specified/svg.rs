@@ -644,8 +644,10 @@ pub enum StrokeLinecap {
 #[repr(u8)]
 pub enum StrokeLinejoin {
     Miter,
+    MiterClip,
     Round,
     Bevel,
+    Arcs,
 }
 
 /// https://drafts.fxtf.org/css-masking-1/#propdef-mask-type

@@ -6136,7 +6136,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1181 +657,11666 @@
+@@ -288,1181 +657,11665 @@
          }
      }
  
@@ -10741,9 +10741,8 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +
 +fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
 +    match image_rendering {
-+        ImageRendering::Auto => peniko::ImageQuality::Medium,
-+        ImageRendering::CrispEdges => peniko::ImageQuality::Low,
-+        ImageRendering::Pixelated => peniko::ImageQuality::Low,
++        ImageRendering::Auto | ImageRendering::Optimizequality => peniko::ImageQuality::Medium,
++        ImageRendering::CrispEdges | ImageRendering::Pixelated | ImageRendering::Optimizespeed => peniko::ImageQuality::Low,
 +    }
 +}
 +

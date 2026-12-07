@@ -3074,10 +3074,27 @@ impl Layout {
             }
         }
         for filter in effects.filter.0.iter() {
-            if let GenericFilter::DropShadow(shadow) = filter {
-                if shadow.color.resolve_to_absolute(&text.color).alpha > 0.0 {
-                    rects.push(moved(shadow.horizontal.px(), shadow.vertical.px(), shadow.blur.px()));
+            match filter {
+                GenericFilter::DropShadow(shadow) => {
+                    if shadow.color.resolve_to_absolute(&text.color).alpha > 0.0 {
+                        rects.push(moved(shadow.horizontal.px(), shadow.vertical.px(), shadow.blur.px()));
+                    }
                 }
+                GenericFilter::Blur(blur) => {
+                    let radius = f64::from(blur.0.px());
+                    if radius > 0.0 {
+                        // A Gaussian blur's kernel extends ~3x the radius; using 3*radius ensures
+                        // IntersectionObserver v2 sees occlusion across the blur's visible halo.
+                        let grow = (radius * 3.0) as f32;
+                        rects.push(moved(0.0, 0.0, grow));
+                    }
+                }
+                GenericFilter::Url(style::values::computed::url::ComputedUrl::Valid(url, _)) => {
+                    if let Some(r) = self.svg_filter_region_rect(dom, url.as_str(), border) {
+                        rects.push(r);
+                    }
+                }
+                _ => {}
             }
         }
         let own_text = || {
@@ -3094,6 +3111,53 @@ impl Layout {
             }
         }
         rects
+    }
+
+    /// The paint region of an SVG `<filter>` referenced by `url` for an element with border box
+    /// `border`, used by IntersectionObserver v2 to detect occlusion from reference filters.
+    fn svg_filter_region_rect(&self, dom: &Dom, url: &str, border: Rect) -> Option<Rect> {
+        let (_, id) = url.split_once('#')?;
+        let filter_el = dom.get_element_by_id(self.document(), id).ok().flatten()?;
+        let elem = dom.element(filter_el).ok()?;
+        if elem.name.ns != markup5ever::ns!(svg) || &*elem.name.local != "filter" {
+            return None;
+        }
+        let units = dom.get_attribute(filter_el, "filterUnits").ok().flatten();
+        let user_space = units.as_deref() == Some("userSpaceOnUse");
+        let parse_coord = |attr: &str, default_pct: f64, ref_len: f64| -> f64 {
+            let val = dom.get_attribute(filter_el, attr).ok().flatten();
+            match val.as_deref().map(str::trim) {
+                Some(s) if !s.is_empty() => {
+                    if let Some(pct) = s.strip_suffix('%').and_then(|p| p.trim().parse::<f64>().ok()) {
+                        let frac = pct / 100.0;
+                        if user_space { frac * ref_len } else { frac }
+                    } else if let Ok(n) = s.strip_suffix("px").unwrap_or(s).trim().parse::<f64>() {
+                        n
+                    } else {
+                        default_pct
+                    }
+                }
+                _ => if user_space { default_pct * ref_len } else { default_pct },
+            }
+        };
+        if user_space {
+            let x = parse_coord("x", -0.1, border.width);
+            let y = parse_coord("y", -0.1, border.height);
+            let w = parse_coord("width", 1.2, border.width);
+            let h = parse_coord("height", 1.2, border.height);
+            Some(Rect { x, y, width: w.max(0.0), height: h.max(0.0) })
+        } else {
+            let fx = parse_coord("x", -0.1, 1.0);
+            let fy = parse_coord("y", -0.1, 1.0);
+            let fw = parse_coord("width", 1.2, 1.0);
+            let fh = parse_coord("height", 1.2, 1.0);
+            Some(Rect {
+                x: border.x + fx * border.width,
+                y: border.y + fy * border.height,
+                width: (fw * border.width).max(0.0),
+                height: (fh * border.height).max(0.0),
+            })
+        }
     }
 
     /// Whether `el` has a `clip-path` other than `none` (the property, or an SVG `clip-path`

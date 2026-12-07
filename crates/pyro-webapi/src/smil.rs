@@ -865,12 +865,15 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
     } else {
         (|| -> Option<Css> {
             let normalize_css_val = |v: String| -> String {
-                if property == "d"
-                    && !v.eq_ignore_ascii_case("none")
-                    && !v.eq_ignore_ascii_case("inherit")
-                    && !v.starts_with("path(")
-                {
-                    format!("path(\"{}\")", v.replace('\\', "\\\\").replace('"', "\\\""))
+                if property == "d" {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        "none".to_owned()
+                    } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.starts_with("path(") {
+                        trimmed.to_owned()
+                    } else {
+                        format!("path(\"{}\")", trimmed.replace('\\', "\\\\").replace('"', "\\\""))
+                    }
                 } else if is_smil_length_property(property)
                     && number_unit(&v).is_some_and(|(_, u)| u.is_empty())
                 {
@@ -912,6 +915,8 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                                     Some("0px".to_owned())
                                 } else if matches!(property, "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity") {
                                     Some("1".to_owned())
+                                } else if property == "d" {
+                                    Some("none".to_owned())
                                 } else {
                                     None
                                 }
@@ -936,6 +941,34 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                         parse_rgba(by)?;
                         additive = true;
                         vec!["rgba(0, 0, 0, 0)".to_owned(), by.trim().to_owned()]
+                    }
+                    // `by` alone on `d`: add to the underlying path from an all-zero path with matching commands.
+                    (None, None, Some(by)) if property == "d" => {
+                        let base_attr = dom.get_attribute(target, "d").ok().flatten()?;
+                        let base_trimmed = base_attr.trim();
+                        if base_trimmed.is_empty() || base_trimmed.eq_ignore_ascii_case("none") {
+                            return None;
+                        }
+                        let base_segs = pyro_dom::svg_geometry::parse_path_data(base_trimmed);
+                        let segs = pyro_dom::svg_geometry::parse_path_data(by);
+                        if segs.is_empty()
+                            || base_segs.len() != segs.len()
+                            || base_segs.iter().zip(&segs).any(|(a, b)| a.cmd != b.cmd)
+                        {
+                            return None;
+                        }
+                        let mut zero = String::new();
+                        for seg in &segs {
+                            if !zero.is_empty() {
+                                zero.push(' ');
+                            }
+                            zero.push(seg.cmd);
+                            for _ in 0..seg.values.len() {
+                                zero.push_str(" 0");
+                            }
+                        }
+                        additive = true;
+                        vec![format!("path(\"{zero}\")"), normalize_css_val(by.trim().to_owned())]
                     }
                     // `by` alone adds to the underlying value, from zero.
                     (None, None, Some(by)) => {
@@ -1603,11 +1636,11 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
         let paused = seek_of(page, svg).paused_ms.is_some();
         let ivs = &intervals[a.timed];
         // The simple time's fraction.
-        let progress = match time {
+        let (progress, iteration) = match time {
             None => match ivs.last() {
-                Some(last) if last.end.is_finite() && a.freeze => a.end_state(last.end - last.begin).0,
+                Some(last) if last.end.is_finite() && a.freeze => a.end_state(last.end - last.begin),
                 // (A `set` without `dur` holds its value.)
-                Some(_) if a.kind == Kind::Set && !a.dur_ms.is_finite() => 0.0,
+                Some(_) if a.kind == Kind::Set && !a.dur_ms.is_finite() => (0.0, 0.0),
                 _ => continue,
             },
             Some(time) => {
@@ -1620,11 +1653,18 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
                     moving |= !paused;
                 }
                 match a.simple_state(time, ivs) {
-                    Some((progress, _, _)) => progress,
+                    Some((progress, iteration, _)) => (progress, iteration),
                     None => continue,
                 }
             }
         };
+        let to_only = a.values.is_none() && a.from.is_none() && a.by.is_none();
+        if a.property == "d"
+            && (css.additive || (a.additive_sum && a.kind != Kind::Set))
+            && css.values.iter().all(|v| v == "none")
+        {
+            continue;
+        }
         let declaration = |v: &str| format!("{}: {}", a.property, v);
         let effect = |frames: Vec<TextKeyframe>, progress: f64| Effect {
             keyframes: Keyframes::Text(Arc::new(TextKeyframes { frames })),
@@ -1634,7 +1674,11 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
             // `additive="sum"`: the values add to the value below (Web Animations' `add`).
             // (A color is summed here, by channel, over its attribute: see `colors`.)
             composite: if css.colors.is_none() && (css.additive || (a.additive_sum && a.kind != Kind::Set)) { Composite::Add } else { Composite::Replace },
-            iteration_accumulate: 0,
+            iteration_accumulate: if css.colors.is_none() && a.accumulate_sum && a.kind != Kind::Set && !to_only {
+                iteration as u64
+            } else {
+                0
+            },
             timeline: None,
         };
         let constant = |v: &str| {

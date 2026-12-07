@@ -1778,6 +1778,7 @@ fn sample_property(
         offset: f64,
         easing: Option<&'a TimingFunction>,
         value: AnimationValue,
+        composite: Option<Composite>,
     }
     let compose = |value: &AnimationValue, composite: Composite| -> AnimationValue {
         let procedure = match composite {
@@ -1806,7 +1807,8 @@ fn sample_property(
             Some(Frame {
                 offset,
                 easing: f.easing.as_ref(),
-                value: compose(value, f.composite.unwrap_or(effect_composite)),
+                value: value.clone(),
+                composite: Some(f.composite.unwrap_or(effect_composite)),
             })
         })
         .collect();
@@ -1828,6 +1830,7 @@ fn sample_property(
                 offset: 0.0,
                 easing: resolved.implicit_easing.as_ref(),
                 value,
+                composite: None,
             },
         );
     }
@@ -1840,6 +1843,7 @@ fn sample_property(
                 offset: 1.0,
                 easing: resolved.implicit_easing.as_ref(),
                 value,
+                composite: None,
             },
         );
     }
@@ -1860,6 +1864,11 @@ fn sample_property(
                     f.value = value;
                 }
             }
+        }
+    }
+    for f in frames.iter_mut() {
+        if let Some(c) = f.composite {
+            f.value = compose(&f.value, c);
         }
     }
     let at = |offset: f64| frames.iter().filter(|f| f.offset == offset).count();

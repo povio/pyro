@@ -1522,9 +1522,7 @@ pub enum ImageRendering {
     //     as crisp-edges and smooth respectively, and authors must not use
     //     them.
     //
-    #[cfg(feature = "gecko")]
     Optimizespeed,
-    #[cfg(feature = "gecko")]
     Optimizequality,
 }
 

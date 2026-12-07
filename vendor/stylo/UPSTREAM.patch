@@ -28221,7 +28221,7 @@ diff -ruN a/values/specified/grid.rs b/values/specified/grid.rs
                                      repeat_type = RepeatType::Normal // <track-size> for sure
 diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 --- a/values/specified/image.rs	2026-11-11 19:55:57
-+++ b/values/specified/image.rs	2026-12-07 04:03:51
++++ b/values/specified/image.rs	2026-12-07 22:53:58
 @@ -20,8 +20,9 @@
  };
  use crate::values::generics::image::{GradientFlags, PaintWorklet};
@@ -28536,7 +28536,13 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
                  }
              }
          }
-@@ -1347,6 +1528,35 @@
+@@ -1341,12 +1522,39 @@
+     //     as crisp-edges and smooth respectively, and authors must not use
+     //     them.
+     //
+-    #[cfg(feature = "gecko")]
+     Optimizespeed,
+-    #[cfg(feature = "gecko")]
      Optimizequality,
  }
  
@@ -30042,7 +30048,7 @@ diff -ruN a/values/specified/random.rs b/values/specified/random.rs
  }
 diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 --- a/values/specified/svg.rs	2026-11-11 19:55:57
-+++ b/values/specified/svg.rs	2026-12-06 23:15:20
++++ b/values/specified/svg.rs	2026-12-07 22:53:58
 @@ -13,7 +13,8 @@
  use crate::values::specified::SVGPathData;
  use crate::values::specified::color::Color;
@@ -30136,7 +30142,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +    /// `context-value`
 +    ContextValue,
 +}
-+
+ 
 +impl ToComputedValue for SVGWidth {
 +    type ComputedValue = computed::SVGWidth;
 +
@@ -30160,7 +30166,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +        }
 +    }
 +}
- 
++
  /// [ <length> | <percentage> | <number> ]# | context-value
 -pub type SVGStrokeDashArray = generic::GenericSVGStrokeDashArray<NonNegativeLengthPercentage>;
 +pub type SVGStrokeDashArray =
@@ -30216,17 +30222,28 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
              })
          }) {
              return Ok(generic::SVGStrokeDashArray::Values(values.into()));
-@@ -80,6 +185,10 @@
- 
+@@ -81,6 +186,10 @@
  /// <opacity-value> | context-fill-opacity | context-stroke-opacity
  pub type SVGOpacity = generic::SVGOpacity<Opacity>;
-+
+ 
 +/// `none | <length [0,∞]> | <number [0,∞]>`
 +pub type SVGPathLength =
 +    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLengthOrNumber>;
- 
++
  /// The specified value for a single CSS paint-order property.
  #[repr(u8)]
+ #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, ToCss)]
+@@ -535,8 +644,10 @@
+ #[repr(u8)]
+ pub enum StrokeLinejoin {
+     Miter,
++    MiterClip,
+     Round,
+     Bevel,
++    Arcs,
+ }
+ 
+ /// https://drafts.fxtf.org/css-masking-1/#propdef-mask-type
 diff -ruN a/values/specified/svg_path.rs b/values/specified/svg_path.rs
 --- a/values/specified/svg_path.rs	2026-11-11 19:55:57
 +++ b/values/specified/svg_path.rs	2026-12-05 21:15:55
