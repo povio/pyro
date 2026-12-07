@@ -64,6 +64,7 @@ pub(super) fn resolve_baseline_shims(
             }
         }
         item.baseline_distance = None;
+        item.cyclic_baseline_excluded.set(axis, false);
         if !item.participates_in_baseline_alignment_in(axis) {
             continue;
         }
@@ -145,7 +146,18 @@ pub(super) fn resolve_baseline_shims(
                 item.overflow.y,
             ),
         };
+        let is_end = item.baseline_group_is_end(axis);
         let raw = flow.and_then(|_| child_first_baseline(raw, size, overflow));
+        // pyro: a percentage-sized item crossing an intrinsic/flexible track only has a cyclic
+        // dependency with baseline alignment when its baseline position depends on its own size
+        // (synthesized or measured from the block-end edge) or when participating via content
+        // baseline (`align-content: baseline`). Real self-baseline first-line items stay aligned.
+        if item.has_cyclic_size_dependency(axis)
+            && (item.participates_via_content_baseline(axis) || raw.is_none() || is_end || flow == Some(true))
+        {
+            item.cyclic_baseline_excluded.set(axis, true);
+            continue;
+        }
         // The baseline's distance from the item's border-box start edge in the grid's axis
         let from_start = match (flow, raw) {
             (Some(reversed), Some(baseline)) => {
@@ -166,7 +178,6 @@ pub(super) fn resolve_baseline_shims(
             AbstractAxis::Inline if direction.is_rtl() => (margin.right, margin.left),
             AbstractAxis::Inline => (margin.left, margin.right),
         };
-        let is_end = item.baseline_group_is_end(axis);
         let placement = item.placement_indexes(axis);
         let (line, distance) =
             if is_end { (placement.end, margin_end + size - from_start) } else { (placement.start, margin_start + from_start) };

@@ -117,7 +117,28 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
     // 1. Compute "available grid space"
     // https://www.w3.org/TR/css-grid-1/#available-grid-space
     let aspect_ratio = style.aspect_ratio();
-    let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis)) + inputs.extra_padding;
+    // pyro: resolve plain calc() padding against 0% when parent width is indefinite so fixed
+    // terms (e.g. calc(10% + 20px)) are not dropped to 0 during intrinsic/auto-repeat sizing.
+    let padding = {
+        let raw_padding = style.padding();
+        if parent_size.width.is_none() {
+            let resolve_lp = |lp: crate::LengthPercentage| {
+                #[cfg(feature = "calc")]
+                if lp.into_raw().is_plain_calc() {
+                    return tree.calc(lp.into_raw().calc_value(), 0.0).max(0.0);
+                }
+                lp.resolve_or_zero(None, |val, basis| tree.calc(val, basis))
+            };
+            Rect {
+                left: resolve_lp(raw_padding.left),
+                right: resolve_lp(raw_padding.right),
+                top: resolve_lp(raw_padding.top),
+                bottom: resolve_lp(raw_padding.bottom),
+            }
+        } else {
+            raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis))
+        }
+    } + inputs.extra_padding;
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border = padding + border;
     let padding_border_size = padding_border.sum_axes();
@@ -740,7 +761,12 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // If only the container's width has been requested then we can skip sizing the rows entirely (which avoids
     // measuring the height of every item), as column sizing is not re-run when only computing the container's size.
     // Note: the short-circuit above has already handled the case where the container's width is known.
-    if run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal {
+    let rerun_orthogonal_columns = run_mode == RunMode::ComputeSize
+        && inputs.axis == RequestedAxis::Horizontal
+        && inner_node_size.height.is_some()
+        && own_subgrid.is_none()
+        && tree.has_orthogonal_grid_item(node);
+    if run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal && !rerun_orthogonal_columns {
         let width = (initial_column_sum + content_box_inset.horizontal_axis_sum())
             .maybe_clamp(min_size.width, max_size.width)
             .max(padding_border_size.width);
@@ -760,7 +786,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // pyro: a table's cells aligned on their row's baseline (`table_baseline`).
     let table_baselines = table_rows && table_baseline::mark_table_baseline_cells(tree, node, &mut items);
     if table_baselines {
-        table_baseline::resolve_table_cell_baselines(tree, node, &mut items, &rows, &columns, inner_node_size);
+        table_baseline::resolve_table_cell_baselines(tree, node, &mut items, &rows, &columns, inner_node_size, false);
     }
 
     // pyro: the widths of the items of subgrids in their rows only, in their own columns.
@@ -856,7 +882,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     };
 
     // If only the container's size has been requested
-    if run_mode == RunMode::ComputeSize {
+    if run_mode == RunMode::ComputeSize && !rerun_orthogonal_columns {
         return LayoutOutput::from_outer_size(container_border_box);
     }
 
@@ -1064,7 +1090,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         }
         // pyro: the cells' baselines at the columns' new widths (`table_baseline`).
         if table_baselines && rerun_column_sizing {
-            table_baseline::resolve_table_cell_baselines(tree, node, &mut items, &rows, &columns, inner_node_size);
+            table_baseline::resolve_table_cell_baselines(tree, node, &mut items, &rows, &columns, inner_node_size, false);
         }
         // Re-run track sizing algorithm for Block axis
         track_sizing_algorithm(
@@ -1144,7 +1170,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     }
 
     // If only the container's size has been requested
-    if run_mode == RunMode::ComputeSize {
+    if run_mode == RunMode::ComputeSize && !rerun_orthogonal_columns {
         return LayoutOutput::from_outer_size(container_border_box);
     }
 
@@ -1250,6 +1276,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 subgrid::record_subgrid_baselines(tree, &items, axis, synthesis.get(axis));
             }
         }
+    }
+
+    // pyro: baseline-aligned table cells with percentage-height children resolve their baselines
+    // against the table's/row's final definite height (`baseline-td.html`). Runs after
+    // `resolve_baseline_shims` so `content_baseline_padding` is not cleared.
+    if table_baselines && inner_node_size.height.is_some() {
+        table_baseline::resolve_table_cell_baselines(tree, node, &mut items, &rows, &columns, inner_node_size, true);
     }
 
     // pyro: the subgrids' tracks as the aligned tracks place them; the subgrids' items are theirs to lay out.

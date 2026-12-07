@@ -612,7 +612,18 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     }
     let (mut items, non_flex_item_count) = partitioned_items.into_vec();
     if needs_sort {
-        items[..non_flex_item_count].sort_by_key(|item| item.span(axis));
+        if table_rows && axis == AbstractAxis::Block {
+            items[..non_flex_item_count].sort_by_key(|item| {
+                let span = item.span(axis);
+                if span <= 1 {
+                    (0u16, 0usize, 0u16)
+                } else {
+                    (1u16, item.track_range_excluding_lines(axis).end, span)
+                }
+            });
+        } else {
+            items[..non_flex_item_count].sort_by_key(|item| item.span(axis));
+        }
     }
     let items = items.as_mut_slice();
 

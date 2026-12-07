@@ -1880,7 +1880,7 @@ impl LayoutPassState<'_> {
                         }
                     }
                 }
-                let (min_content_width, max_content_width) = if replaced_min_widths.is_empty() {
+                let (mut min_content_width, max_content_width) = if replaced_min_widths.is_empty() {
                     let content_sizes = inline_layout.content_widths(intrinsic_indent);
                     (content_sizes.min, content_sizes.max)
                 } else {
@@ -1902,6 +1902,57 @@ impl LayoutPassState<'_> {
                     }
                     (min_w, max_w)
                 };
+                // Quirks Mode §3.3 (The table cell width calculation quirk): in quirks mode,
+                // adjacent `<img>` boxes inside an auto-width table cell do not break between
+                // each other when calculating min-content width.
+                if self.nodes.quirks_mode
+                    && matches!(available_space.width, AvailableSpace::MinContent | AvailableSpace::Definite(_))
+                    && self.nodes[node_id].primary_styles().is_some_and(|s| {
+                        matches!(
+                            s.get_box().display.inside(),
+                            style::values::specified::box_::DisplayInside::TableCell
+                        ) && matches!(s.get_position().width, style::values::computed::Size::Auto)
+                    })
+                {
+                    let mut run_width = 0.0f32;
+                    let mut max_run_width = 0.0f32;
+                    let mut prev_end: Option<usize> = None;
+                    let mut r_cursor = 0usize;
+                    for (idx, ibox) in inline_layout.layout.inline_boxes().enumerate() {
+                        while r_cursor < replaced_min_widths.len() && replaced_min_widths[r_cursor].0 < idx {
+                            r_cursor += 1;
+                        }
+                        if ibox.kind != parley::InlineBoxKind::InFlow {
+                            continue;
+                        }
+                        let box_w = if r_cursor < replaced_min_widths.len()
+                            && replaced_min_widths[r_cursor].0 == idx
+                        {
+                            replaced_min_widths[r_cursor].2
+                        } else {
+                            ibox.width
+                        };
+                        let child_node = &self.nodes[NodeId::from_u64(ibox.id)];
+                        let is_img = child_node
+                            .element_data()
+                            .is_some_and(|el| el.name.local == markup5ever::local_name!("img"));
+                        if is_img {
+                            let adjacent = prev_end.is_some_and(|end| {
+                                inline_layout
+                                    .text
+                                    .get(end..ibox.index)
+                                    .is_some_and(|between| between.is_empty())
+                            });
+                            run_width = if adjacent { run_width + box_w } else { box_w };
+                            max_run_width = max_run_width.max(run_width);
+                            prev_end = Some(ibox.index);
+                        } else {
+                            run_width = 0.0;
+                            prev_end = None;
+                        }
+                    }
+                    min_content_width = min_content_width.max(max_run_width);
+                }
 
                 #[cfg(feature = "floats")]
                 let float_width = match available_space.width {

@@ -3294,6 +3294,7 @@ impl LayoutPassState<'_> {
             definite_height,
             restricted,
             grid_width: None,
+            ignore_cell_min_width: false,
         };
         table_wrapper.style = table_wrapper.auto_column_widths(&inputs);
         // pyro: a table's content size (a flex item's flex base size) is the width its columns give
@@ -3302,9 +3303,33 @@ impl LayoutPassState<'_> {
         // `min-height` aside (Blink; WPT css-flexbox `table-as-item-min-height-1`)
         let mut inputs = inputs;
         if inputs.sizing_mode == taffy::SizingMode::ContentSize {
-            let mut style = table_wrapper.style.take().unwrap_or_else(|| table_wrapper.ctx.style.clone());
+            let styled = table_wrapper.style.take();
+            let vertical_oof_min_floor = styled.is_none()
+                && !table_wrapper.ctx.is_fixed
+                && inputs.known_dimensions.width.is_none()
+                && table_wrapper.doc.layout_wm.is_vertical()
+                && table_wrapper.doc.nodes[dom_node_id(node_id)].is_out_of_flow()
+                && !table_wrapper.ctx.style.size.width.is_auto();
+            let mut style = styled.unwrap_or_else(|| table_wrapper.ctx.style.clone());
             style.size.height = taffy::Dimension::auto();
             style.min_size.height = taffy::LengthPercentageAuto::auto();
+            if vertical_oof_min_floor {
+                style.size.width = taffy::Dimension::auto();
+                style.min_size.width = taffy::LengthPercentageAuto::auto();
+                style.grid_template_columns = style
+                    .grid_template_columns
+                    .iter()
+                    .map(|_| taffy::style_helpers::min_content())
+                    .collect();
+                inputs.available_space.width = taffy::AvailableSpace::MinContent;
+                table_wrapper.ignore_cell_min_width = true;
+            } else if !table_wrapper.ctx.is_fixed
+                && inputs.known_dimensions.width.is_none()
+                && inputs.available_space.width == taffy::AvailableSpace::MinContent
+            {
+                style.size.width = taffy::Dimension::auto();
+                style.min_size.width = taffy::LengthPercentageAuto::auto();
+            }
             table_wrapper.style = Some(style);
             inputs.sizing_mode = taffy::SizingMode::InherentSize;
         }
@@ -5415,6 +5440,28 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
 
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
         self.child_layout_style(self.node_from_id(child_node_id))
+    }
+
+    fn has_orthogonal_grid_item(&self, node_id: NodeId) -> bool {
+        #[cfg(feature = "writing-mode")]
+        {
+            let parent_vertical = self.layout_wm.is_vertical();
+            self.node_from_id(node_id)
+                .layout_children
+                .borrow()
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|&child_id| {
+                    let child = &self.nodes[child_id];
+                    !child.is_out_of_flow() && self.layout_wm_of(child_id).is_vertical() != parent_vertical
+                })
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            let _ = node_id;
+            false
+        }
     }
 
     fn set_detailed_grid_info(
