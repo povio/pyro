@@ -236,12 +236,13 @@ impl ConnectionAllowlist {
             }
         }
         let mut allow_redirects = false;
-        let mut block_webrtc = false;
+        let mut block_webrtc = true;
         let mut report_to = None;
         for (key, param) in params {
             match (key.as_str(), param) {
                 ("redirects", Param::Token(t)) => allow_redirects = t == "allow",
-                ("webrtc", Param::Token(t)) => block_webrtc = t == "block",
+                ("webrtc", Param::Token(t)) if t == "allow" => block_webrtc = false,
+                ("webrtc", Param::Token(t)) if t == "block" => block_webrtc = true,
                 ("report-to", Param::Token(t) | Param::Str(t)) => report_to = Some(t),
                 _ => {}
             }
@@ -486,5 +487,8 @@ mod tests {
         let report_only = ConnectionPolicy::from_headers(None, Some("(response-origin)"), &url).unwrap();
         let outcome = report_only.check(&Url::parse("http://b.test/").unwrap(), &Url::parse("http://b.test/").unwrap(), false);
         assert!(!outcome.blocked && outcome.violations.len() == 1);
+        assert!(policy("(response-origin)").check_webrtc().0);
+        assert!(policy("(response-origin); webrtc=block").check_webrtc().0);
+        assert!(!policy("(response-origin); webrtc=allow").check_webrtc().0);
     }
 }

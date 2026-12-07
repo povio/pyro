@@ -22,6 +22,10 @@
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const parseColor = natives.parseColor;
   const parseStopColor = natives.parseStopColor;
+  const EventTargetC = globalThis.EventTarget;
+  const addEventListenerF = EventTargetC.prototype.addEventListener;
+  const ocListen = addEventListenerF;
+  const ocUnlisten = EventTargetC.prototype.removeEventListener;
   const apply = Reflect.apply;
 
   function illegal() { return new TypeErrorC('Illegal constructor'); }
@@ -569,14 +573,14 @@
     append(o, args);
   }
   class Path2D {
-    constructor(path) {
+    constructor(path = undefined) {
       const o = [];
       paths.set(this, o);
       if (path === undefined) return;
       if (paths.has(path)) append(o, paths.get(path));
       else append(o, [12, String(path)]);
     }
-    addPath(path, transform) {
+    addPath(path, transform = undefined) {
       const own = ops(this);
       const other = paths.get(path);
       if (!other) throw new TypeErrorC("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.");
@@ -654,8 +658,8 @@
   const COLOR_SPACES = ['srgb', 'srgb-linear', 'display-p3', 'display-p3-linear'];
   // CanvasRenderingContext2DSettings converted member by member in
   // dictionary order (alpha, colorSpace, colorType, desynchronized,
-  // willReadFrequently): the color space, followed by " float16" for
-  // colorType "float16" and " opaque" for alpha false. A DOMString conversion of a Symbol throws TypeError.
+  // toneMapping, willReadFrequently): the color space, followed by
+  // " float16", " opaque", " tone-extended". A DOMString conversion of a Symbol throws TypeError.
   function contextSettings(options) {
     // getContext's options is `any`: a value that is not an object (false, 123, 'test', a
     // Symbol) gives the default settings, as Chromium converts it, not a TypeError (WPT
@@ -670,9 +674,17 @@
     const rawType = d.colorType;
     const type = rawType === undefined ? 'unorm8' : `${rawType}`;
     if (type !== 'unorm8' && type !== 'float16') throw new TypeErrorC(`The provided value '${type}' is not a valid enum value of type CanvasColorType.`);
-    void !!d.desynchronized;
-    void !!d.willReadFrequently;
-    return (type === 'float16' ? `${space} float16` : space) + (alpha ? '' : ' opaque');
+    const desync = !!d.desynchronized;
+    const tm = dict(d.toneMapping);
+    const rawMode = tm.mode;
+    const mode = rawMode === undefined ? 'standard' : `${rawMode}`;
+    if (mode !== 'standard' && mode !== 'extended') throw new TypeErrorC(`The provided value '${mode}' is not a valid enum value of type CanvasToneMappingMode.`);
+    const willRead = !!d.willReadFrequently;
+    return (type === 'float16' ? `${space} float16` : space)
+      + (alpha ? '' : ' opaque')
+      + (desync ? ' desync' : '')
+      + (mode === 'extended' ? ' tone-extended' : '')
+      + (willRead ? ' will-read' : '');
   }
   function colorSpace(settings) {
     const o = dict(settings);
@@ -712,7 +724,7 @@
   }
   const MAX_PIXELS = 0x10000000;
   class ImageData {
-    constructor(a, b, c, d) {
+    constructor(a, b, c = undefined, d = undefined) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'ImageData': 2 arguments required, but only ${arguments.length} present.`);
       // Web IDL converts every argument before the constructor's steps run.
       if (a instanceof Uint8ClampedArrayC || isFloat16(a)) {
@@ -758,7 +770,8 @@
   ]);
   const HUE_INTERPOLATION_METHODS = new Set(['shorter', 'longer', 'increasing', 'decreasing']);
   class CanvasGradient {
-    constructor(token, kind, args) {
+    constructor() {
+      const token = arguments[0], kind = arguments[1], args = arguments[2];
       if (token !== secret) throw illegal();
       gradients.set(this, {
         kind, args, stops: [], nonLegacy: false, version: 0,
@@ -811,11 +824,12 @@
   // `image` is the native handle of the pixels captured at creation.
   const patterns = new WeakMap();
   class CanvasPattern {
-    constructor(token, repetition, image) {
+    constructor() {
+      const token = arguments[0], repetition = arguments[1], image = arguments[2];
       if (token !== secret) throw illegal();
       patterns.set(this, { repetition, image, transform: [1, 0, 0, 1, 0, 0], version: 0, stops: null });
     }
-    setTransform(transform) {
+    setTransform(transform = undefined) {
       const p = patterns.get(this);
       if (!p) throw new TypeErrorC('Illegal invocation');
       const m = fixup(transform, true).m;
@@ -835,7 +849,8 @@
     return b;
   }
   class ImageBitmap {
-    constructor(token, image, width, height) {
+    constructor() {
+      const token = arguments[0], image = arguments[1], width = arguments[2], height = arguments[3];
       if (token !== secret) throw illegal();
       bitmaps.set(this, { image, width, height });
     }
@@ -859,7 +874,8 @@
     return r;
   }
   class ImageBitmapRenderingContext {
-    constructor(token, canvas) {
+    constructor() {
+      const token = arguments[0], canvas = arguments[1];
       if (token !== secret) throw illegal();
       renderers.set(this, { canvas, image: null, width: 0, height: 0 });
     }
@@ -920,11 +936,12 @@
         throw domError('InvalidStateError', 'The resize width or height is 0.');
       }
       const flip = o.imageOrientation === 'flipY';
+      const ignoreExif = o.imageOrientation === 'none';
       const smooth = o.resizeQuality !== 'pixelated';
       const colorSpaceConversion = o.colorSpaceConversion !== 'none';
       let made;
       try {
-        made = natives.makeBitmap(image, crop, rw, rh, flip, smooth, colorSpaceConversion);
+        made = natives.makeBitmap(image, crop, rw, rh, flip, smooth, colorSpaceConversion, ignoreExif);
       } catch (e) {
         if (!natives.isBlob(image)) throw e;
         return new PromiseC((resolve, reject) => queueTask(() => reject(e)));
@@ -991,16 +1008,33 @@
     }
     return n;
   }
-  class OffscreenCanvas {
+  class OffscreenCanvas extends EventTargetC {
     constructor(width, height) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
-      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, webgl: null, webglKind: null, webglPlaceholder: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false });
+      const w = offscreenSize(width, 'width');
+      const h = offscreenSize(height, 'height');
+      super();
+      offscreens.set(this, { width: w, height: h, context: null, renderer: null, webgl: null, webglKind: null, webglPlaceholder: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false, handlers: {} });
     }
     get width() { return oc(this).width; }
     set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); if (o.webglPlaceholder) natives.resizeContext(o.webglPlaceholder, o.width, o.height); }
     get height() { return oc(this).height; }
     set height(v) { const o = live(this); o.height = offscreenSize(v, 'height'); if (o.context) natives.resizeContext(o.context, o.width, o.height); if (o.webglPlaceholder) natives.resizeContext(o.webglPlaceholder, o.width, o.height); }
-    getContext(type, options) {
+    get oncontextlost() { return oc(this).handlers.contextlost ?? null; }
+    set oncontextlost(v) {
+      const o = oc(this);
+      const had = o.handlers.contextlost !== undefined;
+      o.handlers.contextlost = typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null;
+      if (!had) apply(addEventListenerF, this, ['contextlost', (e) => { const h = o.handlers.contextlost; if (typeof h === 'function') return apply(h, this, [e]); }]);
+    }
+    get oncontextrestored() { return oc(this).handlers.contextrestored ?? null; }
+    set oncontextrestored(v) {
+      const o = oc(this);
+      const had = o.handlers.contextrestored !== undefined;
+      o.handlers.contextrestored = typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null;
+      if (!had) apply(addEventListenerF, this, ['contextrestored', (e) => { const h = o.handlers.contextrestored; if (typeof h === 'function') return apply(h, this, [e]); }]);
+    }
+    getContext(type, options = undefined) {
       const o = oc(this);
       if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'getContext' on 'OffscreenCanvas': 1 argument required, but only 0 present.`);
       type = String(type);
@@ -1068,7 +1102,7 @@
       if (!o.context) throw domError('InvalidStateError', 'Cannot transfer an ImageBitmap from an OffscreenCanvas with no context');
       return newBitmap(natives.transferContext(o.context));
     }
-    convertToBlob(options) {
+    convertToBlob(options = undefined) {
       try {
         const o = oc(this);
         if (o.detached) throw domError('InvalidStateError', 'OffscreenCanvas object is detached.');
@@ -1084,6 +1118,24 @@
       } catch (e) {
         return PromiseC.reject(e);
       }
+    }
+    get oncontextlost() { return oc(this).handlers.contextlost?.value ?? null; }
+    set oncontextlost(v) { setOffscreenHandler(this, 'contextlost', v); }
+    get oncontextrestored() { return oc(this).handlers.contextrestored?.value ?? null; }
+    set oncontextrestored(v) { setOffscreenHandler(this, 'contextrestored', v); }
+  }
+  function setOffscreenHandler(self, type, value) {
+    const o = oc(self);
+    const old = o.handlers[type];
+    if (!value || (typeof value !== 'object' && typeof value !== 'function')) {
+      if (old) apply(ocUnlisten, self, [type, old.listener]);
+      delete o.handlers[type];
+    } else if (old) {
+      old.value = value;
+    } else {
+      const h = { value, listener(e) { if (typeof h.value === 'function') return h.value.call(this, e); } };
+      o.handlers[type] = h;
+      apply(ocListen, self, [type, h.listener]);
     }
   }
   webidl(OffscreenCanvas, 'OffscreenCanvas');
@@ -1178,7 +1230,7 @@
   function caretX(a, i) {
     for (const c of a.visual) if (c.start === i && c.end > c.start) return c.rtl ? c.x + c.width : c.x;
     for (const c of a.visual) if (c.end === i && c.end > c.start) return c.rtl ? c.x : c.x + c.width;
-    for (const c of a.visual) if (c.start < i && i < c.end) return c.x;
+    for (const c of a.visual) if (c.start < i && i < c.end) return c.rtl ? c.x + c.width : c.x;
     return 0;
   }
   // The offset of the caret nearest to `x` on the line (the middle of a cluster belongs to its
@@ -1208,11 +1260,11 @@
     const height = a.ascent + a.descent;
     if (start === e) return [new DOMRect(a.dx + caretX(a, e), top, 0, height)];
     const stretches = [];
-    for (const c of overlapping(a, start, e).sort((p, q) => p.x - q.x)) {
+    for (const c of overlapping(a, start, e).sort((p, q) => p.x - q.x || p.width - q.width)) {
       const last = stretches[stretches.length - 1];
-      // A rectangle for each stretch of one direction (a bidi run), as a Range's are.
-      if (last && last.rtl === c.rtl && MathC.abs(last.right - c.x) < 0.01) last.right = c.x + c.width;
-      else stretches.push({ rtl: c.rtl, left: c.x, right: c.x + c.width });
+      // A rectangle for each visually contiguous stretch (absorbing 0-width controls inside it).
+      if (last && c.x >= last.left - 0.01 && c.x <= last.right + 0.01) last.right = MathC.max(last.right, c.x + c.width);
+      else stretches.push({ left: c.x, right: c.x + c.width });
     }
     return stretches.map((r) => new DOMRect(a.dx + r.left, top, r.right - r.left, height));
   }
@@ -1330,7 +1382,8 @@
     return analysis(snap);
   }
   class TextMetrics {
-    constructor(token, values, snap) {
+    constructor() {
+      const token = arguments[0], values = arguments[1], snap = arguments[2];
       if (token !== secret) throw illegal();
       metrics.set(this, values);
       snapshots.set(this, snap);

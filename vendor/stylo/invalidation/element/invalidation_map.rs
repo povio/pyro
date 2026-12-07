@@ -607,6 +607,12 @@ trait Collector {
     /// (`AdditionalRelativeSelectorInvalidationMap::state_dependencies`).
     fn note_state_dependency(&mut self, element_state: ElementState);
 
+    /// pyro: whether the selector being collected is inside a relative selector (`:has()`), where
+    /// `type_map()` is available to record element tag dependencies.
+    fn is_relative_selector(&self) -> bool {
+        false
+    }
+
     // In normal invalidations, type-based dependencies don't need to be explicitly tracked;
     // elements don't change their types, and mutations cause invalidations to go descendant
     // (Where they are about to be styled anyway), and/or later-sibling direction (Where they
@@ -717,7 +723,21 @@ fn on_pseudo_class<C: Collector>(pc: &NonTSPseudoClass, collector: &mut C) -> Re
         NonTSPseudoClass::Lang(..) => local_name!("lang"),
         NonTSPseudoClass::Heading(..) => {
             add_attr_dependency(&LocalName::from("headingoffset"), collector)?;
-            return add_attr_dependency(&LocalName::from("headingreset"), collector);
+            add_attr_dependency(&LocalName::from("headingreset"), collector)?;
+            if collector.is_relative_selector() {
+                for tag in [
+                    local_name!("h1"),
+                    local_name!("h2"),
+                    local_name!("h3"),
+                    local_name!("h4"),
+                    local_name!("h5"),
+                    local_name!("h6"),
+                ] {
+                    let dependency = collector.dependency();
+                    add_local_name(&tag, dependency, collector.type_map())?;
+                }
+            }
+            return Ok(());
         },
         #[cfg(feature = "servo")]
         NonTSPseudoClass::LinkTo(..) => local_name!("href"),
@@ -970,6 +990,10 @@ impl<'a, 'b, 'c> Collector for SelectorDependencyCollector<'a, 'b, 'c> {
                 .relative_selector_invalidation_map
                 .custom_state_affecting_selectors
         }
+    }
+
+    fn is_relative_selector(&self) -> bool {
+        self.relative_inner_collector.is_some()
     }
 
     fn type_map(&mut self) -> &mut LocalNameDependencyMap {
@@ -1492,6 +1516,10 @@ impl<'a, 'b> Collector for RelativeSelectorDependencyCollector<'a, 'b> {
     fn update_states(&mut self, element_state: ElementState, document_state: DocumentState) {
         self.compound_state.element_state |= element_state;
         *self.document_state |= document_state;
+    }
+
+    fn is_relative_selector(&self) -> bool {
+        true
     }
 
     fn type_map(&mut self) -> &mut LocalNameDependencyMap {

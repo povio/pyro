@@ -364,7 +364,7 @@ impl Descent<'_> {
             // (`Self::placed`); pyro: a box in columns, the union of its pieces in them
             // (`Geometry::columns_box`). The order is `Geometry::laid_out`'s.
             let mut own = match self.columns.contains(&id) && (!projective || node.plane_3d().is_some_and(geometry::is_projective_plane)) {
-                true => self.g.columns_box(self.doc, id),
+                true => self.g.columns_hit_box(self.doc, id),
                 false => None,
             }
             .unwrap_or_else(|| self.placed(id, &t, Rect::new(0.0, 0.0, w, h)));

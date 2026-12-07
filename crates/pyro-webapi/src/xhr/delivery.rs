@@ -146,11 +146,14 @@ fn pump(page_id: u64, id: RequestId) {
     if !xhr.current(generation, id) {
         return;
     }
-    if head.is_some() {
-        // Response headers imply the request body was fully transmitted.
-        xhr.upload_done();
-        if !xhr.current(generation, id) {
-            return;
+    if let Some(ref h) = head {
+        // Response headers imply a network request body was transmitted; synthetic
+        // service-worker responses have no request_start timing and should not fire upload events.
+        if h.timing.worker_start.is_none() || h.timing.request_start.is_some() {
+            xhr.upload_done();
+            if !xhr.current(generation, id) {
+                return;
+            }
         }
     }
     if let Some(head) = head {

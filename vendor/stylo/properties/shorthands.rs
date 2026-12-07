@@ -330,10 +330,13 @@ pub mod corner {
     use crate::values::specified::{BorderCornerRadius, CornerShape};
     use crate::Zero;
 
-    fn parse_corner_spec(
+    pub(super) fn parse_corner_spec(
         context: &ParserContext,
         input: &mut Parser,
     ) -> Result<(BorderCornerRadius, CornerShape), ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
+            return Ok((BorderCornerRadius::zero(), CornerShape::round()));
+        }
         let mut radius = None;
         let mut shape = None;
         loop {
@@ -351,7 +354,7 @@ pub mod corner {
             }
             break;
         }
-        if radius.is_none() && shape.is_none() {
+        if radius.is_none() || shape.is_none() {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
         Ok((
@@ -360,7 +363,33 @@ pub mod corner {
         ))
     }
 
-    /// Parses 1-4 `/`-separated corner specifications (`<border-radius> || <corner-shape>`).
+    pub(super) fn corners_equal(
+        a: (&BorderCornerRadius, &CornerShape),
+        b: (&BorderCornerRadius, &CornerShape),
+    ) -> bool {
+        if a.0.is_zero() && a.1.is_round() && b.0.is_zero() && b.1.is_round() {
+            return true;
+        }
+        a.0 == b.0 && (a.1 == b.1 || (a.1.is_round() && b.1.is_round()))
+    }
+
+    pub(super) fn write_corner_spec<W>(
+        dest: &mut CssWriter<W>,
+        r: &BorderCornerRadius,
+        s: &CornerShape,
+    ) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        if r.is_zero() && s.is_round() {
+            return dest.write_str("normal");
+        }
+        r.to_css(dest)?;
+        dest.write_char(' ')?;
+        s.to_css(dest)
+    }
+
+    /// Parses 1-4 `/`-separated corner specifications (`normal | <border-radius> || <corner-shape>`).
     pub fn parse_value(
         context: &ParserContext,
         input: &mut Parser,
@@ -416,38 +445,121 @@ pub mod corner {
         where
             W: fmt::Write,
         {
-            let write_spec = |dest: &mut CssWriter<W>,
-                              r: &BorderCornerRadius,
-                              s: &CornerShape|
-             -> fmt::Result {
-                r.to_css(dest)?;
-                dest.write_char(' ')?;
-                s.to_css(dest)
-            };
             let tl = (self.border_top_left_radius, self.corner_top_left_shape);
             let tr = (self.border_top_right_radius, self.corner_top_right_shape);
             let br = (self.border_bottom_right_radius, self.corner_bottom_right_shape);
             let bl = (self.border_bottom_left_radius, self.corner_bottom_left_shape);
 
-            write_spec(dest, tl.0, tl.1)?;
-            if tr == tl && br == tl && bl == tl {
+            write_corner_spec(dest, tl.0, tl.1)?;
+            if corners_equal(tr, tl) && corners_equal(br, tl) && corners_equal(bl, tl) {
                 return Ok(());
             }
             dest.write_str(" / ")?;
-            write_spec(dest, tr.0, tr.1)?;
-            if br == tl && bl == tr {
+            write_corner_spec(dest, tr.0, tr.1)?;
+            if corners_equal(br, tl) && corners_equal(bl, tr) {
                 return Ok(());
             }
             dest.write_str(" / ")?;
-            write_spec(dest, br.0, br.1)?;
-            if bl == tr {
+            write_corner_spec(dest, br.0, br.1)?;
+            if corners_equal(bl, tr) {
                 return Ok(());
             }
             dest.write_str(" / ")?;
-            write_spec(dest, bl.0, bl.1)
+            write_corner_spec(dest, bl.0, bl.1)
         }
     }
 }
+
+macro_rules! single_corner_shorthand {
+    ($mod_name:ident, $radius:ident, $shape:ident) => {
+        pub mod $mod_name {
+            pub use crate::properties::generated::shorthands::$mod_name::*;
+
+            use super::*;
+
+            pub fn parse_value(
+                context: &ParserContext,
+                input: &mut Parser,
+            ) -> Result<Longhands, ParseError> {
+                let (r, s) = corner::parse_corner_spec(context, input)?;
+                Ok(expanded! {
+                    $radius: r,
+                    $shape: s,
+                })
+            }
+
+            impl<'a> ToCss for LonghandsToSerialize<'a> {
+                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+                where
+                    W: fmt::Write,
+                {
+                    corner::write_corner_spec(dest, self.$radius, self.$shape)
+                }
+            }
+        }
+    };
+}
+
+macro_rules! two_corner_shorthand {
+    ($mod_name:ident, $r1:ident, $r2:ident, $s1:ident, $s2:ident) => {
+        pub mod $mod_name {
+            pub use crate::properties::generated::shorthands::$mod_name::*;
+
+            use super::*;
+
+            pub fn parse_value(
+                context: &ParserContext,
+                input: &mut Parser,
+            ) -> Result<Longhands, ParseError> {
+                let first = corner::parse_corner_spec(context, input)?;
+                let second = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+                    corner::parse_corner_spec(context, input)?
+                } else {
+                    first.clone()
+                };
+                Ok(expanded! {
+                    $r1: first.0,
+                    $r2: second.0,
+                    $s1: first.1,
+                    $s2: second.1,
+                })
+            }
+
+            impl<'a> ToCss for LonghandsToSerialize<'a> {
+                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+                where
+                    W: fmt::Write,
+                {
+                    let first = (self.$r1, self.$s1);
+                    let second = (self.$r2, self.$s2);
+                    corner::write_corner_spec(dest, first.0, first.1)?;
+                    if !corner::corners_equal(second, first) {
+                        dest.write_str(" / ")?;
+                        corner::write_corner_spec(dest, second.0, second.1)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+    };
+}
+
+single_corner_shorthand!(corner_top_left, border_top_left_radius, corner_top_left_shape);
+single_corner_shorthand!(corner_top_right, border_top_right_radius, corner_top_right_shape);
+single_corner_shorthand!(corner_bottom_right, border_bottom_right_radius, corner_bottom_right_shape);
+single_corner_shorthand!(corner_bottom_left, border_bottom_left_radius, corner_bottom_left_shape);
+single_corner_shorthand!(corner_start_start, border_start_start_radius, corner_start_start_shape);
+single_corner_shorthand!(corner_start_end, border_start_end_radius, corner_start_end_shape);
+single_corner_shorthand!(corner_end_start, border_end_start_radius, corner_end_start_shape);
+single_corner_shorthand!(corner_end_end, border_end_end_radius, corner_end_end_shape);
+two_corner_shorthand!(corner_top, border_top_left_radius, border_top_right_radius, corner_top_left_shape, corner_top_right_shape);
+two_corner_shorthand!(corner_right, border_top_right_radius, border_bottom_right_radius, corner_top_right_shape, corner_bottom_right_shape);
+two_corner_shorthand!(corner_bottom, border_bottom_left_radius, border_bottom_right_radius, corner_bottom_left_shape, corner_bottom_right_shape);
+two_corner_shorthand!(corner_left, border_top_left_radius, border_bottom_left_radius, corner_top_left_shape, corner_bottom_left_shape);
+two_corner_shorthand!(corner_block_start, border_start_start_radius, border_start_end_radius, corner_start_start_shape, corner_start_end_shape);
+two_corner_shorthand!(corner_block_end, border_end_start_radius, border_end_end_radius, corner_end_start_shape, corner_end_end_shape);
+two_corner_shorthand!(corner_inline_start, border_start_start_radius, border_end_start_radius, corner_start_start_shape, corner_end_start_shape);
+two_corner_shorthand!(corner_inline_end, border_start_end_radius, border_end_end_radius, corner_start_end_shape, corner_end_end_shape);
 
 /// pyro: `mask-border` (css-masking-1 §8.6): `border-image`'s grammar plus `<'mask-border-mode'>`.
 pub mod mask_border {
@@ -1253,7 +1365,7 @@ pub mod white_space {
     pub use crate::properties::generated::shorthands::white_space::*;
 
     use super::*;
-    use crate::properties::longhands::{text_wrap_mode, white_space_collapse};
+    use crate::properties::longhands::{text_wrap_mode, white_space_collapse, white_space_trim};
 
     pub fn parse_value(
         context: &ParserContext,
@@ -1261,6 +1373,7 @@ pub mod white_space {
     ) -> Result<Longhands, ParseError> {
         use text_wrap_mode::computed_value::T as Wrap;
         use white_space_collapse::computed_value::T as Collapse;
+        use white_space_trim::computed_value::T as Trim;
 
         fn parse_special_shorthands(input: &mut Parser) -> Result<Longhands, ParseError> {
             let (mode, collapse) = try_match_ident_ignore_ascii_case! { input,
@@ -1272,6 +1385,7 @@ pub mod white_space {
             Ok(expanded! {
                 text_wrap_mode: mode,
                 white_space_collapse: collapse,
+                white_space_trim: Trim::NONE,
             })
         }
 
@@ -1281,12 +1395,14 @@ pub mod white_space {
 
         let mut wrap = None;
         let mut collapse = None;
+        let mut trim = None;
         let mut parsed = 0;
 
         loop {
             parsed += 1;
             try_parse_one!(context, input, wrap, text_wrap_mode::parse);
             try_parse_one!(context, input, collapse, white_space_collapse::parse);
+            try_parse_one!(context, input, trim, white_space_trim::parse);
             parsed -= 1;
             break;
         }
@@ -1298,6 +1414,7 @@ pub mod white_space {
         Ok(expanded! {
             text_wrap_mode: unwrap_or_initial!(text_wrap_mode, wrap),
             white_space_collapse: unwrap_or_initial!(white_space_collapse, collapse),
+            white_space_trim: unwrap_or_initial!(white_space_trim, trim),
         })
     }
 
@@ -1308,19 +1425,22 @@ pub mod white_space {
         {
             use text_wrap_mode::computed_value::T as Wrap;
             use white_space_collapse::computed_value::T as Collapse;
+            use white_space_trim::computed_value::T as Trim;
 
-            match *self.text_wrap_mode {
-                Wrap::Wrap => match *self.white_space_collapse {
-                    Collapse::Collapse => return dest.write_str("normal"),
-                    Collapse::Preserve => return dest.write_str("pre-wrap"),
-                    Collapse::PreserveBreaks => return dest.write_str("pre-line"),
-                    _ => (),
-                },
-                Wrap::Nowrap => {
-                    if let Collapse::Preserve = *self.white_space_collapse {
-                        return dest.write_str("pre");
-                    }
-                },
+            if *self.white_space_trim == Trim::NONE {
+                match *self.text_wrap_mode {
+                    Wrap::Wrap => match *self.white_space_collapse {
+                        Collapse::Collapse => return dest.write_str("normal"),
+                        Collapse::Preserve => return dest.write_str("pre-wrap"),
+                        Collapse::PreserveBreaks => return dest.write_str("pre-line"),
+                        _ => (),
+                    },
+                    Wrap::Nowrap => {
+                        if let Collapse::Preserve = *self.white_space_collapse {
+                            return dest.write_str("pre");
+                        }
+                    },
+                }
             }
 
             let mut has_value = false;
@@ -1334,6 +1454,14 @@ pub mod white_space {
                     dest.write_char(' ')?;
                 }
                 self.text_wrap_mode.to_css(dest)?;
+                has_value = true;
+            }
+
+            if *self.white_space_trim != Trim::NONE {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.white_space_trim.to_css(dest)?;
             }
 
             Ok(())
@@ -1345,10 +1473,212 @@ pub mod white_space {
             // Collect keywords from our longhands.
             text_wrap_mode::SpecifiedValue::collect_completion_keywords(f);
             white_space_collapse::SpecifiedValue::collect_completion_keywords(f);
+            white_space_trim::SpecifiedValue::collect_completion_keywords(f);
 
             // Add the special values supported only by the shorthand
             // (see parse_special_shorthands() above).
             f(&["normal", "pre", "pre-wrap", "pre-line"])
+        }
+    }
+}
+
+pub mod text_spacing {
+    pub use crate::properties::generated::shorthands::text_spacing::*;
+
+    use super::*;
+    use crate::properties::longhands::{text_autospace, text_spacing_trim};
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        use text_autospace::computed_value::T as Autospace;
+        use text_spacing_trim::computed_value::T as Trim;
+
+        if let Ok(result) = input.try_parse(|input| {
+            let (trim, autospace) = try_match_ident_ignore_ascii_case! { input,
+                "none" => (Trim::SpaceAll, Autospace::NO_AUTOSPACE),
+                "auto" => (Trim::Auto, Autospace::AUTO),
+            };
+            Ok(expanded! {
+                text_spacing_trim: trim,
+                text_autospace: autospace,
+            })
+        }) {
+            return Ok(result);
+        }
+
+        let mut trim = None;
+        let mut autospace = None;
+        let mut parsed = 0;
+
+        loop {
+            parsed += 1;
+            if trim.is_none() || (trim == Some(Trim::Normal) && autospace.is_none()) {
+                if let Ok(value) = input.try_parse(|input| {
+                    let value = text_spacing_trim::parse(context, input)?;
+                    if value == Trim::Auto {
+                        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                    }
+                    Ok(value)
+                }) {
+                    if trim == Some(Trim::Normal) {
+                        autospace = Some(Autospace::NORMAL);
+                    }
+                    trim = Some(value);
+                    continue;
+                }
+            }
+            if autospace.is_none() {
+                if let Ok(value) = input.try_parse(|input| {
+                    let value = text_autospace::parse(context, input)?;
+                    if value == Autospace::AUTO {
+                        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                    }
+                    Ok(value)
+                }) {
+                    autospace = Some(value);
+                    continue;
+                }
+            }
+            parsed -= 1;
+            break;
+        }
+
+        if parsed == 0 {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+
+        Ok(expanded! {
+            text_spacing_trim: trim.unwrap_or(Trim::Normal),
+            text_autospace: autospace.unwrap_or(Autospace::NORMAL),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            use text_autospace::computed_value::T as Autospace;
+            use text_spacing_trim::computed_value::T as Trim;
+
+            let trim = *self.text_spacing_trim;
+            let Some(autospace) = self.text_autospace.copied() else {
+                return trim.to_css(dest);
+            };
+            if trim == Trim::SpaceAll && autospace == Autospace::NO_AUTOSPACE {
+                return dest.write_str("none");
+            }
+            if trim == Trim::Auto && autospace == Autospace::AUTO {
+                return dest.write_str("auto");
+            }
+            if trim == Trim::Normal && autospace == Autospace::NORMAL {
+                return dest.write_str("normal");
+            }
+            let mut writer = SequenceWriter::new(dest, " ");
+            if trim != Trim::Normal {
+                writer.item(&trim)?;
+            }
+            if autospace != Autospace::NORMAL {
+                writer.item(&autospace)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl SpecifiedValueInfo for Longhands {
+        fn collect_completion_keywords(f: KeywordsCollectFn) {
+            text_spacing_trim::SpecifiedValue::collect_completion_keywords(f);
+            text_autospace::SpecifiedValue::collect_completion_keywords(f);
+            f(&["normal", "none", "auto"]);
+        }
+    }
+}
+
+pub mod block_step {
+    pub use crate::properties::generated::shorthands::block_step::*;
+
+    use super::*;
+    use crate::properties::longhands::{
+        block_step_align, block_step_insert, block_step_round, block_step_size,
+    };
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let mut size = None;
+        let mut insert = None;
+        let mut align = None;
+        let mut round = None;
+        let mut parsed = 0;
+
+        loop {
+            parsed += 1;
+            try_parse_one!(context, input, size, block_step_size::parse);
+            try_parse_one!(context, input, insert, block_step_insert::parse);
+            try_parse_one!(context, input, align, block_step_align::parse);
+            try_parse_one!(context, input, round, block_step_round::parse);
+            parsed -= 1;
+            break;
+        }
+
+        if parsed == 0 {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+
+        Ok(expanded! {
+            block_step_size: unwrap_or_initial!(block_step_size, size),
+            block_step_insert: unwrap_or_initial!(block_step_insert, insert),
+            block_step_align: unwrap_or_initial!(block_step_align, align),
+            block_step_round: unwrap_or_initial!(block_step_round, round),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            use block_step_align::computed_value::T as Align;
+            use block_step_insert::computed_value::T as Insert;
+            use block_step_round::computed_value::T as Round;
+
+            let size_is_default = matches!(*self.block_step_size, block_step_size::SpecifiedValue::None);
+            let insert_is_default = *self.block_step_insert == Insert::MarginBox;
+            let align_is_default = *self.block_step_align == Align::Auto;
+            let round_is_default = *self.block_step_round == Round::Up;
+            if size_is_default && insert_is_default && align_is_default && round_is_default {
+                return dest.write_str("none");
+            }
+
+            let mut has_value = false;
+            if !size_is_default {
+                self.block_step_size.to_css(dest)?;
+                has_value = true;
+            }
+            if !insert_is_default {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.block_step_insert.to_css(dest)?;
+                has_value = true;
+            }
+            if !align_is_default {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.block_step_align.to_css(dest)?;
+                has_value = true;
+            }
+            if !round_is_default {
+                if has_value {
+                    dest.write_char(' ')?;
+                }
+                self.block_step_round.to_css(dest)?;
+            }
+            Ok(())
         }
     }
 }

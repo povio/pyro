@@ -685,8 +685,34 @@ impl crate::document::BaseDocument {
         if !generated_only && *pseudo == style::selector_parser::PseudoElement::Backdrop {
             return self.backdrop_style(node_id);
         }
-        let base = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)?;
+        let idx_before_after = match *pseudo {
+            style::selector_parser::PseudoElement::Before => Some(0usize),
+            style::selector_parser::PseudoElement::After => Some(1usize),
+            _ => None,
+        };
+        let eager_stored = !generated_only
+            && idx_before_after.is_some()
+            && self
+                .nodes
+                .get(node_id)
+                .and_then(|n| n.try_stylo_element_data().and_then(|d| d.get()))
+                .is_some_and(|d| d.styles.pseudos.get(pseudo).is_some());
+        let base_opt = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false);
         let node = self.nodes.get(node_id)?;
+        if !generated_only && let Some(idx) = idx_before_after && !eager_stored {
+            if let Some((anim, trans)) = node
+                .element_data()
+                .map(|e| (&e.sampled_pseudos()[idx].0, &e.sampled_pseudos()[idx].1))
+                .filter(|(a, t)| a.is_some() || t.is_some())
+            {
+                if let Some(primary) = node.primary_styles() {
+                    return self
+                        .cascade_pseudo_effects(node, pseudo, &primary, base_opt.as_ref(), anim.as_ref(), trans.as_ref())
+                        .or(base_opt);
+                }
+            }
+        }
+        let base = base_opt?;
         if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
             let (anim, trans) = node
                 .element_data()
@@ -766,14 +792,15 @@ impl crate::document::BaseDocument {
             return stored.and_then(|(_, eager)| eager);
         }
         // pyro: a scroll pseudo-element with a generated box answers with the box's own style;
-        // a `::scroll-marker` or `::scroll-marker-group` that generates no box has no style
-        // (`getComputedStyle` returns an empty declaration: WPT css-overflow
-        // `target-current-scroll-marker-update`).
+        // a `::scroll-marker` that generates no box has no style (`getComputedStyle` returns an
+        // empty declaration: WPT css-overflow `target-current-scroll-marker-update`), while
+        // `::scroll-marker-group` still computes its style from the rule cascade even on
+        // non-scroll-containers (`scroll-marker-group-003`).
         if pseudo.is_scroll_button() || matches!(*pseudo, PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup) {
             if let Some(style) = self.scroll_pseudo_box_style(node_id, pseudo) {
                 return Some(style);
             }
-            if matches!(*pseudo, PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup) {
+            if *pseudo == PseudoElement::ScrollMarker {
                 return None;
             }
         }
@@ -1477,9 +1504,11 @@ impl selectors::Element for BlitzNode<'_> {
             // pyro: a slot (of a shadow tree) with flattened slottables, one of them an element
             // matching the argument (CSS Scoping 1 § 3.2.5), which is matched in its own tree.
             NonTSPseudoClass::HasSlotted(ref argument) => {
-                let is_slot = self.element_data().is_some_and(|data| {
-                    data.name.ns == markup5ever::ns!(html) && &*data.name.local == "slot"
-                }) && self.containing_shadow_host_id().is_some();
+                let is_slot = self.is_assigned_slot()
+                    && self.element_data().is_some_and(|data| {
+                        data.name.ns == markup5ever::ns!(html) && &*data.name.local == "slot"
+                    })
+                    && self.containing_shadow_host_id().is_some();
                 is_slot
                     && self.any_flattened_slottable(&mut |node: &Node| match argument {
                         None => true,
@@ -1564,6 +1593,8 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Granted => self.element_state().contains(style::selector_parser::GRANTED),
             NonTSPseudoClass::XrOverlay => self.element_state().contains(style::selector_parser::XR_OVERLAY),
             NonTSPseudoClass::AnimatedImage => self.element_state().contains(style::selector_parser::ANIMATED_IMAGE),
+            NonTSPseudoClass::ToolFormActive => self.element_state().contains(style::selector_parser::TOOL_FORM_ACTIVE),
+            NonTSPseudoClass::ToolSubmitActive => self.element_state().contains(style::selector_parser::TOOL_SUBMIT_ACTIVE),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)
@@ -3078,14 +3109,14 @@ impl Node {
                 && !(*name == local_name!("fill")
                     && matches!(&**tag, "animate" | "animateMotion" | "animateTransform" | "set"))
                 && (matches!(&**name,
-                    "clip-path" | "transform-origin" | "overflow" | "pointer-events"
+                    "clip" | "clip-path" | "transform-origin" | "overflow" | "pointer-events"
                     | "fill" | "fill-opacity" | "fill-rule"
                     | "stroke" | "stroke-width" | "stroke-opacity" | "stroke-linecap"
                     | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset"
                     | "opacity" | "color" | "visibility" | "display"
-                    | "font-family" | "font-size" | "font-weight" | "font-style" | "font-stretch"
+                    | "font-family" | "font-size" | "font-size-adjust" | "font-weight" | "font-style" | "font-stretch"
                     | "font-variant"
-                    | "letter-spacing" | "word-spacing" | "text-anchor" | "text-decoration"
+                    | "letter-spacing" | "word-spacing" | "white-space" | "text-anchor" | "text-decoration"
                     | "dominant-baseline" | "alignment-baseline" | "baseline-shift"
                     | "paint-order" | "vector-effect" | "shape-rendering" | "text-rendering"
                     | "clip-rule" | "color-interpolation" | "color-interpolation-filters" | "cursor"
@@ -3099,18 +3130,23 @@ impl Node {
                 }
             }
 
-            // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
-            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
-            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
+            // SVG 2 (coords.html#TransformProperty): `transform` (on graphics/container elements
+            // and outermost `<svg>`), `patternTransform` (`<pattern>`), and `gradientTransform`
+            // (`<linearGradient>` / `<radialGradient>`) are presentation attributes for `transform`.
             #[cfg(feature = "svg")]
             {
-                if elem.name.ns == ns!(svg)
-                    && *tag == local_name!("svg")
+                let is_transform_attr = elem.name.ns == ns!(svg)
                     && attr.name.ns == ns!()
-                    && *name == local_name!("transform")
-                    && !self.parent.is_some_and(|parent| {
-                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
-                    })
+                    && match (&**tag, &**name) {
+                        ("pattern", "patternTransform")
+                        | ("linearGradient" | "radialGradient", "gradientTransform") => true,
+                        ("svg", "transform") => !self.parent.is_some_and(|parent| {
+                            self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                        }),
+                        (t, "transform") if !matches!(t, "pattern" | "linearGradient" | "radialGradient") => true,
+                        _ => false,
+                    };
+                if is_transform_attr
                     && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
                 {
                     for declaration in parse_svg_presentation_attr("transform", &matrix) {
@@ -3195,22 +3231,36 @@ impl Node {
                 }
             }
 
-            if *name == local_name!("align") && !(*tag == local_name!("table") && elem.name.ns == ns!(html)) {
+            if *name == local_name!("align")
+                && !matches!(*tag, local_name!("table") | local_name!("legend"))
+            {
                 use style::values::specified::TextAlign;
                 // The HTML rendering rules for divs, table row groups, rows and
                 // cells also accept "middle" and "justify", case-insensitively.
-                let html_alignment = elem.name.ns == ns!(html)
-                    && matches!(*tag, local_name!("div") | local_name!("thead")
-                        | local_name!("tbody") | local_name!("tfoot") | local_name!("tr")
-                        | local_name!("td") | local_name!("th"));
+                // Table row groups, rows, and cells map to standard CSS `left`/`right`/`center`
+                // (HTML § 15.3.10), not `-webkit-left`/`-webkit-right`/`-webkit-center`.
+                let table_part = elem.name.ns == ns!(html)
+                    && matches!(
+                        *tag,
+                        local_name!("thead")
+                            | local_name!("tbody")
+                            | local_name!("tfoot")
+                            | local_name!("tr")
+                            | local_name!("td")
+                            | local_name!("th")
+                    );
+                let html_alignment = table_part || (elem.name.ns == ns!(html) && *tag == local_name!("div"));
+                let left = if table_part { StyloTextAlign::Left } else { StyloTextAlign::MozLeft };
+                let right = if table_part { StyloTextAlign::Right } else { StyloTextAlign::MozRight };
+                let center = if table_part { StyloTextAlign::Center } else { StyloTextAlign::MozCenter };
                 let keyword = match value {
-                    "left" => Some(StyloTextAlign::MozLeft),
-                    "right" => Some(StyloTextAlign::MozRight),
-                    "center" => Some(StyloTextAlign::MozCenter),
-                    s if html_alignment && s.eq_ignore_ascii_case("left") => Some(StyloTextAlign::MozLeft),
-                    s if html_alignment && s.eq_ignore_ascii_case("right") => Some(StyloTextAlign::MozRight),
+                    "left" => Some(left),
+                    "right" => Some(right),
+                    "center" => Some(center),
+                    s if html_alignment && s.eq_ignore_ascii_case("left") => Some(left),
+                    s if html_alignment && s.eq_ignore_ascii_case("right") => Some(right),
                     s if html_alignment && (s.eq_ignore_ascii_case("center") || s.eq_ignore_ascii_case("middle")) => {
-                        Some(StyloTextAlign::MozCenter)
+                        Some(center)
                     }
                     s if html_alignment && s.eq_ignore_ascii_case("justify") => Some(StyloTextAlign::Justify),
                     _ => None,
@@ -3291,6 +3341,17 @@ impl Node {
                         ListStyleType(CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))))
                     };
                     push_style(PropertyDeclaration::ListStyleType(value));
+                }
+            }
+
+            // pyro: `<li value>` maps to `counter-set: list-item <value>` (HTML § 15.3.8).
+            if *name == local_name!("value")
+                && *tag == local_name!("li")
+                && elem.name.ns == ns!(html)
+                && let Some(n) = crate::layout::counters::parse_integer(value)
+            {
+                for decl in parse_css_declaration("counter-set", &format!("list-item {n}")) {
+                    push_style(decl);
                 }
             }
 
@@ -3627,7 +3688,7 @@ impl Node {
             {
                 let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
                 let resolved = (!trimmed.is_empty())
-                    .then(|| url::Url::parse(&self.tree().base_url).ok()?.join(trimmed).ok())
+                    .then(|| self.tree().resolve_url_against(&self.tree().base_url, trimmed))
                     .flatten();
                 if let Some(url) = resolved {
                     let mut css = String::from("url(");
@@ -3653,14 +3714,41 @@ impl Node {
 
             // pyro: HTML `[hidden]` (HTML § 15.3.1): applies only to HTML elements (not SVG);
             // `hidden="until-found"` maps to `content-visibility: hidden`, otherwise `display: none`
-            // (not `<embed>`, which HTML keeps inline at 0x0 via the UA sheet's `embed[hidden]`).
+            // (not `<embed>` or table columns/rows/groups, which use UA stylesheet rules).
             if *name == local_name!("hidden") && elem.name.ns == ns!(html) {
                 if value.eq_ignore_ascii_case("until-found") {
                     use style::values::specified::box_::ContentVisibility;
                     push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
-                } else if *tag != local_name!("embed") {
+                } else if !matches!(
+                    *tag,
+                    local_name!("embed")
+                        | local_name!("colgroup")
+                        | local_name!("col")
+                        | local_name!("thead")
+                        | local_name!("tbody")
+                        | local_name!("tfoot")
+                        | local_name!("tr")
+                ) {
                     use style::values::specified::Display;
                     push_style(PropertyDeclaration::Display(Display::None));
+                }
+            }
+        }
+
+        if *tag == local_name!("ol") && elem.name.ns == ns!(html) {
+            let start = elem
+                .attr(local_name!("start"))
+                .and_then(crate::layout::counters::parse_integer);
+            let reversed = elem.attr(local_name!("reversed")).is_some();
+            let css = match (reversed, start) {
+                (true, Some(n)) => Some(format!("reversed(list-item) {}", n.saturating_add(1))),
+                (true, None) => Some("reversed(list-item)".to_owned()),
+                (false, Some(n)) => Some(format!("list-item {}", n.saturating_sub(1))),
+                (false, None) => None,
+            };
+            if let Some(css) = css {
+                for decl in parse_css_declaration("counter-reset", &css) {
+                    push_style(decl);
                 }
             }
         }
@@ -3879,7 +3967,7 @@ impl crate::BaseDocument {
     /// found through its parent and earlier siblings.
     pub(crate) fn invalidate_relative_selectors_for_removal(&self, node_id: NodeId) {
         let node = &self.nodes[node_id];
-        if !node.is_element() || !node.flags.is_in_document() {
+        if !node.is_element() || !node.flags.is_in_document() || node.assigned_slot_id().is_some() {
             return;
         }
         self.invalidate_relative_selectors(node, ElementSelectorFlags::empty(), DomMutationOperation::Remove);
@@ -3935,7 +4023,8 @@ impl crate::BaseDocument {
         // sibling's previous one is the element's: what it was before an insertion, what it
         // is after a removal.
         if let Some(prev) = prev {
-            invalidator(prev, SiblingTraversalMap::default()).invalidate_relative_selectors_for_dom_mutation(
+            let map = SiblingTraversalMap::new(prev, prev.prev_sibling_element(), next);
+            invalidator(prev, map).invalidate_relative_selectors_for_dom_mutation(
                 false,
                 &self.stylist,
                 ElementSelectorFlags::empty(),

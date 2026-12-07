@@ -200,6 +200,7 @@ pub(crate) fn init_stylo_prefs() {
         style_config::set_pref!("layout.css.line-clamp.enabled", true);
         style_config::set_pref!("layout.css.fit-content-function.enabled", true);
         style_config::set_pref!("layout.css.supports.at-rule.enabled", true);
+        style_config::set_pref!("layout.css.revert-rule.enabled", true);
         style_config::set_pref!("layout.threads", -1);
     });
 }
@@ -2363,8 +2364,13 @@ impl BaseDocument {
         node
     }
 
+    /// Sets the document's URL query encoder for non-UTF-8 documents.
+    pub fn set_url_query_encoder(&mut self, encoder: Option<crate::url::UrlQueryEncoder>) {
+        self.nodes.url_query_encoder = encoder;
+    }
+
     pub(crate) fn resolve_url(&self, raw: &str) -> Option<url::Url> {
-        self.url.resolve_relative(raw)
+        self.url.resolve_relative_with(raw, self.nodes.url_query_encoder.as_ref())
     }
 
     pub fn print_tree(&self) {

@@ -6,9 +6,11 @@
 //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
 
 pub mod attr;
-pub mod env;
 pub mod conditional;
+pub mod env;
 pub mod function;
+pub mod ident;
+pub mod random_item;
 pub mod var;
 
 use crate::custom_properties::{
@@ -53,6 +55,10 @@ pub enum SubstitutionFunctionKind {
     Attr,
     /// Inline conditional value.
     If,
+    /// Constructed CSS `<ident-token>`.
+    Ident,
+    /// Randomly selected item from a list.
+    RandomItem,
 }
 
 /// Context for parsing an arbitrary substitution function.
@@ -358,7 +364,12 @@ fn parse_block_tokens<const IF_PRELUDE: bool>(
                     // from the outer scope.
                     function.for_each_unparsed_value(|value| {
                         let mut flags = value.references.flags;
-                        if matches!(function, SubstitutionFunction::If(_) | SubstitutionFunction::Inherit(_)) {
+                        if matches!(
+                            function,
+                            SubstitutionFunction::If(_)
+                                | SubstitutionFunction::Inherit(_)
+                                | SubstitutionFunction::RandomItem(_)
+                        ) {
                             // A registered property only depends on font metrics in conditions
                             // that were reached and in the selected value. The graph visits those.
                             flags.remove(ReferenceFlags::NON_CUSTOM);
@@ -558,6 +569,10 @@ pub enum SubstitutionFunction {
     Attr(AttrFunction),
     /// A conditional substitution.
     If(conditional::IfFunction),
+    /// A constructed identifier.
+    Ident(ident::IdentFunction),
+    /// A randomly selected item.
+    RandomItem(random_item::RandomItemFunction),
 }
 
 impl SubstitutionFunction {
@@ -570,6 +585,8 @@ impl SubstitutionFunction {
     ) -> Result<Self, ParseError> {
         Ok(match kind {
             SubstitutionFunctionKind::If => Self::If(conditional::IfFunction::parse(input, context)?),
+            SubstitutionFunctionKind::Ident => Self::Ident(ident::IdentFunction::parse(input, context)?),
+            SubstitutionFunctionKind::RandomItem => Self::RandomItem(random_item::RandomItemFunction::parse(input, context)?),
             SubstitutionFunctionKind::Var => Self::Var(VarFunction::parse(input, context, true)?),
             SubstitutionFunctionKind::Inherit => Self::Inherit(VarFunction::parse(input, context, false)?),
             SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
@@ -581,7 +598,12 @@ impl SubstitutionFunction {
     #[inline]
     pub fn reference_flags(&self) -> ReferenceFlags {
         match self {
-            Self::Custom(..) | Self::Var(..) | Self::If(..) | Self::Inherit(..) => ReferenceFlags::VAR,
+            Self::Custom(..)
+            | Self::Var(..)
+            | Self::If(..)
+            | Self::Ident(..)
+            | Self::RandomItem(..)
+            | Self::Inherit(..) => ReferenceFlags::VAR,
             Self::Env(..) => ReferenceFlags::ENV,
             Self::Attr(..) => ReferenceFlags::ATTR,
         }
@@ -595,6 +617,8 @@ impl SubstitutionFunction {
         match self {
             Self::Custom(function) => function.replace(source, context),
             Self::If(function) => function.replace(source, context),
+            Self::Ident(function) => function.replace(source, context),
+            Self::RandomItem(function) => function.replace(source, context),
             Self::Var(function) => function.replace(source, context, false),
             Self::Inherit(function) => function.replace(source, context, true),
             Self::Env(function) => function.replace(source, context),
@@ -611,6 +635,8 @@ impl SubstitutionFunction {
         match self {
             Self::Custom(function) => function.arguments.iter().for_each(f),
             Self::If(function) => function.for_each_unparsed_value(f),
+            Self::Ident(function) => function.for_each_unparsed_value(f),
+            Self::RandomItem(function) => function.for_each_unparsed_value(f),
             Self::Var(function) | Self::Inherit(function) => function.for_each_unparsed_value(f),
             Self::Env(function) => function.for_each_unparsed_value(f),
             Self::Attr(function) => function.for_each_unparsed_value(f),
@@ -635,10 +661,10 @@ pub struct SubstitutionFunctionReference {
 
 /// Set of flags to references this custom property makes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, MallocSizeOf, ToShmem)]
-pub struct ReferenceFlags(u8);
+pub struct ReferenceFlags(u16);
 
 bitflags! {
-    impl ReferenceFlags : u8 {
+    impl ReferenceFlags : u16 {
         /// At least one custom property depends on font-relative units.
         const FONT_UNITS = 1 << 0;
         /// At least one custom property depends on root element's font-relative units.
@@ -649,18 +675,20 @@ bitflags! {
         const ROOT_LH_UNITS = 1 << 3;
         /// The value depends on the used color-scheme (e.g. a registered `<color>` property).
         const COLOR_SCHEME = 1 << 4;
-        /// All dependencies not depending on the root element.
-        const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
-        /// All dependencies depending on the root element.
-        const ROOT_DEPENDENCIES = Self::ROOT_FONT_UNITS.0 | Self::ROOT_LH_UNITS.0;
-        /// All non-custom dependencies
-        const NON_CUSTOM = Self::NON_ROOT_DEPENDENCIES.0 | Self::ROOT_DEPENDENCIES.0;
         /// At least one attr() reference.
         const ATTR = 1 << 5;
         /// At least one env() reference.
         const ENV = 1 << 6;
         /// At least one var() reference.
         const VAR = 1 << 7;
+        /// The value depends on `accent-color` (`AccentColor` / `AccentColorText`).
+        const ACCENT_COLOR = 1 << 8;
+        /// All dependencies not depending on the root element.
+        const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
+        /// All dependencies depending on the root element.
+        const ROOT_DEPENDENCIES = Self::ROOT_FONT_UNITS.0 | Self::ROOT_LH_UNITS.0;
+        /// All non-custom dependencies
+        const NON_CUSTOM = Self::NON_ROOT_DEPENDENCIES.0 | Self::ROOT_DEPENDENCIES.0;
     }
 }
 
@@ -809,6 +837,8 @@ pub struct Substitution<'a> {
     pub last_token_type: TokenSerializationType,
     /// Whether any attr()-tainted values were involved in the substitution.
     pub attr_tainted: bool,
+    /// Whether an empty substituted value represents authored whitespace (`--var:;`).
+    pub preserve_whitespace: bool,
 }
 
 impl<'a> Substitution<'a> {
@@ -819,6 +849,7 @@ impl<'a> Substitution<'a> {
             first_token_type: v.first_token_type,
             last_token_type: v.last_token_type,
             attr_tainted,
+            preserve_whitespace: v.preserve_whitespace,
         }
     }
 
@@ -831,12 +862,14 @@ impl<'a> Substitution<'a> {
         property_id: Option<PropertyIdRef>,
     ) -> Result<ComputedRegisteredValue, ()> {
         if registration.is_universal() {
-            let mut value = ComputedRegisteredValue::universal(Arc::new(VariableValue::new(
+            let mut var_value = VariableValue::new(
                 self.css.into_owned(),
                 url_data,
                 self.first_token_type,
                 self.last_token_type,
-            )));
+            );
+            var_value.preserve_whitespace = self.preserve_whitespace;
+            let mut value = ComputedRegisteredValue::universal(Arc::new(var_value));
             value.attr_tainted |= self.attr_tainted;
             return Ok(value);
         }
@@ -873,6 +906,7 @@ impl<'a> Substitution<'a> {
             first_token_type,
             last_token_type,
             attr_tainted,
+            preserve_whitespace: false,
         }
     }
 }
@@ -900,6 +934,8 @@ pub struct SubstitutionReplacementContext<'a, 'b, 'c, 't> {
     pub(crate) function_dependencies: Option<std::rc::Rc<std::cell::RefCell<Vec<Name>>>>,
     /// The custom properties currently being resolved, for cycle detection.
     pub seen: SmallVec<[Name; 8]>,
+    /// Attribute names currently being substituted inside `@function`, for cycle detection.
+    pub(crate) seen_attrs: SmallVec<[crate::Atom; 4]>,
 }
 
 impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
@@ -918,6 +954,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             computed_context,
             attribute_tracker,
             seen: SmallVec::new(),
+            seen_attrs: SmallVec::new(),
             consulted_attr_taint: false,
             early_random_count: 0,
             function_frame: None,
@@ -933,7 +970,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         variable_value: &'a VariableValue,
         attr_taint: Option<&mut AttrTaint>,
     ) -> Result<Substitution<'a>, ()> {
-        self.substitute_chunk(
+        let mut sub = self.substitute_chunk(
             variable_value,
             /* start = */ 0,
             /* end = */ variable_value.css.len(),
@@ -941,7 +978,38 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             variable_value.last_token_type,
             &variable_value.references.refs,
             attr_taint,
-        )
+        )?;
+        if sub.css.is_empty() && variable_value.preserve_whitespace && !variable_value.has_references() {
+            sub.preserve_whitespace = true;
+        }
+        Ok(sub)
+    }
+
+    /// Substitutes a locally parsed attribute value inside `@function` while preserving cycle
+    /// tracking and function frame state.
+    pub(crate) fn substitute_nested_value(
+        &mut self,
+        variable_value: &VariableValue,
+    ) -> Result<(String, bool), ()> {
+        let mut nested = SubstitutionReplacementContext {
+            property_id: self.property_id,
+            substitution_functions: self.substitution_functions,
+            stylist: self.stylist,
+            computed_context: self.computed_context,
+            attribute_tracker: self.attribute_tracker,
+            consulted_attr_taint: false,
+            early_random_count: self.early_random_count,
+            function_frame: self.function_frame.clone(),
+            function_units: ReferenceFlags::empty(),
+            function_dependencies: self.function_dependencies.clone(),
+            seen: self.seen.clone(),
+            seen_attrs: self.seen_attrs.clone(),
+        };
+        let sub = nested.substitute_variable_value(variable_value, None)?;
+        self.consulted_attr_taint |= nested.consulted_attr_taint;
+        self.early_random_count = nested.early_random_count;
+        self.function_units |= nested.function_units;
+        Ok((sub.css.into_owned(), sub.attr_tainted))
     }
 
     /// Substitutes one of a function's nested values, which is part of `source`.
@@ -950,7 +1018,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         value: &'a ArbitraryDeclarationValue,
         source: &'a VariableValue,
     ) -> Result<Substitution<'a>, ()> {
-        self.substitute_chunk(
+        self.substitute_chunk_with(
             source,
             value.start.get(),
             value.end.get(),
@@ -958,6 +1026,28 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             value.last_token_type,
             &value.references.refs,
             /* attr_taint */ None,
+            /* preserve_failed_in_style */ false,
+        )
+    }
+
+    /// Like `substitute_declaration_value`, for an `if()` condition: a failed
+    /// substitution inside a `style(...)` query feature is preserved verbatim so
+    /// `StyleFeaturePlain::matches_element` evaluates that feature to `false`
+    /// (allowing `style(not (--x: var(--y)))` to hold) rather than discarding the branch.
+    pub(crate) fn substitute_if_condition(
+        &mut self,
+        value: &'a ArbitraryDeclarationValue,
+        source: &'a VariableValue,
+    ) -> Result<Substitution<'a>, ()> {
+        self.substitute_chunk_with(
+            source,
+            value.start.get(),
+            value.end.get(),
+            value.first_token_type,
+            value.last_token_type,
+            &value.references.refs,
+            /* attr_taint */ None,
+            /* preserve_failed_in_style */ true,
         )
     }
 
@@ -969,7 +1059,30 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         first_token_type: TokenSerializationType,
         last_token_type: TokenSerializationType,
         references: &'a [SubstitutionFunctionReference],
+        attr_taint: Option<&mut AttrTaint>,
+    ) -> Result<Substitution<'a>, ()> {
+        self.substitute_chunk_with(
+            source,
+            start,
+            end,
+            first_token_type,
+            last_token_type,
+            references,
+            attr_taint,
+            false,
+        )
+    }
+
+    fn substitute_chunk_with(
+        &mut self,
+        source: &'a VariableValue,
+        start: usize,
+        end: usize,
+        first_token_type: TokenSerializationType,
+        last_token_type: TokenSerializationType,
+        references: &'a [SubstitutionFunctionReference],
         mut attr_taint: Option<&mut AttrTaint>,
+        preserve_failed_in_style: bool,
     ) -> Result<Substitution<'a>, ()> {
         if start == end {
             // Empty string. Easy.
@@ -1003,7 +1116,18 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
                 )?;
             }
 
-            let substitution = reference.function.replace(source, self)?;
+            let substitution = match reference.function.replace(source, self) {
+                Ok(sub) => sub,
+                Err(()) if preserve_failed_in_style && inside_style_query(&css[start..reference.start]) => {
+                    Substitution::new(
+                        Cow::Borrowed(&css[reference.start..reference.end]),
+                        TokenSerializationType::Ident,
+                        TokenSerializationType::Nothing,
+                        false,
+                    )
+                },
+                Err(()) => return Err(()),
+            };
             self.consulted_attr_taint |= substitution.attr_tainted;
 
             // Optimize the property: var(--...) case to avoid allocating at all.
@@ -1087,4 +1211,62 @@ pub fn substitute<'a>(
         css: v.css,
         attr_taint,
     })
+}
+
+fn inside_style_query(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut style_depths: SmallVec<[usize; 2]> = SmallVec::new();
+    let mut quote: Option<u8> = None;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_comment = true;
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => {
+                depth += 1;
+                if i >= 5
+                    && bytes[i - 5..i].eq_ignore_ascii_case(b"style")
+                    && (i == 5 || !(bytes[i - 6].is_ascii_alphanumeric() || bytes[i - 6] == b'-' || bytes[i - 6] == b'_'))
+                {
+                    style_depths.push(depth);
+                }
+            }
+            b')' if depth > 0 => {
+                if style_depths.last() == Some(&depth) {
+                    style_depths.pop();
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    !style_depths.is_empty()
 }

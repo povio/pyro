@@ -37,6 +37,7 @@ fn contents_style(
 ) -> parley::TextStyle<'static, 'static, TextBrush> {
     let mut text_style = stylo_to_parley::style(id, style);
     text_style.vertical_align = Default::default();
+    text_style.is_contents = true;
     let mut parent = nodes[id].parent;
     while let Some(pid) = parent {
         if let Some(pstyle) = nodes[pid].primary_styles()
@@ -2769,7 +2770,9 @@ fn build_inline_layout_with(
                         let scale = builder.scale();
                         // pyro: a table part in an inline box is in an anonymous inline table: the
                         // table is the box, at its first part (`table_fixup::wrap_inline_table_parts`).
-                        let (node_id, node) = match (display.outside() == style::values::specified::box_::DisplayOutside::InternalTable)
+                        let is_table_part = display.outside() == style::values::specified::box_::DisplayOutside::InternalTable
+                            && !node.element_data().is_some_and(crate::layout::replaced::is_replaced_for_display_fixup);
+                        let (node_id, node) = match is_table_part
                             .then(|| crate::layout::table_fixup::inline_table_of(nodes, node_id))
                             .flatten()
                         {

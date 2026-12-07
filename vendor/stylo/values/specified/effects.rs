@@ -16,6 +16,7 @@ use crate::values::computed::Number as ComputedNumber;
 use crate::values::computed::NumberOrPercentage as ComputedNumberOrPercentage;
 use crate::values::computed::ZeroToOneNumber as ComputedZeroToOneNumber;
 use crate::values::computed::effects::BoxShadow as ComputedBoxShadow;
+use crate::values::computed::effects::BoxShadowOffset as ComputedBoxShadowOffset;
 use crate::values::computed::effects::SimpleShadow as ComputedSimpleShadow;
 #[cfg(feature = "gecko")]
 use crate::values::computed::url::ComputedUrl;
@@ -29,7 +30,8 @@ use crate::values::specified::length::{Length, NonNegativeLength};
 use crate::values::specified::url::SpecifiedUrl;
 use crate::values::specified::{Angle, NonNegativeNumberOrPercentage, Number, NumberOrPercentage};
 use cssparser::{Parser, match_ignore_ascii_case};
-use style_traits::{ParseError, StyleParseErrorKind};
+use std::fmt::{self, Write};
+use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
 
 /// A specified value for a single shadow of the `box-shadow` property.
 pub type BoxShadow =
@@ -445,4 +447,92 @@ pub enum Blend {
     Color,
     Luminosity,
     PlusLighter,
+}
+
+/// Specified value for a single item of `box-shadow-offset`: `<length>{1,2}`.
+///
+/// <https://drafts.csswg.org/css-borders-4/#box-shadow-offset>
+#[derive(
+    Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem, ToTyped,
+)]
+#[typed(todo_derive_fields)]
+pub struct BoxShadowOffset {
+    /// Horizontal offset.
+    pub x: Length,
+    /// Optional vertical offset (`None` serializes as 1 value; computes to `x`).
+    pub y: Option<Length>,
+}
+
+impl Parse for BoxShadowOffset {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        let x = Length::parse(context, input)?;
+        let y = input.try_parse(|i| Length::parse(context, i)).ok();
+        Ok(Self { x, y })
+    }
+}
+
+impl ToCss for BoxShadowOffset {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        self.x.to_css(dest)?;
+        if let Some(ref y) = self.y {
+            dest.write_char(' ')?;
+            y.to_css(dest)?;
+        }
+        Ok(())
+    }
+}
+
+impl ToComputedValue for BoxShadowOffset {
+    type ComputedValue = ComputedBoxShadowOffset;
+
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        let x = self.x.to_computed_value(context);
+        let y = self
+            .y
+            .as_ref()
+            .map_or_else(|| x, |y| y.to_computed_value(context));
+        ComputedBoxShadowOffset { x, y }
+    }
+
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        let x = ToComputedValue::from_computed_value(&computed.x);
+        let y = if computed.x == computed.y {
+            None
+        } else {
+            Some(ToComputedValue::from_computed_value(&computed.y))
+        };
+        Self { x, y }
+    }
+}
+
+/// Value for a single item of `box-shadow-position`: `outset | inset`.
+///
+/// <https://drafts.csswg.org/css-borders-4/#box-shadow-position>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BoxShadowPosition {
+    Outset,
+    Inset,
 }

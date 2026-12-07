@@ -27,7 +27,9 @@
       super();
       slots.set(this, { handler: null, listener: null });
     }
+    get type() { state(this); return 'unknown'; }
     get effectiveType() { state(this); return '4g'; }
+    get downlinkMax() { state(this); return Infinity; }
     get downlink() { state(this); return 1.6; }
     get rtt() { state(this); return 100; }
     get saveData() { state(this); return false; }

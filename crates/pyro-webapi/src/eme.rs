@@ -226,6 +226,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
+    native.set_atom(
+        "whenActivated",
+        s.function("whenActivated", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+        })?
+        .value(),
+    )?;
     Ok(native)
 }
 

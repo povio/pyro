@@ -34,6 +34,12 @@ pub struct RequestData {
     pub(crate) is_history_navigation: bool,
     /// Set only on a service worker's FetchEvent request; "" otherwise.
     pub(crate) destination: String,
+    /// `Some(origin)` when created from an intercepted FetchEvent.request (`None` inside means
+    /// an intercepted navigation with no `Origin`); `None` for script-created Requests.
+    pub(crate) preserved_origin: Option<Option<String>>,
+    pub(crate) preserved_initiator_origin: Option<String>,
+    pub(crate) initial_site: pyro_net::referrer::FetchSite,
+    pub(crate) origin_tainted: bool,
     /// A `blob:` URL's object, taken when the Request was made (Fetch "parse a URL" takes the URL's
     /// blob URL entry): revoking the URL afterwards does not break a fetch of the Request.
     pub(crate) blob: Option<pyro_net::BlobBody>,
@@ -235,6 +241,10 @@ struct Fields {
     is_reload_navigation: bool,
     is_history_navigation: bool,
     destination: String,
+    preserved_origin: Option<Option<String>>,
+    preserved_initiator_origin: Option<String>,
+    initial_site: pyro_net::referrer::FetchSite,
+    origin_tainted: bool,
     blob: Option<pyro_net::BlobBody>,
 }
 impl Fields {
@@ -253,6 +263,10 @@ impl Fields {
             is_reload_navigation: d.is_reload_navigation,
             is_history_navigation: d.is_history_navigation,
             destination: d.destination.clone(),
+            preserved_origin: d.preserved_origin.clone(),
+            preserved_initiator_origin: d.preserved_initiator_origin.clone(),
+            initial_site: d.initial_site,
+            origin_tainted: d.origin_tainted,
             blob: d.blob.clone(),
         }
     }
@@ -316,6 +330,10 @@ fn construct<'s>(
                     is_reload_navigation: false,
                     is_history_navigation: false,
                     destination: String::new(),
+                    preserved_origin: None,
+                    preserved_initiator_origin: None,
+                    initial_site: pyro_net::referrer::FetchSite::None,
+                    origin_tainted: false,
                     blob: (url.scheme() == "blob")
                         .then(|| page.blob_url(url.as_str()))
                         .flatten()
@@ -355,6 +373,13 @@ fn construct<'s>(
         }
         fields.is_reload_navigation = false;
         fields.is_history_navigation = false;
+        fields.referrer = "client".into();
+        fields.referrer_policy = String::new();
+        fields.destination = String::new();
+        fields.preserved_origin = None;
+        fields.preserved_initiator_origin = None;
+        fields.initial_site = pyro_net::referrer::FetchSite::None;
+        fields.origin_tainted = false;
     }
     if let Some(referrer) = string_option(s, init, "referrer")? {
         fields.referrer = parse_referrer(&page, &referrer)
@@ -454,11 +479,13 @@ fn construct<'s>(
         headers = list.pairs();
         spellings = list.spellings();
     }
-    // The "request" guard: forbidden request headers are dropped; "no-cors"
-    // keeps only CORS-safelisted ones.
-    headers.retain(|(name, value)| !crate::fetch::forbidden_request_header(name, value));
-    if fields.mode == "no-cors" {
-        headers.retain(|(name, value)| crate::headers::no_cors_safelisted(name, value));
+    // The "request" guard runs when constructing a fresh request or when `init` is non-empty
+    // (`new Request(event.request)` keeps browser-added headers such as `Range` intact).
+    if input_request.is_none() || has_init {
+        headers.retain(|(name, value)| !crate::fetch::forbidden_request_header(name, value));
+        if fields.mode == "no-cors" {
+            headers.retain(|(name, value)| crate::headers::no_cors_safelisted(name, value));
+        }
     }
     // A script's ReadableStream that becomes the body (init's, or the input Request's).
     let mut stream_body: Option<Value<'s>> = None;
@@ -603,6 +630,10 @@ pub(crate) fn from_cache<'s>(
         is_reload_navigation,
         is_history_navigation,
         destination: String::new(),
+        preserved_origin: None,
+        preserved_initiator_origin: None,
+        initial_site: pyro_net::referrer::FetchSite::None,
+        origin_tainted: false,
         blob: None,
     };
     wrap(s, None, fields, headers, None, mime.unwrap_or_default(), None)
@@ -633,13 +664,17 @@ pub(crate) struct Intercepted {
     pub is_reload_navigation: bool,
     pub is_history_navigation: bool,
     pub destination: &'static str,
+    pub origin: Option<String>,
+    pub initiator_origin: Option<String>,
+    pub initial_site: pyro_net::referrer::FetchSite,
+    pub origin_tainted: bool,
     pub headers: Vec<(String, String)>,
     pub body: Option<Bytes>,
 }
 
 pub(crate) fn intercepted<'s>(s: &Scope<'s>, r: Intercepted) -> JsResult<Value<'s>> {
     let mime = r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
-    let headers = HeadersData::from_pairs(r.headers, false).guard_request(r.mode == "no-cors");
+    let headers = HeadersData::from_pairs(r.headers, true).guard_request(r.mode == "no-cors");
     let fields = Fields {
         method: r.method,
         url: r.url,
@@ -654,6 +689,10 @@ pub(crate) fn intercepted<'s>(s: &Scope<'s>, r: Intercepted) -> JsResult<Value<'
         is_reload_navigation: r.is_reload_navigation,
         is_history_navigation: r.is_history_navigation,
         destination: r.destination.into(),
+        preserved_origin: Some(r.origin),
+        preserved_initiator_origin: r.initiator_origin,
+        initial_site: r.initial_site,
+        origin_tainted: r.origin_tainted,
         blob: None,
     };
     wrap(s, None, fields, headers, r.body, mime.unwrap_or_default(), None)
@@ -687,6 +726,10 @@ fn wrap<'s>(
         is_reload_navigation: fields.is_reload_navigation,
         is_history_navigation: fields.is_history_navigation,
         destination: fields.destination,
+        preserved_origin: fields.preserved_origin,
+        preserved_initiator_origin: fields.preserved_initiator_origin,
+        initial_site: fields.initial_site,
+        origin_tainted: fields.origin_tainted,
         blob: fields.blob,
         body,
         used: Rc::new(Cell::new(false)),
@@ -700,7 +743,12 @@ fn wrap<'s>(
     let headers = s.wrap::<Headers>(headers, None)?;
     s.set_hidden(wrapper, HEADERS, headers.value())?;
     let signal = match signal {
-        Some(v) => v,
+        Some(v) => {
+            let sig = crate::abort::new_signal(s)?;
+            let list = s.array(&[v])?;
+            crate::abort::link_dependents(s, sig, list, 1)?;
+            sig.value()
+        }
         None => crate::abort::new_signal(s)?.value(),
     };
     s.set_hidden(wrapper, SIGNAL, signal)?;
@@ -729,7 +777,8 @@ fn body_stream<'s>(s: &Scope<'s>, d: &RequestData) -> JsResult<Value<'s>> {
     d.source_made.set(true);
     let read = source.get_atom("read")?;
     let cancel = source.get_atom("cancel")?;
-    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel])?;
+    let set_error = source.get_atom("setError")?;
+    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel, set_error])?;
     if d.used.get() {
         // text()/json()/... or fetch() already read the body: its stream is unusable.
         crate::streams::helper(s, &page, "markConsumed", &[stream])?;

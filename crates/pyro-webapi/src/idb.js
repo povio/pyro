@@ -388,34 +388,7 @@
   const pathValue = (p) => (isArray(p) ? p.slice() : p);
 
   // ---- DOMStringList, IDBRecord ----
-  let listOf;
-  class DOMStringList {
-    #list;
-    constructor(t = undefined, list) {
-      if (t !== token) throw illegal();
-      this.#list = list;
-      for (let i = 0; i < list.length; i++) defineProperty(this, i, { value: list[i], enumerable: true });
-    }
-    static {
-      listOf = (l) => l.#list;
-    }
-    get length() {
-      return this.#list.length;
-    }
-    item(index) {
-      if (!arguments.length) throw new TE("Failed to execute 'item' on 'DOMStringList': 1 argument required.");
-      return this.#list[+index >>> 0] ?? null;
-    }
-    contains(string) {
-      if (!arguments.length) throw new TE("Failed to execute 'contains' on 'DOMStringList': 1 argument required.");
-      return this.#list.includes(domString(string));
-    }
-    [iteratorKey]() {
-      return this.#list.values();
-    }
-  }
-  tag(DOMStringList, 'DOMStringList', 'length', 'item', 'contains');
-  const sortedList = (names) => new DOMStringList(token, [...names].sort());
+  const sortedList = (names) => N.domStringList([...names].sort());
 
   class IDBRecord {
     #key;
@@ -755,7 +728,7 @@
     }
     get objectStoreNames() {
       const x = this.#x;
-      return x.upgrade ? sortedList(x.conn.meta.keys()) : new DOMStringList(token, x.scope.slice());
+      return sortedList(x.upgrade ? x.conn.meta.keys() : x.scope);
     }
     get mode() {
       return this.#x.mode;
@@ -1801,7 +1774,6 @@
       IDBKeyRange,
       IDBVersionChangeEvent,
       IDBRecord,
-      DOMStringList,
     },
   };
 });

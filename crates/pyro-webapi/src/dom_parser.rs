@@ -34,7 +34,9 @@ impl JsClass for DomParser {
             let doc = if mime == "text/html" {
                 pyro_dom::parse::parse_domparser_document(&page.dom, &url, &html)
             } else {
-                pyro_dom::xml::parse_document(&mut page.dom.borrow_mut(), &url, &html, &mime)
+                let id = pyro_dom::xml::parse_document(&mut page.dom.borrow_mut(), &url, &html, &mime);
+                let _ = page.dom.borrow_mut().set_plain_interface(id, true);
+                id
             };
             crate::csp::enforce_domparser_inline_styles(&page, doc);
             Ok(wrap_node(s, &page, doc)?.value())

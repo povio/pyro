@@ -60,6 +60,9 @@ pub(crate) struct TopLayer {
     xr_overlay: Option<NodeId>,
     /// Elements whose loaded image is animated (`:animated-image`).
     animated_images: FxHashSet<NodeId>,
+    /// Active declarative WebMCP forms (`:tool-form-active`) and submit buttons (`:tool-submit-active`).
+    pub(crate) tool_forms: FxHashSet<NodeId>,
+    pub(crate) tool_submits: FxHashSet<NodeId>,
     /// Fullscreen elements a removal took out of fullscreen (their document at that time, the
     /// element), until the embedder queues the `fullscreenchange` the removing steps owe.
     removed_fullscreen: Vec<(NodeId, NodeId)>,
@@ -527,6 +530,46 @@ impl Dom {
 
     pub(crate) fn is_animated_image_idx(&self, idx: u32) -> bool {
         !self.top_layer.animated_images.is_empty() && self.top_layer.animated_images.contains(&self.id_of(idx))
+    }
+
+    /// Set or clear `:tool-form-active` on `form` and `:tool-submit-active` on `submitter`.
+    pub fn set_tool_active(&mut self, form: NodeId, submitter: Option<NodeId>, active: bool) {
+        let changed_form = if active {
+            self.top_layer.tool_forms.insert(form)
+        } else {
+            self.top_layer.tool_forms.remove(&form)
+        };
+        if changed_form {
+            self.bump();
+            if let Ok(idx) = self.check(form) {
+                self.note(crate::dom::Change::State(idx));
+            }
+        }
+        if let Some(sub) = submitter {
+            let changed_sub = if active {
+                self.top_layer.tool_submits.insert(sub)
+            } else {
+                self.top_layer.tool_submits.remove(&sub)
+            };
+            if changed_sub {
+                self.bump();
+                if let Ok(idx) = self.check(sub) {
+                    self.note(crate::dom::Change::State(idx));
+                }
+            }
+        }
+    }
+
+    pub fn is_tool_form_active(&self, el: NodeId) -> bool {
+        !self.top_layer.tool_forms.is_empty() && self.top_layer.tool_forms.contains(&el)
+    }
+
+    pub(crate) fn is_tool_form_active_idx(&self, idx: u32) -> bool {
+        !self.top_layer.tool_forms.is_empty() && self.top_layer.tool_forms.contains(&self.id_of(idx))
+    }
+
+    pub(crate) fn is_tool_submit_active_idx(&self, idx: u32) -> bool {
+        !self.top_layer.tool_submits.is_empty() && self.top_layer.tool_submits.contains(&self.id_of(idx))
     }
 
     /// The target `invoker` has interest in.

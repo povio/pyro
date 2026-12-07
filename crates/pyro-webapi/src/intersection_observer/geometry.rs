@@ -142,8 +142,12 @@ fn in_containing_block_chain(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Lay
     }
 }
 
-fn viewport(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout) -> Rect {
-    let gutters = layout.synced_geometry_source(dom).and_then(|source| source.viewport_gutters()).unwrap_or_default();
+fn viewport(page: &PageDom, dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout) -> Rect {
+    let gutters = if dom.frame_scrolling_disabled(page.document()) {
+        [0.0; 4]
+    } else {
+        layout.synced_geometry_source(dom).and_then(|source| source.viewport_gutters()).unwrap_or_default()
+    };
     scrollport(layout.inner_width(), layout.inner_height(), gutters)
 }
 
@@ -405,9 +409,9 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
         // A Document root is its viewport.
         let root_is_document = dom.node_type(root).ok() == Some(pyro_dom::NodeType::Document);
         let root_rect = match (same_document, root_is_document) {
-            (true, true) => viewport(&dom, &layout),
+            (true, true) => viewport(target_page, &dom, &layout),
             (true, false) => layout.observer_root_rect(&dom, root),
-            (false, true) => viewport(&root_page.dom.borrow(), &root_page.layout()),
+            (false, true) => viewport(&root_page, &root_page.dom.borrow(), &root_page.layout()),
             (false, false) => {
                 let pdom = root_page.dom.borrow();
                 root_page.layout().observer_root_rect(&pdom, root)
@@ -439,14 +443,35 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
     // Up through the frames, in the coordinates of each document in turn.
     let (mut dx, mut dy) = (0.0, 0.0);
     let mut container = target_page.container();
-    let mut current_viewport = viewport(&dom, &layout);
+    let mut current_viewport = viewport(target_page, &dom, &layout);
     drop(layout);
     drop(dom);
     let mut holds: Vec<Rc<PageDom>> = Vec::new();
     let mut hops: Vec<FrameHop> = Vec::new();
     // A document's own viewport is a scroll container too: the scroll margin expands it (WPT
-    // scroll-and-root-margin, scroll-margin-iframe). Not for a lazy load, whose margin is the one.
-    let scrolled = |viewport: Rect| if options.lazy { viewport } else { options::expand(viewport, &options.scroll_margin) };
+    // scroll-and-root-margin, scroll-margin-iframe). Not for a lazy load, whose margin is the one,
+    // and not past a cross-origin-domain ancestor frame boundary (WPT scroll-margin-propagation).
+    let zero_margin: [options::Margin; 4] = [options::Margin::default(); 4];
+    let mut same_origin_scroll_margin = true;
+    let scrolled = |viewport: Rect, apply: bool| {
+        if options.lazy || !apply { viewport } else { options::expand(viewport, &options.scroll_margin) }
+    };
+    let same_origin_domain = |a: &PageDom, b: &PageDom| -> bool {
+        if a.document_isolation() != b.document_isolation() {
+            return false;
+        }
+        match (a.document_domain(), b.document_domain()) {
+            (Some(da), Some(db)) => {
+                let oa = a.origin_key();
+                let ob = b.origin_key();
+                let sa = oa.split_once("://").map(|(s, _)| s);
+                let sb = ob.split_once("://").map(|(s, _)| s);
+                sa.is_some() && sa == sb && da == db
+            }
+            (None, None) => a.origin_key() == b.origin_key(),
+            _ => false,
+        }
+    };
     let (bounds, bounds_null) = loop {
         match container {
             crate::page::FrameContainer::Top => {
@@ -455,7 +480,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                 let cross_origin = !options.lazy && holds.last().is_some_and(|top| top.origin_key() != target_page.origin_key());
                 let bounds = if cross_origin { current_viewport } else { options::expand(current_viewport, &options.margin) };
                 // (The scroll margin adds to the root margin: WPT scroll-and-root-margin.)
-                intersection = intersection.and_then(|rect| clip(rect, scrolled(bounds), true, true));
+                intersection = intersection.and_then(|rect| clip(rect, scrolled(bounds, same_origin_scroll_margin), true, true));
                 // A target that is not rendered has an empty root rect (WPT display-none).
                 break if rendered { (bounds, cross_origin) } else { (Rect::default(), false) };
             }
@@ -464,7 +489,9 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                 break (Rect::default(), false);
             }
             crate::page::FrameContainer::Frame(parent, owner) => {
-                intersection = intersection.and_then(|rect| clip(rect, scrolled(current_viewport), true, true));
+                intersection = intersection.and_then(|rect| clip(rect, scrolled(current_viewport, same_origin_scroll_margin), true, true));
+                same_origin_scroll_margin &= same_origin_domain(&parent, target_page);
+                let scroll_margin = if same_origin_scroll_margin { &options.scroll_margin } else { &zero_margin };
                 let pdom = parent.dom.borrow();
                 let playout = parent.layout();
                 let owner_rect = playout.bounding_client_rect(&pdom, owner);
@@ -511,20 +538,20 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                         let content = map_rect(Rect { x: 0.0, y: 0.0, width: w, height: h });
                         intersection = intersection
                             .map(map_rect)
-                            .and_then(|r| clip(r, scrolled(content), true, true))
-                            .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, &options.scroll_margin));
+                            .and_then(|r| clip(r, scrolled(content, same_origin_scroll_margin), true, true))
+                            .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, scroll_margin));
                     }
                 } else {
                     let content = Rect { x, y, width: w, height: h };
                     intersection = intersection
                         .map(|r| Rect { x: r.x + x, y: r.y + y, ..r })
-                        .and_then(|r| clip(r, scrolled(content), true, true))
-                        .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, &options.scroll_margin));
+                        .and_then(|r| clip(r, scrolled(content, same_origin_scroll_margin), true, true))
+                        .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, scroll_margin));
                 }
                 if !playout.is_visible(&pdom, owner) || !pdom.is_connected(owner).unwrap_or(false) {
                     intersection = None;
                 }
-                current_viewport = viewport(&pdom, &playout);
+                current_viewport = viewport(&parent, &pdom, &playout);
                 drop(playout);
                 drop(pdom);
                 container = parent.container();

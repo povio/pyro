@@ -900,6 +900,8 @@ pub trait GeometrySource {
     /// the next [`GeometrySource::sync`] ([`GeometrySource::element_style`]
     /// answers from it).
     fn sync_styles(&self, _dom: &Dom, _style: &crate::style::StyleEngine) {}
+    /// Cumulative `(style_nanos, layout_nanos)` measured by the geometry engine on this thread.
+    fn style_and_layout_nanos(&self) -> (u64, u64) { (0, 0) }
     /// The page scrolled: its scrolled elements' offsets (by key) and the viewport's, which
     /// scroll-driven animations follow.
     fn set_scroll(&self, _elements: Vec<(u64, (f64, f64))>, _viewport: (f64, f64)) {}
@@ -1379,6 +1381,11 @@ pub trait GeometrySource {
         _pseudo: &style::selector_parser::PseudoElement,
         _property: &str,
     ) -> Option<String> {
+        None
+    }
+    /// The used `width` / `height` of an outside `::marker` pseudo-element of the list item keyed
+    /// `key` (`None`: no list-item marker box, so the computed value answers).
+    fn marker_used_size(&self, _key: u64, _property: &str) -> Option<String> {
         None
     }
 }

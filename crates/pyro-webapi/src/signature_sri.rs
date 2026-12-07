@@ -596,6 +596,39 @@ pub fn verify(url: &Url, status: u16, headers: &HeaderMap, body: &[&[u8]], keys:
     keys.is_empty() || keys.iter().any(|key| verified.contains(key))
 }
 
+/// Whether an inline `<script>`'s `signature` attribute allows it to execute against its
+/// `integrity` attribute and UTF-8 `body`.
+///
+/// Only syntactically valid `ed25519-<base64 64-byte signature>` tokens in `signature` enforce
+/// verification; when none are present, execution is not blocked. When one or more valid
+/// signatures are present, at least one key in `integrity` must verify at least one signature
+/// over `body`.
+pub fn inline_script_allowed(signature_attr: Option<&str>, integrity_attr: Option<&str>, body: &str) -> bool {
+    let Some(raw_sig) = signature_attr else {
+        return true;
+    };
+    let mut signatures: Vec<Signature> = Vec::new();
+    for token in raw_sig.split_ascii_whitespace() {
+        let expression = token.split('?').next().unwrap_or("");
+        let Some((algorithm, value)) = expression.split_once('-') else { continue };
+        if !algorithm.eq_ignore_ascii_case("ed25519") {
+            continue;
+        }
+        let Ok(bytes) = STANDARD.decode(value) else { continue };
+        let Ok(bytes) = <[u8; 64]>::try_from(bytes) else { continue };
+        signatures.push(Signature::from_bytes(&bytes));
+    }
+    if signatures.is_empty() {
+        return true;
+    }
+    let keys = parse_keys(integrity_attr.unwrap_or_default());
+    let msg = body.as_bytes();
+    keys.iter().any(|key| {
+        VerifyingKey::from_bytes(key)
+            .is_ok_and(|public| signatures.iter().any(|sig| public.verify_strict(msg, sig).is_ok()))
+    })
+}
+
 /// [`verify`] for a response the loader kept ([`capture`]; `None`: it had neither header).
 pub fn verify_facts(facts: Option<&Facts>, body: &[u8], keys: &[Key]) -> bool {
     match facts {
@@ -726,5 +759,19 @@ mod tests {
         // Request components need `;req`, `@status` forbids it.
         assert!(component_value(&url(), 200, &h, "@path", &none).is_none());
         assert!(component_value(&url(), 200, &h, "@status", &req).is_none());
+    }
+
+    #[test]
+    fn inline_script_signatures() {
+        let body = "\n    tests[\"valid signature, valid integrity\"].done();\n  ";
+        let valid_sig = "ed25519-O5fHCyO+T2JZZ91UUFFkkAtKW9mAOQRN2PpSUTXksBBNdX7uYE5d+bupx96arn+6SVRGm2PD8kSsbd6FNHG3AQ==";
+        let valid_key = format!("ed25519-{RFC_KEY}");
+        assert!(inline_script_allowed(None, None, body));
+        assert!(inline_script_allowed(Some("invalid-signature"), None, body));
+        assert!(inline_script_allowed(Some("invalid-signature"), Some(&valid_key), body));
+        assert!(!inline_script_allowed(Some(valid_sig), None, body));
+        assert!(!inline_script_allowed(Some(valid_sig), Some("invalid-integrity"), body));
+        assert!(inline_script_allowed(Some(valid_sig), Some(&valid_key), body));
+        assert!(inline_script_allowed(Some(&format!("ed25519-{} {valid_sig}", "A".repeat(86) + "==")), Some(&valid_key), body));
     }
 }

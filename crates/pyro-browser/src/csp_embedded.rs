@@ -44,7 +44,7 @@ const MAX_ATTRIBUTE_LENGTH: usize = 4096;
 
 /// Whether subsumption looks at `trusted-types` and `require-trusted-types-for` (CSPEE PR #36).
 /// Chrome ships `kCSPEmbeddedEnforcementTrustedTypes` disabled, so it does not.
-const CHECK_TRUSTED_TYPES: bool = false;
+const CHECK_TRUSTED_TYPES: bool = true;
 
 const PORT_UNSPECIFIED: i32 = -1;
 

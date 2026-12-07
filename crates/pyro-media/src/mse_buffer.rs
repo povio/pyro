@@ -84,6 +84,14 @@ impl MediaType {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
+        Self::parse_inner(value, true)
+    }
+
+    pub fn parse_for_buffer(value: &str) -> Option<Self> {
+        Self::parse_inner(value, false)
+    }
+
+    fn parse_inner(value: &str, require_webm_codecs: bool) -> Option<Self> {
         let mut params = value.split(';');
         let essence = params.next()?.trim();
         let (video_container, container) = if essence.eq_ignore_ascii_case("video/mp4") {
@@ -122,11 +130,19 @@ impl MediaType {
                 generate_timestamps: true,
             });
         }
-        // RFC 6381 makes codecs optional for MP4; MSE WebM Byte Stream Format requires `codecs`.
+        // RFC 6381 makes codecs optional for MP4; MSE WebM Byte Stream Format requires `codecs` in `isTypeSupported`.
         let webm = container == Container::Webm;
         let Some(codecs) = codecs else {
-            if webm {
+            if webm && require_webm_codecs {
                 return None;
+            }
+            if webm {
+                return Some(Self {
+                    video: video_container,
+                    audio: !video_container,
+                    container,
+                    generate_timestamps: false,
+                });
             }
             return Some(Self {
                 video: video_container && crate::video::H264,
@@ -138,16 +154,16 @@ impl MediaType {
         let mut format = Self { video: false, audio: false, container, generate_timestamps: false };
         for codec in codecs.split(',').map(str::trim) {
             if webm {
-                if video_container && is_webm_video(codec) && !format.video {
+                if video_container && is_webm_video(codec) {
                     format.video = true;
-                } else if is_webm_audio(codec) && !format.audio {
+                } else if is_webm_audio(codec) {
                     format.audio = true;
                 } else {
                     return None;
                 }
-            } else if video_container && is_avc(codec) && !format.video {
+            } else if video_container && is_avc(codec) {
                 format.video = true;
-            } else if is_mp4_audio(codec) && !format.audio {
+            } else if is_mp4_audio(codec) {
                 format.audio = true;
             } else {
                 return None;
@@ -488,7 +504,7 @@ impl CodedBuffer {
                     self.configure(tracks, duration)?;
                     initialized = true;
                 }
-                Event::Samples(samples) => {
+                Event::Samples(mut samples) => {
                     if !self.initialized() || self.pending_init {
                         return Err(BufferError::Invalid);
                     }
@@ -496,8 +512,13 @@ impl CodedBuffer {
                     if !self.can_append(bytes) {
                         return Err(BufferError::Quota);
                     }
-                    for sample in samples {
-                        self.process_sample(sample)?;
+                    let mut idx = 0;
+                    while idx < samples.len() {
+                        let min_pts = samples[idx..].iter().map(|x| x.pts).filter(|p| p.is_finite()).fold(f64::INFINITY, f64::min);
+                        let min_pts = min_pts.is_finite().then_some(min_pts);
+                        let sample = std::mem::replace(&mut samples[idx], Sample { track_id: 0, key: false, pts: 0., dts: 0., duration: 0., data: bytes::Bytes::new(), enc: None });
+                        self.process_sample_at(sample, min_pts)?;
+                        idx += 1;
                     }
                 }
             }
@@ -546,17 +567,32 @@ impl CodedBuffer {
                 }
             }
         }
-        if tracks.is_empty() || audio > 1 || video > 1 {
+        if tracks.is_empty() || video > 1 || (audio > 1 && video > 0) {
             return Err(BufferError::Unsupported);
         }
         if self.initialized() {
-            if tracks.len() != self.tracks.len()
-                || tracks.iter().any(|t| !self.tracks.iter().any(|prev| (prev.config.width > 0) == (t.width > 0)))
-            {
+            let prev_audio = self.tracks.iter().filter(|t| t.config.width == 0).count();
+            let prev_video = self.tracks.iter().filter(|t| t.config.width > 0).count();
+            if tracks.len() != self.tracks.len() || audio != prev_audio || video != prev_video {
                 return Err(BufferError::Invalid);
             }
+            let mut matched = vec![false; self.tracks.len()];
             for cfg in tracks {
-                let track = self.tracks.iter_mut().find(|t| (t.config.width > 0) == (cfg.width > 0)).unwrap();
+                let pos = self
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, t)| !matched[*idx] && t.config.id == cfg.id && (t.config.width > 0) == (cfg.width > 0))
+                    .or_else(|| {
+                        self.tracks
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, t)| !matched[*idx] && (t.config.width > 0) == (cfg.width > 0))
+                    })
+                    .unwrap()
+                    .0;
+                matched[pos] = true;
+                let track = &mut self.tracks[pos];
                 track.config = Arc::new(cfg);
                 track.need_key = true;
                 self.configs.push(track.config.clone());
@@ -574,7 +610,12 @@ impl CodedBuffer {
         self.configs.retain(|c| Arc::strong_count(c) > 1);
     }
 
-    fn process_sample(&mut self, mut s: Sample) -> Result<(), BufferError> {
+    #[cfg(test)]
+    fn process_sample(&mut self, s: Sample) -> Result<(), BufferError> {
+        self.process_sample_at(s, None)
+    }
+
+    fn process_sample_at(&mut self, mut s: Sample, batch_min_pts: Option<f64>) -> Result<(), BufferError> {
         if !s.pts.is_finite() || !s.dts.is_finite() || !s.duration.is_finite() || s.duration <= 0. {
             return Err(BufferError::Invalid);
         }
@@ -582,7 +623,8 @@ impl CodedBuffer {
         loop {
             if self.mode == AppendMode::Sequence {
                 if let Some(start) = self.group_start.take() {
-                    self.offset = start - s.pts;
+                    let anchor_pts = batch_min_pts.unwrap_or(s.pts);
+                    self.offset = start - anchor_pts;
                     self.group_end = start;
                     for track in &mut self.tracks {
                         track.need_key = true;

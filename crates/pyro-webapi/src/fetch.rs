@@ -216,9 +216,7 @@ pub(crate) fn package_body<'s>(
         ReadKind::Blob => {
             // Fetch "package data" gives the Blob the serialized extracted MIME type; Chrome
             // gives it the raw Content-Type value, lowercased (FormData/URLSearchParams bodies'
-            // `boundary=` spacing and `UTF-8` stay as written). Chrome's: WPT
-            // fetch/api/response/response-consume.html passes in Chrome 158, whose
-            // fetch/content-type/response.window.html fails the rows that want the extraction.
+            // `boundary=` spacing and `UTF-8` stay as written).
             let mime = headers.and_then(headers::HeadersData::content_type_lowercase).unwrap_or_default();
             Ok(s.wrap::<crate::file::Blob>(
                 crate::file::BlobData { bytes: Bytes::from(bytes), mime, file: None },
@@ -260,6 +258,15 @@ pub(crate) struct StreamState {
     /// Bytes the stream delivered while another consumer (a clone that will
     /// read the whole body) kept the chunks: they stay buffered for it.
     cursor: Cell<usize>,
+    /// Controller error callback (`rcError`) registered by `streams.js` `fromBody`.
+    on_error: RefCell<Option<(WeakRealm, Persistent)>>,
+}
+impl StreamState {
+    pub(crate) fn set_error_cb(&self, s: &Scope<'_>, cb: Value<'_>) {
+        if cb.is_function() {
+            *self.on_error.borrow_mut() = Some((s.realm().downgrade(), Persistent::new(s, cb)));
+        }
+    }
 }
 
 pub(crate) struct Body {
@@ -527,7 +534,8 @@ fn split_header_values(value: &str) -> impl Iterator<Item = &str> {
 /// serialization. Collect the complete parameter value before validating it:
 /// a quoted string may span semicolons and have ignored text after its quote.
 fn parse_body_mime(value: &str) -> Option<Mime> {
-    let (essence, mut rest) = value.trim_matches([' ', '\t', '\r', '\n']).split_once(';').unwrap_or((value, ""));
+    let trimmed = value.trim_matches([' ', '\t', '\r', '\n']);
+    let (essence, mut rest) = trimmed.split_once(';').unwrap_or((trimmed, ""));
     let mut mime: Mime = essence.parse().ok()?;
     while !rest.is_empty() {
         rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -696,15 +704,14 @@ pub(crate) fn parse_request<'s>(
         "same-origin" => RequestMode::SameOrigin,
         "no-cors" => RequestMode::NoCors,
         // A navigation request a service worker got (`fetch(event.request)`):
-        // it stays one with no init, and becomes same-origin with one.
+        // it stays navigate with no init (`Sec-Fetch-Dest: empty`, while preserving
+        // top-level cookie attribution), and becomes same-origin with one.
         "navigate" if request_input.as_ref().is_some_and(|r| r.mode == "navigate")
             && string_option(s, init, "mode", "")?.is_empty() =>
         {
             if init.is_nullish() {
-                request.destination = match request_input.as_ref().map(|r| r.destination.as_str()) {
-                    Some("iframe") => Destination::Iframe,
-                    _ => Destination::Document,
-                };
+                request.is_top_level_navigation =
+                    request_input.as_ref().is_some_and(|r| r.destination == "document");
                 RequestMode::Navigate
             } else {
                 RequestMode::SameOrigin
@@ -725,6 +732,10 @@ pub(crate) fn parse_request<'s>(
         "manual" => RedirectMode::Manual,
         _ => return Err(JsError::Type("Invalid fetch redirect mode".into())),
     };
+    let window_option = option(s, init, "window")?;
+    if !window_option.is_undefined() && !window_option.is_null() {
+        return Err(JsError::Type("Failed to execute 'fetch': 'window' property must be null.".into()));
+    }
     // RequestInit `priority` is a RequestPriority enum; fetch has no use for it.
     if !matches!(string_option(s, init, "priority", "auto")?.as_str(), "high" | "low" | "auto") {
         return Err(JsError::Type("Invalid fetch priority".into()));
@@ -806,16 +817,20 @@ pub(crate) fn parse_request<'s>(
         }
         request.body = Some(bytes);
     }
-    // No-cors guarding uses the same native safelist as preflight decisions.
-    if request.mode == RequestMode::NoCors {
+    // No-cors guarding uses the same native safelist as preflight decisions, except when
+    // re-fetching an untampered Request (`fetch(event.request)`), which keeps browser headers such as `Range`.
+    if request.mode == RequestMode::NoCors && !inherited {
         let unsafe_names = pyro_net::cors::unsafe_header_names(&request.headers);
         for name in unsafe_names {
             request.headers.remove(name);
         }
     }
-    // Referrer: init, else the Request input's, else "client" (the document).
+    // Referrer: init, else an inherited Request input's, else "client" (the document).
     let referrer = match option(s, init, "referrer")? {
-        v if v.is_undefined() => request_input.as_ref().map_or_else(|| "client".to_owned(), |r| r.referrer.clone()),
+        v if v.is_undefined() => request_input
+            .as_ref()
+            .filter(|_| inherited)
+            .map_or_else(|| "client".to_owned(), |r| r.referrer.clone()),
         v => crate::request::parse_referrer(page, &dom_string(v)?).map_err(JsError::type_error)?,
     };
     request.referrer = match referrer.as_str() {
@@ -824,7 +839,11 @@ pub(crate) fn parse_request<'s>(
         url => pyro_net::Url::parse(url).ok(),
     };
     let policy = match option(s, init, "referrerPolicy")? {
-        v if v.is_undefined() => request_input.as_ref().map(|r| r.referrer_policy.clone()).unwrap_or_default(),
+        v if v.is_undefined() => request_input
+            .as_ref()
+            .filter(|_| inherited)
+            .map(|r| r.referrer_policy.clone())
+            .unwrap_or_default(),
         v => {
             let policy = dom_string(v)?;
             crate::request::check_referrer_policy(&policy).map_err(JsError::type_error)?;
@@ -920,14 +939,21 @@ pub(crate) fn parse_request<'s>(
         }
         Some(Persistent::new(s, signal))
     };
-    request.origin = Some(s.realm().origin().unwrap_or_else(|| {
-        page.document_url_parsed().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "null".into())
-    }));
-    // A navigation request script re-issues (a service worker's `fetch(event.request)`) is started by that script:
-    // the net layer takes a navigation's initiator from `initiator_origin` alone (Device Bound Session Credentials'
-    // allowed refresh initiators), and without one it would count as the browser's own.
-    if matches!(request.destination, Destination::Document | Destination::Iframe) {
-        request.initiator_origin = request.origin.clone();
+    if let Some(r) = request_input.as_ref().filter(|r| inherited && r.preserved_origin.is_some()) {
+        request.origin = r.preserved_origin.as_ref().expect("checked").clone();
+        request.initiator_origin = r.preserved_initiator_origin.clone();
+        request.initial_site = r.initial_site;
+        request.origin_tainted = r.origin_tainted;
+    } else {
+        request.origin = Some(s.realm().origin().unwrap_or_else(|| {
+            page.document_url_parsed().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "null".into())
+        }));
+        // A navigation request script re-issues (a service worker's `fetch(event.request)`) is started by that script:
+        // the net layer takes a navigation's initiator from `initiator_origin` alone (Device Bound Session Credentials'
+        // allowed refresh initiators), and without one it would count as the browser's own.
+        if matches!(request.destination, Destination::Document | Destination::Iframe) {
+            request.initiator_origin = request.origin.clone();
+        }
     }
     let context = page.fetch_state.context.borrow();
     request.frame_id = context.frame_id.clone();
@@ -1116,9 +1142,20 @@ pub(crate) fn send_pings(
 }
 
 pub(crate) fn install(s: &Scope<'_>) -> JsResult<()> {
-    let function = s.function("fetch", |s, _this, args| fetch_call(s, &args, None, None))?;
+    let function = s.function("fetch", |s, this, args| {
+        if !this.is_undefined() && !this.is_null() && !this.strict_equals(s.global().value()) {
+            let deferred = s.deferred()?;
+            let promise = deferred.promise.get(s);
+            deferred.reject(
+                s,
+                JsError::Type("Failed to execute 'fetch' on 'Window': Illegal invocation.".into()).to_value(s),
+            )?;
+            return Ok(promise);
+        }
+        fetch_call(s, &args, None, None)
+    })?;
     // WebIDL `fetch(input, optional init)`: length 1.
-    function.set_atom("length", s.number(1.0))?;
+    s.set_function_length(function, 1)?;
     s.global().set_atom("fetch", function.value())
 }
 
@@ -1206,6 +1243,11 @@ fn fetch_call<'s>(
         if !lna_allowed(&page, &request.url) {
             return Err(JsError::Type("Failed to fetch".into()));
         }
+        if matches!(request.url.scheme(), "http" | "https")
+            && request.url.port_or_known_default().is_some_and(pyro_net::is_bad_port)
+        {
+            return Err(JsError::Type("Failed to fetch".into()));
+        }
         // CSP `connect-src` (a request the engine makes through `fetch` for another destination
         // is checked as one: a worklet's module, `script-src-elem`; a FontFace's source,
         // `font-src`); blocked, a network error.
@@ -1278,8 +1320,19 @@ fn fetch_call<'s>(
                 let signal = s.unwrap::<AbortSignal>(signal.get(s)).expect("validated signal");
                 *body.abort_signal.borrow_mut() = Some(signal.wrapper.clone());
                 let weak = Rc::downgrade(&body);
-                *body.abort_registration.borrow_mut() = signal.register_native(Box::new(move |_| {
+                let reason_realm = s.realm().downgrade();
+                *body.abort_registration.borrow_mut() = signal.register_native(Box::new(move |page| {
                     if let Some(body) = weak.upgrade() {
+                        if let Some(realm) = reason_realm.upgrade() {
+                            if let Ok(s) = realm.scope() {
+                                let reason = body.abort_error(&s);
+                                let options = crate::structured_clone::transfer_options(&s, None)
+                                    .unwrap_or_else(|_| s.undefined());
+                                if let Ok(wire) = crate::structured_clone::encode_message(&s, reason, options) {
+                                    crate::service_worker::abort_fetch(page, id, wire);
+                                }
+                            }
+                        }
                         body.abort();
                     }
                 }));
@@ -1378,9 +1431,8 @@ fn receive(
             ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
             ResponseEvent::Response(head) => {
                 wire.frontier.response = true;
-                let opaque = head.kind == pyro_net::ResponseKind::Opaque;
-                wire.null_body |= head.kind == pyro_net::ResponseKind::OpaqueRedirect
-                    || matches!(head.status.as_u16(), 204 | 205 | 304)
+                let opaque = matches!(head.kind, pyro_net::ResponseKind::Opaque | pyro_net::ResponseKind::OpaqueRedirect);
+                wire.null_body |= matches!(head.status.as_u16(), 204 | 205 | 304)
                     || (opaque && !wire.keep_opaque);
                 wire.opaque = opaque && !wire.null_body;
                 wire.head = Some(Box::new(head));
@@ -1712,6 +1764,13 @@ impl Body {
         let deferred = s.deferred()?;
         let promise = deferred.promise.get(s);
         let ready = self.is_null() || self.visible_terminal.borrow().is_some();
+        if self.aborted.get() {
+            if let Some(error) = self.error(s) {
+                deferred.reject(s, error)?;
+                self.release_consumer();
+                return Ok(promise);
+            }
+        }
         if already_used {
             deferred.reject(s, JsError::Type("Response body has already been consumed".into()).to_value(s))?;
         } else if let Some(error) = self.error(s) {
@@ -1848,11 +1907,21 @@ impl Body {
         }
     }
     fn abort(&self) {
-        if self.aborted.replace(true) || self.disposed.get() {
+        if self.disposed.get() {
             return;
         }
         {
             let mut wire = self.wire.lock().unwrap();
+            if matches!(*self.visible_terminal.borrow(), Some(Ok(())))
+                && wire.chunks.is_empty()
+                && self.streams.borrow().is_empty()
+                && self.readers.borrow().is_empty()
+            {
+                return;
+            }
+            if self.aborted.replace(true) {
+                return;
+            }
             wire.closed = true;
             wire.clear_body();
             wire.terminal = Some(Err(NetError::Aborted));
@@ -1875,6 +1944,20 @@ impl Body {
         }
         self.settle_readers();
         self.settle_stream_reads();
+        let open_streams = self.streams.borrow().clone();
+        for stream in open_streams {
+            if let Some((weak_realm, cb)) = stream.on_error.borrow_mut().take() {
+                if let Some(realm) = weak_realm.upgrade() {
+                    if let Ok(s) = realm.scope() {
+                        let err = self.abort_error(&s);
+                        if let Some(f) = cb.get(&s).as_object() {
+                            let _ = f.call(None, &[err]);
+                        }
+                    }
+                }
+            }
+            self.close_stream(&stream);
+        }
     }
     fn dispose(&self) {
         self.disposed.set(true);
@@ -1906,6 +1989,7 @@ impl Body {
         self.wire.lock().unwrap().streaming = true;
     }
     fn close_stream(&self, stream: &Rc<StreamState>) {
+        stream.on_error.borrow_mut().take();
         if stream.open.replace(false) {
             stream.cursor.set(0);
             let none_left = {

@@ -138,6 +138,30 @@ struct = "box"
 spec = "https://drafts.csswg.org/css-rhythm/#block-step-size"
 affects = "layout"
 
+[block-step-insert]
+type = "BlockStepInsert"
+initial = "computed::BlockStepInsert::MarginBox"
+struct = "box"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-rhythm/#block-step-insert"
+affects = "layout"
+
+[block-step-align]
+type = "BlockStepAlign"
+initial = "computed::BlockStepAlign::Auto"
+struct = "box"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-rhythm/#block-step-align"
+affects = "layout"
+
+[block-step-round]
+type = "BlockStepRound"
+initial = "computed::BlockStepRound::Up"
+struct = "box"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-rhythm/#block-step-round"
+affects = "layout"
+
 [-x-lang]
 type = "XLang"
 initial = "computed::XLang::get_initial_value()"
@@ -515,6 +539,50 @@ extra_prefixes = ["webkit"]
 ignored_when_colors_disabled = true
 spec = "https://drafts.csswg.org/css-backgrounds/#box-shadow"
 affects = "overflow"
+
+[box-shadow-color]
+type = "Color"
+initial = "computed::Color::currentcolor()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+ignored_when_colors_disabled = true
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-color"
+servo_restyle_damage = "repaint"
+affects = "paint"
+
+[box-shadow-offset]
+type = "BoxShadowOffset"
+initial = "computed::BoxShadowOffset::zero()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-offset"
+affects = "overflow"
+
+[box-shadow-blur]
+type = "NonNegativeLength"
+initial = "computed::NonNegativeLength::zero()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-blur"
+affects = "overflow"
+
+[box-shadow-spread]
+type = "Length"
+initial = "computed::Length::zero()"
+struct = "effects"
+vector = { animation_type = "repeatable_list" }
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-spread"
+affects = "overflow"
+
+[box-shadow-position]
+type = "BoxShadowPosition"
+initial = "computed::BoxShadowPosition::Outset"
+struct = "effects"
+vector = {}
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-borders-4/#box-shadow-position"
+servo_restyle_damage = "repaint"
+affects = "paint"
 
 [break-after]
 type = "BreakBetween"
@@ -983,6 +1051,14 @@ initial = "crate::values::computed::SVGPaint::BLACK"
 struct = "inherited_svg"
 boxed = true
 spec = "https://svgwg.org/svg2-draft/painting.html#SpecifyingFillPaint"
+affects = "paint"
+
+[fill-color]
+type = "Color"
+initial = "computed_value::T::BLACK"
+struct = "inherited_svg"
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#fill-color"
 affects = "paint"
 
 [fill-opacity]
@@ -2292,6 +2368,14 @@ boxed = true
 spec = "https://svgwg.org/svg2-draft/painting.html#SpecifyingStrokePaint"
 affects = "paint"
 
+[stroke-color]
+type = "Color"
+initial = "computed_value::T::TRANSPARENT_BLACK"
+struct = "inherited_svg"
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#stroke-color"
+affects = "paint"
+
 [stroke-dasharray]
 type = "SVGStrokeDashArray"
 initial = "Default::default()"
@@ -2903,7 +2987,6 @@ initial = "computed::HyphenateLimitLines::NoLimit"
 struct = "inherited_text"
 servo_pref = "layout.css.hyphens.enabled"
 spec = "https://drafts.csswg.org/css-text-4/#propdef-hyphenate-limit-lines"
-animation_type = "discrete"
 affects = "layout"
 
 [line-break]
@@ -3184,6 +3267,15 @@ boxed = true
 servo_restyle_damage = "repaint"
 affects = "paint"
 
+[border-clip]
+type = "BorderClip"
+initial = "computed::BorderClip::Normal"
+struct = "border"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-borders-4/#border-clip"
+servo_restyle_damage = "repaint"
+affects = "paint"
+
 [text-overflow]
 type = "TextOverflow"
 initial = "computed::TextOverflow::get_initial_value()"
@@ -3211,6 +3303,24 @@ struct = "text"
 ignored_when_colors_disabled = true
 spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration-color"
 servo_restyle_damage = "recalculate_overflow"
+affects = "paint"
+
+[text-decoration-fill]
+type = "TextDecorationPaint"
+initial = "crate::values::computed::TextDecorationPaint::MatchText"
+struct = "text"
+boxed = true
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#text-decor"
+affects = "paint"
+
+[text-decoration-stroke]
+type = "TextDecorationPaint"
+initial = "crate::values::computed::TextDecorationPaint::MatchText"
+struct = "text"
+boxed = true
+ignored_when_colors_disabled = true
+spec = "https://drafts.fxtf.org/fill-stroke/#text-decor"
 affects = "paint"
 
 [text-decoration-inset]
@@ -4155,7 +4265,6 @@ initial = "computed::TopLayer::None"
 struct = "box"
 engine = "servo"
 spec = "https://drafts.csswg.org/css-position-4/#overlay"
-animation_type = "discrete"
 affects = "layout"
 type = "TopLayer"
 initial = "computed::TopLayer::None"

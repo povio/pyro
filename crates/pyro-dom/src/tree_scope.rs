@@ -667,6 +667,8 @@ pub(crate) struct ScopeIndex {
     /// Lazily built on first semantic query (`nodes_with_role`, `nodes_with_testid`,
     /// `semantic_index_candidates`); `None` until then so non-semantic pages pay 0 bytes / 0 ns.
     semantic: RefCell<Option<Box<SemanticIndex>>>,
+    /// Declarative `shadowrootadoptedstylesheets` attribute value stored out-of-line from `Node`.
+    pub(crate) adopted_stylesheets: Option<String>,
 }
 
 impl Dom {

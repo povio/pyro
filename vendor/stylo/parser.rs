@@ -435,6 +435,162 @@ impl Parse for crate::OwnedStr {
 
 impl Parse for UnicodeRange {
     fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        Ok(UnicodeRange::parse(input)?)
+        if let Ok(range) = input.try_parse(UnicodeRange::parse) {
+            return Ok(range);
+        }
+        // Comments between tokens are valid CSS separators inside `<urange>`
+        // (`u/**/+/**/a/**/?`), whereas whitespace is not (`u +a`).
+        parse_urange_with_comments(input).map_err(|()| ParseError::custom(style_traits::StyleParseErrorKind::UnspecifiedError))
     }
+}
+
+fn parse_urange_with_comments(input: &mut Parser) -> Result<UnicodeRange, ()> {
+    use cssparser::{BasicParseErrorKind, Token};
+
+    fn is_hex(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    fn next_non_comment<'i>(input: &mut Parser<'i>) -> Option<(Token<'i>, &'i str)> {
+        loop {
+            let start = input.position();
+            match input.next_including_whitespace_and_comments() {
+                Ok(Token::Comment(_)) => continue,
+                Ok(tok) => {
+                    let tok = tok.clone();
+                    let raw = input.slice_from(start);
+                    return Some((tok, raw));
+                }
+                Err(e) if matches!(e.kind, BasicParseErrorKind::EndOfInput) => return None,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    // Consume the initial `u` / `U` ident without leading whitespace issues (Parser::next_including_whitespace
+    // skips leading whitespace before calling `parse` via caller, wait: next() skips leading whitespace too;
+    // actually `Parse::parse` starts right at the first non-whitespace token!).
+    let Ok(u) = input.expect_ident() else { return Err(()) };
+    if !u.eq_ignore_ascii_case("u") {
+        return Err(());
+    }
+
+    let Some((tok, raw)) = next_non_comment(input) else { return Err(()) };
+    enum AfterPlus<'a> {
+        WithPlus(&'a str),
+        DelimPlus,
+    }
+    let after = match tok {
+        Token::Delim('+') => AfterPlus::DelimPlus,
+        Token::Number { has_sign: true, .. } | Token::Dimension { has_sign: true, .. } if raw.starts_with('+') => {
+            AfterPlus::WithPlus(&raw[1..])
+        }
+        _ => return Err(()),
+    };
+
+    // Collect start hex + optional '?' wildcard / '-end' according to CSS Syntax § 5.4.
+    let mut start_str = String::new();
+    let mut end_str: Option<String> = None;
+    let mut questions = 0usize;
+
+    let first_part = match after {
+        AfterPlus::WithPlus(s) => Some((None, s)),
+        AfterPlus::DelimPlus => {
+            let Some((t2, r2)) = next_non_comment(input) else { return Err(()) };
+            Some((Some(t2), r2))
+        }
+    };
+
+    let (t2, r2) = first_part.ok_or(())?;
+    match t2 {
+        Some(Token::WhiteSpace(_)) => return Err(()),
+        Some(Token::Delim('?')) => {
+            questions = 1;
+        }
+        Some(Token::Ident(_)) => {
+            if let Some((a, b)) = r2.split_once('-') {
+                if !is_hex(a) {
+                    return Err(());
+                }
+                start_str.push_str(a);
+                if b.is_empty() {
+                    return Err(());
+                }
+                end_str = Some(b.to_owned());
+            } else {
+                start_str.push_str(r2);
+            }
+        }
+        Some(Token::Number { has_sign: false, .. }) | Some(Token::Dimension { has_sign: false, .. }) => {
+            start_str.push_str(r2);
+        }
+        // Handle `+` attached to number/dimension before comments (`AfterPlus::WithPlus`).
+        None => {
+            start_str.push_str(r2);
+        }
+        _ => return Err(()),
+    }
+
+    if !start_str.is_empty() && !is_hex(&start_str) {
+        return Err(());
+    }
+
+    // Read trailing `?` delimiters or `-end` tokens (only separated by comments, no whitespace).
+    if end_str.is_none() {
+        let mut saw_question = questions > 0;
+        loop {
+            let state = input.state();
+            let Some((ntok, nraw)) = next_non_comment(input) else { break };
+            match ntok {
+                Token::Delim('?') => {
+                    saw_question = true;
+                    questions += 1;
+                }
+                Token::Number { has_sign: true, .. }
+                | Token::Dimension { has_sign: true, .. }
+                | Token::Ident(_)
+                    if !saw_question && nraw.starts_with('-') =>
+                {
+                    end_str = Some(nraw[1..].to_owned());
+                    break;
+                }
+                _ => {
+                    input.reset(&state);
+                    break;
+                }
+            }
+        }
+    }
+
+    let total = start_str.len() + questions;
+    if total == 0 || total > 6 {
+        return Err(());
+    }
+
+    let (start, end) = if questions > 0 {
+        let base = if start_str.is_empty() {
+            0
+        } else {
+            u32::from_str_radix(&start_str, 16).map_err(|_| ())?
+        };
+        let shift = (questions * 4) as u32;
+        let lo = base << shift;
+        let hi = lo | ((1u32 << shift) - 1);
+        (lo, hi)
+    } else if let Some(end_s) = end_str {
+        if end_s.len() > 6 || !is_hex(&end_s) {
+            return Err(());
+        }
+        let lo = u32::from_str_radix(&start_str, 16).map_err(|_| ())?;
+        let hi = u32::from_str_radix(&end_s, 16).map_err(|_| ())?;
+        (lo, hi)
+    } else {
+        let v = u32::from_str_radix(&start_str, 16).map_err(|_| ())?;
+        (v, v)
+    };
+
+    if start > end || end > 0x10FFFF {
+        return Err(());
+    }
+    Ok(UnicodeRange { start, end })
 }

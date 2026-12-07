@@ -5,7 +5,7 @@ use crate::compute::common::alignment::child_first_baseline;
 use crate::geometry::{AbstractAxis, Line, Size};
 use crate::style::{AlignContent, AlignContentKeyword, AvailableSpace, LengthPercentageAuto};
 use crate::style_helpers::TaffyMinContent;
-use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
+use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode, TableRowGroupsPlan};
 use crate::util::sys::{f32_max, f32_min, GridTrackVec, Vec};
 use crate::util::{FrontBackVecBuilder, MaybeMath, ResolveOrZero};
 use crate::CompactLength;
@@ -86,6 +86,8 @@ where
     axis: AbstractAxis,
     /// The available grid space
     inner_node_size: Size<Option<f32>>,
+    /// pyro: synthesized baseline fractions when resolving tracks with baseline-aligned items
+    baseline_synthesis: Option<Size<f32>>,
 }
 
 impl<Tree, EstimateFunction> IntrinsicSizeMeasurer<'_, '_, Tree, EstimateFunction>
@@ -138,7 +140,15 @@ where
         let grid_area_size = self.grid_area_size(item, axis_tracks);
         let available_space = grid_area_size.with(self.axis, None);
         let margin_axis_sums = self.margins_axis_sums_with_baseline_shims(item, available_space.width);
-        let contribution = item.max_content_contribution_cached(self.axis, self.tree, grid_area_size, available_space);
+        let contribution = if self
+            .baseline_synthesis
+            .is_some_and(|synthesis| item.has_size_dependent_synthesized_baseline(self.axis, synthesis.get(self.axis)))
+            && grid_area_size.get(self.axis).is_none()
+        {
+            item.min_content_contribution_cached(self.axis, self.tree, grid_area_size, available_space)
+        } else {
+            item.max_content_contribution_cached(self.axis, self.tree, grid_area_size, available_space)
+        };
         contribution + margin_axis_sums.get(self.axis)
     }
 
@@ -281,11 +291,12 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     items: &mut [GridItem],
     get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
     baselines: Option<BaselineParams>,
-    table_rows: bool,
+    table_rows: Option<(crate::tree::NodeId, fn(&Tree, crate::tree::NodeId, &mut [f32], Option<f32>))>,
     // pyro: the tracks to size from their items (the others are as their items sized them
     // last time: `table_reuse`), and where to keep the tracks as their items sized them.
     only_tracks: Option<&[bool]>,
     sized: Option<&mut GridTrackVec<GridTrack>>,
+    table_row_groups: Option<&mut TableRowGroupsPlan>,
 ) {
     // 11.4 Initialise Track sizes
     // Initialize each track’s base size and growth limit.
@@ -338,13 +349,16 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     // Note that tracks with an intrinsic min track sizing function can still grow beyond
     // a fixed growth limit (e.g. minmax(auto, 0px)), so they cannot be skipped.
     // (A grid sized again in part was not skipped when its state was recorded: `sized`.)
-    if only_tracks.is_none() && axis_tracks.iter().all(|track| {
-        track.base_size == track.growth_limit
-            && track
-                .min_track_sizing_function
-                .definite_value(percentage_basis, |val, basis| tree.calc(val, basis))
-                .is_some()
-    }) {
+    if table_row_groups.is_none()
+        && only_tracks.is_none()
+        && axis_tracks.iter().all(|track| {
+            track.base_size == track.growth_limit
+                && track
+                    .min_track_sizing_function
+                    .definite_value(percentage_basis, |val, basis| tree.calc(val, basis))
+                    .is_some()
+        })
+    {
         return;
     }
 
@@ -367,6 +381,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     }
 
     // 11.5 Resolve Intrinsic Track Sizes
+    let baseline_synthesis = baselines.map(|params| params.synthesis);
     resolve_intrinsic_track_sizes(
         tree,
         axis,
@@ -376,8 +391,9 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
         available_grid_space.get(axis),
         inner_node_size,
         get_track_size_estimate,
-        table_rows && axis == AbstractAxis::Block,
+        table_rows.is_some() && axis == AbstractAxis::Block,
         only_tracks,
+        baseline_synthesis,
     );
     if let Some(sized) = sized {
         sized.clear();
@@ -415,16 +431,35 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
         axis_available_space_for_expansion,
         inner_node_size,
         get_track_size_estimate,
+        baseline_synthesis,
     );
+
+    // pyro: resolve table row-group/row percentage and group heights before stretching remaining auto tracks.
+    if let Some((table_node, distribute)) = table_rows.filter(|_| axis == AbstractAxis::Block) {
+        let mut sizes: Vec<f32> = axis_tracks.iter().map(|track| track.base_size).collect();
+        distribute(tree, table_node, &mut sizes, inner_node_size.height);
+        for (track, size) in axis_tracks.iter_mut().zip(sizes) {
+            track.base_size = size;
+            track.growth_limit = track.growth_limit.max(size);
+        }
+    }
 
     // 11.8. Stretch auto Tracks
     // This step expands tracks that have an auto max track sizing function by dividing any remaining positive, definite free space equally amongst them.
-    if axis_alignment == AlignContent::STRETCH {
+    if let Some(groups) = table_row_groups {
+        distribute_table_row_heights(
+            axis_tracks,
+            axis_min_size,
+            axis_available_space_for_expansion,
+            axis_alignment == AlignContent::STRETCH,
+            groups,
+        );
+    } else if axis_alignment == AlignContent::STRETCH {
         stretch_auto_tracks(
             axis_tracks,
             axis_min_size,
             axis_available_space_for_expansion,
-            table_rows && axis == AbstractAxis::Block,
+            table_rows.is_some() && axis == AbstractAxis::Block,
         );
     }
 }
@@ -544,6 +579,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     get_track_size_estimate: impl Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
     table_rows: bool,
     only_tracks: Option<&[bool]>,
+    baseline_synthesis: Option<Size<f32>>,
 ) {
     if items.is_empty() {
         axis_tracks
@@ -596,7 +632,18 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     }
     let (mut items, non_flex_item_count) = partitioned_items.into_vec();
     if needs_sort {
-        items[..non_flex_item_count].sort_by_key(|item| item.span(axis));
+        if table_rows && axis == AbstractAxis::Block {
+            items[..non_flex_item_count].sort_by_key(|item| {
+                let span = item.span(axis);
+                if span <= 1 {
+                    (0u16, 0usize, 0u16)
+                } else {
+                    (1u16, item.track_range_excluding_lines(axis).end, span)
+                }
+            });
+        } else {
+            items[..non_flex_item_count].sort_by_key(|item| item.span(axis));
+        }
     }
     let items = items.as_mut_slice();
 
@@ -612,8 +659,14 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     // Also, minimum contribution <= min-content contribution <= max-content contribution.
 
     let axis_inner_node_size = inner_node_size.get(axis);
-    let mut item_sizer =
-        IntrinsicSizeMeasurer { tree, other_axis_tracks, axis, inner_node_size, get_track_size_estimate };
+    let mut item_sizer = IntrinsicSizeMeasurer {
+        tree,
+        other_axis_tracks,
+        axis,
+        inner_node_size,
+        get_track_size_estimate,
+        baseline_synthesis,
+    };
 
     let mut batched_item_iterator = ItemBatcher::new(axis);
     while let Some((batch, is_flex)) = batched_item_iterator.next(items) {
@@ -1327,9 +1380,16 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
     axis_available_space_for_expansion: AvailableSpace,
     inner_node_size: Size<Option<f32>>,
     get_track_size_estimate: impl Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
+    baseline_synthesis: Option<Size<f32>>,
 ) {
-    let mut item_sizer =
-        IntrinsicSizeMeasurer { tree, other_axis_tracks, axis, inner_node_size, get_track_size_estimate };
+    let mut item_sizer = IntrinsicSizeMeasurer {
+        tree,
+        other_axis_tracks,
+        axis,
+        inner_node_size,
+        get_track_size_estimate,
+        baseline_synthesis,
+    };
 
     // First, find the grid’s used flex fraction:
     let flex_fraction = match axis_available_space_for_expansion {
@@ -1612,4 +1672,207 @@ fn distribute_space_up_to_limits(
     }
 
     space_to_distribute
+}
+
+/// pyro: distribute row-group (`tbody`/`thead`/`tfoot`) specified heights and remaining table block-size
+/// across table rows after intrinsic row sizing, honoring constrained rows, percentage rows, empty
+/// row groups, and CSS Tables section priority (`tbody` over `thead`/`tfoot`; auto > px > %).
+fn distribute_table_row_heights(
+    axis_tracks: &mut [GridTrack],
+    axis_min_size: Option<f32>,
+    axis_available_space_for_expansion: AvailableSpace,
+    stretch: bool,
+    plan: &mut TableRowGroupsPlan,
+) {
+    let dom_row_count = plan.row_constrained.len().min(axis_tracks.len() / 2);
+    plan.empty_group_heights.clear();
+    plan.empty_group_heights.resize(plan.groups.len(), 0.0);
+    if plan.groups.is_empty() {
+        return;
+    }
+
+    let mut local_constrained = plan.row_constrained.clone();
+    let gutters_total: f32 =
+        axis_tracks.iter().enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, t)| t.base_size).sum();
+
+    let definite_table_height: Option<f32> = match axis_available_space_for_expansion {
+        AvailableSpace::Definite(size) => Some(f32_max(size, axis_min_size.unwrap_or(0.0))),
+        _ => axis_min_size,
+    };
+    let pct_basis: Option<f32> = match axis_available_space_for_expansion {
+        AvailableSpace::Definite(size) => Some(f32_max(0.0, size - gutters_total)),
+        _ => None,
+    };
+    let mut remaining_pct_budget = pct_basis.unwrap_or(0.0);
+
+    let group_height = |tracks: &[GridTrack], start: usize, end: usize, empty_h: f32| -> f32 {
+        let end = end.min(dom_row_count);
+        if start >= end {
+            return empty_h;
+        }
+        let rows_sum: f32 = (start..end).map(|r| tracks[2 * r + 1].base_size).sum();
+        let internal_gutters: f32 = (start..end - 1).map(|r| tracks[2 * r + 2].base_size).sum();
+        rows_sum + internal_gutters
+    };
+
+    let distribute_to_group = |tracks: &mut [GridTrack],
+                               empty_h: &mut f32,
+                               start: usize,
+                               end: usize,
+                               excess: f32,
+                               constrained: &[bool]| {
+        if excess <= 0.0 {
+            return;
+        }
+        let end = end.min(dom_row_count);
+        if start >= end {
+            *empty_h += excess;
+            return;
+        }
+        let mut targets: Vec<usize> = (start..end).filter(|&r| !constrained[r]).collect();
+        if targets.is_empty() {
+            targets = (start..end).collect();
+        }
+        let total_base: f32 = targets.iter().map(|&r| tracks[2 * r + 1].base_size).sum();
+        if total_base > 0.0 {
+            for &r in &targets {
+                tracks[2 * r + 1].base_size += excess * (tracks[2 * r + 1].base_size / total_base);
+            }
+        } else if !targets.is_empty() {
+            let share = excess / targets.len() as f32;
+            for &r in &targets {
+                tracks[2 * r + 1].base_size += share;
+            }
+        }
+    };
+
+    // Phase 1: apply each group's own specified height (length or resolved %) and row % heights.
+    for (gi, group) in plan.groups.iter().enumerate() {
+        let target_h = match (group.length_height, group.percent_height, pct_basis) {
+            (Some(len), _, _) => Some(len),
+            (None, Some(pct), Some(basis)) => {
+                let alloc = f32_min(f32_max(0.0, pct) * basis, remaining_pct_budget);
+                remaining_pct_budget = f32_max(0.0, remaining_pct_budget - alloc);
+                Some(alloc)
+            }
+            _ => None,
+        };
+        if let Some(gh) = target_h {
+            let end = group.row_end.min(dom_row_count);
+            for r in group.row_start..end {
+                if let Some(pct) = plan.row_percent_height.get(r).copied().flatten() {
+                    let row_target = f32_max(0.0, f32_max(0.0, pct) * gh - plan.collapsed_gutter);
+                    let track = &mut axis_tracks[2 * r + 1];
+                    if row_target > track.base_size {
+                        track.base_size = row_target;
+                    }
+                    local_constrained[r] = true;
+                }
+            }
+            let current = group_height(axis_tracks, group.row_start, group.row_end, plan.empty_group_heights[gi]);
+            if gh > current {
+                distribute_to_group(
+                    axis_tracks,
+                    &mut plan.empty_group_heights[gi],
+                    group.row_start,
+                    group.row_end,
+                    gh - current,
+                    &local_constrained,
+                );
+            }
+        }
+    }
+
+    // Phase 2: distribute remaining table height across sections.
+    if !stretch {
+        return;
+    }
+    let Some(table_h) = definite_table_height else {
+        return;
+    };
+    let used_space: f32 =
+        axis_tracks.iter().map(|t| t.base_size).sum::<f32>() + plan.empty_group_heights.iter().sum::<f32>();
+    let excess = table_h - used_space;
+    if excess <= 0.0 {
+        return;
+    }
+
+    let tier = |gi: usize| -> u8 {
+        let g = &plan.groups[gi];
+        if g.length_height.is_none() && g.percent_height.is_none() {
+            let end = g.row_end.min(dom_row_count);
+            if g.row_start >= end {
+                2
+            } else if (g.row_start..end)
+                .any(|r| !local_constrained[r] && !plan.row_collapsed.get(r).copied().unwrap_or(false))
+            {
+                0
+            } else {
+                1
+            }
+        } else if g.length_height.is_some() {
+            3
+        } else {
+            4
+        }
+    };
+    // When both a `tbody` and a `thead`/`tfoot` have non-zero unconstrained rows, distribute
+    // across all of them (WPT `extra-height-given-to-all-row-groups-004`). Otherwise `tbody`
+    // takes priority over `thead`/`tfoot`.
+    let has_non_empty_unconstrained_body = plan.groups.iter().enumerate().any(|(gi, g)| {
+        g.is_tbody
+            && tier(gi) == 0
+            && group_height(axis_tracks, g.row_start, g.row_end, plan.empty_group_heights[gi]) > 0.0
+    });
+    let has_non_empty_unconstrained_other = plan.groups.iter().enumerate().any(|(gi, g)| {
+        !g.is_tbody
+            && tier(gi) == 0
+            && group_height(axis_tracks, g.row_start, g.row_end, plan.empty_group_heights[gi]) > 0.0
+    });
+    let all_groups_share = has_non_empty_unconstrained_body && has_non_empty_unconstrained_other;
+
+    let has_tbody = plan.groups.iter().any(|g| g.is_tbody);
+    let pool: Vec<usize> = (0..plan.groups.len())
+        .filter(|&gi| all_groups_share || !has_tbody || plan.groups[gi].is_tbody)
+        .collect();
+    if pool.is_empty() {
+        return;
+    }
+
+    let min_tier = pool.iter().map(|&gi| tier(gi)).min().unwrap_or(4);
+    let winners: Vec<usize> = pool.into_iter().filter(|&gi| tier(gi) == min_tier).collect();
+    let winner_heights: Vec<f32> = winners
+        .iter()
+        .map(|&gi| {
+            let g = &plan.groups[gi];
+            group_height(axis_tracks, g.row_start, g.row_end, plan.empty_group_heights[gi])
+        })
+        .collect();
+    let total_h: f32 = winner_heights.iter().sum();
+    if total_h > 0.0 {
+        for (&gi, &h) in winners.iter().zip(&winner_heights) {
+            let g = &plan.groups[gi];
+            distribute_to_group(
+                axis_tracks,
+                &mut plan.empty_group_heights[gi],
+                g.row_start,
+                g.row_end,
+                excess * (h / total_h),
+                &local_constrained,
+            );
+        }
+    } else if !winners.is_empty() {
+        let share = excess / winners.len() as f32;
+        for &gi in &winners {
+            let g = &plan.groups[gi];
+            distribute_to_group(
+                axis_tracks,
+                &mut plan.empty_group_heights[gi],
+                g.row_start,
+                g.row_end,
+                share,
+                &local_constrained,
+            );
+        }
+    }
 }

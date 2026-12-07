@@ -109,6 +109,16 @@ impl FrameHost {
             state.target
         };
         if let Some(page) = self.page_dom(target).filter(|p| !p.is_disposed()) {
+            if focused {
+                if let Some(chain) = self.focus_chain(target) {
+                    let seq = pyro_webapi::next_focus_seq();
+                    for link in &chain {
+                        if let Some(p) = &link.page_dom {
+                            p.set_sw_focus_seq(seq);
+                        }
+                    }
+                }
+            }
             pyro_webapi::input::fire_window_focus_transition(&page, focused);
         }
     }
@@ -180,11 +190,19 @@ impl FrameHost {
                 return false;
             }
             if let (Some(page), Some(owner)) = (&pair[0].page_dom, pair[1].owner) {
-                pyro_webapi::input::focus_element_with_transition(page, owner, token);
+                pyro_webapi::input::focus_owner_with_transition(page, owner, token);
             }
         }
         if !self.focus_chain_current(&chain, token) {
             return false;
+        }
+        if !matches!(target, FocusTarget::Blur(_)) {
+            let seq = pyro_webapi::next_focus_seq();
+            for link in &chain {
+                if let Some(p) = &link.page_dom {
+                    p.set_sw_focus_seq(seq);
+                }
+            }
         }
         // Window `blur`/`focus` follow the focused frame (the leaf), as in Chrome: the previous
         // focused frame's Window gets `blur` even when it stays an ancestor of the new one

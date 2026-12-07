@@ -93,7 +93,7 @@ fn describe<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Target>> {
 /// Whether two documents can script each other (same origin, and the same agent cluster: documents
 /// of one origin under different Document-Isolation-Policies cannot, as `frames_same_origin`
 /// answers for frame access).
-fn same_origin(a: &PageDom, b: &PageDom) -> bool {
+pub(crate) fn same_origin(a: &PageDom, b: &PageDom) -> bool {
     a.origin_key() == b.origin_key() && a.agent_cluster() == b.agent_cluster() && a.document_isolation() == b.document_isolation()
 }
 

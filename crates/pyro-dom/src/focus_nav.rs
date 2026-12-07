@@ -443,10 +443,12 @@ impl<'a> FocusNavigation<'a> {
     }
 
     /// Sequential navigation lands on `i`: a focusable area with a
-    /// non-negative tabindex, not a slot, not a host that delegates focus.
+    /// non-negative tabindex, not a display:contents slot, not a host that delegates focus.
     fn tabbable(&self, i: u32, area: &dyn Fn(NodeId) -> bool) -> bool {
+        let slot_has_box = self.is_slot(i)
+            && self.layout.is_some_and(|l| !l.computed(self.dom, self.id_of(i)).display_contents);
         self.tabindex_attr(i).unwrap_or(0) >= 0
-            && !self.is_slot(i)
+            && (!self.is_slot(i) || slot_has_box)
             && !self.delegates_focus_idx(i)
             && area(self.id_of(i))
             && self.radio_group_target(i, area)

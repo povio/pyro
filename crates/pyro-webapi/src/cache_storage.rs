@@ -251,6 +251,7 @@ struct Stored {
     headers: Vec<(String, String)>,
     redirected: bool,
     timing_allow_failed: bool,
+    internal_head: Option<(u16, Vec<(String, String)>)>,
     /// In the pieces the network delivered it in, which whatever else keeps
     /// the response's bytes (the protocol's body store) shares.
     body: Option<Vec<Bytes>>,
@@ -364,6 +365,7 @@ fn begin_put<'s>(
                     headers: snap.headers,
                     redirected: snap.redirected,
                     timing_allow_failed: snap.timing_allow_failed,
+                    internal_head: snap.internal_head,
                     body,
                 };
                 finish(s, Ok(Entry { url, request_url, method, headers, is_reload_navigation, is_history_navigation, response: Arc::new(stored) }));
@@ -481,7 +483,7 @@ fn query(a: &pyro_js::Args<'_>, at: usize) -> JsResult<Option<Query>> {
 }
 
 fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<Value<'s>> {
-    crate::response::stored(
+    crate::response::stored_with_internal_head(
         s,
         stored.corp.as_deref(),
         &stored.kind,
@@ -494,6 +496,7 @@ fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<V
         stored.redirected,
         stored.timing_allow_failed,
         stored.body.clone(),
+        stored.internal_head.as_ref(),
     )
 }
 
@@ -791,13 +794,13 @@ pub(crate) fn caches<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s
     if page.is_disposed() {
         return Err(JsError::ContextDestroyed);
     }
-    let Some(origin) = crate::storage::tuple_origin(s, page) else {
-        return Err(JsError::dom(
-            "SecurityError",
-            "Failed to read the 'caches' property: Cache storage is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag.",
-        ));
+    // `[SecureContext]`: opaque origins (e.g. sandboxed iframes on HTTPS) still
+    // expose `CacheStorage`, whose operations reject with `SecurityError`.
+    let trustworthy = match crate::storage::tuple_origin(s, page) {
+        Some(origin) => pyro_net::Url::parse(&origin).is_ok_and(|u| pyro_net::is_potentially_trustworthy_url(&u)),
+        None => page.document_url_parsed().is_some_and(|u| pyro_net::is_potentially_trustworthy_url(&u)),
     };
-    if !pyro_net::Url::parse(&origin).is_ok_and(|u| pyro_net::is_potentially_trustworthy_url(&u)) {
+    if !trustworthy {
         return Ok(s.undefined());
     }
     module(s, page)?.get_atom("caches")
@@ -875,6 +878,7 @@ mod tests {
                 headers: Vec::new(),
                 redirected: false,
                 timing_allow_failed: false,
+                internal_head: None,
                 body: Some(vec![Bytes::from_static(body)]),
             }),
         })

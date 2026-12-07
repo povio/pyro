@@ -168,6 +168,13 @@ fn run(realm: &WeakRealm, handle: u32, did_timeout: bool) {
         let callback = entry.callback.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
         // scheduler.yield() from an idle callback continues at background
         // priority (the callback's call ends with its microtask checkpoint).
+        let _span = pyro_webapi::perf::script::ScriptSpan::begin(
+            &w.target.page,
+            &scope,
+            pyro_webapi::perf::script::ScriptKind::UserCallback,
+            pyro_webapi::perf::script::Invoker::Fixed("IdleRequestCallback"),
+            Some(callback),
+        );
         pyro_webapi::with_idle_scheduling_state(&w.target.page, || callback.call(None, &[deadline]))
     })();
     w.idle_period_end.set(outer);

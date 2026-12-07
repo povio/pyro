@@ -116,9 +116,9 @@ pub(crate) fn kind(doc: &BaseDocument, id: NodeId) -> Kind {
     }
 }
 
-/// Whether the node is a replaced element (`img`, `canvas`, ...).
+/// Whether the node is a replaced element or replaced form control (`img`, `input`, ...).
 fn is_replaced(node: &Node) -> bool {
-    node.data.downcast_element().is_some_and(super::replaced::is_replaced)
+    node.data.downcast_element().is_some_and(super::replaced::is_replaced_for_display_fixup)
 }
 
 /// Whether the node is an element (or pseudo-element) with `display: contents`.

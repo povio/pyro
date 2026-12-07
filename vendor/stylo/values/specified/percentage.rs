@@ -6,7 +6,7 @@
 
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
-use crate::typed_om::{ToTyped, TypedValue};
+use crate::typed_om::{NumericBaseType, ToTyped, TypedValue};
 use crate::values::computed::percentage::Percentage as ComputedPercentage;
 use crate::values::computed::{Context, ToComputedValue};
 use crate::values::generics::{NonNegative, Optional};
@@ -279,6 +279,21 @@ impl Percentage {
             UnpackedMut::Boxed(calc) => {
                 calc.clamping_mode = AllowedNumericType::ZeroToOne;
             },
+        }
+    }
+
+    /// Consumes this percentage and returns its `CalcNode` representation and whether it was
+    /// specified via a CSS math function (`calc()`, etc.).
+    pub fn into_calc_node_and_is_calc(self) -> (CalcNode, bool) {
+        match self.0.extract() {
+            Extracted::Inline((), unit_value) => (
+                CalcNode::Leaf(Leaf::Percentage(CalcPercentageLeaf::new(
+                    unit_value,
+                    Optional::Some(NumericBaseType::Percent),
+                ))),
+                false,
+            ),
+            Extracted::Boxed(calc) => (calc.node, true),
         }
     }
 }

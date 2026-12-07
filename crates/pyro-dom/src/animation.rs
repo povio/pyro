@@ -370,9 +370,9 @@ pub fn transition_value(
     let physical = PropertyDeclarationId::Longhand(id.to_physical(after.writing_mode));
     let from = transition_endpoint_value(physical, before)?;
     let to = transition_endpoint_value(physical, after)?;
-    // `display` to or from `none` shows the other value throughout, `none` only at its end
-    // (css-display-4 §2.1, Stylo's `Animate for Display`, which the discrete path skips).
-    if longhand == "display" {
+    // `display` and `overlay` to or from `none` show the other value throughout, `none` only at
+    // its end (css-display-4 §2.1, css-position-4 #overlay, which the discrete path skips).
+    if matches!(longhand, "display" | "overlay") {
         let (a, b) = (before.computed_value_to_string(physical), after.computed_value_to_string(physical));
         return Some(TransitionValue::Text(match (a == "none", b == "none") {
             (false, true) => if eased < 1.0 { a } else { b },
@@ -537,6 +537,59 @@ pub fn same_computed_value(longhand: &str, a: &crate::timing::StyleSnapshot, b: 
     let Some(id) = crate::stylo::property_id(longhand) else { return false };
     let Some(id) = id.as_shorthand().err() else { return false };
     transition_endpoint_css(id, a) == transition_endpoint_css(id, b)
+}
+
+/// Whether `style` uses font-relative or writing-mode-relative units.
+pub fn uses_font_relative_units(style: &style::properties::ComputedValues) -> bool {
+    style
+        .flags
+        .contains(style::computed_value_flags::ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS)
+}
+
+/// Whether `longhand`'s computed value in `style` comes from its inheritance parent (explicit
+/// `inherit`, `unset` on an inherited property, or no non-reverted declaration on an inherited
+/// property).
+pub fn is_inherited_longhand(style: &style::properties::ComputedValues, longhand: &str) -> bool {
+    use style::properties::{CSSWideKeyword, PropertyDeclaration, PropertyDeclarationId};
+    use style::rule_tree::{CascadeOrigin, RuleCascadeFlags};
+    let Some(id) = crate::stylo::property_id(longhand) else { return false };
+    let Some(PropertyDeclarationId::Longhand(target)) = id.as_shorthand().err() else {
+        return false;
+    };
+    let physical = target.to_physical(style.writing_mode);
+    for node in style.rules().self_and_ancestors() {
+        let priority = node.cascade_priority();
+        if priority.flags().intersects(RuleCascadeFlags::STARTING_STYLE) {
+            continue;
+        }
+        let origin = priority.cascade_level().origin();
+        if matches!(origin, CascadeOrigin::Transitions | CascadeOrigin::Animations) {
+            continue;
+        }
+        let Some(source) = node.style_source() else { continue };
+        let decision = source.get().with_read(|block| {
+            for decl in block.declarations().iter().rev() {
+                let PropertyDeclarationId::Longhand(decl_id) = decl.id() else { continue };
+                if decl_id != target && decl_id.to_physical(style.writing_mode) != physical {
+                    continue;
+                }
+                return match decl {
+                    PropertyDeclaration::CSSWideKeyword(wide) => match wide.keyword {
+                        CSSWideKeyword::Revert | CSSWideKeyword::RevertLayer | CSSWideKeyword::RevertRule => continue,
+                        CSSWideKeyword::Inherit => Some(true),
+                        CSSWideKeyword::Unset => Some(decl_id.inherited()),
+                        _ => Some(false),
+                    },
+                    _ => Some(false),
+                };
+            }
+            None
+        });
+        if let Some(inherited) = decision {
+            return inherited;
+        }
+    }
+    target.inherited()
 }
 
 /// Whether an interpolated transform is one Stylo defers (`interpolatematrix()`,

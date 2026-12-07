@@ -71,7 +71,7 @@
     // the buffer by up to 8 bytes and back (at its maximum, it counts as tracking).
     const abResize = AB.prototype.resize, typedByteLength = getter(typedProto, 'byteLength');
     function tracksLength(view, buffer, offset, viewBytes) {
-        if (!call(abResizable, buffer)) return false;
+        if (call(objectTag, buffer) !== '[object ArrayBuffer]' || !call(abResizable, buffer)) return false;
         const length = call(abLength, buffer), before = call(viewBytes, view);
         const room = call(abMax, buffer) - length;
         if (length - offset - before >= 8 || length - offset - before < 0) return false;
@@ -92,7 +92,7 @@
     // encoded, and the MessagePorts it transfers. Worker messages always cross
     // a VM, so transferring a buffer is a copy followed by a detach, which is
     // what the sender can observe.
-    const none = [[], [], [], [], []];
+    const none = [[], [], [], [], [], []];
     function transferList(options) {
         if (options === undefined || options === null) return none;
         let list;
@@ -108,7 +108,7 @@
                 throw new TE('transfer entries must be objects');
             put(entries, entries.length, entry);
         }
-        const buffers = [], ports = [], streams = [], kinds = [], resources = [], seen = new M();
+        const buffers = [], ports = [], streams = [], kinds = [], resources = [], channels = [], seen = new M();
         for (let i = 0; i < entries.length; ++i) {
             const entry = entries[i];
             if (call(mapHas, seen, [entry])) fail('An object is listed twice in the transfer list');
@@ -121,6 +121,8 @@
             } else if (host(entry, 8) !== undefined) {
                 // A transferable canvas object or AudioData.
                 put(resources, resources.length, entry);
+            } else if (host(entry, 26) === 'DC') {
+                put(channels, channels.length, entry);
             } else {
                 // A ReadableStream, WritableStream or TransformStream ('R',
                 // 'W', 'T'; DataCloneError when locked).
@@ -131,29 +133,40 @@
             }
         }
         if (buffers.length && !abTransfer) fail('ArrayBuffer transfer is not available', true);
-        return [buffers, ports, streams, kinds, resources];
+        return [buffers, ports, streams, kinds, resources, channels];
     }
 
     function encode(clone, value, options, forStorage) {
         const lists = transferList(options), transfer = lists[0], ports = lists[1];
-        const streams = lists[2], kinds = lists[3], resources = lists[4];
+        const streams = lists[2], kinds = lists[3], resources = lists[4], channels = lists[5];
         // Listed ports, streams and resources stay themselves in the copy;
         // the walk numbers them. A stream's ports follow the listed ports.
         const keep = [];
         for (let i = 0; i < ports.length; ++i) put(keep, keep.length, ports[i]);
         for (let i = 0; i < streams.length; ++i) put(keep, keep.length, streams[i]);
         for (let i = 0; i < resources.length; ++i) put(keep, keep.length, resources[i]);
+        for (let i = 0; i < channels.length; ++i) put(keep, keep.length, channels[i]);
         const copy = clone(value, undefined, undefined, keep.length ? keep : undefined, undefined, undefined, forStorage, true);
         // Only a message that transfers something pays for these lookups.
         const portIndex = ports.length ? new M() : undefined;
         const streamTrees = streams.length ? new M() : undefined;
+        const dcTrees = channels.length ? new M() : undefined;
+        const dcSend = [];
         const resourceSet = resources.length ? new M() : undefined;
         for (let i = 0; i < resources.length; ++i) call(mapSet, resourceSet, [resources[i], true]);
         for (let i = 0; i < ports.length; ++i) call(mapSet, portIndex, [ports[i], i]);
-        for (let i = 0, at = ports.length; i < streams.length; ++i) {
+        let at = ports.length;
+        for (let i = 0; i < streams.length; ++i) {
             const two = kinds[i] === 'T';
             call(mapSet, streamTrees, [streams[i], '["S",' + stringify(kinds[i]) + ',' + at + (two ? ',' + (at + 1) : '') + ']']);
             at += two ? 2 : 1;
+        }
+        for (let i = 0; i < channels.length; ++i) {
+            const prep = host(channels[i], 27);
+            if (!prep) fail('Value is not transferable');
+            call(mapSet, dcTrees, [channels[i], '["DC",' + stringify(prep[0]) + ',' + at + ']']);
+            put(dcSend, dcSend.length, prep[1]);
+            at += 1;
         }
         const buffers = [], memory = new M();
         let next = 0;
@@ -183,6 +196,7 @@
             if (call(mapHas, memory, [source])) return '["r",' + call(mapGet, memory, [source]) + ']';
             call(mapSet, memory, [source, next++]);
             if (streamTrees && call(mapHas, streamTrees, [source])) return call(mapGet, streamTrees, [source]);
+            if (dcTrees && call(mapHas, dcTrees, [source])) return call(mapGet, dcTrees, [source]);
             if (isArray(source)) return '["a",' + source.length + entries(source) + ']';
             if (isView(source)) {
                 const name = call(typedName, source);
@@ -201,9 +215,15 @@
             // Read native WebCodecs slots without consulting public getters.
             const resource = host(source, 11);
             if (resource !== undefined) return '["Q",' + resource + ']';
-            if (resourceSet && call(mapHas, resourceSet, [source]) && host(source, 8) === 'H') {
-                const handleIdx = host(source, 25);
-                if (handleIdx !== undefined) return '["Q",' + handleIdx + ']';
+            if (resourceSet && call(mapHas, resourceSet, [source])) {
+                const rKind = host(source, 8);
+                if (rKind === 'H') {
+                    const handleIdx = host(source, 25);
+                    if (handleIdx !== undefined) return '["Q",' + handleIdx + ']';
+                } else if (rKind === 'MT') {
+                    const trackIdx = host(source, 31);
+                    if (trackIdx !== undefined) return '["Q",' + trackIdx + ']';
+                }
             }
             const kind = call(objectTag, source);
             switch (kind) {
@@ -240,6 +260,11 @@
                     return '["EV",' + stringify(source.type) + ',' + node(source.data) + ',' + node(source.getMetadata()) + ']';
                 case '[object RTCEncodedAudioFrame]':
                     return '["EA",' + node(source.data) + ',' + node(source.getMetadata()) + ']';
+                case '[object RTCCertificate]': {
+                    const cp = host(source, 29);
+                    if (!cp) fail('Object type is not supported');
+                    return '["CRT",' + stringify(cp) + ']';
+                }
                 case '[object Date]': return '["d",' + node(call(dateTime, source)) + ']';
                 case '[object RegExp]':
                     return '["x",' + stringify(call(regexpSource, source)) + ','
@@ -319,6 +344,8 @@
                 host(resources[i], 11);
             } else if (kind === 'H' && !call(mapHas, memory, [resources[i]])) {
                 host(resources[i], 25);
+            } else if (kind === 'MT' && !call(mapHas, memory, [resources[i]])) {
+                host(resources[i], 31);
             }
         }
         for (let i = 0; i < transfer.length; ++i) call(abTransfer, transfer[i]);
@@ -328,6 +355,7 @@
             const out = host(streams[i], 6);
             for (let j = 0; j < out.length; ++j) put(sent, sent.length, out[j]);
         }
+        for (let i = 0; i < dcSend.length; ++i) put(sent, sent.length, dcSend[i]);
         for (let i = 0; i < resources.length; ++i) host(resources[i], 9);
         return [text, buffers, sent, listed];
     }
@@ -424,6 +452,16 @@
                     for (let i = 0; i < streamPorts.length; ++i)
                         if (streamPorts[i] === undefined) fail('Malformed worker message');
                     return remember(id, host([tree[1], streamPorts], 7));
+                }
+                case 'DC': {
+                    const dcPort = ports[tree[2]];
+                    if (dcPort === undefined) fail('Malformed worker message');
+                    return remember(id, host([tree[1], dcPort], 28));
+                }
+                case 'CRT': {
+                    const cert = host(tree[1], 30);
+                    if (!cert) fail('Object type is not supported');
+                    return remember(id, cert);
                 }
                 case 'K': {
                     // The key's bytes and flags are the message's native record `tree[1]` names (never a value here).

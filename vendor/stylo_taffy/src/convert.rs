@@ -293,7 +293,9 @@ pub fn inset(val: &stylo::InsetVal) -> taffy::LengthPercentageAuto {
 pub fn button_input_display(input: stylo::Display) -> stylo::Display {
     match input.outside() {
         stylo::DisplayOutside::None => input,
-        stylo::DisplayOutside::Inline => stylo::Display::InlineBlock,
+        stylo::DisplayOutside::Inline
+        | stylo::DisplayOutside::InternalTable
+        | stylo::DisplayOutside::TableCaption => stylo::Display::InlineBlock,
         _ => stylo::Display::Block,
     }
 }

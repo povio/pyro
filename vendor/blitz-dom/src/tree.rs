@@ -109,6 +109,8 @@ pub struct NodeTree {
     /// with: it was written in the document, so its request keeps the document as referrer with
     /// its policy (`net::url_fetch_options`), not a placeholder URL no referrer can come from.
     pub(crate) inline_url_data: Option<style::servo_arc::Arc<url::Url>>,
+    /// pyro: document-encoding URL query encoder for non-UTF-8 documents (HTML encoding-parse a URL).
+    pub(crate) url_query_encoder: Option<crate::url::UrlQueryEncoder>,
     /// pyro: the document lays out classic scrollbars (`stylo_taffy::scrollbars`): the process's
     /// mode when it was made, or [`crate::BaseDocument::set_classic_scrollbars`]'s.
     pub(crate) classic_scrollbars: bool,
@@ -143,10 +145,16 @@ impl NodeTree {
             has_shadow_hosts: false,
             base_url: String::new(),
             inline_url_data: None,
+            url_query_encoder: None,
             classic_scrollbars: stylo_taffy::scrollbars::scrollbar_mode() == stylo_taffy::scrollbars::ScrollbarMode::Classic,
             forced_colors: false,
             font_ctx: None,
         }
+    }
+
+    pub(crate) fn resolve_url_against(&self, base: &str, raw: &str) -> Option<url::Url> {
+        let base_url = url::Url::parse(base).ok()?;
+        crate::url::resolve_with_encoder(&base_url, raw, self.url_query_encoder.as_ref())
     }
 
     pub fn viewport_scroll(&self) -> crate::Point<f64> {

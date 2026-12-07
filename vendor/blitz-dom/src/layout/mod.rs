@@ -259,8 +259,8 @@ pub(crate) struct LayoutPassState<'doc> {
     /// height, size): a parent that hands one back as a known size hands back the result.
     calc_size_results: Vec<(NodeId, u8, f32, Option<f32>)>,
     try_styles: std::collections::HashMap<NodeId, style::servo_arc::Arc<style::properties::ComputedValues>>,
-    /// pyro: the scrollable overflow size of the scroll container whose out-of-flow boxes are being placed.
-    oof_scrollable: Option<(NodeId, taffy::Size<f32>)>,
+    /// pyro: the scrollable overflow rect of the scroll container whose out-of-flow boxes are being placed.
+    oof_scrollable: Option<(NodeId, taffy::Rect<f32>)>,
     try_options: std::cell::RefCell<std::collections::HashMap<(Option<crate::NodeId>, usize), ([usize; 5], usize)>>,
     /// pyro: the multi-column container whose strip is being laid out and the border-box height
     /// its content's percentage heights resolve against (its column height, `layout::multicol`).
@@ -2635,8 +2635,10 @@ impl LayoutPassState<'_> {
                             };
                             let percent_height = kind == Some("range")
                                 && inputs.known_dimensions.height.is_none()
-                                && style.size().height.into_raw().uses_percentage();
+                                && (style.size().height.into_raw().uses_percentage()
+                                    || style.max_size().height.into_raw().uses_percentage());
                             let h = match inputs.available_space.height {
+                                AvailableSpace::MinContent if percent_height && inputs.parent_size.height.is_some() => 0.0,
                                 AvailableSpace::Definite(space) if percent_height && inputs.parent_size.height.is_none() => {
                                     h.min(space.max(padding.vertical_axis_sum() + border.vertical_axis_sum()))
                                 }
@@ -2652,7 +2654,13 @@ impl LayoutPassState<'_> {
                                 _ => None,
                             };
                             let keyword_min_height = match taffy::BlockItemStyle::min_size_keyword(&style).height.tag() {
-                                CompactLength::MIN_CONTENT_TAG if kind == Some("range") && !style.size().height.into_raw().uses_percentage() => Some(h),
+                                CompactLength::MIN_CONTENT_TAG
+                                    if kind == Some("range")
+                                        && !style.size().height.into_raw().uses_percentage()
+                                        && !style.max_size().height.into_raw().uses_percentage() =>
+                                {
+                                    Some(h)
+                                }
                                 CompactLength::MAX_CONTENT_TAG if kind == Some("range") => Some(h),
                                 _ => None,
                             };
@@ -3298,6 +3306,7 @@ impl LayoutPassState<'_> {
             definite_height,
             restricted,
             grid_width: None,
+            ignore_cell_min_width: false,
         };
         table_wrapper.style = table_wrapper.auto_column_widths(&inputs);
         // pyro: a table's content size (a flex item's flex base size) is the width its columns give
@@ -3306,9 +3315,33 @@ impl LayoutPassState<'_> {
         // `min-height` aside (Blink; WPT css-flexbox `table-as-item-min-height-1`)
         let mut inputs = inputs;
         if inputs.sizing_mode == taffy::SizingMode::ContentSize {
-            let mut style = table_wrapper.style.take().unwrap_or_else(|| table_wrapper.ctx.style.clone());
+            let styled = table_wrapper.style.take();
+            let vertical_oof_min_floor = styled.is_none()
+                && !table_wrapper.ctx.is_fixed
+                && inputs.known_dimensions.width.is_none()
+                && table_wrapper.doc.layout_wm.is_vertical()
+                && table_wrapper.doc.nodes[dom_node_id(node_id)].is_out_of_flow()
+                && !table_wrapper.ctx.style.size.width.is_auto();
+            let mut style = styled.unwrap_or_else(|| table_wrapper.ctx.style.clone());
             style.size.height = taffy::Dimension::auto();
             style.min_size.height = taffy::LengthPercentageAuto::auto();
+            if vertical_oof_min_floor {
+                style.size.width = taffy::Dimension::auto();
+                style.min_size.width = taffy::LengthPercentageAuto::auto();
+                style.grid_template_columns = style
+                    .grid_template_columns
+                    .iter()
+                    .map(|_| taffy::style_helpers::min_content())
+                    .collect();
+                inputs.available_space.width = taffy::AvailableSpace::MinContent;
+                table_wrapper.ignore_cell_min_width = true;
+            } else if !table_wrapper.ctx.is_fixed
+                && inputs.known_dimensions.width.is_none()
+                && inputs.available_space.width == taffy::AvailableSpace::MinContent
+            {
+                style.size.width = taffy::Dimension::auto();
+                style.min_size.width = taffy::LengthPercentageAuto::auto();
+            }
             table_wrapper.style = Some(style);
             inputs.sizing_mode = taffy::SizingMode::InherentSize;
         }
@@ -4105,20 +4138,29 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         style
     }
 
-    fn set_oof_scrollable_size(&mut self, id: NodeId, size: Option<taffy::Size<f32>>) {
-        self.oof_scrollable = size.map(|size| (id, size));
+    fn set_oof_scrollable_size(&mut self, id: NodeId, rect: Option<taffy::Rect<f32>>) {
+        self.oof_scrollable = rect.map(|rect| (id, rect));
     }
 
     /// css-position-4 scrollable containing block: a box with a valid default anchor, whose containing
     /// block is a scroll container, is contained by the container's scrollable overflow rectangle.
-    fn oof_scrollable_area(&self, id: NodeId, container: NodeId, area: taffy::Size<f32>) -> Option<taffy::Size<f32>> {
-        let (owner, size) = self.oof_scrollable?;
+    fn oof_scrollable_area(&self, id: NodeId, container: NodeId, area: taffy::Size<f32>, offset: taffy::Point<f32>) -> Option<(taffy::Size<f32>, taffy::Point<f32>)> {
+        let (owner, rect) = self.oof_scrollable?;
         if owner != container { return None; }
         let (node, container) = (self.node_from_id(id), self.node_from_id(container));
         let style = node.primary_styles()?;
         if !style.get_box().position.is_absolutely_positioned() { return None; }
         self.default_anchor_rect(node, container, &style)?;
-        Some(taffy::Size { width: size.width.max(area.width), height: size.height.max(area.height) })
+        Some((
+            taffy::Size {
+                width: (rect.right - rect.left).max(area.width),
+                height: (rect.bottom - rect.top).max(area.height),
+            },
+            taffy::Point {
+                x: offset.x + rect.left.min(0.0),
+                y: offset.y + rect.top.min(0.0),
+            },
+        ))
     }
 
     fn position_try_options(&self, id: NodeId) -> ([usize; 5], usize, Option<bool>) {
@@ -5424,6 +5466,28 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
 
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
         self.child_layout_style(self.node_from_id(child_node_id))
+    }
+
+    fn has_orthogonal_grid_item(&self, node_id: NodeId) -> bool {
+        #[cfg(feature = "writing-mode")]
+        {
+            let parent_vertical = self.layout_wm.is_vertical();
+            self.node_from_id(node_id)
+                .layout_children
+                .borrow()
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|&child_id| {
+                    let child = &self.nodes[child_id];
+                    !child.is_out_of_flow() && self.layout_wm_of(child_id).is_vertical() != parent_vertical
+                })
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            let _ = node_id;
+            false
+        }
     }
 
     fn set_detailed_grid_info(

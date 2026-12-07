@@ -98,7 +98,7 @@ impl HeadersData {
         }
         match value {
             Some(value) => no_cors_safelisted(name, value),
-            None => matches!(name, "accept" | "accept-language" | "content-language" | "content-type"),
+            None => matches!(name, "accept" | "accept-language" | "content-language" | "content-type" | "range"),
         }
     }
     pub(crate) fn pairs(&self) -> Vec<(String, String)> {
@@ -129,7 +129,7 @@ impl HeadersData {
             _ => crate::fetch::extract_mime(&values.join(", ")),
         }
     }
-    /// The `Content-Type` value as Chrome (157-159) gives a Body's Blob its type, for a
+    /// The `Content-Type` value as Chrome gives a Body's Blob its type, for a
     /// response from the network and a script's Request or Response alike: the combined value,
     /// ASCII-lowercased and unparsed; "" with a byte outside 0x20..0x7E (as a Blob's type).
     pub(crate) fn content_type_lowercase(&self) -> Option<String> {
@@ -209,6 +209,11 @@ impl JsClass for Headers {
             if data.guard_allows(&name, Some(&combined)) {
                 let mut list = data.0.borrow_mut();
                 list.spell(&spelling, &name);
+                if list.request_guard == Some(true) && name != "range" {
+                    list.values.remove("range");
+                    list.spelled.remove("range");
+                    list.sorted = None;
+                }
                 list.append(name, value);
             }
             Ok(s.undefined())
@@ -226,6 +231,10 @@ impl JsClass for Headers {
             }
             let mut list = data.0.borrow_mut();
             list.spell(&spelling, &name);
+            if list.request_guard == Some(true) && name != "range" {
+                list.values.remove("range");
+                list.spelled.remove("range");
+            }
             list.values.insert(name, vec![value]);
             list.sorted = None;
             Ok(s.undefined())
@@ -238,9 +247,14 @@ impl JsClass for Headers {
                 return Ok(s.undefined());
             }
             let mut list = data.0.borrow_mut();
-            list.values.remove(&name);
-            list.spelled.remove(&name);
-            list.sorted = None;
+            if list.values.remove(&name).is_some() {
+                list.spelled.remove(&name);
+                if list.request_guard == Some(true) && name != "range" {
+                    list.values.remove("range");
+                    list.spelled.remove("range");
+                }
+                list.sorted = None;
+            }
             Ok(s.undefined())
         });
         def.pure_method("has", 1, |s, data, args| {

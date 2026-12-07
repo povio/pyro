@@ -366,14 +366,14 @@ impl BaseDocument {
         let size = sizes.1.prepared_size();
         let keyword = |value: &Size| matches!(value, Size::Auto | Size::MinContent | Size::MaxContent | Size::FitContent | Size::Stretch);
         if keyword(size) && endpoint != size {
-            let parent = node.layout_parent.get()?;
-            let layout = self.physical_unrounded_layout(parent);
+            let parent = self.non_anonymous_layout_parent(node)?;
+            let layout = self.physical_unrounded_layout(parent.id);
             let available = if width { layout.content_box_width() } else { layout.content_box_height() };
             return self.sampled_basis_in_block_flow(node_id, width, Some(available), size);
         }
         if let Size::LengthPercentage(lp) = size {
             if endpoint != size {
-                let parent = self.get_node(node.layout_parent.get()?)?;
+                let parent = self.non_anonymous_layout_parent(node)?;
                 let parent_style = parent.primary_styles()?;
                 let parent_position = parent_style.get_position();
                 let layout = self.physical_unrounded_layout(parent.id);
@@ -410,7 +410,7 @@ impl BaseDocument {
                 Size::CalcSizeAuto(value) | Size::CalcSizeFitContent(value) | Size::CalcSizeMinContent(value) | Size::CalcSizeMaxContent(value) | Size::CalcSizeStretch(value) => value,
                 _ => return None,
             };
-            let parent = self.get_node(node.layout_parent.get()?)?;
+            let parent = self.non_anonymous_layout_parent(node)?;
             let parent_style = parent.primary_styles()?;
             let parent_position = parent_style.get_position();
             let parent_size = if width { &parent_position.width } else { &parent_position.height };
@@ -427,6 +427,14 @@ impl BaseDocument {
         let (mut basis, percent, min, max) = node.layout_data().calc_size_inputs[usize::from(!width)]?;
         let calculation = match (sizes.0.prepared_size(), sizes.1.prepared_size()) {
             (Size::CalcSizeAny(_) | Size::CalcSizePercentage(_), Size::CalcSizeAny(value) | Size::CalcSizePercentage(value)) => value,
+            (
+                Size::CalcSizeAuto(_)
+                | Size::CalcSizeStretch(_)
+                | Size::CalcSizeMinContent(_)
+                | Size::CalcSizeMaxContent(_)
+                | Size::CalcSizeFitContent(_),
+                Size::CalcSizeAny(value) | Size::CalcSizePercentage(value),
+            ) => value,
             (Size::CalcSizeAny(_) | Size::CalcSizePercentage(_), Size::CalcSizeAuto(value) | Size::CalcSizeStretch(value) | Size::CalcSizeMinContent(value) | Size::CalcSizeMaxContent(value) | Size::CalcSizeFitContent(value)) => {
                 basis = self.sampled_basis_in_block_flow(node_id, width, percent, sizes.1.prepared_size());
                 value
@@ -444,6 +452,16 @@ impl BaseDocument {
         };
         let reference = if calculation.0.has_percentage() { basis? } else { 0.0 };
         Some(calculation.0.resolve_size(CSSPixelLength::new(reference), CSSPixelLength::new(percent.unwrap_or_default())).px().min(max.unwrap_or(f32::INFINITY)).max(min))
+    }
+
+    /// Nearest non-anonymous layout ancestor (`AnonymousBlock` wrappers around inline-blocks carry
+    /// no primary styles and their own height reflects wrapped content rather than the container).
+    fn non_anonymous_layout_parent(&self, node: &crate::Node) -> Option<&crate::Node> {
+        let mut parent = self.get_node(node.layout_parent.get()?)?;
+        while parent.is_anonymous() {
+            parent = self.get_node(parent.layout_parent.get()?)?;
+        }
+        Some(parent)
     }
 
     fn sampled_basis_in_block_flow(&self, id: NodeId, width: bool, percent: Option<f32>, size: &style::values::computed::Size) -> Option<f32> {
@@ -465,7 +483,7 @@ impl BaseDocument {
                 && values.clone_overflow_x() == Overflow::Visible && values.clone_overflow_y() == Overflow::Visible
         };
         let node = self.get_node(id)?;
-        let parent = self.get_node(node.layout_parent.get()?)?;
+        let parent = self.non_anonymous_layout_parent(node)?;
         let live = node.primary_styles()?;
         let container = parent.primary_styles()?;
         let position = live.get_position();
@@ -499,7 +517,14 @@ impl BaseDocument {
             let content = (reference - margin(start, margin_reference)? - margin(end, margin_reference)? - inset).max(0.0);
             return Some(content + if border_box { inset } else { 0.0 });
         }
-        if node.flags.is_inline_root() { return None; }
+        if node.flags.is_inline_root()
+            && element
+                .inline_layout_data
+                .as_ref()
+                .is_some_and(|il| !il.text.is_empty() || il.layout.inline_boxes().len() > 0)
+        {
+            return None;
+        }
         let children = node.layout_children.borrow();
         let children = children.as_deref()?;
         let allows_max = |maximum: &MaxSize| matches!(maximum, MaxSize::None) || matches!(size, Size::CalcSizeMaxContent(_)) && matches!(maximum, MaxSize::LengthPercentage(value) if value.0.to_length().is_some());
@@ -802,7 +827,8 @@ impl BaseDocument {
                 if let style::values::computed::length::Margin::LengthPercentage(lp) = specified {
                     if let Some(cb_id) = node.containing_block()
                         && let Some(cb) = self.get_node(cb_id)
-                        && cb.primary_styles().is_some_and(|s| !s.get_margin().margin_trim.is_empty())
+                        && (sampled_style.is_some()
+                            || cb.primary_styles().is_some_and(|s| !s.get_margin().margin_trim.is_empty()))
                     {
                         let pl = cb.final_layout();
                         let vertical = cb.primary_styles().is_some_and(|s| s.writing_mode.is_vertical());
@@ -1009,6 +1035,54 @@ impl BaseDocument {
                 if is_auto && !preserves_auto {
                     return format_px(0.0);
                 }
+            }
+            // HTML § 15.5.1 (The input element as a text entry widget): the used
+            // value of `line-height` on a text-entry `<input>` is no smaller than
+            // `normal`.
+            "line-height"
+                if node.element_data().is_some_and(|e| {
+                    *e.name.local == local_name!("input")
+                        && !e.attr(local_name!("type")).is_some_and(|ty| {
+                            matches!(
+                                ty.to_ascii_lowercase().as_str(),
+                                "hidden"
+                                    | "checkbox"
+                                    | "radio"
+                                    | "range"
+                                    | "button"
+                                    | "submit"
+                                    | "reset"
+                                    | "image"
+                                    | "color"
+                                    | "file"
+                                    | "date"
+                                    | "datetime-local"
+                                    | "month"
+                                    | "week"
+                                    | "time"
+                                    | "number"
+                            )
+                        })
+                }) =>
+            {
+                use style::values::generics::font::GenericLineHeight;
+                let font = styles.get_font();
+                let used_px = match font.line_height {
+                    GenericLineHeight::Length(l) => l.0.px(),
+                    GenericLineHeight::Number(n) => n.0 * font.font_size.computed_size().px(),
+                    GenericLineHeight::Normal => return "normal".into(),
+                    #[allow(unreachable_patterns)]
+                    _ => return "normal".into(),
+                };
+                let mut normal_font = font.clone();
+                normal_font.line_height = GenericLineHeight::Normal;
+                let normal_px = self
+                    .stylist
+                    .device()
+                    .calc_line_height(&normal_font, styles.writing_mode, None)
+                    .0
+                    .px();
+                return format_used_px(used_px.max(normal_px));
             }
             // pyro: an element that generates no box at all (`display: none`, or inside such a subtree, or not in
             // the document) resolves to `none`, as Chrome (measured: `display:none; transform: translate(10px, 5px)`

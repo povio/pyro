@@ -122,6 +122,7 @@ impl Format {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TypingValues {
     range: (Point, Point),
     values: Vec<Format>,
@@ -185,6 +186,23 @@ pub(super) fn reselect(page: &Rc<PageDom>, original: (Point, Point), points: [Po
     }
 }
 
+pub(crate) fn peek_matching(page: &PageDom) -> Option<TypingValues> {
+    let range = editing::selection_range(page)?;
+    page.typing_values.borrow().as_ref().filter(|v| v.range == range).cloned()
+}
+
+pub(crate) fn restore_collapsed(page: &PageDom, mut pending: TypingValues) {
+    let Some((start, end)) = editing::selection_range(page) else { return };
+    if start != end {
+        return;
+    }
+    if page.typing_values.borrow().as_ref().is_some_and(|v| v.range == (start, end)) {
+        return;
+    }
+    pending.range = (start, end);
+    page.typing_values.replace(Some(pending));
+}
+
 /// Fully selected text may lose its formatting element on Enter. Preserve
 /// its color and font emphasis for the next insertion at the break caret.
 pub(crate) fn retain_replacement_style(
@@ -192,10 +210,29 @@ pub(crate) fn retain_replacement_style(
 ) {
     let Some(parent) = dom.parent_element(wrapper).ok().flatten() else { return };
     let Some(element) = dom.parent_element(text).ok().flatten() else { return };
-    for kind in [Kind::Foreground, Kind::Background] {
-        let color = effective(page, dom, kind, text);
-        if color == effective(page, dom, kind, parent) { continue; }
-        if let Some(format) = Format::parse(kind, &color) {
+    let size_bucket = |value: &str| {
+        value.strip_suffix("px").and_then(|v| v.parse::<f32>().ok()).map(|px| {
+            (1 + FONT_PX.windows(2).take_while(|pair| px >= (pair[0] + pair[1]) / 2.).count()).to_string()
+        })
+    };
+    let size_target = editing::editing_host(dom, text)
+        .and_then(|host| script_carrier(page, dom, text, host))
+        .filter(|&(carrier, _)| carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
+        .and_then(|(carrier, _)| dom.parent_element(carrier).ok().flatten())
+        .unwrap_or(text);
+    for kind in [Kind::Foreground, Kind::Background, Kind::Family, Kind::Size] {
+        let target = if kind == Kind::Size { size_target } else { text };
+        let val = effective(page, dom, kind, target);
+        let parent_val = effective(page, dom, kind, parent);
+        let raw = if kind == Kind::Size {
+            let Some(v) = size_bucket(&val) else { continue };
+            if size_bucket(&parent_val).as_deref() == Some(v.as_str()) { continue; }
+            v
+        } else {
+            if val == parent_val { continue; }
+            val
+        };
+        if let Some(format) = Format::parse(kind, &raw) {
             let mut slot = page.typing_values.borrow_mut();
             let pending = pending_at(&mut slot, range);
             if !pending.values.iter().any(|f| f.kind == kind) { pending.values.push(format); }
@@ -211,6 +248,24 @@ pub(crate) fn retain_replacement_style(
         let active = enabled(element);
         if active != enabled(parent) && toggle_state(page, range, tag).is_none() {
             set_toggle(page, range, tag, active);
+        }
+    }
+    let authored = super::decoration::Lines::at(page, dom, text);
+    let base = super::decoration::Lines::at(page, dom, parent);
+    if authored != base {
+        let mut slot = page.typing_values.borrow_mut();
+        let pending = pending_at(&mut slot, range);
+        if pending.decoration.is_none() {
+            pending.decoration = Some(authored);
+        }
+    }
+    if let Some(host) = editing::editing_host(dom, text) {
+        if let Some((carrier, tag)) = script_carrier(page, dom, text, host) {
+            if (carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
+                && toggle_state(page, range, tag).is_none()
+            {
+                set_toggle(page, range, tag, true);
+            }
         }
     }
 }
@@ -694,15 +749,25 @@ fn reapply_highlight(page: &Rc<PageDom>, host: NodeId, start: Point, end: Point,
 pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -> bool {
     let Some((start, end)) = editing::selection_range(page) else { return false };
     let Some(fmt) = Format::parse(kind, value) else {
-        if kind != Kind::Foreground { return false; }
-        if start == end {
-            // The next insertion takes its style from the live caret again.
-            page.typing_values.take();
+        if !matches!(kind, Kind::Foreground | Kind::Background) { return false; }
+        let lower = value.trim().to_ascii_lowercase();
+        let data = if matches!(lower.as_str(), "inherit" | "initial" | "reset" | "currentcolor") {
+            lower
         } else {
-            super::record_unchanged_foreground(page, host);
-            editing::input_event(page, host, "input", "", None, false);
+            value.to_owned()
+        };
+        if start == end {
+            if kind == Kind::Foreground {
+                // The next insertion takes its style from the live caret again.
+                page.typing_values.take();
+            }
+            return kind == Kind::Foreground;
         }
-        return true;
+        if kind == Kind::Foreground {
+            super::record_unchanged_foreground(page, host);
+        }
+        editing::input_event(page, host, "input", kind.input_type(), Some(&data), false);
+        return kind == Kind::Foreground;
     };
     if reapply_highlight(page, host, start, end, &fmt) { return true; }
     let mut nodes = formattable_nodes(page, &page.dom.borrow(), host, start, end);
@@ -811,30 +876,44 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
     super::note_host_edited(page, host);
     if changed {
         let data = if kind == Kind::Family { value } else { &fmt.css };
-        if rewrite_runs && kind == Kind::Background {
-            editing::input_event(page, host, "input", "", None, false);
-        } else {
-            editing::input_event(page, host, "input", fmt.input_type(), (!fmt.hashless).then_some(data), false);
-        }
+        editing::input_event(page, host, "input", fmt.input_type(), (!fmt.hashless).then_some(data), false);
     }
     true
 }
 
 /// Locate the element providing the caret's superscript or subscript.
-fn script_carrier(page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Option<(NodeId, &'static str)> {
-    let layout = page.layout();
+fn script_carrier(_page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Option<(NodeId, &'static str)> {
     let mut cur = dom.parent_element(node).ok().flatten();
     while let Some(el) = cur {
-        let value = layout.computed_style_value(dom, el, "vertical-align");
-        match value.as_str() {
-            "sub" => return Some((el, "sub")),
-            "super" => return Some((el, "sup")),
-            _ => {}
+        if dom.element(el).is_ok_and(|e| e.is_html()) {
+            match editing::local(dom, el).as_str() {
+                "sub" => return Some((el, "sub")),
+                "sup" => return Some((el, "sup")),
+                _ => {}
+            }
         }
         if el == host { break; }
         cur = dom.parent_element(el).ok().flatten();
     }
     None
+}
+
+/// Return whether `sub` and `sup` ancestors are present up to `host`.
+pub(super) fn script_states(dom: &Dom, node: NodeId, host: NodeId) -> (bool, bool) {
+    let (mut has_sub, mut has_sup) = (false, false);
+    let mut cur = dom.parent_element(node).ok().flatten();
+    while let Some(el) = cur {
+        if dom.element(el).is_ok_and(|e| e.is_html()) {
+            match editing::local(dom, el).as_str() {
+                "sub" => has_sub = true,
+                "sup" => has_sup = true,
+                _ => {}
+            }
+        }
+        if el == host { break; }
+        cur = dom.parent_element(el).ok().flatten();
+    }
+    (has_sub, has_sup)
 }
 
 /// The innermost effective alignment supplies the selected run's command
@@ -852,17 +931,31 @@ pub(super) fn change_selected_script(
     let (selection, remove) = {
         let dom = page.dom.borrow();
         let selection = super::inline_texts(page, &dom, host, start, end);
-        let Some(&first) = selection.first() else { return false };
-        let Some((carrier, active)) = script_carrier(page, &dom, first, host) else { return false };
-        if selection.len() > 1 && (active != tag || !selection.iter().all(|&text| {
-            script_carrier(page, &dom, text, host).is_some_and(|(el, script)| {
-                el != host && script == tag && dom.element(el).is_ok_and(|e| e.is_html()
-                    && matches!(&**e.local_name(), "span" | "sub" | "sup"))
-            })
-        })) { return false; }
-        if carrier == host || !dom.element(carrier).is_ok_and(|e| e.is_html()
-            && matches!(&**e.local_name(), "span" | "sub" | "sup")) { return false; }
-        (selection, active == tag)
+        if selection.is_empty() {
+            return false;
+        }
+        let pure_target = |text: NodeId| {
+            let (s_sub, s_sup) = script_states(&dom, text, host);
+            (tag == "sup" && s_sup && !s_sub) || (tag == "sub" && s_sub && !s_sup)
+        };
+        let mut any_carrier = false;
+        for &text in &selection {
+            if let Some((carrier, _)) = script_carrier(page, &dom, text, host) {
+                any_carrier = true;
+                if carrier == host
+                    || !dom.element(carrier).is_ok_and(|e| {
+                        e.is_html() && matches!(&**e.local_name(), "span" | "sub" | "sup")
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        if !any_carrier {
+            return false;
+        }
+        let remove = selection.iter().all(|&text| pure_target(text));
+        (selection, remove)
     };
     let backward = editing::selection(page).is_some_and(|(anchor, _)| anchor == end);
     editing::apply_edit(page, host, input_type, None, None, |page| {
@@ -870,7 +963,10 @@ pub(super) fn change_selected_script(
         let texts = super::split_texts(&mut dom, selection, start, end);
         for &text in &texts {
             while let Some((carrier, active)) = script_carrier(page, &dom, text, host) {
-                if !remove && active == tag { break; }
+                let (s_sub, s_sup) = script_states(&dom, text, host);
+                if !remove && active == tag && !(s_sub && s_sup) {
+                    break;
+                }
                 // Lift a selected prefix from a plain script carrier in place.
                 // The original wrapper still owns the unselected suffix.
                 if texts.len() > 1 && dom.parent_element(text).ok().flatten() == Some(carrier)
@@ -890,21 +986,19 @@ pub(super) fn change_selected_script(
                 if clear_script(page, &mut dom, text, host) != Some(true)
                     || script_carrier(page, &dom, text, host).is_some_and(|(next, _)| next == carrier) { break; }
             }
+            clear_vertical_align(&mut dom, host, text);
             if !remove && selected_script(page, &dom, text, host) != Some(tag) {
                 let Ok(doc) = dom.node_document(text) else { return };
                 let Ok(Some(parent)) = dom.parent_element(text) else { return };
-                let css = dom.document_data(doc).is_ok_and(|d| d.style_with_css);
-                let reuse = css && parent != host && editing::local(&dom, parent) == "span" && dom.child_count(parent).ok() == Some(1);
-                let el = if reuse { parent } else {
-                    let Ok(el) = dom.create_element(doc, if css { "span" } else { tag }) else { return };
-                    let _ = dom.insert_before(parent, el, Some(text));
-                    let _ = dom.append_child(el, text);
-                    el
-                };
-                if css {
-                    let mut style = DeclarationBlock::parse(dom.get_attribute(el, "style").ok().flatten().unwrap_or(""));
-                    style.set("vertical-align", if tag == "sup" { "super" } else { "sub" }, false);
-                    let _ = dom.set_attribute(el, "style", &style.css_text());
+                let Ok(el) = dom.create_element(doc, tag) else { return };
+                let _ = dom.insert_before(parent, el, Some(text));
+                let _ = dom.append_child(el, text);
+                let plain = |dom: &Dom, n| super::local_html(dom, n, tag) && dom.attributes(n).is_ok_and(|a| a.is_empty());
+                if let Some(left) = dom.prev_sibling(el).ok().flatten().filter(|&n| plain(&dom, n)) {
+                    super::merge_inline_siblings(&mut dom, left, el);
+                }
+                if let Some(right) = dom.next_sibling(el).ok().flatten().filter(|&n| plain(&dom, n)) {
+                    super::merge_inline_siblings(&mut dom, el, right);
                 }
             }
         }
@@ -930,19 +1024,47 @@ pub(super) fn caret_script_state(page: &PageDom, point: Point, tag: &str) -> Opt
     })
 }
 
+/// Remove inline `vertical-align` declarations on inline carriers around
+/// `typed` so semantic `<sub>`/`<sup>` wraps cleanly without conflicting CSS.
+pub(super) fn clear_vertical_align(dom: &mut Dom, host: NodeId, typed: NodeId) -> Option<()> {
+    loop {
+        let mut target = None;
+        let mut cur = dom.parent_element(typed).ok().flatten();
+        while let Some(el) = cur {
+            if el == host { break; }
+            if dom.get_attribute(el, "style").ok().flatten()
+                .is_some_and(|s| !DeclarationBlock::parse(s).value("vertical-align").is_empty())
+            {
+                target = Some(el);
+                break;
+            }
+            cur = dom.parent_element(el).ok().flatten();
+        }
+        let Some(carrier) = target else { return Some(()) };
+        let parent = dom.parent_element(carrier).ok()??;
+        let mut edges = [(typed, 0), (typed, editing::len(dom, typed))];
+        let middle = super::alignment::split_edge(dom, parent, typed, false, &mut edges)?;
+        super::alignment::split_edge(dom, parent, typed, true, &mut edges);
+        let mut declarations = DeclarationBlock::parse(dom.get_attribute(middle, "style").ok()?.unwrap_or(""));
+        if declarations.remove("vertical-align") {
+            if declarations.is_empty() {
+                dom.remove_attribute(middle, "style").ok()?;
+            } else {
+                dom.set_attribute(middle, "style", &declarations.css_text()).ok()?;
+            }
+        }
+        if editing::local(dom, middle) == "span" && dom.attributes(middle).ok()?.is_empty() {
+            super::indentation::unwrap(dom, middle, &mut edges)?;
+        }
+    }
+}
+
 /// Split just the script-bearing inline at the inserted text. Preserve
 /// unrelated CSS and attributes on that portion when removing the script.
 fn clear_script(page: &PageDom, dom: &mut Dom, typed: NodeId, host: NodeId) -> Option<bool> {
     let Some((carrier, _)) = script_carrier(page, dom, typed, host) else { return Some(true) };
     let tag = editing::local(dom, carrier);
-    let authored = DeclarationBlock::parse(dom.get_attribute(carrier, "style").ok()?.unwrap_or(""));
-    // Typing can remove a semantic tag or an inline declaration. A class
-    // rule continues to style the inserted text (including the other side
-    // of a split), unless another script is explicitly applied inside it.
-    if !matches!(tag.as_str(), "sub" | "sup") && authored.value("vertical-align").is_empty() {
-        return Some(true);
-    }
-    if carrier == host || !matches!(tag.as_str(), "sub" | "sup" | "span") {
+    if carrier == host || !matches!(tag.as_str(), "sub" | "sup") {
         return Some(false);
     }
     let parent = dom.parent_element(carrier).ok()??;
@@ -1007,6 +1129,7 @@ pub(crate) fn format_typed(
     }
     let typed = if end.1 > units { dom.split_text(end.0, end.1 - units).ok()? } else { end.0 };
     let mut value_wrapper = None;
+    let has_size = pending.values.iter().any(|fmt| fmt.kind == Kind::Size);
     for fmt in &pending.values {
         if fmt.kind == Kind::Background && pyro_dom::color_well::is_fully_transparent(&fmt.css) {
             clear_highlight(page, dom, typed);
@@ -1031,12 +1154,13 @@ pub(crate) fn format_typed(
                     break;
                 }
             }
+            unwrap_trailing_hoist_break(dom, host, typed, carriers);
             let font = if tag == "b" { super::FontToggle::Bold } else { super::FontToggle::Italic };
             super::clear_remaining_font(page, dom, font, host, typed, (typed, 0), (typed, units))?;
             continue;
         }
         let doc = dom.node_document(typed).ok()?;
-        let css = !enabled || dom.document_data(doc).ok()?.style_with_css;
+        let css = !enabled || (!matches!(tag, "sub" | "sup") && dom.document_data(doc).ok()?.style_with_css);
         if css && enabled {
             if let Some(span) = value_wrapper.filter(|&el| editing::local(dom, el) == "span"
                 && dom.parent_element(typed).ok().flatten() == Some(el)) {
@@ -1051,9 +1175,14 @@ pub(crate) fn format_typed(
             let value = if enabled { value } else if property == "vertical-align" { "baseline" } else { "normal" };
             dom.set_attribute(wrapper, "style", &format!("{property}: {value};")).ok()?;
         }
-        let parent = dom.parent_element(typed).ok()??;
-        dom.insert_before(parent, wrapper, Some(typed)).ok()?;
-        dom.append_child(wrapper, typed).ok()?;
+        let target = if !css && has_size && matches!(tag, "sub" | "sup") {
+            value_wrapper.filter(|&w| dom.parent_element(typed).ok().flatten() == Some(w)).unwrap_or(typed)
+        } else {
+            typed
+        };
+        let parent = dom.parent_element(target).ok()??;
+        dom.insert_before(parent, wrapper, Some(target)).ok()?;
+        dom.append_child(wrapper, target).ok()?;
     }
     *slot = None;
     Some((typed, units))
@@ -1083,14 +1212,20 @@ pub(super) fn format_spaced_run(page: &Rc<PageDom>, host: NodeId, command: &str,
             ("span", "style", declarations.css_text(), kind.property(), fmt.input_type())
         }
     } else if let Some((tag, _, input)) = toggle {
-        let (property, v) = match tag {
-            "strike" => ("text-decoration-line", "line-through"),
-            "u" => ("text-decoration-line", "underline"),
-            "sub" | "sup" => ("vertical-align", if tag == "sub" { "sub" } else { "super" }),
-            _ => super::inline_css(tag).unwrap(),
+        let (emit_property, v, check_property) = match tag {
+            "strike" => ("text-decoration", "line-through", "text-decoration-line"),
+            "u" => ("text-decoration", "underline", "text-decoration-line"),
+            "sub" | "sup" => ("vertical-align", if tag == "sub" { "sub" } else { "super" }, "vertical-align"),
+            _ => {
+                let (p, v) = super::inline_css(tag).unwrap();
+                (p, v, p)
+            }
         };
-        if css { ("span", "style", format!("{property}: {v};"), property, input) }
-        else { (tag, "", String::new(), property, input) }
+        if css && !matches!(tag, "sub" | "sup") {
+            ("span", "style", format!("{emit_property}: {v};"), check_property, input)
+        } else {
+            (tag, "", String::new(), check_property, input)
+        }
     } else {
         if value.is_empty() { return false; }
         ("a", "href", value.to_owned(), "", "insertLink")
@@ -1163,4 +1298,71 @@ pub(super) fn format_spaced_run(page: &Rc<PageDom>, host: NodeId, command: &str,
         super::select_texts(page, &texts, reversed);
     });
     true
+}
+
+/// Unwrap a trailing `<br>` shell created when hoisting newly typed text out of
+/// a formatting ancestor (e.g. `<b>abc[]<br></b>` -> `<b>abc</b>d<br>`).
+fn unwrap_trailing_hoist_break(dom: &mut Dom, host: NodeId, typed: NodeId, carriers: &[&str]) {
+    let sole_break = |dom: &Dom, mut cur: NodeId| -> Option<NodeId> {
+        loop {
+            if editing::local(dom, cur) == "br" {
+                return (editing::editing_host(dom, cur) == Some(host)).then_some(cur);
+            }
+            if dom.child_count(cur).ok() != Some(1) {
+                return None;
+            }
+            cur = dom.first_child(cur).ok().flatten()?;
+        }
+    };
+    let block = editing::block_of(dom, typed, host);
+    let mut top = typed;
+    while let Ok(Some(p)) = dom.parent_element(top) {
+        if p == host || p == block || dom.next_sibling(top).ok().flatten().is_some() {
+            break;
+        }
+        top = p;
+    }
+    let Some(after) = dom.next_sibling(top).ok().flatten() else { return };
+    if !dom.element(after).is_ok_and(|e| e.is_html() && carriers.contains(&e.local_name().as_ref())) {
+        return;
+    }
+    let Ok(Some(parent)) = dom.parent_element(after) else { return };
+    if dom.child_count(after).ok().unwrap_or(0) >= 2 {
+        if let Ok(Some(first)) = dom.first_child(after) {
+            if sole_break(dom, first) == Some(first) {
+                return;
+            }
+            if let Some(br) = sole_break(dom, first) {
+                if top != typed && editing::local(dom, top) == editing::local(dom, first) {
+                    let _ = dom.append_child(top, br);
+                    let _ = dom.remove_node(first);
+                }
+            }
+        }
+        return;
+    }
+    if dom.next_sibling(after).ok().flatten().is_some() || sole_break(dom, after).is_none() {
+        return;
+    }
+    let mut at = parent;
+    while at != block && at != host {
+        if dom.next_sibling(at).ok().flatten().is_some() {
+            return;
+        }
+        let Ok(Some(p)) = dom.parent_element(at) else { break };
+        at = p;
+    }
+    if let Some(br) = sole_break(dom, after) {
+        if top != typed {
+            if let Ok(Some(inner)) = dom.first_child(after) {
+                if br == inner || (editing::local(dom, top) == editing::local(dom, inner)) {
+                    let _ = dom.append_child(top, br);
+                    let _ = dom.remove_node(after);
+                    return;
+                }
+            }
+        }
+        let _ = dom.insert_before(parent, br, Some(after));
+        let _ = dom.remove_node(after);
+    }
 }

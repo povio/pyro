@@ -23,7 +23,7 @@ enum LineEnd {
     Boundary(Point),
 }
 
-fn formatting_element(dom: &Dom, n: NodeId) -> bool {
+pub(super) fn formatting_element(dom: &Dom, n: NodeId) -> bool {
     dom.element(n).is_ok_and(|el| el.is_html())
         && matches!(local(dom, n).as_str(), "b" | "i" | "em" | "strong" | "span" | "u" | "s" | "sub" | "sup")
 }
@@ -504,16 +504,51 @@ const TEXT_STYLE: &[&str] = &[
     "direction",
 ];
 
-fn text_style(page: &PageDom, dom: &Dom, node: NodeId) -> Option<Vec<String>> {
+pub(super) fn text_style(page: &PageDom, dom: &Dom, node: NodeId) -> Option<Vec<String>> {
     let el = if is_text(dom, node) { dom.parent_element(node).ok()?? } else { node };
     let layout = page.layout();
     Some(TEXT_STYLE.iter().map(|name| layout.computed_style_value(dom, el, name)).collect())
 }
 
+/// Snapshot pre-move computed styles for a list of sibling nodes and their descendants.
+pub(super) fn snapshot_styles(page: &PageDom, dom: &Dom, nodes: &[NodeId]) -> Vec<(NodeId, Vec<String>)> {
+    let mut out = Vec::new();
+    for &root in nodes {
+        let Ok(descendants) = dom.descendants(root) else { continue };
+        for n in descendants {
+            if let Some(vals) = text_style(page, dom, n) {
+                out.push((n, vals));
+            }
+        }
+    }
+    out
+}
+
+/// Re-apply snapshotted inline styles that changed after moving nodes between blocks.
+pub(super) fn apply_preserved_styles(page: &PageDom, dom: &mut Dom, saved: Vec<(NodeId, Vec<String>)>) {
+    for (n, values) in saved {
+        if dom.is_connected(n).unwrap_or(false) {
+            let _ = preserve_style(page, dom, n, &values);
+        }
+    }
+}
+
 /// Retain the author's declaration text (including custom and unsupported
 /// properties). Add only the declarations affected by moving this node.
-fn preserve_style(page: &PageDom, dom: &mut Dom, node: NodeId, source: &[String]) -> Option<()> {
+pub(super) fn preserve_style(page: &PageDom, dom: &mut Dom, node: NodeId, source: &[String]) -> Option<()> {
     preserve_line_style(page, dom, node, source, None)
+}
+
+fn wrap_legacy(dom: &mut Dom, target: NodeId, tag: &str, attrs: &[(&str, &str)]) -> Option<NodeId> {
+    let parent = dom.parent(target).ok()??;
+    let doc = dom.node_document(target).ok()?;
+    let el = dom.create_element(doc, tag).ok()?;
+    for &(k, v) in attrs {
+        dom.set_attribute(el, k, v).ok()?;
+    }
+    dom.insert_before(parent, el, Some(target)).ok()?;
+    dom.append_child(el, target).ok()?;
+    Some(el)
 }
 
 // A moved inline carrier lives in a new paragraph. Compare its line mode
@@ -535,14 +570,69 @@ fn preserve_line_style(
     if differences.is_empty() {
         return Some(());
     }
-    let el = if is_text(dom, node) {
-        let parent = dom.parent_element(node).ok()??;
-        let span = dom.create_element(dom.node_document(node).ok()?, "span").ok()?;
-        dom.insert_before(parent, span, Some(node)).ok()?;
-        dom.append_child(span, node).ok()?;
+    let use_css = dom
+        .node_document(node)
+        .ok()
+        .and_then(|doc| dom.document_data(doc).ok())
+        .is_some_and(|d| d.style_with_css);
+    let mut rest: Vec<(&'static str, &String)> = Vec::new();
+    let mut target = node;
+    if !use_css {
+        let mut font_color: Option<String> = None;
+        let mut font_face: Option<&str> = None;
+        let mut wrap_b = false;
+        let mut wrap_i = false;
+        for &(name, value) in &differences {
+            match name {
+                "color" => {
+                    if let Some((_, Some(hex))) = pyro_dom::color_well::editing_color(value) {
+                        font_color = Some(hex);
+                    } else {
+                        rest.push((name, value));
+                    }
+                }
+                "font-family" => font_face = Some(value.as_str()),
+                "font-weight" if crate::edit_commands::numeric_bold_weight(value) => wrap_b = true,
+                "font-style" if value.starts_with("italic") || value.starts_with("oblique") => wrap_i = true,
+                _ => rest.push((name, value)),
+            }
+        }
+        if font_color.is_some() || font_face.is_some() {
+            let mut attrs: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref hex) = font_color {
+                attrs.push(("color", hex.as_str()));
+            }
+            if let Some(face) = font_face {
+                attrs.push(("face", face));
+            }
+            if let Some(el) = wrap_legacy(dom, target, "font", &attrs) {
+                target = el;
+            }
+        }
+        if wrap_b {
+            if let Some(el) = wrap_legacy(dom, target, "b", &[]) {
+                target = el;
+            }
+        }
+        if wrap_i {
+            if let Some(el) = wrap_legacy(dom, target, "i", &[]) {
+                target = el;
+            }
+        }
+        if rest.is_empty() {
+            return Some(());
+        }
+    } else {
+        rest = differences;
+    }
+    let el = if is_text(dom, target) {
+        let parent = dom.parent_element(target).ok()??;
+        let span = dom.create_element(dom.node_document(target).ok()?, "span").ok()?;
+        dom.insert_before(parent, span, Some(target)).ok()?;
+        dom.append_child(span, target).ok()?;
         span
     } else {
-        node
+        target
     };
     let mut style = dom.get_attribute(el, "style").ok()?.unwrap_or("").to_owned();
     let append = |style: &mut String, name: &str, value: &str, important: bool| {
@@ -560,13 +650,13 @@ fn preserve_line_style(
         }
         style.push(';');
     };
-    for &(name, value) in &differences {
+    for &(name, value) in &rest {
         append(&mut style, name, value, false);
     }
     dom.set_attribute(el, "style", &style).ok()?;
     // A contextual important rule on the destination may take precedence.
     let mut overridden = false;
-    for (name, value) in differences {
+    for (name, value) in rest {
         if page.layout().computed_style_value(dom, el, name) != *value {
             append(&mut style, name, value, true);
             overridden = true;

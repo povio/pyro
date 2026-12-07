@@ -67,7 +67,8 @@
             || !isArray(templateStringsArray.raw) || templateStringsArray.length !== 1) {
           throw new TypeError_(`Failed to execute 'fromLiteral' on '${Ctor.name}': the argument is not a template literal without substitutions.`);
         }
-        return makeTrusted(Ctor, String_(templateStringsArray[0]));
+        const raw = String_(templateStringsArray[0]);
+        return makeTrusted(Ctor, Ctor === TrustedHTML ? native.normalizeHtml(raw) : raw);
       },
       writable: true, configurable: true,
     });

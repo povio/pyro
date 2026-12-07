@@ -41,5 +41,10 @@ pub(crate) fn get_battery<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Val
     if page.is_disposed() || !page.is_fully_active() {
         return Ok(s.undefined());
     }
-    MODULE.helper(s, page, "getBattery", &[])
+    crate::lifecycle::defer_until_activated(s, page, |s, page| {
+        if !page.is_fully_active() {
+            return Ok(s.undefined());
+        }
+        MODULE.helper(s, page, "getBattery", &[])
+    })
 }

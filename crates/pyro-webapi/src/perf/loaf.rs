@@ -53,7 +53,8 @@ pub const ENTRY_TYPES: &[&str] = &["long-animation-frame"];
 /// that ran script in it. `perf::FRAME_STAGE_TIMES`, `TASK_HOOKS` and `TASK_BOOKKEEPING` follow it.
 pub const ENABLED: bool = true;
 
-/// A first task this long (ms) before the update began started a frame that ended without one.
+/// A frame whose first task is more than [`GAP_MS`] before the update began is an earlier frame
+/// that never got to render (when it was short): the update starts a new one.
 const GAP_MS: f64 = 10.0;
 
 /// Hidden key of the cached empty `scripts` array on an entry's wrapper.
@@ -77,6 +78,8 @@ struct Inner {
     requested: bool,
     /// The scripts (5 ms or more) that ran since the last frame closed, in the order they ended.
     scripts: Vec<ScriptRecord>,
+    /// Start times of all top-level entry points (including `< 5 ms`) since the last frame closed.
+    script_starts: Vec<f64>,
 }
 
 impl Inner {
@@ -96,6 +99,14 @@ pub(super) fn push_script(page: &PageDom, record: ScriptRecord) {
     let mut st = page.timeline().loaf.inner.borrow_mut();
     if st.scripts.len() < MAX_SCRIPTS {
         st.scripts.push(record);
+    }
+}
+
+/// Records any top-level script entry point (even `< 5 ms`) for `scriptCount`.
+pub(super) fn note_top_level_script(page: &PageDom, start: f64) {
+    let mut st = page.timeline().loaf.inner.borrow_mut();
+    if st.script_starts.len() < 4096 {
+        st.script_starts.push(start);
     }
 }
 
@@ -122,14 +133,16 @@ pub(super) fn note_ui_event_processed(page: &PageDom, time_stamp: f64, processin
     st.ui_pending.push((time_stamp, processing_start, processing_end));
 }
 
-/// The `firstUIEventTimestamp` of a frame whose first task started at `task_start` and whose
-/// first script (5 ms or more) at `first_script` (infinite: none): the earliest UI event of the
-/// task whose processing ran that script (a click's listener, not the `pointerup` before it), else
-/// the earliest one at or after the script's start, else the earliest of the task.
-fn pick_first_ui(pending: &[(f64, f64, f64)], task_start: f64, first_script: f64) -> Option<f64> {
+/// The `firstUIEventTimestamp` of a frame whose first task started at `task_start`, whose
+/// rendering update began at `render_start`, and whose first script (5 ms or more) at
+/// `first_script` (infinite: none): the earliest UI event of the task before rendering whose
+/// processing ran that script (a click's listener, not the `pointerup` before it), else the
+/// earliest one at or after the script's start (before rendering), else the earliest of the task.
+fn pick_first_ui(pending: &[(f64, f64, f64)], task_start: f64, first_script: f64, render_start: f64) -> Option<f64> {
     let eps = SCRIPT_EPSILON_MS;
-    // The events processed in this task (an event's `timeStamp` may precede it: it was queued).
-    let ours = || pending.iter().filter(|(_, from, _)| *from >= task_start - eps);
+    // The events processed in this task before the rendering update (events dispatched during
+    // rendering, such as hover-update boundary events from DOM removal, are not UI input).
+    let ours = || pending.iter().filter(|(_, from, _)| *from >= task_start - eps && *from < render_start);
     let earliest = |it: &mut dyn Iterator<Item = &(f64, f64, f64)>| it.map(|(ts, ..)| *ts).reduce(f64::min);
     if first_script.is_finite() {
         // The event being processed when the script started: of several whose windows contain
@@ -159,6 +172,9 @@ struct Frame {
     blocking: f64,
     first_ui: f64,
     presentation: f64,
+    style_duration: f64,
+    layout_duration: f64,
+    script_count: u32,
     scripts: Rc<Vec<ScriptRecord>>,
 }
 
@@ -199,6 +215,9 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
         def.getter("firstUIEventTimestamp", |s, d| Ok(s.number(d.frame.first_ui)));
         def.getter("paintTime", |s, d| Ok(s.number(d.frame.start + d.frame.duration)));
         def.getter("presentationTime", |s, d| Ok(s.number(d.frame.presentation)));
+        def.getter("styleDuration", |s, d| Ok(s.number(d.frame.style_duration)));
+        def.getter("layoutDuration", |s, d| Ok(s.number(d.frame.layout_duration)));
+        def.getter("scriptCount", |s, d| Ok(s.number(f64::from(d.frame.script_count))));
         def.getter_this("scripts", |s, d, this| scripts(s, &d.frame, this));
         def.method_this("toJSON", 0, |s, d, this, _a| {
             let f = &d.frame;
@@ -213,6 +232,9 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
             o.set("firstUIEventTimestamp", s.number(f.first_ui))?;
             o.set("paintTime", s.number(f.start + f.duration))?;
             o.set("presentationTime", s.number(f.presentation))?;
+            o.set("styleDuration", s.number(f.style_duration))?;
+            o.set("layoutDuration", s.number(f.layout_duration))?;
+            o.set("scriptCount", s.number(f64::from(f.script_count)))?;
             o.set("scripts", scripts(s, f, this)?)?;
             Ok(o.value())
         });
@@ -231,6 +253,7 @@ fn scripts<'s>(s: &Scope<'s>, frame: &Frame, this: pyro_js::Object<'s>) -> JsRes
 
 /// Registers the module's classes (`JsClass`es); called once per engine when ENABLED.
 pub fn register(engine: &pyro_js::Engine) {
+    pyro_dom::layout::set_style_layout_timing(true);
     engine.register::<PerformanceLongAnimationFrameTiming>();
     engine.register::<script::PerformanceScriptTiming>();
 }
@@ -249,19 +272,24 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
         if task.start < st.closed_until {
             return;
         }
-        if st.frame_start.is_some() && task.start - st.last_end > GAP_MS {
+        if st.frame_start.is_some() && !st.requested && task.start - st.last_end > GAP_MS {
             // The abandoned frame's scripts go with it; this task's stay.
             let mut kept = std::mem::take(&mut st.scripts);
             kept.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
-            let pending = std::mem::take(&mut st.ui_pending);
+            let mut kept_starts = std::mem::take(&mut st.script_starts);
+            kept_starts.retain(|t| *t >= task.start - SCRIPT_EPSILON_MS);
+            let mut pending = std::mem::take(&mut st.ui_pending);
+            pending.retain(|(_, from, _)| *from >= task.start - SCRIPT_EPSILON_MS);
             st.discard();
             st.scripts = kept;
+            st.script_starts = kept_starts;
             st.ui_pending = pending;
         }
         let start = match st.frame_start {
             Some(start) => start,
             None => {
                 st.scripts.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
+                st.script_starts.retain(|t| *t >= task.start - SCRIPT_EPSILON_MS);
                 st.frame_start = Some(task.start);
                 task.start
             }
@@ -294,6 +322,7 @@ fn settled_scripts(page: &PageDom) {
     let Some(clock) = (!spans.is_empty()).then(|| page.clock_for_entries()).flatten() else { return };
     for span in spans {
         let (start, end) = (clock(span.start), clock(span.end));
+        note_top_level_script(page, start);
         push_script(
             page,
             ScriptRecord {
@@ -302,10 +331,14 @@ fn settled_scripts(page: &PageDom) {
                 source_url: String::new(),
                 function_name: String::new(),
                 char_position: -1,
+                source_line: -1,
+                source_column: -1,
                 start,
                 duration: end - start,
                 pause: 0.0,
                 forced_style_and_layout: 0.0,
+                forced_style: 0.0,
+                forced_layout: 0.0,
             },
         );
     }
@@ -315,7 +348,7 @@ fn settled_scripts(page: &PageDom) {
 pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
     let long = {
         let mut st = page.timeline().loaf.inner.borrow_mut();
-        let carried = st.frame_start.filter(|_| frame.render_start - st.last_end <= GAP_MS);
+        let carried = st.frame_start.filter(|_| st.requested || frame.render_start - st.last_end <= GAP_MS);
         let render = (frame.paint_time - frame.render_start).max(0.0);
         let (start, blocking, first_ui) = match carried {
             Some(start) => {
@@ -329,7 +362,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
                     .map(|r| r.start)
                     .filter(|t| *t >= start - SCRIPT_EPSILON_MS)
                     .fold(f64::INFINITY, f64::min);
-                (start, blocking, pick_first_ui(&st.ui_pending, start, first_script))
+                (start, blocking, pick_first_ui(&st.ui_pending, start, first_script, frame.render_start))
             }
             // No task before the update that ran script: the update alone is the frame, unless
             // script ran outside any loop task since (input the embedder dispatches directly, as
@@ -346,7 +379,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
                         let excess: f64 = st.scripts.iter().filter(pre).map(|r| over(r.duration)).sum();
                         let longest = st.scripts.iter().filter(pre).map(|r| r.duration).fold(0.0, f64::max);
                         let blocking = excess - over(longest) + (longest + render - LONG_TASK_MS).max(0.0);
-                        (first, blocking, pick_first_ui(&st.ui_pending, first - SCRIPT_EPSILON_MS, first))
+                        (first, blocking, pick_first_ui(&st.ui_pending, first - SCRIPT_EPSILON_MS, first, frame.render_start))
                     }
                     None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
                 }
@@ -354,17 +387,41 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
         };
         let mut scripts = std::mem::take(&mut st.scripts);
         scripts.retain(|r| r.start >= start - SCRIPT_EPSILON_MS);
+        let mut script_starts = std::mem::take(&mut st.script_starts);
+        script_starts.retain(|t| *t >= start - SCRIPT_EPSILON_MS);
+        let script_count = (script_starts.len().max(scripts.len())) as u32;
         st.discard();
         st.closed_until = frame.presented;
         let duration = (frame.paint_time - start).max(0.0);
+        let render_start = frame.render_start.max(start);
+        let style_and_layout_start = frame.style_and_layout_start.max(render_start);
+        let render_window = (frame.paint_time - style_and_layout_start).max(0.0);
+        let mut in_render_forced_style = 0.0_f64;
+        let mut in_render_forced_layout = 0.0_f64;
+        let mut in_render_callback_ms = 0.0_f64;
+        for r in &scripts {
+            if r.start >= style_and_layout_start - SCRIPT_EPSILON_MS && r.start <= frame.paint_time {
+                in_render_forced_style += r.forced_style;
+                in_render_forced_layout += r.forced_layout;
+                in_render_callback_ms += r.duration;
+            }
+        }
+        let max_sl = (render_window - in_render_callback_ms).max(0.0).min(duration);
+        let style_duration = (frame.style_ms - in_render_forced_style).max(0.0).min(max_sl);
+        let layout_duration = (frame.layout_ms - in_render_forced_layout)
+            .max(0.0)
+            .min((max_sl - style_duration).max(0.0));
         (duration > LONG_TASK_MS).then(|| Frame {
             start,
             duration,
-            render_start: frame.render_start.max(start),
-            style_and_layout_start: frame.style_and_layout_start.max(frame.render_start).max(start),
+            render_start,
+            style_and_layout_start,
             blocking,
             first_ui: first_ui.unwrap_or(0.0),
             presentation: frame.presented,
+            style_duration,
+            layout_duration,
+            script_count,
             scripts: Rc::new(scripts),
         })
     };

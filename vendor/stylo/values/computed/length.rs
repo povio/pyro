@@ -494,8 +494,35 @@ impl Size {
         };
         wrap(NonNegative(calculation.0.substitute_size(&basis.0)))
     }
+    fn calc_size_depth(&self) -> usize {
+        let mut depth = 0usize;
+        let mut cur = self;
+        while let Self::CalcSizeBasis(b) = cur {
+            depth += 1;
+            cur = &b.basis;
+        }
+        if matches!(
+            cur,
+            Self::CalcSizeAuto(_)
+                | Self::CalcSizeFitContent(_)
+                | Self::CalcSizeMinContent(_)
+                | Self::CalcSizeMaxContent(_)
+                | Self::CalcSizeContent(_)
+                | Self::CalcSizeStretch(_)
+                | Self::CalcSizeAny(_)
+                | Self::CalcSizePercentage(_)
+        ) {
+            depth += 1;
+        }
+        depth
+    }
+
     pub(crate) fn animate_size(&self, other: &Self, procedure: crate::values::animated::Procedure, allow_keywords: bool) -> Result<Self, ()> {
         use crate::values::animated::Animate;
+        // csswg #10369 / calc-size-height-interpolation: reject overly deep nested calc-size interpolation.
+        if self.calc_size_depth() >= 16 || other.calc_size_depth() >= 16 {
+            return Err(());
+        }
         if matches!(self, Self::CalcSizeBasis(_)) || matches!(other, Self::CalcSizeBasis(_)) {
             return self.prepared_size().animate_size(other.prepared_size(), procedure, allow_keywords);
         }

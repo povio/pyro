@@ -119,10 +119,10 @@
   // Interfaces are populated when a page first uses them, after its scripts
   // may have put `get`, `set` or `value` on Object.prototype: the member
   // installation's descriptors have no prototype.
-  function defineAccessor(proto, name, get, set, enumerable) {
+  function defineAccessor(proto, name, get, set, enumerable, configurable) {
     try { defineProperty(get, 'name', { __proto__: null, value: 'get ' + name }); } catch (_) {}
     if (set) { try { defineProperty(set, 'name', { __proto__: null, value: 'set ' + name }); } catch (_) {} }
-    defineProperty(proto, name, { __proto__: null, get, set, enumerable: enumerable !== false, configurable: true });
+    defineProperty(proto, name, { __proto__: null, get, set, enumerable: enumerable !== false, configurable: configurable !== false });
   }
 
   // DOMException (https://webidl.spec.whatwg.org/#idl-DOMException): a
@@ -284,6 +284,19 @@
 
   // A constructor shim over `native(newTarget, args)` (class.rs ctor_invoke),
   // named `name`; its own keys come in the order length, name, prototype.
+  // `derivedConstructor` extends `null` so JSC skips OrdinaryCreateFromConstructor
+  // before entering native code (reading `newTarget.prototype` only if and when
+  // native construction validates `newTarget`).
+  function derivedConstructor(name, native, length) {
+    const C = named(class extends null {
+      constructor(...args) {
+        return native(new.target, args);
+      }
+    }, name);
+    if (length !== 0) defineProperty(C, 'length', { value: length });
+    return C;
+  }
+
   function nativeConstructor(name, native, length) {
     const C = named(function (...args) {
       if (new.target === undefined) {
@@ -350,7 +363,7 @@
   // The realm's interface table (`installInterfaces`), for `materialize`:
   // the names, and per interface [parent or -1, constructor length, flags]
   // (class.rs `SPEC_*`).
-  let interfaceNames = null, interfaceData = null, interfaceObjectProto = null, interfaceLists = null;
+  let interfaceNames = null, interfaceData = null, interfaceObjectProto = null, interfaceLists = null, derivedClass = null;
   const SPEC_EXPOSED = 1, SPEC_CALLBACK = 2, SPEC_EAGER = 4, SPEC_STRIDE = 3;
   // [LegacyFactoryFunction]s by interface id: their `prototype` is the
   // interface prototype object, defined when it is made. No prototype: a
@@ -368,6 +381,7 @@
 
   const H = {
     freeze: O.freeze,
+    hasOwn: objectHasOwn,
     classProtos,
     classTargets,
     populated,
@@ -382,24 +396,31 @@
     // interface (NodeFilter) is not a constructor and has no `prototype`
     // property, so `instanceof` on it throws
     // (https://webidl.spec.whatwg.org/#legacy-callback-interface-object).
-    installInterfaces(names, data, natives, objectProto, global, populate) {
+    installInterfaces(names, data, natives, objectProto, global, populate, immutableIds) {
       populateClass = populate;
       interfaceNames = names.split('\n');
       interfaceData = data;
       interfaceObjectProto = objectProto;
       const protos = [], targets = [], ctors = [];
       interfaceLists = [protos, targets, ctors];
+      derivedClass = [];
+      const isImmutable = [];
+      if (immutableIds) {
+        for (let j = 0; j < immutableIds.length; j++) isImmutable[immutableIds[j]] = true;
+      }
       for (let i = 0; i < interfaceNames.length; i++) {
         const name = interfaceNames[i], k = i * SPEC_STRIDE;
         const parent = data[k], length = data[k + 1], flags = data[k + 2];
         const exposed = (flags & SPEC_EXPOSED) !== 0, callback = (flags & SPEC_CALLBACK) !== 0, eager = (flags & SPEC_EAGER) !== 0;
         const native = natives[i];
+        const useDerived = !!native && !isImmutable[i];
         const C = native
-          ? nativeConstructor(name, native, length)
+          ? (useDerived ? derivedConstructor(name, native, length) : nativeConstructor(name, native, length))
           : callback
             // Not a constructor, no `prototype` (as a method would be).
             ? named(() => { throw new TypeError('Illegal constructor'); }, name)
             : named(function () { throw new TypeError('Illegal constructor'); }, name);
+        derivedClass[i] = useDerived;
         if (!native && length !== 0) defineProperty(C, 'length', { value: length });
         if (parent >= 0) setPrototypeOf(C, ctors[parent]);
         classTargets[i] = C;
@@ -440,13 +461,22 @@
       const callback = (interfaceData[id * SPEC_STRIDE + 2] & SPEC_CALLBACK) !== 0;
       let proto = classProtos[id];
       if (proto === undefined) {
-        proto = objectCreate(parent < 0 ? interfaceObjectProto : classProtos[parent]);
+        const C = interfaceLists[1][id];
+        const parentProto = parent < 0 ? interfaceObjectProto : classProtos[parent];
+        if (!callback && derivedClass[id]) {
+          proto = C.prototype;
+          setPrototypeOf(proto, parentProto);
+        } else {
+          proto = objectCreate(parentProto);
+        }
         classProtos[id] = proto;
       }
       interfaceLists[0][id] = proto;
       const k = descriptorIndex();
       if (!callback) {
-        defineData(interfaceLists[1][id], 'prototype', fixedValues[k], proto);
+        if (!derivedClass[id]) {
+          defineData(interfaceLists[1][id], 'prototype', fixedValues[k], proto);
+        }
         const factories = factoryTargets[id];
         if (factories) for (let i = 0; i < factories.length; i++) defineData(factories[i], 'prototype', fixedValues[k], proto);
       }
@@ -471,8 +501,8 @@
     },
     accessor: defineAccessor,
     // `accessor` for lists: one call defines every pair (a window's ~100 `on*` handlers at realm creation).
-    accessors(proto, names, gets, sets) {
-      for (let i = 0; i < names.length; i++) defineAccessor(proto, names[i], gets[i], sets[i]);
+    accessors(proto, names, gets, sets, configs) {
+      for (let i = 0; i < names.length; i++) defineAccessor(proto, names[i], gets[i], sets[i], true, configs ? configs[i] : true);
     },
     // The global class's members, on the global since its creation, onto
     // its interface prototype object when a script first reaches it: the
@@ -600,11 +630,14 @@
     // brand goes on the constructor functions (`targets`), not through the
     // interface objects, whose traps would populate the prototypes.
     installGlobal(global, protos, ctors, targets, name, ownLast) {
-      for (let i = 0; i < protos.length - (ownLast ? 1 : 0); i++) {
-        const proto = protos[i];
-        for (const key of apply(arrayConcat, getOwnPropertyNames(proto), [getOwnPropertySymbols(proto)])) {
-          if (key === 'constructor' || key === toStringTag) continue;
-          defineProperty(global, key, getOwnPropertyDescriptor(proto, key));
+      const inheritsProto = getPrototypeOf(global) === protos[protos.length - 1];
+      if (!inheritsProto) {
+        for (let i = 0; i < protos.length - (ownLast ? 1 : 0); i++) {
+          const proto = protos[i];
+          for (const key of apply(arrayConcat, getOwnPropertyNames(proto), [getOwnPropertySymbols(proto)])) {
+            if (key === 'constructor' || key === toStringTag) continue;
+            defineProperty(global, key, getOwnPropertyDescriptor(proto, key));
+          }
         }
       }
       // Only the global's own interfaces accept it. Interface objects inherit from their parent
@@ -623,7 +656,7 @@
       // 0041) finds `constructor` and the tag there, and `instanceof` works through its prototype
       // chain without installing `Symbol.hasInstance` on platform interfaces (WebIDL forbids it).
       // Otherwise it is no instance of it, so install the brand and copy `constructor` / tag.
-      if (getPrototypeOf(global) !== protos[protos.length - 1]) {
+      if (!inheritsProto) {
         for (let i = 0; i < targets.length; i++) {
           const C = targets[i];
           defineProperty(C, Symbol.hasInstance, {
@@ -862,15 +895,18 @@
     // hooks (species, spreading, iteration). `coop` is the engine's shared flag array
     // (`[true]` while a document names a COOP reporting endpoint).
     windowProxy(standIn, target, child, deny, coop) {
-      const ALWAYS = { __proto__: null, closed: 1, close: 1, focus: 1, blur: 1 };
+      const ALWAYS = { __proto__: null, closed: 1, close: 1, focus: 1, blur: 1, postMessage: 1 };
       const SELF = { __proto__: null, window: 1, self: 1, frames: 1, globalThis: 1, top: 1, parent: 1 };
       const CROSS_GETTERS = { __proto__: null, window: 1, self: 1, frames: 1, top: 1, parent: 1, location: 1, opener: 1, closed: 1, length: 1 };
-      const CROSS_METHODS = { __proto__: null, close: 1, focus: 1, blur: 1, postMessage: 1 };
+      const CROSS_METHODS = { __proto__: null, close: 0, focus: 0, blur: 0, postMessage: 1 };
       const CROSS_NAMES = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage', 'then'];
       const undefinedNames = (k) => k === 'then' || k === toStringTag || k === symbolHasInstance || k === symbolIsConcatSpreadable;
       const isIndex = (k) => typeof k === 'string' && k !== '' && StringC(k >>> 0) === k && (k >>> 0) !== 4294967295;
       const isCross = (w) => typeof w === 'string';
-      const named = (fn, name) => { try { defineProperty(fn, 'name', { __proto__: null, value: name }); } catch (_) {} };
+      const named = (fn, name, length) => {
+        try { defineProperty(fn, 'name', { __proto__: null, value: name }); } catch (_) {}
+        if (length !== undefined) { try { defineProperty(fn, 'length', { __proto__: null, value: length }); } catch (_) {} }
+      };
       const data = (value, enumerable) => ({ __proto__: null, value, writable: false, enumerable, configurable: true });
       // Appends without [[Set]] (no setter of Array.prototype runs).
       const append = (list, value) => { reflectDefine(list, list.length, data(value, true)); };
@@ -925,20 +961,21 @@
       };
       const window = () => { const w = target(); return w === null || isCross(w) ? null : w; };
       const standInSelf = () => standIn;
-      const fromStandIn = (k) => SELF[k] ? proxy : wrap(reflectGet(standIn, k, standIn), standInSelf);
+      const fromStandIn = (k) => (k === 'window' || k === 'self' || k === 'frames' || k === 'globalThis') ? proxy : wrap(reflectGet(standIn, k, standIn), standInSelf);
       // A cross-origin method: a function of this realm calling the stand-in's.
       const crossMethod = (origin, k) => crossKept(origin, k, () => {
         const method = reflectGet(standIn, k, standIn);
         const f = (...args) => apply(method, standIn, args);
-        named(f, k);
+        named(f, k, CROSS_METHODS[k]);
         return f;
       });
       // The cross-origin Location: `href` to set, `replace()`, nothing else.
       const crossLocation = (origin) => crossKept(origin, 'location', () => {
         const location = () => reflectGet(standIn, 'location', standIn);
         const replace = (url) => { const l = location(); apply(reflectGet(l, 'replace', l), l, [url]); };
-        named(replace, 'replace');
+        named(replace, 'replace', 1);
         const setHref = (v) => { const l = location(); reflectSet(l, 'href', v, l); };
+        named(setHref, 'set href', 1);
         const keys = () => ['href', 'replace', 'then', toStringTag, symbolHasInstance, symbolIsConcatSpreadable];
         const describe = (k) => {
           if (k === 'replace') return data(replace, false);
@@ -971,15 +1008,15 @@
           note('indexed');
           return data(w, false);
         }
-        if (CROSS_METHODS[k]) return data(crossMethod(origin, k), false);
+        if (CROSS_METHODS[k] !== undefined) return data(crossMethod(origin, k), false);
         if (CROSS_GETTERS[k]) {
           return crossKept(origin, 'get ' + k, () => accessors((() => {
-            const get = () => (k === 'location' ? crossLocation(origin) : CROSS_METHODS[k] ? crossMethod(origin, k) : fromStandIn(k));
-            named(get, 'get ' + k);
+            const get = () => (k === 'location' ? crossLocation(origin) : CROSS_METHODS[k] !== undefined ? crossMethod(origin, k) : fromStandIn(k));
+            named(get, 'get ' + k, 0);
             let set;
             if (k === 'location') {
               set = (v) => { const l = reflectGet(standIn, 'location', standIn); reflectSet(l, 'href', v, l); };
-              named(set, 'set location');
+              named(set, 'set location', 1);
             }
             return { __proto__: null, get, set };
           })())).describe();
@@ -1021,6 +1058,13 @@
           if (SELF[k]) return proxy;
           if (w === null) return k in expandos ? expandos[k] : fromStandIn(k);
           if (k === 'opener') return fromStandIn(k);
+          if (isIndex(k)) {
+            const c = child(k);
+            if (c !== undefined) {
+              if (coop[0] === true) note('indexed');
+              return c;
+            }
+          }
           const value = reflectGet(w, k, w);
           // COOP access reporting: `w[0]` of a window of the same origin reaches its child window
           // (an index with no child reports nothing, as for a cross-origin one).
@@ -1138,15 +1182,16 @@
       const setHref = (v) => { const l = nativeLocation(); reflectSet(l, 'href', v, l); };
       // The cross-origin Location: `href` to set, `replace()`, nothing else.
       const location = () => keep('location', () => {
+        let locProxy;
         const replace = fn((url) => { const l = nativeLocation(); apply(reflectGet(l, 'replace', l), l, [url]); }, 'replace', 1);
-        const hrefSetter = fn((v) => { setHref(v); }, 'set href', 1);
+        const hrefSetter = fn(function (v) { if (this !== locProxy) throw new TypeErrorC('Illegal invocation'); setHref(v); }, 'set href', 1);
         const describe = (k) => {
           if (k === 'replace') return data(replace, false);
           if (k === 'href') return { __proto__: null, get: undefined, set: hrefSetter, enumerable: false, configurable: true };
           if (undefinedNames(k)) return data(undefined, false);
           return deny(k);
         };
-        return new ProxyC(objectCreate(null), {
+        locProxy = new ProxyC(objectCreate(null), {
           __proto__: null,
           get(t, k, receiver) { const d = describe(k); if ('value' in d) return d.value; return deny(k); },
           set(t, k, v, receiver) { const d = describe(k); if (d.set === undefined) return deny(k); apply(d.set, receiver, [v]); return true; },
@@ -1160,11 +1205,12 @@
           isExtensible() { return true; },
           preventExtensions() { return false; },
         });
+        return locProxy;
       });
       const describe = (k) => {
         if (isIndex(k)) {
           const w = reflectGet(standIn, k, standIn);
-          return w !== undefined && w !== null ? data(w, false) : deny(k);
+          return w !== undefined && w !== null ? data(w, true) : deny(k);
         }
         if (typeof k === 'string' && METHODS[k] !== undefined) {
           return data(keep('method ' + k, () => {
@@ -1175,7 +1221,7 @@
         if (typeof k === 'string' && GETTERS[k]) {
           const pair = keep('get ' + k, () => {
             const get = fn(k === 'location' ? function () { return location(); } : function () { return reflectGet(standIn, k, standIn); }, 'get ' + k, 0);
-            const set = k === 'location' ? fn(function (v) { setHref(v); }, 'set location', 1) : undefined;
+            const set = k === 'location' ? fn(function (v) { if (this !== proxy) throw new TypeErrorC('Illegal invocation'); setHref(v); }, 'set location', 1) : undefined;
             return { __proto__: null, get, set };
           });
           return { __proto__: null, get: pair.get, set: pair.set, enumerable: false, configurable: true };

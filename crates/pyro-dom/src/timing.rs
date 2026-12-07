@@ -1594,9 +1594,8 @@ pub fn changed_longhands_with<'a>(
     // only: a logical one (`inline-size`) is mapped through the after-change
     // style's writing mode.
     let differs = |longhand: style::properties::LonghandId| {
-        let id = PropertyDeclarationId::Longhand(longhand);
         let physical = PropertyDeclarationId::Longhand(longhand.to_physical(after.writing_mode));
-        crate::animation::transition_endpoint_css(id, before) != crate::animation::transition_endpoint_css(id, after)
+        crate::animation::transition_endpoint_css(physical, before) != crate::animation::transition_endpoint_css(physical, after)
             && match (
                 crate::animation::transition_endpoint_value(physical, before),
                 crate::animation::transition_endpoint_value(physical, after),
@@ -1611,6 +1610,12 @@ pub fn changed_longhands_with<'a>(
                 (Some(a), Some(b)) if a == b => false,
                 (Some(a), Some(b)) => {
                     allow_discrete
+                        || matches!(
+                            longhand,
+                            style::properties::LonghandId::BackgroundImage
+                                | style::properties::LonghandId::ListStyleImage
+                        )
+                        || (longhand == style::properties::LonghandId::Overlay && property == "overlay")
                         || (!longhand.is_discrete_animatable()
                             && a.animate_with_size_policy(&b, Procedure::Interpolate { progress: 0.5 }, after.slow_clone_interpolate_size() == style::values::computed::InterpolateSize::AllowKeywords)
                                 .is_ok_and(|v| !crate::animation::defers_matrix(&v)))

@@ -14,7 +14,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pyro_dom::cssom::{normalize_relative_selector, parse_rules, CounterDescriptor, CounterRule, FeatureRule, Namespaces, PaletteRule, ParsedRule, ParseRelative, PropertyRule};
+use pyro_dom::cssom::{
+    format_function_head, normalize_relative_selector, parse_one_rule_in_function, parse_rules,
+    CounterDescriptor, CounterRule, FeatureRule, FunctionDescriptorBlock, FunctionInsertError,
+    FunctionParam, Namespaces, PaletteRule, ParsedRule, ParseRelative, PropertyRule,
+};
 use pyro_dom::stylo::declarations::{self, CssRuleType, DeclarationBlock, TypedStyleValues};
 use pyro_dom::NodeId;
 use pyro_js::{ClassDef, IdentityKey, JsClass, JsError, JsResult, NoParent, Object, Scope, Value};
@@ -390,6 +394,10 @@ impl StyleData {
         matches!(&self.source, StyleSource::Rule { node, .. } if matches!(node.kind, RuleKind::Other { rule_type: 5, .. }))
     }
 
+    fn is_function_descriptors(&self) -> bool {
+        matches!(&self.source, StyleSource::Rule { node, .. } if matches!(node.kind, RuleKind::FunctionDeclarations(_)))
+    }
+
     fn font_block(&self, text: &str) -> Option<pyro_dom::font_face::DescriptorBlock> {
         let StyleSource::Rule { owner, node } = &self.source else { return None };
         if !matches!(node.kind, RuleKind::Other { rule_type: 5, .. }) { return None; }
@@ -398,12 +406,14 @@ impl StyleData {
 
     fn names(&self) -> Vec<String> {
         let text = self.text();
+        if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).names(); }
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).names(); }
         self.font_block(&text).map_or_else(|| Block::parse(&text).names(), |block| block.names())
     }
 
     fn css_text(&self) -> String {
         let (text, _, typed) = self.text_and_backing();
+        if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).css_text(); }
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).css_text(); }
         self.font_block(&text).map_or_else(|| Block::parse(&text).css_with_typed(typed.as_ref()), |block| block.css_text())
     }
@@ -426,12 +436,14 @@ impl StyleData {
     /// and background properties, `pagerule.style.paddingLeft` in css/css-page/parsing/margin-rules-002),
     /// not the rest (`style.cssFloat` is `undefined` there, css/cssom/page-descriptors).
     fn exposes(&self, name: &str) -> bool {
+        if self.is_function_descriptors() { return false; }
         !self.is_page_rule()
             || matches!(name, "size" | "page-orientation" | "marks" | "bleed")
             || ["margin", "padding", "border", "outline", "background"].iter().any(|group| name.strip_prefix(group).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
     }
 
     fn allows(&self, name: &str) -> bool {
+        if self.is_function_descriptors() { return name.eq_ignore_ascii_case("result") || name.starts_with("--"); }
         if self.is_font_face() { return pyro_dom::font_face::DescriptorBlock::supports(name); }
         self.declaration_rule().is_none_or(|rule| DeclarationBlock::allowed_in_rule(name, rule))
     }
@@ -456,6 +468,7 @@ impl StyleData {
             StyleSource::Rule { node, .. } => match &node.kind {
                 RuleKind::Style { block, .. } | RuleKind::Declarations(block) =>
                     (block.borrow().clone(), node.checked_style_backing.get(), node.typed_values.borrow().clone()),
+                RuleKind::FunctionDeclarations(block) => (block.borrow().clone(), None, None),
                 RuleKind::Other { text, .. } => {
                     let text = text.borrow();
                     let Some((_, body)) = split_block(&text) else { return (String::new(), None, None) };
@@ -541,6 +554,9 @@ impl StyleData {
                         node.checked_style_backing.set(Some(false));
                         node.typed_values.borrow_mut().take();
                     }
+                    RuleKind::FunctionDeclarations(block) => {
+                        *block.borrow_mut() = text;
+                    }
                     RuleKind::Other { .. } if is_page(node) => write_page(&*owner.rules()?, node, Some(&text)),
                     RuleKind::Other { text: rule, .. } => {
                         let head = split_block(&rule.borrow()).map(|(h, _)| h.to_owned());
@@ -552,7 +568,7 @@ impl StyleData {
                             write_page(&*owner.rules()?, &page, None);
                         }
                     }
-                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Group { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::ViewTransition { .. } => return Ok(()),
+                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::ViewTransition { .. } => return Ok(()),
                 }
                 owner.commit(&*owner.rules()?);
                 Ok(())
@@ -583,6 +599,7 @@ impl StyleData {
     /// answer are parsed.
     fn get(&self, name: &str) -> String {
         let (text, _, typed) = self.text_and_backing();
+        if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).get(name); }
         if let Some((_, value)) = typed.as_ref().and_then(|v| v.iter().find(|(n, _)| n == name)) {
             return value.clone();
         }
@@ -598,6 +615,7 @@ impl StyleData {
     }
     /// `getPropertyPriority(name) == "important"`.
     fn important(&self, name: &str) -> bool {
+        if self.is_function_descriptors() { return false; }
         let text = self.text();
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).important(name); }
         if self.is_font_face() { return false; }
@@ -692,7 +710,18 @@ impl StyleData {
     /// declaration replaces its own in place and the others stay as written;
     /// otherwise the whole block is parsed, updated and serialized.
     fn set(&self, name: &str, value: &str, important: bool) -> JsResult<()> {
-        if !self.allows(name) || (important && (self.is_position_try() || self.is_keyframe())) {
+        if !self.allows(name) || (important && (self.is_position_try() || self.is_keyframe() || self.is_function_descriptors())) {
+            return Ok(());
+        }
+        if self.is_function_descriptors() {
+            if value.is_empty() {
+                self.remove(name)?;
+                return Ok(());
+            }
+            let mut block = FunctionDescriptorBlock::parse(&self.text());
+            if block.set(name, value) {
+                self.write_raw(block.css_text())?;
+            }
             return Ok(());
         }
         let value = value.trim();
@@ -799,6 +828,12 @@ impl StyleData {
     /// `removeProperty(name)`: the value it had.
     fn remove(&self, name: &str) -> JsResult<String> {
         let (text, known, typed) = self.text_and_backing();
+        if self.is_function_descriptors() {
+            let mut block = FunctionDescriptorBlock::parse(&text);
+            let old = block.remove(name);
+            self.write_raw(block.css_text())?;
+            return Ok(old);
+        }
         if typed.is_some() { return self.edit_typed(&text, name, "", false, typed, false) }
         if let Some(rule) = self.declaration_rule() {
             let mut block = DeclarationBlock::parse_in_rule(&text, rule);
@@ -851,6 +886,9 @@ impl StyleData {
     }
     /// `cssText = text`: the block parsed from `text`, serialized.
     fn set_css_text(&self, text: &str) -> JsResult<()> {
+        if self.is_function_descriptors() {
+            return self.write_raw(FunctionDescriptorBlock::parse(text).css_text());
+        }
         if let Some(rule) = self.declaration_rule() {
             return self.write_raw(DeclarationBlock::parse_in_rule(text, rule).source_text());
         }
@@ -1000,6 +1038,8 @@ enum RuleKind {
     Features(RefCell<FeatureRule>),
     ViewTransition { navigation: String, types: Vec<String>, text: String },
     Declarations(RefCell<String>),
+    FunctionDeclarations(RefCell<String>),
+    Function { name: String, params: Vec<FunctionParam>, return_type: String, list: RuleList },
     Property(PropertyRule),
     Palette(PaletteRule),
     Style { selector: RefCell<String>, block: RefCell<String>, list: RuleList },
@@ -1023,6 +1063,12 @@ impl RuleNode {
             let kind = match parsed {
                 ParsedRule::ViewTransition { navigation, types, text } => RuleKind::ViewTransition { navigation, types, text },
                 ParsedRule::Declarations(text) => RuleKind::Declarations(RefCell::new(text)),
+                ParsedRule::FunctionDeclarations(text) => RuleKind::FunctionDeclarations(RefCell::new(text)),
+                ParsedRule::Function { name, params, return_type, rules } => {
+                    let list = RuleList::default();
+                    list.replace(rules.into_iter().map(|r| RuleNode::new(r, me.clone())).collect());
+                    RuleKind::Function { name, params, return_type, list }
+                }
                 ParsedRule::Scope { start, end, rules } => {
                     let mut parts = Vec::new();
                     if let Some(start) = &start { parts.push(format!("({start})")); }
@@ -1055,7 +1101,12 @@ impl RuleNode {
     fn source_text(&self) -> String {
         match &self.kind {
             RuleKind::ViewTransition { text, .. } => text.clone(),
-            RuleKind::Declarations(text) => text.borrow().clone(),
+            RuleKind::Declarations(text) | RuleKind::FunctionDeclarations(text) => text.borrow().clone(),
+            RuleKind::Function { name, params, return_type, list } => {
+                let head = format_function_head(name, params, return_type);
+                let body = list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+                format!("{head} {{\n{body}\n}}")
+            }
             RuleKind::Counter(rule) => rule.borrow().text(),
             RuleKind::Features(rule) => rule.borrow().text(),
             RuleKind::Palette(rule) => rule.text.clone(),
@@ -1116,6 +1167,19 @@ impl RuleNode {
                 format!("{head} {{ {inner} }}")
             }
             RuleKind::Declarations(text) => Block::parse(&text.borrow()).css_with_typed(self.typed_values.borrow().as_ref()),
+            RuleKind::FunctionDeclarations(text) => FunctionDescriptorBlock::parse(&text.borrow()).css_text(),
+            RuleKind::Function { name, params, return_type, list } => {
+                let head = format_function_head(name, params, return_type);
+                let lines: Vec<String> = list.rules.borrow().iter()
+                    .map(|rule| rule.css_text(owner))
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    format!("{head} {{ }}")
+                } else {
+                    format!("{head} {{ {} }}", lines.join(" "))
+                }
+            }
             RuleKind::Counter(rule) => rule.borrow().text(),
             RuleKind::Features(rule) => rule.borrow().text(),
             RuleKind::Palette(rule) => rule.text.clone(),
@@ -1230,6 +1294,11 @@ fn selector_context(parent: &Weak<RuleNode>) -> ParseRelative {
     }).unwrap_or(ParseRelative::No)
 }
 
+fn in_function(parent: &Weak<RuleNode>) -> bool {
+    std::iter::successors(parent.upgrade(), |node| node.parent.borrow().upgrade())
+        .any(|node| matches!(node.kind, RuleKind::Function { .. }))
+}
+
 fn insert_into(
     list: &RuleList,
     namespaces: &Namespaces,
@@ -1244,16 +1313,25 @@ fn insert_into(
     let mut scoped = namespaces.clone();
     // CSSOM "parse a CSS rule": one rule, and nothing after it but whitespace.
     let invalid = || JsError::dom("SyntaxError", format!("Failed to parse the rule '{rule}'."));
-    let relative = selector_context(&parent);
-    let mut parsed = vec![pyro_dom::cssom::parse_one_rule_in_scope(rule, &mut scoped, relative).or_else(|_| {
-        if relative == ParseRelative::No { return Err(invalid()); }
-        if relative == ParseRelative::ForNesting && matches!(pyro_dom::cssom::parse_one_rule(rule, &mut namespaces.clone()), Ok(parsed) if !matches!(parsed, ParsedRule::Style { .. })) {
-            return Err(JsError::dom("HierarchyRequestError", "This rule cannot be nested inside a style rule."));
-        }
-        let declarations = DeclarationBlock::parse(rule);
-        if declarations.is_empty() { return Err(invalid()); }
-        Ok(ParsedRule::Declarations(declarations.source_text()))
-    })?];
+    let mut parsed = if in_function(&parent) {
+        vec![parse_one_rule_in_function(rule).map_err(|err| match err {
+            FunctionInsertError::Syntax => invalid(),
+            FunctionInsertError::Hierarchy => {
+                JsError::dom("HierarchyRequestError", "This rule cannot be inserted inside an @function rule.")
+            }
+        })?]
+    } else {
+        let relative = selector_context(&parent);
+        vec![pyro_dom::cssom::parse_one_rule_in_scope(rule, &mut scoped, relative).or_else(|_| {
+            if relative == ParseRelative::No { return Err(invalid()); }
+            if relative == ParseRelative::ForNesting && matches!(pyro_dom::cssom::parse_one_rule(rule, &mut namespaces.clone()), Ok(parsed) if !matches!(parsed, ParsedRule::Style { .. })) {
+                return Err(JsError::dom("HierarchyRequestError", "This rule cannot be nested inside a style rule."));
+            }
+            let declarations = DeclarationBlock::parse(rule);
+            if declarations.is_empty() { return Err(invalid()); }
+            Ok(ParsedRule::Declarations(declarations.source_text()))
+        })?]
+    };
     // CSSOM "insert a CSS rule": past the end is an IndexSizeError; @import and
     // @namespace only belong at the top of a sheet.
     if parent.upgrade().is_some() && matches!(parsed[0], ParsedRule::Other { rule_type: IMPORT_RULE | 10, .. }) {
@@ -1335,7 +1413,7 @@ impl RuleListData {
         let model = self.owner.rules()?;
         Ok(match &self.group {
             Some(node) => match &node.kind {
-                RuleKind::Group { list, .. } | RuleKind::Style { list, .. } if is_attached(&model, node) => list.rules.borrow().clone(),
+                RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. } if is_attached(&model, node) => list.rules.borrow().clone(),
                 _ if is_page(node) && is_attached(&model, node) => page_margins(&model, node),
                 _ => Vec::new(),
             },
@@ -1380,6 +1458,8 @@ fn rule_wrapper<'s>(s: &Scope<'s>, rule: &Rc<RuleNode>, owner: &SheetOwner) -> J
     let key = Some(rule.identity);
     match &rule.kind {
         RuleKind::Declarations(_) => s.wrap::<CssNestedDeclarations>(data, key),
+        RuleKind::FunctionDeclarations(_) => s.wrap::<CssFunctionDeclarations>(data, key),
+        RuleKind::Function { .. } => s.wrap::<CssFunctionRule>(data, key),
         RuleKind::Property(_) => s.wrap::<CssPropertyRule>(data, key),
         RuleKind::Palette(_) => s.wrap::<CssFontPaletteValuesRule>(data, key),
         RuleKind::ViewTransition { .. } => s.wrap::<CssViewTransitionRule>(data, key),
@@ -1507,7 +1587,7 @@ fn define_rule<C: JsClass<Data = RuleData>>(def: &mut ClassDef<C>) {
             RuleKind::Group { name, .. } if matches!(name.as_str(), "keyframes" | "-webkit-keyframes") => 7.0,
             RuleKind::Group { name, .. } if name == "media" => 4.0,
             RuleKind::Group { name, .. } if name == "supports" => 12.0,
-            RuleKind::Group { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::ViewTransition { .. } => 0.0,
+            RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::FunctionDeclarations(_) | RuleKind::ViewTransition { .. } => 0.0,
             RuleKind::Other { rule_type, .. } => f64::from(*rule_type),
         }))
     });
@@ -1605,7 +1685,7 @@ impl JsClass for CssGroupRule {
                 r.owner.commit(&model);
                 return Ok(s.number(index as f64));
             }
-            let (RuleKind::Group { list, .. } | RuleKind::Style { list, .. }) = &r.node()?.kind else { return Ok(s.undefined()) };
+            let (RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. }) = &r.node()?.kind else { return Ok(s.undefined()) };
             let model = r.owner.rules()?;
             let namespaces = model.namespaces.borrow().clone();
             insert_into(list, &namespaces, Rc::downgrade(r.node()?), &rule, index, r.owner.is_constructed())?;
@@ -1621,7 +1701,7 @@ impl JsClass for CssGroupRule {
                 r.owner.commit(&model);
                 return Ok(s.undefined());
             }
-            let (RuleKind::Group { list, .. } | RuleKind::Style { list, .. }) = &r.node()?.kind else { return Ok(s.undefined()) };
+            let (RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. }) = &r.node()?.kind else { return Ok(s.undefined()) };
             delete_from(list, index)?;
             r.owner.commit(&*r.owner.rules()?);
             Ok(s.undefined())
@@ -1935,6 +2015,9 @@ rule_class!(CssContainerRule, "CSSContainerRule", CssConditionRule, |def| {
         freeze.as_object().expect("Object.freeze").call(None, &[array.value()])
     });
 });
+rule_class!(CssSupportsConditionRule, "CSSSupportsConditionRule", CssGroupRule, |def| {
+    def.getter("name", |s, r| Ok(s.string(&rule_prelude(r))));
+});
 rule_class!(CssImportRule, "CSSImportRule", CssRule, |def| {
     define_rule_media(def);
     def.getter("href", |s, r| Ok(s.string(&import_href(r))));
@@ -2030,10 +2113,14 @@ impl JsClass for CssFontFaceDescriptors {
             )*};
         }
         attributes!(("src", "src"), ("fontFamily", "font-family"), ("fontStyle", "font-style"), ("fontWeight", "font-weight"),
-            ("fontStretch", "font-stretch"), ("fontWidth", "font-width"), ("sizeAdjust", "size-adjust"), ("unicodeRange", "unicode-range"),
-            ("fontFeatureSettings", "font-feature-settings"), ("fontVariationSettings", "font-variation-settings"), ("fontDisplay", "font-display"),
+            ("fontStretch", "font-stretch"), ("fontWidth", "font-width"), ("fontSize", "font-size"),
+            ("sizeAdjust", "size-adjust"), ("unicodeRange", "unicode-range"),
+            ("fontFeatureSettings", "font-feature-settings"), ("fontVariationSettings", "font-variation-settings"),
+            ("fontNamedInstance", "font-named-instance"), ("fontDisplay", "font-display"),
             ("fontLanguageOverride", "font-language-override"), ("ascentOverride", "ascent-override"), ("descentOverride", "descent-override"),
-            ("lineGapOverride", "line-gap-override"));
+            ("lineGapOverride", "line-gap-override"), ("superscriptPositionOverride", "superscript-position-override"),
+            ("subscriptPositionOverride", "subscript-position-override"), ("superscriptSizeOverride", "superscript-size-override"),
+            ("subscriptSizeOverride", "subscript-size-override"));
     }
 }
 /// `style` of a rule whose block holds declarations: one object per rule
@@ -2071,6 +2158,8 @@ impl JsClass for CssPageDescriptors {
             ("marginLeft", "margin-left"),
             ("size", "size"),
             ("pageOrientation", "page-orientation"),
+            ("marks", "marks"),
+            ("bleed", "bleed"),
         );
     }
 }
@@ -2226,6 +2315,7 @@ rule_class!(CssFontFeatureValuesRule, "CSSFontFeatureValuesRule", CssRule, |def|
     def.getter("annotation", feature_map::<3>);
     def.getter("characterVariant", feature_map::<4>);
     def.getter("styleset", feature_map::<5>);
+    def.getter("historicalForms", feature_map::<6>);
 });
 
 pub struct FeatureMapData {
@@ -2321,6 +2411,55 @@ rule_class!(CssNestedDeclarations, "CSSNestedDeclarations", CssRule, |def| {
     def.accessor("style", rule_style::<CssStyleProperties>, |_s, r, v| {
         let source = StyleSource::Rule { owner: r.owner.hold()?, node: r.node()?.clone() };
         StyleData::new(source).set_css_text(&dom_string(v)?)
+    });
+});
+
+pub struct CssFunctionDescriptors;
+impl JsClass for CssFunctionDescriptors {
+    const NAME: &'static str = "CSSFunctionDescriptors";
+    type Data = StyleData;
+    type Parent = CssStyleDeclaration;
+    fn define(def: &mut ClassDef<Self>) {
+        def.accessor(
+            "result",
+            |s, st| Ok(s.string(&st.get("result"))),
+            |_s, st, v| {
+                let value = if v.is_null() { String::new() } else { dom_string(v)? };
+                st.set("result", &value, false)
+            },
+        );
+    }
+}
+
+rule_class!(CssFunctionDeclarations, "CSSFunctionDeclarations", CssRule, |def| {
+    def.accessor("style", rule_style::<CssFunctionDescriptors>, |_s, r, v| {
+        let source = StyleSource::Rule { owner: r.owner.hold()?, node: r.node()?.clone() };
+        StyleData::new(source).set_css_text(&dom_string(v)?)
+    });
+});
+
+rule_class!(CssFunctionRule, "CSSFunctionRule", CssGroupRule, |def| {
+    def.getter("name", |s, r| match &r.node()?.kind {
+        RuleKind::Function { name, .. } => Ok(s.string(name)),
+        _ => unreachable!(),
+    });
+    def.getter("returnType", |s, r| match &r.node()?.kind {
+        RuleKind::Function { return_type, .. } => Ok(s.string(return_type)),
+        _ => unreachable!(),
+    });
+    def.method("getParameters", 0, |s, r, _| {
+        let RuleKind::Function { params, .. } = &r.node()?.kind else { unreachable!() };
+        let mut items = Vec::with_capacity(params.len());
+        for p in params {
+            let obj = s.object();
+            obj.set_atom("name", s.string(&p.name))?;
+            obj.set_atom("type", s.string(&p.kind))?;
+            if let Some(def) = &p.default_value {
+                obj.set_atom("defaultValue", s.string(def))?;
+            }
+            items.push(obj.value());
+        }
+        Ok(s.array(&items)?.value())
     });
 });
 
@@ -2446,7 +2585,7 @@ impl JsClass for CssCounterStyleRule {
 /// where a document or shadow root adopts it (`adoptedStyleSheets`).
 pub struct Constructed {
     /// Its id in the style engine's adopted sheets.
-    id: u64,
+    pub(crate) id: u64,
     page: Weak<PageDom>,
     /// Its constructor document: only that document and its shadow roots
     /// adopt it.
@@ -2474,31 +2613,11 @@ pub struct ImportInfo {
 }
 
 impl Constructed {
-    fn new(page: &Rc<PageDom>, media: String, disabled: bool) -> Rc<Constructed> {
-        static NEXT_SHEET: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_SHEET.fetch_add(1, Ordering::Relaxed);
-        Rc::new(Constructed {
-            id,
-            page: Rc::downgrade(page),
-            document: page.document(),
-            identity: IdentityKey((1 << 56) | (1 << 52), id),
-            model: Rc::new(SheetModel {
-                source: RefCell::default(),
-                edited: Cell::new(false),
-                list: RuleList::default(),
-                namespaces: RefCell::default(),
-                checked: Cell::new(0),
-                margins: RefCell::default(),
-                generation: Cell::new(None),
-            }),
-            media: RefCell::new(media_text(&media)),
-            disabled: Cell::new(disabled),
-            import: None,
-            base_url: None,
-        })
+    pub(crate) fn new(page: &Rc<PageDom>, media: String, disabled: bool) -> Rc<Constructed> {
+        Self::new_with_base(page, media, disabled, None)
     }
 
-    fn new_with_base(page: &Rc<PageDom>, media: String, disabled: bool, base_url: Option<String>) -> Rc<Constructed> {
+    pub(crate) fn new_with_base(page: &Rc<PageDom>, media: String, disabled: bool, base_url: Option<String>) -> Rc<Constructed> {
         static NEXT_SHEET: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_SHEET.fetch_add(1, Ordering::Relaxed);
         Rc::new(Constructed {
@@ -2562,7 +2681,7 @@ impl Constructed {
 
     /// The text the style engine applies: the rules (inside the sheet's
     /// `@media`), nothing while disabled.
-    fn applied_text(&self) -> Rc<str> {
+    pub(crate) fn applied_text(&self) -> Rc<str> {
         let source = self.model.source.borrow();
         let media = self.media.borrow();
         if self.disabled.get() || source.is_empty() {
@@ -2601,7 +2720,7 @@ impl Constructed {
 
     /// `replace(text)`/`replaceSync(text)`: the rules of `text`, but
     /// `@import`s, which constructed sheets do not load.
-    fn replace(&self, text: &str) {
+    pub(crate) fn replace(&self, text: &str) {
         let mut namespaces = Vec::new();
         let rules = parse_rules(text, &mut namespaces)
             .into_iter()
@@ -2721,7 +2840,7 @@ fn is_attached(model: &SheetModel, node: &Rc<RuleNode>) -> bool {
     fn within(rules: &[Rc<RuleNode>], node: &Rc<RuleNode>) -> bool {
         rules.iter().any(|r| {
             Rc::ptr_eq(r, node)
-                || matches!(&r.kind, RuleKind::Group { list, .. } | RuleKind::Style { list, .. } if within(&list.rules.borrow(), node))
+                || matches!(&r.kind, RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. } if within(&list.rules.borrow(), node))
         })
     }
     within(&model.list.rules.borrow(), node)
@@ -2867,7 +2986,7 @@ impl MediaList {
                         let media = if text.is_empty() { String::new() } else { format!(" {text}") };
                         *rule.borrow_mut() = format!("@import {head}{media};");
                     }
-                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Style { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::ViewTransition { .. } => return Ok(()),
+                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Style { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::FunctionDeclarations(_) | RuleKind::Function { .. } | RuleKind::ViewTransition { .. } => return Ok(()),
                 }
                 r.owner.commit(&*r.owner.rules()?);
                 return Ok(());
@@ -3010,7 +3129,7 @@ fn resolve_css_urls(source: &str, base: &str) -> String {
     out
 }
 
-fn constructed_wrapper<'s>(s: &Scope<'s>, c: &Rc<Constructed>) -> JsResult<Object<'s>> {
+pub(crate) fn constructed_wrapper<'s>(s: &Scope<'s>, c: &Rc<Constructed>) -> JsResult<Object<'s>> {
     if let Some(o) = s.lookup_identity(c.identity) {
         return Ok(o);
     }
@@ -3086,16 +3205,28 @@ fn not_constructed(what: &str) -> JsError {
     )
 }
 
-/// The `{media, disabled}` of `new CSSStyleSheet(options)`.
-fn sheet_options(a: Value<'_>) -> JsResult<(String, bool)> {
+/// The `{baseURL, media, disabled}` of `new CSSStyleSheet(options)`.
+fn sheet_options(a: Value<'_>, doc_base: Option<&url::Url>) -> JsResult<(Option<String>, String, bool)> {
     if a.is_undefined() || a.is_null() {
-        return Ok((String::new(), false));
+        return Ok((None, String::new(), false));
     }
     let Some(options) = a.as_object() else {
         return Err(JsError::Type(
             "Failed to construct 'CSSStyleSheet': The provided value is not of type 'CSSStyleSheetInit'.".into(),
         ));
     };
+    let base_url = options.get("baseURL")?;
+    let base_url = if base_url.is_undefined() {
+        None
+    } else {
+        let raw = dom_string(base_url)?;
+        let resolved = url::Url::options()
+            .base_url(doc_base)
+            .parse(&raw)
+            .map_err(|_| JsError::dom("NotAllowedError", "Failed to construct 'CSSStyleSheet': Invalid baseURL."))?;
+        Some(resolved.into())
+    };
+    let disabled = options.get("disabled")?.to_bool();
     let media = options.get("media")?;
     let media = if media.is_undefined() {
         String::new()
@@ -3110,8 +3241,7 @@ fn sheet_options(a: Value<'_>) -> JsResult<(String, bool)> {
     } else {
         dom_string(media)?
     };
-    let disabled = options.get("disabled")?.to_bool();
-    Ok((media.trim().to_owned(), disabled))
+    Ok((base_url, media.trim().to_owned(), disabled))
 }
 
 /// `StyleSheet`, the base of `CSSStyleSheet`: type, href, owner node, title,
@@ -3246,9 +3376,15 @@ impl JsClass for CssStyleSheet {
     type Parent = StyleSheet;
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, a| {
-            let (media, disabled) = sheet_options(a.get(0))?;
             let page = crate::target::page_of(s)?;
-            let sheet = Constructed::new(&page, media, disabled);
+            let doc_base = page
+                .dom
+                .borrow()
+                .document_base_url(page.document())
+                .ok()
+                .and_then(|u| url::Url::parse(u).ok());
+            let (base_url, media, disabled) = sheet_options(a.get(0), doc_base.as_ref())?;
+            let sheet = Constructed::new_with_base(&page, media, disabled, base_url);
             let key = sheet.identity;
             s.wrap_new::<CssStyleSheet>(SheetData { owner: SheetOwner::Constructed(sheet), flag: None }, nt, Some(key))
         });
@@ -3485,7 +3621,7 @@ pub(crate) fn style_sheets<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s
 /// Hidden on a document's or shadow root's wrapper: its `adoptedStyleSheets`
 /// array (a proxy) and the array behind it.
 const ADOPTED: &str = "__lpAdoptedSheets";
-const ADOPTED_TARGET: &str = "__lpAdoptedSheetsTarget";
+pub(crate) const ADOPTED_TARGET: &str = "__lpAdoptedSheetsTarget";
 /// Hidden on `navigator`: the realm's proxy factory, made on first use.
 const ADOPTED_FACTORY: &str = "lpAdoptedSheetsArray";
 
@@ -3558,7 +3694,7 @@ const ADOPTED_SET_INDEX_JS: &str = r#"(function (t, i, v) {
 })"#;
 const ADOPTED_SET_INDEX: &str = "lpAdoptedSheetsSetIndex";
 
-fn define_adopted_index(s: &Scope<'_>, page: &Rc<PageDom>, target: Object<'_>, i: u32, v: Value<'_>) -> JsResult<()> {
+pub(crate) fn define_adopted_index(s: &Scope<'_>, page: &Rc<PageDom>, target: Object<'_>, i: u32, v: Value<'_>) -> JsResult<()> {
     let navigator = crate::window::navigator(s, page)?
         .as_object()
         .ok_or_else(|| JsError::Type("adoptedStyleSheets is unavailable".into()))?;
@@ -3616,7 +3752,7 @@ fn adoptable(s: &Scope<'_>, page: &PageDom, scope: NodeId, v: Value<'_>) -> JsRe
 }
 
 /// `scope` adopts `sheets`, in order.
-fn adopt(page: &PageDom, scope: NodeId, sheets: Vec<Rc<Constructed>>) {
+pub(crate) fn adopt(page: &PageDom, scope: NodeId, sheets: Vec<Rc<Constructed>>) {
     let texts = sheets.iter().map(|c| (c.id, c.applied_text())).collect();
     if sheets.is_empty() {
         page.adopted_sheets.borrow_mut().remove(&scope);
@@ -3635,7 +3771,9 @@ fn adoptable_list(s: &Scope<'_>, page: &PageDom, scope: NodeId, list: Object<'_>
 /// `adoptedStyleSheets` of the document or shadow root `n`: one array per
 /// scope and realm, made on first read.
 pub(crate) fn adopted_style_sheets<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
+    crate::css_modules::drain_shadow_adopted(n.page());
     drain_cleared_adopted_sheets(s, n.page());
+    crate::css_modules::flush_adopted_js_sync(s, n.page());
     let holder = crate::node::wrap_node(s, n.page(), n.id)?;
     if let Some(array) = s.get_hidden(holder, ADOPTED)? {
         return Ok(array);
@@ -3713,6 +3851,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<CssConditionRule>();
     engine.register::<CssMediaRule>();
     engine.register::<CssSupportsRule>();
+    engine.register::<CssSupportsConditionRule>();
     engine.register::<CssContainerRule>();
     engine.register::<CssImportRule>();
     engine.register::<CssFontFaceRule>();
@@ -3729,6 +3868,9 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<CssLayerStatementRule>();
     engine.register::<CssPropertyRule>();
     engine.register::<CssNestedDeclarations>();
+    engine.register::<CssFunctionDeclarations>();
+    engine.register::<CssFunctionDescriptors>();
+    engine.register::<CssFunctionRule>();
     engine.register::<CssFontPaletteValuesRule>();
     engine.register::<CssStartingStyleRule>();
     engine.register::<CssScopeRule>();

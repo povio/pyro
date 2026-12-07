@@ -201,6 +201,15 @@ fn line_segmenter_impl(opt: LineBreakOptions<'_>) -> LineSegmenterBorrowed<'stat
     LineSegmenter::new_for_non_complex_scripts(opt)
 }
 
+fn is_ja_zh_language(config: &LineBreakConfig) -> bool {
+    config.language.is_some_and(|language| match language.script() {
+        Some(script) => {
+            matches!(script, "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hani" | "Hans" | "Hant" | "Bopo")
+        }
+        None => matches!(language.language(), "ja" | "zh"),
+    })
+}
+
 /// The line segmenter configuration for a [`LineBreakConfig`].
 ///
 /// Configurations which result in the same segmentation map to the same key.
@@ -225,6 +234,15 @@ impl SegmenterKey {
         no_dictionary: false,
     };
 
+    fn is_ja_zh(config: &LineBreakConfig) -> bool {
+        config.language.is_some_and(|language| match language.script() {
+            Some(script) => {
+                matches!(script, "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hani" | "Hans" | "Hant" | "Bopo")
+            }
+            None => matches!(language.language(), "ja" | "zh"),
+        })
+    }
+
     fn new(config: &LineBreakConfig) -> Self {
         let strictness = match config.line_break {
             LineBreak::Strict => LineBreakStrictness::Strict,
@@ -244,17 +262,10 @@ impl SegmenterKey {
             WordBreak::KeepAll => LineBreakWordOption::KeepAll,
         };
         let ja_zh = match strictness {
-            LineBreakStrictness::Normal | LineBreakStrictness::Loose => config
-                .language
-                // pyro: in a Chinese or Japanese writing system: the script subtag decides where
-                // there is one (`ja-Hang` is not, `en-Hrkt` is: WPT css-text
-                // `writing-system-line-break-001/002`), else the language.
-                .is_some_and(|language| match language.script() {
-                    Some(script) => {
-                        matches!(script, "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hani" | "Hans" | "Hant" | "Bopo")
-                    }
-                    None => matches!(language.language(), "ja" | "zh"),
-                }),
+            // pyro: in a Chinese or Japanese writing system: the script subtag decides where
+            // there is one (`ja-Hang` is not, `en-Hrkt` is: WPT css-text
+            // `writing-system-line-break-001/002`), else the language.
+            LineBreakStrictness::Normal | LineBreakStrictness::Loose => is_ja_zh_language(config) || Self::is_ja_zh(config),
             _ => false,
         };
         Self {
@@ -738,6 +749,8 @@ pub(crate) fn analyze_text(
         .filter(|(_, config)| config.word_break == WordBreak::BreakAll && config.line_break != LineBreak::Anywhere)
         .map(|(range, _)| range)
         .peekable();
+    let mut lb_config_iter = options.line_break.iter().peekable();
+    let default_lb_config = LineBreakConfig::default();
     let boundary_iter = text.char_indices().map(|(byte_pos, ch)| {
         // advance any stale word boundary positions
         while let Some(&w) = wb_iter.peek() {
@@ -826,6 +839,13 @@ pub(crate) fn analyze_text(
         let is_break_anywhere = break_anywhere_iter
             .peek()
             .is_some_and(|range| range.contains(&byte_pos));
+        while lb_config_iter.peek().is_some_and(|(range, _)| range.end <= byte_pos) {
+            _ = lb_config_iter.next();
+        }
+        let lb_config = lb_config_iter
+            .peek()
+            .filter(|(range, _)| range.contains(&byte_pos))
+            .map_or(&default_lb_config, |(_, cfg)| cfg);
 
         let is_mandatory_linebreak = properties.is_mandatory_linebreak() && ch != '\r';
 
@@ -862,15 +882,62 @@ pub(crate) fn analyze_text(
                         false => is_icu_line,
                     }
                 };
+                let loose_inseparable = lb_config.line_break == LineBreak::Loose
+                    && matches!(ch, '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{22EF}' | '\u{FE19}')
+                    && prev_char.is_some_and(|p| {
+                        !matches!(
+                            p,
+                            ' ' | '\r'
+                                | '\t'
+                                | '\n'
+                                | '\u{00A0}'
+                                | '\u{2060}'
+                                | '\u{FEFF}'
+                                | '('
+                                | '['
+                                | '{'
+                                | '«'
+                                | '‘'
+                                | '“'
+                                | '「'
+                                | '『'
+                                | '（'
+                                | '【'
+                                | '〈'
+                                | '《'
+                                | '〔'
+                                | '〖'
+                                | '〘'
+                                | '〚'
+                        )
+                    });
                 (is_icu_line && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
                     // (Nor before a word joiner or zero width space, which UAX #14 LB7 and LB11
                     // keep: `a &#x2060;b`.)
+                    || loose_inseparable
                     || (matches!(prev_char, Some(' ' | '\r'))
                         && !matches!(ch, ' ' | '\r' | ')' | ']' | '}' | '\u{2060}' | '\u{FEFF}' | '\u{200B}'))
                     || after_break_space
             };
             // Consumers can override soft wrap opportunities, except around a mandatory
             // break.
+            if !is_break_anywhere {
+                // CSS Text 3 § 5.3: under `line-break: loose`, breaks before inseparable
+                // characters (`IN`) are allowed except after opening punctuation, glue, or
+                // non-breaking/zero-width joiners.
+                if lb_config.line_break == LineBreak::Loose
+                    && is_grapheme_start
+                    && matches!(ch, '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{22EF}' | '\u{FE19}')
+                    && prev_char.is_some_and(|p| {
+                        !matches!(
+                            p,
+                            '(' | '[' | '{' | '（' | '「' | '『' | '【' | '〈' | '《' | '\u{2060}' | '\u{FEFF}' | '\u{200B}' | '\u{00A0}'
+                        )
+                    })
+                {
+                    opportunity = true;
+                }
+            }
             if let (Some(prev), Some(lb_override)) = (prev_char, options.line_break_override) {
                 let forced = lb_override(LineBreakContext {
                     before_before: prev_prev_char,

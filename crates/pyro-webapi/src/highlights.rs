@@ -309,7 +309,11 @@ fn haystack(dom: &Dom, document: NodeId, style_of: &dyn Fn(NodeId) -> SearchStyl
                 hay.chars.push('\0');
                 hay.at.push(None);
             }
-            walk(dom, child, hay, style_of, style.hidden);
+            if let Ok(Some(shadow)) = dom.shadow_root(child) {
+                walk(dom, shadow, hay, style_of, style.hidden);
+            } else {
+                walk(dom, child, hay, style_of, style.hidden);
+            }
             if block {
                 hay.chars.push('\0');
                 hay.at.push(None);
@@ -503,11 +507,22 @@ pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<
 /// makes it the sequential focus navigation starting point (a Tab moves on from the text). False
 /// when no directive matched: the caller falls back to the element the fragment names.
 pub fn invoke_text_directives(page: &Rc<PageDom>, directives: &str) -> bool {
-    let Some(node) = apply_fragment_directive(page, directives) else { return false };
+    let Some(node) = apply_fragment_directive(page, directives) else {
+        let _ = page.dom.borrow_mut().set_text_target(page.document(), None);
+        return false;
+    };
+    let target_el = {
+        let dom = page.dom.borrow();
+        if dom.node_type(node).ok() == Some(pyro_dom::NodeType::Element) {
+            Some(node)
+        } else {
+            dom.parent_element(node).ok().flatten()
+        }
+    };
+    let _ = page.dom.borrow_mut().set_text_target(page.document(), target_el);
     crate::layout_api::scroll_to_text_match(page, node);
     // (The element holding the text: the starting point is an element.)
-    let holder = page.dom.borrow().parent_element(node).ok().flatten();
-    page.sequential_start.set(holder.or(Some(node)));
+    page.sequential_start.set(target_el.or(Some(node)));
     true
 }
 
@@ -536,6 +551,18 @@ pub fn begin_fragment_scroll(page: &Rc<PageDom>, fragment: Option<&str>, directi
     let nothing = fragment.is_empty() && directives.is_none();
     *page.pending_fragment.borrow_mut() =
         (!force_load_at_top && !nothing).then(|| PendingFragment { fragment: fragment.to_owned(), directives, armed: false, failed_at: None });
+}
+
+/// Queues a same-document fragment scroll while the document is still loading (e.g. a script in
+/// `<head>` assigned `location.hash = ':~:text=...'` before the target body elements parsed).
+pub fn begin_same_doc_fragment_scroll(page: &Rc<PageDom>, fragment: Option<&str>, directives: Option<String>) {
+    let fragment = fragment.unwrap_or("");
+    if fragment.is_empty() && directives.is_none() {
+        return;
+    }
+    let armed = page.ready_state(page.document()) != "loading";
+    *page.pending_fragment.borrow_mut() =
+        Some(PendingFragment { fragment: fragment.to_owned(), directives, armed, failed_at: None });
 }
 
 /// One attempt of the pending fragment scroll, at DOMContentLoaded (`arm`), at each rendering

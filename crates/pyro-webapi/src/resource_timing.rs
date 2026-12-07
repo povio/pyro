@@ -138,6 +138,8 @@ pub struct ReportedResponse {
     pub status: u16,
     /// A `no-cors` cross-origin response: status and type are hidden.
     pub opaque: bool,
+    /// The response passed a CORS check (`ResponseKind::Cors`): body sizes are exposed even without TAO.
+    pub cors_same_origin: bool,
     pub from_cache: bool,
     /// A navigation's response was a speculation-rules prefetch's (`deliveryType`
     /// "navigational-prefetch").
@@ -186,6 +188,119 @@ pub fn content_encoding(headers: &pyro_net::http::HeaderMap) -> &'static str {
     }
 }
 
+/// MIME Sniffing "minimize a supported MIME type" for Resource Timing's `contentType`.
+fn minimize_content_type(mime: &str) -> String {
+    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if essence.is_empty() {
+        return String::new();
+    }
+    if pyro_net::is_javascript_mime(&essence) {
+        return "text/javascript".to_owned();
+    }
+    if pyro_net::is_json_mime(&essence) {
+        return "application/json".to_owned();
+    }
+    if essence == "image/svg+xml" {
+        return "image/svg+xml".to_owned();
+    }
+    if essence == "text/xml"
+        || essence == "application/xml"
+        || essence.split_once('/').is_some_and(|(_, sub)| sub.ends_with("+xml"))
+    {
+        return "application/xml".to_owned();
+    }
+    if is_supported_mime_type(&essence) {
+        essence
+    } else {
+        String::new()
+    }
+}
+
+fn is_supported_mime_type(essence: &str) -> bool {
+    matches!(
+        essence,
+        "text/html"
+            | "text/css"
+            | "text/plain"
+            | "text/csv"
+            | "text/vtt"
+            | "text/cache-manifest"
+            | "text/event-stream"
+            | "text/markdown"
+            | "text/tab-separated-values"
+            | "text/rtf"
+            | "image/png"
+            | "image/apng"
+            | "image/jpeg"
+            | "image/pjpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/x-ms-bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "image/avif"
+            | "image/jxl"
+            | "image/heic"
+            | "image/heif"
+            | "image/tiff"
+            | "image/x-xbitmap"
+            | "audio/mpeg"
+            | "audio/mp3"
+            | "audio/mp4"
+            | "audio/ogg"
+            | "audio/opus"
+            | "audio/wav"
+            | "audio/wave"
+            | "audio/x-wav"
+            | "audio/webm"
+            | "audio/flac"
+            | "audio/aac"
+            | "audio/midi"
+            | "audio/x-midi"
+            | "audio/basic"
+            | "audio/aiff"
+            | "audio/x-aiff"
+            | "video/mp4"
+            | "video/ogg"
+            | "video/webm"
+            | "video/mpeg"
+            | "video/quicktime"
+            | "video/x-msvideo"
+            | "video/3gpp"
+            | "video/3gpp2"
+            | "font/ttf"
+            | "font/otf"
+            | "font/woff"
+            | "font/woff2"
+            | "font/sfnt"
+            | "font/collection"
+            | "application/pdf"
+            | "application/postscript"
+            | "application/ogg"
+            | "application/wasm"
+            | "application/octet-stream"
+            | "application/font-woff"
+            | "application/font-woff2"
+            | "application/font-sfnt"
+            | "application/x-font-woff"
+            | "application/x-font-ttf"
+            | "application/x-font-truetype"
+            | "application/x-font-opentype"
+            | "application/x-font-otf"
+            | "application/vnd.ms-fontobject"
+            | "application/x-www-form-urlencoded"
+            | "application/zip"
+            | "application/gzip"
+            | "application/x-gzip"
+            | "application/x-shockwave-flash"
+            | "multipart/form-data"
+            | "multipart/byteranges"
+            | "multipart/mixed"
+    )
+}
+
 impl ReportedResponse {
     pub fn of(head: &pyro_net::ResponseHead) -> ReportedResponse {
         Self::from_head(head, head.timing.timing_allow_checked && !head.timing.timing_allow_failed)
@@ -203,6 +318,7 @@ impl ReportedResponse {
             timing: head.timing,
             status: head.status.as_u16(),
             opaque,
+            cors_same_origin: head.kind == pyro_net::ResponseKind::Cors,
             from_cache: head.from_cache,
             prefetched: false,
             protocol: Some(head.protocol),
@@ -350,13 +466,20 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.fetch_start = after(e.fetch_start.max(e.critical_ch_restart + 0.1), t.fetch_start);
     }
     e.response_status = if r.opaque { 0 } else { r.status };
-    e.content_type = if r.opaque { String::new() } else { r.mime.clone() };
+    e.content_type = if r.opaque { String::new() } else { minimize_content_type(&r.mime) };
     e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
         // Opaque timing (Resource Timing "mark resource timing" / Fetch "create an opaque timing info"): the page
         // learns not how long a redirect took, so the fetch starts at `startTime` (a visible `workerStart` of the
         // page's own worker still comes first). SECURITY: `fetchStart` was the final hop's start, which leaked
         // the redirect hops' duration past the TAO check. Chrome does the same.
+        // Body sizes (encodedBodySize/decodedBodySize) are CORS-protected, not TAO-protected: a CORS-same-origin
+        // response exposes them even when Timing-Allow-Origin fails (unless handled by a Service Worker,
+        // where a filtered response without TAO hides body sizes).
+        if r.cors_same_origin && !r.opaque && t.worker_start.is_none() {
+            e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
+            e.decoded_body_size = r.decoded;
+        }
         e.fetch_start = e.start.max(e.worker_start);
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
@@ -402,9 +525,17 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     e.response_end = e.response_end.max(e.final_response_headers_start);
     // A stored response (a hit, or a 304's) reports the size it had when it came over the network;
     // `transferSize` counts only what this fetch moved (nothing for a hit, headers for a 304).
-    e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
-    e.decoded_body_size = r.decoded;
-    e.transfer_size = if r.from_cache { 0 } else { r.encoded + HEADER_SIZE };
+    // An opaque (`no-cors`) response never exposes body sizes even if `Timing-Allow-Origin` passed.
+    let body_exposed = !r.opaque;
+    e.encoded_body_size = if body_exposed { t.stored_encoded_len.unwrap_or(r.encoded) } else { 0 };
+    e.decoded_body_size = if body_exposed { r.decoded } else { 0 };
+    e.transfer_size = if r.from_cache {
+        0
+    } else if body_exposed {
+        r.encoded + HEADER_SIZE
+    } else {
+        HEADER_SIZE
+    };
     e.next_hop_protocol = match (t.start, r.protocol) {
         (Some(_), Some(p)) => protocol_name(p),
         _ => "",
@@ -848,8 +979,15 @@ fn timed_sink_with(
                         // or a dictionary that was never offered) failed after a head arrived: the
                         // entry keeps that response's fields, `contentEncoding` among them, as Chrome's
                         // does (WPT resource-timing/content-encoding). Any other failure left no response.
-                        if !matches!(error, pyro_net::NetError::Decode(_)) {
-                            report.response = None;
+                        match error {
+                            pyro_net::NetError::Incomplete { encoded, decoded, .. } => {
+                                if let Some(r) = report.response.as_mut() {
+                                    r.encoded = *encoded;
+                                    r.decoded = *decoded;
+                                }
+                            }
+                            pyro_net::NetError::Decode(_) => {}
+                            _ => report.response = None,
                         }
                         post_report(post.then_some(&poster), &inbox, page_id, report);
                     }
@@ -927,8 +1065,15 @@ pub(crate) fn timed_sink_callback(
                 if let Some(mut report) = report.take() {
                     if *error != pyro_net::NetError::Aborted {
                         report.end = Instant::now();
-                        if !matches!(error, pyro_net::NetError::Decode(_)) {
-                            report.response = None;
+                        match error {
+                            pyro_net::NetError::Incomplete { encoded, decoded, .. } => {
+                                if let Some(r) = report.response.as_mut() {
+                                    r.encoded = *encoded;
+                                    r.decoded = *decoded;
+                                }
+                            }
+                            pyro_net::NetError::Decode(_) => {}
+                            _ => report.response = None,
                         }
                         if let Some(cb) = on_report.take() {
                             cb(report);

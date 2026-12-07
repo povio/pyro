@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use pyro_dom::NodeId;
-use pyro_js::{JsError, JsException, Persistent, RealmId, Scope};
+use pyro_js::{JsError, JsException, JsResult, Persistent, RealmId, Scope, Value};
 
 use crate::event::{EventCore, EventData, EventInterface};
 use crate::page::PageDom;
@@ -190,6 +190,9 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
     {
         return None;
     }
+    if !crate::input::allow_focus_steps(&owner) {
+        return None;
+    }
     let target = {
         let layout = owner.layout();
         let dom = page.dom.borrow();
@@ -365,6 +368,7 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
     if !was_hidden && listens {
         crate::input::fire_simple(page, doc, "visibilitychange", true, false);
     }
+    crate::fetch_later::flush(page);
 }
 
 /// HTML "reactivate" when restoring a document from BFCache: transitions visibility to `"visible"`
@@ -406,7 +410,9 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
     }
     let ev = EventCore::trusted(page, EventInterface::BeforeUnloadEvent, "beforeunload", false, true);
     page.enter_before_unload();
+    page.enter_ignore_opens_during_unload();
     let canceled = !fire_for_document(page, window, page.document(), &ev);
+    page.leave_ignore_opens_during_unload();
     page.leave_before_unload();
     let asked = ev.fields.borrow().data.as_deref().is_some_and(|text| !text.is_empty());
     canceled || asked
@@ -423,7 +429,7 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
 /// the network running afterwards, so keepalive requests made by the
 /// listeners (`sendBeacon`, `fetch(.., {keepalive})`) go out.
 pub fn unload(page: &Rc<PageDom>) {
-    unload_document(page, true);
+    unload_document(page, crate::permissions_policy::unload_allowed(page));
 }
 
 /// HTML "prerendering navigable activation" at one document of the activated tree: it is no longer
@@ -487,6 +493,7 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
     if page.is_disposed() || page.is_unloaded() || !page.start_unloading() {
         return;
     }
+    crate::window::abort_orientation_lock(page);
     // A document that is going away shows no payment sheet (the top-level page's other frames may show theirs).
     crate::payment::release_document(page);
     let window = page.window_target().filter(|_| !page.scripting_disabled());
@@ -496,6 +503,7 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
         Ok(dom) => (dom.has_listeners(window), dom.node_key(doc).is_some_and(|key| dom.has_listeners(key))),
         Err(_) => (false, false),
     };
+    page.enter_ignore_opens_during_unload();
     if listens(page).0 {
         fire_for_document(page, window, doc, &page_transition_event(page, "pagehide"));
     }
@@ -511,6 +519,7 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
         let ev = EventCore::trusted(page, EventInterface::Event, "unload", false, false);
         fire_for_document(page, window, doc, &ev);
     }
+    page.leave_ignore_opens_during_unload();
     // The document is no longer fully active: its deferred fetches go out now, those its
     // `pagehide` and `unload` listeners queued included (Fetch "process deferred fetches").
     crate::fetch_later::flush(page);
@@ -785,4 +794,59 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
 /// script-created parser (`PageHooks::written_script_queued`).
 pub fn written_script_fetched(page: &Rc<PageDom>, node: NodeId, url: &str, source: Result<String, String>) {
     crate::html::written_script_fetched(page, node, url, source);
+}
+
+/// Defers `work` behind a Promise until `page` leaves prerendering (`PageDom::when_activated`);
+/// runs `work` synchronously when `page` is not prerendering.
+pub(crate) fn defer_until_activated<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    work: impl for<'a> FnOnce(&Scope<'a>, &Rc<PageDom>) -> JsResult<Value<'a>> + 'static,
+) -> JsResult<Value<'s>> {
+    if !page.is_prerendering() {
+        return work(s, page);
+    }
+    let deferred = s.deferred()?;
+    let promise = deferred.promise.get(s);
+    let realm = s.realm().downgrade();
+    let weak = Rc::downgrade(page);
+    if let Some(immediate) = page.when_activated(Box::new(move || {
+        let Some(realm) = realm.upgrade() else { return };
+        let Ok(s) = realm.scope() else { return };
+        let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
+        match work(&s, &page) {
+            Ok(v) => {
+                let _ = deferred.resolve(&s, v);
+            }
+            Err(e) => {
+                let err = e.to_value(&s);
+                let _ = deferred.reject(&s, err);
+            }
+        }
+    })) {
+        immediate();
+    }
+    Ok(promise)
+}
+
+/// Defers JS zero-arg `callback` via [`defer_until_activated`] when `page` is prerendering.
+pub(crate) fn defer_js_until_activated<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    callback: Value<'s>,
+) -> JsResult<Value<'s>> {
+    let Some(cb) = callback.as_object() else {
+        return Err(JsError::Type("expected callback".into()));
+    };
+    if !page.is_prerendering() {
+        return cb.call(None, &[]);
+    }
+    let persisted = pyro_js::Persistent::new(s, callback);
+    defer_until_activated(s, page, move |s, _| {
+        let _keep = &persisted;
+        let Some(cb) = persisted.get(s).as_object() else {
+            return Ok(s.undefined());
+        };
+        cb.call(None, &[])
+    })
 }

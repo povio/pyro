@@ -101,12 +101,10 @@ impl PseudoElement {
     }
 }
 
-/// The case-changing part of `text-transform` (StyleManager.zig:1321-1376).
-/// `Inherit` is both the `inherit`/`unset` keywords and "nothing declared".
+/// Case-changing component of `text-transform`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
-pub enum TextTransform {
+pub enum TextTransformCase {
     #[default]
-    Inherit,
     None,
     Capitalize,
     Uppercase,
@@ -114,8 +112,32 @@ pub enum TextTransform {
     MathAuto,
 }
 
+/// `text-transform` value (`inherit`/`unset`/undeclared vs none/case/width/kana).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TextTransform {
+    pub inherit: bool,
+    pub case: TextTransformCase,
+    pub full_width: bool,
+    pub full_size_kana: bool,
+}
+
+impl Default for TextTransform {
+    fn default() -> Self {
+        Self::Inherit
+    }
+}
+
+#[allow(non_upper_case_globals)]
 impl TextTransform {
+    pub const Inherit: Self = Self { inherit: true, case: TextTransformCase::None, full_width: false, full_size_kana: false };
+    pub const None: Self = Self { inherit: false, case: TextTransformCase::None, full_width: false, full_size_kana: false };
+    pub const Capitalize: Self = Self { inherit: false, case: TextTransformCase::Capitalize, full_width: false, full_size_kana: false };
+    pub const Uppercase: Self = Self { inherit: false, case: TextTransformCase::Uppercase, full_width: false, full_size_kana: false };
+    pub const Lowercase: Self = Self { inherit: false, case: TextTransformCase::Lowercase, full_width: false, full_size_kana: false };
+    pub const MathAuto: Self = Self { inherit: false, case: TextTransformCase::MathAuto, full_width: false, full_size_kana: false };
+
     /// `None` for an invalid value, which drops the declaration.
+    #[allow(dead_code)]
     fn parse(value: &str) -> Option<TextTransform> {
         let t = value.trim();
         let ci = |k: &str| t.eq_ignore_ascii_case(k);
@@ -125,42 +147,79 @@ impl TextTransform {
         if ci("initial") || ci("none") {
             return Some(TextTransform::None);
         }
-        let mut result = None;
+        let mut case = None;
+        let mut full_width = false;
+        let mut full_size_kana = false;
         let mut any = false;
         for token in t.split(is_ascii_ws_char).filter(|s| !s.is_empty()) {
             any = true;
-            let case = if token.eq_ignore_ascii_case("uppercase") {
-                TextTransform::Uppercase
-            } else if token.eq_ignore_ascii_case("lowercase") {
-                TextTransform::Lowercase
-            } else if token.eq_ignore_ascii_case("capitalize") {
-                TextTransform::Capitalize
-            } else if token.eq_ignore_ascii_case("math-auto") {
-                TextTransform::MathAuto
-            } else if token.eq_ignore_ascii_case("full-width") || token.eq_ignore_ascii_case("full-size-kana") {
+            if token.eq_ignore_ascii_case("full-width") {
+                if full_width || case == Some(TextTransformCase::MathAuto) {
+                    return None;
+                }
+                full_width = true;
                 continue;
+            }
+            if token.eq_ignore_ascii_case("full-size-kana") {
+                if full_size_kana || case == Some(TextTransformCase::MathAuto) {
+                    return None;
+                }
+                full_size_kana = true;
+                continue;
+            }
+            let parsed_case = if token.eq_ignore_ascii_case("uppercase") {
+                TextTransformCase::Uppercase
+            } else if token.eq_ignore_ascii_case("lowercase") {
+                TextTransformCase::Lowercase
+            } else if token.eq_ignore_ascii_case("capitalize") {
+                TextTransformCase::Capitalize
+            } else if token.eq_ignore_ascii_case("math-auto") {
+                if full_width || full_size_kana {
+                    return None;
+                }
+                TextTransformCase::MathAuto
             } else {
                 return None;
             };
-            if result.is_some() {
+            if case.is_some() {
                 return None;
             }
-            result = Some(case);
+            case = Some(parsed_case);
         }
         if !any {
             return None;
         }
-        Some(result.unwrap_or(TextTransform::None))
+        Some(TextTransform {
+            inherit: false,
+            case: case.unwrap_or(TextTransformCase::None),
+            full_width,
+            full_size_kana,
+        })
     }
 
     /// The computed-value keyword, as getComputedStyle reports it.
-    pub fn keyword(self) -> &'static str {
-        match self {
-            TextTransform::Inherit | TextTransform::None => "none",
-            TextTransform::Capitalize => "capitalize",
-            TextTransform::Uppercase => "uppercase",
-            TextTransform::Lowercase => "lowercase",
-            TextTransform::MathAuto => "math-auto",
+    pub fn keyword(self) -> String {
+        if self.inherit || self == Self::None {
+            return "none".into();
+        }
+        let mut parts = Vec::new();
+        match self.case {
+            TextTransformCase::None => {}
+            TextTransformCase::Capitalize => parts.push("capitalize"),
+            TextTransformCase::Uppercase => parts.push("uppercase"),
+            TextTransformCase::Lowercase => parts.push("lowercase"),
+            TextTransformCase::MathAuto => parts.push("math-auto"),
+        }
+        if self.full_width {
+            parts.push("full-width");
+        }
+        if self.full_size_kana {
+            parts.push("full-size-kana");
+        }
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(" ")
         }
     }
 }
@@ -445,6 +504,7 @@ fn consume_declaration(p: &mut Parser<'_>, src: &str, name: &str) -> Option<Decl
     let mut first: Option<usize> = None;
     let mut last: Option<Span> = None;
     let mut prev: Option<Span> = None;
+    let mut saw_ws_or_comment = false;
     loop {
         let start = p.position().byte_index();
         let Some(tok) = next_tok(p) else { break };
@@ -454,6 +514,7 @@ fn consume_declaration(p: &mut Parser<'_>, src: &str, name: &str) -> Option<Decl
         consume_block_of(p, &tok);
         let end = p.position().byte_index();
         if matches!(tok, Token::WhiteSpace(_) | Token::Comment(_)) {
+            saw_ws_or_comment = true;
             continue;
         }
         let span = Span {
@@ -466,7 +527,10 @@ fn consume_declaration(p: &mut Parser<'_>, src: &str, name: &str) -> Option<Decl
         prev = last;
         last = Some(span);
     }
-    let value_start = first?;
+    let Some(value_start) = first else {
+        return (is_custom_property(name) && saw_ws_or_comment)
+            .then(|| Declaration { name: name.to_owned(), value: " ".to_owned(), important: false });
+    };
     let last = last?;
     let mut end = last.end;
     let mut important = false;
@@ -1130,6 +1194,23 @@ impl StyleEngine {
             Some(p) => self.pseudo_style(dom, el, p, true)?,
             None => self.stylo_style(dom, el)?,
         };
+        let sampled = self.resampled_font_style(dom, el, pseudo, size, line_height, root_size)?;
+        // An unrelated property must keep its normal used-value path (e.g. a flex
+        // item's used width). Apply the transient style only for a changed value.
+        (crate::stylo::serialize(&base, property)? != crate::stylo::serialize(&sampled, property)?).then_some(sampled)
+    }
+
+    /// Re-cascades `el`'s current style with overridden `font-size` / `line-height` / root
+    /// `font-size` when `el` uses font-relative units.
+    pub fn resampled_font_style(
+        &self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>,
+        size: Option<&style::properties::ComputedValues>, line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<crate::timing::StyleSnapshot> {
+        let base = match pseudo {
+            Some(p) => self.pseudo_style(dom, el, p, true)?,
+            None => self.stylo_style(dom, el)?,
+        };
         if !base.flags.contains(style::computed_value_flags::ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) {
             return None;
         }
@@ -1139,12 +1220,9 @@ impl StyleEngine {
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
             PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
         });
-        let sampled = self.external.borrow().as_ref()?.0.sampled_font_style(
+        self.external.borrow().as_ref()?.0.sampled_font_style(
             crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height, root_size,
-        )?;
-        // An unrelated property must keep its normal used-value path (e.g. a flex
-        // item's used width). Apply the transient style only for a changed value.
-        (crate::stylo::serialize(&base, property)? != crate::stylo::serialize(&sampled, property)?).then_some(sampled)
+        )
     }
 
     /// The value a running CSS transition of `longhand` gives `el` now
@@ -1493,7 +1571,10 @@ impl StyleEngine {
         }
         self.before_recalc(dom);
         self.external_syncing.set(true);
+        let started = std::time::Instant::now();
         source.sync_styles(dom, self);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        crate::layout::record_sync_style_micros(elapsed_us);
         self.external_syncing.set(false);
         self.engine_synced(dom);
         Some(stamp)
@@ -1681,7 +1762,11 @@ impl StyleEngine {
     }
 
     pub fn matches_media_list(&self, list: &crate::cssom::MediaQueryList) -> bool {
-        list.matches(self.media_device.get_or_init(|| crate::picture::sizes_device(&self.viewport)))
+        list.matches(self.device())
+    }
+
+    pub fn device(&self) -> &style::device::Device {
+        self.media_device.get_or_init(|| crate::picture::sizes_device(&self.viewport))
     }
 
     pub fn match_media(&self, query: &str) -> bool {
@@ -2028,6 +2113,11 @@ impl StyleEngine {
         self.sheets.iter().map(|s| s.owner).collect()
     }
 
+    /// Whether `owner` is already registered in the sheet list.
+    pub fn has_sheet(&self, owner: NodeId) -> bool {
+        self.sheets.iter().any(|s| s.owner == owner)
+    }
+
     /// Registers every connected HTML `<style>` element of the document not
     /// registered yet, in tree order, as a [`SheetSource::StyleElement`].
     pub fn discover_style_elements(&mut self, dom: &Dom) {
@@ -2040,6 +2130,7 @@ impl StyleEngine {
                     .is_some_and(|e| (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style"))
             })
             .collect();
+        let mut added = false;
         for n in found {
             if !self.sheets.iter().any(|s| s.owner == n) {
                 self.revisions += 1;
@@ -2050,9 +2141,12 @@ impl StyleEngine {
                     disabled: false,
                     disabled_at: 0,
                 });
+                added = true;
             }
         }
-        self.sheets_added();
+        if added {
+            self.sheets_added();
+        }
     }
 
     /// Opens or closes a popover (`:popover-open`), which the UA rules read.
@@ -2234,7 +2328,12 @@ impl StyleEngine {
                         return true;
                     }
                     if let Some(h) = e.attr("hidden") {
-                        if !h.eq_ignore_ascii_case("until-found") {
+                        if !h.eq_ignore_ascii_case("until-found")
+                            && !matches!(
+                                local,
+                                "embed" | "colgroup" | "col" | "thead" | "tbody" | "tfoot" | "tr"
+                            )
+                        {
                             return true;
                         }
                     }
@@ -2359,6 +2458,11 @@ impl StyleEngine {
         self.value_with(dom, el, name, false)
     }
 
+    pub fn typed_om_computed_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {
+        let style = self.stylo_style(dom, el)?;
+        crate::stylo::serialize_typed_computed(&style, name)
+    }
+
     /// A CSSOM value and the zoom at which its layout lengths were computed.
     pub(crate) fn computed_value_with_zoom(&self, dom: &Dom, el: NodeId, name: &str) -> Option<(String, f32)> {
         if crate::gecko_only::handles(name) {
@@ -2447,28 +2551,33 @@ impl StyleEngine {
         // Stylo blockifies as it computes; match common Display values directly
         // to avoid PropertyId parsing and computed_value_to_string formatting.
         let style = self.stylo_style(dom, el)?;
-        use style::values::specified::box_::Display as D;
-        let fast = match style.get_box().display {
-            D::Block => Some("block"),
-            D::Inline => Some("inline"),
-            D::InlineBlock => Some("inline-block"),
-            D::None => Some("none"),
-            D::Flex => Some("flex"),
-            D::InlineFlex => Some("inline-flex"),
-            D::Grid => Some("grid"),
-            D::InlineGrid => Some("inline-grid"),
-            D::Table => Some("table"),
-            D::TableRowGroup => Some("table-row-group"),
-            D::TableHeaderGroup => Some("table-header-group"),
-            D::TableFooterGroup => Some("table-footer-group"),
-            D::TableRow => Some("table-row"),
-            D::TableCell => Some("table-cell"),
-            D::TableColumn => Some("table-column"),
-            D::TableColumnGroup => Some("table-column-group"),
-            D::TableCaption => Some("table-caption"),
-            D::Contents => Some("contents"),
-            D::FlowRoot => Some("flow-root"),
-            _ => None,
+        use style::values::specified::box_::{Display as D, DisplayInside};
+        let box_style = style.get_box();
+        let fast = if box_style.original_display.inside() == DisplayInside::WebkitBox {
+            None
+        } else {
+            match box_style.display {
+                D::Block => Some("block"),
+                D::Inline => Some("inline"),
+                D::InlineBlock => Some("inline-block"),
+                D::None => Some("none"),
+                D::Flex => Some("flex"),
+                D::InlineFlex => Some("inline-flex"),
+                D::Grid => Some("grid"),
+                D::InlineGrid => Some("inline-grid"),
+                D::Table => Some("table"),
+                D::TableRowGroup => Some("table-row-group"),
+                D::TableHeaderGroup => Some("table-header-group"),
+                D::TableFooterGroup => Some("table-footer-group"),
+                D::TableRow => Some("table-row"),
+                D::TableCell => Some("table-cell"),
+                D::TableColumn => Some("table-column"),
+                D::TableColumnGroup => Some("table-column-group"),
+                D::TableCaption => Some("table-caption"),
+                D::Contents => Some("contents"),
+                D::FlowRoot => Some("flow-root"),
+                _ => None,
+            }
         };
         match fast {
             Some(s) => Some(s.into()),
@@ -2504,7 +2613,13 @@ impl StyleEngine {
             let mut cur = dom.check(el).ok();
             let mut plain = cur.is_some();
             while let Some(idx) = cur {
-                if dom.n(idx).element().is_some_and(|e| e.attr("style").is_some()) {
+                if dom.n(idx).element().is_some_and(|e| {
+                    e.attr("style").is_some()
+                        || (!e.is_html() && e.attr("visibility").is_some())
+                        || (e.is_html()
+                            && e.attr("hidden").is_some()
+                            && matches!(&*e.name.local, "colgroup" | "col" | "thead" | "tbody" | "tfoot" | "tr"))
+                }) {
                     plain = false;
                     break;
                 }
@@ -2855,10 +2970,26 @@ fn derive_computed(
         width: size(&position.width, "width"),
         height: size(&position.height, "height"),
         pan_denied,
-        text_transform: if style.get_inherited_text().text_transform.is_empty() {
-            TextTransform::None
-        } else {
-            TextTransform::parse(&get("text-transform")).unwrap_or_default()
+        text_transform: {
+            let tt = style.get_inherited_text().text_transform;
+            if tt.is_empty() {
+                TextTransform::None
+            } else {
+                use style::values::specified::text::TextTransformCase as StyloCase;
+                let case = match tt.case() {
+                    StyloCase::None => TextTransformCase::None,
+                    StyloCase::Capitalize => TextTransformCase::Capitalize,
+                    StyloCase::Uppercase => TextTransformCase::Uppercase,
+                    StyloCase::Lowercase => TextTransformCase::Lowercase,
+                    StyloCase::MathAuto => TextTransformCase::MathAuto,
+                };
+                TextTransform {
+                    inherit: false,
+                    case,
+                    full_width: tt.contains(style::values::computed::TextTransform::FULL_WIDTH),
+                    full_size_kana: tt.contains(style::values::computed::TextTransform::FULL_SIZE_KANA),
+                }
+            }
         },
         white_space: match style.get_inherited_text().slow_clone_white_space_collapse() {
             style::computed_values::white_space_collapse::T::Collapse => WhiteSpace::Collapse,
@@ -2981,6 +3112,17 @@ pub fn is_menu_list(e: &crate::node::ElementData) -> bool {
         && !e.attr("size").and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|s| s > 1)
 }
 
+pub(crate) fn is_closed_details_hidden_child(dom: &Dom, parent: NodeId, child: NodeId) -> bool {
+    let Ok(pe) = dom.element(parent) else { return false };
+    if !pe.is_html() || &*pe.name.local != "details" || pe.attr("open").is_some() {
+        return false;
+    }
+    let first_summary = dom.children(parent).ok().and_then(|mut children| {
+        children.find(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "summary"))
+    });
+    first_summary != Some(child)
+}
+
 /// flatTreeParentElement (webapi/Node.zig:1756-1775): shadow content takes
 /// its host. Slot assignment is not modeled (pyro-dom has no assigned-slot
 /// state), so a slotted node takes its DOM parent.
@@ -2999,6 +3141,12 @@ pub(crate) fn flat_tree_parent_element(dom: &Dom, idx: u32) -> Option<u32> {
         NodeKind::Fragment(f) if f.shadow.is_some() && f.host != NIL => dom.n(f.host).is_element().then_some(f.host),
         _ => None,
     }
+}
+
+/// The inheritance parent element of `el` across shadow roots and `<slot>` assignments.
+pub fn flat_tree_parent_element_id(dom: &Dom, el: NodeId) -> Option<NodeId> {
+    let idx = dom.check(el).ok()?;
+    flat_tree_parent_element(dom, idx).map(|p| dom.id_of(p))
 }
 
 /// [`ua_display`] of an HTML element's local name, lowercased without

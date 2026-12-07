@@ -55,6 +55,13 @@ type LazyStamp = ((u64, u64, u32, u32), u64);
 /// Bytes kept from an image response for header parsing.
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
+fn resolve_image_url(dom: &pyro_dom::Dom, node: NodeId, base: &str, raw: &str) -> Option<url::Url> {
+    if crate::loader::node_base_url(dom, node).is_some() {
+        return url::Url::parse(&pyro_webapi::html::resolve_url(dom, node, raw)).ok();
+    }
+    url::Url::parse(base).ok().and_then(|b| b.join(raw).ok()).or_else(|| url::Url::parse(raw).ok())
+}
+
 struct Image {
     /// Pins the element while its request is in flight (a `new Image()`
     /// nobody references still fires `load`); released when it completes.
@@ -283,8 +290,7 @@ impl Browser {
                         if let Ok(Some(bg)) = dom.get_attribute(body, "background") {
                             let bg = bg.trim();
                             if !bg.is_empty() {
-                                let base = crate::loader::node_base_url(&dom, body).and_then(|b| url::Url::parse(&b).ok());
-                                let resolved = base.as_ref().and_then(|b| b.join(bg).ok()).or_else(|| url::Url::parse(bg).ok());
+                                let resolved = resolve_image_url(&dom, body, &state.main_frame.base_url, bg);
                                 if resolved.is_some_and(|u| u.as_str() == request.url) {
                                     return Some(pyro_webapi::resource_timing::Initiator::Body);
                                 }
@@ -297,8 +303,7 @@ impl Browser {
                                 if let Ok(Some(poster)) = dom.get_attribute(n, "poster") {
                                     let poster = poster.trim();
                                     if !poster.is_empty() {
-                                        let base = crate::loader::node_base_url(&dom, n).and_then(|b| url::Url::parse(&b).ok());
-                                        let resolved = base.as_ref().and_then(|b| b.join(poster).ok()).or_else(|| url::Url::parse(poster).ok());
+                                        let resolved = resolve_image_url(&dom, n, &state.main_frame.base_url, poster);
                                         if resolved.is_some_and(|u| u.as_str() == request.url) {
                                             return Some(pyro_webapi::resource_timing::Initiator::Video);
                                         }
@@ -324,11 +329,17 @@ impl Browser {
                 let page = state.main_frame.page_dom.clone()?;
                 if page.is_image_document_url(&request.url) { return None; }
                 let dom = page.dom.borrow();
-                let of_element = state.images.entries.iter().any(|(node, i)| i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true));
+                let is_imageset = state.images.entries.iter().find_map(|(node, i)| {
+                    (i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true)).then(|| {
+                        pyro_webapi::resource_timing::element_initiator(&dom, *node, pyro_webapi::resource_timing::Initiator::Img)
+                            == pyro_webapi::resource_timing::Initiator::Imageset
+                    })
+                });
                 drop(dom);
-                if !of_element { return None; }
+                let Some(is_imageset) = is_imageset else { return None };
                 let list = pyro_webapi::csp::policy_list(&page)?;
-                let check = pyro_net::csp::CspRequest::new(url::Url::parse(&request.url).ok()?, pyro_net::csp::RequestDest::Image);
+                let mut check = pyro_net::csp::CspRequest::new(url::Url::parse(&request.url).ok()?, pyro_net::csp::RequestDest::Image);
+                check.is_imageset = is_imageset;
                 // The element's own check ran with ITS destination: an `<embed src>`'s request here
                 // (the layout engine draws its `src` as an image) is one the element's Connection-
                 // Allowlist check refused, which must not be sent by this one (the allowlist does
@@ -412,9 +423,8 @@ enum Source {
 /// SVG natural size from numeric (px or unitless) root width/height.
 /// An SVG image's natural dimensions as `naturalWidth`/`naturalHeight` report them (CSS Images 3
 /// "natural dimensions", with HTML's density correction of the image's own dimensions): a missing
-/// one comes from the other through the `viewBox` ratio, or is the default object size's (300 x
-/// 150); without either, the ratio fitted into the default object size, or that size.
-fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
+/// Parse an SVG image's intrinsic `(width, height, viewBox aspect ratio)` parts.
+fn svg_intrinsic_parts(body: &[u8]) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
     let text = std::str::from_utf8(body.get(..body.len().min(4096))?).ok()?;
     let start = text.find("<svg")?;
     let tag = &text[start..start + text[start..].find('>')?];
@@ -424,14 +434,26 @@ fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
         let rest = &tag[i + 1..];
         Some(rest[..rest.find(quote)?].trim().to_owned())
     };
-    // An absolute length (px or unitless); percentages and negative values are none.
     let length = |name: &str| raw(name)?.trim_end_matches("px").parse::<f64>().ok().filter(|v| *v >= 0.0);
-    let ratio = raw("viewBox").and_then(|v| {
+    let vb_ratio = raw("viewBox").and_then(|v| {
         let n: Vec<f64> = v.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
         (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| n[2] / n[3])
     });
-    let d = if density > 0.0 { density } else { 1.0 };
     let (width, height) = (length("width"), length("height"));
+    let ratio = match (width, height, vb_ratio) {
+        (Some(w), Some(h), _) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => vb_ratio,
+    };
+    Some((width, height, ratio))
+}
+
+/// Reported natural size (CSS Images 3) of an SVG image: its own width and height when specified;
+/// one comes from the other through the `viewBox` ratio, or is the default object size's (300 x
+/// 150); without either, the ratio fitted into the default object size, or that size.
+fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
+    let (width, height, vb_ratio) = svg_intrinsic_parts(body)?;
+    let ratio = vb_ratio;
+    let d = if density > 0.0 { density } else { 1.0 };
     let intrinsic = width.is_some() || height.is_some();
     Some((match (width, height, ratio) {
         (Some(w), Some(h), _) => (w / d, h / d),
@@ -446,17 +468,55 @@ fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
 }
 
 pub(crate) fn svg_size(body: &[u8]) -> Option<(f64, f64)> {
+    let dims = svg_intrinsic_dims(body)?;
+    Some((dims.width.filter(|&w| w > 0.0)?, dims.height.filter(|&h| h > 0.0)?))
+}
+
+/// CSS Images 3 intrinsic dimensions `(width, height, ratio)` extracted from a standalone SVG document.
+pub(crate) fn svg_intrinsic_dims(body: &[u8]) -> Option<pyro_dom::IntrinsicDims> {
     let text = std::str::from_utf8(body.get(..body.len().min(4096))?).ok()?;
     let start = text.find("<svg")?;
     let tag = &text[start..start + text[start..].find('>')?];
-    let attr = |name: &str| {
-        let i = tag.find(&format!(" {name}="))? + name.len() + 2;
-        let quote = tag[i..].chars().next()?;
-        let rest = &tag[i + 1..];
-        let value = &rest[..rest.find(quote)?];
-        value.trim().trim_end_matches("px").parse::<f64>().ok().filter(|v| *v > 0.0)
+    let raw_attr = |name: &str| -> Option<&str> {
+        let mut rest = tag;
+        loop {
+            let idx = rest.find(name)?;
+            let before_ok = idx > 0 && rest.as_bytes()[idx - 1].is_ascii_whitespace();
+            let after = &rest[idx + name.len()..];
+            if before_ok && after.starts_with('=') {
+                let mut val = &after[1..];
+                let quote = val.chars().next()?;
+                if quote != '\'' && quote != '"' {
+                    return None;
+                }
+                val = &val[1..];
+                return Some(val[..val.find(quote)?].trim());
+            }
+            rest = &rest[idx + name.len()..];
+        }
     };
-    Some((attr("width")?, attr("height")?))
+    let dim = |name: &str| -> Option<f64> {
+        let v = raw_attr(name)?;
+        if v.ends_with('%') {
+            return None;
+        }
+        v.trim_end_matches("px").trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)
+    };
+    let width = dim("width");
+    let height = dim("height");
+    let vb_ratio = raw_attr("viewBox").and_then(|v| {
+        let n: Vec<f64> = v
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| n[2] / n[3])
+    });
+    let ratio = width
+        .zip(height)
+        .and_then(|(w, h)| (w > 0.0 && h > 0.0).then_some(w / h))
+        .or(vb_ratio);
+    Some(pyro_dom::IntrinsicDims { width, height, ratio })
 }
 
 /// CSP `object-src` for the rendered `<object>`/`<embed>` `node` that has a `type` and no URL
@@ -518,10 +578,7 @@ impl Browser {
                 let cached = !srcset
                     && attr("src")
                         .filter(|v| !v.trim().is_empty())
-                        .and_then(|v| {
-                            let b = crate::loader::node_base_url(&dom, node).unwrap_or(base.clone());
-                            url::Url::parse(&b).ok()?.join(v.trim()).ok()
-                        })
+                        .and_then(|v| resolve_image_url(&dom, node, &base, v.trim()))
                         .is_some_and(|u| {
                             let policy = crate::loader::element_referrer_policy(&dom, node)
                                 .unwrap_or_else(|| bindings.referrer_policy());
@@ -580,10 +637,7 @@ impl Browser {
                     && raw_src
                         .as_deref()
                         .filter(|v| !v.trim().is_empty())
-                        .and_then(|v| {
-                            let b = crate::loader::node_base_url(&dom, node).unwrap_or(base.clone());
-                            url::Url::parse(&b).ok()?.join(v.trim()).ok()
-                        })
+                        .and_then(|v| resolve_image_url(&dom, node, &base, v.trim()))
                         .is_some_and(|u| {
                             let policy = crate::loader::element_referrer_policy(&dom, node)
                                 .unwrap_or_else(|| bindings.referrer_policy());
@@ -702,10 +756,7 @@ impl Browser {
                 selected
                     .or_else(|| dom.get_attribute(node, "src").ok().flatten().map(str::to_owned))
                     .filter(|v| !v.trim().is_empty())
-                    .and_then(|v| {
-                        let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone());
-                        url::Url::parse(&base).ok()?.join(v.trim()).ok()
-                    })
+                    .and_then(|v| resolve_image_url(&dom, node, &base, v.trim()))
                     .map(String::from)
             };
             let one_x = candidate.as_ref().is_none_or(|c| c.density == 1.0);
@@ -756,9 +807,7 @@ impl Browser {
                 None => Source::None,
                 Some(v) if v.trim().is_empty() => Source::Invalid,
                 // `<base href>` aware; the referrer stays the frame's URL.
-                Some(v) => url::Url::parse(&crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone()))
-                    .ok()
-                    .and_then(|b| b.join(v.trim()).ok())
+                Some(v) => resolve_image_url(&dom, node, &base, v.trim())
                     .filter(|u| {
                         // Fetch "potentially dangling markup" (as Chrome): an HTTP(S) URL written with a
                         // newline or tab (which the URL parser strips) and a `<` is blocked.
@@ -831,7 +880,12 @@ impl Browser {
             // Still check CSP `img-src` (including report-only policies, WPT post-redirect-stacktrace).
             Source::Url(url) if available.is_some() => {
                 if let Ok(parsed) = url::Url::parse(&url) {
-                    let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    let mut check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    check.is_imageset = pyro_webapi::resource_timing::element_initiator(
+                        &bindings.dom.borrow(),
+                        node,
+                        pyro_webapi::resource_timing::Initiator::Img,
+                    ) == pyro_webapi::resource_timing::Initiator::Imageset;
                     if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_request(&bindings, check, None).is_err() {
                         bindings.note_blocked_image(node, &url);
                         bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), false);
@@ -969,7 +1023,12 @@ impl Browser {
         } else {
             match url::Url::parse(&url) {
                 Ok(parsed) => {
-                    let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    let mut check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    check.is_imageset = pyro_webapi::resource_timing::element_initiator(
+                        &bindings.dom.borrow(),
+                        node,
+                        pyro_webapi::resource_timing::Initiator::Img,
+                    ) == pyro_webapi::resource_timing::Initiator::Imageset;
                     match pyro_webapi::csp::check_request(&bindings, check, None) {
                         Ok(guard) => guard,
                         Err(_) => {
@@ -994,7 +1053,10 @@ impl Browser {
                 finish(b, result, key)
             }
         };
-        if url.starts_with("blob:") {
+        let preloaded_blob = url.starts_with("blob:")
+            && bindings.blob_url(&url).is_none()
+            && self.doc(page).is_some_and(|d| d.preloads.has_fetched_url(&url));
+        if url.starts_with("blob:") && !preloaded_blob {
             let result = bindings
                 .blob_url(&url)
                 .map(|(bytes, mime)| Resource {
@@ -1304,9 +1366,7 @@ impl Browser {
             Some(v) if v.trim().is_empty() => Source::None,
             Some(v) => {
                 let dom = bindings.dom.borrow();
-                url::Url::parse(&crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone()))
-                    .ok()
-                    .and_then(|b| b.join(v.trim()).ok())
+                resolve_image_url(&dom, node, &base, v.trim())
                     .map_or(Source::Invalid, |u| Source::Url(u.to_string()))
             }
         };
@@ -1634,9 +1694,7 @@ impl Browser {
             Some(v) if v.trim().is_empty() => Source::None,
             Some(v) => {
                 let dom = bindings.dom.borrow();
-                url::Url::parse(&crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone()))
-                    .ok()
-                    .and_then(|b| b.join(v.trim()).ok())
+                resolve_image_url(&dom, node, &base, v.trim())
                     // A `javascript:` URL in `src` does nothing (no fetch, no `load`).
                     .filter(|u| u.scheme() != "javascript")
                     .map_or(Source::None, |u| Source::Url(u.to_string()))
@@ -1713,44 +1771,65 @@ impl Browser {
         let Some(bindings) = state.main_frame.page_dom.clone() else { return };
         let frame = state.main_frame.clone();
         let base = frame.base_url.clone();
-        let url = {
+        enum Target {
+            Http(String),
+            Error(String),
+            Local,
+        }
+        let target = {
             let dom = bindings.dom.borrow();
             if !dom.is_connected(node).unwrap_or(false) {
-                return;
-            }
-            let Some(href) = dom
+                Target::Local
+            } else if let Some(href) = dom
                 .get_attribute(node, "href")
                 .ok()
                 .flatten()
                 .or_else(|| dom.get_attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten())
-            else {
-                return;
-            };
-            let href = href.trim();
-            if href.is_empty() || href.starts_with('#') {
+            {
+                let href = href.trim();
+                if href.is_empty() || href.starts_with('#') {
+                    Target::Local
+                } else {
+                    match url::Url::parse(&base).ok().and_then(|b| b.join(href).ok()) {
+                        Some(mut resolved) => {
+                            if !matches!(resolved.scheme(), "http" | "https") {
+                                Target::Error(href.to_owned())
+                            } else {
+                                resolved.set_fragment(None);
+                                let mut doc_url = url::Url::parse(&base).ok();
+                                if let Some(u) = doc_url.as_mut() {
+                                    u.set_fragment(None);
+                                }
+                                if doc_url.as_ref() == Some(&resolved) {
+                                    Target::Local
+                                } else {
+                                    Target::Http(resolved.to_string())
+                                }
+                            }
+                        }
+                        None => Target::Error(href.to_owned()),
+                    }
+                }
+            } else {
+                Target::Local
+            }
+        };
+        let (url, immediate_error) = match target {
+            Target::Local => {
+                drop(state);
+                if let Some(mut doc) = self.doc_mut(page) {
+                    doc.images.entries.remove(&node);
+                }
                 return;
             }
-            let Some(mut resolved) = url::Url::parse(&base).ok().and_then(|b| b.join(href).ok()) else {
-                return;
-            };
-            if !matches!(resolved.scheme(), "http" | "https") {
-                return;
-            }
-            resolved.set_fragment(None);
-            let mut doc_url = url::Url::parse(&base).ok();
-            if let Some(u) = doc_url.as_mut() {
-                u.set_fragment(None);
-            }
-            if doc_url.as_ref() == Some(&resolved) {
-                return;
-            }
-            resolved.to_string()
+            Target::Http(url) => (url, false),
+            Target::Error(url) => (url, true),
         };
         if state.images.entries.get(&node).is_some_and(|i| i.url == url) {
             return;
         }
+        let next_gen = state.images.entries.get(&node).map_or(1, |i| i.generation.saturating_add(1));
         drop(state);
-        let Some(resource_loader) = self.loader_for(page) else { return };
         if let Some(mut doc) = self.doc_mut(page) {
             doc.images.entries.insert(
                 node,
@@ -1759,7 +1838,7 @@ impl Browser {
                     url: url.clone(),
                     src: url.clone(),
                     density: 1.0,
-                    generation: 0,
+                    generation: next_gen,
                     pending: false,
                     blocks_load: false,
                     lazy: false,
@@ -1770,6 +1849,28 @@ impl Browser {
                 },
             );
         }
+        if immediate_error {
+            if bindings.dom.borrow_mut().add_ref(node).is_err() {
+                return;
+            }
+            let hold = ResourceNode { dom: bindings.dom.clone(), node };
+            let weak = Rc::downgrade(&bindings);
+            let loader = frame.loader_id.clone();
+            let expected_url = url.clone();
+            self.scheduler().post(TaskSource::Networking, move |b| {
+                let _pin = &hold;
+                if b.doc(page).is_some_and(|p| {
+                    p.main_frame.loader_id == loader
+                        && p.images.entries.get(&hold.node).is_some_and(|i| i.url == expected_url && i.generation == next_gen)
+                }) {
+                    if let Some(bindings) = weak.upgrade() {
+                        pyro_webapi::lifecycle::resource_loaded(&bindings, hold.node, false);
+                    }
+                }
+            });
+            return;
+        }
+        let Some(resource_loader) = self.loader_for(page) else { return };
         let request = FetchRequest {
             csp: None,
             required_csp: None,
@@ -1780,7 +1881,7 @@ impl Browser {
             render_blocking: false,
             credentials: None,
             post: None,
-            url,
+            url: url.clone(),
             kind: ResourceKind::SvgImage,
             page: page.page,
             referrer: Some(base),
@@ -1796,16 +1897,31 @@ impl Browser {
             integrity: None,
         };
         let bindings_cb = bindings.clone();
+        let expected_url = url;
         if let Some(cancel) = self.fetch_document_resource(
             page,
             &resource_loader,
             request,
             Box::new(move |browser, result| {
-                let ok = result.is_ok_and(|r| (200..300).contains(&r.status));
+                let still_active = browser.doc(page).is_some_and(|d| {
+                    d.images.entries.get(&node).is_some_and(|i| i.url == expected_url && i.generation == next_gen)
+                });
+                if !still_active {
+                    return;
+                }
+                let ok = result.is_ok_and(|r| (200..300).contains(&r.status) && pyro_dom::xml::is_well_formed_xml(&r.body));
                 pyro_webapi::lifecycle::resource_loaded(&bindings_cb, node, ok);
                 browser.maybe_fire_load(page);
             }),
         ) {
+            if let Some(mut doc) = self.doc_mut(page) {
+                if let Some(entry) = doc.images.entries.get_mut(&node) {
+                    if entry.generation == next_gen {
+                        entry.cancel = Some(cancel);
+                        return;
+                    }
+                }
+            }
             cancel.disarm();
         }
     }
@@ -1981,13 +2097,21 @@ impl Browser {
             bindings.set_svg_image_broken(node, (!decoded).then_some(url.as_str()));
             if let Some(r) = result.as_ref().ok().filter(|r| (200..300).contains(&r.status) && r.body.len() <= MAX_IMAGE_BYTES) {
                 let raster_dims = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
+                let is_svg = r.mime == "image/svg+xml" || r.body.trim_ascii_start().starts_with(b"<svg");
+                let intrinsic = raster_dims
+                    .map(|(w, h)| pyro_dom::IntrinsicDims {
+                        width: Some(w),
+                        height: Some(h),
+                        ratio: (w > 0.0 && h > 0.0).then_some(w / h),
+                    })
+                    .or_else(|| is_svg.then(|| svg_intrinsic_dims(&r.body)).flatten());
                 let natural = raster_dims.or_else(|| {
-                    (r.mime == "image/svg+xml" || r.body.trim_ascii_start().starts_with(b"<svg"))
-                        .then(|| svg_size(&r.body))
-                        .flatten()
+                    intrinsic.and_then(|d| d.width.filter(|&w| w > 0.0).zip(d.height.filter(|&h| h > 0.0)))
                 });
-                if natural.is_some() {
-                    bindings.dom.borrow_mut().set_natural_size(node, natural);
+                {
+                    let mut dom = bindings.dom.borrow_mut();
+                    dom.set_natural_size(node, natural);
+                    dom.set_intrinsic_dims(node, intrinsic);
                 }
                 if let Some((w, h)) = raster_dims {
                     let clean = cors != 0 || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url));
@@ -2002,6 +2126,10 @@ impl Browser {
                         },
                     );
                 }
+            } else {
+                let mut dom = bindings.dom.borrow_mut();
+                dom.set_natural_size(node, None);
+                dom.set_intrinsic_dims(node, None);
             }
         }
         // The page's layout engine lays the element out from the same body

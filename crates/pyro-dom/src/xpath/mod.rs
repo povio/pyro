@@ -39,6 +39,17 @@ use crate::node::NodeId;
 
 pub use eval::{number_to_string, string_to_number};
 
+/// Environment callback supplied during XSLT expression evaluation.
+pub trait XsltEnv {
+    fn current_node(&self) -> XPathNode;
+    fn variable(&self, _name: &str) -> Option<XPathValue> {
+        None
+    }
+    fn call_function(&self, _name: &str, _args: Vec<XPathValue>) -> Result<Option<XPathValue>, XPathError> {
+        Ok(None)
+    }
+}
+
 /// A node in the XPath data model.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum XPathNode {
@@ -100,6 +111,19 @@ impl XPathExpression {
         let (expr, unresolved) = parser::parse_with_meta(source)?;
         let fast = if unresolved { None } else { eval::compile_fast_plan(&expr) };
         Ok(XPathExpression { expr, source: source.to_owned(), unresolved, fast })
+    }
+
+    /// Parses an XPath expression in XSLT mode (allows XSLT functions like
+    /// `document()`, `function-available()`, `current()`, etc.).
+    pub fn parse_xslt(source: &str) -> Result<XPathExpression, XPathError> {
+        let mut e = XPathExpression {
+            expr: parser::parse_xslt(source)?,
+            source: source.to_owned(),
+            unresolved: false,
+            fast: None,
+        };
+        e.unresolved = !e.prefixes().is_empty();
+        Ok(e)
     }
 
     /// Distinct namespace prefixes used by name tests, in source order.
@@ -169,6 +193,29 @@ impl XPathExpression {
             return Err(unresolved(&self.source));
         }
         eval::evaluate_limited(dom, &self.expr, self.fast.as_ref(), &self.source, context, limit)
+    }
+
+    /// Evaluates an XSLT expression with explicit context position, size, and environment.
+    pub fn evaluate_xslt(
+        &self,
+        dom: &Dom,
+        context: XPathNode,
+        pos: usize,
+        size: usize,
+        env: &dyn XsltEnv,
+    ) -> Result<XPathValue, XPathError> {
+        if self.unresolved {
+            return Err(unresolved(&self.source));
+        }
+        eval::evaluate_xslt(dom, &self.expr, &self.source, context, pos, size, env)
+    }
+
+    /// Checks whether `candidate` matches this compiled XSLT pattern.
+    pub fn matches_pattern(&self, dom: &Dom, candidate: XPathNode, env: Option<&dyn XsltEnv>) -> Result<bool, XPathError> {
+        if self.unresolved {
+            return Err(unresolved(&self.source));
+        }
+        eval::matches_pattern(dom, &self.expr, &self.source, candidate, env)
     }
 
     pub fn source(&self) -> &str {

@@ -52,6 +52,21 @@ pub(crate) fn is_replaced(element: &ElementData) -> bool {
         || is_content_image(element)
 }
 
+/// Whether `element` is treated as a replaced element for CSS display-type fixup
+/// (CSS Display 3 §2.7, CSS Tables 3 §2.1: form controls like `<input>`, `<textarea>`, `<select>`,
+/// `<progress>`, `<meter>`, plus replaced media/embedded elements).
+pub(crate) fn is_replaced_for_display_fixup(element: &ElementData) -> bool {
+    is_replaced(element)
+        || matches!(
+            element.name.local,
+            local_name!("input")
+                | local_name!("textarea")
+                | local_name!("select")
+                | local_name!("progress")
+                | local_name!("meter")
+        )
+}
+
 /// HTML "the embed element": an `<embed>` with neither a non-empty `src` nor a non-empty `type`
 /// (and no loaded subdocument/image) represents nothing.
 pub(crate) fn embed_represents_content(element: &ElementData) -> bool {
@@ -493,12 +508,7 @@ pub fn compute_replaced_layout(
                         height: width / ratio,
                     }
                 } else {
-                    // Contain within the default object size
-                    let scale = (default_size.width / ratio).min(default_size.height);
-                    Size {
-                        width: scale * ratio,
-                        height: scale,
-                    }
+                    Size::ZERO
                 }
             }
             None => default_size,
@@ -530,9 +540,9 @@ pub fn compute_replaced_layout(
         // Only a container's intrinsic sizing (no known containing block width) leaves it out; flex
         // items measured in a known container are sized as before (WPT css-flexbox
         // `svg-root-as-flex-item-002`, `flex-aspect-ratio-img-row-015`).
-        Some(ratio) if context.svg_root && intrinsic.width.is_none() && intrinsic.height.is_none() => {
+        Some(ratio) if (context.svg_root || intrinsic_ratio.is_some()) && intrinsic.width.is_none() && intrinsic.height.is_none() => {
             match available_space.width {
-                AvailableSpace::Definite(width) if intrinsic_ratio.is_none() => {
+                AvailableSpace::Definite(width) if context.svg_root && intrinsic_ratio.is_none() => {
                     let width = (width - pb_sum.width).max(0.0);
                     Size { width, height: width / ratio }
                 }

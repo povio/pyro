@@ -77,8 +77,8 @@
     for (const cap of list) {
       const type = cap.contentType;
       const kinds = native.kinds(type);
-      // An audio entry names audio codecs alone; a video entry carries a video codec.
-      if (kind === 'audio' ? kinds !== 1 : !(kinds & 2)) continue;
+      // An audio entry names audio codecs alone; a video entry names video codecs alone.
+      if (kinds !== (kind === 'audio' ? 1 : 2)) continue;
       if (cap.robustness !== '') continue;
       if (cap.encryptionScheme !== null && !SCHEMES.includes(cap.encryptionScheme)) continue;
       out.push({ contentType: type, encryptionScheme: cap.encryptionScheme, robustness: '' });
@@ -163,14 +163,18 @@
       if (!candidates.length) throw new TypeErrorC(`${what}: The supportedConfigurations parameter is empty.`);
       // Permissions Policy "encrypted-media" (allowlist 'self' by default): a cross-origin frame is refused.
       if (!native.policy()) throw dom("Access to the requested key system is disallowed by permissions policy 'encrypted-media'.", 'SecurityError');
-      if (system !== KEY_SYSTEM) throw dom('The key system specified is not supported.', 'NotSupportedError');
-      // An opaque origin (a sandboxed frame) may not use EME.
-      if (native.opaque()) throw dom('EME is not available to an opaque origin.', 'SecurityError');
-      for (const candidate of candidates) {
-        const config = supported(candidate);
-        if (config) return PromiseC.resolve(new MediaKeySystemAccess(token, config));
-      }
-      throw dom('None of the requested configurations is supported.', 'NotSupportedError');
+      return native.whenActivated(() => {
+        try {
+          if (system !== KEY_SYSTEM) throw dom('The key system specified is not supported.', 'NotSupportedError');
+          // An opaque origin (a sandboxed frame) may not use EME.
+          if (native.opaque()) throw dom('EME is not available to an opaque origin.', 'SecurityError');
+          for (const candidate of candidates) {
+            const config = supported(candidate);
+            if (config) return PromiseC.resolve(new MediaKeySystemAccess(token, config));
+          }
+          throw dom('None of the requested configurations is supported.', 'NotSupportedError');
+        } catch (e) { return reject(e); }
+      });
     } catch (e) { return reject(e); }
   }
 

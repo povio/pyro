@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use pyro_js::{JsError, JsResult, Object, Scope, Value};
+use pyro_js::{JsError, JsResult, Object, Persistent, Scope, Value};
 use serde_json::{json, Value as Json};
 
 use crate::lazy_module::LazyModule;
@@ -94,6 +94,30 @@ fn top_page(page: &Rc<PageDom>) -> Rc<PageDom> {
         current = parent;
     }
     current
+}
+
+/// Cancels any active Digital Credentials request when the document detaches or disposes.
+pub(crate) fn dispose(page: &PageDom) {
+    let Some((id, realm, cb)) = page.digital_watch.borrow_mut().take() else { return };
+    if let crate::page::FrameContainer::Frame(parent, _) = page.container() {
+        let top = top_page(&parent);
+        let mut slot = top.digital_request.borrow_mut();
+        if slot.as_ref().is_some_and(|(_, current)| *current == id) {
+            *slot = None;
+        }
+    } else {
+        let mut slot = page.digital_request.borrow_mut();
+        if slot.as_ref().is_some_and(|(_, current)| *current == id) {
+            *slot = None;
+        }
+    }
+    if let Some(realm) = realm.upgrade() {
+        if let Ok(s) = realm.scope() {
+            if let Some(f) = cb.get(&s).as_object() {
+                let _ = f.call(None, &[]);
+            }
+        }
+    }
 }
 
 /// A document's origin for a policy decision: the URL's, `None` when opaque.
@@ -364,6 +388,12 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let release = s.function("dcRelease", |s, _, a| {
         let page = crate::target::page_of(s)?;
         let id = a.get(0).to_number()? as u64;
+        {
+            let mut watch = page.digital_watch.borrow_mut();
+            if watch.as_ref().is_some_and(|(current, _, _)| *current == id) {
+                *watch = None;
+            }
+        }
         let top = top_page(&page);
         let mut slot = top.digital_request.borrow_mut();
         if slot.as_ref().is_some_and(|(_, current)| *current == id) {
@@ -372,6 +402,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("dcRelease", release.value())?;
+    let watch = s.function("dcWatch", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let id = a.get(0).to_number()? as u64;
+        *page.digital_watch.borrow_mut() = Some((id, s.realm().downgrade(), Persistent::new(s, a.get(1))));
+        Ok(s.undefined())
+    })?;
+    native.set_atom("dcWatch", watch.value())?;
     // activation() -> transient user activation; hasTuple() -> the document's origin is not opaque. Decided here, as
     // all the trust decisions are: this module's script runs after the page's and reads whatever JSON.parse it left.
     let activation = s.function("activation", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation())))?;

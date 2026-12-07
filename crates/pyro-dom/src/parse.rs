@@ -607,6 +607,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             }
         }
         let mut reference_target = None;
+        let mut adopted_stylesheets = None;
         let mut mode = ShadowRootMode::Open;
         let mut flags = 0;
         for a in attrs {
@@ -619,6 +620,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                 "shadowrootmode" if a.value.eq_ignore_ascii_case("closed") => mode = ShadowRootMode::Closed,
                 "shadowrootcustomelementregistry" => flags |= shadow_flags::KEEP_REGISTRY_NULL,
                 "shadowrootreferencetarget" => reference_target = Some(markup5ever::LocalName::from(&*a.value)),
+                "shadowrootadoptedstylesheets" => adopted_stylesheets = Some(a.value.to_string()),
                 "shadowrootclonable" => flags |= shadow_flags::CLONABLE,
                 "shadowrootserializable" => flags |= shadow_flags::SERIALIZABLE,
                 "shadowrootdelegatesfocus" => flags |= shadow_flags::DELEGATES_FOCUS,
@@ -632,6 +634,13 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             let sr = d.attach_declarative_shadow(*host, mode, flags)?;
             if let NodeKind::Fragment(f) = &mut d.n_mut(sr).kind {
                 f.reference_target = reference_target;
+                if let Some(scope) = f.ids.as_deref_mut() {
+                    scope.adopted_stylesheets = adopted_stylesheets.clone();
+                }
+            }
+            if let Some(raw) = adopted_stylesheets {
+                let sr_id = d.id_of(sr);
+                d.push_pending_shadow_adopted(sr_id, raw);
             }
             if flags & shadow_flags::KEEP_REGISTRY_NULL == 0 && d.n(*host).owner_doc == self.doc {
                 if let Some(registry) = self.fragment_document_registry {
@@ -854,6 +863,11 @@ impl<A: DomAccess> Sink<A> {
             local_name!("style") | local_name!("link") => {
                 d.removal_resource_seen = true;
                 track_resource = true;
+            }
+            local_name!("form")
+                if attrs.iter().any(|a| a.name.ns == ns!() && &*a.name.local == "toolname") =>
+            {
+                d.tool_forms_seen = true;
             }
             local_name!("animate") if name.ns == markup5ever::ns!(svg) => d.smil_seen = true,
             _ if name.ns == markup5ever::ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => d.smil_seen = true,

@@ -40,6 +40,7 @@ pub fn dbsc_keys() -> std::sync::Arc<dyn pyro_net::KeyFactory> {
     std::sync::Arc::new(crypto_subtle::dbsc::SessionKeys)
 }
 pub mod css;
+pub mod css_modules;
 pub mod csp;
 pub mod custom;
 pub mod data_transfer;
@@ -68,6 +69,7 @@ pub mod font_loading;
 mod geometry_utils;
 mod pseudo_element;
 pub mod typed_om;
+mod css_parser_api;
 pub mod trusted_types;
 pub mod csp_report;
 pub mod reporting;
@@ -78,6 +80,8 @@ pub mod fullscreen;
 pub(crate) mod pointer_lock;
 pub mod permissions_policy;
 mod battery;
+mod bluetooth;
+mod gamepad;
 mod wake_lock;
 mod webmcp;
 mod web_locks;
@@ -85,8 +89,11 @@ mod media_devices;
 mod media_stream;
 mod media_recorder;
 mod rtc;
+mod sframe;
 mod webxr;
 mod media_session;
+mod audio_session;
+mod web_share;
 mod remote_playback;
 mod font_access;
 mod presentation;
@@ -209,6 +216,7 @@ mod svg_text;
 mod worker_scope;
 pub mod xhr;
 pub mod xpath;
+mod xslt;
 
 use std::rc::Rc;
 
@@ -241,7 +249,7 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     BodyPart, DialogAnswer, DocumentTiming, DownloadRequest, FocusTarget, FocusTransition, FrameViewportSource,
     ResponsiveFramesSource,
     IframeAttribute, MediaFetchHandle, MediaRequest, MediaResponse, NavigationRequest, PageDom, PageHooks, Partial,
-    RemotePoster,
+    PreloadClaimRequest, PreloadClaimResponse, RemotePoster,
 };
 pub use popup::{
     coop_reporting_active, coop_reporting_documents, document_pip_pages, named_popup_page, navigate_named_popup, note_window_access, note_window_call,
@@ -249,7 +257,7 @@ pub use popup::{
     PopupState, PopupTicket, ACCESS_NOTE,
 };
 pub use render_blocking::RenderBlocker;
-pub use service_worker::{navigation_redirect_stop, navigation_route, prefetch_redirect_stop, subresource_route, LoadRoute};
+pub use service_worker::{drop_reserved, navigation_redirect_stop, navigation_route, next_focus_seq, prefetch_redirect_stop, subresource_route, LoadRoute};
 pub use storage::{StorageNamespace, StorageSeed};
 pub use structured_clone::{
     decode_message as deserialize_message, encode_for_storage as serialize_for_storage, encode_message as serialize_message,
@@ -303,6 +311,7 @@ pub fn register(engine: &pyro_js::Engine) {
     validity::register(engine);
     fetch_later::register(engine);
     window::register(engine);
+    engine.register::<permissions_policy::PermissionsPolicyApi>();
     engine.register::<origin::Origin>();
     mutation_observer::register(engine);
     intersection_observer::register(engine);
@@ -511,8 +520,10 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.keep_value("highlight primitives", helpers.get_atom("highlightPrimitives")?);
     // rtc_peer_connection.js's pristine FinalizationRegistry, for the same reason.
     scope.keep_value("rtc primitives", helpers.get_atom("rtcPrimitives")?);
+    scope.keep_value("dataset proxy", helpers.get_atom("datasetProxy")?);
     // The pristine intrinsics every lazily made module gets as its second argument (lazy_module.rs).
     scope.keep_value(lazy_module::INTRINSICS, helpers.get_atom("intrinsics")?);
+    scope.keep_value("anim group classes", helpers.get_atom("animGroupClasses")?);
     file::install(scope, helpers.get_atom("blobParts")?)?;
     mutation_observer::install(scope, &page, helpers.get_atom("mutationOptions")?)?;
     intersection_observer::install(scope, &page, helpers.get_atom("intersection")?)?;
@@ -524,6 +535,11 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     )?;
     url_search_params::install(scope, helpers.get_atom("urlSearchParams")?)?;
     form_data::install(scope, helpers.get_atom("formData")?)?;
+    storage::install(scope, helpers.get_atom("storage")?)?;
+    scope.after_populate::<perf::event::EventCounts>(
+        helpers.get_atom("eventCountsPopulated")?.as_object().expect("EventCounts hook"),
+    )?;
+    internals::install(scope, helpers.get_atom("customStateSet")?)?;
     fetch::install(scope)?;
     fetch::install_wasm_streaming(scope, helpers.get_atom("wasmStreaming")?)?;
     structured_clone::install(scope, &page, helpers.get_atom("structuredClone")?)?;
@@ -592,6 +608,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.after_populate::<node::DocumentType>(hook(2)?)?;
     scope.after_populate::<node::Document>(hook(3)?)?;
     scope.after_populate::<node::DocumentFragment>(hook(4)?)?;
+    permissions_policy::install_iframe(scope, helpers.get_atom("iframePermissionsPolicy")?)?;
     Ok(helpers)
 }
 

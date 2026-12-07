@@ -190,6 +190,10 @@ pub struct FrameInfo {
     /// The frame's rAF callbacks are done and its style and layout update begins: LoAF's
     /// `styleAndLayoutStart`. `start`/`render_start` precede it; callbacks run between.
     pub style_and_layout_start: f64,
+    /// Render-phase style duration (ms) between `styleAndLayoutStart` and `paintTime`.
+    pub style_ms: f64,
+    /// Render-phase layout duration (ms) between `styleAndLayoutStart` and `paintTime`.
+    pub layout_ms: f64,
 }
 
 /// One event-loop task, in the document's clock. See the module docs.

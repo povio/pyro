@@ -17,9 +17,16 @@
   const illegal = () => new TypeErrorC("Failed to construct 'MediaDevices': Illegal constructor");
   const devices = new WeakSet();
   const handlers = new WeakMap();
+  const isActive = () => {
+    try {
+      return native.active();
+    } catch (_) {
+      return false;
+    }
+  };
   const check = (self, what) => {
     if (!devices.has(self)) throw new TypeErrorC(`Failed to execute '${what}' on 'MediaDevices': Illegal invocation`);
-    if (!native.active()) throw new DOMExceptionC('The document is not fully active.', 'InvalidStateError');
+    if (!isActive()) throw new DOMExceptionC('The document is not fully active.', 'InvalidStateError');
   };
   class MediaDevices extends EventTargetC {
     constructor(t) {
@@ -29,8 +36,9 @@
     }
     enumerateDevices() {
       try {
-        check(this, 'enumerateDevices');
-        return resolve(native.stream('enumerate'));
+        if (!devices.has(this)) throw new TypeErrorC("Failed to execute 'enumerateDevices' on 'MediaDevices': Illegal invocation");
+        if (!isActive()) return new PromiseC(() => {});
+        return resolve(native.whenActivated(() => native.stream('enumerate')));
       } catch (e) {
         return reject(e);
       }
@@ -45,7 +53,7 @@
         // Constraint validation, the Permissions Policy check (camera/microphone, before any device lookup),
         // the device choice and the stream are media_stream.js's; without the embedder's fake devices it
         // rejects NotFoundError, as a machine without devices does.
-        return resolve(native.stream('getUserMedia', constraints));
+        return resolve(native.whenActivated(() => native.stream('getUserMedia', constraints)));
       } catch (e) {
         return reject(e);
       }
@@ -56,6 +64,14 @@
         // Screen Capture: the Web IDL conversion, the `display-capture` policy, transient activation and the
         // capture itself are media_stream.js's (the page's own viewport is what there is to share).
         return resolve(native.stream('getDisplayMedia', options));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+    selectAudioOutput(options = {}) {
+      try {
+        check(this, 'selectAudioOutput');
+        return resolve(native.stream('selectAudioOutput', options));
       } catch (e) {
         return reject(e);
       }
@@ -99,20 +115,28 @@
         }
       }
     }
-    get ondevicechange() {
-      return handlers.get(this) ?? null;
-    }
-    set ondevicechange(f) {
-      const old = handlers.get(this);
-      if (old) this.removeEventListener('devicechange', old);
-      if (typeof f === 'function' || (f !== null && typeof f === 'object')) {
-        handlers.set(this, f);
-        this.addEventListener('devicechange', f);
-      } else {
-        handlers.delete(this);
-      }
-    }
   }
+  const ondevicechangeGet = function () {
+    if (!devices.has(this)) throw new TypeErrorC("Failed to read the 'ondevicechange' property from 'MediaDevices': Illegal invocation");
+    return handlers.get(this) ?? null;
+  };
+  const ondevicechangeSet = function (f) {
+    if (!devices.has(this)) throw new TypeErrorC("Failed to set the 'ondevicechange' property from 'MediaDevices': Illegal invocation");
+    const old = handlers.get(this);
+    if (old) this.removeEventListener('devicechange', old);
+    if (typeof f === 'function' || (f !== null && typeof f === 'object')) {
+      handlers.set(this, f);
+      this.addEventListener('devicechange', f);
+    } else {
+      handlers.delete(this);
+    }
+  };
+  O.defineProperty(ondevicechangeGet, 'name', { value: 'get ondevicechange', configurable: true });
+  O.defineProperty(ondevicechangeSet, 'name', { value: 'set ondevicechange', configurable: true });
+  O.defineProperty(MediaDevices.prototype, 'ondevicechange', {
+    configurable: true, enumerable: true, get: ondevicechangeGet, set: ondevicechangeSet,
+  });
+  O.defineProperty(MediaDevices, 'length', { value: 0, configurable: true });
   O.defineProperty(MediaDevices.prototype, Symbol.toStringTag, { value: 'MediaDevices', configurable: true });
   for (const k of O.getOwnPropertyNames(MediaDevices.prototype)) {
     if (k === 'constructor') continue;

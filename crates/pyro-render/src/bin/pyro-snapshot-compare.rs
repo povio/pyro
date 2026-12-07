@@ -29,6 +29,10 @@ struct Capture {
     #[serde(default)]
     xml_document: bool,
     #[serde(default)]
+    iso_8859_8: bool,
+    #[serde(default)]
+    charset: Option<String>,
+    #[serde(default)]
     quirks_mode: bool,
     #[serde(default)]
     limited_quirks_mode: bool,
@@ -134,6 +138,8 @@ fn compare(worker: &RenderWorker, request: Request) -> Result<serde_json::Value,
         canvases: Vec::new(),
         animations: None,
         xml_document: s.xml_document,
+        iso_8859_8: s.iso_8859_8,
+        charset: s.charset,
         quirks_mode: s.quirks_mode,
         limited_quirks_mode: s.limited_quirks_mode,
         frame_margin_width: None,

@@ -98,8 +98,9 @@ pub(crate) struct Mirror {
     pub(crate) base_url: String,
     pub(crate) document_url: Option<String>,
     /// The document facts it was built with ([`crate::Snapshot::xml_document`],
-    /// [`crate::Snapshot::content_language`]).
-    pub(crate) facts: (bool, Option<String>, bool, bool),
+    /// [`crate::Snapshot::content_language`], quirks, line-height quirk, ISO-8859-8).
+    pub(crate) facts: (bool, Option<String>, bool, bool, bool),
+    pub(crate) charset: Option<String>,
     pub(crate) viewport: crate::ViewportKey,
     pub(crate) sheets: HashMap<String, String>,
     tree: Option<Arc<Tree>>,
@@ -294,11 +295,19 @@ impl Mirror {
         scope: String,
         sheets: HashMap<String, String>,
         viewport: crate::ViewportKey,
+        charset: Option<String>,
     ) -> Result<Mirror, Rebuild> {
         let base_url = config.base_url.clone().unwrap_or_default();
         let document_url = config.document_url.clone();
-        let facts = (config.xml_document, config.content_language.clone(), config.quirks_mode, config.line_height_quirk);
+        let facts = (
+            config.xml_document,
+            config.content_language.clone(),
+            config.quirks_mode,
+            config.line_height_quirk,
+            config.ua_stylesheets.contains(&*crate::ISO_8859_8_BIDI),
+        );
         let mut doc = BaseDocument::new(config);
+        doc.set_url_query_encoder(charset.as_deref().and_then(pyro_dom::Dom::url_query_encoder));
         // Diagnostics: incremental restyle, full relayout every render (tells
         // a blitz-dom relayout difference from a mirroring one).
         if std::env::var_os("PYRO_MIRROR_FULL_LAYOUT").is_some() {
@@ -342,6 +351,7 @@ impl Mirror {
             base_url,
             document_url,
             facts,
+            charset,
             viewport,
             sheets,
             tree: Some(tree),
@@ -378,12 +388,20 @@ impl Mirror {
         scope: String,
         mut sheets: HashMap<String, String>,
         viewport: crate::ViewportKey,
+        charset: Option<String>,
     ) -> Result<Mirror, Rebuild> {
         use pyro_dom::snapshot::VisitNode;
         let base_url = config.base_url.clone().unwrap_or_default();
         let document_url = config.document_url.clone();
-        let facts = (config.xml_document, config.content_language.clone(), config.quirks_mode, config.line_height_quirk);
+        let facts = (
+            config.xml_document,
+            config.content_language.clone(),
+            config.quirks_mode,
+            config.line_height_quirk,
+            config.ua_stylesheets.contains(&*crate::ISO_8859_8_BIDI),
+        );
         let mut doc = BaseDocument::new(config);
+        doc.set_url_query_encoder(charset.as_deref().and_then(pyro_dom::Dom::url_query_encoder));
         if std::env::var_os("PYRO_MIRROR_FULL_LAYOUT").is_some() {
             doc.set_incremental_layout(false);
         }
@@ -465,6 +483,7 @@ impl Mirror {
             document_url,
             facts,
             viewport,
+            charset,
             sheets,
             tree: None,
             keys,

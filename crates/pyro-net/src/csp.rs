@@ -342,6 +342,12 @@ pub struct CspRequest {
     pub integrity: String,
     /// The request went through a redirect: path parts of host-sources are not matched.
     pub redirected: bool,
+    /// Unresolved attribute URL (`<script src="...">`) for CSP `'url-sha*-...'` hash matching.
+    pub raw_url: Option<String>,
+    /// Whether an `Image` request comes from `<img srcset>` / `<picture>` (not autoupgraded).
+    pub is_imageset: bool,
+    /// Whether a `Media` request comes from `<track>` (not autoupgraded, unlike `<audio>`/`<video>`).
+    pub is_track: bool,
 }
 
 impl CspRequest {
@@ -354,6 +360,9 @@ impl CspRequest {
             initiator: ScriptInitiator::Unattributed,
             integrity: String::new(),
             redirected: false,
+            raw_url: None,
+            is_imageset: false,
+            is_track: false,
         }
     }
 }
@@ -553,9 +562,15 @@ impl PolicyList {
         for policy in &self.policies {
             // Mixed Content / CSP `block-all-mixed-content`: when a trustworthy document loads a
             // non-trustworthy URL (e.g. an HTTPS iframe redirecting to HTTP), report and block it.
+            // Mixed Content Level 2 autoupgrades `http:` image (non-imageset), audio, and video
+            // requests before blocking, so let those reach the autoupgrader in the HTTP client.
+            let autoupgrades = url.scheme() == "http"
+                && ((request.dest == RequestDest::Image && !request.is_imageset)
+                    || (request.dest == RequestDest::Media && !request.is_track));
             if policy.directive("block-all-mixed-content").is_some()
                 && self.self_origin.as_ref().is_some_and(|o| o.scheme == "https")
-                && !crate::cookies::is_trustworthy(url)
+                && !crate::secure_context::is_potentially_trustworthy_url(url)
+                && !autoupgrades
             {
                 let directive = policy.directive("block-all-mixed-content").unwrap();
                 let blocked = if request.redirected { &request.original_url } else { url };
@@ -618,8 +633,16 @@ impl PolicyList {
             if integrity_matches(list, &request.integrity) || ed25519_matches(list, &request.integrity) {
                 return true;
             }
-            if has_keyword(list, "'strict-dynamic'") {
-                return !request.initiator.parser_inserted();
+            let strict_dynamic = has_keyword(list, "'strict-dynamic'");
+            let strict_dynamic_url = has_keyword(list, "'strict-dynamic-url'");
+            if (strict_dynamic || strict_dynamic_url) && !request.initiator.parser_inserted() {
+                return true;
+            }
+            if url_hash_matches(list, request, url) {
+                return true;
+            }
+            if strict_dynamic || strict_dynamic_url || has_url_hash(list) {
+                return false;
             }
         }
         url_matches_source_list(list, url, self.self_origin.as_ref(), request.redirected)
@@ -753,6 +776,24 @@ impl PolicyList {
                 continue;
             }
             outcome.violations.push(self.violation(policy, directive, name, url.as_str(), url.as_str(), ""));
+            if policy.disposition == Disposition::Enforce {
+                outcome.blocked = true;
+            }
+        }
+        outcome
+    }
+
+    /// CSP `webrtc` directive: allows WebRTC connections only when every policy with an explicit
+    /// `webrtc` directive specifies `'allow'` (other tokens such as `'block'` or unrecognized
+    /// expressions block and report a violation; `default-src` never applies).
+    pub fn check_webrtc(&self) -> CheckOutcome {
+        let mut outcome = CheckOutcome::default();
+        for policy in &self.policies {
+            let Some(directive) = policy.directive("webrtc") else { continue };
+            if directive.value.len() == 1 && directive.value[0].eq_ignore_ascii_case("'allow'") {
+                continue;
+            }
+            outcome.violations.push(self.violation(policy, directive, "webrtc", "", "", ""));
             if policy.disposition == Disposition::Enforce {
                 outcome.blocked = true;
             }
@@ -1035,6 +1076,33 @@ fn eval_hash_matches(list: &[String], data: &[u8]) -> bool {
     list.iter()
         .filter_map(|e| eval_hash_source(e))
         .any(|(algorithm, expected)| normalize_base64(&algorithm.digest(data)) == normalize_base64(expected))
+}
+
+/// A url-hash-source (`'url-sha256-<base64>'`): its algorithm and value.
+fn url_hash_source(expression: &str) -> Option<(HashAlgorithm, &str)> {
+    let inner = expression.strip_prefix('\'')?.strip_suffix('\'')?;
+    let rest = (inner.len() >= 4 && inner[..4].eq_ignore_ascii_case("url-")).then(|| &inner[4..])?;
+    let (algorithm, value) = rest.split_once('-')?;
+    Some((HashAlgorithm::parse(algorithm)?, value))
+}
+
+fn has_url_hash(list: &[String]) -> bool {
+    list.iter().any(|e| url_hash_source(e).is_some())
+}
+
+fn url_hash_matches(list: &[String], request: &CspRequest, url: &Url) -> bool {
+    let candidates = [
+        Some(url.as_str()),
+        request.redirected.then_some(request.original_url.as_str()),
+        request.raw_url.as_deref(),
+    ];
+    list.iter().filter_map(|e| url_hash_source(e)).any(|(algorithm, expected)| {
+        let expected = normalize_base64(expected);
+        candidates
+            .into_iter()
+            .flatten()
+            .any(|candidate| normalize_base64(&algorithm.digest(candidate.as_bytes())) == expected)
+    })
 }
 
 /// A hash-source (`'sha256-<base64>'`): its algorithm and value.

@@ -20,8 +20,9 @@ use crate::values::generics::image::{
 };
 use crate::values::generics::image::{GradientFlags, PaintWorklet};
 use crate::values::generics::position::Position as GenericPosition;
-use crate::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
-use crate::values::specified::position::{Position, PositionComponent, Side};
+use crate::values::specified::position::{
+    HorizontalPositionKeyword, Position, PositionComponent, Side, VerticalPositionKeyword,
+};
 use crate::values::specified::url::SpecifiedUrl;
 use crate::values::specified::{
     Angle, AngleOrPercentage, Color, Length, LengthPercentage, NonNegativeLength,
@@ -266,7 +267,11 @@ impl Image {
         input.parse_nested_block(|input| Ok(match_ignore_ascii_case! { &function,
             #[cfg(feature = "servo")]
             "paint" => Self::PaintWorklet(Box::new(<PaintWorklet>::parse_args(context, input)?)),
-            "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_args(context, input, cors_mode, flags)?)),
+            "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(
+                input
+                    .try_parse(|i| CrossFade::parse_args(context, i, cors_mode, flags))
+                    .or_else(|_| CrossFade::parse_webkit_args(context, input, cors_mode, flags))?,
+            )),
             "-webkit-cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_webkit_args(context, input, cors_mode, flags)?)),
             "image" => Self::Image(Box::new(Self::parse_image_args(context, input, cors_mode)?)),
             // pyro: `filter(<image>, <filter-value-list>)`.
@@ -794,7 +799,7 @@ impl Gradient {
             }
         }
 
-        impl<S: Side> From<Component<S>> for PositionComponent<S> {
+        impl<S, D: From<S>> From<Component<S>> for PositionComponent<D> {
             fn from(val: Component<S>) -> Self {
                 match val {
                     Component::Center => PositionComponent::Center,
@@ -805,7 +810,7 @@ impl Gradient {
                     Component::Number(NumberOrPercentage::Percentage(p)) => {
                         PositionComponent::Length(p.to_length_percentage())
                     },
-                    Component::Side(side) => PositionComponent::Side(side, None),
+                    Component::Side(side) => PositionComponent::Side(side.into(), None),
                 }
             }
         }
