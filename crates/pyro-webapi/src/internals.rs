@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use pyro_dom::forms::Validity;
 use pyro_dom::NodeId;
-use pyro_js::{ClassDef, IdentityKey, JsClass, JsError, JsResult, NoParent, Object, Scope, Value};
+use pyro_js::{ClassDef, IdentityKey, JsClass, JsError, JsResult, NoParent, Scope, Value};
 
 use crate::collections::NodeHold;
 use crate::file::{File, FileEntry};
@@ -402,77 +402,13 @@ fn states<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsResult<Value<'
         return Ok(o.value());
     }
     let set = s.wrap::<CustomStateSet>(NodeHold::new(page, el)?, Some(key))?;
-    if crate::custom::first_state_set(page, s.realm_id()) {
-        if let Some(proto) = set.prototype().as_object() {
-            complete_prototype(s, proto)?;
-        }
-    }
     Ok(set.value())
 }
 
-/// The setlike members of `CustomStateSet.prototype`: iteration over a
-/// `Set` that mirrors the tree's states, so iterators see later changes as
-/// a `Set`'s do. Added in a realm when its first set is made (no set can be
-/// iterated before), so a page that never uses custom states runs none of it.
-fn complete_prototype(s: &Scope<'_>, proto: Object<'_>) -> JsResult<()> {
-    let complete = s.eval(
-        r#"((proto, states) => {
-        const define = Object.defineProperty, apply = Reflect.apply, TypeError_ = TypeError, Set_ = Set;
-        const setValues = Set.prototype.values, setEntries = Set.prototype.entries, setAdd = Set.prototype.add,
-            setDelete = Set.prototype.delete, setClear = Set.prototype.clear, mapGet = WeakMap.prototype.get,
-            mapSet = WeakMap.prototype.set;
-        const nativeAdd = proto.add, nativeDelete = proto.delete, nativeClear = proto.clear, nativeHas = proto.has;
-        const mirrors = new WeakMap();
-        // A set's mirror starts with the element's states: a wrapper made
-        // again after the last one was collected sees the states it had.
-        const mirror = (o) => {
-            let m = apply(mapGet, mirrors, [o]);
-            if (m === undefined) {
-                m = new Set_();
-                const current = states(o);
-                for (let i = 0; i < current.length; i++) apply(setAdd, m, [current[i]]);
-                apply(mapSet, mirrors, [o, m]);
-            }
-            return m;
-        };
-        const method = (name, length, fn) => {
-            define(fn, 'name', { __proto__: null, value: name, configurable: true });
-            define(fn, 'length', { __proto__: null, value: length, configurable: true });
-            define(proto, name, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true });
-            return fn;
-        };
-        method('add', 1, function (value) {
-            if (arguments.length < 1) return apply(nativeAdd, this, []);
-            value = `${value}`;
-            apply(nativeAdd, this, [value]);
-            apply(setAdd, mirror(this), [value]);
-            return this;
-        });
-        method('delete', 1, function (value) {
-            if (arguments.length < 1) return apply(nativeDelete, this, []);
-            value = `${value}`;
-            const deleted = apply(nativeDelete, this, [value]);
-            apply(setDelete, mirror(this), [value]);
-            return deleted;
-        });
-        method('clear', 0, function () {
-            apply(nativeClear, this, []);
-            apply(setClear, mirror(this), []);
-        });
-        const brand = (o) => { apply(nativeHas, o, ['']); return mirror(o); };
-        const values = method('values', 0, function () { return apply(setValues, brand(this), []); });
-        define(proto, 'keys', { __proto__: null, value: values, writable: true, enumerable: true, configurable: true });
-        define(proto, Symbol.iterator, { __proto__: null, value: values, writable: true, configurable: true });
-        method('entries', 0, function () { return apply(setEntries, brand(this), []); });
-        method('forEach', 1, function (callback, thisArg) {
-            if (typeof callback !== 'function') throw new TypeError_('CustomStateSet.forEach: callback is not a function');
-            for (const v of apply(setValues, brand(this), [])) apply(callback, thisArg, [v, v, this]);
-        });
-    })"#,
-        Some("pyro://internal/custom-state-set.js"),
-        1,
-    )?;
-    let complete = complete.as_object().ok_or_else(|| JsError::Type("CustomStateSet setlike".into()))?;
+/// Completes `CustomStateSet.prototype`'s `setlike<DOMString>` members once
+/// its interface is populated (`after_populate`), using pristine intrinsics from `install.js`.
+pub(crate) fn install(s: &Scope<'_>, factory: Value<'_>) -> JsResult<()> {
+    let factory = factory.as_object().ok_or_else(|| JsError::Type("CustomStateSet setlike".into()))?;
     // The element's states, in insertion order (kept private to the closure).
     let states = s.function("states", |s, _this, a| {
         let Some(set) = s.unwrap::<CustomStateSet>(a.get(0)) else {
@@ -482,8 +418,9 @@ fn complete_prototype(s: &Scope<'_>, proto: Object<'_>) -> JsResult<()> {
         let items: Vec<Value<'_>> = states.iter().map(|st| s.string(st)).collect();
         Ok(s.array(&items)?.value())
     })?;
-    complete.call(None, &[proto.value(), states.value()])?;
-    Ok(())
+    let hook = factory.call(None, &[states.value()])?;
+    let hook = hook.as_object().ok_or_else(|| JsError::Type("CustomStateSet hook".into()))?;
+    s.after_populate::<CustomStateSet>(hook)
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {

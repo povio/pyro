@@ -1021,7 +1021,7 @@
       dispatch(this, new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: null, from }));
     }
     navigate(url, options = undefined) {
-      if (!navigations.has(this)) return rejectedResult(new TypeErrorC('Illegal invocation'));
+      navOf(this);
       if (arguments.length === 0) {
         return rejectedResult(new TypeErrorC("Failed to execute 'navigate' on 'Navigation': 1 argument required, but only 0 present."));
       }
@@ -1054,7 +1054,7 @@
       return start(replace ? 'replace' : 'push', target, options.info, state, history === 'push');
     }
     reload(options = undefined) {
-      if (!navigations.has(this)) return rejectedResult(new TypeErrorC('Illegal invocation'));
+      navOf(this);
       options = options ?? {};
       let state;
       try {
@@ -1071,14 +1071,14 @@
       return start('reload', location.href, options.info, state);
     }
     traverseTo(key, options = undefined) {
-      if (!navigations.has(this)) return rejectedResult(new TypeErrorC('Illegal invocation'));
+      navOf(this);
       if (arguments.length === 0) {
         return rejectedResult(new TypeErrorC("Failed to execute 'traverseTo' on 'Navigation': 1 argument required, but only 0 present."));
       }
       return traverse(String(key), (options ?? {}).info);
     }
     back(options = undefined) {
-      if (!navigations.has(this)) return rejectedResult(new TypeErrorC('Illegal invocation'));
+      navOf(this);
       if (!native.active()) return rejectedResult(invalidState("Failed to execute 'back' on 'Navigation': The document is not fully active."));
       if (native.inUnload()) return unloading('back');
       const { index, list } = snapshot();
@@ -1086,7 +1086,7 @@
       return traverse(list[index - 1].key, (options ?? {}).info);
     }
     forward(options = undefined) {
-      if (!navigations.has(this)) return rejectedResult(new TypeErrorC('Illegal invocation'));
+      navOf(this);
       if (!native.active()) return rejectedResult(invalidState("Failed to execute 'forward' on 'Navigation': The document is not fully active."));
       if (native.inUnload()) return unloading('forward');
       const { index, list } = snapshot();

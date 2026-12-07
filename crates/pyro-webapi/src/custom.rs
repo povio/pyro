@@ -88,8 +88,6 @@ pub(crate) struct Registry {
     waiting: FxHashMap<(RegistryKey, LocalName), PendingDefinition>,
     /// The parser hooks were given to the DOM.
     parser_hooks: bool,
-    /// Realms whose `CustomStateSet.prototype` has its setlike members.
-    setlike_realms: Vec<RealmId>,
     /// HTML "throw-on-dynamic-markup-insertion counter" of the page's
     /// document: the parser is constructing a custom element.
     throw_on_dynamic_markup: Cell<u32>,
@@ -142,7 +140,6 @@ pub(crate) fn release_document(page: &PageDom) {
     let mut state = page.custom_elements.borrow_mut();
     state.defs.retain(|(key, _), _| key.scoped.is_some());
     state.waiting.retain(|(key, _), _| key.scoped.is_some());
-    state.setlike_realms.clear();
 }
 
 pub(crate) fn realm_disposed(page: &PageDom, realm: RealmId) {
@@ -160,7 +157,6 @@ pub(crate) fn realm_disposed(page: &PageDom, realm: RealmId) {
                 if entry.realm == realm { scoped.push(*id); false } else { true }
             });
         }
-        state.setlike_realms.retain(|&id| id != realm);
         (defs, waiting, scoped)
     };
     for id in scoped { forget_scoped(id); }
@@ -213,17 +209,6 @@ pub(crate) fn internals_disabled(page: &Rc<PageDom>, el: NodeId, name: &LocalNam
     let (owner, key) = element_definition(page, el)?;
     let registry = owner.custom_elements.borrow();
     registry.defs.get(&(key, name.clone())).map(|d| d.disable_internals)
-}
-
-/// Whether this is the realm's first `CustomStateSet` (its prototype's
-/// setlike members are still to add).
-pub(crate) fn first_state_set(page: &PageDom, realm: RealmId) -> bool {
-    let mut r = page.custom_elements.borrow_mut();
-    if r.setlike_realms.contains(&realm) {
-        return false;
-    }
-    r.setlike_realms.push(realm);
-    true
 }
 
 /// Whether `el`'s constructor is running (upgrade or construction).

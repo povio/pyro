@@ -1215,7 +1215,7 @@
   function caretX(a, i) {
     for (const c of a.visual) if (c.start === i && c.end > c.start) return c.rtl ? c.x + c.width : c.x;
     for (const c of a.visual) if (c.end === i && c.end > c.start) return c.rtl ? c.x : c.x + c.width;
-    for (const c of a.visual) if (c.start < i && i < c.end) return c.x;
+    for (const c of a.visual) if (c.start < i && i < c.end) return c.rtl ? c.x + c.width : c.x;
     return 0;
   }
   // The offset of the caret nearest to `x` on the line (the middle of a cluster belongs to its
@@ -1245,11 +1245,11 @@
     const height = a.ascent + a.descent;
     if (start === e) return [new DOMRect(a.dx + caretX(a, e), top, 0, height)];
     const stretches = [];
-    for (const c of overlapping(a, start, e).sort((p, q) => p.x - q.x)) {
+    for (const c of overlapping(a, start, e).sort((p, q) => p.x - q.x || p.width - q.width)) {
       const last = stretches[stretches.length - 1];
-      // A rectangle for each stretch of one direction (a bidi run), as a Range's are.
-      if (last && last.rtl === c.rtl && MathC.abs(last.right - c.x) < 0.01) last.right = c.x + c.width;
-      else stretches.push({ rtl: c.rtl, left: c.x, right: c.x + c.width });
+      // A rectangle for each visually contiguous stretch (absorbing 0-width controls inside it).
+      if (last && c.x >= last.left - 0.01 && c.x <= last.right + 0.01) last.right = MathC.max(last.right, c.x + c.width);
+      else stretches.push({ left: c.x, right: c.x + c.width });
     }
     return stretches.map((r) => new DOMRect(a.dx + r.left, top, r.right - r.left, height));
   }
