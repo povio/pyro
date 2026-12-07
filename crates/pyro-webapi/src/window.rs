@@ -230,7 +230,6 @@ where
         |s, w| navigator(s, w.page()),
         |s, w, value| replace_window_attribute(s, w.page(), "clientInformation", value),
     );
-    def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
     def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
     // `[LegacyWindowAlias=HTMLDocument]` on Document.
     def.global_value_accessor(
