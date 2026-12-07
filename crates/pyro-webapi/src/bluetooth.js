@@ -723,38 +723,46 @@
     getAvailability() {
       return run(() => {
         brandOf(this, 'Bluetooth', 'getAvailability');
-        if (!N.active() || N.opaqueTop() || !N.allowed(false)) return false;
-        return false;
+        return N.whenActivated(() => {
+          if (!N.active() || N.opaqueTop() || !N.allowed(false)) return false;
+          return false;
+        });
       });
     }
     getDevices() {
       return run(() => {
         brandOf(this, 'Bluetooth', 'getDevices');
-        checkAccess();
-        return [];
+        return N.whenActivated(() => {
+          checkAccess();
+          return [];
+        });
       });
     }
     requestDevice(options = {}) {
       return run(() => {
         brandOf(this, 'Bluetooth', 'requestDevice');
-        checkAccess();
-        const opts = options === undefined || options === null ? {} : options;
-        if (!isObj(opts)) throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': The provided value is not of type 'RequestDeviceOptions'.");
-        const acceptAll = !!opts.acceptAllDevices;
-        const hasFilters = opts.filters !== undefined;
-        if (acceptAll === hasFilters) {
-          throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Either 'filters' should be present or 'acceptAllDevices' should be true, but not both.");
-        }
-        throw notFound('User cancelled the requestDevice() chooser.');
+        return N.whenActivated(() => {
+          checkAccess();
+          const opts = options === undefined || options === null ? {} : options;
+          if (!isObj(opts)) throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': The provided value is not of type 'RequestDeviceOptions'.");
+          const acceptAll = !!opts.acceptAllDevices;
+          const hasFilters = opts.filters !== undefined;
+          if (acceptAll === hasFilters) {
+            throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Either 'filters' should be present or 'acceptAllDevices' should be true, but not both.");
+          }
+          throw notFound('User cancelled the requestDevice() chooser.');
+        });
       });
     }
     requestLEScan(options = {}) {
       return run(() => {
         brandOf(this, 'Bluetooth', 'requestLEScan');
-        checkAccess();
-        const opts = options === undefined || options === null ? {} : options;
-        if (!isObj(opts)) throw new TypeErrorC("Failed to execute 'requestLEScan' on 'Bluetooth': The provided value is not of type 'BluetoothLEScanOptions'.");
-        throw notSupported('Bluetooth LE scanning is not supported.');
+        return N.whenActivated(() => {
+          checkAccess();
+          const opts = options === undefined || options === null ? {} : options;
+          if (!isObj(opts)) throw new TypeErrorC("Failed to execute 'requestLEScan' on 'Bluetooth': The provided value is not of type 'BluetoothLEScanOptions'.");
+          throw notSupported('Bluetooth LE scanning is not supported.');
+        });
       });
     }
   }

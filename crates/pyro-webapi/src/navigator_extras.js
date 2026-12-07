@@ -2170,16 +2170,16 @@
     subscribe(options = undefined) {
       if (!pushMgrData.has(this)) return rejected(illegalOp('subscribe', 'PushManager'));
       void options;
-      return rejected(new DOMExceptionC('Registration failed - push service not available.', 'AbortError'));
+      return native.whenActivated(() => rejected(new DOMExceptionC('Registration failed - push service not available.', 'AbortError')));
     }
     getSubscription() {
       if (!pushMgrData.has(this)) return rejected(illegalOp('getSubscription', 'PushManager'));
-      return resolved(null);
+      return native.whenActivated(() => resolved(null));
     }
     permissionState(options = undefined) {
       if (!pushMgrData.has(this)) return rejected(illegalOp('permissionState', 'PushManager'));
       void options;
-      return resolved('prompt');
+      return native.whenActivated(() => resolved('prompt'));
     }
   }
   enumerate(PushManager);
@@ -3834,7 +3834,7 @@
     }
     return sig;
   };
-  const runNdefOp = (sig) => {
+  const runNdefOp = (sig) => native.whenActivated(() => {
     if (sig && sig.aborted) {
       return rejected(new DOMExceptionC('The NFC operation was aborted.', 'AbortError'));
     }
@@ -3845,7 +3845,7 @@
       return rejected(new DOMExceptionC('NFC permission denied.', 'NotAllowedError'));
     }
     return rejected(new DOMExceptionC('NFC operations are not supported.', 'NotSupportedError'));
-  };
+  });
   class NDEFReader extends EventTargetC {
     constructor() {
       super();
