@@ -368,6 +368,7 @@ impl JsClass for Window {
 
     fn define(def: &mut ClassDef<Self>) {
         def.upcast(|w| &w.target);
+        def.global_own_only();
         pyro_webapi::define_members::<Window>(def);
         def.method("setTimeout", 1, |s, w, a| set_timer(s, w, a, false));
         def.method("setInterval", 1, |s, w, a| set_timer(s, w, a, true));
@@ -416,7 +417,7 @@ impl JsClass for Window {
         def.global_value_accessor("IdleDeadline", idle::interface, idle::replace_interface);
         // HTML obsolete APIs: they do nothing.
         def.method("captureEvents", 0, |s, _w, _a| Ok(s.undefined()));
-        def.global_accessor(
+        def.accessor(
             "external",
             |s, w| pyro_webapi::window::external(s, &w.target.page),
             |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "external", v),
@@ -463,10 +464,11 @@ impl JsClass for Window {
                 pyro_webapi::note_window_access(&w.target.page, "location");
                 location_object(s, w)?.set("href", v)
             },
-        );
-        def.global_getter("history", |s, w| Ok(s.wrap::<History>(w.nav.clone(), Some(IdentityKey(KEY_HISTORY, 0)))?.value()));
+        )
+        .unforgeable_last_accessor();
+        def.getter("history", |s, w| Ok(s.wrap::<History>(w.nav.clone(), Some(IdentityKey(KEY_HISTORY, 0)))?.value()));
         // Navigation API, made on the realm's first use.
-        def.global_accessor(
+        def.accessor(
             "navigation",
             |s, w| crate::nav::navigation_module(s, &w.nav)?.get("navigation"),
             |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "navigation", v),
@@ -527,8 +529,9 @@ impl JsClass for Window {
                 host.relation(s, key, true)
             }
             _ => Ok(s.global().value()),
-        });
-        def.global_accessor(
+        })
+        .unforgeable_last_accessor();
+        def.accessor(
             "parent",
             |s, w| match (w.frames.upgrade(), w.frame) {
                 (Some(host), Some(key)) => {
@@ -670,9 +673,12 @@ impl JsClass for Window {
         def.global_getter("originAgentCluster", |s, w| {
             // This window's document's origin (`opaque:...` for an opaque one), whichever realm asks.
             let origin = w.target.page.origin_key();
-            let keyed = origin.starts_with("opaque")
+            let keyed = origin == "null"
+                || origin.starts_with("opaque")
                 || w.target.page.has_opaque_origin()
                 || w.target.page.is_cross_origin_isolated()
+                || w.target.page.origin_keyed()
+                || w.target.page.document_isolation() != 0
                 || w.frames.upgrade().is_some_and(|host| host.origin_keyed(&origin));
             Ok(s.boolean(keyed))
         });
@@ -707,6 +713,25 @@ fn is_secure_context(w: &WindowData) -> bool {
 
 fn trustworthy_url(url: &str) -> bool {
     pyro_net::Url::parse(url).is_ok_and(|u| pyro_net::is_potentially_trustworthy_url(&u))
+}
+
+pub(crate) fn top_level_origin_keying_secure(host: &crate::frames::FrameHost, key: crate::frames::FrameKey, url: &str) -> bool {
+    if !trustworthy_url(url) {
+        return false;
+    }
+    if key.child.is_none() {
+        return document_trustworthy(host, key, url)
+            || ((crate::matches_about_blank(url) || url == "about:srcdoc") && host.creator_secure.get() == Some(true));
+    }
+    let root = crate::frames::FrameKey::from(key.page);
+    let Some(nav) = host.nav(root) else { return false };
+    let root_url = nav.url();
+    if crate::matches_about_blank(&root_url) || root_url == "about:srcdoc" {
+        if let Some(secure) = host.creator_secure.get() {
+            return secure;
+        }
+    }
+    document_trustworthy(host, root, &root_url)
 }
 
 /// HTML "secure context" for the document of frame `key` at `url`: it and every ancestor frame's

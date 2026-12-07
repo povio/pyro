@@ -101,6 +101,8 @@ pub(crate) struct AccessorSpec {
     /// Listed by `for..in` (WebIDL attributes are); see
     /// [`ClassDef::unenumerable_last_accessor`].
     pub enumerable: bool,
+    /// Deletable/redefinable unless `[LegacyUnforgeable]`.
+    pub configurable: bool,
     /// Reads as a data property (patch 0034's custom value): a lazily made interface object on
     /// the global ([`ClassDef::global_value_accessor`]).
     pub value: bool,
@@ -321,6 +323,7 @@ pub struct ClassDef<C: JsClass> {
     pub(crate) immutable_prototype: bool,
     pub(crate) indexed_iterable: bool,
     pub(crate) indexed_iterator: bool,
+    pub(crate) global_own_only: bool,
     pub(crate) upcast: Option<UpcastFn>,
     pub(crate) global_receiver: Option<GlobalReceiverFn>,
     _c: PhantomData<C>,
@@ -396,6 +399,7 @@ impl<C: JsClass> ClassDef<C> {
             immutable_prototype: false,
             indexed_iterable: false,
             indexed_iterator: false,
+            global_own_only: false,
             upcast: None,
             global_receiver: None,
             _c: PhantomData,
@@ -472,6 +476,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: None,
             set_h: None,
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -504,6 +509,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: Some(crate::accessors::fast_getter::<C>),
             set_h: None,
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -550,6 +556,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: None,
             set_h: None,
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -579,6 +586,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: Some(crate::accessors::fast_getter_this::<C>),
             set_h: None,
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -599,6 +607,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: None,
             set_h: Some(setter_invoke_h::<C>),
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -620,6 +629,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: None,
             set_h: None,
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -646,6 +656,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: None,
             set_h: Some(setter_invoke_h::<C>),
             enumerable: false,
+            configurable: true,
             value: true,
         });
         self
@@ -674,6 +685,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: Some(crate::accessors::fast_getter::<C>),
             set_h: Some(setter_invoke_h::<C>),
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -687,6 +699,20 @@ impl<C: JsClass> ClassDef<C> {
         if let Some(a) = self.accessors.last_mut() {
             a.enumerable = false;
         }
+        self
+    }
+
+    /// Marks the attribute added last as non-configurable (`[LegacyUnforgeable]`).
+    pub fn unforgeable_last_accessor(&mut self) -> &mut Self {
+        if let Some(a) = self.accessors.last_mut() {
+            a.configurable = false;
+        }
+        self
+    }
+
+    /// Omits this `[Global]` class's own members from its interface prototype object (`Window.prototype`).
+    pub fn global_own_only(&mut self) -> &mut Self {
+        self.global_own_only = true;
         self
     }
 
@@ -710,6 +736,7 @@ impl<C: JsClass> ClassDef<C> {
             fast: None,
             set_h: None,
             enumerable: true,
+            configurable: true,
             value: false,
         });
         self
@@ -1068,6 +1095,7 @@ pub(crate) struct ClassDefErased {
     pub exposed: bool,
     pub indexed_iterable: bool,
     pub indexed_iterator: bool,
+    pub global_own_only: bool,
 }
 
 /// What a class is in every engine of the process: its definition and its
@@ -1407,6 +1435,7 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
             exposed: def.exposed,
             indexed_iterable: def.indexed_iterable,
             indexed_iterator: def.indexed_iterator,
+            global_own_only: def.global_own_only,
         },
     }));
     shared.insert(TypeId::of::<C>(), class);

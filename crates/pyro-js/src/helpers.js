@@ -119,10 +119,10 @@
   // Interfaces are populated when a page first uses them, after its scripts
   // may have put `get`, `set` or `value` on Object.prototype: the member
   // installation's descriptors have no prototype.
-  function defineAccessor(proto, name, get, set, enumerable) {
+  function defineAccessor(proto, name, get, set, enumerable, configurable) {
     try { defineProperty(get, 'name', { __proto__: null, value: 'get ' + name }); } catch (_) {}
     if (set) { try { defineProperty(set, 'name', { __proto__: null, value: 'set ' + name }); } catch (_) {} }
-    defineProperty(proto, name, { __proto__: null, get, set, enumerable: enumerable !== false, configurable: true });
+    defineProperty(proto, name, { __proto__: null, get, set, enumerable: enumerable !== false, configurable: configurable !== false });
   }
 
   // DOMException (https://webidl.spec.whatwg.org/#idl-DOMException): a
@@ -630,11 +630,14 @@
     // brand goes on the constructor functions (`targets`), not through the
     // interface objects, whose traps would populate the prototypes.
     installGlobal(global, protos, ctors, targets, name, ownLast) {
-      for (let i = 0; i < protos.length - (ownLast ? 1 : 0); i++) {
-        const proto = protos[i];
-        for (const key of apply(arrayConcat, getOwnPropertyNames(proto), [getOwnPropertySymbols(proto)])) {
-          if (key === 'constructor' || key === toStringTag) continue;
-          defineProperty(global, key, getOwnPropertyDescriptor(proto, key));
+      const inheritsProto = getPrototypeOf(global) === protos[protos.length - 1];
+      if (!inheritsProto) {
+        for (let i = 0; i < protos.length - (ownLast ? 1 : 0); i++) {
+          const proto = protos[i];
+          for (const key of apply(arrayConcat, getOwnPropertyNames(proto), [getOwnPropertySymbols(proto)])) {
+            if (key === 'constructor' || key === toStringTag) continue;
+            defineProperty(global, key, getOwnPropertyDescriptor(proto, key));
+          }
         }
       }
       // Only the global's own interfaces accept it. Interface objects inherit from their parent
@@ -653,7 +656,7 @@
       // 0041) finds `constructor` and the tag there, and `instanceof` works through its prototype
       // chain without installing `Symbol.hasInstance` on platform interfaces (WebIDL forbids it).
       // Otherwise it is no instance of it, so install the brand and copy `constructor` / tag.
-      if (getPrototypeOf(global) !== protos[protos.length - 1]) {
+      if (!inheritsProto) {
         for (let i = 0; i < targets.length; i++) {
           const C = targets[i];
           defineProperty(C, Symbol.hasInstance, {
@@ -766,12 +769,15 @@
       const ALWAYS = { __proto__: null, closed: 1, close: 1, focus: 1, blur: 1, postMessage: 1 };
       const SELF = { __proto__: null, window: 1, self: 1, frames: 1, globalThis: 1, top: 1, parent: 1 };
       const CROSS_GETTERS = { __proto__: null, window: 1, self: 1, frames: 1, top: 1, parent: 1, location: 1, opener: 1, closed: 1, length: 1 };
-      const CROSS_METHODS = { __proto__: null, close: 1, focus: 1, blur: 1, postMessage: 1 };
+      const CROSS_METHODS = { __proto__: null, close: 0, focus: 0, blur: 0, postMessage: 1 };
       const CROSS_NAMES = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage', 'then'];
       const undefinedNames = (k) => k === 'then' || k === toStringTag || k === symbolHasInstance || k === symbolIsConcatSpreadable;
       const isIndex = (k) => typeof k === 'string' && k !== '' && StringC(k >>> 0) === k && (k >>> 0) !== 4294967295;
       const isCross = (w) => typeof w === 'string';
-      const named = (fn, name) => { try { defineProperty(fn, 'name', { __proto__: null, value: name }); } catch (_) {} };
+      const named = (fn, name, length) => {
+        try { defineProperty(fn, 'name', { __proto__: null, value: name }); } catch (_) {}
+        if (length !== undefined) { try { defineProperty(fn, 'length', { __proto__: null, value: length }); } catch (_) {} }
+      };
       const data = (value, enumerable) => ({ __proto__: null, value, writable: false, enumerable, configurable: true });
       // Appends without [[Set]] (no setter of Array.prototype runs).
       const append = (list, value) => { reflectDefine(list, list.length, data(value, true)); };
@@ -826,20 +832,21 @@
       };
       const window = () => { const w = target(); return w === null || isCross(w) ? null : w; };
       const standInSelf = () => standIn;
-      const fromStandIn = (k) => SELF[k] ? proxy : wrap(reflectGet(standIn, k, standIn), standInSelf);
+      const fromStandIn = (k) => (k === 'window' || k === 'self' || k === 'frames' || k === 'globalThis') ? proxy : wrap(reflectGet(standIn, k, standIn), standInSelf);
       // A cross-origin method: a function of this realm calling the stand-in's.
       const crossMethod = (origin, k) => crossKept(origin, k, () => {
         const method = reflectGet(standIn, k, standIn);
         const f = (...args) => apply(method, standIn, args);
-        named(f, k);
+        named(f, k, CROSS_METHODS[k]);
         return f;
       });
       // The cross-origin Location: `href` to set, `replace()`, nothing else.
       const crossLocation = (origin) => crossKept(origin, 'location', () => {
         const location = () => reflectGet(standIn, 'location', standIn);
         const replace = (url) => { const l = location(); apply(reflectGet(l, 'replace', l), l, [url]); };
-        named(replace, 'replace');
+        named(replace, 'replace', 1);
         const setHref = (v) => { const l = location(); reflectSet(l, 'href', v, l); };
+        named(setHref, 'set href', 1);
         const keys = () => ['href', 'replace', 'then', toStringTag, symbolHasInstance, symbolIsConcatSpreadable];
         const describe = (k) => {
           if (k === 'replace') return data(replace, false);
@@ -872,15 +879,15 @@
           note('indexed');
           return data(w, false);
         }
-        if (CROSS_METHODS[k]) return data(crossMethod(origin, k), false);
+        if (CROSS_METHODS[k] !== undefined) return data(crossMethod(origin, k), false);
         if (CROSS_GETTERS[k]) {
           return crossKept(origin, 'get ' + k, () => accessors((() => {
-            const get = () => (k === 'location' ? crossLocation(origin) : CROSS_METHODS[k] ? crossMethod(origin, k) : fromStandIn(k));
-            named(get, 'get ' + k);
+            const get = () => (k === 'location' ? crossLocation(origin) : CROSS_METHODS[k] !== undefined ? crossMethod(origin, k) : fromStandIn(k));
+            named(get, 'get ' + k, 0);
             let set;
             if (k === 'location') {
               set = (v) => { const l = reflectGet(standIn, 'location', standIn); reflectSet(l, 'href', v, l); };
-              named(set, 'set location');
+              named(set, 'set location', 1);
             }
             return { __proto__: null, get, set };
           })())).describe();

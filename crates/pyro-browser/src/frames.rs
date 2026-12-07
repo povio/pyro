@@ -651,6 +651,9 @@ impl FrameHost {
         if let Some(creator) = self.page_dom(opener) {
             let inherited = pyro_webapi::csp::InheritedCsp::of(&creator);
             inherited.apply(&dom);
+            if !opaque && from.origin != "null" {
+                dom.share_document_domain(&creator);
+            }
             dom.set_document_isolation(creator.document_isolation());
             dom.inherit_initial_referrer(&creator);
             *host.creator_csp.borrow_mut() = Some(inherited);
@@ -2334,13 +2337,15 @@ impl FrameHost {
                 }
             }
         }
+        let can_relax = self.frame(source).zip(self.frame(target)).is_some_and(|(a, b)| frames_can_relax_domain(&a, &b));
         let data = CrossWindowData {
             host: Rc::downgrade(self),
             source: Some(source),
             from: None,
             target,
             foreign: false,
-            dynamic: target.child.is_none() || domain_modified,
+            dynamic: target.child.is_none() || domain_modified || can_relax,
+            require_domain_modified: target.child.is_some() && !domain_modified,
             holder: None,
         };
         cross_window(s, data, pyro_js::IdentityKey(0x4652414d45505258, target.child.unwrap_or(0)))
@@ -2538,6 +2543,25 @@ pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
     }
 }
 
+/// Whether two cross-origin frames could become same origin-domain via `document.domain`:
+/// neither is opaque or origin-keyed, and they share a scheme and registrable domain.
+fn frames_can_relax_domain(a: &Frame, b: &Frame) -> bool {
+    if isolation_of(a) != isolation_of(b)
+        || a.origin == "null"
+        || b.origin == "null"
+        || a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+        || b.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
+    {
+        return false;
+    }
+    let site = |origin: &str| {
+        pyro_net::Url::parse(origin)
+            .ok()
+            .and_then(|url| pyro_net::cookies::partition_key(&url))
+    };
+    site(&a.origin).is_some_and(|sa| Some(sa) == site(&b.origin))
+}
+
 impl FrameHost {
     /// Frame `target` of this page as window `accessor` of another page (a
     /// popup's opener) sees it: its global when the two are same origin,
@@ -2579,6 +2603,7 @@ impl FrameHost {
             target,
             foreign: true,
             dynamic: false,
+            require_domain_modified: false,
             holder: None,
         };
         cross_window(s, data, key)
@@ -2644,7 +2669,7 @@ fn opener_proxy<'s>(
         None => pyro_js::IdentityKey(0x4f50454e45525758, u64::from(opener.page.0)),
         Some(child) => pyro_js::IdentityKey(0x4f50454e45524658, child),
     };
-    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, dynamic: false, holder: None };
+    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, dynamic: false, require_domain_modified: false, holder: None };
     cross_window(s, data, key)
 }
 
@@ -2665,12 +2690,16 @@ fn cross_window<'s>(
     let dynamic_source = data.source.filter(|_| data.dynamic);
     let dynamic_host = data.host.clone();
     let dynamic_target = data.target;
+    let require_domain = data.require_domain_modified;
     let stand_in = s.wrap::<CrossWindow>(data, Some(key))?;
     let proxy = if let Some(source) = dynamic_source {
         let th = dynamic_host.clone();
         let target_fn = s.function("", move |s, _, _| {
             let Some(host) = th.upgrade() else { return Ok(s.string("null")) };
-            if host.same_origin_domain(source, dynamic_target) {
+            let relaxed_ready = !require_domain
+                || (host.page_dom(source).and_then(|p| p.document_domain()).is_some()
+                    && host.page_dom(dynamic_target).and_then(|p| p.document_domain()).is_some());
+            if relaxed_ready && host.same_origin_domain(source, dynamic_target) {
                 let world = host.world_of(source, s.realm().id()).ok().flatten();
                 if let Ok(realm) = host.realm(dynamic_target, world.as_deref()) {
                     if let Ok(ts) = realm.scope() {
@@ -2811,7 +2840,7 @@ pub(crate) fn isolation_of(f: &Frame) -> u8 {
 pub(crate) fn agent_cluster_key(host: &FrameHost, f: &Frame, isolation: u8) -> String {
     if isolation != 0 {
         format!("{}#isolation{isolation}", frame_origin_key(f))
-    } else if f.origin == "null" || host.origin_keyed(&f.origin) {
+    } else if f.origin == "null" || host.origin_keyed(&f.origin) || f.page_dom.as_ref().is_some_and(|p| p.origin_keyed()) {
         frame_origin_key(f)
     } else {
         pyro_net::Url::parse(&f.origin)
@@ -2841,6 +2870,9 @@ pub(crate) struct CrossWindowData {
     foreign: bool,
     /// Whether this WindowProxy dynamically switches between same-origin-domain and cross-origin.
     dynamic: bool,
+    /// When set on a child frame proxy, dynamic switching only unlocks after `document.domain`
+    /// is modified on both windows (preserving cross-origin shielding on same-origin navigation).
+    require_domain_modified: bool,
     /// For the stand-in a shielded WindowProxy reaches (`FrameHost::shield_proxy`): the `proxy_key` of the
     /// origin whose scripts hold that proxy. It has no accessor of its own: whichever script of that
     /// origin reads through the proxy is the accessor (`holder_get`).
@@ -2891,6 +2923,7 @@ fn shield_data(host: &Rc<FrameHost>, child: u64, holder: &str) -> CrossWindowDat
         target: FrameKey { page: host.page, child: Some(child) },
         foreign: false,
         dynamic: false,
+        require_domain_modified: false,
         holder: Some(holder.to_owned()),
     }
 }
@@ -3193,6 +3226,7 @@ fn holder_read<'s>(
             target: w.target,
             foreign: false,
             dynamic: false,
+            require_domain_modified: false,
             holder: None,
         };
         let window = cross_window(reader, data, pyro_js::IdentityKey(0x4652414d45505258, w.target.child.unwrap_or(0)))?;

@@ -2485,6 +2485,12 @@ impl Browser {
                 }
                 if let Some(dom) = &p.main_frame.page_dom {
                     dom.set_document_isolation(opener_isolation);
+                    let opener_key = p.frames.opener_frame.get().unwrap_or_else(|| crate::frames::FrameKey::from(opener));
+                    if !p.main_frame.sandbox.opaque && origin.0 != "null" {
+                        if let Some(creator) = p.frames.opener.borrow().as_ref().and_then(|w| w.upgrade()).and_then(|h| h.page_dom(opener_key)) {
+                            dom.share_document_domain(&creator);
+                        }
+                    }
                     dom.set_origin_keyed(p.frames.origin_keyed(&p.main_frame.origin));
                     dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::agent_cluster_key(&p.frames, &p.main_frame, opener_isolation));
                     dom.set_base_url(&origin.2);
