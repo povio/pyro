@@ -133,6 +133,8 @@ pub struct PageDom {
     /// Digital Credentials' one request in flight per top-level traversable: the requesting document and the request's
     /// id. Meaningful on a top-level page only (`credentials.rs` `dcAcquire`).
     pub(crate) digital_request: RefCell<Option<(std::rc::Weak<PageDom>, u64)>>,
+    /// Cancel hook for an active Digital Credentials request on this document (`credentials.rs`).
+    pub(crate) digital_watch: RefCell<Option<(u64, pyro_js::WeakRealm, pyro_js::Persistent)>>,
     /// The document's origin is opaque although its URL's is not (a sandboxed
     /// frame without `allow-same-origin`). Set by the embedder before the
     /// context services.
@@ -1391,6 +1393,7 @@ impl PageDom {
             storage_access_sandboxed: Cell::new(false),
             presentation_sandboxed: Cell::new(false),
             digital_request: RefCell::new(None),
+            digital_watch: RefCell::new(None),
             opaque_origin: Cell::new(false),
             csp_precursor_origin: RefCell::new(None),
             connection_allowlist: RefCell::new(None),
@@ -2113,6 +2116,7 @@ impl PageDom {
         self.names.clear();
         self.connected_iframes.borrow_mut().clear();
         crate::fetch::dispose(self);
+        crate::credentials::dispose(self);
         crate::websocket::dispose(self);
         crate::webtransport::dispose(self);
         self.cookie_observers.borrow_mut().clear();

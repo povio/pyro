@@ -429,6 +429,13 @@ pub(crate) fn frame_rendered_changed(page: &Rc<PageDom>, rendered: bool) {
     }
 }
 
+/// Returns whether `value` is an `AudioContext` instance created by this module.
+pub(crate) fn is_audio_context<'s>(s: &Scope<'s>, page: &Rc<PageDom>, value: Value<'s>) -> JsResult<bool> {
+    let Some(module) = MODULE.existing(s, page)? else { return Ok(false) };
+    let Some(ctor) = module.get("AudioContext")?.as_object() else { return Ok(false) };
+    value.instance_of(ctor)
+}
+
 /// This module's part of [`crate::thread_state::reset_thread`]: what of its
 /// per-thread state still holds something, if any does.
 pub(crate) fn thread_leftover() -> Option<&'static str> {
