@@ -4478,6 +4478,8 @@ impl<'a> Writer<'a> {
         // element's own position), so the whole transform is resolved with the box where it is
         // and its real transform origin, not about a zero origin as a plain transform list is.
         let motion = !matches!(style.get_box().offset_path, style::values::generics::motion::GenericOffsetPath::None);
+        let include_attr_transform = !author.contains(&LonghandId::Transform)
+            && (!css_transform || box_styles.transform.0.is_empty());
         let resolved = match resolved {
             ResolvedTransform::Flat(_) if motion => {
                 let url_path = match &style.get_box().offset_path {
@@ -4506,7 +4508,7 @@ impl<'a> Writer<'a> {
                     ResolvedTransform::Flat(transform) => {
                         // (Already about the origin: the attribute's transform goes first.)
                         let origin = Affine::translate((ox, oy));
-                        let attr = attr_transform.filter(|_| !author.contains(&LonghandId::Transform) && box_styles.transform.0.is_empty());
+                        let attr = attr_transform.filter(|_| include_attr_transform);
                         let transform = transform.unwrap_or(Affine::IDENTITY) * attr.map_or(Affine::IDENTITY, |attr| origin * attr * origin.inverse());
                         return self.push_matrix_rewrite(attribute_name, transform, rewrites);
                     }
@@ -4518,7 +4520,7 @@ impl<'a> Writer<'a> {
         let matrix = match resolved {
             ResolvedTransform::Flat(transform) => {
                 let mut transform = transform.unwrap_or(Affine::IDENTITY);
-                if !author.contains(&LonghandId::Transform) && box_styles.transform.0.is_empty() {
+                if include_attr_transform {
                     if let Some(attr) = attr_transform {
                         transform *= attr;
                     }
@@ -4532,7 +4534,7 @@ impl<'a> Writer<'a> {
             ResolvedTransform::Spatial(m) => {
                 // The attribute's transform first, as above, when CSS sets no `transform`.
                 let attr = match attr_transform {
-                    Some(attr) if !author.contains(&LonghandId::Transform) && box_styles.transform.0.is_empty() => {
+                    Some(attr) if include_attr_transform => {
                         let [a, b, c, d, e, f] = attr.as_coeffs();
                         euclid::default::Transform3D::new_2d(a, b, c, d, e, f)
                     }
