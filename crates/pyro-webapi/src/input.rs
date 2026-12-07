@@ -2365,7 +2365,11 @@ fn editing_key_action(page: &Rc<PageDom>, host: NodeId, k: &KeyInput) {
         "Delete" => editing::delete(page, host, false),
         "Enter" => editing::enter(page, host),
         "Tab" => focus_next(page, host, k.modifiers.shift),
-        "a" | "A" if k.modifiers.ctrl || k.modifiers.meta => editing::select_all(page, host),
+        "a" | "A" if k.modifiers.ctrl || k.modifiers.meta => {
+            if crate::edit_commands::selectstart_if_collapsed(page, host) {
+                editing::select_all(page, host);
+            }
+        }
         "ArrowLeft" | "ArrowRight" | "Home" | "End" => editing::move_caret(page, host, &k.key, k.modifiers.shift),
         _ => {}
     }
@@ -5521,7 +5525,9 @@ fn dispatch_mouse_inner(
             if place_caret || caret_only {
                 let extended = m.modifiers.shift && closest_link(page, target).is_none() && crate::editing::extend_on_press(page, target);
                 if !extended {
-                    crate::editing::caret_on_press(page, target);
+                    if let Some(p) = crate::editing::caret_at_point(page, target, m.x, m.y) {
+                        crate::editing::set_selection(page, p, p);
+                    }
                     // A press inside a text entry control places its caret at the clicked offset
                     // regardless of `user-select` (used `user-select` is always `contain` on controls).
                     let control_offset = {

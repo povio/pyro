@@ -977,6 +977,11 @@ pub(crate) fn expand_range(page: &PageDom, start: Point, end: Point, unit: &str)
 }
 
 /// Selects the document's content (Ctrl/Cmd+A outside editable content).
+pub(crate) fn selectstart_if_collapsed(page: &Rc<PageDom>, target: NodeId) -> bool {
+    editing::selection(page).is_some_and(|(a, f)| a != f)
+        || crate::input::fire_simple(page, target, "selectstart", true, true)
+}
+
 fn select_document(page: &Rc<PageDom>) {
     let Some(body) = scope_of(page, page.document()) else { return };
     let n = page.dom.borrow().child_count(body).unwrap_or(0);
@@ -1129,9 +1134,17 @@ fn run_op(page: &Rc<PageDom>, el: NodeId, op: Op) {
         (Op::Delete(f, g), Target::Host(h)) => host_delete(page, h, f, g),
         (Op::Delete(f, g), Target::Control(c)) => control_delete(page, c, f, g, None, EditSource::User),
         (Op::Delete(..), Target::Document) => {}
-        (Op::SelectAll, Target::Host(h)) => editing::select_all(page, h),
+        (Op::SelectAll, Target::Host(h)) => {
+            if selectstart_if_collapsed(page, h) {
+                editing::select_all(page, h);
+            }
+        }
         (Op::SelectAll, Target::Control(c)) => control_select_all(page, c),
-        (Op::SelectAll, Target::Document) => select_document(page),
+        (Op::SelectAll, Target::Document) => {
+            if scope_of(page, page.document()).is_none_or(|at| selectstart_if_collapsed(page, at)) {
+                select_document(page);
+            }
+        }
         (Op::LineBreak, Target::Host(h)) => editing::insert_line_break(page, h),
         (Op::LineBreak, _) => {}
         (Op::Copy, _) => {
@@ -2170,7 +2183,7 @@ fn starts_in_semantic_italic(page: &PageDom, start: Point, end: Point) -> bool {
     let first = editing::deep_forward(&dom, start);
     if !editing::is_text(&dom, first.0) || first.1 == editing::len(&dom, first.0) { return false; }
     let Some(parent) = dom.parent_element(first.0).ok().flatten() else { return false };
-    dom.element(parent).is_ok_and(|el| el.is_html() && matches!(&**el.local_name(), "address" | "cite" | "dfn" | "em" | "i" | "var"))
+    semantic_italic_tag(&dom, parent)
         && !dom.contains(parent, editing::deep_backward(&dom, end).0).unwrap_or(false)
         && FontToggle::Italic.active(&page.layout().computed_style_value(&dom, parent, "font-style"))
 }
@@ -2210,6 +2223,7 @@ fn mixed_italic_unit(page: &PageDom, dom: &mut Dom, host: NodeId, text: NodeId, 
         }
         return indentation::rename(dom, parent, "span", &mut points);
     }
+    if semantic_italic_tag(dom, parent) && !follows_wrapper { return None; }
     Some(parent)
 }
 
@@ -2309,6 +2323,15 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                 let link = ancestor_named(&dom, *texts.first()?, host, &["a"])?;
                 dom.contains(link, *texts.last()?).ok()?.then_some(link)
             });
+            let plain_trailing_carrier = |dom: &Dom, t: NodeId, next: Option<NodeId>| {
+                dom.parent_element(t).ok().flatten().filter(|&el| {
+                    el != host
+                        && editing::local(dom, el) == tag
+                        && dom.attributes(el).is_ok_and(|a| a.is_empty())
+                        && dom.next_sibling(t).ok().flatten().is_none()
+                        && dom.next_sibling(el).ok().flatten() == next
+                })
+            };
             for (index, &t) in texts.iter().enumerate() {
                 if let Some(value) = href.filter(|_| !collapsed) {
                     if let Some(link) = relink_text(&mut dom, host, t, value, single_link) {
@@ -2322,9 +2345,15 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                         continue;
                     }
                 }
+                let next_selected = texts.get(index + 1).copied();
                 let mixed_italic = tag == "i" && texts.len() > 1;
                 let unit = if mixed_italic {
-                    let Some(unit) = mixed_italic_unit(page, &mut dom, host, t, last_wrapper, texts.get(index + 1).copied()) else { continue };
+                    let Some(unit) = mixed_italic_unit(page, &mut dom, host, t, last_wrapper, next_selected) else {
+                        if !use_css && last_wrapper.is_none() {
+                            last_wrapper = plain_trailing_carrier(&dom, t, next_selected);
+                        }
+                        continue;
+                    };
                     unit
                 } else { t };
                 if matches!(tag, "sub" | "sup") {
@@ -2337,6 +2366,9 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                 let carried = prepared.unwrap_or_else(|| carriers.iter().any(|c| ancestor_named(&dom, t, host, &[c]).is_some()));
                 if carried && (!mixed_italic || dom.parent_element(t).ok().flatten().is_some_and(|el|
                     FontToggle::Italic.active(&page.layout().computed_style_value(&dom, el, "font-style")))) {
+                    if !use_css && last_wrapper.is_none() {
+                        last_wrapper = plain_trailing_carrier(&dom, t, next_selected);
+                    }
                     continue;
                 }
                 let Ok(Some(parent)) = dom.parent(unit) else {
@@ -2955,6 +2987,20 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     }
                     if ancestor_format(&dom, t, owner, names, true) == Some(a) {
                         break;
+                    }
+                    if input_type != "formatRemove" {
+                        let toggle = match input_type {
+                            "formatBold" => Some(FontToggle::Bold),
+                            "formatItalic" => Some(FontToggle::Italic),
+                            _ => None,
+                        };
+                        if let Some(font) = toggle {
+                            if dom.parent_element(t).ok().flatten().is_some_and(|p|
+                                !font.active(&page.layout().computed_style_value(&dom, p, font.property())))
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
                 if inner_bold {
