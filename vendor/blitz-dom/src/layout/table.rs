@@ -2320,6 +2320,10 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     } else {
         cursor.origin_columns
     };
+    if doc.nodes[table_root_node_id].is_anonymous() && cursor.num_columns == 0 {
+        column_sizes.clear();
+        columns.clear();
+    }
     while column_sizes.len() > used_columns as usize
         && cursor.num_columns > 0
         // (A collapsed-borders table keeps the old rule: the grid is no wider than its cells, which
@@ -2518,7 +2522,13 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
                 && rows.iter().all(|r| r.height.is_none())
                 && row_groups.iter().all(|g| g.length_height.is_none());
             let spacing_x = if style.grid_template_columns.is_empty() { 0.0 } else { border_spacing.width.px() };
-            let spacing_y = if rows.is_empty() || empty_auto_grid { 0.0 } else { border_spacing.height.px() };
+            let spacing_y = if rows.is_empty()
+                || (empty_auto_grid && rows.iter().all(|row| !row.is_constrained))
+            {
+                0.0
+            } else {
+                border_spacing.height.px()
+            };
             let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
             style.padding = taffy::Rect {
                 left: style_helpers::length(padding.left + spacing_x),
@@ -2669,6 +2679,39 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         };
         if floor > current {
             style.min_size.width = style_helpers::length(floor);
+        }
+    }
+    if rows.is_empty() && !wm.is_vertical() && style.min_size.height.into_raw().tag() != taffy::CompactLength::PERCENT_TAG {
+        let mut empty_group_height = 0.0f32;
+        for &child_id in &children {
+            let Some(display) = doc.nodes[child_id].display_style() else { continue };
+            if matches!(
+                display.inside(),
+                DisplayInside::TableRowGroup | DisplayInside::TableHeaderGroup | DisplayInside::TableFooterGroup
+            ) {
+                if let Some(size) = physical_size(&doc.nodes[child_id]) {
+                    if size.height.tag() == taffy::CompactLength::LENGTH_TAG {
+                        empty_group_height = empty_group_height.max(size.height.value());
+                    }
+                }
+            }
+        }
+        if empty_group_height > 0.0 {
+            let floor = match style.box_sizing {
+                taffy::BoxSizing::ContentBox => empty_group_height,
+                taffy::BoxSizing::BorderBox => {
+                    let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
+                    let border = style.border.resolve_or_zero(None, resolve_calc_value);
+                    empty_group_height + padding.top + padding.bottom + border.top + border.bottom
+                }
+            };
+            let current = match style.min_size.height.into_raw() {
+                raw if raw.tag() == taffy::CompactLength::LENGTH_TAG => raw.value(),
+                _ => 0.0,
+            };
+            if floor > current {
+                style.min_size.height = style_helpers::length(floor);
+            }
         }
     }
     let placement = place_cells(&cells);
@@ -4622,6 +4665,100 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
 
     fn grid_rows_are_table_rows(&self, _node_id: taffy::NodeId) -> bool {
         true
+    }
+
+    fn distribute_table_row_group_heights(
+        &self,
+        node_id: taffy::NodeId,
+        grid_rows: &mut [f32],
+        inner_height: Option<f32>,
+    ) {
+        let table_id = crate::dom_node_id(node_id);
+        if table_wm(self.doc, table_id).is_vertical() {
+            return;
+        }
+        let nrows = self.ctx.rows.len();
+        if nrows == 0 || grid_rows.len() < 2 * nrows + 1 {
+            return;
+        }
+        let mut percent_budget = inner_height.unwrap_or(0.0);
+        let mut idx = 0;
+        while idx < nrows {
+            let Some(group_id) = self.ctx.rows[idx].group else {
+                idx += 1;
+                continue;
+            };
+            let start = idx;
+            while idx < nrows && self.ctx.rows[idx].group == Some(group_id) {
+                idx += 1;
+            }
+            let end = idx;
+            let Some(group_size) = physical_size(&self.doc.nodes[group_id]) else { continue };
+            let target = if group_size.height.tag() == taffy::CompactLength::LENGTH_TAG {
+                let h = group_size.height.value();
+                (h > 0.0).then_some(h)
+            } else if group_size.height.tag() == taffy::CompactLength::PERCENT_TAG {
+                inner_height.map(|ih| {
+                    let h = (group_size.height.value() * ih).min(percent_budget).max(0.0);
+                    percent_budget = (percent_budget - h).max(0.0);
+                    h
+                })
+            } else {
+                None
+            };
+            let Some(target) = target.filter(|&h| h > 0.0) else { continue };
+
+            // Resolve percentage row heights against the row group's explicit height.
+            let mut rem_percent = target;
+            for i in start..end {
+                if self.ctx.rows[i].collapsed {
+                    continue;
+                }
+                if let Some(p) = self.ctx.rows[i].percent_height {
+                    let h = (p * target).min(rem_percent).max(0.0);
+                    rem_percent = (rem_percent - h).max(0.0);
+                    if h > grid_rows[2 * i + 1] {
+                        grid_rows[2 * i + 1] = h;
+                    }
+                }
+            }
+
+            let row_sum: f32 = (start..end).map(|i| grid_rows[2 * i + 1]).sum();
+            let gutter_sum: f32 = (start..end.saturating_sub(1)).map(|i| grid_rows[2 * i + 2]).sum();
+            let excess = target - (row_sum + gutter_sum);
+            if excess <= 0.01 {
+                continue;
+            }
+            let mut elig: Vec<usize> = (start..end)
+                .filter(|&i| {
+                    !self.ctx.rows[i].collapsed
+                        && !self.ctx.rows[i].is_constrained
+                        && self.ctx.rows[i].percent_height.is_none()
+                })
+                .collect();
+            if elig.is_empty() {
+                elig = (start..end)
+                    .filter(|&i| !self.ctx.rows[i].collapsed && !self.ctx.rows[i].is_constrained)
+                    .collect();
+            }
+            if elig.is_empty() {
+                elig = (start..end).filter(|&i| !self.ctx.rows[i].collapsed).collect();
+            }
+            if elig.is_empty() {
+                continue;
+            }
+            let elig_sum: f32 = elig.iter().map(|&i| grid_rows[2 * i + 1]).sum();
+            if elig_sum > 0.0 {
+                for &i in &elig {
+                    grid_rows[2 * i + 1] += excess * (grid_rows[2 * i + 1] / elig_sum);
+                }
+            } else {
+                let share = excess / elig.len() as f32;
+                for &i in &elig {
+                    grid_rows[2 * i + 1] += share;
+                }
+            }
+        }
     }
 
     fn take_table_grid_state(&mut self, _node_id: taffy::NodeId) -> Option<taffy::TableGridReuse> {

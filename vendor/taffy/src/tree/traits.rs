@@ -559,6 +559,10 @@ pub trait LayoutGridContainer: LayoutPartialTree {
         false
     }
 
+    /// pyro: after a table's rows have been sized from their cells, distribute each row group's
+    /// specified height (and resolve percentage row heights against it) across its row track base sizes.
+    fn distribute_table_row_group_heights(&self, _node_id: NodeId, _row_sizes: &mut [f32], _inner_height: Option<f32>) {}
+
     /// pyro: a table's grid as its last full layout left it (see `TableGridState`), and the
     /// items that changed since, for `compute_grid_layout` to lay out again only the rows those are in.
     /// Asked once per layout (`RunMode::PerformLayout`) of a grid whose rows are a table's. `None`

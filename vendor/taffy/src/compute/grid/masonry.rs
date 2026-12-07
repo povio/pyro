@@ -432,7 +432,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     &subgrid_parent,
                     maps,
                     &mut virtual_items,
-                    true,
+                    Size { width: true, height: true },
                 );
             } else {
                 let span = lane_item.span as usize;
@@ -462,7 +462,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                         &subgrid_parent,
                         maps,
                         &mut collected,
-                        true,
+                        Size { width: true, height: true },
                     );
                     // An auto-placed subgrid's virtual items contribute at every valid position in the
                     // grid-lanes container (css-grid-3 §3.4.1, csswg-drafts#10926).
@@ -1247,7 +1247,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     &subgrid_parent,
                     maps,
                     &mut vitems,
-                    true,
+                    Size { width: true, height: true },
                 );
                 for mut vitem in vitems {
                     match gaxis {

@@ -792,6 +792,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     );
     // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
     rows.iter_mut().for_each(GridTrack::collapse_sized);
+    if table_rows {
+        let mut sizes: Vec<f32> = rows.iter().map(|track| track.base_size).collect();
+        tree.distribute_table_row_group_heights(node, &mut sizes, inner_node_size.height);
+        for (track, size) in rows.iter_mut().zip(sizes) {
+            track.base_size = size;
+            track.growth_limit = track.growth_limit.max(size);
+        }
+    }
     if has_subgrid_items {
         subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Vertical, &rows, false, &subgrid_parent);
     }
@@ -1073,6 +1081,53 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     }
 
     if rerun_row_sizing {
+        // pyro: when columns resized and container height is indefinite (`auto`), re-measure the
+        // container's `auto` height with percentage rows acting as `auto` before resolving percentage
+        // rows against that updated height (CSS Grid 1 §11.1 / `grid-content-alignment-second-pass-002`).
+        if rerun_column_sizing
+            && !table_rows
+            && resolved_style_size.get(AbstractAxis::Block).is_none()
+            && has_percentage_row
+            && own_subgrid.as_ref().is_none_or(|c| c.rows.is_none())
+        {
+            track_sizing_algorithm(
+                tree,
+                AbstractAxis::Block,
+                inner_min_size.get(AbstractAxis::Block),
+                inner_max_size.get(AbstractAxis::Block),
+                align_content,
+                justify_content,
+                available_grid_space,
+                inner_node_size.with(AbstractAxis::Block, None),
+                &mut rows,
+                &mut columns,
+                &mut items,
+                |track: &GridTrack, _, _| Some(track.measured_size()),
+                baseline_params(true),
+                false,
+                None,
+                None,
+            );
+            let rows_height = rows.iter().map(|track| track.base_size).sum::<f32>() + content_box_inset.vertical_axis_sum();
+            let updated_auto_height = match aspect_ratio {
+                Some((ratio, adjustment, content_minimum)) => {
+                    let height = (container_border_box.width - adjustment.width).max(0.0) / ratio + adjustment.height;
+                    if content_minimum { height.max(rows_height) } else { height }
+                }
+                None => rows_height,
+            };
+            container_border_box.height =
+                updated_auto_height.maybe_clamp(min_size.height, max_size.height).max(padding_border_size.height);
+            container_content_box.height =
+                f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
+            inner_node_size.height = Some(container_content_box.height);
+            items.iter_mut().for_each(|item| {
+                item.grid_area_size_cache = None;
+                item.min_content_contribution_cache.height = None;
+                item.max_content_contribution_cache.height = None;
+                item.minimum_contribution_cache.height = None;
+            });
+        }
         // pyro: the cells' baselines at the columns' new widths (`table_baseline`).
         if table_baselines && rerun_column_sizing {
             table_baseline::resolve_table_cell_baselines(tree, node, &mut items, &rows, &columns, inner_node_size);
@@ -1099,6 +1154,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         );
         // pyro: collapsed table rows lose their size once sized (`GridTrack::collapse_sized`)
         rows.iter_mut().for_each(GridTrack::collapse_sized);
+        if table_rows {
+            let mut sizes: Vec<f32> = rows.iter().map(|track| track.base_size).collect();
+            tree.distribute_table_row_group_heights(node, &mut sizes, inner_node_size.height);
+            for (track, size) in rows.iter_mut().zip(sizes) {
+                track.base_size = size;
+                track.growth_limit = track.growth_limit.max(size);
+            }
+        }
         if has_subgrid_items {
             subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Vertical, &rows, false, &subgrid_parent);
         }

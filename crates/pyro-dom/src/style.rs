@@ -3072,6 +3072,17 @@ pub fn is_menu_list(e: &crate::node::ElementData) -> bool {
         && !e.attr("size").and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|s| s > 1)
 }
 
+pub(crate) fn is_closed_details_hidden_child(dom: &Dom, parent: NodeId, child: NodeId) -> bool {
+    let Ok(pe) = dom.element(parent) else { return false };
+    if !pe.is_html() || &*pe.name.local != "details" || pe.attr("open").is_some() {
+        return false;
+    }
+    let first_summary = dom.children(parent).ok().and_then(|mut children| {
+        children.find(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "summary"))
+    });
+    first_summary != Some(child)
+}
+
 /// flatTreeParentElement (webapi/Node.zig:1756-1775): shadow content takes
 /// its host. Slot assignment is not modeled (pyro-dom has no assigned-slot
 /// state), so a slotted node takes its DOM parent.

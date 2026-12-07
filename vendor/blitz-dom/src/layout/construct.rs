@@ -627,7 +627,7 @@ fn classify_flow_children(
 
             classification.all_out_of_flow = false;
             let effective_outside = if matches!(display.outside(), DisplayOutside::InternalTable | DisplayOutside::TableCaption)
-                && child.element_data().is_some_and(super::replaced::is_inline_box)
+                && child.element_data().is_some_and(super::replaced::is_replaced_for_display_fixup)
             {
                 DisplayOutside::Inline
             } else {
@@ -3036,7 +3036,7 @@ fn place_complex_child(
         let display_outside = if contains_block {
             DisplayOutside::Block
         } else if matches!(child_display.outside(), DisplayOutside::InternalTable | DisplayOutside::TableCaption)
-            && doc.nodes[child_id].element_data().is_some_and(super::replaced::is_inline_box)
+            && doc.nodes[child_id].element_data().is_some_and(super::replaced::is_replaced_for_display_fixup)
         {
             DisplayOutside::Inline
         } else {
@@ -3532,12 +3532,11 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                     }
                     // Inline box
                     (_, _) => {
+                        let is_table_part = display.outside() == DisplayOutside::InternalTable
+                            && !super::replaced::is_replaced_for_display_fixup(element_data);
                         // pyro: a table part in an inline box is in an anonymous inline table, a box
                         // of the inline content once, at its first part (`table_fixup`).
-                        let is_inline_replaced = nodes[node_id]
-                            .element_data()
-                            .is_some_and(super::replaced::is_inline_box);
-                        match (display.outside() == DisplayOutside::InternalTable && !is_inline_replaced)
+                        match is_table_part
                             .then(|| super::table_fixup::inline_table_of(nodes, node_id))
                             .flatten()
                         {
@@ -3546,7 +3545,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                             None => layout_children.push(node_id),
                         }
                         // pyro: a table part in an inline box (`table_fixup`).
-                        if display.outside() == DisplayOutside::InternalTable && !is_inline_replaced {
+                        if is_table_part {
                             if let Some(parent) = nodes[node_id].parent {
                                 nodes[parent].flags.insert(NodeFlags::ENCLOSES_TABLE_PARTS);
                             }

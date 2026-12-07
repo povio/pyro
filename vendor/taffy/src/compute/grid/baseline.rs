@@ -177,10 +177,10 @@ pub(super) fn resolve_baseline_shims(
             .and_then(|lines| usize::try_from(own_line).ok().and_then(|line| lines.get(line)))
             .and_then(|line| line[is_end as usize]);
         let extra = match axis {
-            AbstractAxis::Block if is_end => item.extra_margin.bottom,
-            AbstractAxis::Block => item.extra_margin.top,
-            AbstractAxis::Inline if is_end != direction.is_rtl() => item.extra_margin.right,
-            AbstractAxis::Inline => item.extra_margin.left,
+            AbstractAxis::Block if is_end => item.baseline_owner_extra.bottom,
+            AbstractAxis::Block => item.baseline_owner_extra.top,
+            AbstractAxis::Inline if is_end != direction.is_rtl() => item.baseline_owner_extra.right,
+            AbstractAxis::Inline => item.baseline_owner_extra.left,
         };
         measured.push((index, is_end, line, distance, parent, extra));
     }

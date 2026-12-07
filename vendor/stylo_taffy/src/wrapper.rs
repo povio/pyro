@@ -552,23 +552,23 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             return taffy::Rect::zero();
         }
         let border_styles = self.style.get_border();
+        let collapsed_table = self.style.get_box().display.inside() == stylo::DisplayInside::Table
+            && self.style.clone_border_collapse() == style::computed_values::border_collapse::T::Collapse;
+        let side = |width: &stylo::BorderSideWidth, border_style: stylo::BorderStyle| {
+            let b = convert::border(width, border_style);
+            if collapsed_table {
+                let raw = b.into_raw();
+                if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+                    return taffy::style_helpers::length(raw.value() * 0.5);
+                }
+            }
+            b
+        };
         self.rect(taffy::Rect {
-            left: convert::border(
-                &border_styles.border_left_width,
-                border_styles.border_left_style,
-            ),
-            right: convert::border(
-                &border_styles.border_right_width,
-                border_styles.border_right_style,
-            ),
-            top: convert::border(
-                &border_styles.border_top_width,
-                border_styles.border_top_style,
-            ),
-            bottom: convert::border(
-                &border_styles.border_bottom_width,
-                border_styles.border_bottom_style,
-            ),
+            left: side(&border_styles.border_left_width, border_styles.border_left_style),
+            right: side(&border_styles.border_right_width, border_styles.border_right_style),
+            top: side(&border_styles.border_top_width, border_styles.border_top_style),
+            bottom: side(&border_styles.border_bottom_width, border_styles.border_bottom_style),
         })
     }
 }
