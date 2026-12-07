@@ -158,6 +158,8 @@ pub(crate) struct ResourceQueue {
     /// embedder last took them: their current request, and so `currentSrc`, changes in the
     /// microtask the mutation queues (`Dom::take_current_src_updates`).
     pub(crate) current_src_updates: Vec<NodeId>,
+    /// Whether a synchronous post-callback hook needs to inspect preload/web-bundle resource events.
+    pub(crate) hook_pending: bool,
 }
 
 impl Dom {
@@ -204,6 +206,16 @@ impl Dom {
     /// Whether `take_resource_events` would return anything.
     pub fn has_resource_events(&self) -> bool {
         !self.resources.events.is_empty()
+    }
+
+    /// Whether pending preload or web-bundle resource events need a synchronous post-callback pass.
+    pub fn has_pending_resource_hook(&self) -> bool {
+        self.resources.hook_pending
+    }
+
+    /// Marks synchronous preload / web-bundle resource hooks as handled for the events seen so far.
+    pub fn clear_pending_resource_hook(&mut self) {
+        self.resources.hook_pending = false;
     }
 
     /// The `<img>` elements that had a relevant mutation (their `src`, `srcset`, `sizes`,
@@ -275,9 +287,29 @@ impl Dom {
         out
     }
 
+    /// Peeks pending `<link>` preload/prefetch/modulepreload resource events for `document` in
+    /// order, returning `(node, is_removed)` without draining the queue.
+    pub fn peek_preload_events(&self, document: NodeId) -> Vec<(NodeId, bool)> {
+        let mut out = Vec::new();
+        for ev in &self.resources.events {
+            if ev.kind != ResourceKind::Preload {
+                continue;
+            }
+            if self.check(ev.node).is_err() {
+                continue;
+            }
+            if self.owner_document(ev.node).ok().flatten() != Some(document) {
+                continue;
+            }
+            out.push((ev.node, ev.reason == ResourceReason::Removed));
+        }
+        out
+    }
+
     /// Drains pending resource events. Node ids stay valid until the next
     /// `collect_garbage`.
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {
+        self.resources.hook_pending = false;
         let events = std::mem::take(&mut self.resources.events);
         for ev in &events {
             self.release(ev.node);
@@ -726,6 +758,10 @@ impl Dom {
         if self.resources.events.last() != Some(&ev) {
             self.add_ref(ev.node).expect("live resource node");
             self.resources.events.push(ev);
+        }
+        if kind == ResourceKind::Preload || (kind == ResourceKind::Script && self.is_web_bundle_script(idx)) {
+            self.resources.hook_pending = true;
+            self.touch_hook();
         }
     }
 

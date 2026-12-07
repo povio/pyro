@@ -421,7 +421,7 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
 /// the network running afterwards, so keepalive requests made by the
 /// listeners (`sendBeacon`, `fetch(.., {keepalive})`) go out.
 pub fn unload(page: &Rc<PageDom>) {
-    unload_document(page, true);
+    unload_document(page, crate::permissions_policy::unload_allowed(page));
 }
 
 /// HTML "prerendering navigable activation" at one document of the activated tree: it is no longer

@@ -248,7 +248,7 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     BodyPart, DialogAnswer, DocumentTiming, DownloadRequest, FocusTarget, FocusTransition, FrameViewportSource,
     ResponsiveFramesSource,
     IframeAttribute, MediaFetchHandle, MediaRequest, MediaResponse, NavigationRequest, PageDom, PageHooks, Partial,
-    RemotePoster,
+    PreloadClaimRequest, PreloadClaimResponse, RemotePoster,
 };
 pub use popup::{
     coop_reporting_active, coop_reporting_documents, document_pip_pages, named_popup_page, navigate_named_popup, note_window_access, note_window_call,

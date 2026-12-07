@@ -150,7 +150,10 @@ fn origin_matches(pattern: &str, target: &str) -> bool {
     if pattern == target {
         return true;
     }
-    let Some((p_scheme, p_rest)) = pattern.split_once("://*.") else {
+    if let Some(p_scheme) = pattern.strip_suffix(':') {
+        return target.split_once("://").is_some_and(|(t_scheme, _)| t_scheme == p_scheme);
+    }
+    let Some((p_scheme, p_rest)) = pattern.split_once("://") else {
         return false;
     };
     let Some((t_scheme, t_rest)) = target.split_once("://") else {
@@ -161,14 +164,21 @@ fn origin_matches(pattern: &str, target: &str) -> bool {
     }
     let (p_host, p_port) = p_rest.split_once(':').unwrap_or((p_rest, ""));
     let (t_host, t_port) = t_rest.split_once(':').unwrap_or((t_rest, ""));
-    p_port == t_port
-        && t_host.len() > p_host.len() + 1
-        && t_host.ends_with(p_host)
-        && t_host.as_bytes()[t_host.len() - p_host.len() - 1] == b'.'
+    let port_ok = p_port == "*" || p_port == t_port;
+    let host_ok = if p_host == "*" {
+        true
+    } else if let Some(suffix) = p_host.strip_prefix("*.") {
+        t_host.len() > suffix.len() + 1
+            && t_host.ends_with(suffix)
+            && t_host.as_bytes()[t_host.len() - suffix.len() - 1] == b'.'
+    } else {
+        p_host == t_host
+    };
+    port_ok && host_ok
 }
 
 fn valid_header_origin_host(host: &str) -> bool {
-    if !host.contains('*') {
+    if !host.contains('*') || host == "*" {
         return true;
     }
     host.strip_prefix("*.")
@@ -198,6 +208,8 @@ pub struct PermissionsPolicy {
     declared: HashMap<String, Declared>,
     /// The `Permissions-Policy-Report-Only` header's members.
     report_only: HashMap<String, Declared>,
+    /// Whether an ancestor policy or explicit container `allow` disabled `"unload"`.
+    unload_explicitly_disabled: bool,
 }
 
 /// What a gate learned about a use of `feature`.
@@ -370,7 +382,40 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
             delegated.push(name);
         }
     }
-    PermissionsPolicy { origin: child_origin.map(str::to_owned), disabled, delegated, ..PermissionsPolicy::default() }
+    let unload_explicitly_disabled = explicit_unload_disabled(
+        &parent_policy,
+        parent_policy.origin.as_deref(),
+        child_origin,
+        container_allows_in(
+            "unload",
+            container.allow,
+            container.parent_origin,
+            container.declared_origin,
+            child_origin,
+            src_in_sandbox,
+        ),
+    );
+    PermissionsPolicy {
+        origin: child_origin.map(str::to_owned),
+        disabled,
+        delegated,
+        unload_explicitly_disabled,
+        ..PermissionsPolicy::default()
+    }
+}
+
+fn explicit_unload_disabled(
+    parent_policy: &PermissionsPolicy,
+    parent_origin: Option<&str>,
+    child_origin: Option<&str>,
+    container_allows: Option<bool>,
+) -> bool {
+    let parent_allows = !parent_policy.unload_explicitly_disabled
+        && parent_policy.declared.get("unload").map_or(true, |d| {
+            d.allowlist.matches(parent_origin, parent_origin, true)
+                && d.allowlist.matches(child_origin, parent_origin, false)
+        });
+    !parent_allows || container_allows.is_some_and(|allowed| !allowed)
 }
 
 /// Emits `potential-permissions-policy-violation` reports on `parent` for any feature explicitly
@@ -523,13 +568,28 @@ fn parse_header(value: &str) -> HashMap<String, Declared> {
             let item = split_outside_strings(&item, ';').into_iter().next().unwrap_or("").trim();
             if let Some(quoted) = item.strip_prefix('"') {
                 let Some(end) = quoted.find('"') else { continue };
-                if let Ok(url) = url::Url::parse(&quoted[..end]) {
-                    let origin = url.origin();
-                    if origin.is_tuple() && url.host_str().is_some_and(valid_header_origin_host) {
-                        let s = origin.ascii_serialization();
-                        if !allowlist.origins.contains(&s) {
-                            allowlist.origins.push(s);
-                        }
+                let raw = &quoted[..end];
+                let parsed = if let Some(scheme) = raw.strip_suffix(':') {
+                    (!scheme.is_empty()
+                        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+                    .then(|| format!("{}:", scheme.to_ascii_lowercase()))
+                } else if let Some(base) = raw.strip_suffix(":*") {
+                    url::Url::parse(base).ok().and_then(|url| {
+                        (url.origin().is_tuple()
+                            && url.port().is_none()
+                            && url.host_str().is_some_and(valid_header_origin_host))
+                        .then(|| format!("{}:*", url.origin().ascii_serialization()))
+                    })
+                } else {
+                    url::Url::parse(raw).ok().and_then(|url| {
+                        let origin = url.origin();
+                        (origin.is_tuple() && url.host_str().is_some_and(valid_header_origin_host))
+                            .then(|| origin.ascii_serialization())
+                    })
+                };
+                if let Some(s) = parsed {
+                    if !allowlist.origins.contains(&s) {
+                        allowlist.origins.push(s);
                     }
                 }
             } else if item == "*" {
@@ -823,7 +883,41 @@ fn frame_policy_snapshot(page: &PageDom, node: NodeId) -> PermissionsPolicy {
             );
         }
     }
-    PermissionsPolicy { origin: child_origin, disabled, delegated: Vec::new(), declared, report_only: HashMap::new() }
+    let unload_explicitly_disabled = explicit_unload_disabled(
+        &parent_policy,
+        parent_origin,
+        child_origin.as_deref(),
+        container_allows_in(
+            "unload",
+            allow.as_deref(),
+            parent_origin,
+            declared_origin.as_deref(),
+            child_origin.as_deref(),
+            src_in_sandbox,
+        ),
+    );
+    PermissionsPolicy {
+        origin: child_origin,
+        disabled,
+        delegated: Vec::new(),
+        declared,
+        report_only: HashMap::new(),
+        unload_explicitly_disabled,
+    }
+}
+
+/// Whether `unload` event dispatch on navigation is permitted by explicit Permissions-Policy
+/// headers or container `allow` attributes (ignoring the implicit `Delegated` frame default so
+/// frames without a policy still run `unload` unless explicitly disabled).
+pub fn unload_allowed(page: &PageDom) -> bool {
+    let policy = page.permissions_policy.borrow();
+    if policy.unload_explicitly_disabled {
+        return false;
+    }
+    policy
+        .declared
+        .get("unload")
+        .map_or(true, |d| d.allowlist.matches(policy.origin.as_deref(), policy.origin.as_deref(), true))
 }
 
 pub struct PermissionsPolicyApi;
@@ -959,5 +1053,14 @@ mod tests {
         assert!(!policy.allows_feature_js("fullscreen", Some("https://a.test")));
         assert!(!policy.allows_feature_js("unknown-feature", None));
         assert_eq!(policy.get_allowlist_for_feature("camera"), Vec::<String>::new());
+        policy.declared = parse_header("fullscreen=(\"https:\"), camera=(\"https://*:8443\"), microphone=(\"https://a.test:*\")");
+        assert_eq!(policy.get_allowlist_for_feature("fullscreen"), vec!["https:".to_owned()]);
+        assert_eq!(policy.get_allowlist_for_feature("camera"), vec!["https://*:8443".to_owned()]);
+        assert_eq!(policy.get_allowlist_for_feature("microphone"), vec!["https://a.test:*".to_owned()]);
+        assert!(policy.allows_feature_js("fullscreen", Some("https://other.test:9000")));
+        assert!(!policy.allows_feature_js("fullscreen", Some("http://other.test")));
+        assert!(policy.allows_feature_js("camera", Some("https://other.test:8443")));
+        assert!(!policy.allows_feature_js("camera", Some("https://other.test:9000")));
+        assert!(policy.allows_feature_js("microphone", Some("https://a.test:9000")));
     }
 }

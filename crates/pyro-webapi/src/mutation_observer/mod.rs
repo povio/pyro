@@ -607,6 +607,7 @@ fn hook_pending_slow(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> b
         || dom.has_removed_fullscreen()
         || dom.has_details_toggles()
         || dom.has_media_events()
+        || dom.has_pending_resource_hook()
         || page.render_blocking_pending(dom)
         || dom.has_custom_reactions_for(page.document())
         || other_window_reactions(page, dom)

@@ -138,6 +138,8 @@ pub struct ReportedResponse {
     pub status: u16,
     /// A `no-cors` cross-origin response: status and type are hidden.
     pub opaque: bool,
+    /// The response passed a CORS check (`ResponseKind::Cors`): body sizes are exposed even without TAO.
+    pub cors_same_origin: bool,
     pub from_cache: bool,
     /// A navigation's response was a speculation-rules prefetch's (`deliveryType`
     /// "navigational-prefetch").
@@ -316,6 +318,7 @@ impl ReportedResponse {
             timing: head.timing,
             status: head.status.as_u16(),
             opaque,
+            cors_same_origin: head.kind == pyro_net::ResponseKind::Cors,
             from_cache: head.from_cache,
             prefetched: false,
             protocol: Some(head.protocol),
@@ -470,6 +473,12 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         // learns not how long a redirect took, so the fetch starts at `startTime` (a visible `workerStart` of the
         // page's own worker still comes first). SECURITY: `fetchStart` was the final hop's start, which leaked
         // the redirect hops' duration past the TAO check. Chrome does the same.
+        // Body sizes (encodedBodySize/decodedBodySize) are CORS-protected, not TAO-protected: a CORS-same-origin
+        // response exposes them even when Timing-Allow-Origin fails.
+        if r.cors_same_origin && !r.opaque {
+            e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
+            e.decoded_body_size = r.decoded;
+        }
         e.fetch_start = e.start.max(e.worker_start);
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
@@ -515,9 +524,17 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     e.response_end = e.response_end.max(e.final_response_headers_start);
     // A stored response (a hit, or a 304's) reports the size it had when it came over the network;
     // `transferSize` counts only what this fetch moved (nothing for a hit, headers for a 304).
-    e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
-    e.decoded_body_size = r.decoded;
-    e.transfer_size = if r.from_cache { 0 } else { r.encoded + HEADER_SIZE };
+    // An opaque (`no-cors`) response never exposes body sizes even if `Timing-Allow-Origin` passed.
+    let body_exposed = !r.opaque;
+    e.encoded_body_size = if body_exposed { t.stored_encoded_len.unwrap_or(r.encoded) } else { 0 };
+    e.decoded_body_size = if body_exposed { r.decoded } else { 0 };
+    e.transfer_size = if r.from_cache {
+        0
+    } else if body_exposed {
+        r.encoded + HEADER_SIZE
+    } else {
+        HEADER_SIZE
+    };
     e.next_hop_protocol = match (t.start, r.protocol) {
         (Some(_), Some(p)) => protocol_name(p),
         _ => "",

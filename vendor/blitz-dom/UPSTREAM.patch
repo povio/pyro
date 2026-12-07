@@ -75693,7 +75693,7 @@ diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/sv
  /// Map a `viewBox` onto a viewport of the given size per `preserveAspectRatio`.
  fn view_box_transform(
      view_box: usvg::NonZeroRect,
-@@ -263,3 +633,989 @@
+@@ -263,3 +633,1017 @@
      let ty = (height - view_box.height() * sy) * align_y - view_box.y() * sy;
      usvg::Transform::from_row(sx, 0.0, 0.0, sy, tx, ty)
  }
@@ -76489,24 +76489,52 @@ diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/sv
 +    use style::url::ComputedUrl;
 +    use style::values::computed::basic_shape::ClipPath;
 +    use style::values::generics::effects::GenericFilter;
++    use style::values::generics::svg::SVGPaintKind;
++    use style::values::generics::url::GenericUrlOrNone;
 +    let mut out = Vec::new();
 +    let svg = element.name.ns == markup5ever::ns!(svg);
-+    // An SVG element's `clip-path` attribute is a presentation attribute, whose URL the style
-+    // engine resolves without the document's base: it is taken as written, below.
-+    let clip_path_attr = svg
-+        && element.attr(markup5ever::local_name!("clip-path")).is_some_and(|value| value.trim_start().starts_with("url("));
-+    if let (ClipPath::Url(ComputedUrl::Valid(url, modifiers)), false) = (style.get_clip_path(), clip_path_attr) {
++    let has_url_attr = |name: &'static str| {
++        svg && element
++            .attr(markup5ever::LocalName::from(name))
++            .is_some_and(|value| value.trim_start().starts_with("url("))
++    };
++    // An SVG element's presentation attributes have URLs resolved against the placeholder base
++    // during hint parsing; skip their computed values here so the attribute URL loop resolves
++    // them against the document base.
++    if let (ClipPath::Url(ComputedUrl::Valid(url, modifiers)), false) = (style.get_clip_path(), has_url_attr("clip-path")) {
 +        out.push(ReferenceCandidate::Url(url, modifiers.as_deref()));
 +    }
-+    // pyro: so is its `filter` attribute's: a URL the hint resolved against the placeholder base
-+    // it is parsed with (`DocumentUrl::default`, only a fragment resolves there) is not loaded.
-+    // Page CSS's are.
-+    for filter in style.get_effects().filter.0.iter() {
-+        if let GenericFilter::Url(ComputedUrl::Valid(url, modifiers)) = filter {
-+            if url.as_str().starts_with("data:text/css;charset=utf-8;base64,") {
-+                continue;
++    if !has_url_attr("filter") {
++        for filter in style.get_effects().filter.0.iter() {
++            if let GenericFilter::Url(ComputedUrl::Valid(url, modifiers)) = filter {
++                if url.as_str().starts_with("data:text/css;charset=utf-8;base64,") {
++                    continue;
++                }
++                out.push(ReferenceCandidate::Url(url, modifiers.as_deref()));
 +            }
-+            out.push(ReferenceCandidate::Url(url, modifiers.as_deref()));
++        }
++    }
++    if svg {
++        let svg_style = style.get_inherited_svg();
++        for (name, paint) in [("fill", &svg_style.fill), ("stroke", &svg_style.stroke)] {
++            if !has_url_attr(name)
++                && let SVGPaintKind::PaintServer(ComputedUrl::Valid(url, modifiers)) = &paint.kind
++            {
++                out.push(ReferenceCandidate::Url(url, modifiers.as_deref()));
++            }
++        }
++        let has_marker_shorthand = has_url_attr("marker");
++        for (name, marker) in [
++            ("marker-start", &svg_style.marker_start),
++            ("marker-mid", &svg_style.marker_mid),
++            ("marker-end", &svg_style.marker_end),
++        ] {
++            if !has_url_attr(name)
++                && !has_marker_shorthand
++                && let GenericUrlOrNone::Url(ComputedUrl::Valid(url, modifiers)) = marker
++            {
++                out.push(ReferenceCandidate::Url(url, modifiers.as_deref()));
++            }
 +        }
 +    }
 +    if svg {

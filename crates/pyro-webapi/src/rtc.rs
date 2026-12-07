@@ -141,6 +141,17 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native.set_atom("mediaStream", media.value())?;
     let allowlist = s.function("checkWebRtcAllowlist", |s, _, _| {
         let page = crate::target::page_of(s)?;
+        if let Some(list) = crate::csp::policy_list(&page) {
+            let outcome = list.check_webrtc();
+            if !outcome.violations.is_empty() {
+                let mut violations = outcome.violations;
+                crate::csp::locate(&mut violations, crate::csp::SourceLocation::running(s).as_ref());
+                crate::csp::report(&page, violations, None);
+            }
+            if outcome.blocked {
+                return Ok(s.boolean(true));
+            }
+        }
         let Some(policy) = page.connection_allowlist() else {
             return Ok(s.boolean(false));
         };
