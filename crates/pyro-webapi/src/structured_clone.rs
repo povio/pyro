@@ -723,6 +723,21 @@ impl WireMessage {
     pub(crate) fn carries_peer_of(&self, link: &crate::port_link::Link) -> bool {
         self.ports.iter().any(|p| p.is_peer_of(link))
     }
+    /// Clones a storage-serialized message (no transferred ports or codec resources).
+    pub(crate) fn clone_storage(&self) -> Self {
+        debug_assert!(self.ports.is_empty() && self.codecs.is_empty());
+        WireMessage {
+            text: self.text.clone(),
+            buffers: self.buffers.clone(),
+            blobs: self.blobs.clone(),
+            ports: Vec::new(),
+            listed_ports: 0,
+            canvases: self.canvases.clone(),
+            codecs: Vec::new(),
+            handles: self.handles.clone(),
+            keys: self.keys.clone(),
+        }
+    }
 }
 
 thread_local! {

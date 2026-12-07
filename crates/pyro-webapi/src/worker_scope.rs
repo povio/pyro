@@ -2300,6 +2300,9 @@ impl JsClass for WorkerGlobalScope {
             "Serial",
             "SerialPort",
             "HID",
+            "HIDDevice",
+            "HIDConnectionEvent",
+            "HIDInputReportEvent",
             "SyncManager",
             "PeriodicSyncManager",
             "BackgroundFetchManager",
@@ -2452,7 +2455,9 @@ impl JsClass for ServiceWorkerGlobalScope {
             "onpaymentrequest" => "paymentrequest",
             "onsync" => "sync",
             "onpush" => "push",
-            "onpushsubscriptionchange" => "pushsubscriptionchange"
+            "onpushsubscriptionchange" => "pushsubscriptionchange",
+            "onnotificationclick" => "notificationclick",
+            "onnotificationclose" => "notificationclose"
         );
         handlers!("oninstall" => "install", "onactivate" => "activate", "onfetch" => "fetch",
             "onmessage" => "message", "onmessageerror" => "messageerror");
@@ -2760,6 +2765,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         s.global().delete("FaceDetector")?;
         s.global().delete("BarcodeDetector")?;
         s.global().delete("TextDetector")?;
+        s.global().delete("HIDDevice")?;
+        s.global().delete("HIDConnectionEvent")?;
+        s.global().delete("HIDInputReportEvent")?;
         // `[SecureContext]` Web Crypto: an insecure worker has no `crypto.subtle`, `SubtleCrypto` or `CryptoKey`.
         crate::secure_context::hide_subtle_crypto(s)?;
     }

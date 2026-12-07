@@ -263,6 +263,18 @@
     return s;
   };
 
+  function checkShippingOptions(shippingOptions, what) {
+    const ids = new Set();
+    let selected = null;
+    for (const o of shippingOptions) {
+      o.amount = checkAmount(o.amount, what, true);
+      if (ids.has(o.id)) throw new TypeErrorC(`${what}: Duplicate shipping option id.`);
+      ids.add(o.id);
+      if (o.selected) selected = o.id;
+    }
+    return selected;
+  }
+
   // The constructor's steps once the arguments are converted: the identifiers, the SPC method data, the
   // shipping options.
   function construct(methods, details, options) {
@@ -283,16 +295,9 @@
     }
     // Shipping options count only when shipping is requested: duplicates are refused, and the last
     // option marked selected is the request's `shippingOption`.
-    let selected = null;
-    if (options.requestShipping && details.shippingOptions) {
-      const ids = new Set();
-      for (const o of details.shippingOptions) {
-        o.amount = checkAmount(o.amount, "Failed to construct 'PaymentRequest': PaymentShippingOption", true);
-        if (ids.has(o.id)) throw new TypeErrorC("Failed to construct 'PaymentRequest': Duplicate shipping option id.");
-        ids.add(o.id);
-        if (o.selected) selected = o.id;
-      }
-    }
+    const selected = options.requestShipping && details.shippingOptions
+      ? checkShippingOptions(details.shippingOptions, "Failed to construct 'PaymentRequest': PaymentShippingOption")
+      : null;
     return { spc, selected };
   }
 
@@ -310,6 +315,7 @@
       requests.set(this, {
         id: details.id !== undefined ? details.id : apply(randomUUID, cryptoC, []),
         methods, details, spc,
+        requestShipping: options.requestShipping,
         shippingOption: selected,
         shippingType: options.requestShipping ? options.shippingType : null,
         // 'created', 'interactive' or 'closed'
@@ -342,10 +348,14 @@
           PromiseC.resolve(detailsPromise).then((update) => {
             if (r.phase !== 'interactive') return;
             const next = detailsOf(update, "Failed to execute 'show' on 'PaymentRequest': PaymentDetailsUpdate", false);
+            if (r.requestShipping && next.shippingOptions) {
+              checkShippingOptions(next.shippingOptions, "Failed to execute 'show' on 'PaymentRequest': PaymentShippingOption");
+            }
             if (next.total) r.details.total = next.total;
             for (const k of ['displayItems', 'shippingOptions', 'modifiers']) if (next[k]) r.details[k] = next[k];
             proceed(r);
-          }).catch((reason) => close(r, reason === undefined ? dom('The update promise was rejected.', 'AbortError') : reason));
+          }, () => close(r, dom('The update promise was rejected.', 'AbortError')))
+            .catch((e) => close(r, e));
         } else {
           // Consulting the payment handlers is a task of its own, so an abort() made right after show()
           // still finds the request interactive.
@@ -572,9 +582,10 @@
   // ---- event handler attributes --------------------------------------------------------------------
   function handler(proto, type, owners) {
     const handlers = new WeakMap();
-    define(proto, 'on' + type, { enumerable: true, configurable: true,
-      get() { state(owners, this); return handlers.get(this)?.value ?? null; },
-      set(v) {
+    const name = 'on' + type, g = 'get ' + name, st = 'set ' + name;
+    const getFn = { [g]() { state(owners, this); return handlers.get(this)?.value ?? null; } }[g];
+    const setFn = {
+      [st](v) {
         state(owners, this);
         const old = handlers.get(this);
         if (typeof v !== 'function') {
@@ -585,7 +596,9 @@
           handlers.set(this, entry);
           this.addEventListener(type, entry.fn);
         }
-      } });
+      },
+    }[st];
+    define(proto, name, { enumerable: true, configurable: true, get: getFn, set: setFn });
   }
   handler(PaymentRequest.prototype, 'shippingaddresschange', requests);
   handler(PaymentRequest.prototype, 'shippingoptionchange', requests);

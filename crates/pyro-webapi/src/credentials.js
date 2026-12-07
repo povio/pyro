@@ -1043,22 +1043,27 @@
         // FedCM: an opaque origin is the flow's own NetworkError, not the tuple origin check.
         if (o.kinds.length === 1 && o.kinds[0] === 'identity') return native.fedcm().get(o.identity, o.mediation, o.signal, makeIdentityCredential);
         needTuple();
-        const kinds = o.kinds;
-        const federatedPassword = kinds.length === 2 && kinds.includes('federated') && kinds.includes('password');
-        if (kinds.length === 0 || (kinds.length > 1 && !federatedPassword) || kinds.some((k) => k === 'identity' || k === 'otp')) {
-          throw dom('The options name no credential type this browser can request, or an unsupported combination.', 'NotSupportedError');
-        }
-        if (kinds.includes('digital')) return digitalRequest('get', o.digital, o.signal);
-        if (kinds.includes('publicKey')) return getPublicKey(o.publicKey, o.signal, o.mediation, o.uiMode);
-        // Passwords and federated identities: there is no password manager or identity provider to ask, and headless
-        // Chrome's get() for them resolves null the same way (checked against stable). A
-        // request that is not silent needs the user's activation first (it would show the account chooser),
-        // then finds nothing.
-        if (o.mediation !== 'silent') {
-          if (!native.activation()) throw notAllowed('A user activation is required to request a password or federated credential.');
-          native.consumeActivation();
-        }
-        return resolve(null);
+        const runGet = () => {
+          if (o.signal && o.signal.aborted) return reject(o.signal.reason);
+          const kinds = o.kinds;
+          const federatedPassword = kinds.length === 2 && kinds.includes('federated') && kinds.includes('password');
+          if (kinds.length === 0 || (kinds.length > 1 && !federatedPassword) || kinds.some((k) => k === 'identity' || k === 'otp')) {
+            return reject(dom('The options name no credential type this browser can request, or an unsupported combination.', 'NotSupportedError'));
+          }
+          if (kinds.includes('digital')) return digitalRequest('get', o.digital, o.signal);
+          if (kinds.includes('publicKey')) return getPublicKey(o.publicKey, o.signal, o.mediation, o.uiMode);
+          // Passwords and federated identities: there is no password manager or identity provider to ask, and headless
+          // Chrome's get() for them resolves null the same way (checked against stable). A
+          // request that is not silent needs the user's activation first (it would show the account chooser),
+          // then finds nothing.
+          if (o.mediation !== 'silent') {
+            if (!native.activation()) return reject(notAllowed('A user activation is required to request a password or federated credential.'));
+            native.consumeActivation();
+          }
+          return resolve(null);
+        };
+        if (o.signal && o.kinds.length === 0) return resolve().then(runGet);
+        return runGet();
       } catch (e) {
         return reject(e);
       }
@@ -1087,12 +1092,17 @@
         const o = readOptions(options, false);
         begin(o.signal);
         needTuple();
-        if (o.kinds.length !== 1) throw dom('The options must name exactly one credential type to create.', 'NotSupportedError');
-        const kind = o.kinds[0];
-        if (kind === 'digital') return digitalRequest('create', o.digital, o.signal);
-        if (kind === 'publicKey') return createPublicKey(o.publicKey, o.signal);
-        if (kind === 'password') return resolve(new PasswordCredential(o.password));
-        return resolve(new FederatedCredential(federatedInit(o.federated)));
+        const runCreate = () => {
+          if (o.signal && o.signal.aborted) return reject(o.signal.reason);
+          if (o.kinds.length !== 1) return reject(dom('The options must name exactly one credential type to create.', 'NotSupportedError'));
+          const kind = o.kinds[0];
+          if (kind === 'digital') return digitalRequest('create', o.digital, o.signal);
+          if (kind === 'publicKey') return createPublicKey(o.publicKey, o.signal);
+          if (kind === 'password') return resolve(new PasswordCredential(o.password));
+          return resolve(new FederatedCredential(federatedInit(o.federated)));
+        };
+        if (o.signal && o.kinds.length === 0) return resolve().then(runCreate);
+        return runCreate();
       } catch (e) {
         return reject(e);
       }

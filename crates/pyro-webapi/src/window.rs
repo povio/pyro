@@ -230,7 +230,6 @@ where
         |s, w, value| replace_window_attribute(s, w.page(), "clientInformation", value),
     );
     def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
-    def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
     // `[LegacyWindowAlias=HTMLDocument]` on Document.
     def.global_value_accessor(
         "HTMLDocument",
@@ -291,6 +290,12 @@ where
         "Serial",
         "SerialPort",
         "HID",
+        "Notification",
+        "Gamepad",
+        "GamepadButton",
+        "GamepadEvent",
+        "GamepadHapticActuator",
+        "GamepadPose",
         "MIDIAccess",
         "MIDIMessageEvent",
         "NavigatorManagedData",
@@ -367,6 +372,9 @@ where
     geolocation_global!("GeolocationPosition", true);
     geolocation_global!("NavigatorUAData", true);
     geolocation_global!("GeolocationCoordinates", true);
+    geolocation_global!("HIDDevice", true);
+    geolocation_global!("HIDConnectionEvent", true);
+    geolocation_global!("HIDInputReportEvent", true);
     geolocation_global!("NDEFMessage", true);
     geolocation_global!("NDEFRecord", true);
     geolocation_global!("NDEFReader", true);
@@ -1035,6 +1043,7 @@ impl JsClass for Navigator {
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
         // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
         def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
+        def.method("getGamepads", 0, |s, _p, _a| Ok(s.array(&[])?.value()));
         def.promise_method("setAppBadge", 0, |s, _p, a| set_app_badge(s, a));
         def.promise_method("clearAppBadge", 0, |s, _p, _a| resolved_undefined(s));
         def.promise_method("getInstalledRelatedApps", 0, |s, p, _a| {

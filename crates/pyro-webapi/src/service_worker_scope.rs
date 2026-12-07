@@ -385,11 +385,18 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             "unregister" => QueryKind::Unregister,
             "update" => QueryKind::Update,
             "preload" => QueryKind::Preload { op: a.get(1).to_string()?, value: a.get(2).to_string()? },
-            "showNotification" => QueryKind::ShowNotification {
-                title: a.get(1).to_string()?,
-                tag: a.get(2).to_string()?,
-                options_json: a.get(3).to_string()?,
-            },
+            "showNotification" => {
+                let data = match a.opt(4) {
+                    Some(v) if !v.is_undefined() => Some(crate::structured_clone::encode_for_storage(s, v)?),
+                    _ => None,
+                };
+                QueryKind::ShowNotification {
+                    title: a.get(1).to_string()?,
+                    tag: a.get(2).to_string()?,
+                    options_json: a.get(3).to_string()?,
+                    data,
+                }
+            }
             "getNotifications" => QueryKind::GetNotifications { tag: a.get(1).to_string()? },
             "closeNotification" => QueryKind::CloseNotification(a.get(1).to_number()? as u64),
             "navigate" => QueryKind::Navigate { client_id: a.get(1).to_string()?, url: a.get(2).to_string()? },
@@ -1008,6 +1015,28 @@ pub(crate) fn reply(s: &Scope<'_>, id: u64, result: Result<String, (String, Stri
             s,
             "reply",
             &[s.number(id as f64), s.boolean(false), s.undefined(), s.string(&name), s.string(&message)],
+        ),
+    }
+}
+
+pub(crate) fn reply_notifications(
+    s: &Scope<'_>,
+    id: u64,
+    items: &[crate::service_worker::NotificationItem],
+) {
+    QUERIES.with(|q| q.set(q.get().saturating_sub(1)));
+    match crate::service_worker::notifications_to_js(s, items) {
+        Ok(arr) => call(s, "replyValue", &[s.number(id as f64), arr]),
+        Err(err) => call(
+            s,
+            "reply",
+            &[
+                s.number(id as f64),
+                s.boolean(false),
+                s.undefined(),
+                s.string("DataCloneError"),
+                s.string(&err.to_string()),
+            ],
         ),
     }
 }

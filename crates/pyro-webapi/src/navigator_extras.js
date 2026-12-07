@@ -472,10 +472,18 @@
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') {
         throw new TypeErrorC(`${where}: parameter 3 ('options') is not an object.`);
       }
-      // PositionOptions members are read in lexicographic order; only `timeout` changes the outcome here
-      // (enableHighAccuracy and maximumAge: there is one source and no cache of positions).
+      // PositionOptions members are read in lexicographic order; only `accuracyMode` and `timeout`
+      // change the outcome here (enableHighAccuracy and maximumAge: there is one source and no cache).
+      let accuracyMode = 'precise';
       let timeout = 4294967295;
       if (options !== undefined && options !== null) {
+        if (options.accuracyMode !== undefined) {
+          const mode = `${options.accuracyMode}`;
+          if (mode !== 'precise' && mode !== 'approximate') {
+            throw new TypeErrorC(`${where}: Failed to read the 'accuracyMode' property from 'PositionOptions': The provided value '${mode}' is not a valid enum value of type GeolocationAccuracyMode.`);
+          }
+          accuracyMode = mode;
+        }
         void options.enableHighAccuracy;
         void options.maximumAge;
         const limit = options.timeout;
@@ -483,11 +491,13 @@
       }
       // Permissions Policy `geolocation`: asked (and a refusal reported) in the call, where the caller is on the stack.
       const policyAllows = native.policy('geolocation');
+      const isDetached = native.detached();
       resolved().then(() => {
         if (!stillWanted()) return;
         const fail = (code, message) => {
           if (typeof error === 'function') error(new GeolocationPositionError(token, code, message));
         };
+        if (isDetached) return fail(2, 'Document is not fully active');
         if (!policyAllows) return fail(1, 'Geolocation has been disabled in this document by permissions policy.');
         if (native.permissionState('geolocation') !== 'granted') return fail(1, 'User denied Geolocation');
         // Request a position (Geolocation API): a timeout of 0 has run out before any position can be
@@ -495,8 +505,15 @@
         if (timeout === 0) return fail(3, 'Timeout expired');
         const position = native.geolocationPosition();
         if (position === null) return fail(2, 'Position update is unavailable');
+        if (accuracyMode === 'approximate') {
+          position.altitude = null;
+          position.altitudeAccuracy = null;
+          position.heading = null;
+          position.speed = null;
+        }
         success(new GeolocationPosition(token, new GeolocationCoordinates(token, position)));
       });
+      return !isDetached;
     }
     getCurrentPosition(success, error = undefined, options = undefined) {
       this.#request('getCurrentPosition', arguments.length, success, error, options, () => true);
@@ -505,8 +522,9 @@
     watchPosition(success, error = undefined, options = undefined) {
       const watches = this.#watches;
       const id = this.#next;
-      this.#request('watchPosition', arguments.length, success, error, options, () => watches.has(id));
-      // The id is taken only once the arguments were accepted.
+      const active = this.#request('watchPosition', arguments.length, success, error, options, () => !active || watches.has(id));
+      if (!active) return 0;
+      // The id is taken only once the arguments were accepted and the document is fully active.
       this.#next++;
       watches.add(id);
       return id;
@@ -564,28 +582,80 @@
   const apply = Reflect.apply, iteratorKey = Symbol.iterator;
   // WebIDL sequence conversion propagates a member conversion error directly.
   // A non-persistent notification needs only the resulting list's emptiness.
-  const hasActions = value => {
-    if (value === undefined) return false;
+  const parseActions = value => {
+    if (value === undefined) return freeze([]);
     if (!notificationObject(value)) throw notificationError('NotificationOptions.actions must be a sequence.');
     const iterator = apply(value[iteratorKey], value, []);
     if (!notificationObject(iterator)) throw notificationError('Invalid notification action iterator.');
     const next = iterator.next;
-    let any = false;
+    const out = [];
     for (;;) {
       const step = apply(next, iterator, []);
       if (!notificationObject(step)) throw notificationError('Invalid notification action iterator result.');
-      if (step.done) return any;
+      if (step.done) return freeze(out);
       const item = step.value;
       if (!notificationObject(item)) throw notificationError('Invalid notification action.');
-      if (optionalString(item.action) === undefined) throw notificationError('NotificationAction.action is required.');
-      optionalString(item.icon);
-      optionalString(item.navigate);
-      if (optionalString(item.title) === undefined) throw notificationError('NotificationAction.title is required.');
-      any = true;
+      const action = optionalString(item.action);
+      if (action === undefined) throw notificationError('NotificationAction.action is required.');
+      const icon = optionalString(item.icon);
+      const nav = optionalString(item.navigate);
+      const title = optionalString(item.title);
+      if (title === undefined) throw notificationError('NotificationAction.title is required.');
+      const rec = { action, title };
+      if (icon !== undefined) rec.icon = urlMember(icon);
+      if (nav !== undefined) rec.navigate = urlMember(nav);
+      out.push(freeze(rec));
     }
   };
+  const isValidBcp47 = (tag) => {
+    if (tag === '') return true;
+    if (typeof tag !== 'string') return false;
+    const parts = tag.split('-');
+    if (parts.some((p) => !/^[A-Za-z0-9]{1,8}$/.test(p))) return false;
+    let i = 0;
+    if (!/^([A-Za-z]{2,3}|[A-Za-z]{5,8})$/.test(parts[i])) return false;
+    const primaryLen = parts[i].length;
+    i++;
+    const seen = new Set();
+    if (primaryLen <= 3) {
+      let ext = 0;
+      while (i < parts.length && ext < 3 && /^[A-Za-z]{3}$/.test(parts[i])) {
+        const k = parts[i].toLowerCase();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        i++;
+        ext++;
+      }
+    }
+    if (i < parts.length && /^[A-Za-z]{4}$/.test(parts[i])) i++;
+    if (i < parts.length && /^([A-Za-z]{2}|[0-9]{3})$/.test(parts[i])) i++;
+    while (i < parts.length && /^([A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3})$/.test(parts[i])) {
+      const k = parts[i].toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      i++;
+    }
+    while (i < parts.length && /^[tuTU]$/.test(parts[i])) {
+      const k = parts[i].toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      i++;
+      let n = 0;
+      while (i < parts.length && /^[A-Za-z0-9]{2,8}$/.test(parts[i])) {
+        i++;
+        n++;
+      }
+      if (n === 0) return false;
+    }
+    if (i < parts.length && /^[xX]$/.test(parts[i])) {
+      i++;
+      if (i >= parts.length) return false;
+      while (i < parts.length && /^[A-Za-z0-9]{1,8}$/.test(parts[i])) i++;
+    }
+    return i === parts.length;
+  };
   class Notification extends EventTargetC {
-    constructor(title, options) {
+    constructor(title, options = {}) {
       if (new.target === undefined) {
         throw new TypeErrorC("Failed to construct 'Notification': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
       }
@@ -596,47 +666,40 @@
         throw notificationError("The provided value is not of type 'NotificationOptions'.");
       }
       // WebIDL converts dictionary members in lexicographic order before
-      // the constructor steps, including the service-worker restriction.
-      const actionsPresent = hasActions(options.actions);
+      // the constructor steps.
+      const actions = parseActions(options.actions);
       const badge = optionalString(options.badge), body = stringMember(options.body), data = options.data;
       const rawDir = options.dir, dir = rawDir === undefined ? 'auto' : `${rawDir}`;
       if (!DIRECTIONS.includes(dir)) {
         throw notificationError(`Failed to read the 'dir' property from 'NotificationOptions': The provided value '${dir}' is not a valid enum value of type NotificationDirection.`);
       }
-      const icon = optionalString(options.icon), image = optionalString(options.image), lang = stringMember(options.lang);
-      optionalString(options.navigate);
+      const icon = optionalString(options.icon), image = optionalString(options.image);
+      const rawLang = stringMember(options.lang);
+      const lang = isValidBcp47(rawLang) ? rawLang : '';
+      const navigate = optionalString(options.navigate);
       const renotify = !!options.renotify, requireInteraction = !!options.requireInteraction;
       const rawSilent = options.silent, silent = rawSilent == null ? null : !!rawSilent;
       const tagName = stringMember(options.tag), rawTimestamp = options.timestamp;
       const timestamp = rawTimestamp === undefined ? undefined : +rawTimestamp;
-      const rawVibrate = options.vibrate;
-      const vibrate = rawVibrate === undefined ? [] :
-        (rawVibrate !== null && typeof rawVibrate === 'object' ? Array.from(rawVibrate, Number) : [Number(rawVibrate)]);
       if (native.serviceWorker) {
         throw notificationError("Use ServiceWorkerRegistration.showNotification() in a service worker.");
-      }
-      if (actionsPresent) {
-        throw notificationError('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
-      }
-      if (silent === true && vibrate.length > 0) {
-        throw notificationError('Silent notifications must not specify vibration patterns.');
       }
       if (renotify && tagName === '') {
         throw notificationError('Notifications which set the renotify flag must specify a non-empty tag.');
       }
       super();
       ownTag(this, 'Notification');
+      const granted = notificationPermission() === 'granted';
       const d = {
-        title, dir, lang, body, tag: tagName,
+        title, dir, lang, body, navigate: urlMember(navigate), tag: tagName,
         image: urlMember(image), icon: urlMember(icon), badge: urlMember(badge),
-        vibrate: freeze(vibrate), timestamp: timestamp === undefined ? DateC.now() : timestamp,
-        renotify, silent, requireInteraction, actions: freeze([]),
+        timestamp: timestamp === undefined ? DateC.now() : timestamp,
+        renotify, silent, requireInteraction, actions,
         data: data === undefined ? null : native.cloneNotificationData(data),
         handlers: { click: null, show: null, error: null, close: null },
-        shown: false, closed: false,
+        shown: false, closed: false, granted,
       };
       notificationData.set(this, d);
-      const granted = notificationPermission() === 'granted';
       queueTask(() => {
         if (d.closed) return;
         if (granted) {
@@ -662,45 +725,49 @@
     static get maxActions() {
       return 2;
     }
-    static requestPermission(callback) {
+    static requestPermission(callback = undefined) {
       const state = notificationPermission();
       if (typeof callback === 'function') queueTask(() => callback(state));
       return resolved(state);
     }
     close() {
       const d = notificationData.get(this);
-      if (d === undefined || d.closed) return;
+      if (d === undefined) throw illegalOp('close', 'Notification');
+      if (d.closed) return;
       d.closed = true;
       if (d.tag !== '' && notificationsByTag.get(d.tag) === this) {
         notificationsByTag.delete(d.tag);
       }
-      if (d.shown) queueTask(() => this.dispatchEvent(new EventC('close')));
+      if (d.shown || d.granted) queueTask(() => this.dispatchEvent(new EventC('close')));
     }
     get actions() {
       const d = notificationData.get(this);
-      if (!d) throw new TypeErrorC('Illegal invocation');
+      if (!d) throw illegalOp('actions', 'Notification');
       return d.actions;
     }
   }
-  for (const key of ['title', 'dir', 'lang', 'body', 'tag', 'image', 'icon', 'badge', 'vibrate', 'timestamp', 'renotify', 'silent', 'requireInteraction', 'data']) {
-    defineProperty(Notification.prototype, key, {
-      get() {
+  for (const key of ['title', 'dir', 'lang', 'body', 'navigate', 'tag', 'image', 'icon', 'badge', 'timestamp', 'renotify', 'silent', 'requireInteraction', 'data']) {
+    const desc = O.getOwnPropertyDescriptor({
+      get [key]() {
         const d = notificationData.get(this);
-        if (d === undefined) throw new TypeErrorC('Illegal invocation');
+        if (d === undefined) throw illegalOp(key, 'Notification');
         return d[key];
       },
-      enumerable: true,
-      configurable: true,
-    });
+    }, key);
+    desc.enumerable = true;
+    defineProperty(Notification.prototype, key, desc);
   }
   for (const type of ['click', 'show', 'error', 'close']) {
-    defineProperty(Notification.prototype, 'on' + type, {
-      get() {
-        return notificationData.get(this)?.handlers[type] ?? null;
-      },
-      set(v) {
+    const attr = 'on' + type;
+    const desc = O.getOwnPropertyDescriptor({
+      get [attr]() {
         const d = notificationData.get(this);
-        if (d === undefined) return;
+        if (d === undefined) throw illegalOp(attr, 'Notification');
+        return d.handlers[type] ?? null;
+      },
+      set [attr](v) {
+        const d = notificationData.get(this);
+        if (d === undefined) throw illegalOp(attr, 'Notification');
         const had = d.handlers[type] !== null;
         d.handlers[type] = typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null;
         if (!had && d.handlers[type] !== null && !d['installed_' + type]) {
@@ -711,9 +778,15 @@
           });
         }
       },
-      enumerable: true,
-      configurable: true,
-    });
+    }, attr);
+    desc.enumerable = true;
+    defineProperty(Notification.prototype, attr, desc);
+  }
+  for (const k of ['actions', 'close']) {
+    defineProperty(Notification.prototype, k, { enumerable: true });
+  }
+  for (const k of ['permission', 'maxActions', 'requestPermission']) {
+    defineProperty(Notification, k, { enumerable: true });
   }
   if (native.worker) delete Notification.requestPermission;
   tag(Notification, 'Notification');
@@ -3191,6 +3264,265 @@
   defineProperty(TextDetector, 'availability', { enumerable: true });
   defineProperty(TextDetector, 'create', { enumerable: true });
 
+  // WebHID Device and Event interfaces (https://wicg.github.io/webhid/)
+  const hidDeviceData = new WeakMap();
+  class HIDDevice extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('HIDDevice');
+      super();
+      ownTag(this, 'HIDDevice');
+      hidDeviceData.set(this, { opened: false, vendorId: 0, productId: 0, productName: '', collections: freeze([]) });
+    }
+    get opened() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('opened', 'HIDDevice');
+      return d.opened;
+    }
+    get vendorId() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('vendorId', 'HIDDevice');
+      return d.vendorId;
+    }
+    get productId() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('productId', 'HIDDevice');
+      return d.productId;
+    }
+    get productName() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('productName', 'HIDDevice');
+      return d.productName;
+    }
+    get collections() {
+      const d = hidDeviceData.get(this);
+      if (!d) throw illegalOp('collections', 'HIDDevice');
+      return d.collections;
+    }
+    open() {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('open', 'HIDDevice'));
+      return rejected(new DOMExceptionC('Failed to open HID device.', 'NotAllowedError'));
+    }
+    close() {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('close', 'HIDDevice'));
+      d.opened = false;
+      return resolved(undefined);
+    }
+    forget() {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('forget', 'HIDDevice'));
+      return resolved(undefined);
+    }
+    sendReport(reportId, data) {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('sendReport', 'HIDDevice'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'sendReport' on 'HIDDevice': 2 arguments required."));
+      return rejected(new DOMExceptionC('The device must be opened first.', 'InvalidStateError'));
+    }
+    sendFeatureReport(reportId, data) {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('sendFeatureReport', 'HIDDevice'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'sendFeatureReport' on 'HIDDevice': 2 arguments required."));
+      return rejected(new DOMExceptionC('The device must be opened first.', 'InvalidStateError'));
+    }
+    receiveFeatureReport(reportId) {
+      const d = hidDeviceData.get(this);
+      if (!d) return rejected(illegalOp('receiveFeatureReport', 'HIDDevice'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'receiveFeatureReport' on 'HIDDevice': 1 argument required."));
+      return rejected(new DOMExceptionC('The device must be opened first.', 'InvalidStateError'));
+    }
+  }
+  speechHandler(HIDDevice.prototype, 'inputreport', hidDeviceData, 'HIDDevice');
+  enumerate(HIDDevice);
+  tag(HIDDevice, 'HIDDevice');
+
+  const hidConnData = new WeakMap();
+  class HIDConnectionEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'HIDConnectionEvent': 2 arguments required, but only ${arguments.length} present.`);
+      if (init === null || typeof init !== 'object') throw new TypeErrorC("Failed to construct 'HIDConnectionEvent': The provided value is not of type 'HIDConnectionEventInit'.");
+      if (!hidDeviceData.has(init.device)) throw new TypeErrorC("Failed to construct 'HIDConnectionEvent': Failed to read the 'device' property from 'HIDConnectionEventInit': Failed to convert value to 'HIDDevice'.");
+      super(String(type), init);
+      ownTag(this, 'HIDConnectionEvent');
+      hidConnData.set(this, init.device);
+    }
+    get device() {
+      const d = hidConnData.get(this);
+      if (!d) throw illegalOp('device', 'HIDConnectionEvent');
+      return d;
+    }
+  }
+  enumerate(HIDConnectionEvent);
+  tag(HIDConnectionEvent, 'HIDConnectionEvent');
+  defineProperty(HIDConnectionEvent, 'length', { value: 2, configurable: true });
+
+  const hidInputData = new WeakMap();
+  class HIDInputReportEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'HIDInputReportEvent': 2 arguments required, but only ${arguments.length} present.`);
+      if (init === null || typeof init !== 'object') throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': The provided value is not of type 'HIDInputReportEventInit'.");
+      if (!hidDeviceData.has(init.device)) throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': Failed to read the 'device' property from 'HIDInputReportEventInit': Failed to convert value to 'HIDDevice'.");
+      if (!(init.data instanceof DataView)) throw new TypeErrorC("Failed to construct 'HIDInputReportEvent': Failed to read the 'data' property from 'HIDInputReportEventInit': Failed to convert value to 'DataView'.");
+      super(String(type), init);
+      ownTag(this, 'HIDInputReportEvent');
+      hidInputData.set(this, { device: init.device, reportId: Number(init.reportId) & 0xff, data: init.data });
+    }
+    get device() {
+      const d = hidInputData.get(this);
+      if (!d) throw illegalOp('device', 'HIDInputReportEvent');
+      return d.device;
+    }
+    get reportId() {
+      const d = hidInputData.get(this);
+      if (!d) throw illegalOp('reportId', 'HIDInputReportEvent');
+      return d.reportId;
+    }
+    get data() {
+      const d = hidInputData.get(this);
+      if (!d) throw illegalOp('data', 'HIDInputReportEvent');
+      return d.data;
+    }
+  }
+  enumerate(HIDInputReportEvent);
+  tag(HIDInputReportEvent, 'HIDInputReportEvent');
+  defineProperty(HIDInputReportEvent, 'length', { value: 2, configurable: true });
+
+  // Gamepad API (https://w3c.github.io/gamepad/ and extensions)
+  const gamepadButtonData = new WeakMap();
+  class GamepadButton {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('GamepadButton');
+      ownTag(this, 'GamepadButton');
+      gamepadButtonData.set(this, { pressed: false, touched: false, value: 0 });
+    }
+    get pressed() {
+      const d = gamepadButtonData.get(this);
+      if (!d) throw illegalOp('pressed', 'GamepadButton');
+      return d.pressed;
+    }
+    get touched() {
+      const d = gamepadButtonData.get(this);
+      if (!d) throw illegalOp('touched', 'GamepadButton');
+      return d.touched;
+    }
+    get value() {
+      const d = gamepadButtonData.get(this);
+      if (!d) throw illegalOp('value', 'GamepadButton');
+      return d.value;
+    }
+  }
+  enumerate(GamepadButton);
+  tag(GamepadButton, 'GamepadButton');
+
+  const gamepadHapticData = new WeakMap();
+  class GamepadHapticActuator {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('GamepadHapticActuator');
+      ownTag(this, 'GamepadHapticActuator');
+      gamepadHapticData.set(this, freeze([]));
+    }
+    get effects() {
+      const e = gamepadHapticData.get(this);
+      if (!e) throw illegalOp('effects', 'GamepadHapticActuator');
+      return e;
+    }
+    playEffect(type, params = {}) {
+      if (!gamepadHapticData.has(this)) return rejected(illegalOp('playEffect', 'GamepadHapticActuator'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'playEffect' on 'GamepadHapticActuator': 1 argument required."));
+      const s = String(type);
+      if (s !== 'dual-rumble' && s !== 'trigger-rumble') {
+        return rejected(new TypeErrorC(`Invalid GamepadHapticEffectType '${s}'.`));
+      }
+      return resolved('complete');
+    }
+    reset() {
+      if (!gamepadHapticData.has(this)) return rejected(illegalOp('reset', 'GamepadHapticActuator'));
+      return resolved('complete');
+    }
+    pulse(value, duration) {
+      if (!gamepadHapticData.has(this)) return rejected(illegalOp('pulse', 'GamepadHapticActuator'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'pulse' on 'GamepadHapticActuator': 2 arguments required."));
+      return resolved(false);
+    }
+  }
+  enumerate(GamepadHapticActuator);
+  tag(GamepadHapticActuator, 'GamepadHapticActuator');
+
+  const gamepadPoseData = new WeakMap();
+  class GamepadPose {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('GamepadPose');
+      ownTag(this, 'GamepadPose');
+      gamepadPoseData.set(this, {
+        hasOrientation: false, hasPosition: false,
+        position: null, linearVelocity: null, linearAcceleration: null,
+        orientation: null, angularVelocity: null, angularAcceleration: null,
+      });
+    }
+    get hasOrientation() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('hasOrientation', 'GamepadPose'); return d.hasOrientation; }
+    get hasPosition() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('hasPosition', 'GamepadPose'); return d.hasPosition; }
+    get position() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('position', 'GamepadPose'); return d.position; }
+    get linearVelocity() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('linearVelocity', 'GamepadPose'); return d.linearVelocity; }
+    get linearAcceleration() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('linearAcceleration', 'GamepadPose'); return d.linearAcceleration; }
+    get orientation() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('orientation', 'GamepadPose'); return d.orientation; }
+    get angularVelocity() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('angularVelocity', 'GamepadPose'); return d.angularVelocity; }
+    get angularAcceleration() { const d = gamepadPoseData.get(this); if (!d) throw illegalOp('angularAcceleration', 'GamepadPose'); return d.angularAcceleration; }
+  }
+  enumerate(GamepadPose);
+  tag(GamepadPose, 'GamepadPose');
+
+  const gamepadData = new WeakMap();
+  class Gamepad {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('Gamepad');
+      ownTag(this, 'Gamepad');
+      gamepadData.set(this, {
+        id: '', index: 0, connected: false, timestamp: 0, mapping: '',
+        axes: freeze([]), buttons: freeze([]), touches: freeze([]),
+        vibrationActuator: new GamepadHapticActuator(token),
+        hand: '', hapticActuators: freeze([]), pose: null,
+      });
+    }
+    get id() { const d = gamepadData.get(this); if (!d) throw illegalOp('id', 'Gamepad'); return d.id; }
+    get index() { const d = gamepadData.get(this); if (!d) throw illegalOp('index', 'Gamepad'); return d.index; }
+    get connected() { const d = gamepadData.get(this); if (!d) throw illegalOp('connected', 'Gamepad'); return d.connected; }
+    get timestamp() { const d = gamepadData.get(this); if (!d) throw illegalOp('timestamp', 'Gamepad'); return d.timestamp; }
+    get mapping() { const d = gamepadData.get(this); if (!d) throw illegalOp('mapping', 'Gamepad'); return d.mapping; }
+    get axes() { const d = gamepadData.get(this); if (!d) throw illegalOp('axes', 'Gamepad'); return d.axes; }
+    get buttons() { const d = gamepadData.get(this); if (!d) throw illegalOp('buttons', 'Gamepad'); return d.buttons; }
+    get touches() { const d = gamepadData.get(this); if (!d) throw illegalOp('touches', 'Gamepad'); return d.touches; }
+    get vibrationActuator() { const d = gamepadData.get(this); if (!d) throw illegalOp('vibrationActuator', 'Gamepad'); return d.vibrationActuator; }
+    get hand() { const d = gamepadData.get(this); if (!d) throw illegalOp('hand', 'Gamepad'); return d.hand; }
+    get hapticActuators() { const d = gamepadData.get(this); if (!d) throw illegalOp('hapticActuators', 'Gamepad'); return d.hapticActuators; }
+    get pose() { const d = gamepadData.get(this); if (!d) throw illegalOp('pose', 'Gamepad'); return d.pose; }
+  }
+  enumerate(Gamepad);
+  tag(Gamepad, 'Gamepad');
+
+  const gamepadEventData = new WeakMap();
+  class GamepadEvent extends EventC {
+    constructor(type, init = {}) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'GamepadEvent': 1 argument required, but only 0 present.");
+      if (init !== undefined && init !== null && typeof init !== 'object') throw new TypeErrorC("Failed to construct 'GamepadEvent': The provided value is not of type 'GamepadEventInit'.");
+      let gamepad = null;
+      if (init != null && init.gamepad !== undefined && init.gamepad !== null) {
+        if (!gamepadData.has(init.gamepad)) throw new TypeErrorC("Failed to construct 'GamepadEvent': Failed to read the 'gamepad' property from 'GamepadEventInit': Failed to convert value to 'Gamepad'.");
+        gamepad = init.gamepad;
+      }
+      super(String(type), init);
+      ownTag(this, 'GamepadEvent');
+      gamepadEventData.set(this, gamepad);
+    }
+    get gamepad() {
+      if (!gamepadEventData.has(this)) throw illegalOp('gamepad', 'GamepadEvent');
+      return gamepadEventData.get(this);
+    }
+  }
+  enumerate(GamepadEvent);
+  tag(GamepadEvent, 'GamepadEvent');
+  defineProperty(GamepadEvent, 'length', { value: 1, configurable: true });
+
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -3285,5 +3617,13 @@
     FaceDetector,
     BarcodeDetector,
     TextDetector,
+    HIDDevice,
+    HIDConnectionEvent,
+    HIDInputReportEvent,
+    Gamepad,
+    GamepadButton,
+    GamepadEvent,
+    GamepadHapticActuator,
+    GamepadPose,
   };
 })

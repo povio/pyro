@@ -1591,6 +1591,46 @@
     return source;
   };
 
+  const displayAudioSource = (surface, rawAudio) => {
+    const hasProp = (k) => isObj(rawAudio) && k in rawAudio;
+    const restrictOwnAudio = hasProp('restrictOwnAudio') ? !!rawAudio.restrictOwnAudio : false;
+    const suppressLocalAudioPlayback = hasProp('suppressLocalAudioPlayback') ? !!rawAudio.suppressLocalAudioPlayback : false;
+    const baseSettings = () => ({
+      deviceId: displayId(surface) + ':audio',
+      sampleRate: AUDIO_RATE,
+      sampleSize: 16,
+      channelCount: 2,
+      echoCancellation: false,
+      autoGainControl: false,
+      noiseSuppression: false,
+      restrictOwnAudio,
+      suppressLocalAudioPlayback,
+    });
+    return {
+      kind: 'audio',
+      label: 'web-contents-media-stream://' + surface,
+      tracks: new Set(),
+      display: true,
+      props: O.assign({}, AUDIO_PROPS, { restrictOwnAudio: BOOL, suppressLocalAudioPlayback: BOOL }),
+      capabilities: () => ({
+        deviceId: displayId(surface) + ':audio',
+        sampleRate: { min: AUDIO_RATE, max: AUDIO_RATE },
+        sampleSize: { min: 16, max: 16 },
+        channelCount: { min: 1, max: 2 },
+        echoCancellation: [true, false],
+        autoGainControl: [true, false],
+        noiseSuppression: [true, false],
+      }),
+      settings: baseSettings,
+      select: () => baseSettings(),
+      pullAudio(count) {
+        const z = new Float32Array(count);
+        return [z, z.slice()];
+      },
+      stop() {},
+    };
+  };
+
   class BrowserCaptureMediaStreamTrack extends MediaStreamTrack {
     constructor(...args) {
       if (args[0] !== token) throw illegal('BrowserCaptureMediaStreamTrack');
@@ -1708,6 +1748,14 @@
       const track = createTrack(Cls, 'video', source, { constraints: copyConstraints(norm.raw), settings });
       const stream = new MediaStream();
       streams.get(stream).tracks.push(track);
+      if (read.audio) {
+        const audioSrc = displayAudioSource(surface, read.audio);
+        const audioTrack = createTrack(MediaStreamTrack, 'audio', audioSrc, {
+          constraints: isObj(read.audio) ? copyConstraints(read.audio) : {},
+          settings: audioSrc.settings(),
+        });
+        streams.get(stream).tracks.push(audioTrack);
+      }
       if (ctl) {
         ctl.track = track;
         ctl.surface = surface;

@@ -65,7 +65,8 @@ macro_rules! global_events {
 macro_rules! window_events {
     ($callback:ident!($($args:tt)*)) => {
         $callback!($($args)* [
-            "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message", "messageerror",
+            "afterprint", "beforeprint", "beforeunload", "gamepadconnected", "gamepaddisconnected",
+            "hashchange", "languagechange", "message", "messageerror",
             "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate", "rejectionhandled",
             "storage", "unhandledrejection", "unload"
         ])

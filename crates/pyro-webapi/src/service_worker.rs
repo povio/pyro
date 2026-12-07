@@ -124,7 +124,12 @@ pub(crate) enum QueryKind {
     /// `value`) or `getState`.
     Preload { op: String, value: String },
     /// Persistent notifications on this registration (`showNotification`, `getNotifications`, `close`).
-    ShowNotification { title: String, tag: String, options_json: String },
+    ShowNotification {
+        title: String,
+        tag: String,
+        options_json: String,
+        data: Option<crate::structured_clone::WireMessage>,
+    },
     GetNotifications { tag: String },
     CloseNotification(u64),
     NavigateClient { client: String, url: String },
@@ -567,6 +572,68 @@ struct StoredNotification {
     title: String,
     tag: String,
     options_json: String,
+    data: Option<crate::structured_clone::WireMessage>,
+}
+
+pub(crate) struct NotificationItem {
+    pub id: u64,
+    pub title: String,
+    pub options_json: String,
+    pub data: Option<crate::structured_clone::WireMessage>,
+}
+
+fn store_notification(
+    registration: &Registration,
+    title: String,
+    tag: String,
+    options_json: String,
+    data: Option<crate::structured_clone::WireMessage>,
+) -> u64 {
+    let nid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut list = registration.notifications.borrow_mut();
+    if !tag.is_empty() {
+        list.retain(|n| n.tag != tag);
+    }
+    list.push(StoredNotification { id: nid, title, tag, options_json, data });
+    nid
+}
+
+fn collect_notifications(registration: &Registration, tag: &str) -> Vec<NotificationItem> {
+    registration
+        .notifications
+        .borrow()
+        .iter()
+        .filter(|n| tag.is_empty() || n.tag == tag)
+        .map(|n| NotificationItem {
+            id: n.id,
+            title: n.title.clone(),
+            options_json: n.options_json.clone(),
+            data: n.data.as_ref().map(|w| w.clone_storage()),
+        })
+        .collect()
+}
+
+pub(crate) fn notifications_to_js<'s>(
+    s: &Scope<'s>,
+    items: &[NotificationItem],
+) -> JsResult<pyro_js::Value<'s>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = s.object();
+        obj.set_atom("id", s.number(item.id as f64))?;
+        obj.set_atom("title", s.string(&item.title))?;
+        let opts = s
+            .parse_json(&item.options_json)
+            .and_then(|v| v.as_object())
+            .unwrap_or_else(|| s.object());
+        if let Some(ref w) = item.data {
+            let data = crate::structured_clone::decode_message(s, w)?;
+            opts.set_atom("data", data)?;
+        }
+        obj.set_atom("options", opts.value())?;
+        out.push(obj.value());
+    }
+    s.array(&out).map(|a| a.value())
 }
 
 /// The least time between two update jobs the workers of one registration start.
@@ -1352,6 +1419,15 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
                 }
                 return;
             }
+            if let QueryKind::GetNotifications { tag } = kind {
+                let items = version
+                    .registration
+                    .upgrade()
+                    .map(|r| collect_notifications(&r, &tag))
+                    .unwrap_or_default();
+                version.run(move |s, _| crate::service_worker_scope::reply_notifications(s, id, &items));
+                return;
+            }
             let result = query(&version, kind);
             version.run(move |s, _| crate::service_worker_scope::reply(s, id, result));
         }
@@ -1599,7 +1675,7 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             Ok(String::new())
         }
         QueryKind::Preload { op, value } => preload_op(&registration, &op, &value),
-        QueryKind::ShowNotification { title, tag, options_json } => {
+        QueryKind::ShowNotification { title, tag, options_json, data } => {
             if registration.site == SiteContext::CrossSite {
                 return Err(("TypeError".into(), "No notification permission has been granted for this origin.".into()));
             }
@@ -1610,25 +1686,10 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             if !granted {
                 return Err(("TypeError".into(), "No notification permission has been granted for this origin.".into()));
             }
-            let nid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let mut list = registration.notifications.borrow_mut();
-            if !tag.is_empty() {
-                list.retain(|n| n.tag != tag);
-            }
-            list.push(StoredNotification { id: nid, title, tag, options_json });
+            store_notification(&registration, title, tag, options_json, data);
             Ok(String::new())
         }
-        QueryKind::GetNotifications { tag } => {
-            let mut out = Vec::new();
-            for n in registration.notifications.borrow().iter() {
-                if !tag.is_empty() && n.tag != tag {
-                    continue;
-                }
-                let opts = serde_json::from_str::<serde_json::Value>(&n.options_json).unwrap_or_else(|_| serde_json::json!({}));
-                out.push(serde_json::json!({ "id": n.id, "title": n.title, "options": opts }));
-            }
-            Ok(serde_json::Value::Array(out).to_string())
-        }
+        QueryKind::GetNotifications { .. } => Ok(String::new()),
         QueryKind::CloseNotification(nid) => {
             registration.notifications.borrow_mut().retain(|n| n.id != nid);
             Ok(String::new())
@@ -3045,14 +3106,12 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let title = a.get(1).to_string()?;
         let tag = a.get(2).to_string()?;
         let options_json = a.get(3).to_string()?;
-        let nid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if let Some(reg) = same_origin_registration(&page, reg_id) {
-            let mut list = reg.notifications.borrow_mut();
-            if !tag.is_empty() {
-                list.retain(|n| n.tag != tag);
-            }
-            list.push(StoredNotification { id: nid, title, tag, options_json });
-        }
+        let data = match a.opt(4) {
+            Some(v) if !v.is_undefined() => Some(crate::structured_clone::encode_for_storage(s, v)?),
+            _ => None,
+        };
+        let nid = same_origin_registration(&page, reg_id)
+            .map_or(0, |reg| store_notification(&reg, title, tag, options_json, data));
         Ok(s.number(nid as f64))
     })?;
     native.set_atom("addNotification", add_notif.value())?;
@@ -3060,17 +3119,10 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let page = crate::target::page_of(s)?;
         let reg_id = a.get(0).to_number()? as u64;
         let tag = a.get(1).to_string()?;
-        let mut out = Vec::new();
-        if let Some(reg) = same_origin_registration(&page, reg_id) {
-            for n in reg.notifications.borrow().iter() {
-                if !tag.is_empty() && n.tag != tag {
-                    continue;
-                }
-                let opts = serde_json::from_str::<serde_json::Value>(&n.options_json).unwrap_or_else(|_| serde_json::json!({}));
-                out.push(serde_json::json!({ "id": n.id, "title": n.title, "options": opts }));
-            }
-        }
-        Ok(s.string(&serde_json::Value::Array(out).to_string()))
+        let items = same_origin_registration(&page, reg_id)
+            .map(|reg| collect_notifications(&reg, &tag))
+            .unwrap_or_default();
+        notifications_to_js(s, &items)
     })?;
     native.set_atom("listNotifications", list_notifs.value())?;
     let remove_notif = s.function("removeNotification", |s, _, a| {
