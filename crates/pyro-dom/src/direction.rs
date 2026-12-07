@@ -316,6 +316,86 @@ pub fn lang_range_matches(tag: &str, range: &str) -> bool {
     true
 }
 
+/// Step one visual character left or right inside `text` according to UAX #9.
+/// Returns `None` for pure-ASCII text or when moving past the start/end edge.
+pub fn visual_character_step(
+    text: &str,
+    utf16_offset: u32,
+    right: bool,
+    base_rtl: bool,
+    prev_slot: Option<usize>,
+) -> Option<(u32, usize)> {
+    if text.is_empty() || text.is_ascii() {
+        return None;
+    }
+    let default_level = if base_rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
+    let bidi = unicode_bidi::BidiInfo::new(text, Some(default_level));
+    let para = bidi.paragraphs.first()?;
+    if para.range.end != text.len() {
+        return None;
+    }
+    let (levels, runs) = bidi.visual_runs(para, 0..text.len());
+    let mut u16_at = vec![0u32; text.len() + 1];
+    let mut u16_pos = 0u32;
+    for (b_idx, ch) in text.char_indices() {
+        u16_at[b_idx] = u16_pos;
+        u16_pos += ch.len_utf16() as u32;
+    }
+    u16_at[text.len()] = u16_pos;
+    // Build visual characters `(start_u16, end_u16, is_rtl)` in visual left-to-right order.
+    let mut vis: Vec<(u32, u32, bool)> = Vec::new();
+    for run in runs {
+        let rtl = levels[run.start].is_rtl();
+        let mut chars: Vec<(u32, u32, bool)> = text[run.clone()]
+            .char_indices()
+            .map(|(rel, ch)| (u16_at[run.start + rel], u16_at[run.start + rel + ch.len_utf8()], rtl))
+            .collect();
+        if rtl {
+            chars.reverse();
+        }
+        vis.extend(chars);
+    }
+    let k = vis.len();
+    if k == 0 {
+        return None;
+    }
+    let left_edge = |c: (u32, u32, bool)| if c.2 { c.1 } else { c.0 };
+    let right_edge = |c: (u32, u32, bool)| if c.2 { c.0 } else { c.1 };
+
+    let slot = if let Some(s) = prev_slot.filter(|&s| s <= k) {
+        s
+    } else if utf16_offset >= u16_pos {
+        let m = vis.iter().position(|c| c.1 == u16_pos)?;
+        if vis[m].2 { m } else { m + 1 }
+    } else {
+        let m = vis.iter().position(|c| c.0 <= utf16_offset && utf16_offset < c.1)?;
+        if vis[m].2 { m + 1 } else { m }
+    };
+
+    let next_slot = if right {
+        if slot >= k {
+            return None;
+        }
+        slot + 1
+    } else {
+        if slot == 0 {
+            return None;
+        }
+        slot - 1
+    };
+
+    let next_offset = if next_slot == 0 {
+        left_edge(vis[0])
+    } else if next_slot == k {
+        right_edge(vis[k - 1])
+    } else if right {
+        left_edge(vis[next_slot])
+    } else {
+        right_edge(vis[next_slot - 1])
+    };
+    Some((next_offset, next_slot))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +420,33 @@ mod tests {
         assert_eq!(text_direction("abc"), Some(Direction::Ltr));
         assert_eq!(text_direction("123 \u{5d0}"), Some(Direction::Rtl));
         assert_eq!(text_direction("123"), None);
+    }
+
+    #[test]
+    fn visual_bidi_character_stepping() {
+        let rtl = "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}";
+        let (off, s1) = visual_character_step(rtl, 4, true, true, None).unwrap();
+        let (off, _) = visual_character_step(rtl, off, true, true, Some(s1)).unwrap();
+        assert_eq!(off, 2);
+        let (off, s1) = visual_character_step(rtl, 2, false, false, None).unwrap();
+        let (off, _) = visual_character_step(rtl, off, false, false, Some(s1)).unwrap();
+        assert_eq!(off, 4);
+
+        let mixed = "abc \u{5d0}\u{5d1}\u{5d2}\u{5d3} def";
+        let mut off = 4;
+        let mut slot = None;
+        for _ in 0..3 {
+            let (no, ns) = visual_character_step(mixed, off, true, false, slot).unwrap();
+            off = no;
+            slot = Some(ns);
+        }
+        assert_eq!(off, 11);
+        slot = None;
+        for _ in 0..3 {
+            let (no, ns) = visual_character_step(mixed, off, false, false, slot).unwrap();
+            off = no;
+            slot = Some(ns);
+        }
+        assert_eq!(off, 4);
     }
 }
