@@ -772,6 +772,26 @@ impl ListenerInvoker for Invoker<'_> {
                 swapped = Some(cs.set_current_event(Some(ev.value())));
             }
             if is_handler {
+                let direct_handler = callback_realm.is_some()
+                    && owner.is_function()
+                    && {
+                        let ty = &*self.event.state.borrow().ty;
+                        !(ty == "error" && self.page.is_window_key(current)) && ty != "beforeunload"
+                    };
+                if direct_handler {
+                    let Some(handler) = cs.rehome(owner.value()).as_object() else { return Ok(()) };
+                    let call_this = cs.rehome(this.value()).as_object();
+                    let call_ev = cs.rehome(ev.value());
+                    let result = handler.call(call_this, &[call_ev])?;
+                    if result.is_boolean() && !result.to_bool() {
+                        if let Some(event) = ev.value().as_object() {
+                            if let Some(prevent) = event.get_atom("preventDefault")?.as_object() {
+                                prevent.call(Some(event), &[])?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 // The trampoline runs in its own realm and calls the handler.
                 fo.call(Some(this), &[ev.value()])?;
                 return Ok(());

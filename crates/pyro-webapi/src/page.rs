@@ -164,6 +164,7 @@ pub struct PageDom {
     /// unpartitioned cookies are then not blocked (`crate::storage_access`).
     pub(crate) storage_access_granted: Cell<bool>,
     agent_cluster: RefCell<AgentCluster>,
+    origin_keyed: Cell<bool>,
     /// HTML "sticky activation": the user interacted with the document.
     sticky_activation: Cell<bool>,
     /// Activation that automation granted without any input (a CDP evaluation with `userGesture`,
@@ -1470,6 +1471,7 @@ impl PageDom {
             credentialless_root: std::cell::OnceCell::new(),
             storage_access_granted: Cell::new(false),
             agent_cluster: RefCell::new(AgentCluster { group: AgentClusterGroup::default(), origin: "".into() }),
+            origin_keyed: Cell::new(false),
             sticky_activation: Cell::new(false),
             automation_activation: Cell::new(false),
             flushing_iframes: Cell::new(false),
@@ -2327,6 +2329,12 @@ impl PageDom {
     }
     pub fn document_domain(&self) -> Option<String> {
         self.document_domain.borrow().clone()
+    }
+    pub fn set_origin_keyed(&self, keyed: bool) {
+        self.origin_keyed.set(keyed);
+    }
+    pub fn origin_keyed(&self) -> bool {
+        self.origin_keyed.get()
     }
     /// Browser-owned sandbox policy: the sandboxed forms browsing context flag.
     pub fn set_storage_access_sandboxed(&self, sandboxed: bool) {

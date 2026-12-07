@@ -4890,6 +4890,10 @@ impl Browser {
                 let requested =
                     resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
                 host.record_origin_keying(&origin, requested);
+                page_dom.set_origin_keyed(host.origin_keyed(&origin));
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
+                    page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
+                }
             }
         }
         // HTML "enforce a response's cross-origin opener policy": a top-level document whose
@@ -4911,7 +4915,7 @@ impl Browser {
                                 let requested = resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
                                 host.record_origin_keying(&origin, requested);
                             }
-                            if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
+                            if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
                                 page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
                             }
                         }
@@ -5015,7 +5019,7 @@ impl Browser {
         page_dom.set_document_isolation(isolation);
         if isolation != 0 {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
                     page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
                 }
             }

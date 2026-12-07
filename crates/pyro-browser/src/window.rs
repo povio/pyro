@@ -282,6 +282,13 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
             if Rc::ptr_eq(&inc_host, &host) && host.same_origin_domain(inc_key, target) {
                 return Ok(s.boolean(true));
             }
+            if !Rc::ptr_eq(&inc_host, &host) {
+                if let (Some(a), Some(b)) = (inc_host.frame(inc_key), host.frame(target)) {
+                    if crate::frames::frames_same_origin_domain(&a, &b) {
+                        return Ok(s.boolean(true));
+                    }
+                }
+            }
             // Active-but-not-fully-active documents or cross-browsing-context same-origin popups:
             // if neither document modified `document.domain`, allow when they share the same origin
             // (or if the target frame is no longer attached to `host`).
@@ -630,7 +637,7 @@ impl JsClass for Window {
                 if child.is_some() {
                     pyro_webapi::note_window_access(&w.target.page, "indexed");
                 }
-                child.map(|target| host.window_value(s, key, target)).transpose()
+                child.map(|target| host.window_value_for_incumbent(s, key, target)).transpose()
             }
             _ => Ok(None),
         });
@@ -676,7 +683,8 @@ impl JsClass for Window {
             match (w.frames.upgrade(), w.frame) {
                 // The window of a document the frame left has no message port: nothing it posts to itself
                 // reaches the document the frame shows now.
-                (Some(host), Some(key)) if !host.owns_realm(key, s.realm().id()) => {}
+                (Some(host), Some(key))
+                    if !host.page_dom(key).is_some_and(|active| Rc::ptr_eq(&active, &w.target.page)) => {}
                 (Some(host), Some(key)) => {
                     crate::frames::post_message(s, &a, crate::frames::incumbent_window(), &host, key)?
                 }
@@ -1520,7 +1528,7 @@ pub(crate) fn refresh_frame_indices(
         let get = scope.function("get frame", move |s, _, _| {
             let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
             let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
-            host.window_value(s, key, target)
+            host.window_value_for_incumbent(s, key, target)
         })?;
         define
             .get(&scope)

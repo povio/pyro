@@ -13,6 +13,14 @@ pub struct Candidate {
     pub density: f64,
 }
 
+/// Parsed candidate before resolving 1D/2D `sizes` into pixel density.
+struct ParsedCandidate {
+    url: String,
+    density: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+}
+
 /// HTML "parse a srcset attribute". A width descriptor becomes a density
 /// against `source_width` (CSS px, the `sizes` source size). Candidates whose
 /// descriptors are invalid (HTML's descriptor parser: a `w` integer above 0,
@@ -21,6 +29,10 @@ pub struct Candidate {
 /// parenthesized run inside the descriptors does not end the candidate at
 /// its commas.
 pub fn parse_srcset(input: &str, source_width: f64) -> Vec<Candidate> {
+    resolve_candidates(parse_srcset_raw(input), ParsedSourceSize::Width(source_width), None)
+}
+
+fn parse_srcset_raw(input: &str) -> Vec<ParsedCandidate> {
     let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r');
     let chars: Vec<char> = input.chars().collect();
     let mut out = Vec::new();
@@ -109,20 +121,46 @@ pub fn parse_srcset(input: &str, source_width: f64) -> Vec<Candidate> {
         if url.is_empty() {
             continue;
         }
-        let Some((density, width)) = parse_descriptors(&descriptors) else { continue };
-        let density = match (density, width) {
-            (Some(d), _) => d,
-            // A zero source size makes the density infinite (natural size 0).
-            (None, Some(w)) if source_width >= 0.0 => w / source_width,
-            _ => 1.0,
-        };
-        out.push(Candidate { url, density });
+        let Some((density, width, height)) = parse_descriptors(&descriptors) else { continue };
+        out.push(ParsedCandidate { url, density, width, height });
     }
 }
 
-/// HTML's srcset descriptor parser: the `x` density and `w` width, or `None`
-/// on an error. Integers of any size are valid (read as f64).
-fn parse_descriptors(descriptors: &[String]) -> Option<(Option<f64>, Option<f64>)> {
+fn resolve_candidates(
+    raw: Vec<ParsedCandidate>,
+    size: ParsedSourceSize,
+    attr_aspect: Option<f64>,
+) -> Vec<Candidate> {
+    raw.into_iter()
+        .map(|c| {
+            let density = match (c.density, c.width) {
+                (Some(d), _) => d,
+                (None, Some(w)) => {
+                    let source_width = match size {
+                        ParsedSourceSize::Width(sw) => sw,
+                        ParsedSourceSize::Fit { fit, width, height } => {
+                            let aspect = c.height.map(|h| w / h).or(attr_aspect);
+                            match aspect {
+                                Some(r) => match fit {
+                                    FitMode::Contain => width.min(height * r),
+                                    FitMode::Cover => width.max(height * r),
+                                },
+                                None => width,
+                            }
+                        }
+                    };
+                    if source_width >= 0.0 { w / source_width } else { 1.0 }
+                }
+                _ => 1.0,
+            };
+            Candidate { url: c.url, density }
+        })
+        .collect()
+}
+
+/// HTML's srcset descriptor parser: the `x` density, `w` width, and optional `h` height,
+/// or `None` on an error. Integers of any size are valid (read as f64).
+fn parse_descriptors(descriptors: &[String]) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
     let (mut density, mut width, mut height) = (None, None::<f64>, None::<f64>);
     for descriptor in descriptors {
         let (number, unit) = descriptor.split_at(descriptor.len() - descriptor.chars().last()?.len_utf8());
@@ -151,7 +189,7 @@ fn parse_descriptors(descriptors: &[String]) -> Option<(Option<f64>, Option<f64>
     if height.is_some() && width.is_none() {
         return None;
     }
-    Some((density, width))
+    Some((density, width, height))
 }
 
 /// An HTML valid non-negative integer: ASCII digits only.
@@ -267,7 +305,6 @@ impl Dom {
         let i = self.check(img).ok()?;
         let lazy = self.n(i).element().and_then(|e| e.attr_local(&markup5ever::local_name!("loading"))).is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
         let auto = auto_width.filter(|_| lazy);
-        let source_size = |sizes: Option<&str>, viewport: &Viewport| source_size_auto(sizes, viewport, auto);
         let parent = self.n(i).parent;
         let html =
             |idx: u32, local: &str| self.n(idx).element().is_some_and(|e| e.is_html() && &*e.name.local == local);
@@ -292,13 +329,20 @@ impl Dom {
                         // concrete width.
                         let own = e.attr_local(&markup5ever::local_name!("sizes"));
                         let img_sizes = self.n(i).element().and_then(|img| img.attr_local(&markup5ever::local_name!("sizes")));
-                        let width = match (own, img_sizes) {
+                        let size = match (own, img_sizes) {
                             (None, Some(sizes)) if sizes.split(',').next().is_some_and(|f| f.trim().eq_ignore_ascii_case("auto")) => {
-                                source_size_auto(Some(sizes), viewport, auto)
+                                parse_source_size_auto(Some(sizes), viewport, auto)
                             }
-                            _ => source_size(own, viewport),
+                            _ => parse_source_size_auto(own, viewport, auto),
                         };
-                        let candidates = parse_srcset(srcset, width);
+                        let source_has_dim = e.attr_local(&markup5ever::local_name!("width")).is_some()
+                            || e.attr_local(&markup5ever::local_name!("height")).is_some();
+                        let aspect = if source_has_dim {
+                            element_attr_aspect_ratio(e)
+                        } else {
+                            self.n(i).element().and_then(element_attr_aspect_ratio)
+                        };
+                        let candidates = resolve_candidates(parse_srcset_raw(srcset), size, aspect);
                         if let Some(c) = pick_candidate(&candidates, viewport.device_scale_factor) {
                             return Some(c.clone());
                         }
@@ -315,8 +359,8 @@ impl Dom {
     fn own_srcset_source(&self, img: u32, viewport: &Viewport, auto: Option<f64>) -> Option<Candidate> {
         let e = self.n(img).element()?;
         let srcset = e.attr_local(&markup5ever::local_name!("srcset"))?;
-        let mut candidates =
-            parse_srcset(srcset, source_size_auto(e.attr_local(&markup5ever::local_name!("sizes")), viewport, auto));
+        let size = parse_source_size_auto(e.attr_local(&markup5ever::local_name!("sizes")), viewport, auto);
+        let mut candidates = resolve_candidates(parse_srcset_raw(srcset), size, element_attr_aspect_ratio(e));
         let has_width = srcset_has_width_descriptor(srcset);
         if let Some(src) = e.attr_local(&markup5ever::local_name!("src")).filter(|src| !src.is_empty()) {
             if !has_width && !candidates.iter().any(|c| c.density == 1.0) {
@@ -359,31 +403,100 @@ pub fn srcset_has_width_descriptor(srcset: &str) -> bool {
 /// that match nothing; no media types). The first entry whose condition matches gives the size,
 /// else the entry without one, else `100vw`. Font-relative units use the initial font (Stylo's
 /// fallback metrics: `ex` and `ch` are 0.5em).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FitMode {
+    Contain,
+    Cover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ParsedSourceSize {
+    Width(f64),
+    Fit { fit: FitMode, width: f64, height: f64 },
+}
+
+impl ParsedSourceSize {
+    fn fallback_width(self) -> f64 {
+        match self {
+            Self::Width(w) | Self::Fit { width: w, .. } => w,
+        }
+    }
+}
+
+/// Positive integer `width / height` aspect ratio from HTML dimension attributes, if both are present.
+fn element_attr_aspect_ratio(e: &crate::node::ElementData) -> Option<f64> {
+    let parse_dim = |name| {
+        let s = e.attr_local(name)?.trim();
+        let end = s.bytes().take_while(u8::is_ascii_digit).count();
+        if end == 0 {
+            return None;
+        }
+        s[..end].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let width_attr = markup5ever::local_name!("width");
+    let height_attr = markup5ever::local_name!("height");
+    let w = parse_dim(&width_attr)?;
+    let h = parse_dim(&height_attr)?;
+    Some(w / h)
+}
+
 /// [`source_size`] with HTML's `auto`: a first entry `auto` is `auto` (the lazy image's concrete
 /// width) when given, else left out.
 pub fn source_size_auto(sizes: Option<&str>, viewport: &Viewport, auto: Option<f64>) -> f64 {
-    let Some(sizes) = sizes else { return source_size(None, viewport) };
-    let entries = split_top_level_commas(sizes);
-    if entries.first().is_some_and(|first| first.trim().eq_ignore_ascii_case("auto")) {
-        if let Some(width) = auto {
-            return width.max(0.0);
-        }
-        let rest = entries[1..].join(",");
-        return source_size(if rest.trim().is_empty() { None } else { Some(&rest) }, viewport);
-    }
-    source_size(Some(sizes), viewport)
+    parse_source_size_auto(sizes, viewport, auto).fallback_width()
 }
 
 pub fn source_size(sizes: Option<&str>, viewport: &Viewport) -> f64 {
+    parse_source_size(sizes, viewport).fallback_width()
+}
+
+fn parse_source_size_auto(sizes: Option<&str>, viewport: &Viewport, auto: Option<f64>) -> ParsedSourceSize {
+    let Some(sizes) = sizes else { return parse_source_size(None, viewport) };
+    let entries = split_top_level_commas(sizes);
+    if entries.first().is_some_and(|first| first.trim().eq_ignore_ascii_case("auto")) {
+        if let Some(width) = auto {
+            return ParsedSourceSize::Width(width.max(0.0));
+        }
+        let rest = entries[1..].join(",");
+        return parse_source_size(if rest.trim().is_empty() { None } else { Some(&rest) }, viewport);
+    }
+    parse_source_size(Some(sizes), viewport)
+}
+
+fn parse_size_spec(
+    context: &style::parser::ParserContext,
+    input: &mut cssparser::Parser<'_>,
+) -> Result<(Option<FitMode>, style::values::specified::Length, Option<style::values::specified::Length>), style_traits::ParseError> {
+    use style::values::specified::Length;
+    let fit = input
+        .try_parse(|i| i.expect_ident_matching("contain").map(|()| FitMode::Contain))
+        .or_else(|_| input.try_parse(|i| i.expect_ident_matching("cover").map(|()| FitMode::Cover)))
+        .ok();
+    if let Some(fit) = fit {
+        let w = Length::parse_non_negative(context, input)?;
+        let h = Length::parse_non_negative(context, input)?;
+        Ok((Some(fit), w, Some(h)))
+    } else {
+        let w = Length::parse_non_negative(context, input)?;
+        Ok((None, w, None))
+    }
+}
+
+fn parse_source_size(sizes: Option<&str>, viewport: &Viewport) -> ParsedSourceSize {
     use style::context::QuirksMode;
+    use style::dom::AttributeTracker;
+    use style::parser::ParserContext;
+    use style::queries::{FeatureType, QueryCondition};
     use style::servo_arc::Arc;
-    use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
-    let default = f64::from(viewport.width);
+    use style::stylesheets::{CssRuleType, CustomMediaEvaluator, Origin, UrlExtraData};
+    use style::values::computed::{self, ToComputedValue};
+
+    let default = ParsedSourceSize::Width(f64::from(viewport.width));
     let Some(sizes) = sizes else { return default };
     crate::stylo::enable_features();
     let Ok(url) = url::Url::parse("about:blank") else { return default };
     let url = UrlExtraData(Arc::new(url));
-    let context = style::parser::ParserContext::new(
+    let context = ParserContext::new(
         Origin::Author,
         &url,
         Some(CssRuleType::Style),
@@ -394,14 +507,55 @@ pub fn source_size(sizes: Option<&str>, viewport: &Viewport) -> f64 {
         None,
         Default::default(),
     );
-    // An entry whose size divides by zero is invalid (Chromium; Stylo would compute NaN, or
-    // clamp an infinity): left out before Stylo sees the list.
-    let kept: Vec<&str> = split_top_level_commas(sizes).into_iter().filter(|entry| !divides_by_zero(entry)).collect();
-    let sizes = kept.join(",");
-    let mut parser = cssparser::Parser::new(&sizes);
-    let list = style::values::specified::source_size_list::SourceSizeList::parse(&context, &mut parser);
     let device = sizes_device(viewport);
-    f64::from(list.evaluate(&device, QuirksMode::NoQuirks).to_f32_px())
+    let mut parser = cssparser::Parser::new(sizes);
+    loop {
+        let start = parser.position();
+        let entry = parser.parse_until_before(cssparser::Delimiter::Comma, |input| -> Result<_, style_traits::ParseError> {
+            if let Ok(parsed) = input.try_parse(|i| -> Result<_, style_traits::ParseError> {
+                let cond = QueryCondition::parse(&context, i, FeatureType::Media)?;
+                let (fit, w, h) = parse_size_spec(&context, i)?;
+                i.expect_exhausted()?;
+                Ok((Some(cond), fit, w, h))
+            }) {
+                return Ok(parsed);
+            }
+            let (fit, w, h) = parse_size_spec(&context, input)?;
+            input.expect_exhausted()?;
+            Ok((None, fit, w, h))
+        });
+        let raw_entry = parser.slice_from(start);
+        if let Ok((condition, fit, w, h)) = entry {
+            if !divides_by_zero(raw_entry) {
+                let result = computed::Context::for_media_query_evaluation(&device, QuirksMode::NoQuirks, |eval_ctx| {
+                    let matched = condition.as_ref().is_none_or(|c| {
+                        c.matches(eval_ctx, &mut CustomMediaEvaluator::none(), &mut AttributeTracker::new_dummy())
+                            .to_bool(false)
+                    });
+                    if !matched {
+                        return None;
+                    }
+                    let w_px = f64::from(app_units::Au::from(w.to_computed_value(eval_ctx)).to_f32_px());
+                    Some(match (fit, h) {
+                        (Some(fit), Some(h)) => {
+                            let h_px = f64::from(app_units::Au::from(h.to_computed_value(eval_ctx)).to_f32_px());
+                            ParsedSourceSize::Fit { fit, width: w_px, height: h_px }
+                        }
+                        _ => ParsedSourceSize::Width(w_px),
+                    })
+                });
+                if let Some(size) = result {
+                    return size;
+                }
+            }
+        }
+        match parser.next() {
+            Ok(&cssparser::Token::Comma) => {}
+            Err(_) => break,
+            _ => unreachable!(),
+        }
+    }
+    default
 }
 
 /// `s` split at its commas outside parentheses and brackets.

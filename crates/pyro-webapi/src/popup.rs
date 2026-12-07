@@ -463,6 +463,9 @@ impl PopupData {
             if page.document_isolation() != self.page.document_isolation() {
                 return false;
             }
+            if page.origin_keyed() || self.page.origin_keyed() {
+                return page.origin_key() == self.page.origin_key();
+            }
             let da = self.page.document_domain();
             let db = page.document_domain();
             return match (da, db) {

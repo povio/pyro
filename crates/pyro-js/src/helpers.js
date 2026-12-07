@@ -763,7 +763,7 @@
     // hooks (species, spreading, iteration). `coop` is the engine's shared flag array
     // (`[true]` while a document names a COOP reporting endpoint).
     windowProxy(standIn, target, child, deny, coop) {
-      const ALWAYS = { __proto__: null, closed: 1, close: 1, focus: 1, blur: 1 };
+      const ALWAYS = { __proto__: null, closed: 1, close: 1, focus: 1, blur: 1, postMessage: 1 };
       const SELF = { __proto__: null, window: 1, self: 1, frames: 1, globalThis: 1, top: 1, parent: 1 };
       const CROSS_GETTERS = { __proto__: null, window: 1, self: 1, frames: 1, top: 1, parent: 1, location: 1, opener: 1, closed: 1, length: 1 };
       const CROSS_METHODS = { __proto__: null, close: 1, focus: 1, blur: 1, postMessage: 1 };
@@ -922,6 +922,13 @@
           if (SELF[k]) return proxy;
           if (w === null) return k in expandos ? expandos[k] : fromStandIn(k);
           if (k === 'opener') return fromStandIn(k);
+          if (isIndex(k)) {
+            const c = child(k);
+            if (c !== undefined) {
+              if (coop[0] === true) note('indexed');
+              return c;
+            }
+          }
           const value = reflectGet(w, k, w);
           // COOP access reporting: `w[0]` of a window of the same origin reaches its child window
           // (an index with no child reports nothing, as for a cross-origin one).
