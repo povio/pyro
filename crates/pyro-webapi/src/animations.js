@@ -50,6 +50,10 @@
   const inlineStyle = el => (SVGElement_ !== null && el instanceof SVGElement_ ? svgInlineStyle : htmlInlineStyle)(el);
   const setProperty = CSSStyleDeclaration.prototype.setProperty;
   const getPropertyValue = CSSStyleDeclaration.prototype.getPropertyValue;
+  const getPropertyPriority = CSSStyleDeclaration.prototype.getPropertyPriority;
+  const cssTextDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'cssText');
+  const ownerDocumentGetter = getter(Node.prototype, 'ownerDocument');
+  const createElementNS = Document.prototype.createElementNS;
   const computedStyle = globalThis.getComputedStyle;
   // A computed style is its own `CSSStyleProperties` class, not a `CSSStyleDeclaration`: the
   // declaration's `getPropertyValue` is an illegal invocation on it. Taken from the first one
@@ -1975,13 +1979,12 @@
   }
   function replaceAtNextFrame(a) {
     if (!a.effect) return;
-    if (replaceTriggers.size === 0) {
-      const run = () => {
+    if (replaceTriggers.size === 0 && !native.requestRenderingUpdate()) {
+      schedule(0, () => {
         const list = [...replaceTriggers];
         replaceTriggers.clear();
         for (const t of list) if (t.effect) removeReplaced(t);
-      };
-      if (requestFrame !== null) apply(requestFrame, globalThis, [run]); else schedule(0, run);
+      });
     }
     replaceTriggers.add(a);
   }
@@ -1991,6 +1994,7 @@
   // during HTML "update the rendering" Step 11).
   let stepEvents = null;
   let stepRemoves = null;
+  const pendingFrameEvents = [];
   function queueEvent(a, type, currentTime, time = timelineTime(a.timeline), targetQueue = stepEvents) {
     let tt = time;
     // (On a progress-based timeline the times are percentages: CSSNumberish.)
@@ -2001,27 +2005,55 @@
     const event = new AnimationPlaybackEvent(type, { currentTime, timelineTime: tt });
     if (targetQueue !== null) {
       targetQueue.push([a, event]);
+    } else if (type === 'cancel' && native.requestRenderingUpdate()) {
+      pendingFrameEvents.push([a, event]);
     } else {
       schedule(0, () => { apply(dispatch, a.self, [event]); });
     }
   }
 
   const dueFinished = new Set();
+  function collectReplacementCandidates() {
+    if (live.size < 2) return;
+    const byTarget = new Map();
+    for (const o of live) {
+      const a = animations.get(o);
+      if (!a || !a.effect || !a.effect.target || playStateOf(a) !== 'finished') continue;
+      if (computedTimingOf(a.effect).activeTime === null) continue;
+      if (a.replaceState !== 'active' && a.replaceState !== 'persisted' && !a.cssOwner) continue;
+      let byPseudo = byTarget.get(a.effect.target);
+      if (!byPseudo) { byPseudo = new Map(); byTarget.set(a.effect.target, byPseudo); }
+      const pseudo = a.effect.pseudo ?? null;
+      let entry = byPseudo.get(pseudo);
+      if (!entry) { entry = { count: 0, active: false, rep: a }; byPseudo.set(pseudo, entry); }
+      entry.count++;
+      if (!a.cssOwner && a.replaceState === 'active') entry.active = true;
+    }
+    for (const byPseudo of byTarget.values()) {
+      for (const entry of byPseudo.values()) {
+        if (entry.count >= 2 && entry.active) replaceTriggers.add(entry.rep);
+      }
+    }
+  }
   function flushDueFinished() {
     const hasDue = dueFinished.size > 0;
-    const hasReplace = replaceTriggers.size > 0;
-    if (!hasDue && !hasReplace) return;
+    const hasPendingEvents = pendingFrameEvents.length > 0;
     const prevStep = stepEvents;
     const prevRemoves = stepRemoves;
     stepEvents = [];
     stepRemoves = [];
+    if (hasPendingEvents) {
+      const queued = pendingFrameEvents.splice(0, pendingFrameEvents.length);
+      if (queued.length > 1) queued.sort((x, y) => compareComposite(x[0], y[0]));
+      for (const item of queued) stepEvents.push(item);
+    }
     if (hasDue) {
       const list = Array.from(dueFinished);
       dueFinished.clear();
       for (let i = 0; i < list.length; i++) {
         const entry = list[i];
         if (entry.a.timerGen !== entry.gen) continue;
-        updateFinished(entry.a, false, false);
+        updateFinished(entry.a, false, true);
         if (entry.a.timerGen === entry.gen + 1 && playStateOf(entry.a) === 'running') {
           const left = (entry.target - currentTimeOf(entry.a)) / entry.a.rate;
           if (left >= 0 && left < 1) {
@@ -2035,6 +2067,7 @@
         }
       }
     }
+    collectReplacementCandidates();
     if (replaceTriggers.size > 0) {
       const list = [...replaceTriggers];
       replaceTriggers.clear();
@@ -2252,15 +2285,10 @@
         setTimelineOf(a, v);
         return;
       }
-      const previous = playStateOf(a);
-      const ct = currentTimeOf(a);
       a.timeline = v;
       if (a.startTime !== null) a.holdTime = null;
       // (A timeline cleared keeps the start time: the animation runs on with no current time until
       // a timeline gives it one; Chrome, WPT web-animations `setting-the-timeline-of-an-animation`.)
-      if ((previous === 'finished' || previous === 'running') && v !== null) {
-        if (ct !== null) silentlySetCurrentTime(a, ct);
-      }
       updateFinished(a, false, false);
       scheduleReplacementCheck(a);
     }
@@ -2511,10 +2539,6 @@
         }
       }
       const style = inlineStyle(target);
-      const writeProp = (prop, nextVal) => {
-        if (style.getPropertyValue(prop) === nextVal && style.getPropertyPriority(prop) === '') return;
-        apply(setProperty, style, [prop, nextVal]);
-      };
       const writes = [];
       try {
         const physProps = new Set();
@@ -2550,7 +2574,29 @@
         }
         for (const st of suppressed) report(st);
       }
-      for (const [prop, val] of writes) writeProp(prop, val);
+      const pending = [];
+      for (const [prop, val] of writes) {
+        if (apply(getPropertyValue, style, [prop]) === val && apply(getPropertyPriority, style, [prop]) === '') continue;
+        pending.push([prop, val]);
+      }
+      if (pending.length === 1) {
+        apply(setProperty, style, pending[0]);
+      } else if (pending.length > 1) {
+        const doc = ownerDocumentGetter(target);
+        let batched = false;
+        if (doc && cssTextDesc && createElementNS) {
+          try {
+            const scratch = htmlInlineStyle(apply(createElementNS, doc, ['http://www.w3.org/1999/xhtml', 'div']));
+            apply(cssTextDesc.set, scratch, [apply(cssTextDesc.get, style, [])]);
+            for (const [prop, val] of pending) apply(setProperty, scratch, [prop, val]);
+            apply(cssTextDesc.set, style, [apply(cssTextDesc.get, scratch, [])]);
+            batched = true;
+          } catch {}
+        }
+        if (!batched) {
+          for (const p of pending) apply(setProperty, style, p);
+        }
+      }
     }
   }
   for (const type of HANDLERS) {
