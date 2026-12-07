@@ -210,10 +210,29 @@ pub(crate) fn retain_replacement_style(
 ) {
     let Some(parent) = dom.parent_element(wrapper).ok().flatten() else { return };
     let Some(element) = dom.parent_element(text).ok().flatten() else { return };
-    for kind in [Kind::Foreground, Kind::Background] {
-        let color = effective(page, dom, kind, text);
-        if color == effective(page, dom, kind, parent) { continue; }
-        if let Some(format) = Format::parse(kind, &color) {
+    let size_bucket = |value: &str| {
+        value.strip_suffix("px").and_then(|v| v.parse::<f32>().ok()).map(|px| {
+            (1 + FONT_PX.windows(2).take_while(|pair| px >= (pair[0] + pair[1]) / 2.).count()).to_string()
+        })
+    };
+    let size_target = editing::editing_host(dom, text)
+        .and_then(|host| script_carrier(page, dom, text, host))
+        .filter(|&(carrier, _)| carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
+        .and_then(|(carrier, _)| dom.parent_element(carrier).ok().flatten())
+        .unwrap_or(text);
+    for kind in [Kind::Foreground, Kind::Background, Kind::Family, Kind::Size] {
+        let target = if kind == Kind::Size { size_target } else { text };
+        let val = effective(page, dom, kind, target);
+        let parent_val = effective(page, dom, kind, parent);
+        let raw = if kind == Kind::Size {
+            let Some(v) = size_bucket(&val) else { continue };
+            if size_bucket(&parent_val).as_deref() == Some(v.as_str()) { continue; }
+            v
+        } else {
+            if val == parent_val { continue; }
+            val
+        };
+        if let Some(format) = Format::parse(kind, &raw) {
             let mut slot = page.typing_values.borrow_mut();
             let pending = pending_at(&mut slot, range);
             if !pending.values.iter().any(|f| f.kind == kind) { pending.values.push(format); }
@@ -229,6 +248,24 @@ pub(crate) fn retain_replacement_style(
         let active = enabled(element);
         if active != enabled(parent) && toggle_state(page, range, tag).is_none() {
             set_toggle(page, range, tag, active);
+        }
+    }
+    let authored = super::decoration::Lines::at(page, dom, text);
+    let base = super::decoration::Lines::at(page, dom, parent);
+    if authored != base {
+        let mut slot = page.typing_values.borrow_mut();
+        let pending = pending_at(&mut slot, range);
+        if pending.decoration.is_none() {
+            pending.decoration = Some(authored);
+        }
+    }
+    if let Some(host) = editing::editing_host(dom, text) {
+        if let Some((carrier, tag)) = script_carrier(page, dom, text, host) {
+            if (carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
+                && toggle_state(page, range, tag).is_none()
+            {
+                set_toggle(page, range, tag, true);
+            }
         }
     }
 }
@@ -851,6 +888,24 @@ fn script_carrier(_page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Opt
     None
 }
 
+/// Return whether `sub` and `sup` ancestors are present up to `host`.
+pub(super) fn script_states(dom: &Dom, node: NodeId, host: NodeId) -> (bool, bool) {
+    let (mut has_sub, mut has_sup) = (false, false);
+    let mut cur = dom.parent_element(node).ok().flatten();
+    while let Some(el) = cur {
+        if dom.element(el).is_ok_and(|e| e.is_html()) {
+            match editing::local(dom, el).as_str() {
+                "sub" => has_sub = true,
+                "sup" => has_sup = true,
+                _ => {}
+            }
+        }
+        if el == host { break; }
+        cur = dom.parent_element(el).ok().flatten();
+    }
+    (has_sub, has_sup)
+}
+
 /// The innermost effective alignment supplies the selected run's command
 /// state, including when a superscript is nested inside a subscript.
 pub(super) fn selected_script(page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Option<&'static str> {
@@ -866,17 +921,31 @@ pub(super) fn change_selected_script(
     let (selection, remove) = {
         let dom = page.dom.borrow();
         let selection = super::inline_texts(page, &dom, host, start, end);
-        let Some(&first) = selection.first() else { return false };
-        let Some((carrier, active)) = script_carrier(page, &dom, first, host) else { return false };
-        if selection.len() > 1 && (active != tag || !selection.iter().all(|&text| {
-            script_carrier(page, &dom, text, host).is_some_and(|(el, script)| {
-                el != host && script == tag && dom.element(el).is_ok_and(|e| e.is_html()
-                    && matches!(&**e.local_name(), "span" | "sub" | "sup"))
-            })
-        })) { return false; }
-        if carrier == host || !dom.element(carrier).is_ok_and(|e| e.is_html()
-            && matches!(&**e.local_name(), "span" | "sub" | "sup")) { return false; }
-        (selection, active == tag)
+        if selection.is_empty() {
+            return false;
+        }
+        let pure_target = |text: NodeId| {
+            let (s_sub, s_sup) = script_states(&dom, text, host);
+            (tag == "sup" && s_sup && !s_sub) || (tag == "sub" && s_sub && !s_sup)
+        };
+        let mut any_carrier = false;
+        for &text in &selection {
+            if let Some((carrier, _)) = script_carrier(page, &dom, text, host) {
+                any_carrier = true;
+                if carrier == host
+                    || !dom.element(carrier).is_ok_and(|e| {
+                        e.is_html() && matches!(&**e.local_name(), "span" | "sub" | "sup")
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        if !any_carrier {
+            return false;
+        }
+        let remove = selection.iter().all(|&text| pure_target(text));
+        (selection, remove)
     };
     let backward = editing::selection(page).is_some_and(|(anchor, _)| anchor == end);
     editing::apply_edit(page, host, input_type, None, None, |page| {
@@ -884,7 +953,10 @@ pub(super) fn change_selected_script(
         let texts = super::split_texts(&mut dom, selection, start, end);
         for &text in &texts {
             while let Some((carrier, active)) = script_carrier(page, &dom, text, host) {
-                if !remove && active == tag { break; }
+                let (s_sub, s_sup) = script_states(&dom, text, host);
+                if !remove && active == tag && !(s_sub && s_sup) {
+                    break;
+                }
                 // Lift a selected prefix from a plain script carrier in place.
                 // The original wrapper still owns the unselected suffix.
                 if texts.len() > 1 && dom.parent_element(text).ok().flatten() == Some(carrier)

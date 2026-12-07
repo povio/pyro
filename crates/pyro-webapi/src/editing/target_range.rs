@@ -91,13 +91,31 @@ fn normalize_non_collapsed(page: &PageDom, dom: &Dom, host: NodeId, mut start: P
             {
                 start = (child, 0);
                 end = (child, len(dom, child));
+            } else if matches!(local(dom, child).as_str(), "ul" | "ol")
+                && is_editable(dom, child)
+                && dom.child_count(child).ok() == Some(1)
+            {
+                if let Ok(Some(li)) = dom.child_at(child, 0) {
+                    if local(dom, li) == "li" && is_editable(dom, li) && !placeholder_block(dom, li) {
+                        start = (li, 0);
+                        end = (li, len(dom, li));
+                    }
+                }
             }
         }
     }
     if stepped_into_mixed_list && matches!(local(dom, start.0).as_str(), "ul" | "ol") {
         if let Ok(Some(first)) = dom.child_at(start.0, start.1) {
             if local(dom, first) == "li" && is_editable(dom, first) {
-                start = (first, 0);
+                if dom.child_count(first).ok() == Some(1)
+                    && dom.first_child(first).ok().flatten().is_some_and(|br| local(dom, br) == "br")
+                {
+                    if let Ok(Some(br)) = dom.first_child(first) {
+                        start = (br, 0);
+                    }
+                } else {
+                    start = (first, 0);
+                }
             }
         }
         if let Some(last_idx) = end.1.checked_sub(1) {
