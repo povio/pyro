@@ -66,7 +66,16 @@ pub fn selection(page: &PageDom) -> Option<(Point, Point)> {
     let (a, f) = if s.backward { (end, start) } else { (start, end) };
     let origin = s.origin.as_ref().map(|(a, f)| (a.id, f.id));
     let cross_tree = s.composed.as_ref().filter(|_| s.cross_tree).map(|r| (r.live.start(), r.live.end()));
+    let shadow_host_removed = !s.cross_tree
+        && s.composed.as_ref().is_some_and(|c| {
+            let dom = page.dom.borrow();
+            dom.root_node(c.live.start().0, false).ok() != dom.root_node(a.0, false).ok()
+                || dom.root_node(c.live.end().0, false).ok() != dom.root_node(f.0, false).ok()
+        });
     drop(sel);
+    if shadow_host_removed {
+        return None;
+    }
     if origin.is_some_and(|(a, f)| !connected(page, a) || !connected(page, f)) {
         return None;
     }
@@ -181,18 +190,7 @@ fn set_selection_points(page: &Rc<PageDom>, anchor: Point, focus: Point, retaine
         None
     };
     let Ok(range) = crate::range::RangeOwner::new(page, start, end) else { return };
-    let in_editing_host = {
-        let dom = page.dom.borrow();
-        editing_host(&dom, anchor.0).is_some() && editing_host(&dom, focus.0).is_some()
-    };
-    let origin = if in_editing_host {
-        None
-    } else {
-        match (crate::collections::NodeHold::new(page, anchor.0), crate::collections::NodeHold::new(page, focus.0)) {
-            (Ok(a), Ok(f)) => Some((a, f)),
-            _ => None,
-        }
-    };
+    let origin = None;
     let old = page.selection.replace(Some(DocSelection { range, backward, retained_backward, wrappers: Vec::new(), origin, composed, cross_tree, directionless: false }));
     drop(old);
     sync_selection_hint(page);
@@ -1207,6 +1205,10 @@ pub(crate) fn insert_at(dom: &mut Dom, caret: Point, text: &str) -> Point {
 }
 
 fn insert_at_point(dom: &mut Dom, (n, off): Point, text: &str, replace_placeholder: bool) -> Point {
+    insert_at_point_in(None, dom, (n, off), text, replace_placeholder)
+}
+
+fn insert_at_point_in(page: Option<&PageDom>, dom: &mut Dom, (n, off): Point, text: &str, replace_placeholder: bool) -> Point {
     let units = pyro_dom::dom::utf16_len(text);
     if is_text(dom, n) {
         let _ = dom.replace_data(n, off, 0, text);
@@ -1223,11 +1225,18 @@ fn insert_at_point(dom: &mut Dom, (n, off): Point, text: &str, replace_placehold
             && (dom.child_count(n).unwrap_or(0) == 1
                 || (off > 0 && dom.child_at(n, off - 1).ok().flatten().is_some_and(|p| local(dom, p) == "br")))
     });
+    // Also remove a trailing <br> directly before the caret at the end of a
+    // block when newlines are collapsible (`abc<br>{}`, `<br>{}`).
+    let trailing_br = (before.is_none() && replace_placeholder && off > 0
+        && !page.is_some_and(|p| crate::edit_commands::newlines_significant_in(p, dom, n)))
+    .then(|| dom.child_at(n, off - 1).ok().flatten())
+    .flatten()
+    .filter(|&b| local(dom, b) == "br" && dom.next_sibling(b).ok().flatten().is_none());
     // The placeholder goes first, so the last mutation record is the text node's addition (as in
     // Chrome, Firefox and Safari; pages observe typing for the new text, `editing/other/
     // inserttext-last-mutation.html`). It is the last child by construction (`next_sibling` is
     // none), so appending puts the text exactly where it stood.
-    if let Some(br) = placeholder {
+    if let Some(br) = placeholder.or(trailing_br) {
         let _ = dom.remove_child(n, br);
         let _ = dom.insert_before(n, t, None);
     } else {
@@ -1498,7 +1507,7 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                     };
                     whitespace::consume_padding_lf(page, &mut dom, host, point);
                     let point = whitespace::trim_leading_space_for_typing(page, &mut dom, point);
-                    let inserted_end = insert_at_point(&mut dom, point, part, true);
+                    let inserted_end = insert_at_point_in(Some(page), &mut dom, point, part, true);
                     consume_trailing_padding_br(page, &mut dom, host, inserted_end, part);
                     whitespace::inserted(page, &mut dom, host, inserted_end, part);
                     caret = crate::edit_commands::inline_value::format_typed(
@@ -2938,6 +2947,11 @@ fn paragraph_point(dom: &Dom, host: NodeId, caret: Point) -> Option<Point> {
         }
         return Some((block_of(dom, select, host), 0));
     }
+    if !is_text(dom, caret.0)
+        && dom.child_at(caret.0, caret.1).ok().flatten().is_some_and(|c| local(dom, c) == "br")
+    {
+        return Some(caret);
+    }
     let point = insertion_point(dom, caret);
     if point != caret && select_ancestor(point.0).is_some() { Some(caret) } else { Some(point) }
 }
@@ -3232,30 +3246,37 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     let display = page.layout().computed_style_value(dom, block, "display");
     let inline_box = display == "inline" || display.starts_with("inline-");
     let anonymous = block == host;
-    if anonymous {
-        if inline_box || constrained {
+    let wrap_container = anonymous
+        || (!inline_box
+            && matches!(local(dom, block).as_str(), "td" | "th" | "blockquote" | "caption")
+            && dom.element(block).is_ok_and(|el| el.is_html()));
+    if wrap_container {
+        if anonymous && (inline_box || constrained) {
             return if crate::edit_commands::newlines_significant_in(page, dom, caret.0) {
                 preserved_break_at(page, dom, host, caret)
             } else {
                 line_break_at(dom, host, caret)
             };
         }
-        if let Some(point) = split_after_host_break(page, dom, host, caret) { return point; }
+        if anonymous {
+            if let Some(point) = split_after_host_break(page, dom, host, caret) { return point; }
+        }
         // Make the anonymous paragraph containing the caret explicit before
         // splitting it. Neighbouring block elements remain outside it.
+        let container = block;
         let separator = dom.document_data(doc).map(|d| d.default_paragraph_separator).unwrap_or("div");
         let Ok(wrapper) = dom.create_element(doc, separator) else {
             return caret;
         };
         let mut child = caret.0;
-        while child != host && dom.parent(child).ok().flatten() != Some(host) {
+        while child != container && dom.parent(child).ok().flatten() != Some(container) {
             let Ok(Some(parent)) = dom.parent(child) else {
                 return caret;
             };
             child = parent;
         }
-        let children = dom.children(host).map(|c| c.collect::<Vec<_>>()).unwrap_or_default();
-        let at = if child == host {
+        let children = dom.children(container).map(|c| c.collect::<Vec<_>>()).unwrap_or_default();
+        let at = if child == container {
             caret.1 as usize
         } else {
             let Ok(idx) = dom.index_in_parent(child) else {
@@ -3271,13 +3292,13 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
         while end < children.len() && !is_block(dom, children[end]) {
             end += 1;
         }
-        if dom.insert_before(host, wrapper, children.get(begin).copied()).is_err() {
+        if dom.insert_before(container, wrapper, children.get(begin).copied()).is_err() {
             return caret;
         }
         for &node in &children[begin..end] {
             let _ = dom.append_child(wrapper, node);
         }
-        if child == host {
+        if child == container {
             caret = (wrapper, (at - begin) as u32);
         }
         block = wrapper;
