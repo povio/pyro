@@ -1509,8 +1509,8 @@ impl PaintWorklet {
 #[repr(u8)]
 pub enum ImageRendering {
     Auto,
-    #[cfg(feature = "gecko")]
     Smooth,
+    HighQuality,
     #[parse(aliases = "-moz-crisp-edges")]
     CrispEdges,
     Pixelated,

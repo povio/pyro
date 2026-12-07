@@ -2254,7 +2254,7 @@ impl LayoutPassState<'_> {
                 fragmentainer.or_else(|| balancing.then(|| breaks.balance(count, limit)).filter(|&height| height >= 1.0));
             let columns = fragmentainer.map(|height| breaks.fill(height, MAX_COLUMNS).columns);
             let tail = fragmentainer.zip(columns.as_ref()).and_then(|(height, columns)| {
-                if !multicol.wrap || !matches!(multicol.fill, ColumnFill::Balance) || columns.is_empty() { return None; }
+                if !multicol.wrap || !matches!(multicol.fill, ColumnFill::Balance | ColumnFill::BalanceAll) || columns.is_empty() { return None; }
                 let index = (columns.len() - 1) / count * count;
                 let start = columns[index].0;
                 let balanced = breaks.balance_range(start, breaks.end, count, Some(height)).min(height).max(1.0);
@@ -2273,7 +2273,7 @@ impl LayoutPassState<'_> {
                     let lift = ids.get(part).map_or(0.0, |(id, _)| (-self.nodes[*id].unrounded_layout().margin.top).max(0.0));
                     let end = spans.get(part).map_or(breaks.end, |span| span.0 + lift);
                     if end > start + EPSILON {
-                        let pieces = rows.plan(Part { breaks: &breaks, start, end }, top, count, MAX_COLUMNS.saturating_sub(planned.len()), matches!(multicol.fill, ColumnFill::Balance));
+                        let pieces = rows.plan(Part { breaks: &breaks, start, end }, top, count, MAX_COLUMNS.saturating_sub(planned.len()), matches!(multicol.fill, ColumnFill::Balance | ColumnFill::BalanceAll));
                         if let Some(last) = pieces.last() {
                             top = last.2 + last.3;
                             let tail = pieces.partition_point(|piece| piece.2 < last.2);
@@ -2630,7 +2630,7 @@ impl LayoutPassState<'_> {
                 }
                 if run.columns.len() <= count || last_box_row {
                     let sequential = matches!(multicol.fill, ColumnFill::Auto) && !fill_auto;
-                    let height = if (matches!(multicol.fill, ColumnFill::Balance) || !fill_auto) && !sequential {
+                    let height = if (matches!(multicol.fill, ColumnFill::Balance | ColumnFill::BalanceAll) || !fill_auto) && !sequential {
                         breaks.balance_range(start, end, count, Some(row_height)).min(row_height)
                     } else {
                         row_height
@@ -2901,7 +2901,7 @@ impl LayoutPassState<'_> {
                 let left = sink.room().max(1);
                 // pyro: rows of an explicit `column-height` (`slotted`, below).
                 if let Some(rows) = slotted {
-                    let placed = rows.plan(run, row_top, count, left, part < spanners.len() || matches!(multicol.fill, ColumnFill::Balance));
+                    let placed = rows.plan(run, row_top, count, left, part < spanners.len() || matches!(multicol.fill, ColumnFill::Balance | ColumnFill::BalanceAll));
                     let (top, _) = rows.content_start(row_top);
                     let last_height = placed.last().map_or(0.0, |piece| piece.3);
                     let mut index = 0;
@@ -3046,7 +3046,7 @@ impl LayoutPassState<'_> {
                 };
                 if fixed_height.is_some()
                     && (multicol.height.is_none() || multicol.wrap)
-                    && matches!(multicol.fill, ColumnFill::Balance)
+                    && matches!(multicol.fill, ColumnFill::Balance | ColumnFill::BalanceAll)
                     && columns.len() - last_row.min(columns.len()) <= count
                     && let Some(&(tail_start, _)) = columns.get(last_row)
                 {

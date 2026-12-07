@@ -1036,6 +1036,11 @@ iframe:fullscreen {
     overlay: auto;
 }
 
+::backdrop {
+    position: fixed;
+    inset: 0;
+}
+
 :fullscreen::backdrop {
     position: fixed;
     inset: 0;

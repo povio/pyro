@@ -27292,7 +27292,8 @@ diff -ruN a/values/specified/column.rs b/values/specified/column.rs
  /// A specified type for `column-count` values.
  pub type ColumnCount = GenericColumnCount<PositiveInteger>;
  
-@@ -38,6 +71,34 @@
+@@ -38,6 +71,35 @@
++    BalanceAll,
      Auto,
  }
  
@@ -27327,6 +27328,12 @@ diff -ruN a/values/specified/column.rs b/values/specified/column.rs
  /// https://drafts.csswg.org/css-multicol/#propdef-column-span
  #[allow(missing_docs)]
  #[derive(
+@@ -62,4 +124,5 @@
+ pub enum ColumnSpan {
+     None,
+     All,
++    Auto,
+ }
 diff -ruN a/values/specified/corner_shape.rs b/values/specified/corner_shape.rs
 --- a/values/specified/corner_shape.rs	2026-11-11 19:55:57
 +++ b/values/specified/corner_shape.rs	2026-12-06 23:16:00
@@ -28558,6 +28565,15 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
                  }
              }
          }
+@@ -1329,8 +1510,8 @@
+ pub enum ImageRendering {
+     Auto,
+-    #[cfg(feature = "gecko")]
+     Smooth,
++    HighQuality,
+     #[parse(aliases = "-moz-crisp-edges")]
+     CrispEdges,
+     Pixelated,
 @@ -1341,12 +1522,39 @@
      //     as crisp-edges and smooth respectively, and authors must not use
      //     them.

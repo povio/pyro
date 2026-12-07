@@ -4170,8 +4170,13 @@ fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
 
 fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
     match image_rendering {
-        ImageRendering::Auto | ImageRendering::Optimizequality => peniko::ImageQuality::Medium,
-        ImageRendering::CrispEdges | ImageRendering::Pixelated | ImageRendering::Optimizespeed => peniko::ImageQuality::Low,
+        ImageRendering::Auto | ImageRendering::Smooth | ImageRendering::Optimizequality => {
+            peniko::ImageQuality::Medium
+        },
+        ImageRendering::HighQuality => peniko::ImageQuality::High,
+        ImageRendering::CrispEdges | ImageRendering::Pixelated | ImageRendering::Optimizespeed => {
+            peniko::ImageQuality::Low
+        },
     }
 }
 
