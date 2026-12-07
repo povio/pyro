@@ -186,6 +186,119 @@ pub fn content_encoding(headers: &pyro_net::http::HeaderMap) -> &'static str {
     }
 }
 
+/// MIME Sniffing "minimize a supported MIME type" for Resource Timing's `contentType`.
+fn minimize_content_type(mime: &str) -> String {
+    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if essence.is_empty() {
+        return String::new();
+    }
+    if pyro_net::is_javascript_mime(&essence) {
+        return "text/javascript".to_owned();
+    }
+    if pyro_net::is_json_mime(&essence) {
+        return "application/json".to_owned();
+    }
+    if essence == "image/svg+xml" {
+        return "image/svg+xml".to_owned();
+    }
+    if essence == "text/xml"
+        || essence == "application/xml"
+        || essence.split_once('/').is_some_and(|(_, sub)| sub.ends_with("+xml"))
+    {
+        return "application/xml".to_owned();
+    }
+    if is_supported_mime_type(&essence) {
+        essence
+    } else {
+        String::new()
+    }
+}
+
+fn is_supported_mime_type(essence: &str) -> bool {
+    matches!(
+        essence,
+        "text/html"
+            | "text/css"
+            | "text/plain"
+            | "text/csv"
+            | "text/vtt"
+            | "text/cache-manifest"
+            | "text/event-stream"
+            | "text/markdown"
+            | "text/tab-separated-values"
+            | "text/rtf"
+            | "image/png"
+            | "image/apng"
+            | "image/jpeg"
+            | "image/pjpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/x-ms-bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "image/avif"
+            | "image/jxl"
+            | "image/heic"
+            | "image/heif"
+            | "image/tiff"
+            | "image/x-xbitmap"
+            | "audio/mpeg"
+            | "audio/mp3"
+            | "audio/mp4"
+            | "audio/ogg"
+            | "audio/opus"
+            | "audio/wav"
+            | "audio/wave"
+            | "audio/x-wav"
+            | "audio/webm"
+            | "audio/flac"
+            | "audio/aac"
+            | "audio/midi"
+            | "audio/x-midi"
+            | "audio/basic"
+            | "audio/aiff"
+            | "audio/x-aiff"
+            | "video/mp4"
+            | "video/ogg"
+            | "video/webm"
+            | "video/mpeg"
+            | "video/quicktime"
+            | "video/x-msvideo"
+            | "video/3gpp"
+            | "video/3gpp2"
+            | "font/ttf"
+            | "font/otf"
+            | "font/woff"
+            | "font/woff2"
+            | "font/sfnt"
+            | "font/collection"
+            | "application/pdf"
+            | "application/postscript"
+            | "application/ogg"
+            | "application/wasm"
+            | "application/octet-stream"
+            | "application/font-woff"
+            | "application/font-woff2"
+            | "application/font-sfnt"
+            | "application/x-font-woff"
+            | "application/x-font-ttf"
+            | "application/x-font-truetype"
+            | "application/x-font-opentype"
+            | "application/x-font-otf"
+            | "application/vnd.ms-fontobject"
+            | "application/x-www-form-urlencoded"
+            | "application/zip"
+            | "application/gzip"
+            | "application/x-gzip"
+            | "application/x-shockwave-flash"
+            | "multipart/form-data"
+            | "multipart/byteranges"
+            | "multipart/mixed"
+    )
+}
+
 impl ReportedResponse {
     pub fn of(head: &pyro_net::ResponseHead) -> ReportedResponse {
         Self::from_head(head, head.timing.timing_allow_checked && !head.timing.timing_allow_failed)
@@ -350,7 +463,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.fetch_start = after(e.fetch_start.max(e.critical_ch_restart + 0.1), t.fetch_start);
     }
     e.response_status = if r.opaque { 0 } else { r.status };
-    e.content_type = if r.opaque { String::new() } else { r.mime.clone() };
+    e.content_type = if r.opaque { String::new() } else { minimize_content_type(&r.mime) };
     e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
         // Opaque timing (Resource Timing "mark resource timing" / Fetch "create an opaque timing info"): the page

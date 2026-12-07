@@ -1023,6 +1023,15 @@ impl ResourceLoader for NetLoader {
         if request.kind == ResourceKind::ModuleScript {
             module_trace!("sent to the network {}", req.url);
         }
+        let link_target = (!document
+            && !matches!(
+                request.kind,
+                ResourceKind::Prefetch
+                    | ResourceKind::Download
+                    | ResourceKind::SpeculationRules
+                    | ResourceKind::Dictionary
+            ))
+        .then(|| (request.page, req.frame_id.clone(), req.loader_id.clone()));
         let mut head: Option<pyro_net::ResponseHead> = None;
         let mut body: Vec<u8> = Vec::new();
         // A navigation's Cross-Origin-Opener-Policy per redirect response (the final one joins at the end).
@@ -1201,6 +1210,18 @@ impl ResourceLoader for NetLoader {
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
                         )
+                    } else if link_target.is_some() && h.headers.contains_key(http::header::LINK) {
+                        let mut links = crate::preload::link_header_fetches(
+                            h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                            &h.url,
+                        );
+                        // Fetch / HTML: Link headers on subresources ignore `referrerpolicy` and use
+                        // `no-referrer` (and do not trigger prefetch).
+                        links.retain(|l| l.kind != ResourceKind::Prefetch);
+                        for l in &mut links {
+                            l.referrer_policy = Some(pyro_net::ReferrerPolicy::NoReferrer);
+                        }
+                        links
                     } else {
                         Vec::new()
                     },
@@ -1506,7 +1527,20 @@ impl ResourceLoader for NetLoader {
                 };
                 // Err: the browser thread has exited; nothing to deliver.
                 let priority = priority.clone();
-                let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, result));
+                let link_target = link_target.clone();
+                let _ = handle.post(move |b: &mut Browser| {
+                    if let (Some((page_id, frame_id, loader_id)), Ok(ref res)) = (&link_target, &result) {
+                        if !res.link_fetches.is_empty() {
+                            b.subresource_link_headers(
+                                *page_id,
+                                frame_id.as_deref(),
+                                loader_id.as_deref(),
+                                res.link_fetches.clone(),
+                            );
+                        }
+                    }
+                    b.fetch_ready(priority, id, result);
+                });
             }
             pyro_net::ResponseEvent::Failed(e) => {
                 if streaming {
@@ -2281,6 +2315,13 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
     })
 }
 
+fn csp_request_for(request: &FetchRequest, url: url::Url, dest: pyro_net::csp::RequestDest) -> pyro_net::csp::CspRequest {
+    let mut check = pyro_net::csp::CspRequest::new(url, dest);
+    check.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
+    check.is_track = request.kind == ResourceKind::Track;
+    check
+}
+
 impl Browser {
     /// CSP for `request` made by the element `el` (a `<link>`'s style sheet or preload): the
     /// pre-request check with `el`'s nonce (style sheets and script preloads match
@@ -2298,7 +2339,7 @@ impl Browser {
         let Some(dest) = csp_dest(request) else { return Some(done) };
         let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return Some(done) };
         let Ok(url) = url::Url::parse(&request.url) else { return Some(done) };
-        let mut check = pyro_net::csp::CspRequest::new(url, dest);
+        let mut check = csp_request_for(request, url, dest);
         check.initiator = pyro_net::csp::ScriptInitiator::Element { nonce: nonce.to_owned(), parser_inserted: false };
         match pyro_webapi::csp::check_request(&bindings, check, None) {
             Ok(None) => Some(done),
@@ -2327,7 +2368,7 @@ impl Browser {
         let Some(dest) = csp_dest(request) else { return Some(done) };
         let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return Some(done) };
         let Ok(url) = url::Url::parse(&request.url) else { return Some(done) };
-        let mut check = pyro_net::csp::CspRequest::new(url, dest);
+        let mut check = csp_request_for(request, url, dest);
         check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, false);
         match pyro_webapi::csp::check_request(&bindings, check, None) {
             Ok(None) => Some(done),
@@ -2376,7 +2417,7 @@ fn csp_precheck(browser: &mut Browser, mut request: FetchRequest, done: FetchDon
     let Some(list) = pyro_webapi::csp::policy_list(&document) else { return Some((request, done)) };
     let Ok(url) = url::Url::parse(&request.url) else { return Some((request, done)) };
     let silent = matches!(request.kind, ResourceKind::Script | ResourceKind::ModuleScript);
-    let check = pyro_net::csp::CspRequest::new(url, dest);
+    let check = csp_request_for(&request, url, dest);
     let outcome = list.pre_request(&check);
     if !silent {
         pyro_webapi::csp::report(&document, outcome.violations, None);
@@ -5585,8 +5626,7 @@ impl Browser {
             && opts.integrity.is_none()
             && opts.referrer_policy.is_none()
             && opts.credentials.is_none()
-            && opts.module.is_none_or(|ty| ty == ModuleType::JavaScript)
-            && opts.crossorigin.as_deref().is_none_or(|c| !c.eq_ignore_ascii_case("use-credentials"));
+            && opts.module.is_none_or(|ty| ty == ModuleType::JavaScript);
         if shared {
             // HTML / CSP3: if `<link rel="modulepreload">` already fetched this URL into the
             // document's module map, `<script type="module" src="...">` reuses that entry without
@@ -5609,7 +5649,12 @@ impl Browser {
             };
             let options = self.script_fetch_options(page, &opts);
             self.note_script_fetch_options(page, &url, options);
-            let shared_opts = ScriptFetch { csp_checked: guard, element: opts.element, ..ScriptFetch::default() };
+            let shared_opts = ScriptFetch {
+                csp_checked: guard,
+                element: opts.element,
+                crossorigin: opts.crossorigin,
+                ..ScriptFetch::default()
+            };
             self.fetch_imported_module(page, url, shared_opts, Box::new(done));
         } else {
             self.fetch_script(page, url, kind, opts, done);
@@ -5688,7 +5733,10 @@ impl Browser {
         let dest = module.map_or(pyro_net::csp::RequestDest::Script, pyro_webapi::csp::module_dest);
         let mut check = pyro_net::csp::CspRequest::new(parsed, dest);
         match (element, descendant_nonce) {
-            (Some(el), _) => check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, parser_inserted),
+            (Some(el), _) => {
+                check.initiator = pyro_webapi::csp::element_initiator(&bindings, el, parser_inserted);
+                check.raw_url = bindings.dom.borrow().get_attribute(el, "src").ok().flatten().map(str::to_owned);
+            }
             (None, Some(nonce)) => check.initiator = pyro_net::csp::ScriptInitiator::Descendant { nonce: nonce.to_owned() },
             (None, None) => {}
         }

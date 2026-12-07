@@ -324,11 +324,17 @@ impl Browser {
                 let page = state.main_frame.page_dom.clone()?;
                 if page.is_image_document_url(&request.url) { return None; }
                 let dom = page.dom.borrow();
-                let of_element = state.images.entries.iter().any(|(node, i)| i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true));
+                let is_imageset = state.images.entries.iter().find_map(|(node, i)| {
+                    (i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true)).then(|| {
+                        pyro_webapi::resource_timing::element_initiator(&dom, *node, pyro_webapi::resource_timing::Initiator::Img)
+                            == pyro_webapi::resource_timing::Initiator::Imageset
+                    })
+                });
                 drop(dom);
-                if !of_element { return None; }
+                let Some(is_imageset) = is_imageset else { return None };
                 let list = pyro_webapi::csp::policy_list(&page)?;
-                let check = pyro_net::csp::CspRequest::new(url::Url::parse(&request.url).ok()?, pyro_net::csp::RequestDest::Image);
+                let mut check = pyro_net::csp::CspRequest::new(url::Url::parse(&request.url).ok()?, pyro_net::csp::RequestDest::Image);
+                check.is_imageset = is_imageset;
                 // The element's own check ran with ITS destination: an `<embed src>`'s request here
                 // (the layout engine draws its `src` as an image) is one the element's Connection-
                 // Allowlist check refused, which must not be sent by this one (the allowlist does
@@ -836,7 +842,12 @@ impl Browser {
             // Still check CSP `img-src` (including report-only policies, WPT post-redirect-stacktrace).
             Source::Url(url) if available.is_some() => {
                 if let Ok(parsed) = url::Url::parse(&url) {
-                    let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    let mut check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    check.is_imageset = pyro_webapi::resource_timing::element_initiator(
+                        &bindings.dom.borrow(),
+                        node,
+                        pyro_webapi::resource_timing::Initiator::Img,
+                    ) == pyro_webapi::resource_timing::Initiator::Imageset;
                     if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_request(&bindings, check, None).is_err() {
                         bindings.note_blocked_image(node, &url);
                         bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), false);
@@ -970,7 +981,12 @@ impl Browser {
         } else {
             match url::Url::parse(&url) {
                 Ok(parsed) => {
-                    let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    let mut check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    check.is_imageset = pyro_webapi::resource_timing::element_initiator(
+                        &bindings.dom.borrow(),
+                        node,
+                        pyro_webapi::resource_timing::Initiator::Img,
+                    ) == pyro_webapi::resource_timing::Initiator::Imageset;
                     match pyro_webapi::csp::check_request(&bindings, check, None) {
                         Ok(guard) => guard,
                         Err(_) => {

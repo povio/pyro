@@ -101,6 +101,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("media-playback-while-not-visible", Star),
         ("microphone", SelfOrigin),
         ("midi", SelfOrigin),
+        ("on-device-speech-recognition", SelfOrigin),
         ("payment", SelfOrigin),
         ("picture-in-picture", Star),
         ("private-state-token-issuance", Star),
@@ -510,7 +511,11 @@ fn parse_header(value: &str) -> HashMap<String, Declared> {
             (split_whitespace_outside_strings(&inner[..end]), &inner[end + 1..])
         } else {
             let end = rest.find(';').unwrap_or(rest.len());
-            (vec![rest[..end].trim().to_owned()], &rest[end..])
+            let bare = rest[..end].trim();
+            if bare.chars().any(char::is_whitespace) {
+                continue;
+            }
+            (vec![bare.to_owned()], &rest[end..])
         };
         let mut allowlist = Allowlist::default();
         for item in items {
