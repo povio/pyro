@@ -1482,6 +1482,120 @@ pub mod white_space {
     }
 }
 
+pub mod text_spacing {
+    pub use crate::properties::generated::shorthands::text_spacing::*;
+
+    use super::*;
+    use crate::properties::longhands::{text_autospace, text_spacing_trim};
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        use text_autospace::computed_value::T as Autospace;
+        use text_spacing_trim::computed_value::T as Trim;
+
+        if let Ok(result) = input.try_parse(|input| {
+            let (trim, autospace) = try_match_ident_ignore_ascii_case! { input,
+                "none" => (Trim::SpaceAll, Autospace::NO_AUTOSPACE),
+                "auto" => (Trim::Auto, Autospace::AUTO),
+            };
+            Ok(expanded! {
+                text_spacing_trim: trim,
+                text_autospace: autospace,
+            })
+        }) {
+            return Ok(result);
+        }
+
+        let mut trim = None;
+        let mut autospace = None;
+        let mut parsed = 0;
+
+        loop {
+            parsed += 1;
+            if trim.is_none() || (trim == Some(Trim::Normal) && autospace.is_none()) {
+                if let Ok(value) = input.try_parse(|input| {
+                    let value = text_spacing_trim::parse(context, input)?;
+                    if value == Trim::Auto {
+                        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                    }
+                    Ok(value)
+                }) {
+                    if trim == Some(Trim::Normal) {
+                        autospace = Some(Autospace::NORMAL);
+                    }
+                    trim = Some(value);
+                    continue;
+                }
+            }
+            if autospace.is_none() {
+                if let Ok(value) = input.try_parse(|input| {
+                    let value = text_autospace::parse(context, input)?;
+                    if value == Autospace::AUTO {
+                        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                    }
+                    Ok(value)
+                }) {
+                    autospace = Some(value);
+                    continue;
+                }
+            }
+            parsed -= 1;
+            break;
+        }
+
+        if parsed == 0 {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+
+        Ok(expanded! {
+            text_spacing_trim: trim.unwrap_or(Trim::Normal),
+            text_autospace: autospace.unwrap_or(Autospace::NORMAL),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            use text_autospace::computed_value::T as Autospace;
+            use text_spacing_trim::computed_value::T as Trim;
+
+            let trim = *self.text_spacing_trim;
+            let Some(autospace) = self.text_autospace.copied() else {
+                return trim.to_css(dest);
+            };
+            if trim == Trim::SpaceAll && autospace == Autospace::NO_AUTOSPACE {
+                return dest.write_str("none");
+            }
+            if trim == Trim::Auto && autospace == Autospace::AUTO {
+                return dest.write_str("auto");
+            }
+            if trim == Trim::Normal && autospace == Autospace::NORMAL {
+                return dest.write_str("normal");
+            }
+            let mut writer = SequenceWriter::new(dest, " ");
+            if trim != Trim::Normal {
+                writer.item(&trim)?;
+            }
+            if autospace != Autospace::NORMAL {
+                writer.item(&autospace)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl SpecifiedValueInfo for Longhands {
+        fn collect_completion_keywords(f: KeywordsCollectFn) {
+            text_spacing_trim::SpecifiedValue::collect_completion_keywords(f);
+            text_autospace::SpecifiedValue::collect_completion_keywords(f);
+            f(&["normal", "none", "auto"]);
+        }
+    }
+}
+
 pub mod block_step {
     pub use crate::properties::generated::shorthands::block_step::*;
 

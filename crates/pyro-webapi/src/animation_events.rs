@@ -1679,7 +1679,17 @@ fn transitions_from_changes(
     }
     if has_marker_rules {
         let generates = pyro_dom::timing::generates_pseudo_box_for;
-        for el in rules.marker_candidates(dom, style.document()) {
+        let mut seen = FxHashSet::default();
+        let tracked: Vec<NodeId> = state.marker_before.borrow().keys().copied().collect();
+        for el in rules
+            .marker_candidates(dom, style.document())
+            .into_iter()
+            .chain(tracked)
+            .chain(before_nodes.keys().copied())
+        {
+            if !seen.insert(el) {
+                continue;
+            }
             if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
                 state.marker_before.borrow_mut().remove(&el);
                 continue;

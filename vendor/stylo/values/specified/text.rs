@@ -539,6 +539,7 @@ pub enum TextAlignLast {
     Right,
     Center,
     Justify,
+    MatchParent,
 }
 
 /// Specified value of text-align keyword value.

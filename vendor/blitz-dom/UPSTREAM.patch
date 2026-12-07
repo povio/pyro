@@ -91024,7 +91024,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                  let border_box = styles.get_position().box_sizing == BoxSizing::BorderBox;
                  let size = if property_name == "width" {
                      if border_box {
-@@ -493,6 +806,39 @@
+@@ -493,6 +806,40 @@
                  // Used value: the margin resolved by layout (percentages and
                  // `auto` margins resolved to lengths)
                  let layout = node.final_layout();
@@ -91049,7 +91049,8 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
 +                if let style::values::computed::length::Margin::LengthPercentage(lp) = specified {
 +                    if let Some(cb_id) = node.containing_block()
 +                        && let Some(cb) = self.get_node(cb_id)
-+                        && cb.primary_styles().is_some_and(|s| !s.get_margin().margin_trim.is_empty())
++                        && (sampled_style.is_some()
++                            || cb.primary_styles().is_some_and(|s| !s.get_margin().margin_trim.is_empty()))
 +                    {
 +                        let pl = cb.final_layout();
 +                        let vertical = cb.primary_styles().is_some_and(|s| s.writing_mode.is_vertical());
@@ -91064,7 +91065,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                  let margin = match property_name {
                      "margin-top" => layout.margin.top,
                      "margin-right" => layout.margin.right,
-@@ -620,7 +966,11 @@
+@@ -620,7 +967,11 @@
                              let cb_width = pl.size.width - pl.border.left - pl.border.right;
                              let cb_height = pl.size.height - pl.border.top - pl.border.bottom;
  
@@ -91077,7 +91078,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                              let (inset, basis) = match property_name {
                                  "top" => (&pos_styles.top, cb_height),
                                  "bottom" => (&pos_styles.bottom, cb_height),
-@@ -631,6 +981,12 @@
+@@ -631,6 +982,12 @@
                              if let Some(value) = resolve_inset(inset, basis) {
                                  return format_used_px(value);
                              }
@@ -91090,7 +91091,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
  
                              let layout = node.final_layout();
                              let margin_box_top =
-@@ -641,11 +997,17 @@
+@@ -641,11 +998,17 @@
                                  layout.margin.left + layout.size.width + layout.margin.right;
                              let margin_box_height =
                                  layout.margin.top + layout.size.height + layout.margin.bottom;
@@ -91112,7 +91113,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                                  _ => unreachable!(),
                              };
                              return format_used_px(used);
-@@ -673,23 +1035,88 @@
+@@ -673,23 +1036,88 @@
                      return format_px(0.0);
                  }
              }
@@ -91208,7 +91209,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                      }
                  }
              }
-@@ -719,7 +1146,7 @@
+@@ -719,7 +1147,7 @@
                  parent_id = parent.parent;
                  continue;
              }
@@ -95852,7 +95853,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,187 +3588,512 @@
+@@ -1358,187 +3588,513 @@
                  }
              }
  
@@ -96420,7 +96421,8 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        // sibling's previous one is the element's: what it was before an insertion, what it
 +        // is after a removal.
 +        if let Some(prev) = prev {
-+            invalidator(prev, SiblingTraversalMap::default()).invalidate_relative_selectors_for_dom_mutation(
++            let map = SiblingTraversalMap::new(prev, prev.prev_sibling_element(), next);
++            invalidator(prev, map).invalidate_relative_selectors_for_dom_mutation(
 +                false,
 +                &self.stylist,
 +                ElementSelectorFlags::empty(),
@@ -96501,7 +96503,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +4101,326 @@
+@@ -1546,14 +4102,326 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -96830,7 +96832,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4464,28 @@
+@@ -1597,6 +4465,28 @@
      }
  }
  
@@ -96859,7 +96861,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4512,9 @@
+@@ -1623,6 +4513,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -96869,7 +96871,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4561,50 @@
+@@ -1669,12 +4562,50 @@
                      .push(pe_node_id);
              }
          }
@@ -96920,7 +96922,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +4619,51 @@
+@@ -1689,24 +4620,51 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -96980,7 +96982,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +4694,842 @@
+@@ -1737,3 +4695,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }
@@ -99469,7 +99471,15 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          stylo::TextAlignKeyword::End => parley::Alignment::End,
          stylo::TextAlignKeyword::MozCenter => parley::Alignment::Center,
          stylo::TextAlignKeyword::MozLeft => parley::Alignment::Left,
-@@ -383,6 +576,8 @@
+@@ -364,6 +557,7 @@
+         stylo::TextAlignLast::Right => Some(parley::Alignment::Right),
+         stylo::TextAlignLast::Center => Some(parley::Alignment::Center),
+         stylo::TextAlignLast::Justify => Some(parley::Alignment::Justify),
++        stylo::TextAlignLast::MatchParent => None,
+     }
+ }
+ 
+@@ -383,6 +577,8 @@
          stylo::WhiteSpaceCollapse::BreakSpaces => parley::WhiteSpaceCollapse::BreakSpaces,
          // Parley has no mode that preserves spaces but converts segment breaks to spaces
          stylo::WhiteSpaceCollapse::PreserveSpaces => parley::WhiteSpaceCollapse::Preserve,
@@ -99478,7 +99488,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      }
  }
  
-@@ -392,11 +587,48 @@
+@@ -392,11 +588,48 @@
  /// Percentages are resolved against the element's own `line-height`.
  pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalAlign {
      let box_styles = style.get_box();
@@ -99531,7 +99541,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      };
      let shift = match box_styles.get_baseline_shift() {
          stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Sub) => {
-@@ -427,7 +659,10 @@
+@@ -427,7 +660,10 @@
                      stylo::LineHeight::Number(num) => font_size * num.0,
                      stylo::LineHeight::Length(value) => value.0.px(),
                  };
@@ -99543,7 +99553,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
              } else {
                  lp.resolve(Length::new(0.0)).px()
              };
-@@ -437,6 +672,76 @@
+@@ -437,6 +673,76 @@
      parley::VerticalAlign::new(alignment, shift)
  }
  
@@ -99620,7 +99630,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  pub(crate) fn style(
      span_id: NodeId,
      style: &stylo::ComputedValues,
-@@ -451,13 +756,43 @@
+@@ -451,13 +757,43 @@
          stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
          stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
      };
@@ -99669,7 +99679,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
      let word_spacing = itext_styles
          .word_spacing
-@@ -469,7 +804,7 @@
+@@ -469,7 +805,7 @@
      let font_style = self::font_style(font_styles.font_style);
      let font_width = self::font_width(font_styles.font_width);
      let font_variations = self::font_variations(font_styles, font_size);
@@ -99678,7 +99688,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
      // Convert font family
      let mut families: Vec<_> = font_styles
-@@ -477,6 +812,7 @@
+@@ -477,6 +813,7 @@
          .families
          .list
          .iter()
@@ -99686,7 +99696,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          .map(|family| match family {
              stylo::SingleFontFamily::FamilyName(name) => {
                  'ret: {
-@@ -490,10 +826,41 @@
+@@ -490,10 +827,41 @@
                          );
                      }
                      #[cfg(target_os = "macos")]
@@ -99732,7 +99742,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
                      }
  
                      break 'ret parley::FontFamilyName::Named(Cow::Owned(name.to_string()));
-@@ -513,9 +880,10 @@
+@@ -513,9 +881,10 @@
      let word_break = match itext_styles.word_break {
          stylo::WordBreak::Normal => parley::WordBreak::Normal,
          stylo::WordBreak::BreakAll => parley::WordBreak::BreakAll,
@@ -99745,7 +99755,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      let line_break = match itext_styles.line_break {
          stylo::LineBreak::Loose => parley::LineBreak::Loose,
          stylo::LineBreak::Normal => parley::LineBreak::Normal,
-@@ -541,17 +909,110 @@
+@@ -541,17 +910,110 @@
          font_style,
          font_weight,
          font_variations: parley::FontVariations::List(Cow::Owned(font_variations)),
@@ -99857,7 +99867,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
          // Contains NodeId
          brush: TextBrush::from_id(span_id),
-@@ -569,6 +1030,12 @@
+@@ -569,6 +1031,12 @@
          strikethrough_offset: Default::default(),
          strikethrough_size: Default::default(),
          strikethrough_brush: Default::default(),
