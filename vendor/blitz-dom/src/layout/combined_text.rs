@@ -94,7 +94,7 @@ fn prepare_marker(doc: &mut BaseDocument, root: NodeId) {
     use crate::node::{ListItemLayoutPosition, Marker};
     let Some(element) = doc.nodes[root].element_data() else { return };
     let existing = element.marker_combined_box.filter(|&id| doc.nodes.contains_key(id));
-    let wanted = element.list_item_data.as_deref().and_then(|item| {
+    let wanted = element.list_item_data().and_then(|item| {
         let text = match (&item.position, &item.marker) {
             (ListItemLayoutPosition::Inside, Marker::String(text)) => text.clone(),
             (ListItemLayoutPosition::Inside, Marker::Char(c)) => format!("{c} "),

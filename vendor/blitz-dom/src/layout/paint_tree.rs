@@ -504,7 +504,7 @@ impl BaseDocument {
             }
             false
         };
-        self.oof_hoisted.retain(|id| self.nodes.get(*id).is_some_and(|n| n.oof_containing_block.get().is_some()));
+        self.oof_hoisted.retain(|id| self.nodes.get(*id).is_some_and(|n| n.oof_containing_block().is_some()));
         // pyro: the inline element (not atomic) around `id` that forms a stacking context, with no
         // box between them: its out-of-flow descendants paint in it (an inline stacking context
         // keeps them, its effects and clip over them, as Chromium paints it; WPT css-will-change
@@ -567,7 +567,7 @@ impl BaseDocument {
             }
             let node = &self.nodes[id];
             if !node.flags.is_in_document() { return None; }
-            let cb = node.oof_containing_block.get()?;
+            let cb = node.oof_containing_block()?;
             let box_parent = crate::layout::scroll_markers::box_parent(&self.nodes, id);
             // (Only an owner that paints positioned boxes itself, or clips all it holds (`clip`): the escaping box keeps its place
             // among them there. With none, it keeps its place among its stacking context's
@@ -844,7 +844,7 @@ impl BaseDocument {
                 }
                 if node.is_out_of_flow()
                     && node.z_index() == 0
-                    && let Some(cb) = node.oof_containing_block.get()
+                    && let Some(cb) = node.oof_containing_block()
                 {
                     let mut inside_mc = false;
                     let mut at = Some(cb);
@@ -1024,8 +1024,7 @@ impl BaseDocument {
             // its layout parent neither visits nor lists it.
             let owned_here = |doc: &Self, child_id: NodeId| -> bool {
                 doc.nodes[child_id]
-                    .oof_containing_block
-                    .get()
+                    .oof_containing_block()
                     .is_none_or(|cb| cb == node_id)
             };
             // Boxes hoisted to this node from further down the tree, keyed by

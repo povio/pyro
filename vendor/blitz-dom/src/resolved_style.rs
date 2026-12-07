@@ -694,7 +694,7 @@ impl BaseDocument {
                     (property_name == "grid-template-rows") == is_rows
                 };
                 if resolve_grid_axis
-                    && let Some(info) = node.element_data().and_then(|data| match &data.detailed_layout_info {
+                    && let Some(info) = node.element_data().and_then(|data| match data.detailed_layout_info() {
                         taffy::DetailedLayoutInfo::Grid(info) => Some(info),
                         _ => None,
                     })
@@ -730,7 +730,7 @@ impl BaseDocument {
                 );
                 let info = node
                     .element_data()
-                    .and_then(|data| match &data.detailed_layout_info {
+                    .and_then(|data| match data.detailed_layout_info() {
                         taffy::DetailedLayoutInfo::Grid(info) => Some(info),
                         _ => None,
                     });

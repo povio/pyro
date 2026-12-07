@@ -289,7 +289,7 @@ pub(super) fn is_first_in_flow_child(doc: &BaseDocument, parent: NodeId, child: 
                 // `first-letter-exclude-block-child-marker`).
                 && !(node.is_anonymous()
                     && node.children.is_empty()
-                    && node.element_data().is_some_and(|element| element.list_item_data.is_some()))
+                    && node.element_data().is_some_and(|element| element.list_item_data().is_some()))
         })
     });
     first == Some(child)

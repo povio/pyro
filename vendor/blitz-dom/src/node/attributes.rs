@@ -1,5 +1,7 @@
 use std::ops::{Deref, DerefMut};
+use std::ptr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use markup5ever::QualName;
 use style::properties::PropertyDeclarationBlock;
@@ -27,8 +29,8 @@ pub struct PresentationalHints {
 }
 
 
-pub struct Attributes {
-    inner: ThinVec<Attribute>,
+#[derive(Default)]
+struct AttributesExtra {
     /// pyro: the engine's attributes (by canonical name, `data-pyro-sheet`, ...): those the markup
     /// or tree carried under this document's nonce name (`crate::engine_field`), kept apart from
     /// the element's own: no selector, `attr()`, serialisation or iteration sees them, and the
@@ -42,13 +44,37 @@ pub struct Attributes {
     presentational_hints: OnceLock<Box<PresentationalHints>>,
 }
 
+pub struct Attributes {
+    inner: ThinVec<Attribute>,
+    extra: AtomicPtr<AttributesExtra>,
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        let p = *self.extra.get_mut();
+        if !p.is_null() {
+            // SAFETY: `extra` is only ever populated with `Box::into_raw(Box::new(...))`
+            // and we have exclusive `&mut self` in `Drop`.
+            unsafe { drop(Box::from_raw(p)) };
+        }
+    }
+}
+
 impl Clone for Attributes {
     /// The copy may belong to another element: it builds its own hints.
     fn clone(&self) -> Self {
+        let reserved = self.reserved_slice();
+        let extra = if reserved.is_empty() {
+            ptr::null_mut()
+        } else {
+            Box::into_raw(Box::new(AttributesExtra {
+                reserved: reserved.iter().cloned().collect(),
+                presentational_hints: OnceLock::new(),
+            }))
+        };
         Self {
             inner: self.inner.clone(),
-            reserved: self.reserved.clone(),
-            presentational_hints: OnceLock::new(),
+            extra: AtomicPtr::new(extra),
         }
     }
 }
@@ -63,14 +89,78 @@ impl Attributes {
     pub fn new(inner: Vec<Attribute>) -> Self {
         Self {
             inner: inner.into_iter().collect(),
-            reserved: ThinVec::new(),
-            presentational_hints: OnceLock::new(),
+            extra: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+
+    #[inline]
+    fn extra(&self) -> Option<&AttributesExtra> {
+        let p = self.extra.load(Ordering::Acquire);
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: non-null `extra` points to a valid `AttributesExtra` owned by `self`
+            // until `self` is dropped or mutated via `&mut self`.
+            Some(unsafe { &*p })
+        }
+    }
+
+    #[inline]
+    fn extra_mut(&mut self) -> Option<&mut AttributesExtra> {
+        let p = *self.extra.get_mut();
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: exclusive `&mut self` and non-null `extra`.
+            Some(unsafe { &mut *p })
+        }
+    }
+
+    #[inline]
+    fn get_or_init_extra(&self) -> &AttributesExtra {
+        if let Some(extra) = self.extra() {
+            return extra;
+        }
+        let new_ptr = Box::into_raw(Box::new(AttributesExtra::default()));
+        match self.extra.compare_exchange(ptr::null_mut(), new_ptr, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: we just installed `new_ptr` and it remains valid while `&self` is borrowed.
+            Ok(_) => unsafe { &*new_ptr },
+            Err(existing) => {
+                // SAFETY: another thread won the race; drop our unused allocation and use `existing`.
+                unsafe {
+                    drop(Box::from_raw(new_ptr));
+                    &*existing
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get_or_init_extra_mut(&mut self) -> &mut AttributesExtra {
+        let p = *self.extra.get_mut();
+        if p.is_null() {
+            let new_ptr = Box::into_raw(Box::new(AttributesExtra::default()));
+            *self.extra.get_mut() = new_ptr;
+            // SAFETY: we just allocated `new_ptr` and hold `&mut self`.
+            unsafe { &mut *new_ptr }
+        } else {
+            // SAFETY: non-null `extra` and we hold `&mut self`.
+            unsafe { &mut *p }
+        }
+    }
+
+    /// pyro: whether this element carries any engine reserved/state attributes.
+    #[inline]
+    pub fn has_reserved(&self) -> bool {
+        self.extra().is_some_and(|e| !e.reserved.is_empty())
     }
 
     /// pyro: the engine's attribute `canonical` (`data-pyro-sheet`, ...), for engine readers only.
     pub fn reserved(&self, canonical: &str) -> Option<&str> {
-        self.reserved.iter().find(|a| a.name.ns == markup5ever::ns!() && &*a.name.local == canonical).map(|a| a.value.as_str())
+        self.reserved_slice()
+            .iter()
+            .find(|a| a.name.ns == markup5ever::ns!() && &*a.name.local == canonical)
+            .map(|a| a.value.as_str())
     }
 
     /// pyro: every attribute as the document's markup or tree carried it, for an embedder that
@@ -78,9 +168,10 @@ impl Attributes {
     /// serialised with `nonce` gives them (`data-pyro-<nonce>-<field>`, `urn:x-pyro:state:<nonce>`;
     /// canonical without a nonce). Never for author-facing paths.
     pub fn wire(&self, nonce: &str) -> Vec<(QualName, String)> {
-        let mut out = Vec::with_capacity(self.inner.len() + self.reserved.len());
+        let reserved = self.reserved_slice();
+        let mut out = Vec::with_capacity(self.inner.len() + reserved.len());
         out.extend(self.inner.iter().map(|a| (a.name.clone(), a.value.clone())));
-        for a in &self.reserved {
+        for a in reserved {
             let name = if &*a.name.ns == crate::PYRO_STATE_NS {
                 let ns = if nonce.is_empty() { crate::PYRO_STATE_NS.to_owned() } else { format!("{}:{nonce}", crate::PYRO_STATE_NS) };
                 QualName::new(None, ns.into(), a.name.local.clone())
@@ -99,19 +190,20 @@ impl Attributes {
     /// pyro: total number of attributes in [`Self::wire`] without allocating.
     #[inline]
     pub fn wire_len(&self) -> usize {
-        self.inner.len() + self.reserved.len()
+        self.inner.len() + self.reserved_slice().len()
     }
 
     /// pyro: direct read-only slice of the engine's reserved attributes (never for author-facing paths).
     #[inline]
     pub fn reserved_slice(&self) -> &[Attribute] {
-        &self.reserved
+        self.extra().map_or(&[], |e| &e.reserved)
     }
 
     /// pyro: order-sensitive zero-allocation equality check against a wire-format attribute slice
     /// (same semantics as `self.wire(nonce) == expected`, without allocating).
     pub fn wire_eq_slice(&self, nonce: &str, expected: &[(QualName, String)]) -> bool {
-        if self.inner.len() + self.reserved.len() != expected.len() {
+        let reserved = self.reserved_slice();
+        if self.inner.len() + reserved.len() != expected.len() {
             return false;
         }
         for (a, (exp_name, exp_val)) in self.inner.iter().zip(expected.iter()) {
@@ -119,7 +211,7 @@ impl Attributes {
                 return false;
             }
         }
-        for (a, (exp_name, exp_val)) in self.reserved.iter().zip(expected[self.inner.len()..].iter()) {
+        for (a, (exp_name, exp_val)) in reserved.iter().zip(expected[self.inner.len()..].iter()) {
             if a.value != *exp_val {
                 return false;
             }
@@ -193,7 +285,7 @@ impl Attributes {
             h = mix(h, a.name.local.as_bytes());
             h = mix(h, a.value.as_bytes());
         }
-        for a in &self.reserved {
+        for a in self.reserved_slice() {
             if &*a.name.ns == crate::PYRO_STATE_NS {
                 h = mix(h, crate::PYRO_STATE_NS.as_bytes());
                 if !nonce.is_empty() {
@@ -224,7 +316,7 @@ impl Attributes {
     /// layer, shadow markers), kept in the engine's store: no selector (`[*|state]`), `attr()` or
     /// iteration sees it; only the engine's readers and the pseudo-classes it maps to.
     pub fn state(&self, local: &str) -> Option<&str> {
-        self.reserved
+        self.reserved_slice()
             .iter()
             .find(|a| &*a.name.ns == crate::PYRO_STATE_NS && &*a.name.local == local)
             .map(|a| a.value.as_str())
@@ -232,9 +324,10 @@ impl Attributes {
 
     /// pyro: sets the engine's state attribute `local`.
     pub fn set_state(&mut self, local: &str, value: &str) {
-        match self.reserved.iter_mut().find(|a| &*a.name.ns == crate::PYRO_STATE_NS && &*a.name.local == local) {
+        let reserved = &mut self.get_or_init_extra_mut().reserved;
+        match reserved.iter_mut().find(|a| &*a.name.ns == crate::PYRO_STATE_NS && &*a.name.local == local) {
             Some(a) => value.clone_into(&mut a.value),
-            None => self.reserved.push(Attribute {
+            None => reserved.push(Attribute {
                 name: QualName::new(None, crate::PYRO_STATE_NS.into(), local.into()),
                 value: value.to_owned(),
             }),
@@ -243,15 +336,17 @@ impl Attributes {
 
     /// pyro: removes the engine's state attribute `local`.
     pub fn remove_state(&mut self, local: &str) -> Option<Attribute> {
-        let idx = self.reserved.iter().position(|a| &*a.name.ns == crate::PYRO_STATE_NS && &*a.name.local == local)?;
-        Some(self.reserved.remove(idx))
+        let extra = self.extra_mut()?;
+        let idx = extra.reserved.iter().position(|a| &*a.name.ns == crate::PYRO_STATE_NS && &*a.name.local == local)?;
+        Some(extra.reserved.remove(idx))
     }
 
     /// pyro: sets the engine's attribute `canonical` (never one of the element's own).
     pub fn set_reserved(&mut self, canonical: &str, value: &str) {
-        match self.reserved.iter_mut().find(|a| a.name.ns == markup5ever::ns!() && &*a.name.local == canonical) {
+        let reserved = &mut self.get_or_init_extra_mut().reserved;
+        match reserved.iter_mut().find(|a| a.name.ns == markup5ever::ns!() && &*a.name.local == canonical) {
             Some(a) => value.clone_into(&mut a.value),
-            None => self.reserved.push(Attribute {
+            None => reserved.push(Attribute {
                 name: QualName::new(None, markup5ever::ns!(), canonical.into()),
                 value: value.to_owned(),
             }),
@@ -260,8 +355,9 @@ impl Attributes {
 
     /// pyro: removes the engine's attribute `canonical`.
     pub fn remove_reserved(&mut self, canonical: &str) -> Option<Attribute> {
-        let idx = self.reserved.iter().position(|a| a.name.ns == markup5ever::ns!() && &*a.name.local == canonical)?;
-        Some(self.reserved.remove(idx))
+        let extra = self.extra_mut()?;
+        let idx = extra.reserved.iter().position(|a| a.name.ns == markup5ever::ns!() && &*a.name.local == canonical)?;
+        Some(extra.reserved.remove(idx))
     }
 
     pub fn get(&mut self, name: &QualName) -> Option<&Attribute> {
@@ -269,7 +365,9 @@ impl Attributes {
     }
 
     pub fn set(&mut self, name: QualName, value: &str) {
-        self.presentational_hints.take();
+        if let Some(extra) = self.extra_mut() {
+            extra.presentational_hints.take();
+        }
         let existing_attr = self.inner.iter_mut().find(|a| a.name == name);
         if let Some(existing_attr) = existing_attr {
             existing_attr.value.clear();
@@ -283,7 +381,9 @@ impl Attributes {
     }
 
     pub fn remove(&mut self, name: &QualName) -> Option<Attribute> {
-        self.presentational_hints.take();
+        if let Some(extra) = self.extra_mut() {
+            extra.presentational_hints.take();
+        }
         let idx = self.inner.iter().position(|attr| attr.name == *name);
         idx.map(|idx| self.inner.remove(idx))
     }
@@ -291,13 +391,15 @@ impl Attributes {
     /// pyro: drop the cached presentational hints, for hints that depend on more than the
     /// attributes (an `<mo>`'s text and position, `mathml_operator`).
     pub fn forget_presentational_hints(&mut self) {
-        self.presentational_hints.take();
+        if let Some(extra) = self.extra_mut() {
+            extra.presentational_hints.take();
+        }
     }
 
     /// pyro: the cached presentational hints, built by `build`
     /// when no cascade asked since the last write.
     pub fn presentational_hints(&self, build: impl FnOnce() -> PresentationalHints) -> &PresentationalHints {
-        self.presentational_hints.get_or_init(|| Box::new(build()))
+        self.get_or_init_extra().presentational_hints.get_or_init(|| Box::new(build()))
     }
 }
 
@@ -309,7 +411,9 @@ impl Deref for Attributes {
 }
 impl DerefMut for Attributes {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.presentational_hints.take();
+        if let Some(extra) = self.extra_mut() {
+            extra.presentational_hints.take();
+        }
         &mut self.inner
     }
 }

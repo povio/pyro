@@ -831,12 +831,17 @@ pub fn compute_block_layout(
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
     // pyro: css-sizing-4 §5 ([`RatioSizes`])
+    let ratio_inset = if aspect_ratio.is_some() {
+        aspect_ratio_inset(&style, padding_border_size)
+    } else {
+        Size::ZERO
+    };
     let sizes = resolve_sizes_with_aspect_ratio(
         style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
         crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis)),
         resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis)),
         aspect_ratio,
-        aspect_ratio_inset(&style, padding_border_size),
+        ratio_inset,
         box_sizing_adjustment,
         padding_border_size,
     );
@@ -990,7 +995,11 @@ fn compute_inner(
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
     // pyro: css-sizing-4 §5 ([`RatioSizes`])
-    let ratio_inset = aspect_ratio_inset(&style, padding_border_size);
+    let ratio_inset = if aspect_ratio.is_some() {
+        aspect_ratio_inset(&style, padding_border_size)
+    } else {
+        Size::ZERO
+    };
     let mut raw_min_size =
         crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis));
     let mut raw_max_size = resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis));
@@ -1147,26 +1156,30 @@ fn compute_inner(
     drop(style);
 
     // 1. Generate items
-    let mut items = generate_item_list(tree, node_id, container_content_box_size);
+    let (mut items, has_hidden_children) = generate_item_list(tree, node_id, container_content_box_size);
 
     // 2. Compute container width
     let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
-        let available_width = available_space.width.maybe_sub(content_box_inset.horizontal_axis_sum());
-        // pyro: percentage heights in the children resolve against a definite height of the
-        // container in this pass too, as at final layout (a float of `height: 100px` around a
-        // `height: 100%` canvas is as wide as the canvas there; WPT css-sizing
-        // `intrinsic-percent-replaced-*`).
-        let percentage_height = percentage_basis_dimensions
-            .height
-            .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None })
-            // pyro: the quirky html and body (their filled height)
-            .or(fill_height)
-            .or(if tree.block_container_passes_percentage_height(node_id) { parent_size.height } else { None })
-            // pyro: a multi-column strip's or a table cell's (`block_container_percentage_height`)
-            .or_else(|| tree.block_container_percentage_height(node_id))
-            .maybe_sub(content_box_inset.vertical_axis_sum());
-        let intrinsic_width = determine_content_based_container_width(tree, &items, available_width, percentage_height)
-            + content_box_inset.horizontal_axis_sum();
+        let intrinsic_width = if items.is_empty() {
+            content_box_inset.horizontal_axis_sum()
+        } else {
+            let available_width = available_space.width.maybe_sub(content_box_inset.horizontal_axis_sum());
+            // pyro: percentage heights in the children resolve against a definite height of the
+            // container in this pass too, as at final layout (a float of `height: 100px` around a
+            // `height: 100%` canvas is as wide as the canvas there; WPT css-sizing
+            // `intrinsic-percent-replaced-*`).
+            let percentage_height = percentage_basis_dimensions
+                .height
+                .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None })
+                // pyro: the quirky html and body (their filled height)
+                .or(fill_height)
+                .or(if tree.block_container_passes_percentage_height(node_id) { parent_size.height } else { None })
+                // pyro: a multi-column strip's or a table cell's (`block_container_percentage_height`)
+                .or_else(|| tree.block_container_percentage_height(node_id))
+                .maybe_sub(content_box_inset.vertical_axis_sum());
+            determine_content_based_container_width(tree, &items, available_width, percentage_height)
+                + content_box_inset.horizontal_axis_sum()
+        };
         // pyro: a content size ignores the box's own `min-width`/`max-width`, as inline layout's
         // does (a flex base size is the content's, `max-width` clamps the hypothetical size only;
         // WPT css-flexbox `flex-base-size-ignores-max-width`)
@@ -1192,9 +1205,9 @@ fn compute_inner(
     // the basis of the children's percentages from here on, as a given one is: their sizes
     // were resolved without it (`min-width: 200%` in a float did nothing; WPT css-sizing
     // `intrinsic-percent-non-replaced-*`).
-    if container_content_box_size.width.is_none() {
+    if container_content_box_size.width.is_none() && !items.is_empty() {
         let inner_width = (container_outer_width - content_box_inset.horizontal_axis_sum()).max(0.0);
-        items = generate_item_list(
+        (items, _) = generate_item_list(
             tree,
             node_id,
             Size { width: Some(inner_width), height: container_content_box_size.height },
@@ -1345,7 +1358,7 @@ fn compute_inner(
         if let (true, Some(height)) = (extra > 0.0, container_content_box_size.height) {
             let inner_width = (container_outer_width - content_box_inset.horizontal_axis_sum()).max(0.0);
             let basis = Size { width: Some(inner_width), height: Some((height - extra).max(0.0)) };
-            let mut regenerated = generate_item_list(tree, node_id, basis);
+            let (mut regenerated, _) = generate_item_list(tree, node_id, basis);
             if index < regenerated.len() {
                 regenerated.remove(index);
                 items = regenerated;
@@ -1565,13 +1578,7 @@ fn compute_inner(
         return output;
     }
 
-    // Commit deferred child layouts to the tree.
-    for item in items.iter() {
-        if let Some(layout) = item.final_layout.as_ref() {
-            tree.set_unrounded_layout(item.node_id, layout);
-        }
-    }
-
+    // Commit deferred child layouts to the tree and record block-flow overlap.
     // pyro: whether in-flow boxes overlap in the block axis (`set_block_flow_overlap`).
     {
         let mut overlap = false;
@@ -1582,6 +1589,7 @@ fn compute_inner(
         let mut last_overflows = false;
         for item in items.iter() {
             let Some(layout) = item.final_layout.as_ref() else { continue };
+            tree.set_unrounded_layout(item.node_id, layout);
             if layout.size.height > 0.0 && (after_overflow || layout.location.y + 0.01 < reach) {
                 overlap = true;
             }
@@ -1674,21 +1682,23 @@ fn compute_inner(
     }
 
     // 5. Perform hidden layout on hidden children
-    let len = tree.child_count(node_id);
-    for order in 0..len {
-        let child = tree.get_child_id(node_id, order);
-        let child_style = tree.get_block_child_style(child);
-        if child_style.box_generation_mode() == BoxGenerationMode::None {
-            drop(child_style);
-            tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
-            tree.perform_child_layout(
-                child,
-                Size::NONE,
-                Size::NONE,
-                Size::MAX_CONTENT,
-                SizingMode::InherentSize,
-                Line::FALSE,
-            );
+    if has_hidden_children {
+        let len = tree.child_count(node_id);
+        for order in 0..len {
+            let child = tree.get_child_id(node_id, order);
+            let child_style = tree.get_block_child_style(child);
+            if child_style.box_generation_mode() == BoxGenerationMode::None {
+                drop(child_style);
+                tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
+                tree.perform_child_layout(
+                    child,
+                    Size::NONE,
+                    Size::NONE,
+                    Size::MAX_CONTENT,
+                    SizingMode::InherentSize,
+                    Line::FALSE,
+                );
+            }
         }
     }
 
@@ -1721,171 +1731,213 @@ fn generate_item_list(
     tree: &impl LayoutBlockContainer,
     node: NodeId,
     node_inner_size: Size<Option<f32>>,
-) -> Vec<BlockItem> {
-    tree.child_ids(node)
-        .map(|child_node_id| (child_node_id, tree.get_block_child_style(child_node_id)))
-        .filter(|(_, style)| style.box_generation_mode() != BoxGenerationMode::None)
-        .enumerate()
-        .map(|(order, (child_node_id, child_style))| {
-            let aspect_ratio = child_style.aspect_ratio();
-            let padding =
-                child_style.padding().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
-            let border =
-                child_style.border().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
-            let pb_sum = (padding + border).sum_axes();
-            let box_sizing_adjustment =
-                if child_style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+) -> (Vec<BlockItem>, bool) {
+    let child_count = tree.child_count(node);
+    if child_count == 0 {
+        return (Vec::new(), false);
+    }
 
-            let position = child_style.position();
-            let overflow = child_style.overflow();
+    let mut items = Vec::new();
+    let mut has_hidden_children = false;
+    let mut order = 0u32;
 
+    for child_node_id in tree.child_ids(node) {
+        let child_style = tree.get_block_child_style(child_node_id);
+        if child_style.box_generation_mode() == BoxGenerationMode::None {
+            has_hidden_children = true;
+            continue;
+        }
+
+        let aspect_ratio = child_style.aspect_ratio();
+        let padding =
+            child_style.padding().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
+        let border =
+            child_style.border().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
+        let pb_sum = (padding + border).sum_axes();
+        let box_sizing = child_style.box_sizing();
+        let box_sizing_adjustment = if box_sizing == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+
+        let position = child_style.position();
+        let overflow = child_style.overflow();
+
+        #[cfg(feature = "float_layout")]
+        let float = child_style.float();
+        #[cfg(feature = "float_layout")]
+        let is_not_floated = float == Float::None;
+
+        #[cfg(not(feature = "float_layout"))]
+        let is_not_floated = true;
+
+        let size_style = child_style.size();
+        let raw_min_size = child_style.min_size();
+        let raw_max_size = child_style.max_size();
+        let min_size_keyword = child_style.min_size_keyword();
+        let ratio_inset = if aspect_ratio.is_some()
+            && child_style.aspect_ratio_of_content_box()
+            && box_sizing == BoxSizing::BorderBox
+        {
+            pb_sum
+        } else {
+            Size::ZERO
+        };
+
+        // pyro: a percentage-height scroll container in a table cell whose height is indefinite
+        // is sized as if its height were 0 (`block_container_restricts_percent_scrollers`).
+        let mut own_size = size_style.maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
+        if own_size.height.is_none()
+            && node_inner_size.height.is_none()
+            && size_style.height.into_raw().uses_percentage()
+            && (overflow.x.is_scroll_container() || overflow.y.is_scroll_container())
+            && tree.block_container_restricts_percent_scrollers(node)
+            && tree.block_container_percentage_height(node).is_none()
+        {
+            own_size.height = size_style.height.maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
+        }
+        // pyro: css-sizing-4 §5 ([`RatioSizes`])
+        let max_size_percentage_basis = child_style.max_size_percentage_basis();
+        let resolve_max = |value: LengthPercentageAuto, context: Option<f32>, basis: Option<bool>| match basis {
+            None => value.maybe_resolve(context, |val, basis| tree.calc(val, basis)),
+            Some(true) if context.is_none() => None,
+            Some(_) => value
+                .maybe_resolve(Some(context.unwrap_or_default()), |val, basis| tree.calc(val, basis))
+                .map(|size| size.max(0.0)),
+        };
+        let resolved_max_size = Size {
+            width: resolve_max(raw_max_size.width, node_inner_size.width, max_size_percentage_basis.width),
+            height: resolve_max(raw_max_size.height, node_inner_size.height, max_size_percentage_basis.height),
+        };
+        let sizes = resolve_sizes_with_aspect_ratio(
+            own_size,
+            crate::util::maybe_resolve_min_size(raw_min_size, node_inner_size, |val, basis| tree.calc(val, basis)),
+            resolved_max_size,
+            aspect_ratio,
+            ratio_inset,
+            box_sizing_adjustment,
+            pb_sum,
+        );
+        let is_compressible_replaced_style = child_style.is_compressible_replaced();
+        // pyro: (a `min-width` keyword reads as `auto` in `min_size`)
+        let min_width_is_content = sizes.width_from_ratio
+            && raw_min_size.width.is_auto()
+            && min_size_keyword.width.is_auto()
+            && !is_compressible_replaced_style
+            && !overflow.x.is_scroll_container();
+
+        let is_block = child_style.is_block();
+        let is_table = child_style.is_table();
+        // pyro: a tree may keep a block-level child at its content width
+        // (`block_child_width_fits_content`), as for compressible replaced elements.
+        let is_compressible_replaced =
+            is_compressible_replaced_style || tree.block_child_width_fits_content(child_node_id);
+        let min_content_width_cap = if is_compressible_replaced_style {
+            let calc = |val, basis| tree.calc(val, basis);
+            let width = size_style.width.maybe_resolve(Some(0.0), calc);
+            let max_width = raw_max_size.width.maybe_resolve(Some(0.0), calc);
+            width.map_or(max_width, |width| Some(width.maybe_min(max_width))).maybe_add(box_sizing_adjustment.width)
+        } else {
+            None
+        };
+        let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+        let contain = child_style.contain();
+
+        let is_in_same_bfc: bool = is_block
+            && !is_table
+            && !position.is_out_of_flow()
+            && is_not_floated
+            && !is_scroll_container
+            && !contain.establishes_independent_formatting_context()
+            && child_style.align_content().keyword == AlignContentKeyword::Normal
+            // pyro
+            && !child_style.establishes_independent_formatting_context()
+            && !tree.block_child_establishes_formatting_context(child_node_id);
+
+        if items.capacity() == 0 {
+            items = Vec::with_capacity(child_count);
+        }
+        items.push(BlockItem {
+            node_id: child_node_id,
+            order,
+            is_table,
+            is_compressible_replaced,
+            min_content_width_cap,
+            // pyro: a block-level replaced element (or form control) keeps its border box clear
+            // of floats, as a table or a new formatting context does (CSS2 §9.5; WPT `floats-039`).
+            is_in_same_bfc: is_in_same_bfc && !is_compressible_replaced,
             #[cfg(feature = "float_layout")]
-            let float = child_style.float();
+            float,
             #[cfg(feature = "float_layout")]
-            let is_not_floated = float == Float::None;
-
-            #[cfg(not(feature = "float_layout"))]
-            let is_not_floated = true;
-
-            // pyro: a percentage-height scroll container in a table cell whose height is indefinite
-            // is sized as if its height were 0 (`block_container_restricts_percent_scrollers`).
-            let mut own_size = child_style.size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
-            if own_size.height.is_none()
-                && node_inner_size.height.is_none()
-                && child_style.size().height.into_raw().uses_percentage()
-                && (overflow.x.is_scroll_container() || overflow.y.is_scroll_container())
-                && tree.block_container_restricts_percent_scrollers(node)
-                && tree.block_container_percentage_height(node).is_none()
-            {
-                own_size.height = child_style.size().height.maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
-            }
-            // pyro: css-sizing-4 §5 ([`RatioSizes`])
-            let sizes = resolve_sizes_with_aspect_ratio(
-                own_size,
-                crate::util::maybe_resolve_min_size(child_style.min_size(), node_inner_size, |val, basis| tree.calc(val, basis)),
-                resolve_block_maximum(&child_style, node_inner_size, |val, basis| tree.calc(val, basis)),
-                aspect_ratio,
-                aspect_ratio_inset(&child_style, pb_sum),
-                box_sizing_adjustment,
-                pb_sum,
-            );
-            // pyro: (a `min-width` keyword reads as `auto` in `min_size`)
-            let min_width_is_content = sizes.width_from_ratio
-                && child_style.min_size().width.is_auto()
-                && child_style.min_size_keyword().width.is_auto()
-                && !child_style.is_compressible_replaced()
-                && !overflow.x.is_scroll_container();
-
-            let is_block = child_style.is_block();
-            let is_table = child_style.is_table();
-            // pyro: a tree may keep a block-level child at its content width
-            // (`block_child_width_fits_content`), as for compressible replaced elements.
-            let is_compressible_replaced =
-                child_style.is_compressible_replaced() || tree.block_child_width_fits_content(child_node_id);
-            let min_content_width_cap = if child_style.is_compressible_replaced() {
-                let calc = |val, basis| tree.calc(val, basis);
-                let width = child_style.size().width.maybe_resolve(Some(0.0), calc);
-                let max_width = child_style.max_size().width.maybe_resolve(Some(0.0), calc);
-                width.map_or(max_width, |width| Some(width.maybe_min(max_width))).maybe_add(box_sizing_adjustment.width)
+            // pyro: see `LayoutBlockContainer::block_child_clears_floats`.
+            clear: if tree.block_child_clears_floats(child_node_id) {
+                Clear::Both
             } else {
-                None
-            };
-            let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
-            let contain = child_style.contain();
+                match (child_style.clear(), tree.block_child_run_in_clear(child_node_id)) {
+                    (Clear::Both, _) | (_, Clear::Both) | (Clear::Left, Clear::Right) | (Clear::Right, Clear::Left) => Clear::Both,
+                    (Clear::None, other) | (other, Clear::None) => other,
+                    (a, _) => a,
+                }
+            },
+            #[cfg(feature = "float_layout")]
+            wrap_flow: child_style.wrap_flow(),
+            size_style,
+            // pyro: a height the aspect ratio gives is the item's own layout's to settle
+            // (its content can make it taller): it is not handed down as known.
+            size: if sizes.height_from_ratio && is_block && !is_table {
+                Size { width: sizes.size.width, height: None }
+            } else {
+                sizes.size
+            },
+            min_size: sizes.min_size,
+            max_size: sizes.max_size,
+            min_width_is_content,
+            calc_size_min_width: child_style.calc_size_min().width,
+            width_from_ratio: sizes.width_from_ratio,
+            stretch_height_ratio: aspect_ratio
+                .filter(|_| size_style.width.is_auto() && size_style.height.is_stretch())
+                .map(|ratio| (ratio, box_sizing_adjustment + ratio_inset)),
+            min_size_keyword,
+            max_size_keyword: child_style.max_size_keyword(),
+            max_size_calculation: child_style.max_size_calculation(),
+            box_sizing_adjustment,
+            content_min_height_ratio: aspect_ratio.filter(|_| {
+                sizes.height_from_ratio
+                    && !is_block
+                    && !is_table
+                    && !is_compressible_replaced_style
+                    && !child_style.breaks_lines_in_block_axis()
+                    && raw_min_size.height.is_auto()
+                    && min_size_keyword.height.is_auto()
+                    && !overflow.y.is_scroll_container()
+            })
+            .map(|ratio| (ratio, box_sizing_adjustment + ratio_inset)),
+            overflow,
+            contain,
+            block_step_size: child_style.block_step_size(),
+            scrollbar_size: child_style.scrollbar_gutter_size(),
+            position,
+            direction: child_style.direction(),
+            align_self: child_style.align_self(),
+            justify_self: child_style.justify_self(),
+            inset: child_style.inset(),
+            margin: child_style.margin(),
+            padding,
+            border,
+            padding_border_sum: pb_sum,
 
-            let is_in_same_bfc: bool = is_block
-                && !is_table
-                && !position.is_out_of_flow()
-                && is_not_floated
-                && !is_scroll_container
-                && !contain.establishes_independent_formatting_context()
-                && child_style.align_content().keyword == AlignContentKeyword::Normal
-                // pyro
-                && !child_style.establishes_independent_formatting_context()
-                && !tree.block_child_establishes_formatting_context(child_node_id);
+            // Fields to be computed later (for now we initialise with dummy values)
+            computed_size: Size::zero(),
+            static_position: Point::zero(),
+            is_block_container: is_block && !is_compressible_replaced_style,
+            is_inline_level_oof: position.is_out_of_flow() && child_style.original_display_is_inline(),
+            inline_static_x: None,
+            can_be_collapsed_through: false,
+            trim_relayout: None,
+            final_layout: None,
+            oof_candidates: OofCandidates::new(),
+        });
+        order += 1;
+    }
 
-            BlockItem {
-                node_id: child_node_id,
-                order: order as u32,
-                is_table,
-                is_compressible_replaced,
-                min_content_width_cap,
-                // pyro: a block-level replaced element (or form control) keeps its border box clear
-                // of floats, as a table or a new formatting context does (CSS2 §9.5; WPT `floats-039`).
-                is_in_same_bfc: is_in_same_bfc && !is_compressible_replaced,
-                #[cfg(feature = "float_layout")]
-                float,
-                #[cfg(feature = "float_layout")]
-                // pyro: see `LayoutBlockContainer::block_child_clears_floats`.
-                clear: if tree.block_child_clears_floats(child_node_id) {
-                    Clear::Both
-                } else {
-                    match (child_style.clear(), tree.block_child_run_in_clear(child_node_id)) {
-                        (Clear::Both, _) | (_, Clear::Both) | (Clear::Left, Clear::Right) | (Clear::Right, Clear::Left) => Clear::Both,
-                        (Clear::None, other) | (other, Clear::None) => other,
-                        (a, _) => a,
-                    }
-                },
-                #[cfg(feature = "float_layout")]
-                wrap_flow: child_style.wrap_flow(),
-                size_style: child_style.size(),
-                // pyro: a height the aspect ratio gives is the item's own layout's to settle
-                // (its content can make it taller): it is not handed down as known.
-                size: if sizes.height_from_ratio && is_block && !is_table {
-                    Size { width: sizes.size.width, height: None }
-                } else {
-                    sizes.size
-                },
-                min_size: sizes.min_size,
-                max_size: sizes.max_size,
-                min_width_is_content,
-                calc_size_min_width: child_style.calc_size_min().width,
-                width_from_ratio: sizes.width_from_ratio,
-                stretch_height_ratio: aspect_ratio
-                    .filter(|_| child_style.size().width.is_auto() && child_style.size().height.is_stretch())
-                    .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),
-                min_size_keyword: child_style.min_size_keyword(),
-                max_size_keyword: child_style.max_size_keyword(),
-                max_size_calculation: child_style.max_size_calculation(),
-                box_sizing_adjustment,
-                content_min_height_ratio: aspect_ratio.filter(|_| {
-                    sizes.height_from_ratio
-                        && !is_block
-                        && !is_table
-                        && !child_style.is_compressible_replaced()
-                        && !child_style.breaks_lines_in_block_axis()
-                        && child_style.min_size().height.is_auto()
-                        && child_style.min_size_keyword().height.is_auto()
-                        && !overflow.y.is_scroll_container()
-                })
-                .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),
-                overflow,
-                contain,
-                block_step_size: child_style.block_step_size(),
-                scrollbar_size: child_style.scrollbar_gutter_size(),
-                position,
-                direction: child_style.direction(),
-                align_self: child_style.align_self(),
-                justify_self: child_style.justify_self(),
-                inset: child_style.inset(),
-                margin: child_style.margin(),
-                padding,
-                border,
-                padding_border_sum: pb_sum,
-
-                // Fields to be computed later (for now we initialise with dummy values)
-                computed_size: Size::zero(),
-                static_position: Point::zero(),
-                is_block_container: is_block && !child_style.is_compressible_replaced(),
-                is_inline_level_oof: position.is_out_of_flow() && child_style.original_display_is_inline(),
-                inline_static_x: None,
-                can_be_collapsed_through: false,
-                trim_relayout: None,
-                final_layout: None,
-                oof_candidates: OofCandidates::new(),
-            }
-        })
-        .collect()
+    (items, has_hidden_children)
 }
 
 /// Resolve the `stretch` sizing keyword for an item's height style. In the block axis the

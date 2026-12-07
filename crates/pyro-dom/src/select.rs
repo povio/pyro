@@ -942,7 +942,7 @@ impl Dom {
             // whose group has no checked radio button, a progress bar without a value.
             Indeterminate => match self.html_local(idx).map(|l| &**l) {
                 Some("input") => match self.input_type_idx(idx) {
-                    crate::forms::InputType::Checkbox => e.control.as_ref().is_some_and(|c| c.indeterminate),
+                    crate::forms::InputType::Checkbox => e.control().is_some_and(|c| c.indeterminate),
                     crate::forms::InputType::Radio => {
                         self.radio_group(idx).into_iter().all(|r| !self.checkedness_idx(r))
                     }
@@ -1011,7 +1011,7 @@ impl Dom {
             // change or a submission validates the form, cleared by reset.
             // Only controls get it, so `Valid`/`Invalid` see a candidate.
             UserValid | UserInvalid => {
-                e.control.as_ref().is_some_and(|c| c.user_validity)
+                e.control().is_some_and(|c| c.user_validity)
                     && self.matches_state(idx, if *pc == UserValid { &Valid } else { &Invalid })
             }
             Valid | Invalid => {

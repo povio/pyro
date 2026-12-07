@@ -545,6 +545,14 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     table_rows: bool,
     only_tracks: Option<&[bool]>,
 ) {
+    if items.is_empty() {
+        axis_tracks
+            .iter_mut()
+            .filter(|track| track.growth_limit == f32::INFINITY)
+            .for_each(|track| track.growth_limit = track.base_size);
+        return;
+    }
+
     // pyro: the first tracks of the items spanning several table rows (rows where a
     // rowspan starts, for `distribute_rowspan_to_table_rows`).
     let rowspan_starts: Vec<usize> = if table_rows {

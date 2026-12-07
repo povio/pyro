@@ -301,6 +301,7 @@ pub fn button_input_display(input: stylo::Display) -> stylo::Display {
 /// pyro: the display a `<fieldset>` is laid out with (HTML § 15.3.13 "The fieldset and legend
 /// elements"; Blink's LayoutFieldset): an inline-level one is an inline-block (`inline-flex` and
 /// `inline-grid` stay), a table or table-internal one a block.
+#[inline]
 pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
     use stylo::{DisplayInside, DisplayOutside};
     match (input.outside(), input.inside()) {
@@ -315,6 +316,7 @@ pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
 /// pyro: the display a rendered `<legend>` is laid out with (HTML § 15.3.13): blockified,
 /// keeping `none` and `contents`, turning `inline-table`/`inline-flex`/`inline-grid` into their
 /// block-level counterparts, and turning table-internal/ruby/inline/run-in into `block`.
+#[inline]
 pub fn legend_display(input: stylo::Display) -> stylo::Display {
     use stylo::{DisplayInside, DisplayOutside};
     match (input.outside(), input.inside()) {
@@ -409,6 +411,7 @@ pub fn resolve_calc_value(calc_ptr: *const (), parent_size: f32) -> f32 {
     calc.resolve(stylo::CSSPixelLength::new(parent_size)).px()
 }
 
+#[inline]
 pub fn inset_rect(style: &stylo::ComputedValues) -> taffy::Rect<taffy::LengthPercentageAuto> {
     if style.get_box().position == stylo::Position::Static {
         return taffy::Rect::auto();
@@ -422,6 +425,7 @@ pub fn inset_rect(style: &stylo::ComputedValues) -> taffy::Rect<taffy::LengthPer
     }
 }
 
+#[inline]
 pub fn position(input: stylo::Position) -> taffy::Position {
     match input {
         stylo::Position::Static => taffy::Position::Static,
@@ -436,11 +440,14 @@ pub fn position(input: stylo::Position) -> taffy::Position {
 /// `position: absolute`) descendants, independently of its `position` value.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Containing_block#identifying_the_containing_block>
-pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
+#[inline]
+fn establishes_fixed_containing_block_with_box(
+    style: &stylo::ComputedValues,
+    box_style: &style::properties::style_structs::Box,
+) -> bool {
     use style::values::computed::{Perspective, Rotate, Scale, Translate};
     use style::values::specified::box_::{Contain, WillChangeBits};
 
-    let box_style = style.get_box();
     if !box_style.transform.0.is_empty()
         || !matches!(box_style.translate, Translate::None)
         || !matches!(box_style.rotate, Rotate::None)
@@ -483,10 +490,16 @@ pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool
     !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
 }
 
+#[inline]
+pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
+    establishes_fixed_containing_block_with_box(style, style.get_box())
+}
+
 /// Whether a style establishes a containing block for `position: absolute` descendants even
 /// when it is not positioned (e.g. `will-change: position`).
 ///
 /// <https://drafts.csswg.org/css-will-change/#will-change>
+#[inline]
 pub fn establishes_absolute_containing_block(style: &stylo::ComputedValues) -> bool {
     use style::values::specified::box_::WillChangeBits;
 
@@ -502,17 +515,24 @@ pub fn establishes_absolute_containing_block(style: &stylo::ComputedValues) -> b
 /// Positioned (non-`static`) elements are containing blocks for `absolute` boxes; elements that
 /// establish a fixed containing block (transforms, filters, `will-change`, `contain`, ...) are
 /// containing blocks for both `absolute` and `fixed` boxes.
+#[inline]
 pub fn containing_block_claims(style: &stylo::ComputedValues) -> taffy::ContainingBlockClaims {
-    let is_positioned = style.get_box().position != stylo::Position::Static;
-    let fixed = establishes_fixed_containing_block(style);
+    use style::values::specified::box_::WillChangeBits;
+
+    let box_style = style.get_box();
+    let is_positioned = box_style.position != stylo::Position::Static;
+    let fixed = establishes_fixed_containing_block_with_box(style, box_style);
     taffy::ContainingBlockClaims {
-        absolute: is_positioned || fixed || establishes_absolute_containing_block(style),
+        absolute: is_positioned
+            || fixed
+            || box_style.will_change.bits.intersects(WillChangeBits::POSITION),
         fixed,
     }
 }
 
 /// [`containing_block_claims`] for a non-atomic inline box, to which transforms and containment
 /// do not apply.
+#[inline]
 pub fn inline_containing_block_claims(
     style: &stylo::ComputedValues,
 ) -> taffy::ContainingBlockClaims {

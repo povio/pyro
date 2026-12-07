@@ -479,7 +479,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     tree.resolved_placement(node, child_node)
                         .expect("a tree answering track_counts answers resolved_placement for every in-flow child"),
                 ),
-                None => {
+            None => {
                     // pyro: a subgrid child's automatic span is the number of tracks its line names name.
                     let (placement, subgrid) = subgrid::child_placement(
                         &*tree,
@@ -533,6 +533,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 );
                 (col_counts, row_counts, None)
             }
+            None if items.is_empty() && own_subgrid.is_none() => (
+                TrackCounts::from_raw(0, explicit_col_count, 0),
+                TrackCounts::from_raw(0, explicit_row_count, 0),
+                None,
+            ),
             None => {
                 // Estimate the number of rows and columns in the implicit grid (= the entire grid)
                 // This is necessary as part of placement. Doing it early here is a perf optimisation to reduce allocations.
@@ -656,7 +661,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         percent_basis: inner_node_size.width,
     };
     let has_subgrid_items = !table_rows && replay.is_none() && items.iter().any(|item| item.subgrid.width || item.subgrid.height);
-    if !table_rows && replay.is_none() {
+    if !table_rows && replay.is_none() && !items.is_empty() {
         subgrid::prepare_subgrid_items(tree, &mut items, &subgrid_parent);
         if items.len() > own_item_count {
             resolve_item_track_indexes(&mut items[own_item_count..], final_col_counts, final_row_counts);
@@ -1420,8 +1425,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         // (`compute_oof_layout`), which lays out those for which this grid is the containing
         // block after this algorithm has run (resolving their grid areas from the detailed grid
         // info recorded below).
-        if child_style.position().is_out_of_flow() {
-            let position = child_style.position();
+        let position = child_style.position();
+        if position.is_out_of_flow() {
             let item_direction = child_style.direction();
             let justify_self = child_style.justify_self().unwrap_or(justify_items).resolve_self_relative(
                 item_direction,

@@ -119,8 +119,8 @@ impl BaseDocument {
         if !queries && !self.anchor_area_snapshots.get_mut().is_empty() { self.anchor_area_snapshots.get_mut().remove(&node_id); }
         node.flags.set(NodeFlags::ANCHOR_QUERIES, queries);
         node.flags.set(NodeFlags::POSITION_VISIBILITY_CHECK, visibility);
-        if !visibility || !out_of_flow { node.anchor_hidden.set(false); }
-        if !queries { node.anchor_scroll_axes.set((None,None)); node.anchor_visibility_target.set(None); node.anchor_invalid.set(false); }
+        if !visibility || !out_of_flow { node.set_anchor_hidden(false); }
+        if !queries { node.set_anchor_scroll_axes((None, None)); node.set_anchor_visibility_target(None); node.set_anchor_invalid(false); }
         let names = self.nodes[node_id].primary_styles().and_then(|s| {
             let names = &s.get_box().anchor_name;
             (!names.value.0.is_empty()).then(|| {
@@ -1072,20 +1072,24 @@ impl BaseDocument {
         let cross_fade = node.primary_styles().is_some_and(|style| crate::util::content_cross_fade(&style).is_some())
             && matches!(element.special_data, SpecialElementData::None)
             && !crate::layout::replaced::is_replaced_element(&element.name.local);
-        if element.content_gradient != gradient || element.content_cross_fade != cross_fade {
+        if element.content_gradient() != gradient || element.content_cross_fade() != cross_fade {
             let node = &mut self.nodes[node_id];
             let element = node.element_data_mut().unwrap();
-            element.content_gradient = gradient;
-            element.content_cross_fade = cross_fade;
+            element.set_content_gradient(gradient);
+            element.set_content_cross_fade(cross_fade);
             node.clear_layout_cache();
             node.insert_damage(ALL_DAMAGE);
             node.mark_damaged();
             return;
         }
-        if element.content_image == wanted && element.content_image_options == wanted_options {
+        let same_content_image = match element.rare() {
+            Some(r) => r.content_image == wanted && r.content_image_options == wanted_options,
+            None => wanted.is_none() && wanted_options == Default::default(),
+        };
+        if same_content_image {
             return;
         }
-        let had = element.content_image.is_some();
+        let had = element.content_image().is_some();
         // pyro: an `<img>` or a `<video>` shows the image of its `content: url()` in place of its own
         // (Blink; WPT css-content `element-replacement-image-src.tentative`,
         // `element-replacement-on-replaced-element.tentative`).
@@ -1097,8 +1101,9 @@ impl BaseDocument {
         let node = &mut self.nodes[node_id];
         let element = node.element_data_mut().unwrap();
         element.special_data = SpecialElementData::None;
-        element.content_image = wanted.clone();
-        element.content_image_options = wanted_options.clone();
+        let rare = element.rare_mut();
+        rare.content_image = wanted.clone();
+        rare.content_image_options = wanted_options.clone();
         node.clear_layout_cache();
         node.insert_damage(ALL_DAMAGE);
         node.mark_damaged();
@@ -1159,7 +1164,7 @@ impl BaseDocument {
             return;
         };
         let candidates = reference_candidates(elem, &style);
-        if candidates.is_empty() && elem.reference_images.is_empty() {
+        if candidates.is_empty() && elem.reference_images().is_empty() {
             return;
         }
         // pyro: a `url()` with request URL modifiers is fetched as they say (CSS Values 5 § 4.5.4).
@@ -1174,7 +1179,7 @@ impl BaseDocument {
                 }
             })
             .collect();
-        let old = elem.reference_images.clone();
+        let old: ThinVec<Option<ImageResourceData>> = elem.reference_images().into();
         let mut new: ThinVec<Option<ImageResourceData>> = ThinVec::with_capacity(urls.len());
         for (idx, url) in urls.into_iter().enumerate() {
             let Some((url, options)) = url else {
@@ -1233,7 +1238,7 @@ impl BaseDocument {
         }
         let loaded = new.iter().flatten().any(|data| !matches!(data.image, ImageData::None));
         if let Some(elem) = self.nodes.get_mut(node_id).and_then(|node| node.data.downcast_element_mut()) {
-            elem.reference_images = new;
+            elem.rare_mut().reference_images = new;
         }
         // From the cache: an inline `<svg>` is written again with the document.
         if loaded {
@@ -1281,21 +1286,17 @@ impl BaseDocument {
         let cross_fade_sources = crate::util::content_cross_fade(&style)
             .map(std::slice::from_ref)
             .unwrap_or(&[]);
-        let (style_images, elem_images): (&[style::values::computed::Image], _) = match kind {
-            ImageLayerKind::Background => (
-                &style.get_background().background_image.0,
-                &mut elem.background_images,
-            ),
-            ImageLayerKind::Mask => (&style.get_svg().mask_image.0, &mut elem.mask_images),
+        let style_images: &[style::values::computed::Image] = match kind {
+            ImageLayerKind::Background => &style.get_background().background_image.0,
+            ImageLayerKind::Mask => &style.get_svg().mask_image.0,
             // pyro: `mask-border-source` loads as the second border image.
-            ImageLayerKind::BorderImage => (&border_sources[..], &mut elem.border_images),
-            ImageLayerKind::ListStyle => (
-                std::slice::from_ref(marker_image.as_ref().unwrap_or(&style.get_list().list_style_image)),
-                &mut elem.list_style_images,
-            ),
-            ImageLayerKind::Shape => (shape_image(&style), &mut elem.shape_images),
-            ImageLayerKind::Cursor => (&cursor_sources[..], &mut elem.cursor_images),
-            ImageLayerKind::ContentCrossFade => (cross_fade_sources, &mut elem.content_cross_fade_images),
+            ImageLayerKind::BorderImage => &border_sources[..],
+            ImageLayerKind::ListStyle => {
+                std::slice::from_ref(marker_image.as_ref().unwrap_or(&style.get_list().list_style_image))
+            }
+            ImageLayerKind::Shape => shape_image(&style),
+            ImageLayerKind::Cursor => &cursor_sources[..],
+            ImageLayerKind::ContentCrossFade => cross_fade_sources,
         };
 
         // pyro: the layers' images, then the `url()`s of their `cross-fade()`s (`image_slots`); a
@@ -1307,6 +1308,19 @@ impl BaseDocument {
             _ => style_images.iter().map(crate::util::unfiltered_image).collect(),
         };
         let len = slots.len();
+        if len == 0 && elem.rare().is_none() {
+            return;
+        }
+        let rare = elem.rare_mut();
+        let elem_images = match kind {
+            ImageLayerKind::Background => &mut rare.background_images,
+            ImageLayerKind::Mask => &mut rare.mask_images,
+            ImageLayerKind::BorderImage => &mut rare.border_images,
+            ImageLayerKind::ListStyle => &mut rare.list_style_images,
+            ImageLayerKind::Shape => &mut rare.shape_images,
+            ImageLayerKind::Cursor => &mut rare.cursor_images,
+            ImageLayerKind::ContentCrossFade => &mut rare.content_cross_fade_images,
+        };
         elem_images.resize(len, None);
 
         for idx in 0..len {
@@ -1502,7 +1516,7 @@ mod shape_image_tests {
     /// The shape image slot: (URL, loaded OK, has an image).
     fn shape(doc: &BaseDocument, div: crate::NodeId) -> Option<(String, bool, bool)> {
         let el = doc.nodes[div].element_data()?;
-        el.shape_images
+        el.shape_images()
             .first()?
             .as_ref()
             .map(|s| (s.url.to_string(), matches!(s.status, Status::Ok), !matches!(s.image, ImageData::None)))

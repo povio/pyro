@@ -30,7 +30,7 @@ use std::time::Instant;
 use pyro_browser::{Browser, PageId, ResourceKind};
 use pyro_dom::NodeId;
 use pyro_render::worker::{Baseline, Captured, ImageFormat, Job, MatchOptions, MatchOutcome, RawFormat, RenderWorker};
-use pyro_render::{Area, Backend, DeltaOp, Fetcher, Live, Snapshot, Timings, Tree, TreeKind, TreeNode};
+use pyro_render::{Area, Backend, DeltaOp, Fetcher, Live, Snapshot, Timings, Tree, TreeKind};
 use pyro_runtime::LoopHandle;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -134,6 +134,7 @@ pub(crate) struct Renders {
     captures: HashMap<u64, CaptureWait>,
     matches: HashMap<u64, MatchWait>,
     baselines: HashMap<String, Arc<Baseline>>,
+    baseline_images: HashMap<u64, pyro_render::worker::SharedBaselineImage>,
     next: u64,
     /// `IO` streams by handle: bytes and the read offset.
     streams: HashMap<String, (Vec<u8>, usize)>,
@@ -189,6 +190,7 @@ impl Renders {
         self.captures.clear();
         self.matches.clear();
         self.baselines.clear();
+        self.baseline_images.clear();
         for page in self.live.keys().copied().collect::<Vec<_>>() {
             self.forget(page);
         }
@@ -511,25 +513,6 @@ fn kind_of(options: &pyro_render::FetchOptions) -> ResourceKind {
     }
 }
 
-/// pyro-dom's render tree as pyro-render takes it (the same `QualName`s).
-pub(super) fn convert(t: pyro_dom::snapshot::RenderTree) -> Tree {
-    use pyro_dom::snapshot::RenderNodeKind;
-    Tree {
-        nodes: t
-            .nodes
-            .into_iter()
-            .map(|n| TreeNode {
-                key: n.key,
-                parent: n.parent,
-                kind: match n.kind {
-                    RenderNodeKind::Element { name, attrs } => TreeKind::Element { name, attrs },
-                    RenderNodeKind::Text(t) => TreeKind::Text(t),
-                },
-            })
-            .collect(),
-    }
-}
-
 fn ops_may_replace_input(ops: &[DeltaOp]) -> bool {
     let is_input = |kind: &TreeKind| {
         matches!(kind, TreeKind::Element { name, .. } if &*name.local == "input")
@@ -538,28 +521,6 @@ fn ops_may_replace_input(ops: &[DeltaOp]) -> bool {
         DeltaOp::Node { kind, .. } => is_input(kind),
         DeltaOp::Children { nodes, .. } => nodes.iter().any(|n| is_input(&n.kind)),
     })
-}
-
-fn convert_delta(d: pyro_dom::snapshot::RenderDelta) -> Vec<DeltaOp> {
-    use pyro_dom::snapshot::{DeltaOp as D, RenderNodeKind};
-    let kind = |k| match k {
-        RenderNodeKind::Element { name, attrs } => TreeKind::Element { name, attrs },
-        RenderNodeKind::Text(t) => TreeKind::Text(t),
-    };
-    d.ops
-        .into_iter()
-        .map(|op| match op {
-            D::Node { key, kind: k } => DeltaOp::Node { key, kind: kind(k) },
-            D::Children { parent, kids, nodes } => DeltaOp::Children {
-                parent,
-                kids,
-                nodes: nodes
-                    .into_iter()
-                    .map(|n| TreeNode { key: n.key, parent: n.parent, kind: kind(n.kind) })
-                    .collect(),
-            },
-        })
-        .collect()
 }
 
 fn sheet_hashes(dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Vec<(NodeId, bool, u64)> {
@@ -709,7 +670,7 @@ impl EngineHost {
         };
         let (s, live, delta) = if let Some(mut s) = pre_paint {
             self.renders.live.remove(&pid);
-            let tree = Arc::new(convert(s.tree.take().unwrap_or_default()));
+            let tree = Arc::new(Tree::from(s.tree.take().unwrap_or_default()));
             (s, tree, None)
         } else {
             let same_doc = self.renders.live.get(&pid).is_some_and(|l| {
@@ -743,21 +704,48 @@ impl EngineHost {
                             let d = dom.dom.borrow();
                             let layout = dom.layout();
                             let style = layout.style();
-                            let style_text = |owner: NodeId| style.sheet_text(&d, owner).map(str::to_owned);
-                            let stylesheet_href = |link: NodeId| {
-                                let _ = style.sheet_text(&d, link)?;
-                                style.sheet_base_url(&d, link, &base_url)
+                            let fast_ops = if restyled.is_empty() && !style.has_adopted() {
+                                d.fast_dom_changes(dom.document(), l.stamp.1).map(|changes| {
+                                    use pyro_dom::snapshot::FastDomChange;
+                                    changes
+                                        .into_iter()
+                                        .map(|c| match c {
+                                            FastDomChange::Text { key, text } => {
+                                                DeltaOp::Node { key, kind: TreeKind::Text(text.to_owned()) }
+                                            }
+                                            FastDomChange::PlainElementAttrs { key, name, attrs } => DeltaOp::Node {
+                                                key,
+                                                kind: TreeKind::Element {
+                                                    name: name.clone(),
+                                                    attrs: attrs
+                                                        .iter()
+                                                        .map(|a| (a.name.clone(), a.value.to_string()))
+                                                        .collect(),
+                                                },
+                                            },
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                            } else {
+                                None
                             };
-                            let adopted = |scope: NodeId| style.adopted_sheets(scope);
-                            let opts = pyro_dom::snapshot::RenderHtml {
-                                style_text: &style_text,
-                                stylesheet_href: &stylesheet_href,
-                                mark: None,
-                                adopted: style.has_adopted().then_some(&adopted as _),
-                            };
-                            d.render_delta(dom.document(), l.stamp.1, &opts).map(|mut delta| {
-                                delta.ops.extend(restyled.iter().filter_map(|&owner| d.render_style_text(owner, &opts)));
-                                convert_delta(delta)
+                            fast_ops.or_else(|| {
+                                let style_text = |owner: NodeId| style.sheet_text(&d, owner).map(str::to_owned);
+                                let stylesheet_href = |link: NodeId| {
+                                    let _ = style.sheet_text(&d, link)?;
+                                    style.sheet_base_url(&d, link, &base_url)
+                                };
+                                let adopted = |scope: NodeId| style.adopted_sheets(scope);
+                                let opts = pyro_dom::snapshot::RenderHtml {
+                                    style_text: &style_text,
+                                    stylesheet_href: &stylesheet_href,
+                                    mark: None,
+                                    adopted: style.has_adopted().then_some(&adopted as _),
+                                };
+                                d.render_delta(dom.document(), l.stamp.1, &opts).map(|mut delta| {
+                                    delta.ops.extend(restyled.iter().filter_map(|&owner| d.render_style_text(owner, &opts)));
+                                    delta.ops
+                                })
                             })
                         };
                         if let Some(ops) = ops.filter(|ops| !ops_may_replace_input(ops)) {
@@ -774,7 +762,7 @@ impl EngineHost {
                     Some(res) => res,
                     None => {
                         let mut s = dom.render_snapshot_tree(&base_url, None);
-                        let tree = Arc::new(convert(s.tree.take().unwrap_or_default()));
+                        let tree = Arc::new(Tree::from(s.tree.take().unwrap_or_default()));
                         let sheets = s.sheets.clone();
                         let hashes = {
                             let d = dom.dom.borrow();
@@ -1076,6 +1064,100 @@ impl EngineHost {
         }
     }
 
+    /// Paints `pid`'s live browser-thread Blitz document directly into a `Send` `Painted`
+    /// display list when safe (no pending network fetches, no canvases/selection/transitions/
+    /// worklets/frames), eliminating `EngineHost::snapshot()` and `RenderWorker`'s duplicate
+    /// `BaseDocument`. Returns `None` to fall back to the full `Snapshot` path.
+    fn try_cached_live_scene_hash(
+        &self,
+        pid: PageId,
+        area: Area,
+        clip: Option<NodeId>,
+    ) -> Option<(u64, u32, u32)> {
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        let page = self.thread.browser.page(pid)?;
+        if page.has_child_frames() || !page.layout_worklet_frames().is_empty() {
+            return None;
+        }
+        let dom = page.main_frame.page_dom.clone()?;
+        if !dom.can_paint_live()
+            || !dom.video_cues().is_empty()
+            || !dom.animation_frame().elements.is_empty()
+            || !dom.render_paint_worklets().is_empty()
+        {
+            return None;
+        }
+        let mut tf = Vec::new();
+        dom.transition_frames("", &mut tf);
+        if !tf.is_empty() {
+            return None;
+        }
+        let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
+        let clip_key = clip.map(pyro_dom::snapshot::render_key);
+        let visited = self.thread.browser.visited_urls(pid);
+        let hit = super::blitz_geometry::cached_page_scene_hash(&dom, area, background, clip_key, &visited)?;
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        Some(hit)
+    }
+
+    fn live_paint_inputs(
+        &self,
+        pid: PageId,
+    ) -> Option<(std::rc::Rc<pyro_webapi::PageDom>, Option<[u8; 4]>, Vec<String>)> {
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        let page = self.thread.browser.page(pid)?;
+        if page.has_child_frames() || !page.layout_worklet_frames().is_empty() {
+            return None;
+        }
+        let dom = page.main_frame.page_dom.clone()?;
+        if !dom.can_paint_live()
+            || !dom.video_cues().is_empty()
+            || !dom.animation_frame().elements.is_empty()
+            || !dom.render_paint_worklets().is_empty()
+        {
+            return None;
+        }
+        let mut tf = Vec::new();
+        dom.transition_frames("", &mut tf);
+        if !tf.is_empty() {
+            return None;
+        }
+        let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
+        let visited = self.thread.browser.visited_urls(pid);
+        Some((dom, background, visited))
+    }
+
+    fn try_paint_live(
+        &self,
+        pid: PageId,
+        area: Area,
+        clip: Option<NodeId>,
+    ) -> Option<Result<pyro_render::Painted, String>> {
+        let (dom, background, visited) = self.live_paint_inputs(pid)?;
+        let clip_key = clip.map(pyro_dom::snapshot::render_key);
+        let painted = super::blitz_geometry::paint_page(&dom, area, background, clip_key, &visited)?;
+        // If syncing triggered a new background network fetch, fall back so PageFetcher waits for it.
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        Some(painted)
+    }
+
+    fn try_paint_live_viewport(&self, pid: PageId) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
+        let (dom, background, visited) = self.live_paint_inputs(pid)?;
+        let paint = super::blitz_geometry::paint_viewport_capture(&dom, background, &visited)?;
+        if self.pdf_fetching(pid) {
+            return None;
+        }
+        Some(paint)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_capture(
         &mut self,
@@ -1087,6 +1169,49 @@ impl EngineHost {
         out: Option<std::path::PathBuf>,
         started: Instant,
     ) -> CdpResult<()> {
+        if matches!(area, Area::Viewport) {
+            if let Some(live_paint) = self.try_paint_live_viewport(pid) {
+                let live_paint = live_paint.map_err(CdpError::server)?;
+                let token = self.renders.token();
+                let deliver = self.renders.deliver(self.thread.handle());
+                let job = match live_paint {
+                    pyro_render::LiveCapturePaint::Full { page, painted } => Job::RasterCapture {
+                        painted,
+                        cache_fb_page: Some(page),
+                        format,
+                        backend: Backend::Cpu,
+                        out,
+                        done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+                    },
+                    pyro_render::LiveCapturePaint::Tile(tile) => Job::RasterDirtyTile {
+                        tile,
+                        format,
+                        out,
+                        done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+                    },
+                };
+                self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+                let wait = CaptureWait { id, session, started, snapshot_ms: 0.0, stream: false };
+                self.renders.captures.insert(token, wait);
+                return Ok(());
+            }
+        } else if let Some(painted) = self.try_paint_live(pid, area, None) {
+            let painted = painted.map_err(CdpError::server)?;
+            let token = self.renders.token();
+            let deliver = self.renders.deliver(self.thread.handle());
+            let job = Job::RasterCapture {
+                painted,
+                cache_fb_page: None,
+                format,
+                backend: Backend::Cpu,
+                out,
+                done: Box::new(move |r| deliver(Finished::Capture(token, r))),
+            };
+            self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+            let wait = CaptureWait { id, session, started, snapshot_ms: 0.0, stream: false };
+            self.renders.captures.insert(token, wait);
+            return Ok(());
+        }
         let snapshot = self.snapshot(pid, None)?;
         let snapshot_ms = ms(started.elapsed());
         let fetcher = self.fetcher(pid);
@@ -1118,6 +1243,35 @@ impl EngineHost {
         format: ImageFormat,
         unless: Option<u64>,
     ) -> CdpResult<(u64, FrameView)> {
+        if let Some(page) = self.thread.browser.page(pid) {
+            if let Some(dom) = page.main_frame.page_dom.clone() {
+                let (vw, vh, dpr, scroll_x, scroll_y) = {
+                    let l = dom.layout();
+                    let v = l.viewport();
+                    (v.width, v.height, v.device_scale_factor.clamp(0.1, 16.0), l.scroll_x() as f64, l.scroll_y() as f64)
+                };
+                let (width, height) = (f64::from(vw.max(1)), f64::from(vh.max(1)));
+                let scale = [max.0.map(|m| f64::from(m) / (width * dpr)), max.1.map(|m| f64::from(m) / (height * dpr))]
+                    .into_iter()
+                    .flatten()
+                    .fold(1.0, f64::min);
+                let area = if scale < 1.0 {
+                    Area::Clip { x: scroll_x, y: scroll_y, width, height, scale, beyond_viewport: false }
+                } else {
+                    Area::Viewport
+                };
+                if let Some(painted) = self.try_paint_live(pid, area, None) {
+                    let painted = painted.map_err(CdpError::server)?;
+                    let view = FrameView { width: vw, height: vh, scroll_x, scroll_y };
+                    let token = self.renders.token();
+                    let deliver = self.renders.deliver(self.thread.handle());
+                    let done = Box::new(move |r| deliver(Finished::Frame(token, r)));
+                    let job = Job::RasterFrame { painted, format, unless, done };
+                    self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+                    return Ok((token, view));
+                }
+            }
+        }
         let snapshot = self.snapshot(pid, None)?;
         let view = FrameView {
             width: snapshot.width,
@@ -1480,8 +1634,33 @@ impl EngineHost {
                     let digest = pyro_render::digest(png);
                     let cached = self.renders.baselines.get(&spec.name).filter(|b| b.digest == digest).cloned();
                     let b = cached.unwrap_or_else(|| {
+                        const BASELINE_IMAGE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+                        let decoded_bytes: usize = self
+                            .renders
+                            .baseline_images
+                            .values()
+                            .filter_map(|img| img.get())
+                            .filter_map(|res| res.as_ref().ok())
+                            .map(|rgba| rgba.data.len())
+                            .sum();
+                        if decoded_bytes >= BASELINE_IMAGE_BUDGET_BYTES
+                            || self.renders.baseline_images.len() >= 32
+                        {
+                            self.renders.baseline_images.clear();
+                        }
+                        let shared = self
+                            .renders
+                            .baseline_images
+                            .entry(digest)
+                            .or_insert_with(|| Arc::new(std::sync::OnceLock::new()))
+                            .clone();
                         // Decoded on the render thread when first compared.
-                        let b = Arc::new(Baseline::from_png(png.clone(), spec.scene_hash));
+                        let b = Arc::new(Baseline::from_png_with_shared(
+                            png.clone(),
+                            digest,
+                            spec.scene_hash,
+                            shared,
+                        ));
                         self.renders.baselines.insert(spec.name.clone(), b.clone());
                         b
                     });
@@ -1491,6 +1670,73 @@ impl EngineHost {
             }
         };
         let t = Instant::now();
+        if opts.backend == Backend::Cpu {
+            if let Some((scene_hash, width, height)) = self.try_cached_live_scene_hash(pid, area, element) {
+                if baseline.as_deref().and_then(Baseline::scene_hash) == Some(scene_hash) {
+                    let outcome = MatchOutcome {
+                        pass: true,
+                        hash_hit: true,
+                        recorded: false,
+                        diff_pixels: 0,
+                        scene_hash,
+                        width,
+                        height,
+                        timings: pyro_render::Timings::default(),
+                        actual: None,
+                        diff: None,
+                    };
+                    let wait = MatchWait {
+                        name: spec.name.clone(),
+                        settled: std::rc::Rc::default(),
+                        started,
+                        snapshot_ms: 0.0,
+                    };
+                    let total = ms(started.elapsed());
+                    let res = match_result(&spec.name, outcome, &wait, total);
+                    return Ok(std::rc::Rc::new(std::cell::RefCell::new(Some(res))));
+                }
+                if self.renders.worker.is_some() {
+                    let token = self.renders.token();
+                    let deliver = self.renders.deliver(self.thread.handle());
+                    let submitted = self
+                        .renders
+                        .worker()?
+                        .try_submit_cached_match(
+                            scene_hash,
+                            width,
+                            height,
+                            baseline.clone(),
+                            opts,
+                            Box::new(move |r| deliver(Finished::Match(token, r))),
+                        )
+                        .map_err(|_| CdpError::server("the render thread is gone"))?;
+                    if submitted {
+                        let settled: RenderSettlement = std::rc::Rc::default();
+                        let wait =
+                            MatchWait { name: spec.name.clone(), settled: settled.clone(), started, snapshot_ms: 0.0 };
+                        self.renders.matches.insert(token, wait);
+                        return Ok(settled);
+                    }
+                }
+            }
+        }
+        if let Some(painted) = self.try_paint_live(pid, area, element) {
+            let painted = painted.map_err(CdpError::server)?;
+            let token = self.renders.token();
+            let deliver = self.renders.deliver(self.thread.handle());
+            let job = Job::RasterMatch {
+                painted,
+                cache_fb_page: matches!(area, Area::Viewport).then_some(pid.0 as u64),
+                baseline,
+                opts,
+                done: Box::new(move |r| deliver(Finished::Match(token, r))),
+            };
+            self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+            let settled: RenderSettlement = std::rc::Rc::default();
+            let wait = MatchWait { name: spec.name.clone(), settled: settled.clone(), started, snapshot_ms: 0.0 };
+            self.renders.matches.insert(token, wait);
+            return Ok(settled);
+        }
         let mut snapshot = self.snapshot(pid, element)?;
         if spec.settle_animations {
             // A screenshot assertion compares stable pixels: no animation mid-flight.

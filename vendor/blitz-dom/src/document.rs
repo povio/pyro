@@ -1763,16 +1763,16 @@ impl BaseDocument {
         // pyro: a freed box leaves the hoisted list of its containing block, and the boxes it
         // was the containing block of stop pointing at it: either id would be a stale key there.
         if let Some(node) = self.nodes.get(node_id) {
-            let cb = node.oof_containing_block.take();
+            let cb = node.take_oof_containing_block();
             let hoisted = std::mem::take(&mut *node.hoisted_children.borrow_mut());
             if let Some(cb) = cb {
                 self.unlist_hoisted(cb, node_id);
             }
             for id in hoisted {
                 if let Some(child) = self.nodes.get(id)
-                    && child.oof_containing_block.get() == Some(node_id)
+                    && child.oof_containing_block() == Some(node_id)
                 {
-                    child.oof_containing_block.set(None);
+                    child.set_oof_containing_block(None);
                     self.oof_hoisted.remove(&id);
                 }
             }
@@ -1992,7 +1992,7 @@ impl BaseDocument {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             let Some(node) = self.nodes.get(id) else { continue };
-            if let Some(cb) = node.oof_containing_block.get() {
+            if let Some(cb) = node.oof_containing_block() {
                 // Inside the subtree: `cb` is `id` or one of its ancestors up to `root`.
                 let mut inside = false;
                 let mut at = Some(id);
@@ -2016,7 +2016,7 @@ impl BaseDocument {
         }
         for (cb, id) in leaving {
             if let Some(node) = self.nodes.get(id) {
-                node.oof_containing_block.set(None);
+                node.set_oof_containing_block(None);
             }
             self.unlist_hoisted(cb, id);
         }
@@ -2153,7 +2153,7 @@ impl BaseDocument {
             }
             // pyro: its scroll pseudo-element boxes (its group with the markers in it, its
             // buttons), and its marker, which leaves its group.
-            if let Some(pseudos) = node.element_data().and_then(|element| element.scroll.as_deref()).cloned() {
+            if let Some(pseudos) = node.element_data().and_then(|element| element.scroll()).cloned() {
                 for owned in pseudos.group.into_iter().chain(pseudos.buttons.iter().flatten().copied()).chain(pseudos.column) {
                     self.drop_scroll_pseudo_node(owned);
                 }
@@ -2171,7 +2171,7 @@ impl BaseDocument {
                 self.scroll_markers_dirty = true;
             }
             // pyro: and its `::first-line` style.
-            if let Some(first_line) = node.element_data().and_then(|element| element.first_line) {
+            if let Some(first_line) = node.element_data().and_then(|element| element.first_line()) {
                 self.remove_node_from_tree(first_line);
             }
 
@@ -2311,7 +2311,7 @@ impl BaseDocument {
 
         match &mut data {
             NodeData::Element(elem) | NodeData::AnonymousBlock(elem) => {
-                if let Some(arc) = elem.style_attribute.as_mut() {
+                if let Some(arc) = elem.rare.as_deref_mut().and_then(|r| r.style_attribute.as_mut()) {
                     let read_guard = self.guard().read();
                     let block = arc.read_with(&read_guard);
                     *arc = ServoArc::new(self.guard().wrap(block.clone()));
@@ -2529,7 +2529,7 @@ impl BaseDocument {
         self.nodes.iter().filter_map(|(_, node)| {
             node.flags.is_in_document().then(|| node.element_data()).flatten()
         }).flat_map(|element| {
-            let styles = [element.first_letter, element.first_line, element.marker_style];
+            let styles = [element.first_letter, element.first_line(), element.marker_style];
             std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
         })
     }
@@ -2557,7 +2557,7 @@ impl BaseDocument {
                 && (element.attr(LocalName::from("loading")).is_some_and(|value| value.trim().eq_ignore_ascii_case("lazy"))
                     || element.attrs.state("lazy-image").is_some());
             if elements || !lazy_img {
-                out.extend(element.source_image_request.as_deref().cloned());
+                out.extend(element.source_image_request().cloned());
             }
             if element.name.ns == markup5ever::ns!(svg) && matches!(&*element.name.local, "image" | "feImage" | "use") {
                 for attr in element.attrs() {
@@ -2569,22 +2569,24 @@ impl BaseDocument {
                     }
                 }
             }
-            if let Some((url, _)) = &element.content_image {
-                out.push((url.clone(), element.content_image_options.clone()));
-            }
-            for slot in element
-                .background_images
-                .iter()
-                .chain(element.mask_images.iter())
-                .chain(element.border_images.iter())
-                .chain(element.reference_images.iter())
-                .chain(element.list_style_images.iter())
-                .chain(element.shape_images.iter())
-                .chain(element.cursor_images.iter())
-                .chain(element.content_cross_fade_images.iter())
-                .flatten()
-            {
-                out.push((slot.url.as_str().to_owned(), slot.options.clone()));
+            if let Some(rare) = element.rare() {
+                if let Some((url, _)) = &rare.content_image {
+                    out.push((url.clone(), rare.content_image_options.clone()));
+                }
+                for slot in rare
+                    .background_images
+                    .iter()
+                    .chain(rare.mask_images.iter())
+                    .chain(rare.border_images.iter())
+                    .chain(rare.reference_images.iter())
+                    .chain(rare.list_style_images.iter())
+                    .chain(rare.shape_images.iter())
+                    .chain(rare.cursor_images.iter())
+                    .chain(rare.content_cross_fade_images.iter())
+                    .flatten()
+                {
+                    out.push((slot.url.as_str().to_owned(), slot.options.clone()));
+                }
             }
         }
         for rule in self.color_profile_rules() {
@@ -2598,16 +2600,17 @@ impl BaseDocument {
     pub fn referenced_image_urls(&self) -> std::collections::HashSet<String> {
         let mut urls = std::collections::HashSet::new();
         for element in self.image_owners() {
-            for slot in element
+            let Some(rare) = element.rare() else { continue };
+            for slot in rare
                 .background_images
                 .iter()
-                .chain(element.mask_images.iter())
-                .chain(element.border_images.iter())
-                .chain(element.reference_images.iter())
-                .chain(element.list_style_images.iter())
-                .chain(element.shape_images.iter())
-                .chain(element.cursor_images.iter())
-                .chain(element.content_cross_fade_images.iter())
+                .chain(rare.mask_images.iter())
+                .chain(rare.border_images.iter())
+                .chain(rare.reference_images.iter())
+                .chain(rare.list_style_images.iter())
+                .chain(rare.shape_images.iter())
+                .chain(rare.cursor_images.iter())
+                .chain(rare.content_cross_fade_images.iter())
                 .flatten()
             {
                 urls.insert(slot.url.as_str().to_owned());
@@ -3234,16 +3237,16 @@ impl BaseDocument {
         let Some(node) = self.nodes.get(node_id) else { return };
         let Some(element) = node.element_data() else { return };
         // (An image button, `<input type=image>`, shows its `alt` the same way: HTML rendering "image button".)
-        if (element.name.local != local_name!("img") && !crate::layout::replaced::is_image_input(element)) || element.image_broken {
+        if (element.name.local != local_name!("img") && !crate::layout::replaced::is_image_input(element)) || element.image_broken() {
             return;
         }
         let Some(alt) = element.attr(local_name!("alt")).filter(|alt| !alt.is_empty()).map(str::to_owned) else {
             return;
         };
-        let failed = element.image_failed;
+        let failed = element.image_failed();
         let node = &mut self.nodes[node_id];
         if let Some(element) = node.element_data_mut() {
-            element.image_broken = true;
+            element.set_image_broken(true);
             element.special_data = SpecialElementData::None;
         }
         node.clear_layout_cache();
@@ -3348,7 +3351,7 @@ impl BaseDocument {
                             if !blocked_by_csp {
                                 if let Some(element) = self.nodes.get_mut(*node_id).and_then(|n| n.element_data_mut()) {
                                     if element.name.local == local_name!("img") {
-                                        element.image_failed = true;
+                                        element.set_image_failed(true);
                                     }
                                 }
                             }
@@ -3360,17 +3363,17 @@ impl BaseDocument {
                     // `list-style-type` marker, and a mask or a referenced document that failed is
                     // not waited for (a mask still loading hides its element).
                     for (node_id, image_type) in &waiting_nodes {
-                        let Some(el) = self.nodes.get_mut(*node_id).and_then(|node| node.element_data_mut()) else {
+                        let Some(rare) = self.nodes.get_mut(*node_id).and_then(|node| node.element_data_mut()).and_then(|el| el.rare.as_deref_mut()) else {
                             continue;
                         };
                         let slot = match *image_type {
-                            ImageType::ListStyle(idx) => el.list_style_images.get_mut(idx),
-                            ImageType::Background(idx) => el.background_images.get_mut(idx),
-                            ImageType::Mask(idx) => el.mask_images.get_mut(idx),
-                            ImageType::BorderImage(idx) => el.border_images.get_mut(idx),
-                            ImageType::Reference(idx) => el.reference_images.get_mut(idx),
-                            ImageType::Cursor(idx) => el.cursor_images.get_mut(idx),
-                            ImageType::ContentCrossFade(idx) => el.content_cross_fade_images.get_mut(idx),
+                            ImageType::ListStyle(idx) => rare.list_style_images.get_mut(idx),
+                            ImageType::Background(idx) => rare.background_images.get_mut(idx),
+                            ImageType::Mask(idx) => rare.mask_images.get_mut(idx),
+                            ImageType::BorderImage(idx) => rare.border_images.get_mut(idx),
+                            ImageType::Reference(idx) => rare.reference_images.get_mut(idx),
+                            ImageType::Cursor(idx) => rare.cursor_images.get_mut(idx),
+                            ImageType::ContentCrossFade(idx) => rare.content_cross_fade_images.get_mut(idx),
                             ImageType::Image | ImageType::Shape(_) => None,
                         };
                         if let Some(Some(image)) = slot {
@@ -3719,9 +3722,8 @@ impl BaseDocument {
                     // pyro: the image of its `content: url()` stands for its own (`src`, `poster`).
                     // (`url` is the request's key: its URL when asked for with the defaults.)
                     if element
-                        .content_image
-                        .as_ref()
-                        .is_some_and(|(content, _)| element.content_image_options.cache_key(content) != url)
+                        .rare()
+                        .is_some_and(|r| r.content_image.as_ref().is_some_and(|(content, _)| r.content_image_options.cache_key(content) != url))
                     {
                         continue;
                     }
@@ -3744,7 +3746,8 @@ impl BaseDocument {
                 ImageType::Reference(idx) => {
                     if let Some(Some(reference)) = node
                         .element_data_mut()
-                        .and_then(|el| el.reference_images.get_mut(idx))
+                        .and_then(|el| el.rare.as_deref_mut())
+                        .and_then(|r| r.reference_images.get_mut(idx))
                         .filter(|slot| slot.as_ref().is_some_and(|slot| slot.request_key() == url))
                     {
                         reference.status = Status::Ok;
@@ -3758,7 +3761,11 @@ impl BaseDocument {
                 ImageType::Shape(idx) => {
                     // Only into the slot of the image the shape still names (`url` is its URL, or
                     // its CORS key): an image it named before finishing late is not its shape.
-                    let Some(Some(shape)) = node.element_data_mut().and_then(|el| el.shape_images.get_mut(idx)) else {
+                    let Some(Some(shape)) = node
+                        .element_data_mut()
+                        .and_then(|el| el.rare.as_deref_mut())
+                        .and_then(|r| r.shape_images.get_mut(idx))
+                    else {
                         continue;
                     };
                     if shape.request_key() != url {
@@ -3782,18 +3789,21 @@ impl BaseDocument {
                 | ImageType::ListStyle(idx)
                 | ImageType::Cursor(idx)
                 | ImageType::ContentCrossFade(idx) => {
-                    let layer_image = node.element_data_mut().and_then(|el| {
-                        let images = match image_type {
-                            ImageType::Background(_) => &mut el.background_images,
-                            ImageType::Mask(_) => &mut el.mask_images,
-                            ImageType::BorderImage(_) => &mut el.border_images,
-                            ImageType::ListStyle(_) => &mut el.list_style_images,
-                            ImageType::Cursor(_) => &mut el.cursor_images,
-                            ImageType::ContentCrossFade(_) => &mut el.content_cross_fade_images,
-                            ImageType::Image | ImageType::Reference(_) | ImageType::Shape(_) => unreachable!(),
-                        };
-                        images.get_mut(idx)
-                    });
+                    let layer_image = node
+                        .element_data_mut()
+                        .and_then(|el| el.rare.as_deref_mut())
+                        .and_then(|r| {
+                            let images = match image_type {
+                                ImageType::Background(_) => &mut r.background_images,
+                                ImageType::Mask(_) => &mut r.mask_images,
+                                ImageType::BorderImage(_) => &mut r.border_images,
+                                ImageType::ListStyle(_) => &mut r.list_style_images,
+                                ImageType::Cursor(_) => &mut r.cursor_images,
+                                ImageType::ContentCrossFade(_) => &mut r.content_cross_fade_images,
+                                ImageType::Image | ImageType::Reference(_) | ImageType::Shape(_) => unreachable!(),
+                            };
+                            images.get_mut(idx)
+                        });
                     // pyro: into the slot only while it still holds this request.
                     let layer_image = layer_image.filter(|slot| slot.as_ref().is_some_and(|slot| slot.request_key() == url));
                     if let Some(Some(layer_image)) = layer_image {
@@ -6519,7 +6529,7 @@ mod hover_invalidation_tests {
 
         let background_image_url = |doc: &BaseDocument, id: NodeId| -> Option<String> {
             let elem = doc.nodes[id].data.downcast_element().unwrap();
-            elem.background_images
+            elem.background_images()
                 .first()
                 .and_then(|img| img.as_ref())
                 .map(|img| img.url.as_str().to_string())

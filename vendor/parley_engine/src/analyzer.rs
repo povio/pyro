@@ -3,8 +3,10 @@
 
 //! The analyzer API.
 
+use alloc::vec::Vec;
 use core::ops::Range;
 
+use icu_properties::props::{BidiClass, BidiMirroringGlyph};
 use parlance::{BaseDirection, Language, LineBreak, WordBreak};
 
 use crate::{bidi::BidiResolver, break_overrides::LineBreakOverrideFn};
@@ -15,6 +17,10 @@ use crate::analysis::{Analysis, analyze_text};
 #[derive(Default)]
 pub struct Analyzer {
     pub(crate) bidi: BidiResolver,
+    pub(crate) line_boundary_positions: Vec<usize>,
+    pub(crate) bidi_is_object: Vec<bool>,
+    pub(crate) bidi_stream: Vec<(char, (BidiClass, BidiMirroringGlyph))>,
+    pub(crate) bidi_stream_bytes: Vec<usize>,
 }
 
 impl core::fmt::Debug for Analyzer {

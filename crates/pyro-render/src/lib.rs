@@ -755,6 +755,7 @@ pub struct PdfPaint {
     /// Paper cuts: links and structure ([`pdf::Extras`]).
     extras: Option<Box<pdf::Extras>>,
     /// The document was laid out again at the paper's width (and back).
+    #[allow(dead_code)]
     relaid: bool,
     image_dpi: Option<f64>,
     timings: Timings,
@@ -865,6 +866,61 @@ pub struct TransitionBox {
 }
 
 /// Stages 1 and 2: the display list, not rasterized yet.
+/// Parameters for painting a page's already-synced live document directly
+/// ([`Renderer::paint_live_page`]) without building a [`Snapshot`] or [`Tree`].
+#[derive(Clone, Copy, Debug)]
+pub struct LivePaintOptions {
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub background: Option<[u8; 4]>,
+    pub clip: Option<u64>,
+}
+
+/// Metadata stored on the browser thread's `Mirror` for the last `Area::Viewport`
+/// live capture cached on `RenderWorker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveFbMeta {
+    pub width: u32,
+    pub height: u32,
+    pub dpr_bits: u64,
+    pub scroll_x_bits: u64,
+    pub scroll_y_bits: u64,
+    pub background: Option<[u8; 4]>,
+    pub page_dark: bool,
+    pub opaque: bool,
+    pub dom_version: u64,
+    pub sheet_generation: u64,
+    pub geometry_generation: u64,
+}
+
+/// A partial dirty-rect tile painted on the browser thread for blitting into
+/// `RenderWorker`'s cached viewport framebuffer (`Job::RasterDirtyTile`).
+/// When `rect.2 == 0 || rect.3 == 0`, the pixels are unchanged and `RenderWorker`
+/// re-encodes the cached framebuffer directly.
+pub struct DirtyTile {
+    pub page: u64,
+    pub full_width: u32,
+    pub full_height: u32,
+    /// `(dx0, dy0, dw, dh)` in device pixels.
+    pub rect: (u32, u32, u32, u32),
+    pub scene: Scene,
+    pub opaque: bool,
+    pub tile_hash: u64,
+    pub timings: Timings,
+}
+
+/// Result of painting a live `Area::Viewport` capture on the browser thread.
+pub enum LiveCapturePaint {
+    /// Full viewport scene to rasterize and cache in `RenderWorker`'s `live_fb`.
+    Full { page: u64, painted: Painted },
+    /// Partial dirty-rect tile (or unchanged fast path) to blit into `RenderWorker`'s `live_fb`.
+    Tile(DirtyTile),
+}
+
+/// A rendered display list ready for [`Renderer::raster`] (and `Send` across threads).
 pub struct Painted {
     scene: Scene,
     /// Every pixel is opaque (raster output needs no un-premultiplying).
@@ -1059,6 +1115,103 @@ struct TimelineScroll {
 }
 
 /// Fonts and raster backends, reused across renders on one thread.
+/// Dense O(1) map for sequential `page: u64` IDs (`< 4096`), falling back to
+/// `FxHashMap` only for arbitrary large IDs (e.g. unit tests). Eliminates hashing
+/// on every `element_box`, `element_style`, and `hit_*` query.
+struct PageMap<T> {
+    dense: Vec<Option<T>>,
+    overflow: rustc_hash::FxHashMap<u64, T>,
+    count: usize,
+}
+
+impl<T> Default for PageMap<T> {
+    fn default() -> Self {
+        Self { dense: Vec::new(), overflow: rustc_hash::FxHashMap::default(), count: 0 }
+    }
+}
+
+impl<T> PageMap<T> {
+    const MAX_DENSE: u64 = 4096;
+
+    #[inline]
+    fn get(&self, key: &u64) -> Option<&T> {
+        let k = *key;
+        if k < Self::MAX_DENSE {
+            self.dense.get(k as usize).and_then(Option::as_ref)
+        } else {
+            self.overflow.get(&k)
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &u64) -> Option<&mut T> {
+        let k = *key;
+        if k < Self::MAX_DENSE {
+            self.dense.get_mut(k as usize).and_then(Option::as_mut)
+        } else {
+            self.overflow.get_mut(&k)
+        }
+    }
+
+    fn insert(&mut self, key: u64, value: T) -> Option<T> {
+        if key < Self::MAX_DENSE {
+            let idx = key as usize;
+            if idx >= self.dense.len() {
+                self.dense.resize_with(idx + 1, || None);
+            }
+            let prev = self.dense[idx].replace(value);
+            if prev.is_none() {
+                self.count += 1;
+            }
+            prev
+        } else {
+            let prev = self.overflow.insert(key, value);
+            if prev.is_none() {
+                self.count += 1;
+            }
+            prev
+        }
+    }
+
+    fn remove(&mut self, key: &u64) -> Option<T> {
+        let k = *key;
+        let prev = if k < Self::MAX_DENSE {
+            self.dense.get_mut(k as usize).and_then(Option::take)
+        } else {
+            self.overflow.remove(&k)
+        };
+        if prev.is_some() {
+            self.count -= 1;
+        }
+        prev
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+impl<T> std::ops::Index<&u64> for PageMap<T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, key: &u64) -> &T {
+        self.get(key).expect("no entry found for page")
+    }
+}
+
+impl<T> std::ops::IndexMut<&u64> for PageMap<T> {
+    #[inline]
+    fn index_mut(&mut self, key: &u64) -> &mut T {
+        self.get_mut(key).expect("no entry found for page")
+    }
+}
+
 pub struct Renderer {
     /// Lazily initialized system `FontContext` (`process_fonts()`): deferred
     /// until the first geometry/layout/paint/PDF query so style-only Tier 1
@@ -1069,7 +1222,7 @@ pub struct Renderer {
     /// initialized (and also registered into lightweight style-only contexts).
     extra_fonts: Vec<Blob<u8>>,
     /// Content hashes of font and image blobs (`scene_hash`).
-    blob_hashes: HashMap<u64, u64>,
+    blob_hashes: rustc_hash::FxHashMap<u64, u64>,
     cpu: Option<(VelloCpuImageRenderer, (u32, u32))>,
     /// The CPU backend for frames of [`THREADED_RASTER_PIXELS`] or more, on
     /// [`raster_threads`] threads of its own.
@@ -1078,37 +1231,37 @@ pub struct Renderer {
     gpu: Option<(anyrender_vello::VelloImageRenderer, (u32, u32))>,
     resources: net::ResourceCache,
     /// Persistent documents of [`Live`] snapshots, by page.
-    mirrors: rustc_hash::FxHashMap<u64, mirror::Mirror>,
+    mirrors: PageMap<mirror::Mirror>,
     /// Animated values to sample into a page's persistent document at its
     /// next sync ([`Renderer::set_animations`]).
-    animations: HashMap<u64, Arc<AnimationFrame>>,
+    animations: PageMap<Arc<AnimationFrame>>,
     /// The page's scroll offsets (scrolled elements by key, the viewport's) as last told, for
     /// scroll-driven animations, and whether the page's document has them. They outlive the
     /// document: one built again ([`Renderer::forget_document`], a rebuild in `mirror`) takes them
     /// at its first sync. (The page tells them once per change, so a document that lost them
     /// would sample its scroll timelines at offset 0 until the next scroll.)
-    timeline_scroll: HashMap<u64, TimelineScroll>,
+    timeline_scroll: PageMap<TimelineScroll>,
     /// pyro: each page's pointer (client position) as last told ([`Renderer::set_pointer`]).
-    pointer: HashMap<u64, (f64, f64)>,
+    pointer: PageMap<(f64, f64)>,
     /// pyro: each page's focused scroll marker group (its scroll container's key, and whether the
     /// focus ring shows) as last told ([`Renderer::set_focused_scroll_group`]).
-    focused_scroll_group: HashMap<u64, (u64, bool)>,
+    focused_scroll_group: PageMap<(u64, bool)>,
     /// pyro: the pages whose selection changed what `content-visibility: auto` holds relevant
     /// since the last [`Renderer::set_interaction_states`].
     cv_selection_changed: std::collections::HashSet<u64>,
     /// pyro: each page's scroll directions as last told ([`Renderer::set_scroll_directions`]),
     /// which a document built again takes at its next sync.
-    scroll_directions: HashMap<u64, Vec<(u64, (i8, i8))>>,
+    scroll_directions: PageMap<Vec<(u64, (i8, i8))>>,
     /// pyro: each page's snap targets as last told ([`Renderer::set_snapped`]), likewise.
-    snapped: HashMap<u64, Vec<(u64, (bool, bool))>>,
+    snapped: PageMap<Vec<(u64, (bool, bool))>>,
     /// pyro: each page's scroll targets as last told ([`Renderer::set_scroll_targets`]), likewise.
-    scroll_targets: HashMap<u64, Vec<(u64, u64)>>,
+    scroll_targets: PageMap<Vec<(u64, u64)>>,
     /// pyro: each page's stuck sticky boxes as last told ([`Renderer::set_stuck`]), likewise.
-    stuck: HashMap<u64, Vec<(u64, u8)>>,
+    stuck: PageMap<Vec<(u64, u8)>>,
     pdf_cache: pdf::PdfCache,
     /// Layout queries of persistent documents, by page (present once the
     /// page's document has been laid out for them).
-    geometry: rustc_hash::FxHashMap<u64, geometry::Geometry>,
+    /// Cached geometry for each page now lives directly on `mirror::Mirror`.
     /// External SVG sprite files of persistent documents, by resource
     /// scope and URL.
     sprites: HashMap<(String, String), Arc<blitz_dom::util::SvgResource>>,
@@ -1141,6 +1294,9 @@ pub struct Renderer {
     /// Persistent CPU framebuffer for the last `Area::Viewport` render of a live page,
     /// enabling dirty-rect partial paint + rasterization on small text-node deltas.
     cached_fb: Option<CachedFramebuffer>,
+    /// Lightweight framebuffer cache on `RenderWorker` for `Job::RasterCapture` +
+    /// `Job::RasterDirtyTile` (zero `BaseDocument` on `RenderWorker`).
+    live_fb: Option<LiveFbCache>,
     /// Small reusable CPU rasterizer for dirty-rect tiles so the full-viewport
     /// `self.cpu` renderer is never resized.
     cpu_dirty: Option<(VelloCpuImageRenderer, (u32, u32))>,
@@ -1151,6 +1307,15 @@ pub struct Renderer {
     /// [`Renderer::retry_pending_resources`] without tearing down the document.
     defer_failed_subresources: bool,
     pub subpixel_text_positioning: bool,
+}
+
+struct LiveFbCache {
+    page: u64,
+    width: u32,
+    height: u32,
+    scene_hash: u64,
+    pixels: Vec<u8>,
+    encoded: Option<(worker::ImageFormat, Vec<u8>)>,
 }
 
 struct CachedFramebuffer {
@@ -1519,24 +1684,23 @@ impl Renderer {
         Self {
             font_ctx: None,
             extra_fonts: Vec::new(),
-            blob_hashes: HashMap::new(),
+            blob_hashes: rustc_hash::FxHashMap::default(),
             cpu: None,
             cpu_threaded: None,
             #[cfg(feature = "gpu")]
             gpu: None,
             resources: net::ResourceCache::default(),
-            mirrors: rustc_hash::FxHashMap::default(),
-            animations: HashMap::new(),
-            timeline_scroll: HashMap::new(),
-            pointer: HashMap::new(),
-            focused_scroll_group: HashMap::new(),
+            mirrors: PageMap::default(),
+            animations: PageMap::default(),
+            timeline_scroll: PageMap::default(),
+            pointer: PageMap::default(),
+            focused_scroll_group: PageMap::default(),
             cv_selection_changed: Default::default(),
-            scroll_directions: HashMap::new(),
-            snapped: HashMap::new(),
-            scroll_targets: HashMap::new(),
-            stuck: HashMap::new(),
+            scroll_directions: PageMap::default(),
+            snapped: PageMap::default(),
+            scroll_targets: PageMap::default(),
+            stuck: PageMap::default(),
             pdf_cache: pdf::PdfCache::default(),
-            geometry: rustc_hash::FxHashMap::default(),
             sprites: HashMap::new(),
             svg_images: HashMap::new(),
             fetch_timeout: Duration::from_secs(10),
@@ -1545,6 +1709,7 @@ impl Renderer {
             text_antialiasing: text_antialiasing(),
             scratch_rgba: Vec::new(),
             cached_fb: None,
+            live_fb: None,
             cpu_dirty: None,
             dirty_rgba: Vec::new(),
             defer_failed_subresources: false,
@@ -1629,6 +1794,9 @@ impl Renderer {
         self.snapped.remove(&page);
         self.scroll_targets.remove(&page);
         self.stuck.remove(&page);
+        if self.live_fb.as_ref().is_some_and(|fb| fb.page == page) {
+            self.live_fb = None;
+        }
         // Auto-trim transient raster buffers and CPU renderers when all pages
         // on this thread have closed so RSS does not ratchet across sequential
         // tests/contexts.
@@ -1636,6 +1804,9 @@ impl Renderer {
             self.scratch_rgba = Vec::new();
             self.dirty_rgba = Vec::new();
             self.cached_fb = None;
+            if self.live_fb.is_none() {
+                self.cpu_dirty = None;
+            }
             self.cpu = None;
             self.cpu_threaded = None;
             self.cpu_dirty = None;
@@ -1646,6 +1817,20 @@ impl Renderer {
         if self.cached_fb.as_ref().is_some_and(|fb| fb.page == page) {
             self.cached_fb = None;
         }
+        if self.live_fb.as_ref().is_some_and(|fb| fb.page == page) {
+            self.live_fb = None;
+        }
+    }
+
+    /// Drops transient framebuffer and scratch caches when the render thread
+    /// goes idle so idle pages release their ~4–7 MB buffers without hurting
+    /// active capture latency.
+    pub fn trim_idle_caches(&mut self) {
+        self.live_fb = None;
+        self.cached_fb = None;
+        self.scratch_rgba = Vec::new();
+        self.dirty_rgba = Vec::new();
+        self.cpu_dirty = None;
     }
 
     /// Drops the persistent document of a page that lives on: its next sync builds it again (a
@@ -1653,7 +1838,6 @@ impl Renderer {
     pub fn forget_document(&mut self, page: u64) {
         self.invalidate_fb(page);
         self.mirrors.remove(&page);
-        self.geometry.remove(&page);
         self.animations.remove(&page);
         if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
             scroll.applied = false;
@@ -1729,7 +1913,7 @@ impl Renderer {
     pub fn interest_button_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
         use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let mut hit = None;
         let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
         while let Some(id) = stack.pop() {
@@ -1779,7 +1963,7 @@ impl Renderer {
         use blitz_dom::node::{ListItemLayoutPosition, Marker};
         use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let mut hit = None;
         let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
         while let Some(id) = stack.pop() {
@@ -1795,7 +1979,7 @@ impl Renderer {
                 stack.push(before);
             }
             let Some(el) = node.element_data() else { continue };
-            let Some(item) = el.list_item_data.as_deref() else { continue };
+            let Some(item) = el.list_item_data() else { continue };
             let ListItemLayoutPosition::Outside(ref layout) = item.position else { continue };
             let Some(style) = node.primary_styles() else { continue };
             if style.get_inherited_ui().pointer_events == PointerEvents::None
@@ -2136,8 +2320,28 @@ impl Renderer {
         config
     }
 
-    /// The page's persistent document, brought up to `live.tree`.
-    fn mirror(&mut self, snap: &Snapshot, live: &Live, fetcher: &Arc<dyn Fetcher>, style_only: bool) -> MirrorStats {
+    /// Whether `page` currently has a persistent Blitz mirror.
+    #[inline]
+    pub fn has_mirror(&self, page: u64) -> bool {
+        self.mirrors.get(&page).is_some()
+    }
+
+    /// Updates `sheets` on `page`'s mirror and network bridge (used after direct build).
+    pub fn set_mirror_sheets(&mut self, page: u64, sheets: HashMap<String, String>) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.bridge.set_sheets(sheets.clone());
+            m.sheets = sheets;
+        }
+    }
+
+    fn mirror_with_visit(
+        &mut self,
+        snap: &Snapshot,
+        live: &Live,
+        fetcher: &Arc<dyn Fetcher>,
+        style_only: bool,
+        visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
+    ) -> MirrorStats {
         let key = viewport_key(snap);
         let reason = match self.mirrors.get_mut(&live.page) {
             None => Some(Rebuild::First),
@@ -2182,18 +2386,30 @@ impl Renderer {
         let bridge = net::Bridge::new_with_defer(snap, fetcher.clone(), net::new_cache(), self.defer_failed_subresources);
         let config = self.config(snap, bridge.provider(), style_only);
         let mutations = live.tree.nodes.len() as u32;
-        match mirror::Mirror::build(
-            live.tree.clone(),
-            config,
-            bridge,
-            snap.resource_scope.clone(),
-            snap.sheets.clone(),
-            key,
-        ) {
+        let built = match visit_fn {
+            Some(vf) => mirror::Mirror::build_from_visit(
+                vf,
+                config,
+                bridge,
+                snap.resource_scope.clone(),
+                snap.sheets.clone(),
+                key,
+            ),
+            None => mirror::Mirror::build(
+                live.tree.clone(),
+                config,
+                bridge,
+                snap.resource_scope.clone(),
+                snap.sheets.clone(),
+                key,
+            ),
+        };
+        match built {
             Ok(mut m) => {
                 m.has_system_fonts = !style_only;
+                let count = m.doc.tree().len() as u32;
                 self.mirrors.insert(live.page, m);
-                MirrorStats { rebuilt: reason, mutations, pages: self.mirrors.len() as u32 }
+                MirrorStats { rebuilt: reason, mutations: if mutations > 0 { mutations } else { count }, pages: self.mirrors.len() as u32 }
             }
             Err(e) => MirrorStats { rebuilt: Some(e), mutations: 0, pages: self.mirrors.len() as u32 },
         }
@@ -2223,6 +2439,20 @@ impl Renderer {
         selection: bool,
         style_only: bool,
     ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
+        self.prepare_with_visit(snap, fetcher, fresh, timings, selection, style_only, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_with_visit<'a>(
+        &'a mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        fresh: &'a mut Option<(blitz_dom::BaseDocument, net::Bridge)>,
+        timings: &mut Timings,
+        selection: bool,
+        style_only: bool,
+        visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
+    ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
         let started = Instant::now();
         // The focused text control's selection, set once laid out (its editor is made then).
         let mut control = None;
@@ -2235,7 +2465,7 @@ impl Renderer {
         }
         let (doc, bridge, clip, interest_anchors) = match &snap.live {
             Some(live) => {
-                let stats = self.mirror(snap, live, fetcher, style_only);
+                let stats = self.mirror_with_visit(snap, live, fetcher, style_only, visit_fn);
                 if !style_only {
                     self.ensure_mirror_fonts(live.page);
                 }
@@ -2783,7 +3013,46 @@ impl Renderer {
             m.doc.clear_content_visibility_forcing();
         }
         self.prepare(snap, fetcher, &mut fresh, &mut timings, false)?;
-        self.geometry.entry(live.page).or_default();
+        Ok(timings)
+    }
+
+    /// Zero-copy [`Self::sync_layout`] using `Dom::visit_render_tree` on initial build/rebuild
+    /// without allocating an intermediate `Tree`.
+    pub fn sync_layout_direct(
+        &mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        visit_fn: &mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>,
+    ) -> Result<Timings, RenderError> {
+        let live =
+            snap.live.as_ref().ok_or_else(|| RenderError::BadArea("layout queries need a live snapshot".into()))?;
+        self.invalidate_fb(live.page);
+        let mut timings = Timings::default();
+        let mut fresh = None;
+        if let Some(m) = self.mirrors.get_mut(&live.page) {
+            m.doc.clear_content_visibility_forcing();
+        }
+        self.prepare_with_visit(snap, fetcher, &mut fresh, &mut timings, false, false, Some(visit_fn))?;
+        Ok(timings)
+    }
+
+    /// Zero-copy [`Self::sync_style`] using `Dom::visit_render_tree` on initial build/rebuild
+    /// without allocating an intermediate `Tree`.
+    pub fn sync_style_direct(
+        &mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        visit_fn: &mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>,
+    ) -> Result<Timings, RenderError> {
+        let live =
+            snap.live.as_ref().ok_or_else(|| RenderError::BadArea("style queries need a live snapshot".into()))?;
+        self.invalidate_fb(live.page);
+        let mut timings = Timings::default();
+        let mut fresh = None;
+        if let Some(m) = self.mirrors.get_mut(&live.page) {
+            m.doc.clear_content_visibility_forcing();
+        }
+        self.prepare_with_visit(snap, fetcher, &mut fresh, &mut timings, false, true, Some(visit_fn))?;
         Ok(timings)
     }
 
@@ -2800,16 +3069,7 @@ impl Renderer {
         if let Some(m) = self.mirrors.get_mut(&live.page) {
             m.doc.clear_content_visibility_forcing();
         }
-        let geometry_generation =
-            self.mirrors.get(&live.page).map_or(0, |m| m.doc.root_node().tree().geometry_generation());
         self.prepare_inner(snap, fetcher, &mut fresh, &mut timings, false, true)?;
-        if self
-            .mirrors
-            .get(&live.page)
-            .is_some_and(|m| m.doc.root_node().tree().geometry_generation() != geometry_generation)
-        {
-            self.geometry.entry(live.page).or_default();
-        }
         Ok(timings)
     }
 
@@ -2825,6 +3085,134 @@ impl Renderer {
             m.bridge.set_frames(&frames);
             m.doc.set_frame_table(frames);
         }
+    }
+
+    pub fn sync_dom_fast(
+        &mut self,
+        page: u64,
+        changes: &[pyro_dom::snapshot::FastDomChange<'_>],
+        viewport: (u32, u32, f64, bool, bool),
+        style_only: bool,
+        anchors: &[(u64, u64)],
+    ) -> Result<Timings, RenderError> {
+        self.invalidate_fb(page);
+        let started = Instant::now();
+        let mut timings = Timings::default();
+        let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let vp_changed = update_mirror_viewport(m, viewport);
+        let mut fast_style_tracked: Option<(u64, usize, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
+        if !vp_changed
+            && style_only
+            && m.live_fb_meta.is_some()
+            && !changes.is_empty()
+            && changes.len() <= 16
+        {
+            let mut mutated_els = Vec::new();
+            let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
+            for change in changes {
+                if let pyro_dom::snapshot::FastDomChange::PlainElementAttrs { key, .. } = *change {
+                    if let Some(el_id) = m.node(key) {
+                        if !mutated_els.contains(&el_id) {
+                            mutated_els.push(el_id);
+                        }
+                    }
+                }
+            }
+            if !mutated_els.is_empty() {
+                let mut stack = Vec::new();
+                for &el_id in &mutated_els {
+                    if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
+                        stack.push(el_id);
+                    }
+                    while let Some(nid) = stack.pop() {
+                        if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
+                            continue;
+                        }
+                        let Some(node) = m.doc.get_node(nid) else { continue };
+                        let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
+                        let had_bg = node
+                            .primary_styles()
+                            .is_some_and(|s| !s.get_background().background_image.0.is_empty());
+                        tracked_styles.push((nid, ptr, had_bg));
+                        for &child in &node.children {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            fast_style_tracked = Some((blitz_restyles(), mutated_els.len(), tracked_styles));
+        }
+        m.apply_fast_dom_changes(changes)
+            .map_err(|_| RenderError::BadArea("fast dom changes do not fit the document".into()))?;
+        m.set_popover_anchors(anchors);
+        m.doc.clear_content_visibility_forcing();
+        self.apply_animations(page);
+        let need_layout = !style_only
+            || self
+                .mirrors
+                .get(&page)
+                .is_some_and(|m| m.doc.has_scroll_driven_animations() || m.doc.uses_scroll_markers());
+        if need_layout {
+            self.ensure_mirror_fonts(page);
+        }
+        let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let profiling = profiling::on();
+        let mirrored = profiling.then(|| started.elapsed());
+        let mirror::Mirror { doc, bridge, interest_popover_anchors, last_fast_style_only_safe, .. } = m;
+        let style_only = !need_layout;
+        let (fetch, passes, resolved_latest) =
+            bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
+        let resolving = profiling.then(Instant::now);
+        if !resolved_latest {
+            crate::color_profile::with_document_color_profiles(doc, |doc| match style_only {
+                true => doc.resolve_style(0.0),
+                false => doc.resolve(0.0),
+            });
+        }
+        if !style_only
+            && !interest_popover_anchors.is_empty()
+            && doc.refresh_interest_popover_anchors(interest_popover_anchors)
+        {
+            crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
+        }
+        *last_fast_style_only_safe = if style_only {
+            if let Some((pre_restyles, mutated_count, tracked_styles)) = fast_style_tracked {
+                let restyle_delta = blitz_restyles().saturating_sub(pre_restyles);
+                if mutated_count == 0 {
+                    true
+                } else {
+                    let mut bg_image_added = false;
+                    let mut missing = false;
+                    for &(nid, _old_ptr, had_bg) in &tracked_styles {
+                        let Some(node) = doc.get_node(nid) else {
+                            missing = true;
+                            break;
+                        };
+                        if !had_bg
+                            && node
+                                .primary_styles()
+                                .is_some_and(|s| !s.get_background().background_image.0.is_empty())
+                        {
+                            bg_image_added = true;
+                        }
+                    }
+                    !missing && !bg_image_added && restyle_delta <= (tracked_styles.len() as u64 + 12)
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        timings.layout_passes = passes;
+        timings.fetch = fetch;
+        if let (Some(mirrored), Some(resolving)) = (mirrored, resolving) {
+            let resolved = resolving.elapsed();
+            let total = started.elapsed();
+            sync_profile::record(mirrored, total.saturating_sub(mirrored + resolved), resolved);
+            timings.layout = total.saturating_sub(fetch);
+        }
+        Ok(timings)
     }
 
     pub fn sync_delta(
@@ -2849,11 +3237,8 @@ impl Renderer {
         let started = Instant::now();
         let mut timings = Timings::default();
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
-        let (w, h, dpr, dark, print) = viewport;
-        if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) != (w, h, dpr.to_bits(), dark, print)
-        {
-            return Err(RenderError::BadArea("the viewport changed".into()));
-        }
+        update_mirror_viewport(m, viewport);
+        m.last_fast_style_only_safe = false;
         m.apply_delta(ops).map_err(|_| RenderError::BadArea("the delta does not fit the document".into()))?;
         m.set_popover_anchors(anchors);
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
@@ -2875,7 +3260,6 @@ impl Renderer {
         let mirrored = profiling.then(|| started.elapsed());
         let mirror::Mirror { doc, bridge, interest_popover_anchors, .. } = m;
         let style_only = !need_layout;
-        let geometry_generation = doc.root_node().tree().geometry_generation();
         let (fetch, passes, resolved_latest) =
             bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
         let resolving = profiling.then(Instant::now);
@@ -2899,9 +3283,6 @@ impl Renderer {
             let total = started.elapsed();
             sync_profile::record(mirrored, total.saturating_sub(mirrored + resolved), resolved);
             timings.layout = total.saturating_sub(fetch);
-        }
-        if !style_only || doc.root_node().tree().geometry_generation() != geometry_generation {
-            self.geometry.entry(page).or_default();
         }
         Ok(timings)
     }
@@ -2980,14 +3361,9 @@ impl Renderer {
             m.undisplayed.get_mut().clear();
         }
         if changed && style_only {
-            let generation = m.doc.root_node().tree().geometry_generation();
             m.doc.resolve_style(0.0);
-            if m.doc.root_node().tree().geometry_generation() != generation {
-                self.geometry.insert(page, Default::default());
-            }
         } else if changed {
             m.doc.resolve(0.0);
-            self.geometry.insert(page, Default::default());
         }
     }
 
@@ -4411,8 +4787,6 @@ impl Renderer {
         }
         m.doc.clear_content_visibility_forcing();
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
         true
     }
 
@@ -4450,8 +4824,6 @@ impl Renderer {
             return false;
         }
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
         true
     }
 
@@ -4474,8 +4846,6 @@ impl Renderer {
         }
         m.doc.force_content_visibility(node);
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
         true
     }
 
@@ -4488,8 +4858,6 @@ impl Renderer {
             return;
         }
         m.doc.resolve(0.0);
-        self.geometry.remove(&page);
-        self.geometry.entry(page).or_default();
     }
 
     pub fn element_pseudo_style(
@@ -4557,7 +4925,7 @@ impl Renderer {
     /// as of the last [`Renderer::sync_layout`] (see [`LayoutBox`]).
     pub fn element_box(&self, page: u64, key: u64) -> Option<LayoutBox> {
         let m = self.mirrors.get(&page)?;
-        self.geometry.get(&page)?.element_box(&m.doc, m.node(key)?)
+        m.geometry.element_box(&m.doc, m.node(key)?)
     }
 
     /// The CSS boxes of the element keyed `key` in `page`'s persistent
@@ -4565,7 +4933,7 @@ impl Renderer {
     /// [`BoxQuads`]).
     pub fn element_quads(&self, page: u64, key: u64) -> Option<BoxQuads> {
         let m = self.mirrors.get(&page)?;
-        self.geometry.get(&page)?.element_quads(&m.doc, m.node(key)?)
+        m.geometry.element_quads(&m.doc, m.node(key)?)
     }
 
     /// pyro: how the box `key` under a transform answers a hit test at `(x, y)` (document CSS px):
@@ -4573,22 +4941,22 @@ impl Renderer {
     /// a translation applies to it, or it is unknown.
     pub fn hit_plane(&self, page: u64, key: u64, x: f64, y: f64) -> Option<(bool, Option<(u64, f64)>)> {
         let m = self.mirrors.get(&page)?;
-        let (inside, depth) = self.geometry.get(&page)?.hit_plane(&m.doc, m.node(key)?, x, y)?;
+        let (inside, depth) = m.geometry.hit_plane(&m.doc, m.node(key)?, x, y)?;
         Some((inside, depth.and_then(|(root, z)| Some((m.key_of(root)?, z)))))
     }
 
     /// pyro: whether `(x, y)` (document CSS px, as the box is placed) is inside the shape `shape`
     /// of the element `key` (see `Geometry::hit_shape`); `true` when it has none or is unknown.
     pub fn hit_shape(&self, page: u64, key: u64, shape: HitShape, x: f64, y: f64) -> bool {
-        let (Some(m), Some(g)) = (self.mirrors.get(&page), self.geometry.get(&page)) else { return true };
-        m.node(key).is_none_or(|id| g.hit_shape(&m.doc, id, shape, x, y))
+        let Some(m) = self.mirrors.get(&page) else { return true };
+        m.node(key).is_none_or(|id| m.geometry.hit_shape(&m.doc, id, shape, x, y))
     }
 
     pub fn overflowing_text_hits(&self, page: u64, key: u64, border: [f64; 4]) -> Vec<[f64; 4]> {
         let Some(mirror) = self.mirrors.get(&page) else { return Vec::new() };
-        let (Some(geometry), Some(id)) = (self.geometry.get(&page), mirror.node(key)) else { return Vec::new() };
+        let Some(id) = mirror.node(key) else { return Vec::new() };
         let [left, top, width, height] = border;
-        geometry.overflowing_text_hits(&mirror.doc, id, kurbo::Rect::new(left, top, left + width, top + height))
+        mirror.geometry.overflowing_text_hits(&mirror.doc, id, kurbo::Rect::new(left, top, left + width, top + height))
             .into_iter().map(|rect| [rect.x0, rect.y0, rect.width(), rect.height()]).collect()
     }
 
@@ -4596,7 +4964,7 @@ impl Renderer {
     /// these only include the part reachable through the owning fragment's hit traversal.
     pub fn element_fragments(&self, page: u64, key: u64) -> Option<Vec<[f64; 4]>> {
         let m = self.mirrors.get(&page)?;
-        let (g, id) = (self.geometry.get(&page)?, m.node(key)?);
+        let (g, id) = (&m.geometry, m.node(key)?);
         let node = m.doc.get_node(id)?;
         if !g.in_layout_tree(&m.doc, id) {
             let quads = g.element_quads(&m.doc, id)?;
@@ -4654,18 +5022,24 @@ impl Renderer {
     pub fn page_layout(&self, page: u64) -> Option<LayoutBoxes> {
         let t = Instant::now();
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let doc = &m.doc;
         let mut boxes = Vec::new();
         let mut sticky = Vec::new();
         // Tree order (paint order among equals for hit testing).
         let mut stack: Vec<_> = doc.try_root_element().map(|root| root.id).into_iter().collect();
+        let mut children: Vec<blitz_dom::NodeId> = Vec::new();
         while let Some(id) = stack.pop() {
             let Some(node) = doc.get_node(id) else { continue };
             // (The items of a flex or grid container in order-modified document order: the paint order.)
-            let mut children = node.children.to_vec();
-            hit::order_items(doc, id, &mut children);
-            stack.extend(children.iter().rev().copied());
+            if node.children.len() > 1 {
+                children.clear();
+                children.extend_from_slice(&node.children);
+                hit::order_items(doc, id, &mut children);
+                stack.extend(children.iter().rev().copied());
+            } else if let Some(&only) = node.children.first() {
+                stack.push(only);
+            }
             if !node.is_element() {
                 continue;
             }
@@ -4696,7 +5070,7 @@ impl Renderer {
     /// last synced (by the node's key), in layout order.
     pub fn page_words(&self, page: u64) -> Option<Vec<(u64, TextWord)>> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         Some(g.text_words(&m.doc).into_iter().filter_map(|w| Some((m.key_of(w.node)?, w))).collect())
     }
 
@@ -4705,7 +5079,7 @@ impl Renderer {
     /// formatting contexts in and around it. `None`: not a node of the page.
     pub fn subtree_words(&self, page: u64, key: u64) -> Option<Vec<(u64, TextWord)>> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let within = m.node(key)?;
         Some(g.subtree_words(&m.doc, within).into_iter().filter_map(|w| Some((m.key_of(w.node)?, w))).collect())
     }
@@ -4718,7 +5092,7 @@ impl Renderer {
     /// query needs only its ancestors', not every sticky box of the page.
     pub fn sticky_element(&self, page: u64, key: u64) -> Option<StickyBox> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let doc = &m.doc;
         let id = m.node(key)?;
         let node = doc.get_node(id)?;
@@ -4735,7 +5109,7 @@ impl Renderer {
 
     pub fn sticky_elements(&self, page: u64) -> Option<Vec<(u64, StickyBox)>> {
         let m = self.mirrors.get(&page)?;
-        let g = self.geometry.get(&page)?;
+        let g = &m.geometry;
         let doc = &m.doc;
         let mut out: Vec<(u64, StickyBox)> = doc
             .sticky_node_ids()
@@ -4775,8 +5149,7 @@ impl Renderer {
         if m.doc.hit_overflow_is_stale() {
             return None;
         }
-        let g = self.geometry.get(&page)?;
-        Some(hit::candidates(g, m, probe, offset, shifted))
+        Some(hit::candidates(&m.geometry, m, probe, offset, shifted))
     }
 
     /// Brings the hit bounds of `page`'s persistent document up to date with
@@ -4833,10 +5206,7 @@ impl Renderer {
 
     /// Whether any element of `page`'s document is `position: sticky`.
     pub fn has_sticky(&self, page: u64) -> bool {
-        match (self.mirrors.get(&page), self.geometry.get(&page)) {
-            (Some(m), Some(g)) => g.has_sticky(&m.doc),
-            _ => false,
-        }
+        self.mirrors.get(&page).is_some_and(|m| m.geometry.has_sticky(&m.doc))
     }
 
     /// The keys of the elements at viewport point (`x`, `y`) of `page`'s
@@ -4892,6 +5262,694 @@ impl Renderer {
         write_pdf(paint, &mut self.pdf_cache)
     }
 
+    /// Updates the visited-URL set on `page`'s live document (no-op if unchanged).
+    /// If visited state changed, invalidates `live_fb_meta` and re-resolves so
+    /// `:visited` styles are current before painting.
+    pub fn set_page_visited_urls(&mut self, page: u64, urls: &[String]) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            if m.doc.set_visited_urls(urls) {
+                m.live_fb_meta = None;
+                crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| doc.resolve(0.0));
+            }
+        }
+    }
+
+    /// Rasterizes a full `Painted` scene on `RenderWorker`, optionally caching the
+    /// resulting framebuffer in `self.live_fb` for subsequent `DirtyTile` updates.
+    pub fn raster_live_capture(
+        &mut self,
+        painted: Painted,
+        backend: Backend,
+        cache_fb_page: Option<u64>,
+    ) -> (RgbaImage, u64, Timings) {
+        let scene_hash = painted.hash;
+        let (image, timings) = self.raster(painted, backend);
+        if let Some(page) = cache_fb_page.filter(|_| backend == Backend::Cpu) {
+            self.cache_live_fb_from_image(page, scene_hash, &image);
+        }
+        (image, scene_hash, timings)
+    }
+
+    /// Caches `image` in `self.live_fb` for `page` and `scene_hash`, reusing the
+    /// existing pixel allocation when available.
+    pub fn cache_live_fb_from_image(&mut self, page: u64, scene_hash: u64, image: &RgbaImage) {
+        let mut pixels = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+        pixels.resize(image.data.len(), 0);
+        pixels.copy_from_slice(&image.data);
+        self.live_fb = Some(LiveFbCache {
+            page,
+            width: image.width,
+            height: image.height,
+            scene_hash,
+            pixels,
+            encoded: None,
+        });
+    }
+
+    /// Key `(scene_hash, width, height)` of the currently cached `live_fb`, if any.
+    pub fn live_fb_key(&self) -> Option<(u64, u32, u32)> {
+        self.live_fb.as_ref().map(|fb| (fb.scene_hash, fb.width, fb.height))
+    }
+
+    /// Borrows `self.live_fb` as an [`RgbaImage`] without copying pixels when
+    /// `scene_hash`, `width`, and `height` match.
+    pub fn with_live_fb_by_hash<R>(
+        &mut self,
+        scene_hash: u64,
+        width: u32,
+        height: u32,
+        f: impl FnOnce(&RgbaImage) -> R,
+    ) -> Option<R> {
+        if !self
+            .live_fb
+            .as_ref()
+            .is_some_and(|fb| fb.scene_hash == scene_hash && fb.width == width && fb.height == height)
+        {
+            return None;
+        }
+        let mut fb = self.live_fb.take()?;
+        let image = RgbaImage { width: fb.width, height: fb.height, data: std::mem::take(&mut fb.pixels) };
+        let res = f(&image);
+        fb.pixels = image.data;
+        self.live_fb = Some(fb);
+        Some(res)
+    }
+
+    pub fn cache_live_fb_encoded(
+        &mut self,
+        page: u64,
+        width: u32,
+        height: u32,
+        format: worker::ImageFormat,
+        bytes: &[u8],
+    ) {
+        if let Some(fb) = self
+            .live_fb
+            .as_mut()
+            .filter(|fb| fb.page == page && fb.width == width && fb.height == height)
+        {
+            fb.encoded = Some((format, bytes.to_vec()));
+        }
+    }
+
+    pub fn take_cached_live_fb_encoded(
+        &self,
+        page: u64,
+        width: u32,
+        height: u32,
+        format: worker::ImageFormat,
+    ) -> Option<(Vec<u8>, u64)> {
+        let fb = self
+            .live_fb
+            .as_ref()
+            .filter(|fb| fb.page == page && fb.width == width && fb.height == height)?;
+        let (cached_fmt, cached_bytes) = fb.encoded.as_ref()?;
+        (*cached_fmt == format).then(|| (cached_bytes.clone(), fb.scene_hash))
+    }
+
+    /// Returns cached encoded bytes from `self.live_fb` when `scene_hash`,
+    /// dimensions, and `format` match `painted`.
+    pub fn try_take_live_fb_encoded_by_hash(
+        &self,
+        scene_hash: u64,
+        width: u32,
+        height: u32,
+        format: worker::ImageFormat,
+    ) -> Option<Vec<u8>> {
+        let fb = self
+            .live_fb
+            .as_ref()
+            .filter(|fb| fb.scene_hash == scene_hash && fb.width == width && fb.height == height)?;
+        let (cached_fmt, cached_bytes) = fb.encoded.as_ref()?;
+        (*cached_fmt == format).then(|| cached_bytes.clone())
+    }
+
+    /// Reuses `self.live_fb`'s pixels (into `self.scratch_rgba`) when `scene_hash`
+    /// and dimensions match `painted`, skipping full-frame CPU rasterization.
+    pub fn try_reuse_live_fb(&mut self, painted: &Painted) -> Option<(RgbaImage, Timings)> {
+        let fb = self.live_fb.as_ref().filter(|fb| {
+            fb.scene_hash == painted.hash && fb.width == painted.width && fb.height == painted.height
+        })?;
+        let mut data = std::mem::take(&mut self.scratch_rgba);
+        data.resize(fb.pixels.len(), 0);
+        data.copy_from_slice(&fb.pixels);
+        Some((RgbaImage { width: fb.width, height: fb.height, data }, painted.timings))
+    }
+
+    /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
+    /// and returns the updated full-viewport `RgbaImage`.
+    pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
+        let fb = self
+            .live_fb
+            .as_mut()
+            .filter(|fb| fb.page == tile.page && fb.width == tile.full_width && fb.height == tile.full_height)
+            .ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
+        let (dx0, dy0, dw, dh) = tile.rect;
+        let mut timings = tile.timings;
+        if dw > 0 && dh > 0 {
+            let t_raster = Instant::now();
+            let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+            let tile_len = dw as usize * dh as usize * 4;
+            if self.dirty_rgba.len() != tile_len {
+                self.dirty_rgba.resize(tile_len, 0);
+            }
+            let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
+            r_tile.set_text_aliasing_threshold(threshold);
+            r_tile.render(
+                |p| {
+                    p.reset();
+                    p.append_scene(tile.scene, Affine::IDENTITY);
+                },
+                &mut self.dirty_rgba,
+            );
+            if !tile.opaque {
+                unpremultiply(&mut self.dirty_rgba);
+            }
+            let row_bytes = dw as usize * 4;
+            let full_stride = tile.full_width as usize * 4;
+            let x_off = dx0 as usize * 4;
+            for row in 0..dh as usize {
+                let src_start = row * row_bytes;
+                let dst_start = (dy0 as usize + row) * full_stride + x_off;
+                fb.pixels[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+            }
+            fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash;
+            fb.encoded = None;
+            timings.raster = t_raster.elapsed();
+        }
+        let out_hash = fb.scene_hash;
+        let mut data = std::mem::take(&mut self.scratch_rgba);
+        data.resize(fb.pixels.len(), 0);
+        data.copy_from_slice(&fb.pixels);
+        Ok((RgbaImage { width: tile.full_width, height: tile.full_height, data }, out_hash, timings))
+    }
+
+    /// Tries to produce a `DirtyTile` for an `Area::Viewport` capture directly from the
+    /// browser thread's `Mirror` (either unchanged `rect=(0,0,0,0)` or a small in-place
+    /// `FastDomChange` batch whose layout bounds did not shift). If `FastDomChange` already
+    /// resolved `m.doc` but a full viewport paint is needed, paints `LiveCapturePaint::Full`
+    /// from the already-resolved `m.doc` so callers do not resolve twice.
+    pub fn live_fb_dom_version(&self, page: u64) -> Option<u64> {
+        self.mirrors.get(&page)?.live_fb_meta.map(|m| m.dom_version)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_paint_live_viewport_dirty(
+        &mut self,
+        page: u64,
+        opts: &LivePaintOptions,
+        dom_version: u64,
+        sheet_generation: u64,
+        fast_changes: Option<&[pyro_dom::snapshot::FastDomChange<'_>]>,
+        already_style_synced: bool,
+    ) -> Option<Result<LiveCapturePaint, RenderError>> {
+        let dpr = opts.dpr.clamp(0.1, 16.0);
+        let (vw, vh) = (opts.width.max(1), opts.height.max(1));
+        let w = (vw as f64 * dpr).round() as u32;
+        let h = (vh as f64 * dpr).round() as u32;
+        if w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT {
+            return None;
+        }
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let subpixel = self.subpixel_text_positioning;
+        let m = self.mirrors.get_mut(&page)?;
+        let meta = m.live_fb_meta?;
+        let current_geo_gen = m.doc.root_node().tree().geometry_generation();
+        if meta.width != w
+            || meta.height != h
+            || meta.dpr_bits != dpr.to_bits()
+            || meta.scroll_x_bits != opts.scroll_x.to_bits()
+            || meta.scroll_y_bits != opts.scroll_y.to_bits()
+            || meta.background != opts.background
+            || meta.geometry_generation != current_geo_gen
+            || meta.sheet_generation != sheet_generation
+        {
+            return None;
+        }
+        // Fast path 1: nothing changed since the cached viewport capture!
+        if meta.dom_version == dom_version {
+            return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
+                page,
+                full_width: w,
+                full_height: h,
+                rect: (0, 0, 0, 0),
+                scene: Scene::new(),
+                opaque: meta.opaque,
+                tile_hash: 0,
+                timings: Timings::default(),
+            })));
+        }
+        // Fast path 2: small in-place FastDomChange batch (text or plain element attrs).
+        let changes = fast_changes?;
+        if changes.is_empty() || changes.len() > 16 {
+            return None;
+        }
+        if already_style_synced && !m.last_fast_style_only_safe {
+            return None;
+        }
+        let started = Instant::now();
+        let mut tracked: Vec<(blitz_dom::NodeId, bool, (f32, f32), (f32, f32), Rect, Rect)> = Vec::new();
+        let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
+        let mut mutated_els: Vec<blitz_dom::NodeId> = Vec::new();
+        for change in changes {
+            let target_id = match *change {
+                pyro_dom::snapshot::FastDomChange::Text { key, .. } => {
+                    let text_id = m.node(key)?;
+                    let text_node = m.doc.get_node(text_id)?;
+                    if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                        return None;
+                    }
+                    find_safe_inline_root(&m.doc, text_id)?
+                }
+                pyro_dom::snapshot::FastDomChange::PlainElementAttrs { key, attrs, .. } => {
+                    if attrs.iter().any(|a| matches!(&*a.name.local, "lang" | "start" | "reversed" | "value")) {
+                        return None;
+                    }
+                    let el_id = m.node(key)?;
+                    if !mutated_els.contains(&el_id) {
+                        mutated_els.push(el_id);
+                    }
+                    find_safe_dirty_target(&m.doc, el_id)?
+                }
+            };
+            if tracked.iter().any(|t| t.0 == target_id) {
+                continue;
+            }
+            let node = m.doc.get_node(target_id)?;
+            let layout = *node.final_layout();
+            let bounds = element_bounds(&m.doc, target_id, dpr)?;
+            let ink = node_ink_screen_bbox(&m.doc, target_id, dpr, opts.scroll_x, opts.scroll_y)?;
+            tracked.push((
+                target_id,
+                node.flags.is_inline_root(),
+                (layout.size.width, layout.size.height),
+                (layout.location.x, layout.location.y),
+                bounds,
+                ink,
+            ));
+        }
+        if !already_style_synced && !mutated_els.is_empty() {
+            let mut stack: Vec<blitz_dom::NodeId> = Vec::new();
+            for &el_id in &mutated_els {
+                if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
+                    stack.push(el_id);
+                }
+                while let Some(nid) = stack.pop() {
+                    if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
+                        continue;
+                    }
+                    let Some(node) = m.doc.get_node(nid) else { continue };
+                    let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
+                    let had_bg = node
+                        .primary_styles()
+                        .is_some_and(|s| !s.get_background().background_image.0.is_empty());
+                    tracked_styles.push((nid, ptr, had_bg));
+                    for &child in &node.children {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        let pre_restyles = blitz_restyles();
+        if !already_style_synced {
+            m.apply_fast_dom_changes(changes).ok()?;
+        }
+        let prev_scroll = m.doc.viewport_scroll();
+        m.doc.clear_content_visibility_forcing();
+        m.doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+        crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| doc.resolve(0.0));
+        m.doc.commit_anchor_frame();
+        let layout_elapsed = started.elapsed();
+
+        let post_restyles = blitz_restyles();
+        let restyle_delta = post_restyles.saturating_sub(pre_restyles);
+        let style_safe = if already_style_synced {
+            m.last_fast_style_only_safe
+        } else if mutated_els.is_empty() {
+            true
+        } else {
+            let mut bg_image_added = false;
+            let mut dirty_fb = false;
+            for &(nid, _old_ptr, had_bg) in &tracked_styles {
+                let Some(node) = m.doc.get_node(nid) else {
+                    dirty_fb = true;
+                    break;
+                };
+                if !had_bg
+                    && node
+                        .primary_styles()
+                        .is_some_and(|s| !s.get_background().background_image.0.is_empty())
+                {
+                    bg_image_added = true;
+                }
+            }
+            !dirty_fb && !bg_image_added && restyle_delta <= (tracked_styles.len() as u64 + 12)
+        };
+
+        let page_dark = m.doc.page_color_scheme_is_dark();
+        let default_bg = if page_dark { [18, 18, 18, 255] } else { [255; 4] };
+        let [r, g, b, a] = opts.background.unwrap_or(default_bg);
+        let opaque = a == 255;
+        let mut dirty: Option<Rect> = None;
+        let safe = style_safe
+            && !m.doc.has_top_layer()
+            && !m.doc.viewport_scrollbars.any()
+            && meta.page_dark == page_dark
+            && meta.opaque == opaque
+            && tracked.iter().all(|&(target_id, was_inline_root, old_size, old_loc, old_bounds, old_ink)| {
+                let Some(node) = m.doc.get_node(target_id) else { return false };
+                if node.flags.is_inline_root() != was_inline_root {
+                    return false;
+                }
+                let layout = *node.final_layout();
+                if (layout.size.width, layout.size.height) != old_size
+                    || (layout.location.x, layout.location.y) != old_loc
+                {
+                    return false;
+                }
+                let Some(new_bounds) = element_bounds(&m.doc, target_id, dpr) else { return false };
+                if new_bounds != old_bounds {
+                    return false;
+                }
+                let Some(new_ink) = node_ink_screen_bbox(&m.doc, target_id, dpr, opts.scroll_x, opts.scroll_y) else {
+                    return false;
+                };
+                let u = old_ink.union(new_ink);
+                dirty = Some(match dirty {
+                    Some(d) => d.union(u),
+                    None => u,
+                });
+                true
+            });
+
+        if safe {
+            if let Some(dirty_rect) = dirty {
+                let dx0 = dirty_rect.x0.floor().max(0.0).min(w as f64) as u32;
+                let dy0 = dirty_rect.y0.floor().max(0.0).min(h as f64) as u32;
+                let dx1 = dirty_rect.x1.ceil().max(0.0).min(w as f64) as u32;
+                let dy1 = dirty_rect.y1.ceil().max(0.0).min(h as f64) as u32;
+                let dw = dx1.saturating_sub(dx0);
+                let dh = dy1.saturating_sub(dy0);
+                if dw == 0 || dh == 0 {
+                    m.doc.set_viewport_scroll(prev_scroll);
+                    m.live_fb_meta = Some(LiveFbMeta {
+                        dom_version,
+                        sheet_generation,
+                        geometry_generation: m.doc.root_node().tree().geometry_generation(),
+                        ..meta
+                    });
+                    return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
+                        page,
+                        full_width: w,
+                        full_height: h,
+                        rect: (0, 0, 0, 0),
+                        scene: Scene::new(),
+                        opaque,
+                        tile_hash: 0,
+                        timings: Timings { layout: layout_elapsed, ..Timings::default() },
+                    })));
+                }
+                if (dw as u64 * dh as u64) * 100 < (w as u64 * h as u64) * 35 {
+                    let t_scene = Instant::now();
+                    let mut scene = Scene::new();
+                    if a > 0 {
+                        let color = Color::from_rgba8(r, g, b, a);
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            color,
+                            None,
+                            &Rect::new(0.0, 0.0, dw as f64, dh as f64),
+                        );
+                    }
+                    let transform = Affine::translate((-(dx0 as f64), -(dy0 as f64)));
+                    let paint_clip = Rect::new(
+                        (dx0 as f64 - 2.0).max(0.0),
+                        (dy0 as f64 - 2.0).max(0.0),
+                        (dx1 as f64 + 2.0).min(w as f64),
+                        (dy1 as f64 + 2.0).min(h as f64),
+                    );
+                    let mut page_scene = Scene::new();
+                    anyrender_svg::with_text_threshold(threshold, || {
+                        blitz_paint::with_glyph_grid(transform, subpixel, || {
+                            crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                                blitz_paint::paint_scene_for_device_clipped(
+                                    &mut page_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                                );
+                            });
+                        });
+                    });
+                    m.doc.set_viewport_scroll(prev_scroll);
+                    scene.append_scene(page_scene, transform);
+                    let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
+                    let new_geo_gen = m.doc.root_node().tree().geometry_generation();
+                    m.live_fb_meta = Some(LiveFbMeta {
+                        dom_version,
+                        sheet_generation,
+                        geometry_generation: new_geo_gen,
+                        ..meta
+                    });
+                    return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
+                        page,
+                        full_width: w,
+                        full_height: h,
+                        rect: (dx0, dy0, dw, dh),
+                        scene,
+                        opaque,
+                        tile_hash,
+                        timings: Timings { layout: layout_elapsed, scene: t_scene.elapsed(), ..Timings::default() },
+                    })));
+                }
+            }
+        }
+        m.doc.set_viewport_scroll(prev_scroll);
+        m.live_fb_meta = None;
+        Some(match self.paint_live_page(page, Area::Viewport, opts) {
+            Ok(mut painted) => {
+                painted.timings.layout += layout_elapsed;
+                self.record_live_fb_meta(page, opts, dom_version, sheet_generation, &painted);
+                Ok(LiveCapturePaint::Full { page, painted })
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Records `LiveFbMeta` on `page`'s `Mirror` after a full `Area::Viewport` live paint
+    /// so subsequent captures can use `try_paint_live_viewport_dirty`.
+    pub fn record_live_fb_meta(
+        &mut self,
+        page: u64,
+        opts: &LivePaintOptions,
+        dom_version: u64,
+        sheet_generation: u64,
+        painted: &Painted,
+    ) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            let dpr = opts.dpr.clamp(0.1, 16.0);
+            m.live_fb_meta = Some(LiveFbMeta {
+                width: painted.width,
+                height: painted.height,
+                dpr_bits: dpr.to_bits(),
+                scroll_x_bits: opts.scroll_x.to_bits(),
+                scroll_y_bits: opts.scroll_y.to_bits(),
+                background: opts.background,
+                page_dark: m.doc.page_color_scheme_is_dark(),
+                opaque: painted.opaque,
+                dom_version,
+                sheet_generation,
+                geometry_generation: m.doc.root_node().tree().geometry_generation(),
+            });
+        }
+    }
+
+    /// Paints `page`'s already-synced persistent document directly into a `Send` [`Painted`]
+    /// display list (for off-thread rasterization on `RenderWorker`), avoiding a second
+    /// `BaseDocument` and avoiding [`Snapshot`]/[`Tree`] serialization.
+    pub fn paint_live_page(
+        &mut self,
+        page: u64,
+        area: Area,
+        opts: &LivePaintOptions,
+    ) -> Result<Painted, RenderError> {
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let subpixel = self.subpixel_text_positioning;
+        let mut timings = Timings::default();
+        let dpr = opts.dpr.clamp(0.1, 16.0);
+        let (vw, vh) = (opts.width.max(1), opts.height.max(1));
+        let physical = |css: f64| (css * dpr).round() as u32;
+
+        let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let clip = opts.clip.and_then(|k| m.node(k));
+        let doc = &mut m.doc;
+        if doc.clear_content_visibility_forcing() {
+            crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
+        }
+        doc.commit_anchor_frame();
+
+        let t = Instant::now();
+        let prev_scroll = doc.viewport_scroll();
+        let scrolled = matches!(area, Area::Viewport | Area::Clip { beyond_viewport: false, .. });
+        if !scrolled {
+            doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
+        }
+        let root = match doc.try_root_element() {
+            Some(root) => {
+                let (size, overflow) = (
+                    root.final_layout().size,
+                    root.scrollable_overflow().scale_from_origin(1.0 / doc.viewport().scale_f64()),
+                );
+                let clipped = root.primary_styles().is_some_and(|s| {
+                    matches!(
+                        s.clone_overflow_y(),
+                        style::values::computed::Overflow::Hidden | style::values::computed::Overflow::Clip
+                    )
+                });
+                (size.width as f64, if clipped { size.height as f64 } else { (size.height as f64).max(overflow.y1) })
+            }
+            None => (0.0, 0.0),
+        };
+        let (origin, scale, w, h) = match area {
+            Area::Viewport => {
+                doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+                if doc.tracks_scroll_states() {
+                    doc.resolve(0.0);
+                }
+                ((0.0, 0.0), dpr, physical(vw as f64), physical(vh as f64))
+            }
+            Area::FullPage => {
+                let height = root.1.max(vh as f64);
+                ((0.0, 0.0), dpr, physical(vw as f64), physical(height))
+            }
+            Area::Clip { x, y, width, height, scale, beyond_viewport } => {
+                let s = dpr * scale.clamp(0.01, 16.0);
+                let origin = match beyond_viewport {
+                    true => (x, y),
+                    false => {
+                        doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+                        if doc.tracks_scroll_states() {
+                            doc.resolve(0.0);
+                        }
+                        (x - opts.scroll_x, y - opts.scroll_y)
+                    }
+                };
+                (origin, s, (width * s).round() as u32, (height * s).round() as u32)
+            }
+            Area::Element => {
+                let id = clip.ok_or(RenderError::NoElement)?;
+                let node = doc.get_node(id).ok_or(RenderError::NoElement)?;
+                let size = node.final_layout().size;
+                if size.width <= 0.0 || size.height <= 0.0 {
+                    doc.set_viewport_scroll(prev_scroll);
+                    return Err(RenderError::NoElement);
+                }
+                let bounds = match element_bounds(doc, id, dpr) {
+                    Some(b) => b,
+                    None => {
+                        doc.set_viewport_scroll(prev_scroll);
+                        return Err(RenderError::NoElement);
+                    }
+                };
+                (
+                    (bounds.x0 / dpr, bounds.y0 / dpr),
+                    dpr,
+                    (bounds.width().round() as u32).max(1),
+                    (bounds.height().round() as u32).max(1),
+                )
+            }
+        };
+        if w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT {
+            doc.set_viewport_scroll(prev_scroll);
+            return Err(RenderError::BadArea(format!(
+                "capture area {w}x{h} device px is empty or larger than {MAX_WIDTH}x{MAX_HEIGHT}"
+            )));
+        }
+        let mut scene = Scene::new();
+        let default = if doc.page_color_scheme_is_dark() { [18, 18, 18, 255] } else { [255; 4] };
+        let [r, g, b, a] = opts.background.unwrap_or(default);
+        if a > 0 {
+            let color = Color::from_rgba8(r, g, b, a);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(0.0, 0.0, w as f64, h as f64));
+        }
+        let extent_w = ((origin.0 * dpr) as u32).saturating_add((w as f64 * dpr / scale).ceil() as u32);
+        let extent_h = ((origin.1 * dpr) as u32).saturating_add((h as f64 * dpr / scale).ceil() as u32);
+        let transform = Affine::scale(scale / dpr) * Affine::translate((-origin.0 * dpr, -origin.1 * dpr));
+        if transform == Affine::IDENTITY {
+            let bg_cmds = scene.commands.len();
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                    });
+                });
+            });
+            let backdrops = scene.commands[bg_cmds..].iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
+                scene.pop_layer();
+            }
+        } else {
+            let mut page_scene = Scene::new();
+            let clip_rect = Rect::new(
+                ((origin.0 * dpr).floor() - 2.0).max(0.0),
+                ((origin.1 * dpr).floor() - 2.0).max(0.0),
+                (origin.0 * dpr + (w as f64) * (dpr / scale)).ceil() + 2.0,
+                (origin.1 * dpr + (h as f64) * (dpr / scale)).ceil() + 2.0,
+            );
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        blitz_paint::paint_scene_for_device_clipped(
+                            &mut page_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                        );
+                    });
+                });
+            });
+            let backdrops = page_scene.commands.iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                scene.append_scene(page_scene, transform);
+                scene.pop_layer();
+            } else {
+                scene.append_scene(page_scene, transform);
+            }
+        }
+        doc.set_viewport_scroll(prev_scroll);
+        let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
+        let geo_gen = doc.root_node().tree().geometry_generation();
+        let page_dark = doc.page_color_scheme_is_dark();
+        if let Some(key) = scene_hash_key(area, opts, geo_gen, page_dark) {
+            m.cached_scene_hash = Some(mirror::CachedSceneHash { key, width: w, height: h, hash });
+        }
+        timings.scene = t.elapsed();
+        Ok(Painted { scene, opaque: a == 255, hash, width: w, height: h, timings })
+    }
+
+    /// Returns `(scene_hash, width, height)` if `page`'s `Mirror` has a cached `Painted`
+    /// scene hash whose layout `geometry_generation` and paint options match.
+    pub fn cached_live_scene_hash(
+        &self,
+        page: u64,
+        area: Area,
+        opts: &LivePaintOptions,
+    ) -> Option<(u64, u32, u32)> {
+        let m = self.mirrors.get(&page)?;
+        let cached = m.cached_scene_hash?;
+        let geo_gen = m.doc.root_node().tree().geometry_generation();
+        let page_dark = m.doc.page_color_scheme_is_dark();
+        let key = scene_hash_key(area, opts, geo_gen, page_dark)?;
+        (cached.key == key).then_some((cached.hash, cached.width, cached.height))
+    }
+
     /// [`Renderer::print_pdf_page`] up to the PDF writing, which
     /// [`Renderer::write_pdf`] does (on any renderer).
     pub fn paint_pdf_page(
@@ -4904,9 +5962,6 @@ impl Renderer {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         m.bridge.drain_and_settle(&mut m.doc, Instant::now() + Duration::from_secs(2));
         let paint = paint_document(&mut m.doc, viewport, dpr.clamp(0.1, 16.0), opts, Timings::default())?;
-        if paint.relaid {
-            self.geometry.entry(page).or_default();
-        }
         Ok(paint)
     }
 
@@ -6763,6 +7818,33 @@ fn content_extent(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId) -> (f64,
     (right, bottom, culprit)
 }
 
+#[inline]
+fn scene_hash_key(
+    area: Area,
+    opts: &LivePaintOptions,
+    geometry_generation: u64,
+    page_dark: bool,
+) -> Option<mirror::CachedSceneHashKey> {
+    let area_tag = match area {
+        Area::Viewport => 0,
+        Area::FullPage => 1,
+        Area::Element => 2,
+        Area::Clip { .. } => return None,
+    };
+    Some(mirror::CachedSceneHashKey {
+        area_tag,
+        width: opts.width,
+        height: opts.height,
+        dpr_bits: opts.dpr.to_bits(),
+        scroll_x_bits: opts.scroll_x.to_bits(),
+        scroll_y_bits: opts.scroll_y.to_bits(),
+        background: opts.background,
+        clip: opts.clip,
+        geometry_generation,
+        page_dark,
+    })
+}
+
 /// The border box of `id` in device px, document coordinates, through the
 /// same translated/transformed positioning chain as painting (layout-only
 /// coordinates crop the wrong region for translated bottom sheets and scaled
@@ -7079,6 +8161,34 @@ fn viewport_of(snap: &Snapshot) -> BlitzViewport {
     );
     viewport.input = snap.input;
     viewport
+}
+
+fn update_mirror_viewport(m: &mut mirror::Mirror, viewport: (u32, u32, f64, bool, bool)) -> bool {
+    let (w, h, dpr, dark, print) = viewport;
+    let dpr_bits = dpr.to_bits();
+    if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) == (w, h, dpr_bits, dark, print) {
+        return false;
+    }
+    let clamped_dpr = dpr.clamp(0.1, 16.0);
+    let physical = |css: u32| (css as f64 * clamped_dpr).round() as u32;
+    let mut vp = BlitzViewport::new(
+        physical(w),
+        physical(h),
+        clamped_dpr as f32,
+        if dark { ColorScheme::Dark } else { ColorScheme::Light },
+    );
+    vp.input = m.viewport.5;
+    m.doc.set_viewport(vp);
+    m.doc.set_media_type(media_type(print));
+    m.viewport.0 = w;
+    m.viewport.1 = h;
+    m.viewport.2 = dpr_bits;
+    m.viewport.3 = dark;
+    m.viewport.4 = print;
+    m.live_fb_meta = None;
+    m.cached_scene_hash = None;
+    m.geometry = Default::default();
+    true
 }
 
 pub type ViewportKey = (u32, u32, u64, bool, bool, InputCapabilities, MediaEnvironment);
@@ -7890,8 +9000,8 @@ fn clear_vtt_overlays(doc: &mut blitz_dom::BaseDocument, depth: usize) {
         if let Some(node) = doc.get_node_mut(id) {
             stack.extend(node.children.iter().copied());
             if let Some(el) = node.element_data_mut() {
-                if el.vtt_overlay.is_some() {
-                    el.vtt_overlay = None;
+                if el.vtt_overlay().is_some() {
+                    el.set_vtt_overlay(None);
                 }
             }
         }
@@ -8036,7 +9146,7 @@ fn attach_vtt_overlays_for_doc<'a>(
     };
     for (node_id, overlay) in overlays {
         if let Some(el) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
-            el.vtt_overlay = overlay;
+            el.set_vtt_overlay(overlay);
         }
     }
 }

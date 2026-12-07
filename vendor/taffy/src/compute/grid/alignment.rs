@@ -124,14 +124,20 @@ pub(super) fn align_and_position_item(
     let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
 
     // pyro: a `min-content`/`max-content` minimum width (`keyword_min_width`)
-    let keyword_min_width = if subgrid.width {
-        None
+    let mut style = tree.get_grid_child_style(node);
+    let keyword_min_width = if !subgrid.width {
+        let keyword = style.grid_min_size_keyword().width;
+        if keyword.0.is_max_content() || keyword.0.is_min_content() {
+            drop(style);
+            let min_width = super::types::keyword_min_width(tree, node, keyword, containing_block_size.map(Some));
+            style = tree.get_grid_child_style(node);
+            min_width
+        } else {
+            None
+        }
     } else {
-        let keyword = tree.get_grid_child_style(node).grid_min_size_keyword().width;
-        super::types::keyword_min_width(tree, node, keyword, containing_block_size.map(Some))
+        None
     };
-
-    let style = tree.get_grid_child_style(node);
 
     let overflow = style.overflow();
     #[cfg(feature = "content_size")]

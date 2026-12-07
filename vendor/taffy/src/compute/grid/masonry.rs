@@ -1826,7 +1826,7 @@ fn intrinsic_auto_repetitions<Tree: LayoutGridContainer>(
     }
     let align_items = style.align_items();
     let justify_items = style.justify_items();
-    let mut items: Vec<(GridItem, usize)> = Vec::new();
+    let mut items: Vec<(GridItem, usize)> = Vec::with_capacity(tree.child_count(node));
     for (index, child_node) in tree.child_ids(node).enumerate() {
         let child_style = tree.get_grid_child_style(child_node);
         if child_style.box_generation_mode() == BoxGenerationMode::None || child_style.position().is_out_of_flow() {
@@ -1856,13 +1856,13 @@ fn intrinsic_auto_repetitions<Tree: LayoutGridContainer>(
     let mut tracks: GridTrackVec<GridTrack> = GridTrackVec::new();
     initialize_grid_tracks(&mut tracks, counts, &style, gaxis, repetitions as u16, |_| true);
     drop(style);
-    let mut stacking: GridTrackVec<GridTrack> = GridTrackVec::new();
+    let mut stacking: GridTrackVec<GridTrack> = GridTrackVec::with_capacity(3);
     stacking.push(GridTrack::gutter(LengthPercentage::ZERO));
     stacking.push(GridTrack::new(MinTrackSizingFunction::AUTO, MaxTrackSizingFunction::AUTO));
     stacking.push(GridTrack::gutter(LengthPercentage::ZERO));
 
     let stacking_line = Line { start: OriginZeroLine(0), end: OriginZeroLine(1) };
-    let mut sizing_items: Vec<GridItem> = Vec::new();
+    let mut sizing_items: Vec<GridItem> = Vec::with_capacity(items.len());
     for (item, span) in items.iter() {
         let span = (*span).min(track_count.max(1));
         for start in 0..=(track_count.saturating_sub(span)) {

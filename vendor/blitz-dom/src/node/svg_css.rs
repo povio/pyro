@@ -3377,7 +3377,7 @@ impl<'a> Writer<'a> {
                 .map(|s| s.get_ui().link_parameters.clone())
                 .filter(|lp| !lp.0.is_empty());
             if lp.is_none()
-                && let (Some(style_lock), Some(guard)) = (&data.style_attribute, &self.guard)
+                && let (Some(style_lock), Some(guard)) = (data.style_attribute(), &self.guard)
             {
                 let block = style_lock.read_with(guard);
                 for decl in block.declarations() {
@@ -4927,7 +4927,7 @@ impl<'a> Writer<'a> {
     ) {
         use crate::node::{ImageData, Status};
         let mut any = false;
-        for reference in data.reference_images.iter().flatten() {
+        for reference in data.reference_images().iter().flatten() {
             if reference.status != Status::Ok {
                 continue;
             }
@@ -5145,7 +5145,7 @@ impl<'a> Writer<'a> {
                     // pyro: a `<mask>` of another `<svg>` of the page (no document of its own was
                     // loaded for it), which `BaseDocument::with_cross_svg_references` copies into
                     // this one's source.
-                    let loaded = data.mask_images.get(i).and_then(Option::as_ref).is_some_and(|resource| {
+                    let loaded = data.mask_images().get(i).and_then(Option::as_ref).is_some_and(|resource| {
                         resource.status == Status::Ok && matches!(resource.image, ImageData::Svg(_))
                     });
                     // Only a `url()` of this document (`url(#m)`): another document's that failed to
@@ -5176,7 +5176,7 @@ impl<'a> Writer<'a> {
                         continue;
                     }
                     Some((fragment, false)) => LayerSource::Mask(fragment),
-                    None => match data.mask_images.get(i).and_then(Option::as_ref) {
+                    None => match data.mask_images().get(i).and_then(Option::as_ref) {
                         Some(resource) if resource.status == Status::Ok => match &resource.image {
                             ImageData::Svg(loaded) => match &loaded.source {
                                 // A `<mask>` of another document (`url(sprite.svg#m)`): that

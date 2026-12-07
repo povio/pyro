@@ -248,7 +248,7 @@ impl DocumentMutator<'_> {
             .get_node_mut(template_id)
             .and_then(|node| node.element_data_mut())
         {
-            element.template_contents = Some(contents_id);
+            element.rare_mut().template_contents = Some(contents_id);
         }
         contents_id
     }
@@ -258,7 +258,7 @@ impl DocumentMutator<'_> {
         self.doc
             .get_node(template_id)
             .and_then(|node| node.element_data())
-            .and_then(|element| element.template_contents)
+            .and_then(|element| element.template_contents())
     }
 
     // Node mutation methods
@@ -2402,7 +2402,7 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn load_image(&mut self, target_id: NodeId) {
-        if let Some(previous) = self.doc.nodes[target_id].element_data_mut().and_then(|element| element.source_image_request.take()) {
+        if let Some(previous) = self.doc.nodes[target_id].element_data_mut().and_then(|element| element.take_source_image_request()) {
             let (url, options) = *previous;
             if let Some(waiters) = self.doc.pending_images.get_mut(&options.cache_key(&url)) {
                 waiters.retain(|(id, kind)| *id != target_id || !matches!(kind, ImageType::Image));
@@ -2471,14 +2471,14 @@ impl<'doc> DocumentMutator<'doc> {
         // `not-broken-while-load-task-scheduled`). (`<input type=image>` has no `srcset`.)
         let usable = node.attr(attr.clone()).filter(|src| !src.is_empty()).is_some_and(|src| self.doc.resolve_url(src).is_some())
             || (is_img && node.attr(local_name!("srcset")).is_some_and(|srcset| !srcset.trim().is_empty()));
-        if shows_alt && node.element_data().is_some_and(|e| e.image_broken) && usable {
+        if shows_alt && node.element_data().is_some_and(|e| e.image_broken()) && usable {
             let alt_children = std::mem::take(&mut self.doc.nodes[target_id].children);
             for child in alt_children {
                 self.doc.remove_node_from_tree(child);
             }
             if let Some(element) = self.doc.nodes[target_id].element_data_mut() {
-                element.image_broken = false;
-                element.image_failed = false;
+                element.set_image_broken(false);
+                element.set_image_failed(false);
             }
             self.doc.nodes[target_id].clear_layout_cache();
             self.doc.nodes[target_id].insert_damage(ALL_DAMAGE);
@@ -2521,7 +2521,7 @@ impl<'doc> DocumentMutator<'doc> {
                 let options = self.doc.request_options(options);
                 let key = options.cache_key(src.as_str());
                 if matches!(src.scheme(), "http" | "https") {
-                    self.doc.nodes[target_id].element_data_mut().unwrap().source_image_request =
+                    self.doc.nodes[target_id].element_data_mut().unwrap().rare_mut().source_image_request =
                         Some(Box::new((src.to_string(), options.clone())));
                 }
                 let src_string = key.as_str();
@@ -2625,9 +2625,9 @@ impl<'doc> DocumentMutator<'doc> {
         if let Some(raw_src) = node.attr(local_name!("src")) {
             if let Ok(custom_paint_source_id) = raw_src.parse::<u64>() {
                 self.recompute_is_animating = true;
-                let canvas_data = SpecialElementData::Canvas(CanvasData {
+                let canvas_data = SpecialElementData::Canvas(Box::new(CanvasData {
                     custom_paint_source_id,
-                });
+                }));
                 node.element_data_mut().unwrap().special_data = canvas_data;
             }
         }
@@ -3460,8 +3460,8 @@ mod test {
                 .unwrap()
                 .element_data()
                 .unwrap()
-                .style_attribute
-                .clone()
+                .style_attribute()
+                .cloned()
                 .unwrap()
         };
 

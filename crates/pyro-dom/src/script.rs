@@ -554,7 +554,7 @@ impl Dom {
         if local == "async" && added {
             if let Some(e) = self.n_mut(idx).element_mut() {
                 if (e.is_html() || e.name.ns == ns!(svg)) && e.name.local == local_name!("script") {
-                    e.script_force_async = false;
+                    e.set_script_force_async(false);
                 }
             }
         }
@@ -849,14 +849,14 @@ impl Dom {
             nomodule: !svg && (e.attr_local(&local_name!("nomodule")).is_some() || !for_window_onload(e)),
             parser_inserted: e.flags & element_flags::PARSER_INSERTED != 0,
             already_started: e.flags & element_flags::SCRIPT_ALREADY_STARTED != 0,
-            force_async: e.script_force_async,
+            force_async: e.script_force_async(),
             inline_text,
             crossorigin: e.attr_local(&local_name!("crossorigin")).map(str::to_owned),
             integrity: e.attr_local(&local_name!("integrity")).map(str::to_owned),
             referrerpolicy: e.attr_local(&markup5ever::LocalName::from("referrerpolicy")).map(str::to_owned),
             charset: if svg { None } else { e.attr_local(&local_name!("charset")).map(str::to_owned) },
             node: script,
-            start_line: e.script_start_line.max(1),
+            start_line: e.script_start_line().max(1),
         })
     }
 
@@ -866,7 +866,7 @@ impl Dom {
     /// as written when it is `<name attr="value" ...>` on one line (an approximation otherwise).
     pub fn parser_start_position(&self, el: NodeId) -> Option<(u32, u32)> {
         let e = self.element(el).ok()?;
-        if e.script_start_line == 0 {
+        if e.script_start_line() == 0 {
             return None;
         }
         // `<`, the name, `>`, and one more: the column after the tag.
@@ -877,7 +877,7 @@ impl Dom {
                 width += 3 + a.value.chars().count();
             }
         }
-        Some((e.script_start_line, u32::try_from(width).unwrap_or(u32::MAX)))
+        Some((e.script_start_line(), u32::try_from(width).unwrap_or(u32::MAX)))
     }
 
     /// Sets the script's "already started" flag (prepare step 1).
@@ -929,7 +929,7 @@ impl Dom {
     pub fn set_script_force_async(&mut self, script: NodeId, force_async: bool) -> DomResult<()> {
         let i = self.check(script)?;
         let e = self.n_mut(i).element_mut().ok_or(DomError::Type("not an element"))?;
-        e.script_force_async = force_async;
+        e.set_script_force_async(force_async);
         Ok(())
     }
 

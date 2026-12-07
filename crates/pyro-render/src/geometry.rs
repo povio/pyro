@@ -255,18 +255,136 @@ impl LayoutBox {
 
 /// Layout queries of one persistent document. Every query reads the document; the only state
 /// is [`InlineCache`], which is keyed by the document's geometry generation.
-#[derive(Default)]
+#[derive(Clone, Copy)]
+struct TransformSlot {
+    epoch: u32,
+    id: NodeId,
+    value: (Affine, bool, bool),
+}
+
+impl Default for TransformSlot {
+    fn default() -> Self {
+        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false) }
+    }
+}
+
+const MAX_DENSE_CACHE_SLOTS: usize = 4096;
+
+#[inline]
+fn reset_dense_slots<T>(slots: &mut Vec<T>, epoch: &mut u32, max_slot: &mut usize) {
+    let oversized = slots.capacity() > MAX_DENSE_CACHE_SLOTS && slots.capacity() > max_slot.saturating_mul(2);
+    *max_slot = 0;
+    if oversized {
+        slots.clear();
+        slots.shrink_to_fit();
+        *epoch = 1;
+        return;
+    }
+    *epoch = epoch.wrapping_add(1);
+    if *epoch == 0 {
+        slots.clear();
+        if slots.capacity() > MAX_DENSE_CACHE_SLOTS {
+            slots.shrink_to_fit();
+        }
+        *epoch = 1;
+    }
+}
+
 struct TransformCache {
     generation: u64,
     scale_bits: u64,
-    transforms: FxHashMap<NodeId, (Affine, bool, bool)>,
+    epoch: u32,
+    max_slot: usize,
+    slots: Vec<TransformSlot>,
 }
 
-#[derive(Default)]
+impl Default for TransformCache {
+    fn default() -> Self {
+        Self { generation: u64::MAX, scale_bits: 0, epoch: 1, max_slot: 0, slots: Vec::new() }
+    }
+}
+
+impl TransformCache {
+    #[inline]
+    fn reset_if_stale(&mut self, generation: u64, scale_bits: u64) -> bool {
+        if self.generation != generation || self.scale_bits != scale_bits {
+            self.generation = generation;
+            self.scale_bits = scale_bits;
+            reset_dense_slots(&mut self.slots, &mut self.epoch, &mut self.max_slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool)> {
+        let slot = id.as_u64() as u32 as usize;
+        let entry = self.slots.get(slot)?;
+        (entry.epoch == self.epoch && entry.id == id).then_some(entry.value)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool)) {
+        let slot = id.as_u64() as u32 as usize;
+        self.max_slot = self.max_slot.max(slot);
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, TransformSlot::default());
+        }
+        self.slots[slot] = TransformSlot { epoch: self.epoch, id, value };
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BoxSlot {
+    epoch: u32,
+    id: NodeId,
+    value: Option<LayoutBox>,
+}
+
 struct BoxCache {
     generation: u64,
     scale_bits: u64,
-    boxes: FxHashMap<NodeId, Option<LayoutBox>>,
+    epoch: u32,
+    max_slot: usize,
+    slots: Vec<BoxSlot>,
+}
+
+impl Default for BoxCache {
+    fn default() -> Self {
+        Self { generation: u64::MAX, scale_bits: 0, epoch: 1, max_slot: 0, slots: Vec::new() }
+    }
+}
+
+impl BoxCache {
+    #[inline]
+    fn reset_if_stale(&mut self, generation: u64, scale_bits: u64) -> bool {
+        if self.generation != generation || self.scale_bits != scale_bits {
+            self.generation = generation;
+            self.scale_bits = scale_bits;
+            reset_dense_slots(&mut self.slots, &mut self.epoch, &mut self.max_slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> Option<Option<LayoutBox>> {
+        let slot = id.as_u64() as u32 as usize;
+        let entry = self.slots.get(slot)?;
+        (entry.epoch == self.epoch && entry.id == id).then_some(entry.value)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: NodeId, value: Option<LayoutBox>) {
+        let slot = id.as_u64() as u32 as usize;
+        self.max_slot = self.max_slot.max(slot);
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, BoxSlot::default());
+        }
+        self.slots[slot] = BoxSlot { epoch: self.epoch, id, value };
+    }
 }
 
 #[derive(Default)]
@@ -299,7 +417,9 @@ struct IndexedRoot {
     layout: (usize, usize, [u64; 6]),
     lines: usize,
     items: Vec<IndexedItem>,
-    by_element: FxHashMap<NodeId, Vec<u32>>,
+    /// `(element_id, item_slot)` pairs sorted stably by `element_id.as_u64()` so each
+    /// element's slots are contiguous in layout order without per-element `Vec<u32>` allocations.
+    by_element: Vec<(NodeId, u32)>,
 }
 
 /// Inline roots whose elements are measured one after the other (layout-shift tracking measures
@@ -310,7 +430,7 @@ struct IndexedRoot {
 #[derive(Default)]
 struct InlineCache {
     generation: u64,
-    roots: FxHashMap<NodeId, std::rc::Rc<IndexedRoot>>,
+    roots: Vec<(NodeId, std::rc::Rc<IndexedRoot>)>,
     /// Inline roots (of short text) an element was already asked about in this generation: the
     /// second ask indexes the root, so one ask costs a walk and many cost one walk and an index.
     asked: rustc_hash::FxHashSet<NodeId>,
@@ -329,7 +449,7 @@ impl Geometry {
         let Some(node) = doc.get_node(id) else { return false };
         let Some(parent) = node.layout_parent.get() else { return false };
         let found = doc.get_node(parent).is_some()
-            && (node.layout_child_of.get() == Some(parent) || node.oof_containing_block.get() == Some(parent));
+            && (node.layout_child_of.get() == Some(parent) || node.oof_containing_block() == Some(parent));
         debug_assert_eq!(found, in_layout_tree(doc, id), "layout tree membership of {id:?} under {parent:?}");
         found
     }
@@ -396,12 +516,10 @@ impl Geometry {
         let scale_bits = scale.to_bits();
         {
             let mut cache = self.transform_cache.borrow_mut();
-            if cache.generation != generation || cache.scale_bits != scale_bits {
-                cache.transforms.clear();
-                cache.generation = generation;
-                cache.scale_bits = scale_bits;
-            } else if let Some(&hit) = cache.transforms.get(&id) {
-                return Some(hit);
+            if !cache.reset_if_stale(generation, scale_bits) {
+                if let Some(hit) = cache.get(id) {
+                    return Some(hit);
+                }
             }
         }
         let multicol = doc.has_multicol();
@@ -414,7 +532,7 @@ impl Geometry {
             {
                 let cache = self.transform_cache.borrow();
                 while let Some(i) = cur {
-                    if let Some(&(t, fixed, proj)) = cache.transforms.get(&i) {
+                    if let Some((t, fixed, proj)) = cache.get(i) {
                         base_state = Some((i, t, fixed, proj));
                         break;
                     }
@@ -442,7 +560,7 @@ impl Geometry {
                         .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
                 projective |= node.plane_3d().is_some_and(is_projective_plane);
                 t = base * placement(doc, node, scale);
-                cache.transforms.insert(node.id, (t, fixed, projective));
+                cache.insert(node.id, (t, fixed, projective));
                 parent = Some(node);
             }
             return Some((t, fixed, projective));
@@ -478,7 +596,7 @@ impl Geometry {
             t = base * placement(doc, node, scale);
             parent = Some(node);
         }
-        self.transform_cache.borrow_mut().transforms.insert(id, (t, fixed, projective));
+        self.transform_cache.borrow_mut().insert(id, (t, fixed, projective));
         Some((t, fixed, projective))
     }
 
@@ -1032,16 +1150,14 @@ impl Geometry {
         let scale_bits = doc.viewport().scale_f64().to_bits();
         {
             let mut cache = self.box_cache.borrow_mut();
-            if cache.generation != generation || cache.scale_bits != scale_bits {
-                cache.boxes.clear();
-                cache.generation = generation;
-                cache.scale_bits = scale_bits;
-            } else if let Some(&hit) = cache.boxes.get(&id) {
-                return hit;
+            if !cache.reset_if_stale(generation, scale_bits) {
+                if let Some(hit) = cache.get(id) {
+                    return hit;
+                }
             }
         }
         let result = self.element_box_uncached(doc, id);
-        self.box_cache.borrow_mut().boxes.insert(id, result);
+        self.box_cache.borrow_mut().insert(id, result);
         result
     }
 
@@ -1696,11 +1812,15 @@ impl Geometry {
                     cache.asked.clear();
                     cache.generation = generation;
                 }
-                cache.roots.get(&root_id).filter(|r| r.layout == key).cloned()
+                cache
+                    .roots
+                    .iter()
+                    .find(|(id, _)| *id == root_id)
+                    .and_then(|(_, r)| (r.layout == key).then(|| r.clone()))
             };
             let indexed = cached.unwrap_or_else(|| {
                 let mut items: Vec<IndexedItem> = Vec::new();
-                let mut by_element: FxHashMap<NodeId, Vec<u32>> = FxHashMap::default();
+                let mut by_element: Vec<(NodeId, u32)> = Vec::new();
                 for (index, line) in text.layout.lines().enumerate() {
                     let mut origin = origin * line_slot(doc, root_id, &line.metrics(), scale);
                     if let Some(shift) = &columns {
@@ -1714,7 +1834,7 @@ impl Geometry {
                         // The element the fragment starts in and its ancestors below the root.
                         let mut cur = start;
                         while let Some(n) = cur.filter(|&n| n != root_id) {
-                            by_element.entry(n).or_default().push(slot);
+                            by_element.push((n, slot));
                             cur = doc.get_node(n).and_then(|n| n.parent);
                         }
                         items.push(IndexedItem {
@@ -1726,16 +1846,25 @@ impl Geometry {
                         });
                     }
                 }
+                by_element.sort_by_key(|&(n, _)| n.as_u64());
                 INLINE_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
                 let built = std::rc::Rc::new(IndexedRoot { layout: key, lines: text.layout.len(), items, by_element });
                 let mut cache = self.inline_cache.borrow_mut();
-                if cache.roots.len() >= INLINE_ROOTS {
-                    cache.roots.clear();
+                if let Some(slot) = cache.roots.iter_mut().find(|(id, _)| *id == root_id) {
+                    slot.1 = built.clone();
+                } else {
+                    if cache.roots.len() >= INLINE_ROOTS {
+                        cache.roots.clear();
+                    }
+                    cache.roots.push((root_id, built.clone()));
                 }
-                cache.roots.insert(root_id, built.clone());
                 built
             });
-            for &slot in indexed.by_element.get(&id).map_or(&[][..], |v| &v[..]) {
+            let start = indexed.by_element.partition_point(|&(n, _)| n.as_u64() < id.as_u64());
+            for &(n, slot) in &indexed.by_element[start..] {
+                if n != id {
+                    break;
+                }
                 let item = &indexed.items[slot as usize];
                 f(item.origin, first_line + item.line, if item.start == Some(id) { item.own_rect } else { item.rect });
             }
