@@ -38,6 +38,10 @@ use crate::request::RequestDefaults;
 
 /// How long the QUIC and HTTP/3 setup may take before the session fails.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the QUIC handshake may take before the session fails: nothing answering the first flight (a refused port on
+/// a host that does not send ICMP errors back, a blackhole) is a failed connection, not a half-minute wait. Chrome gives
+/// its QUIC handshake a similar bound.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a closing session waits for the peer to acknowledge its CLOSE capsule before it drops the connection.
 const CLOSE_FLUSH: Duration = Duration::from_millis(1000);
 /// Receive-stream reads are at most this large when the owner has no size in mind.
@@ -105,6 +109,10 @@ pub struct WebTransportRequest {
     /// The page gave a non-empty `serverCertificateHashes`: only a certificate with one of the hashes is accepted,
     /// and with no usable hash none is.
     pub pin_certificates: bool,
+    /// `anticipatedConcurrentIncomingBidirectionalStreams` / `...UnidirectionalStreams`: how many streams the server may
+    /// have open at once (QUIC's initial stream limit, which cannot grow after the handshake); `None` is the default.
+    pub anticipated_bidi: Option<u16>,
+    pub anticipated_uni: Option<u16>,
     /// The owner's user agent.
     pub defaults: RequestDefaults,
 }
@@ -181,6 +189,9 @@ pub struct WtStats {
     pub datagrams_received: u64,
     pub datagrams_dropped: u64,
     pub max_datagram_size: u64,
+    /// ACK frames the peer has sent so far. QUIC does not report which stream bytes were acknowledged; this counter is
+    /// what an owner uses to tell that the peer has since acknowledged data it wrote.
+    pub acks_received: u64,
 }
 
 /// The owner's end of a session. Dropping it ends the session at once, without further events (after `close` the
@@ -268,7 +279,20 @@ impl WebTransportHandle {
             datagrams_received: s.frame_rx.datagram,
             datagrams_dropped: 0,
             max_datagram_size: conn.max_datagram_size().unwrap_or(0) as u64,
+            acks_received: s.frame_rx.acks,
         })
+    }
+    /// The number of ACK frames received so far (cheaper than [`Self::stats`]).
+    pub fn acks_received(&self) -> Option<u64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        Some(conn.stats().frame_rx.acks)
+    }
+    /// RFC 8446 7.5 exported keying material of the session's TLS connection (`None` once the session has ended).
+    pub fn export_keying_material(&self, label: &[u8], context: &[u8], length: usize) -> Option<Vec<u8>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let mut out = vec![0u8; length];
+        conn.export_keying_material(&mut out, label, context).ok()?;
+        Some(out)
     }
 }
 
@@ -474,15 +498,15 @@ impl Io {
         let tls = self.tls_for(req);
         let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| format!("TLS: {e}"))?;
         let mut config = quinn::ClientConfig::new(Arc::new(quic));
-        config.transport_config(Arc::new(transport_config()));
+        config.transport_config(Arc::new(transport_config(req.anticipated_bidi, req.anticipated_uni)));
         let bind: SocketAddr = if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
         let endpoint = quinn::Endpoint::client(bind).map_err(|e| format!("net::ERR_FAILED: {e}"))?;
         *shared.endpoint.borrow_mut() = Some(endpoint.clone());
         // The certificate is checked for the host the URL names, whatever address the embedder mapped it to.
-        let conn = endpoint
-            .connect_with(config, addr, &host)
-            .map_err(|e| format!("net::ERR_FAILED: {e}"))?
+        let connecting = endpoint.connect_with(config, addr, &host).map_err(|e| format!("net::ERR_FAILED: {e}"))?;
+        let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
             .await
+            .map_err(|_| "net::ERR_CONNECTION_TIMED_OUT: the QUIC handshake did not complete".to_owned())?
             .map_err(|e| format!("net::ERR_QUIC_PROTOCOL_ERROR: {e}"))?;
 
         *shared.conn.borrow_mut() = Some(conn.clone());
@@ -640,10 +664,11 @@ struct SessionStream {
     session_id: u64,
 }
 
-fn transport_config() -> quinn::TransportConfig {
+fn transport_config(anticipated_bidi: Option<u16>, anticipated_uni: Option<u16>) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(VarInt::from_u32(MAX_PEER_STREAMS));
-    t.max_concurrent_uni_streams(VarInt::from_u32(MAX_PEER_STREAMS));
+    // The page's anticipated count raises the limit the server is given (never lowers it below the default).
+    t.max_concurrent_bidi_streams(VarInt::from_u32(MAX_PEER_STREAMS.max(u32::from(anticipated_bidi.unwrap_or(0)))));
+    t.max_concurrent_uni_streams(VarInt::from_u32(MAX_PEER_STREAMS.max(u32::from(anticipated_uni.unwrap_or(0)))));
     // What a peer may make this process buffer before the page reads it: the connection's receive window bounds the
     // sum over all streams (quinn's default is unlimited, and 1.25 MB per stream times 2048 streams). Both are credit
     // QUIC gives back as the owner reads, so a reader that keeps up is not slowed on a fast path.

@@ -346,6 +346,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let protocols = strings(options.get_atom("protocols")?.as_object().ok_or_else(unavailable)?)?;
         let hashes_value = options.get_atom("hashes")?.as_object().ok_or_else(unavailable)?;
         let hash_count = hashes_value.get_atom("length")?.to_number()? as u32;
+        let anticipated = |name: &'static str| -> JsResult<Option<u16>> {
+            let v = options.get_atom(name)?;
+            Ok(if v.is_null() || v.is_undefined() { None } else { Some(v.to_number()? as u16) })
+        };
+        let (anticipated_bidi, anticipated_uni) = (anticipated("anticipatedBidi")?, anticipated("anticipatedUni")?);
         let url = parse_url(&input)?;
         // Step: pooling cannot be combined with certificate hashes (a pooled connection was verified for others).
         if allow_pooling && hash_count > 0 {
@@ -420,6 +425,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                     protocols,
                     headers,
                     pin_certificates: hash_count > 0,
+                    anticipated_bidi,
+                    anticipated_uni,
                     certificate_hashes,
                     defaults: defaults.defaults,
                 };
@@ -523,9 +530,42 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         out.set_atom("minRtt", s.number(stats.min_rtt_ms))?;
         out.set_atom("datagramsSent", s.number(stats.datagrams_sent as f64))?;
         out.set_atom("datagramsReceived", s.number(stats.datagrams_received as f64))?;
+        out.set_atom("acks", s.number(stats.acks_received as f64))?;
         Ok(out.value())
     })?;
     natives.set_atom("stats", stats.value())?;
+    // acks(key) -> the number of ACK frames the peer has sent, or -1 without a connection.
+    let acks = s.function("acks", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        Ok(s.number(with_handle(key, |h| h.acks_received()).flatten().map_or(-1.0, |n| n as f64)))
+    })?;
+    natives.set_atom("acks", acks.value())?;
+    // exportKeyingMaterial(key, label, context, length) -> Uint8Array, or undefined when the session has ended.
+    let export = s.function("exportKeyingMaterial", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let label = crate::encoding::buffer_source_bytes(s, a.get(1))?.ok_or_else(|| JsError::Type("Expected a BufferSource.".into()))?;
+        let context = crate::encoding::buffer_source_bytes(s, a.get(2))?.ok_or_else(|| JsError::Type("Expected a BufferSource.".into()))?;
+        let length = a.get(3).to_number()?.clamp(0.0, 4096.0) as usize;
+        match with_handle(key, |h| h.export_keying_material(&label, &context, length)).flatten() {
+            Some(bytes) => crate::encoding::uint8_array(s, &bytes),
+            None => Ok(s.undefined()),
+        }
+    })?;
+    natives.set_atom("exportKeyingMaterial", export.value())?;
+    // flush(key): a task of the owner's loop that delivers `flush` to the session (datagram writes finish in a task of
+    // their own, not in a microtask: a script that writes datagrams in a loop must not keep the loop from running).
+    let flush = s.function("flush", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        if let Some(poster) = session(key).and_then(|owner| owner.page.upgrade()).and_then(|p| p.remote_poster()) {
+            poster(Box::new(move || {
+                if let Some(owner) = session(key) {
+                    call_deliver(&owner, "flush", |s| Ok([s.undefined(), s.undefined(), s.undefined(), s.undefined()]));
+                }
+            }));
+        }
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("flush", flush.value())?;
     // close(key, code, reason): the closing handshake (the reason is already cut to 1024 bytes).
     let close = s.function("close", |s, _, a| {
         let key = a.get(0).to_number()? as u64;
