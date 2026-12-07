@@ -954,7 +954,7 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             Ok(s.number(index as f64))
         }
         // A transferred MediaStreamTrack: stored beside the text with its shared source and cluster.
-        26 => {
+        31 => {
             let Some(track) = crate::media_stream::export_track_wire(s, value)? else {
                 return Ok(s.undefined());
             };

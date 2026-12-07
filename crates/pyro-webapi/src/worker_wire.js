@@ -221,7 +221,7 @@
                     const handleIdx = host(source, 25);
                     if (handleIdx !== undefined) return '["Q",' + handleIdx + ']';
                 } else if (rKind === 'MT') {
-                    const trackIdx = host(source, 26);
+                    const trackIdx = host(source, 31);
                     if (trackIdx !== undefined) return '["Q",' + trackIdx + ']';
                 }
             }
@@ -345,7 +345,7 @@
             } else if (kind === 'H' && !call(mapHas, memory, [resources[i]])) {
                 host(resources[i], 25);
             } else if (kind === 'MT' && !call(mapHas, memory, [resources[i]])) {
-                host(resources[i], 26);
+                host(resources[i], 31);
             }
         }
         for (let i = 0; i < transfer.length; ++i) call(abTransfer, transfer[i]);
