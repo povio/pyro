@@ -1747,7 +1747,7 @@ fn frame_canvas_snapshot<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<
     let realm = value.as_object().and_then(|o| s.object_realm(o)).ok_or_else(invalid)?;
     let home = realm.scope()?;
     let source_page = crate::target::page_of(&home)?;
-    let source = image_source(&home, &source_page, home.rehome(value), "VideoFrame", false, None, true)?.ok_or_else(invalid)?;
+    let source = image_source(&home, &source_page, home.rehome(value), "VideoFrame", false, None, true, false)?.ok_or_else(invalid)?;
     // The frame's pixels are sRGB (its colorSpace says so).
     let source = handle_in(source, Space::Srgb);
     if !source.clean {
@@ -1798,6 +1798,7 @@ fn image_source(
     image_data: bool,
     draw_target: Option<Target>,
     color_space_conversion: bool,
+    ignore_exif: bool,
 ) -> JsResult<Option<ImageHandle>> {
     let not_source = || {
         JsError::Type(format!(
@@ -1861,7 +1862,9 @@ fn image_source(
                 // createImageBitmap (`image_data`) takes the image's own media, as its EXIF
                 // orientation shows it, whatever the element's style (WPT
                 // imagebitmap-replication-exif-orientation).
-                let from_image = image_data || {
+                let from_image = if image_data {
+                    !ignore_exif
+                } else {
                     let src_oriented = {
                         let dom = source_page.dom.borrow();
                         source_page.layout.borrow().computed_style_value(&dom, n.id, "image-orientation") != "none"
@@ -1907,7 +1910,7 @@ fn image_source(
                 }
                 Ok(source_page.image_pixmap_with_space(n.id, from_image).map(|(pixmap, clean, decoded_space, display_p3)| {
                     let space = to_canvas_space(decoded_space);
-                    let unoriented = if image_data && !is_svg {
+                    let unoriented = if image_data && !is_svg && !ignore_exif {
                         source_page.image_pixmap_with_space(n.id, false).map(|(p, _, _, _)| p)
                     } else {
                         None
@@ -2144,19 +2147,20 @@ fn image_source(
             let budget = page.raster_budget().ok_or_else(|| JsError::dom("InvalidStateError", "No active document."))?;
             let svg_bytes = (image_data && pyro_canvas::codec::is_svg(&blob.bytes))
                 .then(|| SvgBytes::Bytes(Arc::from(&*blob.bytes)));
+            let oriented = !ignore_exif;
             let (pixmap, space, display_p3) = if !color_space_conversion {
                 let pixmap = pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
-                    .or_else(|| pyro_canvas::codec::decode_bitmap(&blob.bytes, true, &budget))
+                    .or_else(|| pyro_canvas::codec::decode_bitmap(&blob.bytes, oriented, &budget))
                     .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?;
                 (pixmap, Space::Srgb, None)
             } else if let Some(wide) =
-                pyro_canvas::codec::decode_wide_gamut_bitmap(&blob.bytes, true, &budget)
+                pyro_canvas::codec::decode_wide_gamut_bitmap(&blob.bytes, oriented, &budget)
             {
                 (wide.pixmap, to_canvas_space(wide.space), wide.display_p3)
             } else {
-                // As its EXIF orientation shows it (imageOrientation "from-image").
+                // As its EXIF orientation shows it (unless imageOrientation is "none").
                 (
-                    pyro_canvas::codec::decode_bitmap(&blob.bytes, true, &budget)
+                    pyro_canvas::codec::decode_bitmap(&blob.bytes, oriented, &budget)
                         .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
                     Space::Srgb,
                     None,
@@ -2210,7 +2214,8 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     page.canvas_used.set(true);
     let what = "Window.createImageBitmap";
     let color_space_conversion = if a.len() > 6 { a.get(6).to_bool() } else { true };
-    let Some(source) = image_source(s, &page, a.get(0), what, true, None, color_space_conversion)? else {
+    let ignore_exif = a.len() > 7 && a.get(7).to_bool();
+    let Some(source) = image_source(s, &page, a.get(0), what, true, None, color_space_conversion, ignore_exif)? else {
         return Err(JsError::dom("InvalidStateError", "The source image could not be decoded."));
     };
     let crop = match a.get(1).as_object() {
@@ -2852,7 +2857,7 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
     if !matches!(n, 3 | 5) && n < 9 {
         return Err(JsError::Type(format!("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': Valid arities are: [3, 5, 9], but {n} arguments provided.").into()));
     }
-    let Some(source) = image_source(s, &c.page, a.get(0), what, false, Some(c.target), true)? else { return Ok(s.undefined()) };
+    let Some(source) = image_source(s, &c.page, a.get(0), what, false, Some(c.target), true, false)? else { return Ok(s.undefined()) };
     let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
     let Some(v) = v else { return Ok(s.undefined()) };
     // HTML: the source is converted to the canvas's color space.
@@ -4139,7 +4144,7 @@ impl ContextData {
         def.method("createPattern", 2, |s, c, a| {
             let what = "CanvasRenderingContext2D.createPattern";
             a.require(2, what)?;
-            let source = image_source(s, &c.page, a.get(0), what, false, None, true)?;
+            let source = image_source(s, &c.page, a.get(0), what, false, None, true, false)?;
             let repetition = if a.get(1).is_null() { String::new() } else { dom_string(a.get(1))? };
             let repetition = match repetition.as_str() {
                 "" | "repeat" => "repeat",

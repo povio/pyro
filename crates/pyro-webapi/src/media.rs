@@ -1232,7 +1232,11 @@ fn select(page: &Rc<PageDom>, node: NodeId, generation: u32) {
         // Attribute mode.
         let url = if src.is_empty() { None } else { resolve(page, node, &src) };
         let Some(url) = url else {
-            queue(page, node, generation, move |page| media_source_failed(page, node, FORMAT_ERROR));
+            let mut pending = set_source_failed_state(page, node, FORMAT_ERROR);
+            queue(page, node, generation, move |page| {
+                pending.extend(with(page, node, |st| std::mem::take(&mut st.pending_play)));
+                finish_source_failed(page, node, pending);
+            });
             return;
         };
         with(page, node, |st| st.current_src = url.clone());
@@ -1761,18 +1765,32 @@ pub(crate) fn text_tracks_settled(page: &Rc<PageDom>, media: NodeId) {
     past_current_data(page, media, generation);
 }
 
-/// HTML "dedicated media source failure steps".
-fn media_source_failed(page: &Rc<PageDom>, node: NodeId, message: &'static str) {
-    let pending = with(page, node, |st| {
+/// Sets `error` and `networkState = NETWORK_NO_SOURCE`, returning pending play promises.
+fn set_source_failed_state(
+    page: &Rc<PageDom>,
+    node: NodeId,
+    message: &'static str,
+) -> Vec<(WeakRealm, Deferred)> {
+    with(page, node, |st| {
         st.error_serial = st.error_serial.wrapping_add(1);
         st.error = Some((MEDIA_ERR_SRC_NOT_SUPPORTED, message, st.error_serial));
         st.network = NETWORK_NO_SOURCE;
         std::mem::take(&mut st.pending_play)
-    });
+    })
+}
+
+/// Clears delaying-load, fires `error`, and rejects pending play promises.
+fn finish_source_failed(page: &Rc<PageDom>, node: NodeId, pending: Vec<(WeakRealm, Deferred)>) {
     set_delaying(page, node, false);
     update_pin(page, node);
     crate::input::fire_simple(page, node, "error", false, false);
     reject_all(pending, "NotSupportedError", "Failed to load because no supported source was found.");
+}
+
+/// HTML "dedicated media source failure steps".
+fn media_source_failed(page: &Rc<PageDom>, node: NodeId, message: &'static str) {
+    let pending = set_source_failed_state(page, node, message);
+    finish_source_failed(page, node, pending);
 }
 
 /// HTML "internal pause steps".

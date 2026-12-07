@@ -955,7 +955,17 @@ impl JsClass for Navigator {
             for lang in langs {
                 vals.push(s, s.string(&lang));
             }
-            Ok(s.array(&vals.iter(s).collect::<Vec<_>>())?.value())
+            let array = s.array(&vals.iter(s).collect::<Vec<_>>())?.value();
+            if let Some(freeze) = s
+                .global()
+                .get_atom("Object")?
+                .as_object()
+                .and_then(|o| o.get_atom("freeze").ok())
+                .and_then(|f| f.as_object())
+            {
+                return freeze.call(None, &[array]);
+            }
+            Ok(array)
         });
         def.getter("onLine", |s, p| Ok(s.boolean(!p.net.borrow().as_ref().is_some_and(|n| n.settings().offline))));
         def.getter("cookieEnabled", |s, _p| Ok(s.boolean(true)));

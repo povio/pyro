@@ -935,11 +935,12 @@
         throw domError('InvalidStateError', 'The resize width or height is 0.');
       }
       const flip = o.imageOrientation === 'flipY';
+      const ignoreExif = o.imageOrientation === 'none';
       const smooth = o.resizeQuality !== 'pixelated';
       const colorSpaceConversion = o.colorSpaceConversion !== 'none';
       let made;
       try {
-        made = natives.makeBitmap(image, crop, rw, rh, flip, smooth, colorSpaceConversion);
+        made = natives.makeBitmap(image, crop, rw, rh, flip, smooth, colorSpaceConversion, ignoreExif);
       } catch (e) {
         if (!natives.isBlob(image)) throw e;
         return new PromiseC((resolve, reject) => queueTask(() => reject(e)));

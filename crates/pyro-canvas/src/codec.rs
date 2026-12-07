@@ -229,6 +229,44 @@ pub struct WideGamutBitmap {
     pub display_p3: Option<crate::Bitmap>,
 }
 
+/// Wraps straight `rgba` bytes (`w` x `h`) into a `Bitmap` charged to `page`.
+fn rgba_to_bitmap(rgba: Vec<u8>, w: u32, h: u32, page: &pyro_raster::PageRasters) -> Option<crate::Bitmap> {
+    if !valid_size(w, h) {
+        return None;
+    }
+    let charge = page.reserve(rgba.len()).ok()?;
+    let pixmap = crate::pixmap_from_straight(rgba, w, h)?;
+    let mut bitmap = crate::Bitmap::new(pixmap)?;
+    bitmap.page_charge = Some(std::sync::Arc::new(charge));
+    Some(bitmap)
+}
+
+/// Applies optional EXIF orientation to a `DynamicImage` and builds a `page`-charged `Bitmap`.
+fn oriented_image_to_bitmap(
+    mut img: image::DynamicImage,
+    orientation: image::metadata::Orientation,
+    oriented: bool,
+    page: &pyro_raster::PageRasters,
+) -> Option<crate::Bitmap> {
+    if oriented {
+        img.apply_orientation(orientation);
+    }
+    let (w, h) = (img.width(), img.height());
+    rgba_to_bitmap(img.into_rgba8().into_raw(), w, h, page)
+}
+
+/// Decodes a CMYK/YCCK JPEG with an embedded CMYK ICC profile directly into sRGB + Display P3 bitmaps.
+fn decode_cmyk_jpeg_srgb_and_p3(
+    bytes: &[u8],
+    oriented: bool,
+    page: &pyro_raster::PageRasters,
+) -> Option<(crate::Bitmap, crate::Bitmap)> {
+    let (srgb_img, p3_img, orientation) = pyro_raster::decode_jpeg_cmyk_srgb_and_p3(bytes)?;
+    let srgb = oriented_image_to_bitmap(srgb_img, orientation, oriented, page)?;
+    let p3 = oriented_image_to_bitmap(p3_img, orientation, oriented, page)?;
+    Some((srgb, p3))
+}
+
 /// Decodes a wide-gamut or linear-light image (via PNG `cICP` or a non-sRGB RGB `iCCP` ICC
 /// profile) without clamping out-of-sRGB-gamut channels to sRGB. Returns `None` for ordinary sRGB,
 /// untagged, grayscale/CMYK, or undecodable images so callers can fall back to standard decoding.
@@ -261,6 +299,15 @@ pub fn decode_wide_gamut_bitmap(
         }
         _ => {}
     }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        if let Some((srgb, p3)) = decode_cmyk_jpeg_srgb_and_p3(bytes, oriented, page) {
+            return Some(WideGamutBitmap {
+                pixmap: srgb,
+                space: DecodedColorSpace::Srgb,
+                display_p3: Some(p3),
+            });
+        }
+    }
     use image::ImageDecoder as _;
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -286,10 +333,7 @@ pub fn decode_wide_gamut_bitmap(
     }
     let mut rgba = img.into_rgba8().into_raw();
     let converted_to_p3 = pyro_raster::icc::to_display_p3(&icc, &mut rgba)?;
-    let charge = page.reserve(rgba.len()).ok()?;
-    let pixmap = crate::pixmap_from_straight(rgba, out_w, out_h)?;
-    let mut p3_bitmap = crate::Bitmap::new(pixmap)?;
-    p3_bitmap.page_charge = Some(std::sync::Arc::new(charge));
+    let p3_bitmap = rgba_to_bitmap(rgba, out_w, out_h, page)?;
     if !converted_to_p3 {
         return Some(WideGamutBitmap {
             pixmap: p3_bitmap,

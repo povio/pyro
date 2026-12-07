@@ -117,6 +117,44 @@ pub fn is_non_srgb_rgb(icc: &[u8]) -> bool {
     transform_to_srgb(icc).is_some()
 }
 
+/// Whether `icc` is a CMYK ICC profile `moxcms` reads.
+pub fn is_cmyk(icc: &[u8]) -> bool {
+    ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
+}
+
+fn cmyk_transform(icc: &[u8], dst_profile: &ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
+    let profile = ColorProfile::new_from_slice(icc).ok()?;
+    if profile.color_space != DataColorSpace::Cmyk {
+        return None;
+    }
+    let transform =
+        profile.create_transform_8bit(Layout::Rgba, dst_profile, Layout::Rgba, TransformOptions::default()).ok()?;
+    let mut out = vec![0u8; cmyk.len()];
+    let mut src = [0u8; 4096];
+    for (in_chunk, out_chunk) in cmyk.chunks(src.len()).zip(out.chunks_mut(src.len())) {
+        for (dst_b, &src_b) in src[..in_chunk.len()].iter_mut().zip(in_chunk) {
+            // JPEG/libjpeg stores CMYK channels inverted (255 = 0% ink, 0 = 100% ink);
+            // ICC CMYK expects 0 = 0% ink, 255 = 100% ink.
+            *dst_b = !src_b;
+        }
+        transform.transform(&src[..in_chunk.len()], out_chunk).ok()?;
+        for px in out_chunk.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    Some(out)
+}
+
+/// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 sRGB using `icc`.
+pub fn cmyk_to_srgb(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
+    cmyk_transform(icc, &ColorProfile::new_srgb(), cmyk)
+}
+
+/// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 Display P3 using `icc`.
+pub fn cmyk_to_display_p3(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
+    cmyk_transform(icc, &ColorProfile::new_display_p3(), cmyk)
+}
+
 /// Converts `rgba` (RGBA8, unpremultiplied) from `icc`'s RGB colour space to Display P3.
 /// Returns `None` when `icc` is not a convertible non-sRGB RGB profile, `Some(false)` when
 /// `icc` is already Display P3 (pixels left untouched), or `Some(true)` after converting.
