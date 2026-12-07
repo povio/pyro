@@ -53,9 +53,7 @@ impl WindowFeatures {
         let noopener = features.remove("noopener").is_some_and(boolean) || noreferrer;
 
         let is_set = |name, default| features.get(name).map_or(default, |value| boolean(value));
-        let is_popup = if noopener {
-            false
-        } else if let Some(value) = features.get("popup") {
+        let is_popup = if let Some(value) = features.get("popup") {
             boolean(value)
         } else if features.get("split").is_some_and(|value| boolean(value)) {
             false

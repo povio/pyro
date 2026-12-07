@@ -582,7 +582,7 @@ where
     // (`note_window_access`: one thread-local read unless a COOP reporting endpoint exists).
     def.method("focus", 0, |s, w, _a| {
         crate::popup::note_window_call(w.page(), "focus");
-        crate::input::focus_window(w.page());
+        crate::input::focus_window_from_script(w.page(), crate::target::page_of(s).ok().as_deref());
         Ok(s.undefined())
     });
     def.method("blur", 0, |s, w, _a| {
@@ -2179,6 +2179,9 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     // noopener, by the embedder's navigate lookup, which window.open answers with null); without
     // the embedder's hook the navigation is still asked for (the embedder looks the name up first
     // and blocks only a new window), without a popup ticket.
+    if !same_context && (page.is_prerendering() || entry_page.is_prerendering()) {
+        return Ok(s.null());
+    }
     let sandboxed = !same_context && page.popups_sandboxed();
     let (ticket, popup) = if same_context || no_opener || coop_noopener || sandboxed {
         (None, None)

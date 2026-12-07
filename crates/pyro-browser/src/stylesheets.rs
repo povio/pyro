@@ -757,15 +757,13 @@ impl Browser {
             // Resource Timing: subresources fetched by a cross-origin stylesheet must not be
             // exposed in the document's timeline (WPT no-entries-for-cross-origin-css-fetched*).
             initiator: {
-                // Compare against `document_origin` rather than `frame.url` so `about:srcdoc`
+                // Compare against `frame.origin` rather than `frame.url` so `about:srcdoc`
                 // inherits its parent's tuple origin cleanly for same-origin `@import` entries.
-                let same_origin = if referrer.is_empty() || referrer.starts_with("about:") {
-                    true
-                } else {
-                    frame.origin != "null"
-                        && pyro_net::Url::parse(&referrer)
-                            .is_ok_and(|r| r.origin().ascii_serialization() == frame.origin)
-                };
+                let same_origin = referrer == frame.url
+                    || referrer.is_empty()
+                    || referrer.starts_with("about:")
+                    || pyro_net::Url::parse(&referrer)
+                        .is_ok_and(|r| r.origin().is_tuple() && r.origin().ascii_serialization() == frame.origin);
                 (same_origin && first_import).then_some(pyro_webapi::resource_timing::Initiator::Css)
             },
             module: None,

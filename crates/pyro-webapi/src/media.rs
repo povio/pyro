@@ -1406,6 +1406,21 @@ fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: R
         });
         return;
     }
+    if page.is_prerendering() {
+        set_delaying(page, node, false);
+        let weak = Rc::downgrade(page);
+        if let Some(work) = page.when_activated(Box::new(move || {
+            let Some(page) = weak.upgrade() else { return };
+            if page.is_disposed() || peek(&page, node, |st| st.generation) != generation {
+                return;
+            }
+            set_delaying(&page, node, true);
+            fetch_resource(&page, node, generation, resource, source);
+        })) {
+            work();
+        }
+        return;
+    }
     start_fetch(page, node, generation, resource, source, Seek::default());
 }
 

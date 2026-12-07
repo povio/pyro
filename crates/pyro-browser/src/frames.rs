@@ -3132,7 +3132,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 let target = w.target;
                 s.function(name, move |s, _, _| {
                     if let Some(page) = weak.upgrade().and_then(|h| h.frame(target)).and_then(|f| f.page_dom) {
-                        pyro_webapi::input::focus_window(&page);
+                        pyro_webapi::input::focus_window_from_script(&page, None);
                     }
                     Ok(s.undefined())
                 })?

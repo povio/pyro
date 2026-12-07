@@ -824,7 +824,6 @@
       }
       super();
       ownTag(this, 'Notification');
-      const granted = notificationPermission() === 'granted';
       const d = {
         title, dir, lang, body, navigate: urlMember(navigate), tag: tagName,
         image: urlMember(image), icon: urlMember(icon), badge: urlMember(badge),
@@ -832,12 +831,13 @@
         renotify, silent, requireInteraction, actions: freeze(actions),
         data: data === undefined ? null : native.cloneNotificationData(data),
         handlers: { click: null, show: null, error: null, close: null },
-        shown: false, closed: false, granted,
+        shown: false, closed: false, granted: false,
       };
       notificationData.set(this, d);
-      native.whenActivated(() => queueTask(() => {
+      const show = () => queueTask(() => {
         if (d.closed) return;
         const granted = notificationPermission() === 'granted';
+        d.granted = granted;
         if (granted) {
           if (d.tag !== '') {
             const prev = notificationsByTag.get(d.tag);
@@ -853,7 +853,9 @@
           d.shown = true;
         }
         this.dispatchEvent(new EventC(granted ? 'show' : 'error'));
-      }));
+      });
+      if (!native.worker && native.prerendering()) native.whenActivated(show);
+      else show();
     }
     static get permission() {
       return notificationPermission();
@@ -862,11 +864,12 @@
       return 2;
     }
     static requestPermission(callback = undefined) {
-      return native.whenActivated(() => {
+      const finish = () => {
         const state = notificationPermission();
         if (typeof callback === 'function') queueTask(() => callback(state));
         return resolved(state);
-      });
+      };
+      return !native.worker && native.prerendering() ? native.whenActivated(finish) : finish();
     }
     close() {
       const d = notificationData.get(this);

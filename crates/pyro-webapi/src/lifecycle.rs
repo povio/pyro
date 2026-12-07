@@ -190,6 +190,9 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
     {
         return None;
     }
+    if !crate::input::allow_focus_steps(&owner) {
+        return None;
+    }
     let target = {
         let layout = owner.layout();
         let dom = page.dom.borrow();

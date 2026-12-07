@@ -144,6 +144,9 @@
         if (state === 'inactive') throw dom('The document is not fully active.', 'InvalidStateError');
         if (state === 'opaque') throw dom('Access to the Locks API is denied in this context.', 'SecurityError');
         return resolve(native.whenActivated(() => {
+          const s2 = native.state();
+          if (s2 === 'inactive') throw dom('The document is not fully active.', 'InvalidStateError');
+          if (s2 === 'opaque') throw dom('Access to the Locks API is denied in this context.', 'SecurityError');
           const [held, pending] = native.query();
           const info = ([name, mode, clientId]) => ({ name: decode(name), mode, clientId });
           return { held: held.map(info), pending: pending.map(info) };

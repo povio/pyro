@@ -269,6 +269,16 @@ fn remember_press(page: &Rc<PageDom>, target: NodeId) {
     LAST_PRESS.with(|c| *c.borrow_mut() = Some((Rc::as_ptr(page) as usize, chain)));
 }
 
+/// HTML "allow focus steps" for programmatic focus initiated by `caller`:
+/// permitted if `focus-without-user-activation` is enabled by permissions policy,
+/// `caller` has transient user activation, or `caller`'s navigable currently has focus
+/// (itself or a descendant).
+pub(crate) fn allow_focus_steps(caller: &PageDom) -> bool {
+    crate::permissions_policy::feature_allowed(caller, "focus-without-user-activation")
+        || caller.has_transient_activation()
+        || caller.hooks().is_none_or(|h| h.window_has_focus())
+}
+
 /// `element.focus(options)`: [`focus_element_with_options`] with the `focusVisible` member, which
 /// when given decides whether the focused element matches `:focus-visible`.
 pub(crate) fn focus_element_from_script(
@@ -277,6 +287,12 @@ pub(crate) fn focus_element_from_script(
     prevent_scroll: bool,
     focus_visible: Option<bool>,
 ) {
+    let entry_caller = pyro_js::entry_realm()
+        .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()));
+    let caller = entry_caller.as_deref().unwrap_or(page.as_ref());
+    if !allow_focus_steps(caller) {
+        return;
+    }
     let previous = FOCUS_VISIBLE_OPTION.with(|f| f.replace(focus_visible));
     focus_element_with_options(page, el, prevent_scroll);
     FOCUS_VISIBLE_OPTION.with(|f| f.set(previous));
@@ -882,6 +898,17 @@ pub fn script_focus(page: &Rc<PageDom>, el: NodeId) {
 /// [`blur_element`] as a script's `el.blur()` runs it (see [`script_focus`]).
 pub fn script_blur(page: &Rc<PageDom>, el: NodeId) {
     as_script(page, "blur", move |page| blur_element(page, el));
+}
+
+/// Script `window.focus()` gated by HTML "allow focus steps".
+pub fn focus_window_from_script(page: &Rc<PageDom>, fallback_caller: Option<&PageDom>) {
+    let entry_caller = pyro_js::entry_realm()
+        .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()));
+    let caller = entry_caller.as_deref().or(fallback_caller).unwrap_or(page.as_ref());
+    if !allow_focus_steps(caller) {
+        return;
+    }
+    focus_window(page);
 }
 
 pub fn focus_window(page: &Rc<PageDom>) {

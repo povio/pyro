@@ -870,6 +870,7 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.boolean(crate::target::page_of(s).is_ok_and(|p| p.is_prerendering())))
     })?;
     native.set_atom("prerendering", prerendering.value())?;
+
     // Rooted while the factory runs (the functions are only referenced by
     // `native`, itself an argument).
     let root = Persistent::new(s, native.value());
