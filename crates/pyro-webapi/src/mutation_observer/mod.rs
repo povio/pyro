@@ -519,6 +519,7 @@ pub(crate) fn bind(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
             }
             page.flush_mutation_events(Some(s));
             page.update_render_blocking();
+            crate::custom::run_created_upgrades(&page);
             crate::custom::run_reactions(&page);
             crate::custom::run_upgrades(&page);
             crate::css_modules::drain_shadow_adopted(&page);

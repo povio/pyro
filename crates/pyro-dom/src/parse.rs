@@ -591,6 +591,13 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                 d.link_raw(k, *new_parent, NIL);
             }
         });
+        if self.filter.is_some() {
+            for (parent, _) in self.forwards.borrow_mut().values_mut() {
+                if *parent == *node {
+                    *parent = *new_parent;
+                }
+            }
+        }
     }
     fn allow_declarative_shadow_roots(&self, _intended_parent: &u32) -> bool {
         self.dom.insertion_position().is_some() || self.dom.with(|d| d.allows_declarative_shadow_roots(self.doc))

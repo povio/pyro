@@ -1970,7 +1970,16 @@ impl AnimatedAttrData {
     }
     /// The text the SMIL animations in effect give the attribute (`None` without one).
     fn animated_text(&self) -> Option<String> {
-        let contributions = attribute_contributions(&self.el.page, self.el.id, self.a.attrs);
+        let active_name: std::borrow::Cow<'static, str> = if self.a.attrs.len() == 1 {
+            std::borrow::Cow::Borrowed(self.a.attrs[0])
+        } else {
+            let dom = self.el.page.dom.borrow();
+            match self.name(&dom) {
+                (Some(_), local) => std::borrow::Cow::Owned(format!("xlink:{local}")),
+                (None, local) => std::borrow::Cow::Borrowed(local),
+            }
+        };
+        let contributions = attribute_contributions(&self.el.page, self.el.id, &[&*active_name]);
         if contributions.is_empty() {
             return None;
         }

@@ -701,6 +701,47 @@ fn run_reaction(page: &Rc<PageDom>, el: NodeId, reaction: CustomReaction, overfl
     }
 }
 
+/// Runs `Created` upgrade reactions (queued by fragment parsing) and each upgraded element's
+/// own reactions before older `disconnectedCallback`s on replaced children.
+pub(crate) fn run_created_upgrades(page: &Rc<PageDom>) {
+    if page.is_disposed() {
+        return;
+    }
+    let batch = {
+        let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
+        dom.take_created_upgrade_reactions()
+    };
+    if batch.is_empty() {
+        return;
+    }
+    let main = page.main_world_realm().map(|r| r.id()).unwrap_or(RealmId(0));
+    let prepared: Vec<_> = batch.into_iter().map(|candidate| {
+        let selected = match &candidate {
+            pyro_dom::upgrade::UpgradeCandidate::Created { document, registry, name, .. } => {
+                registry_owner(page, *document, *registry, main)
+                    .and_then(|(owner, key)| prepare_upgrade(owner, key, name.clone()))
+            }
+            pyro_dom::upgrade::UpgradeCandidate::Connected(_) => None,
+        };
+        (candidate, selected)
+    }).collect();
+    for (candidate, selected) in prepared {
+        if let pyro_dom::upgrade::UpgradeCandidate::Created { node, document, registry, .. } = candidate {
+            if let Some(upgrade) = selected {
+                upgrade.run(page, node);
+                let node_reactions = {
+                    let Ok(mut dom) = page.dom.try_borrow_mut() else { continue };
+                    dom.take_custom_reactions_for(page.document(), node)
+                };
+                for r in node_reactions {
+                    run_reaction(page, node, r, false);
+                }
+            }
+            page.dom.borrow_mut().finish_created_upgrade(node, document, registry);
+        }
+    }
+}
+
 /// HTML "try to upgrade an element" for the elements that became connected
 /// while not custom (`pyro_dom::upgrade`): each is upgraded with the definition
 /// its node document's window has for its name, whichever realm inserted it.

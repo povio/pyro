@@ -493,4 +493,24 @@ impl Dom {
     pub fn take_custom_reactions(&mut self, document: NodeId) -> Vec<(NodeId, CustomReaction)> {
         self.reactions.queued.remove(&document).unwrap_or_default()
     }
+
+    /// Drains and returns only the reactions queued for `node` in `document`, keeping order.
+    pub fn take_custom_reactions_for(&mut self, document: NodeId, node: NodeId) -> Vec<CustomReaction> {
+        let Some(list) = self.reactions.queued.get_mut(&document) else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut rest = Vec::with_capacity(list.len());
+        for (el, reaction) in list.drain(..) {
+            if el == node {
+                out.push(reaction);
+            } else {
+                rest.push((el, reaction));
+            }
+        }
+        if rest.is_empty() {
+            self.reactions.queued.remove(&document);
+        } else {
+            *list = rest;
+        }
+        out
+    }
 }
