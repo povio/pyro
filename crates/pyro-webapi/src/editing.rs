@@ -1531,21 +1531,39 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
     } else {
         (start, end, Some((start, end)))
     };
-    if span.is_none() || span.is_some_and(|(from, to)| from == to) {
-        if !backward && start == end {
+    if span.is_none()
+        || span.is_some_and(|(from, to)| from == to)
+        || (backward && start == end && {
+            let dom = page.dom.borrow();
+            matches!(local(&dom, host).as_str(), "ol" | "ul")
+        })
+    {
+        if start == end && (!backward || {
+            let dom = page.dom.borrow();
+            matches!(local(&dom, host).as_str(), "ol" | "ul")
+        }) {
             let sole_empty_li = {
                 let dom = page.dom.borrow();
                 let li = start.0;
+                let li_tag = local(&dom, li);
+                let host_is_list = matches!(local(&dom, host).as_str(), "ol" | "ul");
                 !is_text(&dom, li)
                     && start.1 == 0
-                    && local(&dom, li) == "li"
-                    && placeholder_block(&dom, li)
+                    && (li_tag == "li" || (host_is_list && matches!(li_tag.as_str(), "dt" | "dd")))
+                    && (placeholder_block(&dom, li) || (host_is_list && dom.child_count(li).ok() == Some(0)))
                     && dom.parent_element(li).ok().flatten().is_some_and(|list| {
-                        matches!(local(&dom, list).as_str(), "ol" | "ul")
+                        let list_tag = local(&dom, list);
+                        let matching_list = if li_tag == "li" {
+                            matches!(list_tag.as_str(), "ol" | "ul")
+                        } else {
+                            list_tag == "dl"
+                        };
+                        matching_list
                             && dom.child_count(list).ok() == Some(1)
                             && dom.parent(list).ok().flatten().is_some_and(|p| {
                                 !matches!(local(&dom, p).as_str(), "td" | "th")
                                     && (p == host || editing_host(&dom, p) == Some(host))
+                                    && (!backward || p == host || (local(&dom, p) == "li" && dom.child_count(p).ok() == Some(1)))
                             })
                     })
             };
@@ -2015,8 +2033,26 @@ fn placeholder_block(dom: &Dom, n: NodeId) -> bool {
 
 fn placeholder_block_in(page: &PageDom, dom: &Dom, n: NodeId) -> bool {
     let Some(host) = editing_host(dom, n) else { return false };
-    is_layout_block(page, dom, n) && dom.child_count(n).ok() == Some(1)
-        && dom.first_child(n).ok().flatten().is_some_and(|br| local(dom, br) == "br" && editing_host(dom, br) == Some(host))
+    if !is_layout_block(page, dom, n) {
+        return false;
+    }
+    let Ok(nodes) = dom.descendants(n) else { return false };
+    let mut br_count = 0usize;
+    for d in nodes.skip(1) {
+        if is_text(dom, d) {
+            if len(dom, d) > 0 { return false; }
+        } else if local(dom, d) == "br" && editing_host(dom, d) == Some(host) {
+            br_count += 1;
+            if br_count > 1 { return false; }
+        } else if !is_container(dom, d)
+            || is_layout_block(page, dom, d)
+            || html_select(dom, d)
+            || editable_attr(dom, d) == Some(false)
+        {
+            return false;
+        }
+    }
+    br_count == 1
 }
 
 /// Backspace at the very start of a `<blockquote>` outdents its first line or
@@ -2681,12 +2717,10 @@ fn cannot_contain_paragraph(dom: &Dom, host: NodeId) -> bool {
         || matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "dt")
 }
 
-/// A semantic block host can split a descendant rendered as a paragraph,
-/// including a block-styled span. A phrasing host such as span can instead
-/// break the line inside that span without cloning it.
+/// Split any block-display container inside an editing host (including a
+/// block-styled `<span>` inside a phrasing host).
 fn paragraph_for_split(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId, constrained: bool) -> NodeId {
     let layout = page.layout();
-    let block_host = is_block(dom, host) || local(dom, host) == "body";
     let mut el = if is_text(dom, node) { dom.parent_element(node).ok().flatten() } else { Some(node) };
     while let Some(n) = el {
         if n == host { break; }
@@ -2694,7 +2728,7 @@ fn paragraph_for_split(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId, co
         if !constrained && semantic_block {
             return n;
         }
-        if (block_host || semantic_block) && is_container(dom, n)
+        if is_container(dom, n)
             && !matches!(local(dom, n).as_str(), "button" | "select" | "textarea" | "object")
         {
             let display = layout.computed_style_value(dom, n, "display");
