@@ -34,6 +34,12 @@ pub struct RequestData {
     pub(crate) is_history_navigation: bool,
     /// Set only on a service worker's FetchEvent request; "" otherwise.
     pub(crate) destination: String,
+    /// `Some(origin)` when created from an intercepted FetchEvent.request (`None` inside means
+    /// an intercepted navigation with no `Origin`); `None` for script-created Requests.
+    pub(crate) preserved_origin: Option<Option<String>>,
+    pub(crate) preserved_initiator_origin: Option<String>,
+    pub(crate) initial_site: pyro_net::referrer::FetchSite,
+    pub(crate) origin_tainted: bool,
     /// A `blob:` URL's object, taken when the Request was made (Fetch "parse a URL" takes the URL's
     /// blob URL entry): revoking the URL afterwards does not break a fetch of the Request.
     pub(crate) blob: Option<pyro_net::BlobBody>,
@@ -235,6 +241,10 @@ struct Fields {
     is_reload_navigation: bool,
     is_history_navigation: bool,
     destination: String,
+    preserved_origin: Option<Option<String>>,
+    preserved_initiator_origin: Option<String>,
+    initial_site: pyro_net::referrer::FetchSite,
+    origin_tainted: bool,
     blob: Option<pyro_net::BlobBody>,
 }
 impl Fields {
@@ -253,6 +263,10 @@ impl Fields {
             is_reload_navigation: d.is_reload_navigation,
             is_history_navigation: d.is_history_navigation,
             destination: d.destination.clone(),
+            preserved_origin: d.preserved_origin.clone(),
+            preserved_initiator_origin: d.preserved_initiator_origin.clone(),
+            initial_site: d.initial_site,
+            origin_tainted: d.origin_tainted,
             blob: d.blob.clone(),
         }
     }
@@ -316,6 +330,10 @@ fn construct<'s>(
                     is_reload_navigation: false,
                     is_history_navigation: false,
                     destination: String::new(),
+                    preserved_origin: None,
+                    preserved_initiator_origin: None,
+                    initial_site: pyro_net::referrer::FetchSite::None,
+                    origin_tainted: false,
                     blob: (url.scheme() == "blob")
                         .then(|| page.blob_url(url.as_str()))
                         .flatten()
@@ -355,6 +373,13 @@ fn construct<'s>(
         }
         fields.is_reload_navigation = false;
         fields.is_history_navigation = false;
+        fields.referrer = "client".into();
+        fields.referrer_policy = String::new();
+        fields.destination = String::new();
+        fields.preserved_origin = None;
+        fields.preserved_initiator_origin = None;
+        fields.initial_site = pyro_net::referrer::FetchSite::None;
+        fields.origin_tainted = false;
     }
     if let Some(referrer) = string_option(s, init, "referrer")? {
         fields.referrer = parse_referrer(&page, &referrer)
@@ -603,6 +628,10 @@ pub(crate) fn from_cache<'s>(
         is_reload_navigation,
         is_history_navigation,
         destination: String::new(),
+        preserved_origin: None,
+        preserved_initiator_origin: None,
+        initial_site: pyro_net::referrer::FetchSite::None,
+        origin_tainted: false,
         blob: None,
     };
     wrap(s, None, fields, headers, None, mime.unwrap_or_default(), None)
@@ -633,6 +662,10 @@ pub(crate) struct Intercepted {
     pub is_reload_navigation: bool,
     pub is_history_navigation: bool,
     pub destination: &'static str,
+    pub origin: Option<String>,
+    pub initiator_origin: Option<String>,
+    pub initial_site: pyro_net::referrer::FetchSite,
+    pub origin_tainted: bool,
     pub headers: Vec<(String, String)>,
     pub body: Option<Bytes>,
 }
@@ -654,6 +687,10 @@ pub(crate) fn intercepted<'s>(s: &Scope<'s>, r: Intercepted) -> JsResult<Value<'
         is_reload_navigation: r.is_reload_navigation,
         is_history_navigation: r.is_history_navigation,
         destination: r.destination.into(),
+        preserved_origin: Some(r.origin),
+        preserved_initiator_origin: r.initiator_origin,
+        initial_site: r.initial_site,
+        origin_tainted: r.origin_tainted,
         blob: None,
     };
     wrap(s, None, fields, headers, r.body, mime.unwrap_or_default(), None)
@@ -687,6 +724,10 @@ fn wrap<'s>(
         is_reload_navigation: fields.is_reload_navigation,
         is_history_navigation: fields.is_history_navigation,
         destination: fields.destination,
+        preserved_origin: fields.preserved_origin,
+        preserved_initiator_origin: fields.preserved_initiator_origin,
+        initial_site: fields.initial_site,
+        origin_tainted: fields.origin_tainted,
         blob: fields.blob,
         body,
         used: Rc::new(Cell::new(false)),

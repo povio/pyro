@@ -1117,6 +1117,10 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         } else {
             destination_name(request.destination)
         },
+        origin: request.origin.clone(),
+        initiator_origin: request.initiator_origin.clone(),
+        initial_site: request.initial_site,
+        origin_tainted: request.origin_tainted,
         headers,
         body: request.body.clone(),
     };

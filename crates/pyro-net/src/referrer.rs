@@ -188,9 +188,10 @@ impl ReferrerChain {
 
 /// `Sec-Fetch-Site`, ordered so a redirect chain keeps its most cross-site
 /// value.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FetchSite {
     /// A navigation the browser or user started (address bar, automation).
+    #[default]
     None,
     SameOrigin,
     SameSite,

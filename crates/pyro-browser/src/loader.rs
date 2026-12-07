@@ -75,6 +75,8 @@ pub enum ResourceKind {
     Stylesheet,
     Iframe,
     Image,
+    /// A `<link rel=icon>` favicon fetch (`Sec-Fetch-Dest: empty`, `no-cors`, CSP `img-src`).
+    Icon,
     /// A web font (a renderer's `@font-face` source).
     Font,
     /// An `<audio>` element's media resource.
@@ -141,6 +143,8 @@ pub enum Purpose {
         prerender: bool,
         user_activated: bool,
     },
+    /// A `<link rel=prefetch as=...>` hint whose `as` overrides the `Sec-Fetch-Dest` header.
+    PrefetchAs(pyro_net::Destination),
 }
 
 /// The response head of a speculation-rules prefetch, left by the loader for the prefetch cache.
@@ -240,10 +244,13 @@ impl FetchRequest {
         // (scripts, stylesheets, images, media, objects, prefetch without `crossorigin`).
         if matches!(
             self.kind,
-            ResourceKind::Stylesheet
+            ResourceKind::Document
+                | ResourceKind::Iframe
+                | ResourceKind::Stylesheet
                 | ResourceKind::Script
                 | ResourceKind::Prefetch
                 | ResourceKind::Image
+                | ResourceKind::Icon
                 | ResourceKind::Audio
                 | ResourceKind::Video
                 | ResourceKind::SvgImage
@@ -603,8 +610,12 @@ impl ResourceLoader for NetLoader {
             // Opaque Response Blocking judges what its decoder would be given.
             ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
+            ResourceKind::Icon => pyro_net::Destination::Other,
             // Destination "": `Other` sends `Sec-Fetch-Dest: empty` in no-cors mode.
-            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
+            ResourceKind::Prefetch => match &request.purpose {
+                Some(Purpose::PrefetchAs(dest)) => *dest,
+                _ => pyro_net::Destination::Prefetch,
+            },
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
             ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
@@ -705,10 +716,11 @@ impl ResourceLoader for NetLoader {
             req.mode = pyro_net::RequestMode::Cors;
         } else if request.kind == ResourceKind::Track {
             req.mode = pyro_net::RequestMode::SameOrigin;
-        } else if request.kind == ResourceKind::Fetch {
-            // `<link rel=preload as=fetch>` without `crossorigin`: HTML "create a potential-CORS
-            // request" makes it no-cors (destination "" alone would make it CORS, as for
-            // `fetch()`), so a service worker may answer it with an opaque response, as in Chrome.
+        } else if matches!(request.kind, ResourceKind::Fetch | ResourceKind::Prefetch) {
+            // `<link rel=preload as=fetch>` or `<link rel=prefetch>` without `crossorigin`: HTML
+            // "create a potential-CORS request" makes it no-cors (even when `PrefetchAs` sets a
+            // destination such as `fetch` or `document`), so a service worker may answer with an
+            // opaque response, as in Chrome.
             req.mode = pyro_net::RequestMode::NoCors;
         }
         req.credentials = request.effective_credentials();
@@ -918,17 +930,6 @@ impl ResourceLoader for NetLoader {
                     stop.speculation_tags = tags.clone();
                 }
                 req.prefetch_redirect_stop = Some(std::sync::Arc::new(stop));
-            }
-        } else if request.kind == ResourceKind::Document {
-            if let Some(route) = service_worker.take() {
-                let initiator = browser
-                    .page(request.page)
-                    .filter(|p| !p.nav.is_initial_blank())
-                    .and_then(|p| p.main_frame.page_dom.clone());
-                service_worker = Some(match initiator {
-                    Some(initiator) => route.with_initiator_client(&initiator),
-                    None => route,
-                });
             }
         }
         // A preloaded static file: answered here, on the browser thread, with
@@ -1580,7 +1581,7 @@ impl ResourceLoader for NetLoader {
                 }));
             }
         }
-        let hop_eligible = document && request.purpose.is_none() && part.is_none();
+        let hop_eligible = document && !matches!(request.purpose, Some(Purpose::Prefetch { .. })) && part.is_none();
         let stop = if hop_eligible && service_worker.is_none() { navigation_redirect_stop(browser, request.page) } else { None };
         let mut hops: Option<std::sync::Arc<NavigationHops>> = None;
         let sink = if hop_eligible && (service_worker.is_some() || stop.is_some()) {
@@ -1691,13 +1692,15 @@ fn navigation_redirect_stop(browser: &Browser, page: PageId) -> Option<std::sync
 fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
     let mut redirect: Option<pyro_net::ResponseHead> = None;
     Box::new(move |event| match event {
-        pyro_net::ResponseEvent::Response(head) => {
-            let is_followable_redirect = head.kind == pyro_net::ResponseKind::OpaqueRedirect
-                || (matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
-                    && head.headers.contains_key(pyro_net::http::header::LOCATION));
+        pyro_net::ResponseEvent::Response(mut head) => {
+            let is_followable_redirect = matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && head.headers.contains_key(pyro_net::http::header::LOCATION);
             if is_followable_redirect {
                 redirect = Some(head);
             } else {
+                if head.kind == pyro_net::ResponseKind::OpaqueRedirect {
+                    head.kind = pyro_net::ResponseKind::Basic;
+                }
                 forward_hop_event(&hops, pyro_net::ResponseEvent::Response(head));
             }
         }
@@ -1715,8 +1718,12 @@ fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
                 // request the next hop continues from has the method and body that hop left,
                 // not the loader's original (a POST a 302 turned into GET stays a GET).
                 let mut inner = hops.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                carry_redirect(&mut inner.req, *status, from.origin() != to.origin());
+                inner.req.record_hop_site();
+                carry_redirect(&mut inner.req, *status, from.origin() != to.origin(), from);
                 inner.chain.redirect(from, headers);
+                inner.req.referrer = inner.chain.referrer.clone();
+                inner.req.referrer_policy = inner.chain.policy;
+                inner.req.url = to.clone();
             }
             forward_hop_event(&hops, other);
         }
@@ -1764,7 +1771,7 @@ fn redirect_location(bytes: &[u8]) -> String {
 /// (301/302) or any other non-GET/HEAD method (303) into a body-less GET, and a cross-origin hop
 /// drops `Authorization` and `Cookie`. Applied to `req`, the request the hop that got the redirect
 /// sent, so the next hop continues from that hop's method and body.
-fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCode, cross_origin: bool) {
+fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCode, cross_origin: bool, from: &url::Url) {
     use pyro_net::http::{header, Method, StatusCode};
     if (status == StatusCode::SEE_OTHER && req.method != Method::HEAD && req.method != Method::GET)
         || (matches!(status.as_u16(), 301 | 302) && req.method == Method::POST)
@@ -1776,6 +1783,14 @@ fn carry_redirect(req: &mut pyro_net::Request, status: pyro_net::http::StatusCod
         }
     }
     if cross_origin {
+        let same_origin_hop = req
+            .origin
+            .as_deref()
+            .and_then(|o| url::Url::parse(o).ok())
+            .is_some_and(|o| pyro_net::cors::same_origin(&o, from));
+        if !same_origin_hop && (req.mode == pyro_net::RequestMode::Cors || !matches!(req.method, Method::GET | Method::HEAD)) {
+            req.origin_tainted = true;
+        }
         req.headers.remove(header::AUTHORIZATION);
         req.headers.remove(header::COOKIE);
     }
@@ -1824,7 +1839,8 @@ fn advance_hop(inner: &mut HopInner, head: pyro_net::ResponseHead) -> Hop {
     // The loader's bookkeeping of the redirect (opener policies, referrer chain).
     (inner.sink)(pyro_net::ResponseEvent::Redirect { from: from.clone(), to: target.clone(), status, headers: head.headers.clone() });
     let req = &mut inner.req;
-    carry_redirect(req, status, cross_origin);
+    req.record_hop_site();
+    carry_redirect(req, status, cross_origin, &from);
     inner.chain.redirect(&from, &head.headers);
     req.referrer = inner.chain.referrer.clone();
     req.referrer_policy = inner.chain.policy;
@@ -1860,7 +1876,7 @@ fn run_hop(browser: &mut Browser, hops: std::sync::Arc<NavigationHops>, head: py
                         inner.last_client.as_ref().filter(|(last, _)| *last == origin).map(|(_, id)| id.clone())
                     };
                     if let (Some(id), Some(page)) = (kept, browser.page(page)) {
-                        route.keep_resulting_client(&page.frames.settings.borrow().services, &id, req.frame_id.as_deref());
+                        route.keep_resulting_client(&page.frames.settings.borrow().services, &id, req.frame_id.as_deref(), &origin);
                     }
                     hops.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_client =
                         Some((origin, route.resulting_client().to_owned()));
@@ -2247,7 +2263,7 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
         ResourceKind::ModuleScript => request.module.map_or(RequestDest::Script, pyro_webapi::csp::module_dest),
         ResourceKind::Stylesheet => RequestDest::Style,
         ResourceKind::Iframe => RequestDest::Frame,
-        ResourceKind::Image => RequestDest::Image,
+        ResourceKind::Image | ResourceKind::Icon => RequestDest::Image,
         ResourceKind::Font => RequestDest::Font,
         ResourceKind::Audio | ResourceKind::Video | ResourceKind::Track => RequestDest::Media,
         ResourceKind::Object | ResourceKind::SvgImage => RequestDest::Object,
@@ -6686,6 +6702,7 @@ impl Browser {
             || !state.main_frame.dom_content_loaded
             || state.stylesheets.pending() != 0
             || state.stylesheets.styles_pending()
+            || state.preloads.pending_headers != 0
             || state.images.blocking_load() != 0
             || state.main_frame.page_dom.as_ref().is_some_and(|d| d.media_delays_load())
             || state.main_frame.page_dom.as_ref().is_some_and(|d| d.fonts_delay_load())

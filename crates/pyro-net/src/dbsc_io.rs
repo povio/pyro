@@ -62,17 +62,17 @@ impl Io {
 
     /// §8.5: refreshes the sessions this request is waiting for, one request each, before its
     /// cookies are chosen. Returns whether any refresh ran (the caller picks the cookies again).
-    pub(super) async fn dbsc_refresh_hop(&self, req: &Request, origin_url: Option<&Url>) -> bool {
+    pub(super) async fn dbsc_refresh_hop(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> bool {
         // A server that does not answer holds the request for `DEFER_TIMEOUT` once; its session is then
         // left alone for a while (`State::refreshed`), so it cannot stall every later request.
-        match tokio::time::timeout(DEFER_TIMEOUT, self.dbsc_refresh_sessions(req, origin_url)).await {
+        match tokio::time::timeout(DEFER_TIMEOUT, self.dbsc_refresh_sessions(req, origin_url, site)).await {
             Ok(refreshed) => refreshed,
             Err(_) => true,
         }
     }
 
-    async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>) -> bool {
-        let (ctx, ancestor) = cookie_site_context(req, origin_url);
+    async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> bool {
+        let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
         let partition = request_cookie_partition(req, &req.url).map(Cow::into_owned);
         // Who started the request: its own origin, or for a navigation the document that started it; the
         // browser only for a top-level navigation nobody started, never for a frame's load.
@@ -147,7 +147,7 @@ impl Io {
             return;
         }
         let origin_url = Url::parse(&req.origin).ok().filter(|o| o.host_str().is_some());
-        self.dbsc_refresh_hop(&r, origin_url.as_ref()).await;
+        self.dbsc_refresh_hop(&r, origin_url.as_ref(), hop_site(&r, origin_url.as_ref())).await;
     }
 
     /// What a response does for sessions: `Clear-Site-Data` ends them (§10.2), a
@@ -466,7 +466,7 @@ impl Io {
         r.keepalive = false;
         let same_origin = r.origin.is_none() || origin_url.is_some_and(|o| cors::same_origin(o, url));
         let mut headers =
-            self.shared.build_headers(&self.cookies, &r, None, origin_url, false, hop_site(&r, origin_url), same_origin);
+            self.shared.build_headers(&self.cookies, &r, None, origin_url, false, hop_site(&r, origin_url), same_origin, false);
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if let Some(id) = session_id {
             headers.insert(dbsc::SEC_SECURE_SESSION_ID, HeaderValue::from_str(id).ok()?);
