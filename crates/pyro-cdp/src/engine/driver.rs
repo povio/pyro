@@ -2689,7 +2689,52 @@ fn extract_regex_literals(pattern: &str, flags: &str) -> Option<RegexPrefilter> 
                     i += 2;
                 } else {
                     flush(&mut cur, &mut runs);
-                    i += if i + 1 < b.len() { 2 } else { 1 };
+                    i = match b.get(i + 1).copied() {
+                        Some(b'x') => (i + 4).min(b.len()),
+                        Some(b'u') => {
+                            if b.get(i + 2) == Some(&b'{') {
+                                let mut j = i + 3;
+                                while j < b.len() && b[j] != b'}' {
+                                    j += 1;
+                                }
+                                (j + 1).min(b.len())
+                            } else {
+                                (i + 6).min(b.len())
+                            }
+                        }
+                        Some(b'c') => (i + 3).min(b.len()),
+                        Some(b'p' | b'P') => {
+                            if b.get(i + 2) == Some(&b'{') {
+                                let mut j = i + 3;
+                                while j < b.len() && b[j] != b'}' {
+                                    j += 1;
+                                }
+                                (j + 1).min(b.len())
+                            } else {
+                                (i + 2).min(b.len())
+                            }
+                        }
+                        Some(b'k') => {
+                            if b.get(i + 2) == Some(&b'<') {
+                                let mut j = i + 3;
+                                while j < b.len() && b[j] != b'>' {
+                                    j += 1;
+                                }
+                                (j + 1).min(b.len())
+                            } else {
+                                (i + 2).min(b.len())
+                            }
+                        }
+                        Some(b'0'..=b'9') => {
+                            let mut j = i + 2;
+                            while j < b.len() && b[j].is_ascii_digit() {
+                                j += 1;
+                            }
+                            j
+                        }
+                        Some(_) => i + 2,
+                        None => i + 1,
+                    };
                 }
             }
             b'[' => {
@@ -9540,5 +9585,12 @@ mod tests {
                 min_len: 7,
             })
         );
+        let pf = extract_regex_literals(r"^Position Closed \u00B7 .* \u00B7 Manual \u00B7 Closed by:", "")
+            .expect("prefilter");
+        assert!(!pf.literals.iter().any(|l| l.contains("00B7")), "{pf:?}");
+        assert!(pf.passes_raw("Position Closed · 2026-01-01 · Manual · Closed by: Admin"));
+        assert!(pf.passes("Position Closed · 2026-01-01 · Manual · Closed by: Admin"));
+        let pf_brace = extract_regex_literals(r"foo\u{B7}bar\x20baz\p{L}qux", "").expect("prefilter");
+        assert_eq!(pf_brace.literals, vec!["foo", "bar", "baz", "qux"]);
     }
 }
