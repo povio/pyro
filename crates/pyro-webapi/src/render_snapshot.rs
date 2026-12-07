@@ -256,7 +256,7 @@ impl PageDom {
         let dom = self.dom.borrow();
         let doc = self.document();
         if dom.hovered(doc).is_some()
-            || dom.focused(doc).is_some()
+            || dom.focused(doc).ok().flatten().is_some()
             || dom.activated(doc).is_some()
             || dom.is_xml_document(doc)
             || !dom.frame_table(doc).entries.is_empty()
