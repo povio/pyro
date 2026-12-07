@@ -17,9 +17,16 @@
   const illegal = () => new TypeErrorC("Failed to construct 'MediaDevices': Illegal constructor");
   const devices = new WeakSet();
   const handlers = new WeakMap();
+  const isActive = () => {
+    try {
+      return native.active();
+    } catch (_) {
+      return false;
+    }
+  };
   const check = (self, what) => {
     if (!devices.has(self)) throw new TypeErrorC(`Failed to execute '${what}' on 'MediaDevices': Illegal invocation`);
-    if (!native.active()) throw new DOMExceptionC('The document is not fully active.', 'InvalidStateError');
+    if (!isActive()) throw new DOMExceptionC('The document is not fully active.', 'InvalidStateError');
   };
   class MediaDevices extends EventTargetC {
     constructor(t) {
@@ -30,7 +37,7 @@
     enumerateDevices() {
       try {
         if (!devices.has(this)) throw new TypeErrorC("Failed to execute 'enumerateDevices' on 'MediaDevices': Illegal invocation");
-        if (!native.active()) return new PromiseC(() => {});
+        if (!isActive()) return new PromiseC(() => {});
         return resolve(native.whenActivated(() => native.stream('enumerate')));
       } catch (e) {
         return reject(e);
