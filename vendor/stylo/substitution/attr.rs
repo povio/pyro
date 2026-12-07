@@ -261,12 +261,30 @@ impl AttrFunction {
                         // https://bugzilla.mozilla.org/show_bug.cgi?id=2028861
                         if context.computed_context.in_container_query {
                             attr
+                        } else if let Some(v) = context.substitution_functions.get_attr(&arg.name.name) {
+                            v.to_variable_value().css
+                        } else if context.function_frame.is_some() {
+                            // Inside @function, attr() isn't collected in the outer element map;
+                            // substitute local var()/arg references in the attribute value with
+                            // attribute-cycle detection.
+                            if context.seen_attrs.contains(&arg.name.name) {
+                                return None;
+                            }
+                            let value = {
+                                let parser_context = context.parser_context(&source.url_data);
+                                let mut parser = Parser::new(&attr);
+                                VariableValue::parse(&parser_context, &mut parser).ok()?
+                            };
+                            if value.has_references() {
+                                context.seen_attrs.push(arg.name.name.clone());
+                                let substituted = context.substitute_nested_value(&value);
+                                context.seen_attrs.pop();
+                                substituted.ok()?.0
+                            } else {
+                                attr
+                            }
                         } else {
-                            context
-                                .substitution_functions
-                                .get_attr(&arg.name.name)
-                                .map(|v| v.to_variable_value())?
-                                .css
+                            return None;
                         }
                     } else {
                         attr

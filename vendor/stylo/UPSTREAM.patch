@@ -2122,7 +2122,7 @@ diff -ruN a/invalidation/element/element_wrapper.rs b/invalidation/element/eleme
              Some(snapshot) if snapshot.has_attrs() => snapshot.has_class(name, case_sensitivity),
 diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/invalidation_map.rs
 --- a/invalidation/element/invalidation_map.rs	2026-11-11 19:55:57
-+++ b/invalidation/element/invalidation_map.rs	2026-12-06 18:55:08
++++ b/invalidation/element/invalidation_map.rs	2026-12-07 08:12:55
 @@ -399,6 +399,11 @@
      pub used: bool,
      /// Flag indicating if invalidating a relative selector requires ancestor traversal.
@@ -2151,7 +2151,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      }
  
      /// Shrink the capacity of hash maps if needed.
-@@ -595,6 +602,11 @@
+@@ -595,6 +602,17 @@
      fn this_scope_dependencies(&mut self) -> &mut Option<Vec<Dependency>>;
      fn update_states(&mut self, element_state: ElementState, document_state: DocumentState);
  
@@ -2160,23 +2160,43 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
 +    /// (`AdditionalRelativeSelectorInvalidationMap::state_dependencies`).
 +    fn note_state_dependency(&mut self, element_state: ElementState);
 +
++    /// pyro: whether the selector being collected is inside a relative selector (`:has()`), where
++    /// `type_map()` is available to record element tag dependencies.
++    fn is_relative_selector(&self) -> bool {
++        false
++    }
++
      // In normal invalidations, type-based dependencies don't need to be explicitly tracked;
      // elements don't change their types, and mutations cause invalidations to go descendant
      // (Where they are about to be styled anyway), and/or later-sibling direction (Where they
-@@ -703,6 +715,12 @@
+@@ -703,6 +721,26 @@
              return add_attr_dependency(&local_name!("size"), collector);
          },
          NonTSPseudoClass::Lang(..) => local_name!("lang"),
 +        NonTSPseudoClass::Heading(..) => {
 +            add_attr_dependency(&LocalName::from("headingoffset"), collector)?;
-+            return add_attr_dependency(&LocalName::from("headingreset"), collector);
++            add_attr_dependency(&LocalName::from("headingreset"), collector)?;
++            if collector.is_relative_selector() {
++                for tag in [
++                    local_name!("h1"),
++                    local_name!("h2"),
++                    local_name!("h3"),
++                    local_name!("h4"),
++                    local_name!("h5"),
++                    local_name!("h6"),
++                ] {
++                    let dependency = collector.dependency();
++                    add_local_name(&tag, dependency, collector.type_map())?;
++                }
++            }
++            return Ok(());
 +        },
 +        #[cfg(feature = "servo")]
 +        NonTSPseudoClass::LinkTo(..) => local_name!("href"),
          NonTSPseudoClass::CustomState(ref name) => {
              return add_custom_state_dependency(&name.0, collector);
          },
-@@ -720,6 +738,7 @@
+@@ -720,6 +758,7 @@
      if element_state.is_empty() {
          return Ok(());
      }
@@ -2184,7 +2204,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      let dependency = collector.dependency();
      collector.state_map().insert(
          StateDependency {
-@@ -913,6 +932,13 @@
+@@ -913,6 +952,13 @@
          }
      }
  
@@ -2198,18 +2218,40 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
          if self.relative_inner_collector.is_none() {
              &mut self.map.other_attribute_affecting_selectors
-@@ -1438,6 +1464,11 @@
-             .state_affecting_selectors
+@@ -946,6 +992,10 @@
+         }
      }
  
++    fn is_relative_selector(&self) -> bool {
++        self.relative_inner_collector.is_some()
++    }
++
+     fn type_map(&mut self) -> &mut LocalNameDependencyMap {
+         debug_assert!(
+             self.relative_inner_collector.is_some(),
+@@ -1436,6 +1486,11 @@
+         &mut self
+             .relative_selector_invalidation_map
+             .state_affecting_selectors
++    }
++
 +    fn note_state_dependency(&mut self, element_state: ElementState) {
 +        self.additional_relative_selector_invalidation_map
 +            .state_dependencies |= element_state;
+     }
+ 
+     fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
+@@ -1463,6 +1518,10 @@
+         *self.document_state |= document_state;
+     }
+ 
++    fn is_relative_selector(&self) -> bool {
++        true
 +    }
 +
-     fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
+     fn type_map(&mut self) -> &mut LocalNameDependencyMap {
          &mut self
-             .relative_selector_invalidation_map
+             .additional_relative_selector_invalidation_map
 diff -ruN a/invalidation/element/relative_selector.rs b/invalidation/element/relative_selector.rs
 --- a/invalidation/element/relative_selector.rs	2026-11-11 19:55:57
 +++ b/invalidation/element/relative_selector.rs	2026-11-18 10:25:16
@@ -2543,7 +2585,7 @@ diff -ruN a/parser.rs b/parser.rs
          &mut self,
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-12-07 04:05:37
++++ b/properties/cascade.rs	2026-12-07 08:39:55
 @@ -329,6 +329,8 @@
          tree_counting_caches,
      );
@@ -2571,12 +2613,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  LonghandIdSet::late_group()
              }
          },
-@@ -474,6 +487,15 @@
-         Appearance::Base => *box_style.get__moz_default_appearance() != Appearance::None,
-         _ => false,
+@@ -476,6 +489,15 @@
      }
-+}
-+
+ }
+ 
 +/// pyro: whether the element is a select (a widget `appearance: base-select` applies to).
 +fn is_select_widget(context: &computed::Context) -> bool {
 +    use computed::Appearance;
@@ -2584,9 +2624,11 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +        context.builder.get_box().get__moz_default_appearance(),
 +        Appearance::Listbox | Appearance::Menulist
 +    )
- }
- 
++}
++
  fn tweak_when_ignoring_colors(
+     context: &computed::Context,
+     longhand_id: LonghandId,
 @@ -542,10 +564,10 @@
                  .push(PropertyDeclaration::BackgroundColor(color.into()))
          },
@@ -2612,7 +2654,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              {
                  let color = context.builder.device.default_color();
                  declarations_to_apply_unless_overridden.push(PropertyDeclaration::Color(
-@@ -566,10 +593,13 @@
+@@ -566,15 +593,51 @@
              }
          },
          // We honor url background-images if backplating.
@@ -2628,10 +2670,11 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  && bkg
                      .0
                      .iter()
-@@ -578,6 +608,39 @@
-                 return;
-             }
-         },
+                     .all(|image| matches!(*image, Image::Url(..) | Image::None))
+             {
++                return;
++            }
++        },
 +        PropertyDeclaration::CaretColor(ref caret) => {
 +            if let crate::values::generics::color::GenericColorOrAuto::Color(ref color) = caret.0 {
 +                if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) {
@@ -2662,12 +2705,9 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                }),
 +            });
 +            if honored {
-+                return;
-+            }
-+        },
-         _ => {
-             // We honor system colors more generally for all colors.
-             //
+                 return;
+             }
+         },
 @@ -639,6 +702,7 @@
  pub(crate) struct Declarations<'a> {
      /// Whether we have any prioritary property. This is just a minor optimization.
@@ -2695,7 +2735,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      if may_reference_length {
          result |= value.references.non_custom_references(is_root_element);
      }
-@@ -802,6 +869,12 @@
+@@ -802,6 +869,15 @@
      references_from_non_custom_properties: NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
      /// Set of prioritary properties that have already been applied.
      ensured_prioritary: PrioritaryPropertyIdSet,
@@ -2705,28 +2745,33 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +    /// Lower-priority custom declarations deferred in case the winning declaration
 +    /// substitutes to a revert keyword.
 +    deferred_custom_fallbacks: PrecomputedHashMap<&'a Name, Vec<(&'a CustomDeclaration, CascadePriority)>>,
++    /// Winning custom declarations with variable/function references so any dependent custom
++    /// property can be re-evaluated if another custom property resolves to a revert keyword.
++    custom_with_refs: PrecomputedHashMap<&'a Name, (&'a CustomDeclaration, CascadePriority)>,
  }
  
  impl<'a> Cascade<'a> {
-@@ -821,6 +894,8 @@
+@@ -821,6 +897,9 @@
              may_have_custom_property_cycles: false,
              ensured_prioritary: PrioritaryPropertyIdSet::default(),
              references_from_non_custom_properties: Default::default(),
 +            custom_winning_priority: Default::default(),
 +            deferred_custom_fallbacks: Default::default(),
++            custom_with_refs: Default::default(),
          }
      }
  
-@@ -838,6 +913,8 @@
+@@ -838,6 +917,9 @@
              may_have_custom_property_cycles: false,
              ensured_prioritary: PrioritaryPropertyIdSet::default(),
              references_from_non_custom_properties: Default::default(),
 +            custom_winning_priority: Default::default(),
 +            deferred_custom_fallbacks: Default::default(),
++            custom_with_refs: Default::default(),
          }
      }
  
-@@ -947,6 +1024,16 @@
+@@ -947,6 +1029,16 @@
                      context
                          .included_cascade_flags
                          .insert(RuleCascadeFlags::APPEARANCE_BASE);
@@ -2743,7 +2788,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              WritingMode | Direction | TextOrientation => {
-@@ -976,7 +1063,6 @@
+@@ -976,7 +1068,6 @@
              },
              FontSize => {
                  if self.seen.longhands.contains(LonghandId::MathDepth) {
@@ -2751,7 +2796,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      Self::recompute_math_font_size_if_needed(context);
                  }
                  if self.seen.longhands.contains(LonghandId::XLang)
-@@ -1081,6 +1167,19 @@
+@@ -1081,6 +1172,19 @@
      ) {
          debug_assert!(!longhand_id.is_logical());
          if self.seen.longhands.contains(longhand_id) {
@@ -2771,7 +2816,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              return;
          }
  
-@@ -1140,7 +1239,10 @@
+@@ -1140,7 +1244,10 @@
          };
  
          self.seen.longhands.insert(longhand_id);
@@ -2783,7 +2828,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              self.author_or_user_specified.insert(longhand_id);
          }
  
-@@ -1153,6 +1255,31 @@
+@@ -1153,6 +1260,31 @@
              context.scope = cascade_level;
              unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
              context.scope = old_scope;
@@ -2815,12 +2860,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -1504,6 +1631,43 @@
-             return;
-         }
+@@ -1506,6 +1638,43 @@
          builder.mutate_font().set_font_size(new_size);
-+    }
-+
+     }
+ 
 +    /// pyro: `font-size: math` for servo (MathML Core § 3.1.2): the parent's size scaled by the
 +    /// change of `math-depth`, by the first available font's MATH script scale-downs or else
 +    /// 0.71 a level (no `script-min-size` clamping, as Blink).
@@ -2856,10 +2899,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            keyword_info: context.builder.get_font().slow_clone_font_size().keyword_info,
 +        };
 +        context.builder.mutate_font().set_font_size(size);
-     }
- 
++    }
++
      /// Special handling of font-size: math (used for MathML).
-@@ -1674,11 +1838,14 @@
+     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
+     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
+@@ -1674,11 +1843,14 @@
          shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
          attribute_tracker: &mut AttributeTracker,
      ) {
@@ -2877,7 +2922,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  &seen,
                  &references,
                  stylist,
-@@ -1688,6 +1855,21 @@
+@@ -1688,6 +1860,25 @@
                  shorthand_cache,
                  attribute_tracker,
              );
@@ -2886,6 +2931,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            }
 +            self.may_have_custom_property_cycles = false;
 +            for (name, revert_kind) in reverted {
++                self.custom_with_refs.remove(&name);
 +                let Some(winning_priority) = self.custom_winning_priority.remove(&name) else {
 +                    continue;
 +                };
@@ -2896,10 +2942,13 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                    }
 +                }
 +            }
++            for (_, (decl, priority)) in std::mem::take(&mut self.custom_with_refs) {
++                self.cascade_custom_property(context, decl, priority);
++            }
          }
          // Apply any prioritary property that wasn't applied while resolving custom properties.
          if decls.has_prioritary_properties {
-@@ -1749,7 +1931,15 @@
+@@ -1749,7 +1940,15 @@
          }
  
          let entry = match self.seen.custom.var.entry(name) {
@@ -2916,17 +2965,39 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              Entry::Vacant(v) => v,
          };
  
-@@ -1785,6 +1975,9 @@
+@@ -1785,6 +1984,10 @@
              CustomDeclarationValue::CSSWideKeyword(..) => false,
          };
          self.may_have_custom_property_cycles |= has_references;
 +        if has_references {
 +            self.custom_winning_priority.insert(name, priority);
++            self.custom_with_refs.insert(name, (declaration, priority));
 +        }
          entry.insert(has_references);
  
          match value {
-@@ -2087,7 +2280,7 @@
+@@ -1793,7 +1996,7 @@
+                     // If the variable value has no references to other properties, perform
+                     // substitution here instead of forcing a full traversal in `substitute_all`
+                     // afterwards.
+-                    substitute_references_if_needed_and_apply(
++                    if let Some(revert_kind) = substitute_references_if_needed_and_apply(
+                         name,
+                         SubstitutionFunctionKind::Var,
+                         unparsed_value,
+@@ -1801,7 +2004,10 @@
+                         context,
+                         // We just checked there are no attr dependencies.
+                         &mut AttributeTracker::new_dummy(),
+-                    );
++                    ) {
++                        self.seen.custom.var.remove(name);
++                        self.reverted.custom.insert(name.clone(), (priority, revert_kind));
++                    }
+                     return;
+                 }
+                 let value = ComputedRegisteredValue::universal(Arc::clone(unparsed_value));
+@@ -2087,7 +2293,7 @@
      decls: &Declarations,
      shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
      attr_tracker: &mut AttributeTracker,
@@ -2935,7 +3006,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // The cycle dependencies removal in this function is a variant
      // of Tarjan's algorithm. It is mostly based on the pseudo-code
      // listed in
-@@ -2135,6 +2328,7 @@
+@@ -2135,6 +2341,7 @@
          /// Number of variables visited. This is used as the order index
          /// when we visit a new unresolved variable.
          count: usize,
@@ -2943,7 +3014,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          /// The map from a substitution function name to its order index.
          index_map: OrderIndexMap,
          /// Mapping from a non-custom dependency to its order index.
-@@ -2160,6 +2354,8 @@
+@@ -2160,6 +2367,8 @@
          cache: &'a mut ShorthandsWithPropertyReferencesCache,
          /// Tracks and resolves attributes queried by `attr()`.
          attribute_tracker: &'a mut AttributeTracker<'e>,
@@ -2952,7 +3023,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      impl<'a, 'b: 'a, 'c, 'd, 'e> Context<'a, 'b, 'c, 'd, 'e> {
-@@ -2254,6 +2450,7 @@
+@@ -2254,6 +2463,7 @@
          lowlink: &mut usize,
          self_ref: &mut bool,
          non_custom_references: &mut ReferenceFlags,
@@ -2960,7 +3031,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      ) {
          macro_rules! check_declaration_value_cycle {
              ($arg:expr) => {{
-@@ -2270,6 +2467,7 @@
+@@ -2270,6 +2480,7 @@
                      &mut arg_lowlink,
                      &mut arg_self_ref,
                      non_custom_references,
@@ -2968,7 +3039,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  );
                  *lowlink = cmp::min(*lowlink, arg_lowlink);
                  *self_ref |= arg_self_ref;
-@@ -2278,20 +2476,101 @@
+@@ -2278,20 +2489,101 @@
          }
  
          // FIXME: Maybe avoid visiting the same var twice if not needed?
@@ -3075,7 +3146,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  env_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2313,21 +2592,20 @@
+@@ -2313,21 +2605,20 @@
                              })
                              .is_some();
                          if !present && let Some(ref fallback) = env_fn.fallback {
@@ -3102,7 +3173,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                      .value
                                      .map(|arg| Cow::Owned(arg.into_owned()))
                              },
-@@ -2336,7 +2614,7 @@
+@@ -2336,7 +2627,7 @@
                          };
                          let Some(arg) = arg else {
                              if let Some(ref fallback) = attr_fn.fallback {
@@ -3111,7 +3182,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                              }
                              continue;
                          };
-@@ -2359,14 +2637,16 @@
+@@ -2359,14 +2650,16 @@
                              attr_fn.fallback.as_ref(),
                          )
                      },
@@ -3129,7 +3200,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  var_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2377,10 +2657,21 @@
+@@ -2377,10 +2670,21 @@
                          };
                          let Some(name) = name else {
                              if let Some(ref fallback) = var_fn.fallback {
@@ -3152,7 +3223,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                      },
                  };
-@@ -2420,7 +2711,7 @@
+@@ -2420,7 +2724,7 @@
                  }
  
                  if !primary_valid && let Some(fallback) = fallback {
@@ -3161,7 +3232,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              }
          }
-@@ -2485,6 +2776,7 @@
+@@ -2485,6 +2789,7 @@
          // of the match so we can create the corresponding nodes once we've pushed this variable.
          let mut value_non_custom_refs = ReferenceFlags::empty();
          let mut registered = false;
@@ -3169,7 +3240,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          let value = match var {
              VarType::Custom(ref name) | VarType::Attr(ref name) => {
                  let map = &context.computed_context.builder.substitution_functions;
-@@ -2506,6 +2798,11 @@
+@@ -2506,6 +2811,11 @@
                  let is_root = context.computed_context.is_root_element();
                  value_non_custom_refs = find_non_custom_references(registration, value, is_root);
                  registered = !registration.is_universal();
@@ -3181,7 +3252,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let has_dependency = value
                      .references
                      .flags
-@@ -2588,11 +2885,15 @@
+@@ -2588,11 +2898,15 @@
                  &mut lowlink,
                  &mut self_ref,
                  &mut value_non_custom_refs,
@@ -3197,7 +3268,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              if registered && !value_non_custom_refs.is_empty() {
                  value_non_custom_refs.for_each_non_custom(is_root, |r| {
                      visit_link(
-@@ -2652,6 +2953,7 @@
+@@ -2652,6 +2966,7 @@
                          &mut lowlink,
                          &mut self_ref,
                          &mut Default::default(),
@@ -3205,7 +3276,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      );
                  }
              }
-@@ -2709,14 +3011,21 @@
+@@ -2709,14 +3024,21 @@
                      };
                      // We know we're not in a loop now, perform substitution.
                      // TODO(emilio): Merge with the cycle detection loop instead?
@@ -3229,7 +3300,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              VarType::NonCustom(non_custom) => {
-@@ -2729,6 +3038,7 @@
+@@ -2729,6 +3051,7 @@
  
      let mut context = Context {
          count: 0,
@@ -3237,7 +3308,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          index_map: OrderIndexMap::default(),
          non_custom_index_map: NonCustomReferenceMap::default(),
          stack: SmallVec::new(),
-@@ -2739,6 +3049,7 @@
+@@ -2739,6 +3062,7 @@
          decls,
          cache: &mut *shorthand_cache,
          attribute_tracker: attr_tracker,
@@ -3245,7 +3316,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      };
      let mut first = true;
      let mut reset = |context: &mut Context| {
-@@ -2747,6 +3058,44 @@
+@@ -2747,6 +3071,44 @@
          }
          first = false;
      };
@@ -3290,7 +3361,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // Note that `seen` doesn't contain names inherited from our parent, but
      // those can't have variable references (since we inherit the computed
      // variables) so we don't want to spend cycles traversing them anyway.
-@@ -2782,6 +3131,50 @@
+@@ -2782,6 +3144,50 @@
              &mut lowlink,
              &mut self_ref,
              &mut Default::default(),
@@ -15886,7 +15957,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          }
 diff -ruN a/substitution/attr.rs b/substitution/attr.rs
 --- a/substitution/attr.rs	2026-11-11 19:55:57
-+++ b/substitution/attr.rs	2026-12-03 10:29:47
++++ b/substitution/attr.rs	2026-12-07 09:42:29
 @@ -12,14 +12,15 @@
  use crate::custom_properties::{ComputedValue, Name, VariableValue};
  use crate::parser::{Parse, ParserContext};
@@ -15971,7 +16042,42 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
          let arg = self.replace_arg(source, context);
          let is_type_omitted = arg
              .value
-@@ -257,19 +273,30 @@
+@@ -245,31 +261,60 @@
+                         // https://bugzilla.mozilla.org/show_bug.cgi?id=2028861
+                         if context.computed_context.in_container_query {
+                             attr
++                        } else if let Some(v) = context.substitution_functions.get_attr(&arg.name.name) {
++                            v.to_variable_value().css
++                        } else if context.function_frame.is_some() {
++                            // Inside @function, attr() isn't collected in the outer element map;
++                            // substitute local var()/arg references in the attribute value with
++                            // attribute-cycle detection.
++                            if context.seen_attrs.contains(&arg.name.name) {
++                                return None;
++                            }
++                            let value = {
++                                let parser_context = context.parser_context(&source.url_data);
++                                let mut parser = Parser::new(&attr);
++                                VariableValue::parse(&parser_context, &mut parser).ok()?
++                            };
++                            if value.has_references() {
++                                context.seen_attrs.push(arg.name.name.clone());
++                                let substituted = context.substitute_nested_value(&value);
++                                context.seen_attrs.pop();
++                                substituted.ok()?.0
++                            } else {
++                                attr
++                            }
+                         } else {
+-                            context
+-                                .substitution_functions
+-                                .get_attr(&arg.name.name)
+-                                .map(|v| v.to_variable_value())?
+-                                .css
++                            return None;
+                         }
+                     } else {
+                         attr
                      };
                      let mut parser = Parser::new(&attr);
                      match &arg.ty {
@@ -16014,7 +16120,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
                              let value = ComputedValue::new(
                                  css,
                                  &source.url_data,
-@@ -305,7 +332,9 @@
+@@ -305,7 +350,9 @@
              .or_else(|_| {
                  context.substitute_declaration_value(self.fallback.as_ref().ok_or(())?, source)
              })?;
@@ -16218,8 +16324,8 @@ diff -ruN a/substitution/env.rs b/substitution/env.rs
                      .environment()
 diff -ruN a/substitution/function.rs b/substitution/function.rs
 --- a/substitution/function.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/substitution/function.rs	2026-12-07 04:16:43
-@@ -0,0 +1,370 @@
++++ b/substitution/function.rs	2026-12-07 08:12:40
+@@ -0,0 +1,377 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -16273,7 +16379,9 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +}
 +
 +fn owned(v: Substitution, source: &VariableValue) -> Value {
-+    (VariableValue::new(v.css.into_owned(), &source.url_data, v.first_token_type, v.last_token_type), v.attr_tainted)
++    let mut value = VariableValue::new(v.css.into_owned(), &source.url_data, v.first_token_type, v.last_token_type);
++    value.preserve_whitespace = v.preserve_whitespace;
++    (value, v.attr_tainted)
 +}
 +
 +impl Frame {
@@ -16558,7 +16666,12 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +        });
 +        for (index, param) in frame.rule.parameters.iter().enumerate() {
 +            let previous_units = std::mem::take(&mut cx.function_units);
-+            let supplied = self.arguments.get(index)
++            let arg = self.arguments.get(index);
++            if arg.is_none() && param.default.is_none() {
++                cx.function_units = previous_units;
++                return Err(());
++            }
++            let supplied = arg
 +                .and_then(|arg| cx.substitute_declaration_value(arg, source).ok())
 +                .and_then(|substitution| {
 +                    let (mut value, taint) = owned(substitution, source);
@@ -16692,7 +16805,7 @@ diff -ruN a/substitution/ident.rs b/substitution/ident.rs
 +}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-12-07 04:05:37
++++ b/substitution/mod.rs	2026-12-07 09:38:18
 @@ -6,7 +6,11 @@
  //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
  
@@ -17046,7 +17159,49 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let mut taint = Self::default();
          taint.push(0, end);
          taint
-@@ -750,6 +915,15 @@
+@@ -670,6 +835,8 @@
+     pub last_token_type: TokenSerializationType,
+     /// Whether any attr()-tainted values were involved in the substitution.
+     pub attr_tainted: bool,
++    /// Whether an empty substituted value represents authored whitespace (`--var:;`).
++    pub preserve_whitespace: bool,
+ }
+ 
+ impl<'a> Substitution<'a> {
+@@ -680,6 +847,7 @@
+             first_token_type: v.first_token_type,
+             last_token_type: v.last_token_type,
+             attr_tainted,
++            preserve_whitespace: v.preserve_whitespace,
+         }
+     }
+ 
+@@ -692,12 +860,14 @@
+         property_id: Option<PropertyIdRef>,
+     ) -> Result<ComputedRegisteredValue, ()> {
+         if registration.is_universal() {
+-            let mut value = ComputedRegisteredValue::universal(Arc::new(VariableValue::new(
++            let mut var_value = VariableValue::new(
+                 self.css.into_owned(),
+                 url_data,
+                 self.first_token_type,
+                 self.last_token_type,
+-            )));
++            );
++            var_value.preserve_whitespace = self.preserve_whitespace;
++            let mut value = ComputedRegisteredValue::universal(Arc::new(var_value));
+             value.attr_tainted |= self.attr_tainted;
+             return Ok(value);
+         }
+@@ -734,6 +904,7 @@
+             first_token_type,
+             last_token_type,
+             attr_tainted,
++            preserve_whitespace: false,
+         }
+     }
+ }
+@@ -750,8 +921,19 @@
      pub computed_context: &'b computed::Context<'c>,
      /// Tracks the attributes queried by `attr()`.
      pub attribute_tracker: &'b mut AttributeTracker<'t>,
@@ -17061,11 +17216,16 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +    pub(crate) function_dependencies: Option<std::rc::Rc<std::cell::RefCell<Vec<Name>>>>,
      /// The custom properties currently being resolved, for cycle detection.
      pub seen: SmallVec<[Name; 8]>,
++    /// Attribute names currently being substituted inside `@function`, for cycle detection.
++    pub(crate) seen_attrs: SmallVec<[crate::Atom; 4]>,
  }
-@@ -770,6 +944,11 @@
+ 
+ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
+@@ -770,6 +952,12 @@
              computed_context,
              attribute_tracker,
              seen: SmallVec::new(),
++            seen_attrs: SmallVec::new(),
 +            consulted_attr_taint: false,
 +            early_random_count: 0,
 +            function_frame: None,
@@ -17074,7 +17234,57 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  
-@@ -797,7 +976,7 @@
+@@ -780,7 +968,7 @@
+         variable_value: &'a VariableValue,
+         attr_taint: Option<&mut AttrTaint>,
+     ) -> Result<Substitution<'a>, ()> {
+-        self.substitute_chunk(
++        let mut sub = self.substitute_chunk(
+             variable_value,
+             /* start = */ 0,
+             /* end = */ variable_value.css.len(),
+@@ -788,16 +976,47 @@
+             variable_value.last_token_type,
+             &variable_value.references.refs,
+             attr_taint,
+-        )
++        )?;
++        if sub.css.is_empty() && variable_value.preserve_whitespace && !variable_value.has_references() {
++            sub.preserve_whitespace = true;
++        }
++        Ok(sub)
+     }
+ 
++    /// Substitutes a locally parsed attribute value inside `@function` while preserving cycle
++    /// tracking and function frame state.
++    pub(crate) fn substitute_nested_value(
++        &mut self,
++        variable_value: &VariableValue,
++    ) -> Result<(String, bool), ()> {
++        let mut nested = SubstitutionReplacementContext {
++            property_id: self.property_id,
++            substitution_functions: self.substitution_functions,
++            stylist: self.stylist,
++            computed_context: self.computed_context,
++            attribute_tracker: self.attribute_tracker,
++            consulted_attr_taint: false,
++            early_random_count: self.early_random_count,
++            function_frame: self.function_frame.clone(),
++            function_units: ReferenceFlags::empty(),
++            function_dependencies: self.function_dependencies.clone(),
++            seen: self.seen.clone(),
++            seen_attrs: self.seen_attrs.clone(),
++        };
++        let sub = nested.substitute_variable_value(variable_value, None)?;
++        self.consulted_attr_taint |= nested.consulted_attr_taint;
++        self.early_random_count = nested.early_random_count;
++        self.function_units |= nested.function_units;
++        Ok((sub.css.into_owned(), sub.attr_tainted))
++    }
++
+     /// Substitutes one of a function's nested values, which is part of `source`.
+     pub fn substitute_declaration_value(
+         &mut self,
          value: &'a ArbitraryDeclarationValue,
          source: &'a VariableValue,
      ) -> Result<Substitution<'a>, ()> {
@@ -17083,7 +17293,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              source,
              value.start.get(),
              value.end.get(),
-@@ -805,10 +984,54 @@
+@@ -805,10 +1024,54 @@
              value.last_token_type,
              &value.references.refs,
              /* attr_taint */ None,
@@ -17138,7 +17348,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          &mut self,
          source: &'a VariableValue,
          start: usize,
-@@ -817,6 +1040,7 @@
+@@ -817,6 +1080,7 @@
          last_token_type: TokenSerializationType,
          references: &'a [SubstitutionFunctionReference],
          mut attr_taint: Option<&mut AttrTaint>,
@@ -17146,7 +17356,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      ) -> Result<Substitution<'a>, ()> {
          if start == end {
              // Empty string. Easy.
-@@ -840,15 +1064,29 @@
+@@ -840,15 +1104,29 @@
          let mut attr_tainted = false;
          for reference in references {
              if reference.start != cur_pos {
@@ -17178,7 +17388,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  
              // Optimize the property: var(--...) case to avoid allocating at all.
              if reference.start == start && reference.end == end {
-@@ -873,7 +1111,7 @@
+@@ -873,7 +1151,7 @@
          // Push the rest of the value if needed.
          if cur_pos != end {
              substituted.push(
@@ -17187,7 +17397,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                  next_token_type,
                  last_token_type,
                  /* attr_taint */ None,
-@@ -932,3 +1170,61 @@
+@@ -932,3 +1210,61 @@
          attr_taint,
      })
  }
@@ -20968,7 +21178,7 @@ diff -ruN a/values/generics/box.rs b/values/generics/box.rs
      Animate,
 diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 --- a/values/generics/calc.rs	2026-11-11 19:55:57
-+++ b/values/generics/calc.rs	2026-12-07 00:56:08
++++ b/values/generics/calc.rs	2026-12-07 08:39:55
 @@ -27,6 +27,30 @@
  
  use thin_vec::ThinVec;
@@ -21077,17 +21287,16 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
  
      /// Returns the canonical value of this leaf in the type's canonical unit,
      /// if there is enough information to determine its numeric value.
-@@ -651,7 +710,23 @@
-     /// if this node is the root of the calculation tree.
+@@ -652,6 +711,22 @@
      fn should_serialize_with_root_calc_wrapper(&self) -> bool {
          true
-+    }
+     }
 +
 +    /// Whether out-of-range resolved weights inside `calc-mix()` should be clamped to `[0, 1]`
 +    /// during simplification (false at specified-value time, true at computed-value time).
 +    fn clamp_out_of_range_mix_weights() -> bool {
 +        false
-     }
++    }
 +
 +    /// If this leaf is a percentage, returns its percent hint.
 +    fn as_percentage_hint(&self) -> Option<Optional<NumericBaseType>> {
@@ -21239,7 +21448,27 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              Self::Leaf(..) | Self::Anchor(..) | Self::AnchorSize(..) => {},
          }
          f(self);
-@@ -1923,7 +2058,10 @@
+@@ -1878,6 +2013,19 @@
+                 ref mut center,
+                 ref mut max,
+             } => {
++                if value_or_stop!(min.is_nan_leaf()) {
++                    replace_self_with!(&mut **min);
++                    return SimplificationResult::Simplified;
++                }
++                if value_or_stop!(center.is_nan_leaf()) {
++                    replace_self_with!(&mut **center);
++                    return SimplificationResult::Simplified;
++                }
++                if value_or_stop!(max.is_nan_leaf()) {
++                    replace_self_with!(&mut **max);
++                    return SimplificationResult::Simplified;
++                }
++
+                 // NOTE: clamp() is max(min, min(center, max))
+                 let min_cmp_center = match min.compare(center) {
+                     Some(o) => o,
+@@ -1923,7 +2071,10 @@
                  ref mut value,
                  ref mut step,
              } => {
@@ -21251,7 +21480,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      value_or_stop!(value.coerce_to_value(f32::NAN));
                      replace_self_with!(&mut **value);
                      return SimplificationResult::Simplified;
-@@ -2333,7 +2471,7 @@
+@@ -2333,7 +2484,7 @@
                  if let (CalcNode::Leaf(la), CalcNode::Leaf(lb)) = (&**a, &**b)
                      && let (Some(a_val), Some(b_val)) = (la.as_number(), lb.as_number())
                  {
@@ -21260,7 +21489,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      replace_self_with!(&mut result);
                      return SimplificationResult::Simplified;
                  }
-@@ -2369,7 +2507,7 @@
+@@ -2369,7 +2520,7 @@
                      let folded = match b {
                          &mut Optional::Some(ref b) => {
                              if let CalcNode::Leaf(ref lb) = **b {
@@ -21269,7 +21498,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                              } else {
                                  None
                              }
-@@ -2540,6 +2678,14 @@
+@@ -2540,6 +2691,14 @@
                  }
                  SimplificationResult::Unchanged
              },
@@ -21284,7 +21513,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
      }
  
-@@ -2554,10 +2700,30 @@
+@@ -2554,10 +2713,30 @@
          res
      }
  
@@ -21316,7 +21545,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          let write_closing_paren = match self {
              Self::MinMax(_, op) => {
                  dest.write_str(match op {
-@@ -2652,6 +2818,10 @@
+@@ -2652,6 +2831,10 @@
                  dest.write_str("random(")?;
                  true
              },
@@ -21327,7 +21556,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              Self::Negate(_) => {
                  // We never generate a [`Negate`] node as the root of a calculation, only inside
                  // [`Sum`] nodes as a child. Because negate nodes are handled by the [`Sum`] node
-@@ -2703,11 +2873,11 @@
+@@ -2703,11 +2886,11 @@
                          dest.write_str(", ")?;
                      }
                      first = false;
@@ -21341,7 +21570,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              },
              Self::Sum(ref children) => {
                  let mut first = true;
-@@ -2721,24 +2891,24 @@
+@@ -2721,24 +2904,24 @@
                                      // We can unwrap here, because we already
                                      // checked if the value inside is negative.
                                      negated.map(std::ops::Neg::neg).unwrap();
@@ -21371,7 +21600,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      }
                  }
              },
-@@ -2749,16 +2919,16 @@
+@@ -2749,16 +2932,16 @@
                          match child {
                              Self::Invert(n) => {
                                  dest.write_str(" / ")?;
@@ -21391,7 +21620,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      }
                  }
              },
-@@ -2767,58 +2937,58 @@
+@@ -2767,58 +2950,58 @@
                  ref center,
                  ref max,
              } => {
@@ -21466,7 +21695,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              },
              Self::Progress {
                  clamping_mode,
-@@ -2830,30 +3000,49 @@
+@@ -2830,30 +3013,49 @@
                      clamping_mode.to_css(dest)?;
                      dest.write_char(' ')?;
                  }
@@ -21524,12 +21753,10 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
  
          if write_closing_paren {
-@@ -3108,5 +3297,191 @@
- impl<'a, L: CalcNodeLeaf> ToTyped for CalcNodeWithLevel<'a, L> {
-     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+@@ -3110,3 +3312,189 @@
          self.node.to_typed_impl(dest, self.level.clone())
-+    }
-+}
+     }
+ }
 +
 +fn pure_percentage_hint<L: CalcNodeLeaf>(node: &CalcNode<L>) -> Option<Optional<NumericBaseType>> {
 +    match node {
@@ -21614,7 +21841,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 +                raw.push(None);
 +            },
 +        }
-     }
++    }
 +    let scale = if provided_sum > 1.0 {
 +        1.0 / provided_sum
 +    } else {
@@ -21630,7 +21857,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 +            .map(|w| w.map_or(missing_weight, |p| p * scale))
 +            .collect(),
 +    )
- }
++}
 +
 +enum CalcMixSimplification<L> {
 +    Replace(CalcNode<L>),

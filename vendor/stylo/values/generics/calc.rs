@@ -2013,6 +2013,19 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                 ref mut center,
                 ref mut max,
             } => {
+                if value_or_stop!(min.is_nan_leaf()) {
+                    replace_self_with!(&mut **min);
+                    return SimplificationResult::Simplified;
+                }
+                if value_or_stop!(center.is_nan_leaf()) {
+                    replace_self_with!(&mut **center);
+                    return SimplificationResult::Simplified;
+                }
+                if value_or_stop!(max.is_nan_leaf()) {
+                    replace_self_with!(&mut **max);
+                    return SimplificationResult::Simplified;
+                }
+
                 // NOTE: clamp() is max(min, min(center, max))
                 let min_cmp_center = match min.compare(center) {
                     Some(o) => o,
