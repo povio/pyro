@@ -1326,6 +1326,11 @@ fn delete_content(
     backward: bool,
     (from, to): (Point, Point),
 ) -> Point {
+    if start == end && backward {
+        if let Some(caret) = outdent_blockquote_at_caret(page, dom, host, start) {
+            return caret;
+        }
+    }
     if start == end && from.0 != to.0 {
         if let Some(join) = paragraph_join::NestedJoin::at(page, dom, host, start, backward) {
             return join.apply(page, dom, host).unwrap_or(start);
@@ -1498,6 +1503,142 @@ fn placeholder_block(dom: &Dom, n: NodeId) -> bool {
         && dom.first_child(n).ok().flatten().is_some_and(|br| local(dom, br) == "br" && editing_host(dom, br) == Some(host))
 }
 
+/// Backspace at the very start of a `<blockquote>` outdents its first line or
+/// child block rather than merging the quoted block into preceding text.
+fn outdent_blockquote_at_caret(_page: &PageDom, dom: &mut Dom, host: NodeId, start: Point) -> Option<Point> {
+    let mut cur = if is_text(dom, start.0) { dom.parent_element(start.0).ok()? } else { Some(start.0) };
+    let mut bq = None;
+    while let Some(el) = cur {
+        if el == host || matches!(local(dom, el).as_str(), "li" | "dt" | "dd" | "td" | "th") {
+            break;
+        }
+        if local(dom, el) == "blockquote" && editing_host(dom, el) == Some(host) {
+            bq = Some(el);
+            break;
+        }
+        cur = dom.parent_element(el).ok().flatten();
+    }
+    let bq = bq?;
+    if deep_forward(dom, (bq, 0)) != deep_forward(dom, start) {
+        return None;
+    }
+    let parent = dom.parent(bq).ok()??;
+    let doc = dom.node_document(bq).ok()?;
+    let first_child = dom.first_child(bq).ok()??;
+    let has_attrs = dom.attributes(bq).ok().is_some_and(|a| !a.is_empty());
+
+    let copy_attrs = |dom: &mut Dom, src: NodeId, dst: NodeId| {
+        let Ok(attrs) = dom.attributes(src).map(|a| a.to_vec()) else { return };
+        for a in attrs {
+            let ns = (!a.name.ns.is_empty()).then_some(&*a.name.ns);
+            let _ = dom.set_attribute_ns(dst, ns, &a.qualified_name(), &a.value);
+        }
+    };
+    let clear_attrs = |dom: &mut Dom, src: NodeId| {
+        let Ok(attrs) = dom.attributes(src).map(|a| a.to_vec()) else { return };
+        for a in attrs {
+            let ns = (!a.name.ns.is_empty()).then_some(&*a.name.ns);
+            let _ = dom.remove_attribute_ns(src, ns, &a.name.local);
+        }
+    };
+
+    if is_block(dom, first_child) {
+        if has_attrs {
+            let wrapper = dom.create_element(doc, "div").ok()?;
+            copy_attrs(dom, bq, wrapper);
+            dom.insert_before(parent, wrapper, Some(bq)).ok()?;
+            dom.append_child(wrapper, first_child).ok()?;
+            if dom.child_count(bq).ok() == Some(0) {
+                let _ = dom.remove_node(bq);
+            } else {
+                clear_attrs(dom, bq);
+                let _ = dom.append_child(wrapper, bq);
+            }
+        } else if local(dom, first_child) == "div"
+            && dom.first_child(first_child).ok().flatten().is_some_and(|c| is_block(dom, c))
+            && dom.child_count(first_child).ok().unwrap_or(0) > 1
+        {
+            let rest: Vec<_> = dom.children(first_child).ok()?.skip(1).collect();
+            let bq_rest: Vec<_> = dom.children(bq).ok()?.skip(1).collect();
+            dom.insert_before(parent, first_child, Some(bq)).ok()?;
+            let first_in_bq = bq_rest.first().copied();
+            for n in rest {
+                let _ = dom.insert_before(bq, n, first_in_bq);
+            }
+            if dom.child_count(bq).ok() == Some(0) {
+                let _ = dom.remove_node(bq);
+            } else {
+                let _ = dom.append_child(first_child, bq);
+            }
+        } else {
+            dom.insert_before(parent, first_child, Some(bq)).ok()?;
+            if dom.child_count(bq).ok() == Some(0) {
+                let _ = dom.remove_node(bq);
+            }
+        }
+        return Some(start);
+    }
+
+    let mut line = Vec::new();
+    let mut br_sep = None;
+    let mut child = Some(first_child);
+    while let Some(n) = child {
+        if is_block(dom, n) {
+            break;
+        }
+        if local(dom, n) == "br" {
+            br_sep = Some(n);
+            break;
+        }
+        line.push(n);
+        child = dom.next_sibling(n).ok().flatten();
+    }
+    let has_more = br_sep.and_then(|b| dom.next_sibling(b).ok().flatten()).is_some()
+        || (br_sep.is_none() && child.is_some());
+
+    if has_attrs {
+        let wrapper = dom.create_element(doc, "div").ok()?;
+        copy_attrs(dom, bq, wrapper);
+        dom.insert_before(parent, wrapper, Some(bq)).ok()?;
+        for n in line {
+            let _ = dom.append_child(wrapper, n);
+        }
+        if let Some(br) = br_sep {
+            if has_more {
+                let _ = dom.remove_node(br);
+            } else {
+                let _ = dom.append_child(wrapper, br);
+            }
+        }
+        if dom.child_count(bq).ok() == Some(0) {
+            let _ = dom.remove_node(bq);
+        } else {
+            clear_attrs(dom, bq);
+            let _ = dom.append_child(wrapper, bq);
+        }
+        return Some(start);
+    }
+
+    if dom.prev_sibling(bq).ok().flatten().is_some_and(|prev| !is_block(dom, prev) && local(dom, prev) != "br") {
+        let br = dom.create_element(doc, "br").ok()?;
+        dom.insert_before(parent, br, Some(bq)).ok()?;
+    }
+    for n in line {
+        let _ = dom.insert_before(parent, n, Some(bq));
+    }
+    if let Some(br) = br_sep {
+        if has_more {
+            let _ = dom.remove_node(br);
+        } else {
+            let _ = dom.insert_before(parent, br, Some(bq));
+        }
+    }
+    if dom.child_count(bq).ok() == Some(0) {
+        let _ = dom.remove_node(bq);
+    }
+    Some(start)
+}
+
 /// Merge the blocks selected by the planner. In particular, retain any
 /// hidden sibling that was skipped when resolving the visible target.
 fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Point) -> Option<Point> {
@@ -1541,8 +1682,19 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         }
         return Some(moved);
     }
-    if first == host && dom.parent(second).ok()? == Some(host) {
-        return paragraph_join::join_first_line(page, dom, host, second, host, Some(second), from);
+    if first == host && !dom.contains(second, first).ok()? {
+        let mut top = second;
+        while let Some(p) = dom.parent(top).ok()? {
+            if p == host { break; }
+            top = p;
+        }
+        if dom.parent(top).ok()? == Some(host) {
+            let res = paragraph_join::join_first_line(page, dom, host, second, host, Some(top), from);
+            if top != second && dom.is_connected(top).unwrap_or(false) && dom.child_count(top).ok() == Some(0) {
+                let _ = dom.remove_node(top);
+            }
+            return res;
+        }
     }
     if first == host || second == host || dom.contains(first, second).ok()? || dom.contains(second, first).ok()? {
         return None;
@@ -1571,6 +1723,23 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         dom.remove_node(first).ok()?;
         whitespace::after_join(page, dom, host, to);
         return Some(to);
+    }
+    let mut from = from;
+    if is_text(dom, from.0) && from.1 < len(dom, from.0) && dom.contains(first, from.0).unwrap_or(false) {
+        let _ = dom.replace_data(from.0, from.1, len(dom, from.0) - from.1, "");
+        if len(dom, from.0) == 0 {
+            if let Ok(Some(p)) = dom.parent(from.0) {
+                let idx = dom.index_in_parent(from.0).unwrap_or(0);
+                let _ = dom.remove_node(from.0);
+                from = (p, idx);
+            }
+        }
+    }
+    if is_text(dom, to.0) && to.1 > 0 && dom.contains(second, to.0).unwrap_or(false) {
+        let _ = dom.replace_data(to.0, 0, to.1, "");
+        if len(dom, to.0) == 0 {
+            let _ = dom.remove_node(to.0);
+        }
     }
     // An empty following paragraph contributes no line content.
     if placeholder_block(dom, second) || dom.child_count(second).ok() == Some(0) {

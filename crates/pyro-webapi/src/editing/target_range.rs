@@ -113,7 +113,87 @@ fn normalize_non_collapsed(page: &PageDom, dom: &Dom, host: NodeId, mut start: P
             }
         }
     }
+    if block_of(dom, start.0, host) != block_of(dom, end.0, host) {
+        if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, start.0) {
+            if start.1 >= ws_start {
+                start.1 = ws_start;
+            }
+        }
+        if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, end.0) {
+            if end.1 <= ws_end {
+                end.1 = ws_end;
+            }
+        }
+    }
     (start, end)
+}
+
+fn collapsible_ws_byte(b: u8, sig_nl: bool) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r') || (!sig_nl && b == b'\n')
+}
+
+fn block_edge_side(page: &PageDom, dom: &Dom, host: NodeId, mut node: NodeId, forward: bool) -> bool {
+    let block = block_of(dom, node, host);
+    loop {
+        let sib = if forward { dom.next_sibling(node) } else { dom.prev_sibling(node) }.ok().flatten();
+        if let Some(mut s) = sib {
+            loop {
+                if !rendered(page, dom, s) {
+                    break;
+                }
+                if is_text(dom, s) {
+                    let sig = crate::edit_commands::newlines_significant_in(page, dom, s);
+                    let empty = dom.char_data(s).ok().is_some_and(|t| {
+                        t.is_empty()
+                            || (super::whitespace::collapses(page, dom, s)
+                                && t.bytes().all(|b| collapsible_ws_byte(b, sig)))
+                    });
+                    if empty {
+                        break;
+                    }
+                    return false;
+                }
+                if dom.node_type(s).ok() != Some(NodeType::Element) {
+                    break;
+                }
+                if is_block(dom, s) || !is_container(dom, s) {
+                    return is_block(dom, s);
+                }
+                if let Some(child) = if forward { dom.first_child(s) } else { dom.last_child(s) }.ok().flatten() {
+                    s = child;
+                } else {
+                    break;
+                }
+            }
+            node = sib.unwrap();
+        } else {
+            let Ok(Some(p)) = dom.parent(node) else { return true };
+            if p == block || p == host || is_block(dom, p) {
+                return true;
+            }
+            node = p;
+        }
+    }
+}
+
+fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+    if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, false) {
+        return None;
+    }
+    let text = dom.char_data(node).ok()?;
+    let sig = crate::edit_commands::newlines_significant_in(page, dom, node);
+    let end = text.bytes().take_while(|&b| collapsible_ws_byte(b, sig)).count();
+    (end > 0).then(|| pyro_dom::dom::utf16_len(&text[..end]))
+}
+
+fn trailing_collapsed_ws_start(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+    if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, true) {
+        return None;
+    }
+    let text = dom.char_data(node).ok()?;
+    let sig = crate::edit_commands::newlines_significant_in(page, dom, node);
+    let trail = text.bytes().rev().take_while(|&b| collapsible_ws_byte(b, sig)).count();
+    (trail > 0).then(|| pyro_dom::dom::utf16_len(&text[..text.len() - trail]))
 }
 
 /// Expand a single-text-node deletion spanning the entire text node across any
@@ -190,13 +270,59 @@ pub(super) fn deletion_plan(
         p = caret;
     }
     let mut normalized = caret;
+    let mut right_ws_end = None;
+    let mut left_ws_start = None;
     if is_text(dom, p.0) {
         if !rendered(page, dom, p.0) || editing_host(dom, p.0) != Some(host) {
             return (caret, Some((caret, caret)));
         }
         if let Ok(text) = dom.char_data(p.0) {
+            let collapses = super::whitespace::collapses(page, dom, p.0);
+            let sig_nl = crate::edit_commands::newlines_significant_in(page, dom, p.0);
+            if collapses && sig_nl {
+                if let Ok((byte, _)) = pyro_dom::dom::utf16_range(text, p.1, 0) {
+                    if backward && byte > 0 {
+                        let trimmed = text[..byte].trim_end_matches([' ', '\t']);
+                        if trimmed.ends_with('\n') {
+                            let from_b = trimmed[..trimmed.len() - 1].trim_end_matches([' ', '\t']).len();
+                            let from_u16 = pyro_dom::dom::utf16_len(&text[..from_b]);
+                            return (normalized, Some(((p.0, from_u16), (p.0, p.1))));
+                        }
+                    } else if !backward && byte < text.len() {
+                        let trimmed = text[byte..].trim_start_matches([' ', '\t']);
+                        if trimmed.starts_with('\n') {
+                            let nl_at = byte + text[byte..].len() - trimmed.len();
+                            let after = &text[nl_at + 1..];
+                            let to_b = nl_at + 1 + (after.len() - after.trim_start_matches([' ', '\t']).len());
+                            let to_u16 = pyro_dom::dom::utf16_len(&text[..to_b]);
+                            return (normalized, Some(((p.0, p.1), (p.0, to_u16))));
+                        }
+                    }
+                }
+            } else if collapses && !sig_nl && backward {
+                if let Ok((byte, _)) = pyro_dom::dom::utf16_range(text, p.1, 0) {
+                    let run_len = text[..byte].bytes().rev().take_while(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).count();
+                    if run_len >= 2 && text[byte - run_len..byte].contains('\n') {
+                        let from_u16 = pyro_dom::dom::utf16_len(&text[..byte - run_len]);
+                        return (normalized, Some(((p.0, from_u16), (p.0, p.1))));
+                    }
+                }
+            }
+            if backward {
+                if let Some(ws_end) = leading_collapsed_ws_end(page, dom, host, p.0) {
+                    if p.1 <= ws_end {
+                        right_ws_end = Some(ws_end);
+                        p.1 = 0;
+                    }
+                }
+            } else if let Some(ws_start) = trailing_collapsed_ws_start(page, dom, host, p.0) {
+                if p.1 >= ws_start {
+                    left_ws_start = Some(ws_start);
+                    p.1 = len(dom, p.0);
+                }
+            }
             let (offset, span) = super::character::step(text, p.1, backward);
-            if p == caret {
+            if p == caret && right_ws_end.is_none() && left_ws_start.is_none() {
                 normalized = (p.0, offset);
             }
             p.1 = offset;
@@ -208,7 +334,7 @@ pub(super) fn deletion_plan(
                     && from == 0
                     && to == 1
                     && text.starts_with(' ')
-                    && super::whitespace::collapses(page, dom, p.0)
+                    && collapses
                 {
                     if let Some(prev) = dom.prev_sibling(p.0).ok().flatten().filter(|&n| {
                         is_text(dom, n)
@@ -226,7 +352,7 @@ pub(super) fn deletion_plan(
             }
         }
     }
-    let span = at_edge(page, dom, host, p, backward).map(|(from, to)| {
+    let span = at_edge(page, dom, host, p, backward).map(|(mut from, mut to)| {
         // A paragraph boundary cannot merge through text-only elements or
         // across a table cell. Keep the advertised range collapsed there.
         if from.0 != to.0
@@ -236,6 +362,30 @@ pub(super) fn deletion_plan(
         {
             (p, p)
         } else {
+            if block_of(dom, from.0, host) != block_of(dom, to.0, host) {
+                if let Some(ws) = left_ws_start {
+                    if !backward && from.0 == p.0 {
+                        from.1 = from.1.min(ws);
+                    }
+                } else if is_text(dom, from.0) {
+                    if let Some(ws) = trailing_collapsed_ws_start(page, dom, host, from.0) {
+                        if from.1 >= ws {
+                            from.1 = ws;
+                        }
+                    }
+                }
+                if let Some(ws) = right_ws_end {
+                    if backward && to.0 == p.0 {
+                        to.1 = to.1.max(ws);
+                    }
+                } else if is_text(dom, to.0) {
+                    if let Some(ws) = leading_collapsed_ws_end(page, dom, host, to.0) {
+                        if to.1 <= ws {
+                            to.1 = ws;
+                        }
+                    }
+                }
+            }
             (from, to)
         }
     });
