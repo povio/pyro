@@ -3416,7 +3416,7 @@ impl Browser {
                     .page_dom
                     .as_ref()
                     .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
-                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, handling).map(|_| ())
+                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, None, handling).map(|_| ())
             }
         } else {
             let has_src = src.is_some();
@@ -3485,16 +3485,13 @@ impl Browser {
                     });
                     // A string result replaces the initial document (HTML "evaluate a javascript: URL").
                     let mut result = None;
-                    // CSP `script-src-elem` of the initiator and target frame: blocked, no script runs (the load
-                    // of the initial document still follows).
-                    let target_allowed = b
-                        .doc(key)
-                        .and_then(|d| d.main_frame.page_dom.clone())
-                        .is_none_or(|dom| {
+                    // CSP `script-src-elem` of the initiator first, then the target frame (so an
+                    // initiator block fires on the embedding document rather than the embedee).
+                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url))
+                        && b.doc(key).and_then(|d| d.main_frame.page_dom.clone()).is_none_or(|dom| {
                             let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &dom));
                             same_doc || pyro_webapi::csp::NavigationInitiator::of(&dom).allows_javascript_url(&js_url)
                         });
-                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url)) && target_allowed;
                     if let (true, Some(realm), Some((parent_realm, parent_dom))) = (allowed, realm, checker) {
                         if let (Ok(scope), Ok(parent_scope)) = (realm.scope(), parent_realm.scope()) {
                             let script = pyro_webapi::trusted_types::javascript_url_script(&parent_scope, &parent_dom, &source);
@@ -3804,9 +3801,15 @@ impl Browser {
         html: String,
         referrer: String,
         about_base_url: Option<String>,
+        referrer_policy: Option<pyro_net::ReferrerPolicy>,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
         let loader = LoaderId(format!("{:032X}", self.next()));
+        let policy = if history == HistoryHandling::Traverse {
+            referrer_policy.or_else(|| crate::loader::parent_referrer_policy(self, key))
+        } else {
+            crate::loader::parent_referrer_policy(self, key)
+        };
         let opts = NavigateOpts {
             post: None,
             url: "about:srcdoc".into(),
@@ -3859,7 +3862,7 @@ impl Browser {
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,
-            referrer_policy: crate::loader::parent_referrer_policy(self, key),
+            referrer_policy: policy,
             origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
@@ -3879,6 +3882,11 @@ impl Browser {
             crate::ca_embedded::judge(self, key, required_allowlist.as_deref(), resource).map_err(JsError::type_error)?;
         self.prepare_required_csp(key, requirement.map(|r| r.policy), enforce);
         self.begin_document(key, &opts, loader.clone(), resource, history)?;
+        if !matches!(history, HistoryHandling::Traverse) {
+            if let Some(d) = self.doc(key) {
+                d.nav.set_current_local_referrer_policy(policy);
+            }
+        }
         Ok(loader)
     }
 

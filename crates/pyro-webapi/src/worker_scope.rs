@@ -185,6 +185,8 @@ pub(crate) struct WorkerStart {
     /// source and policy (HTML "fetch a classic/module worker script" uses
     /// the outside settings). None: no `Referer` is sent.
     pub(crate) referrer: Option<(pyro_net::Url, pyro_net::ReferrerPolicy)>,
+    /// Creator's referrer policy (inherited by `data:` and `blob:` workers).
+    pub(crate) owner_referrer_policy: pyro_net::ReferrerPolicy,
     /// A worker started by a worker: its place under
     /// `worker::MAX_NESTED_WORKERS`, held by the worker's thread until it
     /// exits (`run`), or given back with this if the thread never starts.
@@ -261,6 +263,7 @@ impl WorkerStart {
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
+            owner_referrer_policy: page.referrer_policy(),
             nested: None,
             early: Vec::new(),
             service: None,
@@ -328,6 +331,7 @@ impl WorkerStart {
             module,
             credentials: if module { Credentials::Omit } else { Credentials::SameOrigin },
             referrer: None,
+            owner_referrer_policy: service.referrer_policy.unwrap_or_default(),
             nested: None,
             early: Vec::new(),
             service: Some(service),
@@ -934,6 +938,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     if matches!(start.url.scheme(), "data" | "blob") || start.service.is_some() {
         page.set_connection_allowlist(start.csp.inherited_allowlist.clone());
     }
+    if matches!(start.url.scheme(), "data" | "blob") {
+        page.set_referrer_policy_header(Some(start.owner_referrer_policy));
+    }
     // Dedicated workers, including data/blob workers and nested workers, use
     // their creator's cluster. Shared and service workers own a distinct cluster.
     if !start.shared_worker {
@@ -1148,7 +1155,12 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
                 Some(main),
                 start.csp.guard.clone(),
                 if start.service.is_none() && !start.shared_worker {
-                    Some((start.id, start.poster.clone()))
+                    let initiator = if start.module {
+                        crate::resource_timing::Initiator::Script
+                    } else {
+                        crate::resource_timing::Initiator::Other
+                    };
+                    Some((start.id, start.poster.clone(), initiator))
                 } else {
                     None
                 },
@@ -1818,7 +1830,7 @@ fn fetch_script(
     main: bool,
     main_request: Option<&MainRequest>,
     csp: Option<Arc<pyro_net::csp::RequestCsp>>,
-    owner_timing: Option<(u64, RemotePoster)>,
+    owner_timing: Option<(u64, RemotePoster, crate::resource_timing::Initiator)>,
 ) -> Result<(Bytes, String, pyro_net::Url), String> {
     let mut request = Request::get(url, destination);
     request.mode = mode;
@@ -1840,10 +1852,10 @@ fn fetch_script(
     // its document's); the entry is added when the timeline is next read.
     let request_url = request.url.clone();
     let sink = if main {
-        if let Some((worker_id, poster)) = owner_timing {
+        if let Some((worker_id, poster, initiator)) = owner_timing {
             let url = request.url.clone();
             crate::resource_timing::timed_sink_callback(
-                crate::resource_timing::Initiator::Other,
+                initiator,
                 &url,
                 move |report| {
                     poster(Box::new(move || deliver_up(worker_id, Up::ResourceTiming(report))));
@@ -1896,9 +1908,11 @@ fn fetch_script(
                         page.set_embedder_policy(policy);
                         page.set_embedder_reporting(reporting);
                     }
-                    page.set_referrer_policy_header(pyro_net::ReferrerPolicy::from_header(
-                        head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
-                    ));
+                    if matches!(head.url.scheme(), "http" | "https") {
+                        page.set_referrer_policy_header(pyro_net::ReferrerPolicy::from_header(
+                            head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+                        ));
+                    }
                     // The worker's own CSP list is its script's response's (CSP3 §4.2.2).
                     let (enforce, report_only) = crate::csp::response_policies(&head.headers);
                     if !enforce.is_empty() || !report_only.is_empty() {

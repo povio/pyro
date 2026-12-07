@@ -644,7 +644,8 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     // needs `allow`) and, for reading, the permission is granted. Decided here, not by the script that asks.
     let read = s.function("clipboardRead", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        if !crate::permissions_policy::feature_allowed(&page, "clipboard-read")
+        if page.is_prerendering()
+            || !crate::permissions_policy::feature_allowed(&page, "clipboard-read")
             || permission_state(&page, "clipboard-read") != PermissionSetting::Granted
         {
             return Ok(s.null());
@@ -721,6 +722,15 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(result.value())
     })?;
     native.set_atom("geolocationPosition", position.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
+    let prerendering = s.function("prerendering", |s, _, _| {
+        Ok(s.boolean(crate::target::page_of(s).is_ok_and(|p| p.is_prerendering())))
+    })?;
+    native.set_atom("prerendering", prerendering.value())?;
     // Rooted while the factory runs (the functions are only referenced by
     // `native`, itself an argument).
     let root = Persistent::new(s, native.value());
@@ -734,7 +744,8 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
 /// Whether the document may write the context's clipboard: its permissions policy allows `clipboard-write` and the
 /// permission is not denied.
 fn clipboard_writable(page: &PageDom) -> bool {
-    crate::permissions_policy::feature_allowed(page, "clipboard-write")
+    !page.is_prerendering()
+        && crate::permissions_policy::feature_allowed(page, "clipboard-write")
         && permission_state(page, "clipboard-write") != PermissionSetting::Denied
 }
 

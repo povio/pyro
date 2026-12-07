@@ -615,7 +615,10 @@ impl Default for WorkerCsp {
 
 /// HTML "run a worker" fetches same-origin scripts only; `data:` runs with an
 /// opaque origin and a `blob:` URL carries its creator's.
-pub(crate) fn check_script_url(page: &PageDom, s: &Scope<'_>, input: &str, url: &pyro_net::Url) -> JsResult<()> {
+pub(crate) fn check_script_url(page: &PageDom, s: &Scope<'_>, input: &str, url: &mut pyro_net::Url) -> JsResult<()> {
+    if pyro_net::should_upgrade_insecure(page.insecure_policy(), pyro_net::Destination::Worker, false, url) {
+        let _ = url.set_scheme("https");
+    }
     let document = page.dom.borrow().document_data(page.document()).map(|d| d.url.to_string()).unwrap_or_default();
     let document = pyro_net::Url::parse(&document).ok();
     let scheme = url.scheme();
@@ -695,13 +698,14 @@ impl JsClass for Worker {
                 return Err(JsError::Type("Failed to construct 'Worker': options must be an object.".into()));
             }
             let resolved = crate::html::resolve_url(&page.dom.borrow(), page.document(), &input);
-            let Ok(url) = pyro_net::Url::parse(&resolved) else {
+            let Ok(mut url) = pyro_net::Url::parse(&resolved) else {
                 return Err(JsError::dom(
                     "SyntaxError",
                     format!("Failed to construct 'Worker': The URL '{input}' is invalid."),
                 ));
             };
-            check_script_url(&page, s, &input, &url)?;
+            check_script_url(&page, s, &input, &mut url)?;
+            let resolved = url.to_string();
             // CSP `worker-src`: a blocked script fails to load (below), as a network error.
             let csp = csp_check(&page, &url, pyro_net::csp::RequestDest::Worker);
             // Compiled before any message, with the intrinsics of this moment.
@@ -788,6 +792,11 @@ impl JsClass for Worker {
             }
             if HOLD.load(Ordering::Relaxed) {
                 HELD.with(|held| held.borrow_mut().push(Rc::downgrade(&inner)));
+            } else if page.is_prerendering() {
+                let start_inner = inner.clone();
+                if let Some(work) = page.when_activated(Box::new(move || start_inner.start())) {
+                    work();
+                }
             } else {
                 inner.start();
             }

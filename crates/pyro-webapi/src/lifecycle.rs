@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use pyro_dom::NodeId;
-use pyro_js::{JsError, JsException, Persistent, RealmId, Scope};
+use pyro_js::{JsError, JsException, JsResult, Persistent, RealmId, Scope, Value};
 
 use crate::event::{EventCore, EventData, EventInterface};
 use crate::page::PageDom;
@@ -781,4 +781,59 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
 /// script-created parser (`PageHooks::written_script_queued`).
 pub fn written_script_fetched(page: &Rc<PageDom>, node: NodeId, url: &str, source: Result<String, String>) {
     crate::html::written_script_fetched(page, node, url, source);
+}
+
+/// Defers `work` behind a Promise until `page` leaves prerendering (`PageDom::when_activated`);
+/// runs `work` synchronously when `page` is not prerendering.
+pub(crate) fn defer_until_activated<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    work: impl for<'a> FnOnce(&Scope<'a>, &Rc<PageDom>) -> JsResult<Value<'a>> + 'static,
+) -> JsResult<Value<'s>> {
+    if !page.is_prerendering() {
+        return work(s, page);
+    }
+    let deferred = s.deferred()?;
+    let promise = deferred.promise.get(s);
+    let realm = s.realm().downgrade();
+    let weak = Rc::downgrade(page);
+    if let Some(immediate) = page.when_activated(Box::new(move || {
+        let Some(realm) = realm.upgrade() else { return };
+        let Ok(s) = realm.scope() else { return };
+        let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
+        match work(&s, &page) {
+            Ok(v) => {
+                let _ = deferred.resolve(&s, v);
+            }
+            Err(e) => {
+                let err = e.to_value(&s);
+                let _ = deferred.reject(&s, err);
+            }
+        }
+    })) {
+        immediate();
+    }
+    Ok(promise)
+}
+
+/// Defers JS zero-arg `callback` via [`defer_until_activated`] when `page` is prerendering.
+pub(crate) fn defer_js_until_activated<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    callback: Value<'s>,
+) -> JsResult<Value<'s>> {
+    let Some(cb) = callback.as_object() else {
+        return Err(JsError::Type("expected callback".into()));
+    };
+    if !page.is_prerendering() {
+        return cb.call(None, &[]);
+    }
+    let persisted = pyro_js::Persistent::new(s, callback);
+    defer_until_activated(s, page, move |s, _| {
+        let _keep = &persisted;
+        let Some(cb) = persisted.get(s).as_object() else {
+            return Ok(s.undefined());
+        };
+        cb.call(None, &[])
+    })
 }

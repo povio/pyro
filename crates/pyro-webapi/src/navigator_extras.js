@@ -483,7 +483,7 @@
       }
       // Permissions Policy `geolocation`: asked (and a refusal reported) in the call, where the caller is on the stack.
       const policyAllows = native.policy('geolocation');
-      resolved().then(() => {
+      resolved().then(() => native.whenActivated(() => {
         if (!stillWanted()) return;
         const fail = (code, message) => {
           if (typeof error === 'function') error(new GeolocationPositionError(token, code, message));
@@ -496,7 +496,7 @@
         const position = native.geolocationPosition();
         if (position === null) return fail(2, 'Position update is unavailable');
         success(new GeolocationPosition(token, new GeolocationCoordinates(token, position)));
-      });
+      }));
     }
     getCurrentPosition(success, error = undefined, options = undefined) {
       this.#request('getCurrentPosition', arguments.length, success, error, options, () => true);
@@ -536,6 +536,7 @@
     // Notifications API "permission state": a non-secure context never has the permission
     // ('denied', as Chrome reports; the Notification interface itself stays exposed).
     if (!native.secure()) return 'denied';
+    if (!native.worker && native.prerendering()) return 'default';
     const state = native.permissionState('notifications');
     return state === 'prompt' ? 'default' : state;
   };
@@ -636,9 +637,9 @@
         shown: false, closed: false,
       };
       notificationData.set(this, d);
-      const granted = notificationPermission() === 'granted';
-      queueTask(() => {
+      native.whenActivated(() => queueTask(() => {
         if (d.closed) return;
+        const granted = notificationPermission() === 'granted';
         if (granted) {
           if (d.tag !== '') {
             const prev = notificationsByTag.get(d.tag);
@@ -654,7 +655,7 @@
           d.shown = true;
         }
         this.dispatchEvent(new EventC(granted ? 'show' : 'error'));
-      });
+      }));
     }
     static get permission() {
       return notificationPermission();
@@ -663,9 +664,11 @@
       return 2;
     }
     static requestPermission(callback) {
-      const state = notificationPermission();
-      if (typeof callback === 'function') queueTask(() => callback(state));
-      return resolved(state);
+      return native.whenActivated(() => {
+        const state = notificationPermission();
+        if (typeof callback === 'function') queueTask(() => callback(state));
+        return resolved(state);
+      });
     }
     close() {
       const d = notificationData.get(this);
@@ -2249,10 +2252,13 @@
     if (options !== undefined && options !== null && typeof options !== 'object') {
       return rejected(new TypeErrorC("Failed to execute 'requestMIDIAccess' on 'Navigator': The provided value is not of type 'MIDIOptions'."));
     }
-    if (!native.policy('midi')) {
-      return rejected(new DOMExceptionC("Access to the feature 'midi' is disallowed by permissions policy.", 'SecurityError'));
-    }
-    return resolved(new MIDIAccess(token, !!(options && options.sysex)));
+    const sysex = !!(options && options.sysex);
+    return native.whenActivated(() => {
+      if (!native.policy('midi')) {
+        return rejected(new DOMExceptionC("Access to the feature 'midi' is disallowed by permissions policy.", 'SecurityError'));
+      }
+      return resolved(new MIDIAccess(token, sysex));
+    });
   };
 
   const clipboardInstance = new Clipboard(token);

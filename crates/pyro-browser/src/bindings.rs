@@ -1748,8 +1748,13 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 .doc(page)
                 .and_then(|p| p.main_frame.page_dom.clone())
                 .and_then(|dom| {
-                    let list = pyro_webapi::csp::policy_list(&dom)?;
                     let url = url::Url::parse(&request.url).ok()?;
+                    if let Some(allow_guard) = pyro_webapi::csp::allowlist_guard(&dom, &url) {
+                        if allow_guard.blocks_request() {
+                            return Some((target, dom, allow_guard));
+                        }
+                    }
+                    let list = pyro_webapi::csp::policy_list(&dom)?;
                     let guard = pyro_net::csp::RequestCsp::new(
                         list,
                         pyro_net::csp::CspRequest::new(url, pyro_net::csp::RequestDest::FormAction),

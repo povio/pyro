@@ -640,7 +640,7 @@ fn window_long_pair(a: &pyro_js::Args<'_>, name: &str) -> JsResult<(i32, i32)> {
 
 fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
-    if !page.is_script_sizable_window() {
+    if !page.is_script_sizable_window() || page.is_prerendering() {
         return Ok(s.undefined());
     }
     // Document Picture-in-Picture: the page may resize its window only while it has a user activation.
@@ -659,7 +659,7 @@ fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, n
 fn window_move<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
     // A Picture-in-Picture window stays where the browser put it.
-    if !page.is_script_sizable_window() || page.is_document_pip() {
+    if !page.is_script_sizable_window() || page.is_document_pip() || page.is_prerendering() {
         return Ok(s.undefined());
     }
     let device = page.device_viewport();

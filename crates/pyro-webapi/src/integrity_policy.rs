@@ -34,6 +34,10 @@ use crate::page::PageDom;
 /// One parsed header: it applies to scripts (the only destination).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Directive {
+    /// `script` is listed in `blocked-destinations`.
+    pub scripts: bool,
+    /// `style` is listed in `blocked-destinations`.
+    pub styles: bool,
     /// The `Reporting-Endpoints` names in `endpoints`, in order.
     pub endpoints: Vec<String>,
 }
@@ -67,13 +71,18 @@ impl Directive {
     pub fn parse(value: &str) -> Option<Directive> {
         let members = crate::signature_sri::dictionary_token_lists(value)?;
         let tokens = |name: &str| member_tokens(&members, name).map(|items| items.iter().flatten().cloned().collect::<Vec<_>>());
-        if !tokens("blocked-destinations").is_some_and(|t| t.iter().any(|t| t == "script")) {
+        let Some(destinations) = tokens("blocked-destinations") else {
+            return None;
+        };
+        let scripts = destinations.iter().any(|t| t == "script");
+        let styles = destinations.iter().any(|t| t == "style");
+        if !scripts && !styles {
             return None;
         }
         if tokens("sources").is_some_and(|t| !t.iter().any(|t| t == "inline")) {
             return None;
         }
-        Some(Directive { endpoints: tokens("endpoints").unwrap_or_default() })
+        Some(Directive { scripts, styles, endpoints: tokens("endpoints").unwrap_or_default() })
     }
 
     /// Whether a script request of `url` violates this directive: `integrity` is its integrity
@@ -89,22 +98,40 @@ impl Directive {
     }
 }
 
+fn blocks_destination(
+    page: &Rc<PageDom>,
+    url: &str,
+    integrity: &str,
+    cors: bool,
+    destination: &'static str,
+    applies: impl Fn(&Directive) -> bool,
+) -> bool {
+    let Some(policy) = page.integrity_policy() else { return false };
+    // A URL that does not parse was never fetchable; it must not be a way around the policy.
+    let Ok(parsed) = url::Url::parse(url) else {
+        return policy.enforce.as_ref().is_some_and(&applies);
+    };
+    let mut blocked = false;
+    if let Some(directive) = policy.enforce.as_ref().filter(|d| applies(d) && d.violated_by(&parsed, integrity, cors)) {
+        report(page, directive, url, destination, false);
+        blocked = true;
+    }
+    if let Some(directive) = policy.report_only.as_ref().filter(|d| applies(d) && d.violated_by(&parsed, integrity, cors)) {
+        report(page, directive, url, destination, true);
+    }
+    blocked
+}
+
 /// Whether `page`'s document's Integrity Policy blocks a script request of `url` (`integrity`: its
 /// metadata, `cors`: its mode). Violations are reported, from the enforced header and then the
 /// report-only one. False at the cost of one test when the document has no policy.
 pub fn blocks_script(page: &Rc<PageDom>, url: &str, integrity: &str, cors: bool) -> bool {
-    let Some(policy) = page.integrity_policy() else { return false };
-    // A URL that does not parse was never fetchable; it must not be a way around the policy.
-    let Ok(parsed) = url::Url::parse(url) else { return policy.enforce.is_some() };
-    let mut blocked = false;
-    if let Some(directive) = policy.enforce.as_ref().filter(|d| d.violated_by(&parsed, integrity, cors)) {
-        report(page, directive, url, false);
-        blocked = true;
-    }
-    if let Some(directive) = policy.report_only.as_ref().filter(|d| d.violated_by(&parsed, integrity, cors)) {
-        report(page, directive, url, true);
-    }
-    blocked
+    blocks_destination(page, url, integrity, cors, "script", |d| d.scripts)
+}
+
+/// [`blocks_script`] for a stylesheet request (destination `"style"`).
+pub fn blocks_style(page: &Rc<PageDom>, url: &str, integrity: &str, cors: bool) -> bool {
+    blocks_destination(page, url, integrity, cors, "style", |d| d.styles)
 }
 
 /// [`blocks_script`] for an import. Under a report-only policy an import the document's module map
@@ -120,12 +147,12 @@ pub fn blocks_import(page: &Rc<PageDom>, url: &str, integrity: &str, in_map: boo
 
 /// The `integrity-violation` report of one violation: to the document's observers with the first
 /// endpoint (or none), and to each further endpoint on its own.
-fn report(page: &Rc<PageDom>, directive: &Directive, blocked_url: &str, report_only: bool) {
+fn report(page: &Rc<PageDom>, directive: &Directive, blocked_url: &str, destination: &str, report_only: bool) {
     let document = crate::csp_report::strip_url_for_report(&page.document_url());
     let mut body = Map::new();
     body.insert("documentURL".into(), document.clone().into());
     body.insert("blockedURL".into(), crate::csp_report::strip_url_for_report(blocked_url).into());
-    body.insert("destination".into(), "script".into());
+    body.insert("destination".into(), destination.into());
     body.insert("reportOnly".into(), report_only.into());
     let input = |destination: Option<String>| crate::reporting_store::ReportInput {
         report_type: "integrity-violation",
@@ -159,7 +186,9 @@ mod tests {
         assert!(parse("blocked-destinations=('script')").is_none());
         assert!(parse("blocked-destinations=(script").is_none());
         assert!(parse("blocked-destinations=(script,style)").is_none());
-        assert!(parse("blocked-destinations=(style)").is_none());
+        let style_only = parse("blocked-destinations=(style)").unwrap();
+        assert!(!style_only.scripts && style_only.styles);
+        assert!(parse("blocked-destinations=(image)").is_none());
         assert!(parse("blocked-destinations=(script), sources=(telepathy)").is_none());
         assert!(parse("blocked-destinations=(script), sources=(invalid").is_none());
         // A malformed `sources` is read as absent: enforcement stays on.
@@ -190,7 +219,9 @@ mod tests {
     #[test]
     fn two_headers_make_one_policy() {
         assert!(IntegrityPolicy::from_headers(None, None).is_none());
-        assert!(IntegrityPolicy::from_headers(Some("x"), Some("blocked-destinations=(style)")).is_none());
+        assert!(IntegrityPolicy::from_headers(Some("x"), Some("blocked-destinations=(image)")).is_none());
+        let style_ro = IntegrityPolicy::from_headers(Some("x"), Some("blocked-destinations=(style)")).unwrap();
+        assert!(style_ro.enforce.is_none() && style_ro.report_only.as_ref().is_some_and(|d| !d.scripts && d.styles));
         let both = IntegrityPolicy::from_headers(Some("blocked-destinations=(script)"), Some("blocked-destinations=(script)")).unwrap();
         assert!(both.enforce.is_some() && both.report_only.is_some());
     }

@@ -592,6 +592,8 @@ pub(crate) struct Version {
     /// The document that registered it: the owner policy's violations of its module graph's static
     /// imports are reported there.
     owner: Weak<PageDom>,
+    /// The `Connection-Allowlist` parsed from the service worker script's response headers.
+    allowlist: Option<Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
 }
 
 type Evaluated = Box<dyn FnOnce(bool)>;
@@ -1111,6 +1113,7 @@ impl LoadRoute {
             None
         };
         let mut soft_update_info = soft_update_info;
+        let sw_origin = self.version.registration.upgrade().map(|r| r.origin.clone());
         let router_timing = Arc::new(std::sync::Mutex::new(crate::service_worker_scope::RouterTiming::default()));
         let sink: ResponseSink = {
             let mut inner = sink;
@@ -1127,13 +1130,15 @@ impl LoadRoute {
                         head.timing.worker_start = Some(worker_start);
                     }
                     // SECURITY (cross-origin timing): the iframe's entry is the parent's, and a navigation response
-                    // that a worker of another origin handled never went through the network client's TAO check
-                    // for the parent, so `workerStart` (that worker's activity) would reach a cross-origin parent
-                    // without `Timing-Allow-Origin` (Resource Timing hides it, as Chrome). Only ever hides: a
-                    // response the network client already checked keeps its result, and subresources are
-                    // untouched (their worker is the page's own).
+                    // that a worker of another origin handled either never went through the network client's TAO
+                    // check or checked TAO against the worker's own origin instead of `frame_timing_origin`, so
+                    // `workerStart` (that worker's activity) would reach a cross-origin parent without
+                    // `Timing-Allow-Origin` (Resource Timing hides it, as Chrome).
                     if let Some(origin) = &frame_timing_origin {
-                        if !head.timing.timing_allow_checked && !pyro_net::timing_allowed(&head.url, &head.headers, origin) {
+                        let cross_origin_sw = sw_origin.as_deref() != Some(origin.as_str());
+                        if (!head.timing.timing_allow_checked || cross_origin_sw)
+                            && !pyro_net::timing_allowed(&head.url, &head.headers, origin)
+                        {
                             head.timing.timing_allow_failed = true;
                             head.timing.worker_start = None;
                             head.timing.worker_router_evaluation_start = None;
@@ -1665,6 +1670,13 @@ fn start_client_navigate(
     let Some(page) = client.page.upgrade().filter(|p| !p.is_disposed()) else {
         return Err(("TypeError".into(), "The window client is closed.".into()));
     };
+    let parsed_url = pyro_net::Url::parse(&url).map_err(|_| ("TypeError".into(), "Invalid URL.".into()))?;
+    if version.allowlist.as_ref().is_some_and(|policy| policy.check(&parsed_url, &parsed_url, false).blocked) {
+        return Err(("TypeError".into(), "Navigation blocked by Service Worker Connection-Allowlist.".into()));
+    }
+    if crate::csp::allowlist_guard(&page, &parsed_url).is_some_and(|guard| guard.blocks_request()) {
+        return Err(("TypeError".into(), "Navigation blocked by Document Connection-Allowlist.".into()));
+    }
     let Some(frame_id) = page.request_context().frame_id else {
         return Err(("TypeError".into(), "The window client has no frame.".into()));
     };
@@ -2669,6 +2681,7 @@ fn start_version(
         end_update(registration);
         return;
     };
+    let sw_allowlist = allowlist.clone();
     start.csp.inherited_allowlist = allowlist;
     // The static imports of a module service worker answer to the registering document's policies
     // (`worker-src`), as a dedicated worker's do; it inherits no policy from it otherwise.
@@ -2693,6 +2706,7 @@ fn start_version(
         queued: Arc::new(AtomicUsize::new(0)),
         announced: RefCell::new(None),
         owner: Rc::downgrade(page),
+        allowlist: sw_allowlist,
     });
     VERSIONS.with(|v| v.borrow_mut().insert(id, Rc::downgrade(&version)));
     // The registration holds it until the job decides, then its slots do.
@@ -3093,6 +3107,11 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("clearNotifications", clear_notifs.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     let initial = s.object();
     let controller = client.as_ref().and_then(|c| c.controller.borrow().clone());
     initial.set_atom("controller", controller.map_or_else(|| s.null(), |v| s.string(&v.json())))?;

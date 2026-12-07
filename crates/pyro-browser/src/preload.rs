@@ -1228,13 +1228,14 @@ impl Browser {
         links: Vec<LinkFetch>,
         csp_headers: Vec<String>,
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
+        eh_allowlist: Option<std::sync::Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
     ) {
         let Some(frame_key) = self.page(page_id).and_then(|p| p.frames.key_of(&frame_id)) else { return };
         if !self.doc(frame_key).is_some_and(|d| d.pending_loader.as_ref().is_some_and(|l| l.0 == loader_id)) {
             return;
         }
         let Some(resource_loader) = self.loader_for(frame_key) else { return };
-        let eh_csp = if csp_headers.is_empty() {
+        let eh_csp = if csp_headers.is_empty() && eh_allowlist.is_none() {
             None
         } else {
             let mut policies = Vec::new();
@@ -1253,7 +1254,7 @@ impl Browser {
             Some(std::sync::Arc::new(pyro_net::csp::PolicyList {
                 policies,
                 self_origin: pyro_net::csp::SelfOrigin::parse(&eh_url.origin().ascii_serialization()),
-                allowlist: None,
+                allowlist: eh_allowlist,
             }))
         };
         let bundle = Rc::new(RefCell::new(EarlyHintsBundle::default()));
