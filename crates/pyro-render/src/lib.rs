@@ -331,6 +331,14 @@ pub fn blitz_phases() -> [f64; 9] {
     blitz_dom::phase_profile::peek()
 }
 
+pub fn blitz_set_style_layout_timing(on: bool) {
+    blitz_dom::phase_profile::set_style_layout_timing(on);
+}
+
+pub fn blitz_style_and_layout_nanos() -> (u64, u64) {
+    blitz_dom::phase_profile::style_and_layout_nanos()
+}
+
 /// Content digest for caching baselines (xxh3).
 pub fn digest(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(bytes)

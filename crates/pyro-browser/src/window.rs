@@ -1331,11 +1331,21 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // Style and layout of the frame start after its callbacks (long animation frames'
     // `styleAndLayoutStart`).
     let style_and_layout_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { w.now_ms() } else { now_ms };
+    let (render_style_0, render_layout_0) = if pyro_webapi::perf::FRAME_STAGE_TIMES {
+        pyro_dom::layout::sync_style_and_layout_micros()
+    } else {
+        (0, 0)
+    };
     // The frame's style update: what its callbacks changed starts transitions
     // and animations now (the next frame's callbacks see them running).
     w.target.page.update_animations();
-    // Layout is final from here: the frame's paint time.
-    let paint_time = w.now_ms();
+    if pyro_webapi::perf::FRAME_STAGE_TIMES {
+        if let Ok(dom) = w.target.page.dom.try_borrow() {
+            if let Some(layout) = w.target.page.try_layout() {
+                let _ = layout.synced_geometry_source(&dom);
+            }
+        }
+    }
     // pyro: the frame's ResizeObserver step: last remembered sizes (CSS Sizing 4 § 5.1) are
     // recorded after its callbacks, on the layout they leave (WPT css-sizing
     // `contain-intrinsic-size/auto-006`: two frames, then skipping uses the size).
@@ -1351,6 +1361,17 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     for frame in &frame_tree_extra {
         pyro_webapi::intersection_observer::after_task(frame);
     }
+    // Layout is final from here: the frame's paint time.
+    let paint_time = w.now_ms();
+    let (style_ms, layout_ms) = if pyro_webapi::perf::FRAME_STAGE_TIMES {
+        let (render_style_1, render_layout_1) = pyro_dom::layout::sync_style_and_layout_micros();
+        (
+            render_style_1.saturating_sub(render_style_0) as f64 / 1000.0,
+            render_layout_1.saturating_sub(render_layout_0) as f64 / 1000.0,
+        )
+    } else {
+        (0.0, 0.0)
+    };
     // HTML-in-Canvas: the `paint` events of `<canvas content=drawable>` (none without one).
     let captured_pre_paint = pyro_webapi::html_in_canvas::has_paint_work(&w.target.page);
     if captured_pre_paint {
@@ -1387,7 +1408,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         }
     }
     let render_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { render_start } else { now_ms };
-    pyro_webapi::perf::rendering_update(&w.target.page, &pyro_webapi::perf::FrameInfo { start: now_ms, paint_time, presented, render_start, style_and_layout_start });
+    pyro_webapi::perf::rendering_update(&w.target.page, &pyro_webapi::perf::FrameInfo { start: now_ms, paint_time, presented, render_start, style_and_layout_start, style_ms, layout_ms });
     // pyro: a smooth scroll still running asks for the next frame (its frame timers were cleared
     // above).
     pyro_webapi::smooth_scroll::request_frames(&w.target.page);

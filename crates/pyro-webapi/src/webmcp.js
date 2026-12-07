@@ -33,8 +33,10 @@
   const promiseThen = intrinsics ? intrinsics.promiseThen : PromiseC.prototype.then;
   const apply = intrinsics ? intrinsics.apply : Reflect.apply;
   const MapC = Map;
+  const SetC = Set;
   const SymbolC = Symbol;
   const WeakMapC = WeakMap;
+  const WeakSetC = WeakSet;
 
   const token = SymbolC('pyro');
   const illegal = (name) => new TypeErrorC(`Failed to construct '${name}': Illegal constructor`);
@@ -159,15 +161,15 @@
     get description() { return slotOf(toolStates, this, 'Tool', 'description').description; }
     get inputSchema() { return slotOf(toolStates, this, 'Tool', 'inputSchema').inputSchema; }
     get outputSchema() { return slotOf(toolStates, this, 'Tool', 'outputSchema').outputSchema; }
-    get source() {
-      const st = slotOf(toolStates, this, 'Tool', 'source');
+    get window() {
+      const st = slotOf(toolStates, this, 'Tool', 'window');
       return native.windowProxyById(st.targetPageId);
     }
     get origin() { return slotOf(toolStates, this, 'Tool', 'origin').origin; }
     get annotations() { return slotOf(toolStates, this, 'Tool', 'annotations').annotations; }
   }
   tag(Tool, 'Tool');
-  for (const prop of ['name', 'title', 'description', 'inputSchema', 'outputSchema', 'source', 'origin', 'annotations']) {
+  for (const prop of ['name', 'title', 'description', 'inputSchema', 'outputSchema', 'window', 'origin', 'annotations']) {
     enumerable(Tool, prop);
   }
 
@@ -182,13 +184,17 @@
   };
 
   class ModelContext extends EventTargetC {
-    constructor(t, doc) {
+    constructor(...args) {
+      const [t, doc] = args;
       if (t !== token) throw illegal('ModelContext');
       super();
       defineProperty(this, SymbolC.toStringTag, { value: 'ModelContext', configurable: true });
       mcStates.set(this, {
         doc,
         tools: new MapC(),
+        declarativeByForm: new WeakMapC(),
+        declarativeForms: [],
+        rejectedDuplicates: new WeakSetC(),
         localExecutions: new MapC(),
         readinessCount: 0,
         handlers: {},
@@ -418,7 +424,7 @@
       }
     }
 
-    executeTool(tool, inputObject, options = {}) {
+    executeTool(tool, inputObject = undefined, options = {}) {
       try {
         const st = mcStates.get(this);
         if (!st) throw new TypeErrorC("Failed to execute 'executeTool' on 'ModelContext': Illegal invocation");
@@ -467,6 +473,22 @@
         const promise = new PromiseC((res, rej) => { resolve = res; reject = rej; });
         let settled = false;
         let onAbort = null;
+        let uuid = null;
+        let pendingCancel = false;
+
+        if (signal) {
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            reject(signal.reason);
+            if (uuid !== null) {
+              native.cancelExecution(uuid);
+            } else {
+              pendingCancel = true;
+            }
+          };
+          addListener.call(signal, 'abort', onAbort, { once: true });
+        }
 
         const completionCb = (resultStr, errorName) => {
           if (settled) return;
@@ -476,6 +498,10 @@
           }
           if (errorName !== null) {
             reject(domErr(errorName, `Tool execution failed with ${errorName}.`));
+          } else if (resultStr === '__undefined__') {
+            resolve(undefined);
+          } else if (resultStr === null) {
+            resolve(null);
           } else {
             resolve(resultStr);
           }
@@ -491,18 +517,15 @@
         );
 
         if (typeof started === 'string') {
+          if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort);
+          }
           return PromiseC.reject(domErr(started, `Tool execution failed with ${started}.`));
         }
 
-        const uuid = started;
-        if (signal) {
-          onAbort = () => {
-            if (settled) return;
-            settled = true;
-            reject(signal.reason);
-            native.cancelExecution(uuid);
-          };
-          addListener.call(signal, 'abort', onAbort, { once: true });
+        uuid = started;
+        if (pendingCancel) {
+          native.cancelExecution(uuid);
         }
 
         return promise;
@@ -580,6 +603,415 @@
     return def.exposedOrigins.includes(callerOrigin);
   };
 
+  const buildDeclarativeSchema = (form) => {
+    const properties = {};
+    const required = [];
+    const seenRadio = new MapC();
+    const els = form.elements;
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      const tagName = (el.tagName || '').toLowerCase();
+      if (tagName !== 'input' && tagName !== 'select' && tagName !== 'textarea') continue;
+      const name = el.getAttribute('name');
+      if (!name) continue;
+      const type = tagName === 'input' ? (el.type || 'text').toLowerCase() : tagName;
+      if (type === 'submit' || type === 'reset' || type === 'button' || type === 'image' || type === 'hidden') continue;
+      const desc = el.getAttribute('toolparamdescription');
+      if (type === 'radio') {
+        let entry = seenRadio.get(name);
+        if (!entry) {
+          entry = { type: 'string', enum: [] };
+          seenRadio.set(name, entry);
+          properties[name] = entry;
+        }
+        entry.enum.push(el.value || 'on');
+        if (desc && !entry.description) entry.description = desc;
+        if (el.hasAttribute('required') && !required.includes(name)) required.push(name);
+        continue;
+      }
+      let prop;
+      if (tagName === 'select') {
+        if (el.multiple) {
+          prop = { type: 'array', items: { type: 'string' } };
+        } else {
+          prop = { type: 'string' };
+        }
+      } else if (type === 'checkbox') {
+        prop = { type: 'boolean' };
+      } else if (type === 'number') {
+        prop = { type: 'number', multipleOf: 1 };
+      } else {
+        prop = { type: 'string' };
+      }
+      if (desc) prop.description = desc;
+      properties[name] = prop;
+      if (el.hasAttribute('required') && !required.includes(name)) required.push(name);
+    }
+    return jsonStringify({ type: 'object', properties, required });
+  };
+
+  const findFormSubmitButton = (form) => {
+    const els = form.elements;
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      const tagName = (el.tagName || '').toLowerCase();
+      if (tagName === 'button') {
+        const typeAttr = (el.getAttribute('type') || 'submit').toLowerCase();
+        if (typeAttr === 'submit') return el;
+      } else if (tagName === 'input') {
+        const t = (el.type || '').toLowerCase();
+        if (t === 'submit' || t === 'image') return el;
+      }
+    }
+    return null;
+  };
+
+  const _clearRejectedForm = (mc, form) => {
+    const st = mcStates.get(mc);
+    if (st && form) st.rejectedDuplicates.delete(form);
+  };
+
+  const _syncDeclarativeTools = (mc) => {
+    const st = mcStates.get(mc);
+    if (!st) return;
+    if (!native.isActive(st.doc) || !native.isAllowed(st.doc) || !native.scriptingEnabled(st.doc)) {
+      let removed = false;
+      for (const form of st.declarativeForms) {
+        const prev = st.declarativeByForm.get(form);
+        if (prev && st.tools.has(prev.toolId)) {
+          st.tools.delete(prev.toolId);
+          st.declarativeByForm.delete(form);
+          removed = true;
+        }
+      }
+      st.declarativeForms = [];
+      if (removed && native.isActive(st.doc)) {
+        native.notifyToolChange(st.doc, []);
+      }
+      return;
+    }
+
+    let changed = false;
+    const claimedImperative = new MapC();
+    for (const def of st.tools.values()) {
+      if (!def.isDeclarative) {
+        claimedImperative.set(def.name, def.toolId);
+      }
+    }
+
+    const forms = st.doc.querySelectorAll('form[toolname][tooldescription]');
+    const validForms = [];
+    const seenNames = new MapC();
+
+    // First remove declarative tools whose form disappeared, lost attributes, or was adopted elsewhere.
+    for (const oldForm of st.declarativeForms) {
+      const prev = st.declarativeByForm.get(oldForm);
+      if (!prev) continue;
+      const stillInDoc = oldForm.isConnected && oldForm.ownerDocument === st.doc;
+      const name = stillInDoc ? (oldForm.getAttribute('toolname') || '') : '';
+      const desc = stillInDoc ? (oldForm.getAttribute('tooldescription') || '') : '';
+      if (!stillInDoc || !validToolName(name) || desc === '' || claimedImperative.has(name)) {
+        if (st.tools.get(prev.toolId) === prev) {
+          st.tools.delete(prev.toolId);
+          changed = true;
+        }
+        st.declarativeByForm.delete(oldForm);
+      }
+    }
+
+    // Re-evaluate all candidate forms in tree order.
+    const nextForms = [];
+    for (let i = 0; i < forms.length; i++) {
+      const form = forms[i];
+      const name = form.getAttribute('toolname') || '';
+      const description = form.getAttribute('tooldescription') || '';
+      if (!validToolName(name) || description === '') {
+        st.rejectedDuplicates.delete(form);
+        continue;
+      }
+      if (st.rejectedDuplicates.has(form)) {
+        continue;
+      }
+      if (claimedImperative.has(name) || seenNames.has(name)) {
+        const prev = st.declarativeByForm.get(form);
+        if (prev) {
+          if (st.tools.get(prev.toolId) === prev) {
+            st.tools.delete(prev.toolId);
+            changed = true;
+          }
+          st.declarativeByForm.delete(form);
+        } else {
+          st.rejectedDuplicates.add(form);
+        }
+        continue;
+      }
+      seenNames.set(name, form);
+      validForms.push(form);
+
+      const titleAttr = form.getAttribute('tooltitle');
+      const title = titleAttr !== null ? toUSVString(titleAttr) : '';
+      const autosubmit = form.hasAttribute('toolautosubmit');
+      const inputSchemaStr = buildDeclarativeSchema(form);
+
+      // If another declarative form previously held this name, remove it cleanly first.
+      for (const [tid, def] of st.tools.entries()) {
+        if (def.isDeclarative && def.name === name && def.form !== form) {
+          st.tools.delete(tid);
+          st.declarativeByForm.delete(def.form);
+          changed = true;
+        }
+      }
+
+      const prev = st.declarativeByForm.get(form);
+      if (prev) {
+        if (
+          prev.name !== name ||
+          prev.title !== title ||
+          prev.description !== description ||
+          prev.inputSchemaStr !== inputSchemaStr ||
+          prev.autosubmit !== autosubmit
+        ) {
+          prev.name = name;
+          prev.title = title;
+          prev.description = description;
+          prev.inputSchemaStr = inputSchemaStr;
+          prev.autosubmit = autosubmit;
+          changed = true;
+        }
+      } else {
+        const toolId = nextToolId++;
+        const def = {
+          toolId,
+          name,
+          title,
+          description,
+          inputSchemaStr,
+          outputSchemaStr: '',
+          execute: null,
+          annotations: null,
+          exposedOrigins: [],
+          isDeclarative: true,
+          form,
+          autosubmit,
+        };
+        st.tools.set(toolId, def);
+        st.declarativeByForm.set(form, def);
+        changed = true;
+      }
+      nextForms.push(form);
+    }
+
+    st.declarativeForms = nextForms;
+    if (changed) {
+      native.notifyToolChange(st.doc, []);
+    }
+  };
+
+  const _handleRespondWith = (mc, uuid, value) => {
+    const st = mcStates.get(mc);
+    if (!st) return;
+    let p;
+    try {
+      p = PromiseC.resolve(value);
+    } catch (e) {
+      native.completeLocalExecution(uuid, null, 'OperationError');
+      return;
+    }
+    apply(promiseThen, p, [
+      (v) => {
+        st.localExecutions.delete(uuid);
+        if (v === undefined) {
+          native.completeLocalExecution(uuid, '__undefined__', null);
+          return;
+        }
+        let serialized;
+        try {
+          if (typeof v === 'string') {
+            serialized = v;
+          } else {
+            serialized = jsonStringify(v);
+            if (serialized === undefined) throw new TypeErrorC('unserializable');
+          }
+        } catch (e) {
+          native.completeLocalExecution(uuid, null, 'OperationError');
+          return;
+        }
+        native.completeLocalExecution(uuid, serialized, null);
+      },
+      (_r) => {
+        st.localExecutions.delete(uuid);
+        native.completeLocalExecution(uuid, null, 'OperationError');
+      },
+    ]);
+  };
+
+  const invokeDeclarativeTool = (mc, st, def, inputObj, uuid, onDone) => {
+    const form = def.form;
+    if (!form || !form.isConnected || form.ownerDocument !== st.doc) {
+      onDone(null, 'NotFoundError');
+      return;
+    }
+
+    const controlsByName = new MapC();
+    const els = form.elements;
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      const tagName = (el.tagName || '').toLowerCase();
+      if (tagName !== 'input' && tagName !== 'select' && tagName !== 'textarea') continue;
+      const name = el.getAttribute('name');
+      if (!name) continue;
+      const type = tagName === 'input' ? (el.type || 'text').toLowerCase() : tagName;
+      if (type === 'submit' || type === 'reset' || type === 'button' || type === 'image' || type === 'hidden') continue;
+      let list = controlsByName.get(name);
+      if (!list) {
+        list = [];
+        controlsByName.set(name, list);
+      }
+      list.push(el);
+    }
+
+    // Validate all provided parameters exist and match valid option values.
+    const keys = O.keys(inputObj);
+    for (const key of keys) {
+      const list = controlsByName.get(key);
+      if (!list || list.length === 0) {
+        onDone(null, 'DataError');
+        return;
+      }
+      const val = inputObj[key];
+      const first = list[0];
+      const tagName = (first.tagName || '').toLowerCase();
+      if (tagName === 'select') {
+        if (first.multiple) {
+          if (!Array.isArray(val)) {
+            onDone(null, 'DataError');
+            return;
+          }
+          const validVals = new Set();
+          for (let i = 0; i < first.options.length; i++) validVals.add(first.options[i].value);
+          for (const item of val) {
+            if (!validVals.has(StringC(item))) {
+              onDone(null, 'DataError');
+              return;
+            }
+          }
+        } else {
+          const s = StringC(val);
+          let found = false;
+          for (let i = 0; i < first.options.length; i++) {
+            if (first.options[i].value === s) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            onDone(null, 'DataError');
+            return;
+          }
+        }
+      }
+    }
+
+    const submitButton = findFormSubmitButton(form);
+    const autosubmit = form.hasAttribute('toolautosubmit');
+    if (!autosubmit && !submitButton) {
+      onDone(null, 'OperationError');
+      return;
+    }
+
+    // Populate controls & fire input/change events where value changed.
+    for (const key of keys) {
+      const list = controlsByName.get(key);
+      const val = inputObj[key];
+      const first = list[0];
+      const tagName = (first.tagName || '').toLowerCase();
+      const type = tagName === 'input' ? (first.type || 'text').toLowerCase() : tagName;
+
+      if (type === 'radio') {
+        const targetVal = StringC(val);
+        for (const r of list) {
+          const shouldCheck = r.value === targetVal;
+          if (shouldCheck && !r.checked) {
+            r.checked = true;
+            native.dispatchTrusted(r, new EventC('input', { bubbles: true, composed: true }));
+            native.dispatchTrusted(r, new EventC('change', { bubbles: true }));
+          } else if (!shouldCheck && r.checked) {
+            r.checked = false;
+          }
+        }
+      } else if (type === 'checkbox') {
+        let nextChecked;
+        if (typeof val === 'boolean') nextChecked = val;
+        else if (typeof val === 'number') nextChecked = val !== 0;
+        else {
+          const s = StringC(val).toLowerCase();
+          nextChecked = s !== 'false' && s !== '0' && s !== '';
+        }
+        if (first.checked !== nextChecked) {
+          first.checked = nextChecked;
+          native.dispatchTrusted(first, new EventC('input', { bubbles: true, composed: true }));
+          native.dispatchTrusted(first, new EventC('change', { bubbles: true }));
+        }
+      } else if (tagName === 'select' && first.multiple) {
+        const wanted = new SetC(val.map((x) => StringC(x)));
+        let changedSelect = false;
+        for (let i = 0; i < first.options.length; i++) {
+          const opt = first.options[i];
+          const nextSel = wanted.has(opt.value);
+          if (opt.selected !== nextSel) {
+            opt.selected = nextSel;
+            changedSelect = true;
+          }
+        }
+        if (changedSelect) {
+          native.dispatchTrusted(first, new EventC('input', { bubbles: true, composed: true }));
+          native.dispatchTrusted(first, new EventC('change', { bubbles: true }));
+        }
+      } else {
+        const nextStr = StringC(val);
+        if (first.value !== nextStr) {
+          first.value = nextStr;
+          native.dispatchTrusted(first, new EventC('input', { bubbles: true, composed: true }));
+          native.dispatchTrusted(first, new EventC('change', { bubbles: true }));
+        }
+      }
+      if (!native.isActive(st.doc) || !form.isConnected) {
+        onDone(null, 'AbortError');
+        return;
+      }
+    }
+
+    const controller = new AbortControllerC();
+    st.localExecutions.set(uuid, { controller, isDeclarative: true, form, submitButton });
+
+    native.setToolActive(form, submitButton, true);
+    if (native.isActive(st.doc)) {
+      try {
+        native.dispatchTrusted(mc, new ToolActivatedEvent('toolactivated', { toolName: def.name }));
+      } catch (e) {}
+    }
+    if (!native.isActive(st.doc) || !form.isConnected) {
+      st.localExecutions.delete(uuid);
+      native.setToolActive(form, submitButton, false);
+      onDone(null, 'AbortError');
+      return;
+    }
+
+    if (!form.noValidate && !form.checkValidity()) {
+      st.localExecutions.delete(uuid);
+      native.setToolActive(form, submitButton, false);
+      onDone(null, 'OperationError');
+      return;
+    }
+
+    native.registerFormExecution(form, submitButton, uuid, autosubmit);
+    if (autosubmit) {
+      native.agentSubmitForm(form, submitButton);
+    } else if (submitButton && typeof submitButton.focus === 'function') {
+      submitButton.focus();
+    }
+  };
+
   const _invokeTool = (mc, toolId, inputArgs, uuid, onDone) => {
     const st = mcStates.get(mc);
     if (!st) {
@@ -603,6 +1035,11 @@
       return;
     }
 
+    if (def.isDeclarative) {
+      invokeDeclarativeTool(mc, st, def, inputObj, uuid, onDone);
+      return;
+    }
+
     const controller = new AbortControllerC();
     st.localExecutions.set(uuid, { controller });
 
@@ -613,14 +1050,32 @@
       toolPromise = PromiseC.reject(e);
     }
 
+    if (!native.isActive(st.doc)) {
+      st.localExecutions.delete(uuid);
+      onDone(null, 'AbortError');
+      return;
+    }
+
     apply(promiseThen, toolPromise, [
       (v) => {
         if (!st.localExecutions.has(uuid)) return;
         st.localExecutions.delete(uuid);
+        if (!native.isActive(st.doc)) {
+          onDone(null, 'AbortError');
+          return;
+        }
+        if (v === undefined) {
+          onDone('__undefined__', null);
+          return;
+        }
         let serialized;
         try {
-          serialized = jsonStringify(v);
-          if (serialized === undefined) throw new TypeErrorC('unserializable');
+          if (typeof v === 'string') {
+            serialized = v;
+          } else {
+            serialized = jsonStringify(v);
+            if (serialized === undefined) throw new TypeErrorC('unserializable');
+          }
         } catch (e) {
           onDone(null, 'OperationError');
           return;
@@ -630,13 +1085,19 @@
       (_r) => {
         if (!st.localExecutions.has(uuid)) return;
         st.localExecutions.delete(uuid);
+        if (!native.isActive(st.doc)) {
+          onDone(null, 'AbortError');
+          return;
+        }
         onDone(null, 'OperationError');
       },
     ]);
 
-    try {
-      native.dispatchTrusted(mc, new ToolActivatedEvent('toolactivated', { toolName: def.name }));
-    } catch (e) {}
+    if (native.isActive(st.doc)) {
+      try {
+        native.dispatchTrusted(mc, new ToolActivatedEvent('toolactivated', { toolName: def.name }));
+      } catch (e) {}
+    }
   };
 
   const _cancelExecution = (mc, uuid, toolName) => {
@@ -645,10 +1106,16 @@
     const local = st.localExecutions.get(uuid);
     if (!local) return;
     st.localExecutions.delete(uuid);
-    local.controller.abort();
-    try {
-      native.dispatchTrusted(mc, new ToolCancelEvent('toolcancel', { toolName }));
-    } catch (e) {}
+    if (local.isDeclarative) {
+      native.clearFormExecution(uuid);
+    } else {
+      local.controller.abort();
+    }
+    if (native.isActive(st.doc)) {
+      try {
+        native.dispatchTrusted(mc, new ToolCancelEvent('toolcancel', { toolName }));
+      } catch (e) {}
+    }
   };
 
   return {
@@ -662,5 +1129,8 @@
     _hasExposedTool,
     _invokeTool,
     _cancelExecution,
+    _syncDeclarativeTools,
+    _clearRejectedForm,
+    _handleRespondWith,
   };
 })

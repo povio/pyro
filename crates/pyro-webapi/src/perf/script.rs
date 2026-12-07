@@ -42,6 +42,7 @@ pub enum ScriptKind {
     RejectPromise,
     ClassicScript,
     ModuleScript,
+    UserEntryPoint,
 }
 
 impl ScriptKind {
@@ -53,6 +54,7 @@ impl ScriptKind {
             ScriptKind::RejectPromise => "reject-promise",
             ScriptKind::ClassicScript => "classic-script",
             ScriptKind::ModuleScript => "module-script",
+            ScriptKind::UserEntryPoint => "user-entry-point",
         }
     }
 }
@@ -65,10 +67,14 @@ pub struct ScriptRecord {
     pub source_url: String,
     pub function_name: String,
     pub char_position: i32,
+    pub source_line: i32,
+    pub source_column: i32,
     pub start: f64,
     pub duration: f64,
     pub pause: f64,
     pub forced_style_and_layout: f64,
+    pub forced_style: f64,
+    pub forced_layout: f64,
 }
 
 thread_local! {
@@ -106,6 +112,8 @@ pub enum Invoker<'a, 's> {
     Listener { event: &'a EventCore, target: TargetKey, this: Option<Object<'s>> },
     /// A script: its URL is the invoker.
     Url(&'a str),
+    /// A `performance.bind(...)` entry point: invoker is the wrapped function's name.
+    UserEntryPoint,
 }
 
 /// Times one entry point of script; dropping it records the script when it took long enough.
@@ -117,8 +125,11 @@ pub struct ScriptSpan<'a, 's> {
     func: Option<Object<'s>>,
     /// The document's clock at the start; `None`: not an entry point, or no clock (not recorded).
     start: Option<f64>,
+    counts_top_level: bool,
     paused: u64,
     synced: u64,
+    synced_style: u64,
+    synced_layout: u64,
 }
 
 impl<'a, 's> ScriptSpan<'a, 's> {
@@ -130,10 +141,41 @@ impl<'a, 's> ScriptSpan<'a, 's> {
         invoker: Invoker<'a, 's>,
         func: Option<Object<'s>>,
     ) -> Self {
-        let start = if super::loaf::ENABLED && !pyro_js::in_script() { page.event_time() } else { None };
+        let top_level = super::loaf::ENABLED && !pyro_js::in_script();
+        Self::begin_inner(page, scope, kind, invoker, func, top_level, top_level)
+    }
+
+    /// Starts timing an entry point whose immediate caller in the engine is internal JS plumbing.
+    pub fn begin_always(
+        page: &'a PageDom,
+        scope: &'a Scope<'s>,
+        kind: ScriptKind,
+        invoker: Invoker<'a, 's>,
+        func: Option<Object<'s>>,
+    ) -> Self {
+        Self::begin_inner(page, scope, kind, invoker, func, super::loaf::ENABLED, super::loaf::ENABLED)
+    }
+
+    /// Starts timing a `performance.bind` user entry point regardless of outer script nesting.
+    pub fn begin_user_entry_point(page: &'a PageDom, scope: &'a Scope<'s>, func: Option<Object<'s>>) -> Self {
+        let count_top = super::loaf::ENABLED && !pyro_js::in_script();
+        Self::begin_inner(page, scope, ScriptKind::UserEntryPoint, Invoker::UserEntryPoint, func, super::loaf::ENABLED, count_top)
+    }
+
+    fn begin_inner(
+        page: &'a PageDom,
+        scope: &'a Scope<'s>,
+        kind: ScriptKind,
+        invoker: Invoker<'a, 's>,
+        func: Option<Object<'s>>,
+        measure: bool,
+        counts_top_level: bool,
+    ) -> Self {
+        let start = if measure { page.event_time() } else { None };
         if start.is_some() {
             TIMED.with(|n| n.set(n.get() + 1));
         }
+        let (synced_style, synced_layout) = pyro_dom::layout::sync_style_and_layout_micros();
         ScriptSpan {
             page,
             scope,
@@ -141,8 +183,11 @@ impl<'a, 's> ScriptSpan<'a, 's> {
             invoker,
             func,
             start,
+            counts_top_level,
             paused: PAUSED_MICROS.with(|p| p.get()),
             synced: pyro_dom::layout::sync_micros(),
+            synced_style,
+            synced_layout,
         }
     }
 }
@@ -150,6 +195,9 @@ impl<'a, 's> ScriptSpan<'a, 's> {
 impl Drop for ScriptSpan<'_, '_> {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
+        if self.counts_top_level {
+            super::loaf::note_top_level_script(self.page, start);
+        }
         let Some(end) = self.page.event_time() else { return };
         let duration = end - start;
         if duration < MIN_SCRIPT_MS {
@@ -159,13 +207,12 @@ impl Drop for ScriptSpan<'_, '_> {
         let micros = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
         let pause = micros(PAUSED_MICROS.with(|p| p.get()), self.paused).min(duration);
         let forced = micros(pyro_dom::layout::sync_micros(), self.synced).min(duration - pause);
-        let (invoker, source_url, char_position) = match &self.invoker {
-            Invoker::Fixed(name) => ((*name).to_owned(), String::new(), -1),
-            Invoker::Url(url) => ((*url).to_owned(), (*url).to_owned(), 0),
-            Invoker::Listener { event, target, this } => {
-                (listener_invoker(self.page, self.scope, *target, &event.state.borrow().ty, *this), String::new(), -1)
-            }
-        };
+        let (now_style, now_layout) = pyro_dom::layout::sync_style_and_layout_micros();
+        let mut forced_style = micros(now_style, self.synced_style).min(forced);
+        let forced_layout = micros(now_layout, self.synced_layout).min((forced - forced_style).max(0.0));
+        if forced_style + forced_layout > forced {
+            forced_style = (forced - forced_layout).max(0.0);
+        }
         // A bound function's name ("bound f") names its target, whose script may be another
         // origin's: hidden, as an opaque script's function name is.
         let function_name = self
@@ -173,6 +220,14 @@ impl Drop for ScriptSpan<'_, '_> {
             .map(|f| self.scope.function_name(f))
             .filter(|name| !name.starts_with("bound "))
             .unwrap_or_default();
+        let (invoker, source_url, char_position, source_line, source_column) = match &self.invoker {
+            Invoker::Fixed(name) => ((*name).to_owned(), String::new(), -1, -1, -1),
+            Invoker::Url(url) => ((*url).to_owned(), (*url).to_owned(), 0, 1, 1),
+            Invoker::Listener { event, target, this } => {
+                (listener_invoker(self.page, self.scope, *target, &event.state.borrow().ty, *this), String::new(), -1, -1, -1)
+            }
+            Invoker::UserEntryPoint => (function_name.clone(), String::new(), -1, -1, -1),
+        };
         super::loaf::push_script(
             self.page,
             ScriptRecord {
@@ -181,10 +236,14 @@ impl Drop for ScriptSpan<'_, '_> {
                 source_url,
                 function_name,
                 char_position,
+                source_line,
+                source_column,
                 start,
                 duration,
                 pause,
                 forced_style_and_layout: forced,
+                forced_style,
+                forced_layout,
             },
         );
     }
@@ -193,6 +252,9 @@ impl Drop for ScriptSpan<'_, '_> {
 /// `<TAG>#id.on<type>` for an element with an id, `<TAG>[src="…"].on<type>` with a `src`, else
 /// `<TAG>.on<type>`; a target that is no element is named by its interface (`XMLHttpRequest`).
 fn listener_invoker(page: &PageDom, scope: &Scope<'_>, target: TargetKey, ty: &str, this: Option<Object<'_>>) -> String {
+    if page.window_target() == Some(target) {
+        return format!("Window.on{ty}");
+    }
     let element = {
         let dom = page.dom.borrow();
         dom.key_node(target).and_then(|id| {
@@ -233,8 +295,12 @@ impl JsClass for PerformanceScriptTiming {
         def.getter("sourceURL", |s, d| Ok(s.string(&d.record.source_url)));
         def.getter("sourceFunctionName", |s, d| Ok(s.string(&d.record.function_name)));
         def.getter("sourceCharPosition", |s, d| Ok(s.number(f64::from(d.record.char_position))));
+        def.getter("sourceLine", |s, d| Ok(s.number(f64::from(d.record.source_line))));
+        def.getter("sourceColumn", |s, d| Ok(s.number(f64::from(d.record.source_column))));
         def.getter("pauseDuration", |s, d| Ok(s.number(d.record.pause)));
         def.getter("forcedStyleAndLayoutDuration", |s, d| Ok(s.number(d.record.forced_style_and_layout)));
+        def.getter("forcedStyleDuration", |s, d| Ok(s.number(d.record.forced_style)));
+        def.getter("forcedLayoutDuration", |s, d| Ok(s.number(d.record.forced_layout)));
         // Every script entry here ran in the realm that observes it: its own window.
         def.getter("window", |s, _d| Ok(s.global().value()));
         def.method("toJSON", 0, |s, d, _a| {
@@ -251,8 +317,12 @@ impl JsClass for PerformanceScriptTiming {
             o.set("sourceURL", s.string(&r.source_url))?;
             o.set("sourceFunctionName", s.string(&r.function_name))?;
             o.set("sourceCharPosition", s.number(f64::from(r.char_position)))?;
+            o.set("sourceLine", s.number(f64::from(r.source_line)))?;
+            o.set("sourceColumn", s.number(f64::from(r.source_column)))?;
             o.set("pauseDuration", s.number(r.pause))?;
             o.set("forcedStyleAndLayoutDuration", s.number(r.forced_style_and_layout))?;
+            o.set("forcedStyleDuration", s.number(r.forced_style))?;
+            o.set("forcedLayoutDuration", s.number(r.forced_layout))?;
             Ok(o.value())
         });
     }

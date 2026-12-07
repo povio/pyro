@@ -781,6 +781,13 @@ pub const ANIMATED_IMAGE: ElementState = ElementState::FULLSCREEN_KEYBOARD_LOCK;
 /// pyro: the element state `:active-view-transition` matches.
 pub const ACTIVE_VIEW_TRANSITION_ROOT: ElementState = ElementState::DRAGOVER;
 
+/// pyro: `:tool-form-active` and `:tool-submit-active` (WebMCP). Two Gecko-only bits Servo never
+/// sets stand for the states.
+/// pyro: the element state `:tool-form-active` matches.
+pub const TOOL_FORM_ACTIVE: ElementState = ElementState::AUTOFILL_PREVIEW;
+/// pyro: the element state `:tool-submit-active` matches.
+pub const TOOL_SUBMIT_ACTIVE: ElementState = ElementState::VALUE_EMPTY;
+
 /// The type used for storing `:lang` arguments.
 pub type Lang = Box<str>;
 
@@ -875,6 +882,10 @@ pub enum NonTSPseudoClass {
     Granted,
     /// pyro: `:xr-overlay`, the active WebXR DOM overlay element.
     XrOverlay,
+    /// pyro: `:tool-form-active` (WebMCP).
+    ToolFormActive,
+    /// pyro: `:tool-submit-active` (WebMCP).
+    ToolSubmitActive,
     Open,
     Optional,
     OutOfRange,
@@ -1057,6 +1068,8 @@ impl ToCss for NonTSPseudoClass {
             Self::InterestTarget => ":interest-target",
             Self::Granted => ":granted",
             Self::XrOverlay => ":xr-overlay",
+            Self::ToolFormActive => ":tool-form-active",
+            Self::ToolSubmitActive => ":tool-submit-active",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
             Self::ReadWrite => ":read-write",
@@ -1118,6 +1131,8 @@ impl NonTSPseudoClass {
             Self::Granted => GRANTED,
             Self::XrOverlay => XR_OVERLAY,
             Self::AnimatedImage => ANIMATED_IMAGE,
+            Self::ToolFormActive => TOOL_FORM_ACTIVE,
+            Self::ToolSubmitActive => TOOL_SUBMIT_ACTIVE,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -1268,6 +1283,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "granted" => NonTSPseudoClass::Granted,
             "xr-overlay" => NonTSPseudoClass::XrOverlay,
             "animated-image" => NonTSPseudoClass::AnimatedImage,
+            "tool-form-active" => NonTSPseudoClass::ToolFormActive,
+            "tool-submit-active" => NonTSPseudoClass::ToolSubmitActive,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,

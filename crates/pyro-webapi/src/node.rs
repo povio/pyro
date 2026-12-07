@@ -2271,7 +2271,7 @@ impl JsClass for Document {
             node_value(s, n.page(), e)
         });
         def.getter("styleSheets", crate::css::style_sheets);
-        def.getter("timeline", |s, n| crate::animations::timeline(s, n.page()));
+        def.getter("timeline", |s, n| crate::animations::timeline_for(s, n));
         def.getter("fragmentDirective", |s, n| crate::highlights::fragment_directive(s, n.page()));
         def.method("getAnimations", 0, |s, n, _a| {
             let root = wrap_node(s, n.page(), n.id)?.value();

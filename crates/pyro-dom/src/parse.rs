@@ -849,6 +849,11 @@ impl<A: DomAccess> Sink<A> {
             local_name!("style") | local_name!("link") => {
                 d.removal_resource_seen = true;
             }
+            local_name!("form")
+                if attrs.iter().any(|a| a.name.ns == ns!() && &*a.name.local == "toolname") =>
+            {
+                d.tool_forms_seen = true;
+            }
             local_name!("animate") if name.ns == markup5ever::ns!(svg) => d.smil_seen = true,
             _ if name.ns == markup5ever::ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => d.smil_seen = true,
             _ => {}

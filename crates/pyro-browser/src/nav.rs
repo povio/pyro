@@ -3828,6 +3828,7 @@ impl JsClass for Performance {
             let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
             resolve.call(Some(promise), &[result.value()])
         });
+        def.method("bind", 1, |s, p, a| pyro_webapi::performance::bind_callback(s, &p.target.page, &a));
     }
 }
 

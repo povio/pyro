@@ -148,6 +148,8 @@ pub enum PseudoClass {
     Granted,
     XrOverlay,
     AnimatedImage,
+    ToolFormActive,
+    ToolSubmitActive,
     InRange,
     OutOfRange,
     UserValid,
@@ -212,6 +214,8 @@ impl ToCss for PseudoClass {
             Granted => ":granted",
             XrOverlay => ":xr-overlay",
             AnimatedImage => ":animated-image",
+            ToolFormActive => ":tool-form-active",
+            ToolSubmitActive => ":tool-submit-active",
             InRange => ":in-range",
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
@@ -319,6 +323,8 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("granted", Granted),
                 ("xr-overlay", XrOverlay),
                 ("animated-image", AnimatedImage),
+                ("tool-form-active", ToolFormActive),
+                ("tool-submit-active", ToolSubmitActive),
                 ("in-range", InRange),
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
@@ -1060,6 +1066,8 @@ impl Dom {
             Granted => self.is_granted_idx(idx),
             XrOverlay => self.is_xr_overlay_idx(idx),
             AnimatedImage => self.is_animated_image_idx(idx),
+            ToolFormActive => self.is_tool_form_active_idx(idx),
+            ToolSubmitActive => self.is_tool_submit_active_idx(idx),
         }
     }
 

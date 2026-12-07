@@ -364,6 +364,36 @@ pub fn property_kind(name: &str) -> Option<(String, u8)> {
     })
 }
 
+/// Expands `name` (longhand, shorthand, logical, or custom) into its physical longhand names
+/// given `writing_mode` and `direction`.
+pub fn physical_longhands(name: &str, writing_mode: &str, direction: &str) -> Vec<String> {
+    use style::logical_geometry::WritingMode;
+    use style::properties::PropertyDeclarationId as Id;
+    let Some(id) = property_id(name) else { return Vec::new() };
+    let mut wm = WritingMode::empty();
+    let rtl = direction.eq_ignore_ascii_case("rtl");
+    match writing_mode {
+        "vertical-rl" => wm.insert(WritingMode::WRITING_MODE_VERTICAL_RL),
+        "vertical-lr" => wm.insert(WritingMode::WRITING_MODE_VERTICAL_LR),
+        "sideways-rl" => wm.insert(WritingMode::WRITING_MODE_SIDEWAYS_RL),
+        "sideways-lr" => wm.insert(WritingMode::WRITING_MODE_SIDEWAYS_LR),
+        _ => {}
+    }
+    if rtl {
+        wm.insert(WritingMode::RTL);
+        if !writing_mode.eq_ignore_ascii_case("sideways-lr") {
+            wm.insert(WritingMode::INLINE_REVERSED);
+        }
+    } else if writing_mode.eq_ignore_ascii_case("sideways-lr") {
+        wm.insert(WritingMode::INLINE_REVERSED);
+    }
+    match id.as_shorthand() {
+        Ok(s) => s.longhands().map(|l| l.to_physical(wm).name().to_owned()).collect(),
+        Err(Id::Longhand(l)) => vec![l.to_physical(wm).name().to_owned()],
+        Err(Id::Custom(_)) => vec![name.to_owned()],
+    }
+}
+
 /// `value` parsed as the property `name` and serialized as a declaration block of it alone
 /// serializes the property (CSS Typed OM `CSSStyleValue.parse`): `None` when `name` is no property
 /// or `value` is invalid for it; `Some("")` when a shorthand's value has no serialization.

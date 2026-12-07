@@ -233,6 +233,8 @@ pub struct Dom {
     pub(crate) iframe_seen: bool,
     /// True once any `<style>`, `<link>`, or `<script>` was created.
     pub(crate) removal_resource_seen: bool,
+    /// True once any `<form>` or element with `toolname` was created or mutated.
+    pub tool_forms_seen: bool,
     /// The generation a new slot starts at: above that of every slot the
     /// store gave back (`release_free_tail`), so a `NodeId` of a node that
     /// lived at the index before never names the node made there after.
@@ -483,6 +485,7 @@ impl Dom {
             free_texts: Vec::new(),
             iframe_seen: false,
             removal_resource_seen: false,
+            tool_forms_seen: false,
             version: 0,
             tree_version: 0,
             style_text_revision: 0,

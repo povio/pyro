@@ -72,6 +72,8 @@ pub(crate) const PYRO_STATES: ElementState = ElementState::VALID
     .union(style::selector_parser::INTEREST_TARGET)
     .union(style::selector_parser::GRANTED)
     .union(style::selector_parser::XR_OVERLAY)
+    .union(style::selector_parser::TOOL_FORM_ACTIVE)
+    .union(style::selector_parser::TOOL_SUBMIT_ACTIVE)
     .union(ElementState::FULLSCREEN)
     .union(ElementState::PICTURE_IN_PICTURE);
 
@@ -105,6 +107,8 @@ pub(crate) fn pyro_state_bits(value: Option<&str>) -> ElementState {
             "granted" => style::selector_parser::GRANTED,
             "xr-overlay" => style::selector_parser::XR_OVERLAY,
             "animated-image" => style::selector_parser::ANIMATED_IMAGE,
+            "tool-form-active" => style::selector_parser::TOOL_FORM_ACTIVE,
+            "tool-submit-active" => style::selector_parser::TOOL_SUBMIT_ACTIVE,
             // pyro: an element whose fullscreen flag is set (`:fullscreen`).
             "fullscreen" => ElementState::FULLSCREEN,
             // pyro: the video in Picture-in-Picture (`:picture-in-picture`).

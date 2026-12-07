@@ -183,6 +183,10 @@ pub struct EventFields {
     /// `SubmitEvent.submitter`, and the `source` of `ToggleEvent` and
     /// `CommandEvent` (one event never has both).
     pub submitter: Option<TargetKey>,
+    /// WebMCP: whether this submit event was invoked by an AI agent/tool, and its execution uuid.
+    pub agent_invoked: bool,
+    pub tool_exec_uuid: Option<u64>,
+    pub tool_responded: bool,
     pub state: Option<Persistent>,
     /// `PopStateEvent.hasUAVisualTransition` (false for every popstate the browser fires: it
     /// draws no visual transition).
@@ -2315,6 +2319,29 @@ impl JsClass for SubmitEvent {
         def.getter("submitter", |s, e| {
             let k = e.fields.borrow().submitter;
             target_value(s, &e.page, k)
+        });
+        def.getter("agentInvoked", |s, e| Ok(s.boolean(e.fields.borrow().agent_invoked)));
+        def.method("respondWith", 1, |s, e, a| {
+            a.require(1, "SubmitEvent.respondWith")?;
+            let (agent_invoked, already_responded, uuid) = {
+                let f = e.fields.borrow();
+                (f.agent_invoked, f.tool_responded, f.tool_exec_uuid)
+            };
+            let (dispatching, canceled) = {
+                let st = e.state.borrow();
+                (st.phase as u16 != 0, st.canceled)
+            };
+            if !agent_invoked || !dispatching || !canceled || already_responded {
+                return Err(JsError::dom(
+                    "InvalidStateError",
+                    "Failed to execute 'respondWith' on 'SubmitEvent': respondWith() can only be called during a canceled agent-invoked submit event.",
+                ));
+            }
+            e.fields.borrow_mut().tool_responded = true;
+            if let Some(uuid) = uuid {
+                crate::webmcp::declarative_respond_with(s, &e.page, uuid, a.get(0))?;
+            }
+            Ok(s.undefined())
         });
     }
 }

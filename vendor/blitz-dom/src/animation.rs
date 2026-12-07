@@ -944,9 +944,56 @@ impl BaseDocument {
                         element.pseudos[i] = PseudoState::default();
                         continue;
                     }
-                    let Some(pseudo_style) = node.borrow_data().and_then(|d| d.styles.pseudos.get(pseudo).cloned()) else {
-                        continue;
-                    };
+                    let pseudo_style = node
+                        .borrow_data()
+                        .and_then(|d| d.styles.pseudos.get(pseudo).cloned())
+                        .unwrap_or_else(|| {
+                            // Non-generating `::before`/`::after` (e.g. without `content:`): match
+                            // stateless pseudo rules if any exist, else inherit from `style`.
+                            let mut caches = selectors::context::SelectorCaches::default();
+                            let mut matching = selectors::matching::MatchingContext::<style::selector_parser::SelectorImpl>::new(
+                                selectors::matching::MatchingMode::ForStatelessPseudoElement,
+                                None,
+                                &mut caches,
+                                shared.stylist.quirks_mode(),
+                                selectors::context::NeedsSelectorFlags::No,
+                                selectors::context::MatchingForInvalidation::No,
+                            );
+                            matching.extra_data.originating_element_style = Some(&style);
+                            let anim_decls = style::properties::AnimationDeclarations::default();
+                            let mut decls = style::applicable_declarations::ApplicableDeclarationList::new();
+                            shared.stylist.push_applicable_declarations(
+                                node,
+                                Some(pseudo),
+                                None,
+                                None,
+                                &anim_decls,
+                                RuleInclusion::All,
+                                &mut decls,
+                                &mut matching,
+                            );
+                            let (rules, flags) = if !decls.is_empty() {
+                                (
+                                    shared.stylist.rule_tree().compute_rule_node(&mut decls, &shared.guards),
+                                    matching.extra_data.cascade_input_flags,
+                                )
+                            } else {
+                                (shared.stylist.rule_tree().root().clone(), Default::default())
+                            };
+                            let inputs = CascadeInputs {
+                                rules: Some(rules),
+                                visited_rules: None,
+                                flags,
+                                included_cascade_flags: RuleCascadeFlags::empty(),
+                            };
+                            shared.stylist.compute_pseudo_element_style_with_inputs(
+                                inputs,
+                                pseudo,
+                                &shared.guards,
+                                Some(&style),
+                                Some(node),
+                            )
+                        });
                     let rules = shared.stylist.rule_tree().remove_animation_rules(pseudo_style.rules());
                     let parent = &*style as *const ComputedValues as usize;
                     let ps = &mut element.pseudos[i];

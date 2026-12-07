@@ -53,13 +53,39 @@ where
         "ViewTimeline",
         "TimelineTrigger",
         "WorkletAnimation",
+        "GroupEffect",
+        "SequenceEffect",
+        "AnimationNodeList",
     );
 }
 
 fn global<'s>(s: &Scope<'s>, page: &Rc<PageDom>, name: &str) -> JsResult<Value<'s>> {
-    let value = module(s, page)?.get(name)?;
+    let value = if matches!(name, "GroupEffect" | "SequenceEffect" | "AnimationNodeList") {
+        group_classes(s, page)?.get(name)?
+    } else {
+        module(s, page)?.get(name)?
+    };
     replace(s, page, name, value)?;
     Ok(value)
+}
+
+fn group_classes<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
+    let navigator = crate::window::navigator(s, page)?.as_object().ok_or_else(unavailable)?;
+    if let Some(groups) = s.get_hidden(navigator, "lpAnimGroups")?.and_then(|v| v.as_object()) {
+        return Ok(groups);
+    }
+    let factory = s
+        .kept_value("anim group classes")
+        .and_then(|v| v.as_object())
+        .ok_or_else(unavailable)?;
+    let page_clone = Rc::clone(page);
+    let ensure_impl = s.function("ensureAnimGroups", move |s, _this, _a| {
+        let m = module(s, &page_clone)?;
+        m.get("_groupImpl")
+    })?;
+    let groups = factory.call(None, &[ensure_impl.value()])?;
+    s.set_hidden(navigator, "lpAnimGroups", groups)?;
+    groups.as_object().ok_or_else(unavailable)
 }
 
 /// Shadows the accessor with the interface object's usual data property.
@@ -137,6 +163,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.number(page.timeline_now_ms()))
     })?;
     natives.set_atom("now", now.value())?;
+    let group_fn = s.function("groupClasses", |s, _this, _a| {
+        let page = page_of(s)?;
+        Ok(group_classes(s, &page)?.value())
+    })?;
+    natives.set_atom("groupClasses", group_fn.value())?;
     let req_render = s.function("requestRenderingUpdate", |s, _this, _a| {
         if let Ok(page) = page_of(s) {
             if let Some(hooks) = page.hooks() {
@@ -420,6 +451,34 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("destroyWorkletAnimator", destroy_worklet.value())?;
+    let has_browsing_context = s.function("hasBrowsingContext", |s, _this, args| {
+        let Some(id) = crate::node::opt_node_arg(s, args.get(0), "hasBrowsingContext")? else {
+            return Ok(s.boolean(false));
+        };
+        let page = page_of(s)?;
+        if !page.is_fully_active() {
+            return Ok(s.boolean(false));
+        }
+        let dom = page.dom.borrow();
+        let owner = dom.owner_document(id).ok().flatten().unwrap_or(id);
+        Ok(s.boolean(owner == page.document()))
+    })?;
+    natives.set_atom("hasBrowsingContext", has_browsing_context.value())?;
+    let physical_properties = s.function("physicalProperties", |s, _this, args| {
+        let prop = args.get(0).to_string()?;
+        let wm = args.get(1).as_string();
+        let dir = args.get(2).as_string();
+        let list: Vec<Value<'_>> = pyro_dom::stylo::declarations::physical_longhands(
+            &prop,
+            wm.as_deref().unwrap_or("horizontal-tb"),
+            dir.as_deref().unwrap_or("ltr"),
+        )
+        .into_iter()
+        .map(|p| s.string(&p))
+        .collect();
+        Ok(s.array(&list)?.value())
+    })?;
+    natives.set_atom("physicalProperties", physical_properties.value())?;
     Ok(natives)
 }
 
@@ -663,4 +722,20 @@ pub(crate) fn run_object<'s>(s: &Scope<'s>, id: u64) -> JsResult<Value<'s>> {
 /// `document.timeline`: the realm's default document timeline.
 pub(crate) fn timeline<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
     call(module(s, page)?, "timeline", &[])
+}
+
+/// `Document.prototype.timeline`: active realm timeline for the browsing context's active
+/// document, or a per-Document inactive `DocumentTimeline` otherwise.
+pub(crate) fn timeline_for<'s>(s: &Scope<'s>, n: &crate::node::NodeData) -> JsResult<Value<'s>> {
+    let page = n.page();
+    if n.id == page.document() && page.is_fully_active() {
+        return timeline(s, &page);
+    }
+    let doc_obj = crate::node::wrap_node(s, &page, n.id)?;
+    if let Some(tl) = s.get_hidden(doc_obj, "lpDocTimeline")? {
+        return Ok(tl);
+    }
+    let tl = call(module(s, &page)?, "inactiveTimeline", &[])?;
+    s.set_hidden(doc_obj, "lpDocTimeline", tl)?;
+    Ok(tl)
 }

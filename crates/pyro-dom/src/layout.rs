@@ -695,12 +695,36 @@ thread_local! {
     /// Microseconds this thread spent bringing a geometry source up to its document (style and
     /// layout): Long Animation Frames' `forcedStyleAndLayoutDuration` is the share a script made.
     static SYNC_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SYNC_STYLE_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SYNC_LAYOUT_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static STYLE_LAYOUT_TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables per-phase style and layout microsecond tracking for LoAF.
+pub fn set_style_layout_timing(on: bool) {
+    STYLE_LAYOUT_TIMING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether LoAF style and layout tracking is enabled.
+pub fn style_layout_timing() -> bool {
+    STYLE_LAYOUT_TIMING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Microseconds all geometry-source syncs of this thread took so far; the difference around a
 /// script is the style and layout work it forced.
 pub fn sync_micros() -> u64 {
     SYNC_MICROS.with(|t| t.get())
+}
+
+/// Cumulative `(style_micros, layout_micros)` recorded on this thread.
+pub fn sync_style_and_layout_micros() -> (u64, u64) {
+    (SYNC_STYLE_MICROS.with(|t| t.get()), SYNC_LAYOUT_MICROS.with(|t| t.get()))
+}
+
+pub(crate) fn record_sync_style_micros(us: u64) {
+    SYNC_STYLE_MICROS.with(|t| t.set(t.get().saturating_add(us)));
+    SYNC_MICROS.with(|t| t.set(t.get().saturating_add(us)));
 }
 
 /// Installs the factory of geometry sources for this thread's new documents.
@@ -828,13 +852,21 @@ impl Layout {
         }
         if self.external_synced.get() != Some(key) || source.layout_stale() || self.style.animations_changed_for_layout() {
             let started = std::time::Instant::now();
+            let (s0, l0) = source.style_and_layout_nanos();
             self.style.before_recalc(dom);
             source.sync(dom, self);
+            let (s1, l1) = source.style_and_layout_nanos();
             self.external_synced.set(Some(key));
             self.syncs.set(self.syncs.get() + 1);
             self.style.engine_synced(dom);
             self.style.animations_laid_out();
-            SYNC_MICROS.with(|t| t.set(t.get().saturating_add(started.elapsed().as_micros() as u64)));
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            let ds = (s1.saturating_sub(s0) / 1000).min(elapsed_us);
+            let style_us = ds;
+            let layout_us = if l1 > l0 || ds == 0 { elapsed_us - style_us } else { 0 };
+            SYNC_STYLE_MICROS.with(|t| t.set(t.get().saturating_add(style_us)));
+            SYNC_LAYOUT_MICROS.with(|t| t.set(t.get().saturating_add(layout_us)));
+            SYNC_MICROS.with(|t| t.set(t.get().saturating_add(elapsed_us)));
             if self.mobile.is_some() {
                 // Blink's contents size is whole px (`LayoutView::DocumentRect`).
                 self.contents_width.set(source.document_size().map(|(w, _)| w.round() as f32));
