@@ -400,6 +400,75 @@ impl ToCss for StyleFeaturePlain {
     }
 }
 
+fn with_powerless_as_missing(mut c: crate::color::AbsoluteColor) -> crate::color::AbsoluteColor {
+    use crate::color::{ColorFlags, ColorSpace, convert};
+    match c.color_space {
+        ColorSpace::Lch if c.c1().is_some_and(|chroma| chroma <= convert::LCH_CHROMA_EPSILON) => {
+            c.components.2 = 0.0;
+            c.flags.insert(ColorFlags::C2_IS_NONE);
+        },
+        ColorSpace::Oklch if c.c1().is_some_and(|chroma| chroma <= convert::OKLCH_CHROMA_EPSILON) => {
+            c.components.2 = 0.0;
+            c.flags.insert(ColorFlags::C2_IS_NONE);
+        },
+        ColorSpace::Hsl if c.c1().is_some_and(|s| s == 0.0)
+            || c.c2().is_some_and(|l| l == 0.0 || l == 100.0) =>
+        {
+            c.components.0 = 0.0;
+            c.flags.insert(ColorFlags::C0_IS_NONE);
+        },
+        ColorSpace::Hwb if c.c1().zip(c.c2()).is_some_and(|(w, b)| w + b >= 100.0) => {
+            c.components.0 = 0.0;
+            c.flags.insert(ColorFlags::C0_IS_NONE);
+        },
+        _ => {},
+    }
+    c
+}
+
+fn computed_color_matches(a: &computed::Color, b: &computed::Color) -> bool {
+    if let (Some(aa), Some(ab)) = (a.as_absolute(), b.as_absolute()) {
+        if aa.color_space == ab.color_space {
+            return with_powerless_as_missing(*aa) == with_powerless_as_missing(*ab);
+        }
+    }
+    a == b
+}
+
+fn computed_component_matches(
+    a: &crate::properties_and_values::value::ComputedValueComponent,
+    b: &crate::properties_and_values::value::ComputedValueComponent,
+) -> bool {
+    use crate::properties_and_values::value::GenericValueComponent as C;
+    match (a, b) {
+        (C::Color(ca), C::Color(cb)) => computed_color_matches(ca, cb),
+        _ => a == b,
+    }
+}
+
+fn registered_values_match(
+    a: Option<&ComputedRegisteredValue>,
+    b: Option<&ComputedRegisteredValue>,
+) -> bool {
+    use crate::properties_and_values::value::ValueInner;
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.is_none() && b.is_none();
+    };
+    match (&a.v, &b.v) {
+        (ValueInner::Component(ca), ValueInner::Component(cb)) => computed_component_matches(ca, cb),
+        (ValueInner::List(la), ValueInner::List(lb)) => {
+            la.multiplier == lb.multiplier
+                && la.components.len() == lb.components.len()
+                && la
+                    .components
+                    .iter()
+                    .zip(lb.components.iter())
+                    .all(|(ca, cb)| computed_component_matches(ca, cb))
+        },
+        _ => a == b,
+    }
+}
+
 impl StyleFeaturePlain {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         let ident = input.expect_ident()?;
@@ -438,22 +507,28 @@ impl StyleFeaturePlain {
         let initial = context.stylist.get_custom_property_initial_values().get(registration, &self.name);
         let inherited = ctx.builder.inherited_style.custom_properties().get(registration, &self.name);
         match &self.value {
-            StyleFeatureValue::Typed(value) => current == Some(&value.as_ref().to_computed_value(ctx)),
-            StyleFeatureValue::Value(None) => current != initial,
+            StyleFeatureValue::Typed(value) => {
+                registered_values_match(current, Some(&value.as_ref().to_computed_value(ctx)))
+            },
+            StyleFeatureValue::Value(None) => !registered_values_match(current, initial),
             StyleFeatureValue::Value(Some(value)) => {
                 let query = custom_properties::compute_variable_value(value, registration, ctx, None);
-                query.is_some() && query.as_ref() == current
-            }
-            StyleFeatureValue::Keyword(CSSWideKeyword::Initial) => current == initial,
+                query.is_some() && registered_values_match(query.as_ref(), current)
+            },
+            StyleFeatureValue::Keyword(CSSWideKeyword::Initial) => {
+                registered_values_match(current, initial)
+            },
             StyleFeatureValue::Keyword(CSSWideKeyword::Inherit) => {
                 *attr_tainted |= inherited.is_some_and(|v| v.attr_tainted);
-                current == inherited
-            }
+                registered_values_match(current, inherited)
+            },
             StyleFeatureValue::Keyword(CSSWideKeyword::Unset) if registration.inherits() => {
                 *attr_tainted |= inherited.is_some_and(|v| v.attr_tainted);
-                current == inherited
-            }
-            StyleFeatureValue::Keyword(CSSWideKeyword::Unset) => current == initial,
+                registered_values_match(current, inherited)
+            },
+            StyleFeatureValue::Keyword(CSSWideKeyword::Unset) => {
+                registered_values_match(current, initial)
+            },
             StyleFeatureValue::Keyword(_) => false,
         }
     }
@@ -500,7 +575,7 @@ impl StyleFeaturePlain {
             /* property_id */ None,
         )
         .ok();
-        computed.as_ref() == current_value
+        registered_values_match(computed.as_ref(), current_value)
     }
 
     fn matches(
@@ -517,7 +592,9 @@ impl StyleFeaturePlain {
             .inherited_custom_properties()
             .get(registration, &self.name);
         KleeneValue::from(match self.value {
-            StyleFeatureValue::Typed(ref value) => current_value == Some(&value.as_ref().to_computed_value(ctx)),
+            StyleFeatureValue::Typed(ref value) => {
+                registered_values_match(current_value, Some(&value.as_ref().to_computed_value(ctx)))
+            },
             StyleFeatureValue::Value(Some(ref v)) => {
                 if ctx.container_info.is_none() {
                     // If no container, custom props are guaranteed-unknown.
@@ -537,14 +614,16 @@ impl StyleFeaturePlain {
                         current_value,
                     )
                 } else {
-                    custom_properties::compute_variable_value(
-                        v,
-                        registration,
-                        ctx,
-                        /* property_id */ None,
+                    registered_values_match(
+                        custom_properties::compute_variable_value(
+                            v,
+                            registration,
+                            ctx,
+                            /* property_id */ None,
+                        )
+                        .as_ref(),
+                        current_value,
                     )
-                    .as_ref()
-                        == current_value
                 }
             },
             StyleFeatureValue::Value(None) => current_value.is_some(),
@@ -559,7 +638,7 @@ impl StyleFeaturePlain {
                                 ctx,
                                 /* property_id */ None,
                             );
-                            v.as_ref() == current_value
+                            registered_values_match(v.as_ref(), current_value)
                         } else {
                             current_value.is_none()
                         }

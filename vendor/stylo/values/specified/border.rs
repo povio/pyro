@@ -147,6 +147,8 @@ pub enum LineWidth {
     Medium,
     /// `thick`
     Thick,
+    /// `hairline` (CSS Borders 4)
+    Hairline,
     /// `<length>`
     Length(NonNegativeLength),
 }
@@ -172,6 +174,7 @@ impl LineWidth {
             "thin" => Self::Thin,
             "medium" => Self::Medium,
             "thick" => Self::Thick,
+            "hairline" => Self::Hairline,
         })
     }
 }
@@ -192,6 +195,7 @@ impl ToComputedValue for LineWidth {
             Self::Thin => Au::from_f32_px(context.builder.effective_zoom.zoom(1.0)),
             Self::Medium => Au::from_f32_px(context.builder.effective_zoom.zoom(3.0)),
             Self::Thick => Au::from_f32_px(context.builder.effective_zoom.zoom(5.0)),
+            Self::Hairline => Au(context.device().app_units_per_device_pixel().max(1).min(app_units::AU_PER_PX)),
             Self::Length(ref length) => Au::from_f32_px(length.to_computed_value(context).px()),
         }
     }

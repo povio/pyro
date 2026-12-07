@@ -869,26 +869,30 @@ pub const PAGE_MARGIN_RULES: &[&str] = &[
 /// A page selector list as `CSSPageRule.selectorText` serializes it (`name:first`, pseudo-pages
 /// lowercased), or `None` when it is invalid.
 pub fn page_selector(text: &str) -> Option<String> {
-    let mut out = Vec::new();
-    for part in text.split(',') {
-        let part = part.trim_matches(|c: char| c.is_ascii_whitespace());
-        let (name, pseudos) = part.split_at(part.find(':').unwrap_or(part.len()));
-        let ident = |n: &str| n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '\\' || !c.is_ascii());
-        if !ident(name) || (name.is_empty() && pseudos.is_empty() && text.contains(',')) {
-            return None;
-        }
-        let mut serialized = name.to_owned();
-        for pseudo in pseudos.split(':').skip(1) {
-            let lower = pseudo.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "first" | "left" | "right" | "blank") {
-                return None;
-            }
-            serialized.push(':');
-            serialized.push_str(&lower);
-        }
-        out.push(serialized);
+    use style::parser::{Parse as _, ParserContext};
+    use style::stylesheets::{CssRuleType, Origin, PageSelectors};
+    use style_traits::ToCss as _;
+    let mut parser = Parser::new(text);
+    if parser.is_exhausted() {
+        return Some(String::new());
     }
-    Some(out.join(", "))
+    let url = crate::stylo::url_data();
+    let ctx = ParserContext::new(
+        Origin::Author,
+        &url,
+        Some(CssRuleType::Page),
+        style_traits::ParsingMode::DEFAULT,
+        style::context::QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    let parsed = PageSelectors::parse(&ctx, &mut parser).ok()?;
+    if parser.expect_exhausted().is_err() {
+        return None;
+    }
+    Some(parsed.to_css_string())
 }
 
 /// The end (exclusive) of the string or comment token starting at `i` of `b`, or `i` when none starts there.

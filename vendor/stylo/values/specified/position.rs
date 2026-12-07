@@ -2452,7 +2452,7 @@ pub enum FrameSizing {
     ContentInlineSize,
 }
 
-/// https://drafts.csswg.org/css-images/#propdef-object-fit
+/// https://drafts.csswg.org/css-images-4/#propdef-object-fit
 #[allow(missing_docs)]
 #[derive(
     Clone,
@@ -2463,15 +2463,11 @@ pub enum FrameSizing {
     FromPrimitive,
     Hash,
     MallocSizeOf,
-    Parse,
     PartialEq,
     Serialize,
-    SpecifiedValueInfo,
     ToComputedValue,
-    ToCss,
     ToResolvedValue,
     ToShmem,
-    ToTyped,
 )]
 #[repr(u8)]
 pub enum ObjectFit {
@@ -2480,4 +2476,81 @@ pub enum ObjectFit {
     Cover,
     None,
     ScaleDown,
+    CoverScaleDown,
+}
+
+impl Parse for ObjectFit {
+    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        let first = try_match_ident_ignore_ascii_case! { input,
+            "fill" => Self::Fill,
+            "none" => Self::None,
+            "contain" => Self::Contain,
+            "cover" => Self::Cover,
+            "scale-down" => Self::ScaleDown,
+        };
+        match first {
+            Self::Fill | Self::None => Ok(first),
+            Self::Contain => {
+                if input.try_parse(|i| i.expect_ident_matching("scale-down")).is_ok() {
+                    Ok(Self::ScaleDown)
+                } else {
+                    Ok(Self::Contain)
+                }
+            },
+            Self::Cover => {
+                if input.try_parse(|i| i.expect_ident_matching("scale-down")).is_ok() {
+                    Ok(Self::CoverScaleDown)
+                } else {
+                    Ok(Self::Cover)
+                }
+            },
+            Self::ScaleDown => {
+                if let Ok(other) = input.try_parse(|i| {
+                    Ok(try_match_ident_ignore_ascii_case! { i,
+                        "contain" => Self::ScaleDown,
+                        "cover" => Self::CoverScaleDown,
+                    })
+                }) {
+                    Ok(other)
+                } else {
+                    Ok(Self::ScaleDown)
+                }
+            },
+            Self::CoverScaleDown => unreachable!(),
+        }
+    }
+}
+
+impl ToCss for ObjectFit {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        dest.write_str(match *self {
+            Self::Fill => "fill",
+            Self::Contain => "contain",
+            Self::Cover => "cover",
+            Self::None => "none",
+            Self::ScaleDown => "scale-down",
+            Self::CoverScaleDown => "cover scale-down",
+        })
+    }
+}
+
+impl style_traits::SpecifiedValueInfo for ObjectFit {
+    fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
+        f(&["fill", "contain", "cover", "none", "scale-down"]);
+    }
+}
+
+impl crate::typed_om::ToTyped for ObjectFit {
+    fn to_typed(&self, dest: &mut ThinVec<crate::typed_om::TypedValue>) -> Result<(), ()> {
+        if *self == Self::CoverScaleDown {
+            return Err(());
+        }
+        dest.push(crate::typed_om::TypedValue::Keyword(
+            crate::typed_om::KeywordValue(self.to_css_cssstring()),
+        ));
+        Ok(())
+    }
 }

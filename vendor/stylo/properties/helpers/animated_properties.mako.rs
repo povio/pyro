@@ -14,6 +14,7 @@ use crate::properties::{
     longhands::{
         self, content_visibility::computed_value::T as ContentVisibility,
         display::computed_value::T as Display,
+        overlay::computed_value::T as TopLayer,
         visibility::computed_value::T as Visibility,
     },
     CSSWideKeyword, LonghandId,
@@ -767,6 +768,40 @@ impl ComputeSquaredDistance for ContentVisibility {
 }
 
 impl ToAnimatedZero for ContentVisibility {
+    #[inline]
+    fn to_animated_zero(&self) -> Result<Self, ()> {
+        Err(())
+    }
+}
+
+/// <https://drafts.csswg.org/css-position-4/#overlay>
+/// Discrete, with `auto` active throughout `(0, 1)` when the other end is `none`.
+impl Animate for TopLayer {
+    #[inline]
+    fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+        match procedure {
+            Procedure::Interpolate { progress } => {
+                let (this_weight, other_weight) = procedure.weights();
+                match (*self, *other) {
+                    (TopLayer::None, TopLayer::None) => Ok(*self),
+                    (TopLayer::None, _) => Ok(if other_weight > 0.0 { *other } else { *self }),
+                    (_, TopLayer::None) => Ok(if this_weight > 0.0 { *self } else { *other }),
+                    _ => Ok(if progress < 0.5 { *self } else { *other }),
+                }
+            },
+            _ => Err(()),
+        }
+    }
+}
+
+impl ComputeSquaredDistance for TopLayer {
+    #[inline]
+    fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
+        Ok(SquaredDistance::from_sqrt(if *self == *other { 0. } else { 1. }))
+    }
+}
+
+impl ToAnimatedZero for TopLayer {
     #[inline]
     fn to_animated_zero(&self) -> Result<Self, ()> {
         Err(())

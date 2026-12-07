@@ -897,8 +897,10 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         if state.transitions_tracked(&dom, style) {
             transitions_from_changes(state, &dom, style, now_ms, &mut planned);
         } else {
-            // Untracked: the used `anchor()` px changes are dropped, so the first tracked style
-            // change event does not transition from a long-stale value.
+            // Untracked: drop accumulated style changes and used `anchor()` px changes, so the
+            // first tracked style change event does not transition from a long-stale value.
+            style.set_track_style_changes(false);
+            let _ = style.take_style_changes(&dom);
             let _ = style.take_anchor_evals(&dom);
         }
         let mut transitions = state.transitions.borrow_mut();
@@ -1216,7 +1218,9 @@ pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
         let Some(layout) = page.try_layout() else { return };
         let style = layout.style();
         if !state.transitions_tracked(&dom, style) {
-            // (As `update`: untracked used `anchor()` px changes are dropped.)
+            // (As `update`: untracked style changes and used `anchor()` px changes are dropped.)
+            style.set_track_style_changes(false);
+            let _ = style.take_style_changes(&dom);
             let _ = style.take_anchor_evals(&dom);
             if !dom.smil_seen() && !state.tracking(&dom, style, page.document()) {
                 state.idle_flush_stamp.set(Some(stamp));
@@ -1397,9 +1401,7 @@ pub(crate) fn track_before_layout(page: &PageDom) {
 }
 
 fn track_style_changes(state: &State, dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) {
-    if state.transitions_tracked(dom, style) {
-        style.set_track_style_changes(true);
-    }
+    style.set_track_style_changes(state.transitions_tracked(dom, style));
 }
 
 /// A style change event of the elements whose computed style the engine

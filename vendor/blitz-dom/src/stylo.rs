@@ -3108,7 +3108,7 @@ impl Node {
                 && !(*name == local_name!("fill")
                     && matches!(&**tag, "animate" | "animateMotion" | "animateTransform" | "set"))
                 && (matches!(&**name,
-                    "clip-path" | "transform-origin" | "overflow" | "pointer-events"
+                    "clip" | "clip-path" | "transform-origin" | "overflow" | "pointer-events"
                     | "fill" | "fill-opacity" | "fill-rule"
                     | "stroke" | "stroke-width" | "stroke-opacity" | "stroke-linecap"
                     | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset"
