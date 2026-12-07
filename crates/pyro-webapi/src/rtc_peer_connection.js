@@ -1498,9 +1498,6 @@
       const fi = encodedFrames.get(orig);
       if (!fi || fi.kind !== 'audio') throw new TypeErrorC("Failed to construct 'RTCEncodedAudioFrame': parameter 1 is not of type 'RTCEncodedAudioFrame'.");
       if (fi.data.detached) throw dom("Failed to construct 'RTCEncodedAudioFrame': Frame data is detached.", 'DataCloneError');
-      if (opts && opts.metadata && opts.metadata.synchronizationSource !== undefined && opts.metadata.synchronizationSource !== fi.meta.synchronizationSource) {
-        throw dom("Failed to construct 'RTCEncodedAudioFrame': Invalid modification of metadata.", 'InvalidModificationError');
-      }
       const meta = cloneFrameMeta(fi.meta);
       if (opts && opts.metadata) {
         for (const k of O.keys(opts.metadata)) {
@@ -2547,7 +2544,7 @@
     cfg = toDict(cfg, what);
     const out = {
       iceServers: [], iceTransportPolicy: 'all', bundlePolicy: 'balanced', rtcpMuxPolicy: 'require', iceCandidatePoolSize: 0, certificates: [],
-      alwaysNegotiateDataChannels: false,
+      alwaysNegotiateDataChannels: false, targetLatency: 'lowest',
     };
     if (previous) O.assign(out, previous, { iceServers: previous.iceServers, certificates: previous.certificates });
     if (cfg.iceServers !== undefined) {
@@ -2557,14 +2554,32 @@
         if (s.urls === undefined) throw new TypeErrorC(`${what}: Failed to read the 'urls' property from 'RTCIceServer': Required member is undefined.`);
         const urls = typeof s.urls === 'string' || !isObj(s.urls) ? [String(s.urls)] : toSeq(s.urls, what).map(String);
         if (!urls.length) throw dom('urls is empty.', 'SyntaxError');
-        const server = { urls, username: s.username === undefined ? undefined : String(s.username), credential: s.credential === undefined ? undefined : String(s.credential) };
-        if (s.credential !== undefined && typeof s.credential !== 'string' && isObj(s.credential)) throw new TypeErrorC(`${what}: Failed to read the 'credential' property from 'RTCIceServer': Invalid credential type.`);
-        return server;
+        const credType = s.credentialType === undefined ? undefined : toEnum(s.credentialType, ['password', 'oauth'], `${what}: Failed to read the 'credentialType' property from 'RTCIceServer'`);
+        let credential;
+        if (s.credential !== undefined) {
+          if (credType === 'oauth') {
+            if (isObj(s.credential)) {
+              if (typeof s.credential.macKey !== 'string' || typeof s.credential.accessToken !== 'string') {
+                throw new TypeErrorC(`${what}: Failed to read the 'credential' property from 'RTCIceServer': Invalid RTCOAuthCredential.`);
+              }
+              credential = { macKey: s.credential.macKey, accessToken: s.credential.accessToken };
+            } else {
+              credential = String(s.credential);
+            }
+          } else {
+            if (typeof s.credential !== 'string' && isObj(s.credential)) throw new TypeErrorC(`${what}: Failed to read the 'credential' property from 'RTCIceServer': Invalid credential type.`);
+            credential = String(s.credential);
+          }
+        }
+        return { urls, username: s.username === undefined ? undefined : String(s.username), credential, credentialType: credType };
       });
       for (const s of out.iceServers) {
         let turn = false;
         for (const u of s.urls) if (parseIceUrl(u).slice(0, 4) === 'turn') turn = true;
         if (turn) {
+          if (s.credentialType === 'oauth' && (!isObj(s.credential))) {
+            throw dom('OAuth credentialType requires an RTCOAuthCredential object for TURN servers.', 'InvalidAccessError');
+          }
           if (s.username === undefined || s.credential === undefined || s.credential === '') throw dom('Both username and credential are required when the URL scheme is "turn" or "turns".', 'InvalidAccessError');
           if (new TextEncoder().encode(s.username).length > 509) throw dom('The TURN username is longer than 509 bytes.', 'InvalidAccessError');
         }
@@ -2573,12 +2588,14 @@
         const o = { urls: s.urls };
         if (s.username !== undefined) o.username = s.username;
         if (s.credential !== undefined) o.credential = s.credential;
+        if (s.credentialType !== undefined) o.credentialType = s.credentialType;
         return o;
       });
     }
     if (cfg.iceTransportPolicy !== undefined) out.iceTransportPolicy = toEnum(cfg.iceTransportPolicy, ICE_POLICIES, `${what}: Failed to read the 'iceTransportPolicy' property from 'RTCConfiguration'`);
     if (cfg.bundlePolicy !== undefined) out.bundlePolicy = toEnum(cfg.bundlePolicy, BUNDLE_POLICIES, `${what}: Failed to read the 'bundlePolicy' property from 'RTCConfiguration'`);
     if (cfg.rtcpMuxPolicy !== undefined) out.rtcpMuxPolicy = toEnum(cfg.rtcpMuxPolicy, MUX_POLICIES, `${what}: Failed to read the 'rtcpMuxPolicy' property from 'RTCConfiguration'`);
+    if (cfg.targetLatency !== undefined) out.targetLatency = toEnum(cfg.targetLatency, ['lowest', 'none'], `${what}: Failed to read the 'targetLatency' property from 'RTCConfiguration'`);
     if (cfg.iceCandidatePoolSize !== undefined) out.iceCandidatePoolSize = toUnsigned(cfg.iceCandidatePoolSize, 8, `${what}: Failed to read the 'iceCandidatePoolSize' property from 'RTCConfiguration'`, true);
     if (cfg.alwaysNegotiateDataChannels !== undefined) out.alwaysNegotiateDataChannels = !!cfg.alwaysNegotiateDataChannels;
     if (cfg.encodedInsertableStreams !== undefined || cfg.forceEncodedVideoInsertableStreams !== undefined || cfg.forceEncodedAudioInsertableStreams !== undefined) {
@@ -2601,7 +2618,7 @@
   const showConfiguration = (c) => ({
     iceServers: c.iceServers.map((s) => O.assign({}, s, { urls: s.urls.slice() })), iceTransportPolicy: c.iceTransportPolicy,
     bundlePolicy: c.bundlePolicy, rtcpMuxPolicy: c.rtcpMuxPolicy, iceCandidatePoolSize: c.iceCandidatePoolSize, certificates: c.certificates.slice(),
-    alwaysNegotiateDataChannels: c.alwaysNegotiateDataChannels,
+    alwaysNegotiateDataChannels: c.alwaysNegotiateDataChannels, targetLatency: c.targetLatency,
   });
 
   // ---- RTCPeerConnection ----------------------------------------------------------------------
@@ -5040,6 +5057,10 @@
       if (next.bundlePolicy !== P.config.bundlePolicy && configuration && configuration.bundlePolicy !== undefined
         || (!configuration || configuration.bundlePolicy === undefined) && dflt.bundlePolicy !== P.config.bundlePolicy) {
         throw dom('Cannot modify the bundlePolicy.', 'InvalidModificationError');
+      }
+      if (next.targetLatency !== P.config.targetLatency && configuration && configuration.targetLatency !== undefined
+        || (!configuration || configuration.targetLatency === undefined) && dflt.targetLatency !== P.config.targetLatency) {
+        throw new TypeErrorC('Cannot modify targetLatency.');
       }
       if (next.rtcpMuxPolicy !== P.config.rtcpMuxPolicy && configuration && configuration.rtcpMuxPolicy !== undefined) {
         throw dom('Cannot modify the rtcpMuxPolicy.', 'InvalidModificationError');
