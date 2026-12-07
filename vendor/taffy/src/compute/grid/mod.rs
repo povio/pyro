@@ -1107,6 +1107,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 false,
                 None,
                 None,
+                None,
             );
             let rows_height = rows.iter().map(|track| track.base_size).sum::<f32>() + content_box_inset.vertical_axis_sum();
             let updated_auto_height = match aspect_ratio {

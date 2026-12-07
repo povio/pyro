@@ -768,32 +768,6 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
                     }
                 }
             }
-            for virtual_item in &mut out[before..] {
-                if virtual_item.baseline_owner == Some(item.node) {
-                    let map_axis = |axis: AbsoluteAxis| {
-                        if !nested.get_abs(axis) {
-                            return local.get(axis);
-                        }
-                        let s2_own = nested_maps.get(axis).own;
-                        let lines = virtual_item.baseline_owner_lines.get_abs(s2_own);
-                        let (s, e) = if relative.get(axis).reversed {
-                            let count = nested_context.axis(s2_own).map_or(0, |s| s.track_count as i16);
-                            (OriginZeroLine(count - lines.end.0), OriginZeroLine(count - lines.start.0))
-                        } else {
-                            (lines.start, lines.end)
-                        };
-                        shift(Line { start: s, end: e }, local.get(axis).start)
-                    };
-                    let mapped_width = map_axis(AbsoluteAxis::Horizontal);
-                    let mapped_height = map_axis(AbsoluteAxis::Vertical);
-                    virtual_item.baseline_owner = Some(node);
-                    virtual_item.baseline_owner_lines = Size { width: mapped_width, height: mapped_height };
-                    virtual_item.baseline_owner_extra = own_extra(&InBothAbsAxis {
-                        horizontal: mapped_width,
-                        vertical: mapped_height,
-                    });
-                }
-            }
             stretch_subgrid_item(&mut item, nested);
             excluded.width |= nested.width;
             excluded.height |= nested.height;
