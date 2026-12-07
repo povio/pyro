@@ -606,6 +606,10 @@ pub(crate) fn navigation_flags(s: &Scope<'_>, value: Value<'_>) -> (bool, bool) 
     s.unwrap::<Request>(value).map_or((false, false), |d| (d.is_reload_navigation, d.is_history_navigation))
 }
 
+pub(crate) fn credentials_omit(s: &Scope<'_>, value: Value<'_>) -> bool {
+    s.unwrap::<Request>(value).is_some_and(|d| d.credentials == "omit")
+}
+
 pub(crate) fn from_cache<'s>(
     s: &Scope<'s>,
     url: &str,

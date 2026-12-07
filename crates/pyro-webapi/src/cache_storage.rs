@@ -251,6 +251,7 @@ struct Stored {
     headers: Vec<(String, String)>,
     redirected: bool,
     timing_allow_failed: bool,
+    used_credentials: bool,
     internal_head: Option<(u16, Vec<(String, String)>)>,
     /// In the pieces the network delivered it in, which whatever else keeps
     /// the response's bytes (the protocol's body store) shares.
@@ -326,6 +327,10 @@ fn begin_put<'s>(
     let (url, method, headers) =
         crate::request::cache_key(s, request).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
     let (is_reload_navigation, is_history_navigation) = crate::request::navigation_flags(s, request);
+    let omit_creds = crate::request::credentials_omit(s, request);
+    let storer_credentialless = crate::target::page_of(s)
+        .is_ok_and(|p| p.embedder_policy() == pyro_net::EmbedderPolicy::Credentialless);
+    let used_credentials = !omit_creds && !storer_credentialless;
     if via == Via::Put {
         let scheme = pyro_net::Url::parse(&url).map(|u| u.scheme().to_owned()).unwrap_or_default();
         if scheme != "http" && scheme != "https" {
@@ -365,6 +370,7 @@ fn begin_put<'s>(
                     headers: snap.headers,
                     redirected: snap.redirected,
                     timing_allow_failed: snap.timing_allow_failed,
+                    used_credentials,
                     internal_head: snap.internal_head,
                     body,
                 };
@@ -523,10 +529,18 @@ fn embedder_policy_check(s: &Scope<'_>, page: &Rc<PageDom>, request_url: &str, s
     if let Some(corp) = stored.corp.as_deref().and_then(|c| pyro_net::http::HeaderValue::from_str(c).ok()) {
         headers.insert(pyro_net::http::HeaderName::from_static("cross-origin-resource-policy"), corp);
     }
-    if report_only != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, report_only) {
+    let effective = |policy| {
+        if policy == pyro_net::EmbedderPolicy::Credentialless && stored.used_credentials {
+            pyro_net::EmbedderPolicy::RequireCorp
+        } else {
+            policy
+        }
+    };
+    let (eff_ro, eff_enforced) = (effective(report_only), effective(enforced));
+    if eff_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_ro) {
         crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), true);
     }
-    if enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, enforced) {
+    if eff_enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_enforced) {
         crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), false);
         return Err(JsError::Type("Failed to execute 'match' on 'Cache': the cached response is blocked by the Cross-Origin-Embedder-Policy".into()));
     }
@@ -878,6 +892,7 @@ mod tests {
                 headers: Vec::new(),
                 redirected: false,
                 timing_allow_failed: false,
+                used_credentials: false,
                 internal_head: None,
                 body: Some(vec![Bytes::from_static(body)]),
             }),
