@@ -4318,10 +4318,16 @@ impl Dom {
                     let source = if registry == RegistryAssociation::Null && parent != NIL
                         && !matches!(&self.n(parent).kind, NodeKind::Fragment(f) if f.shadow.is_none()) {
                         self.registry_idx(parent)
+                    } else if registry == RegistryAssociation::Default && self.is_inert_doc(doc) {
+                        RegistryAssociation::Default
                     } else {
                         self.registry_idx(doc)
                     };
-                    source.effective_global()
+                    if source == RegistryAssociation::Default && self.is_inert_doc(doc) {
+                        RegistryAssociation::Default
+                    } else {
+                        source.effective_global()
+                    }
                 } else if let Some(flags) = shadow_flags {
                     if registry == RegistryAssociation::Null && flags & shadow_flags::KEEP_REGISTRY_NULL != 0 {
                         RegistryAssociation::Null

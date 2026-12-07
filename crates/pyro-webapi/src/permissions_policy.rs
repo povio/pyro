@@ -373,7 +373,11 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
                 "payment" if container.allowpaymentrequest => true,
                 _ => match default {
                     DefaultAllowlist::Star => true,
-                    DefaultAllowlist::SelfOrigin => container.parent_origin.is_some() && container.parent_origin == child_origin,
+                    DefaultAllowlist::SelfOrigin => {
+                        container.parent_origin.is_some()
+                            && container.parent_origin == child_origin
+                            && container.declared_origin.is_none_or(|d| Some(d) == child_origin)
+                    }
                     DefaultAllowlist::Delegated => false,
                 },
             },
@@ -883,7 +887,11 @@ fn frame_policy_snapshot(page: &PageDom, node: NodeId) -> PermissionsPolicy {
             "payment" if allowpaymentrequest => true,
             _ => match default {
                 DefaultAllowlist::Star => true,
-                DefaultAllowlist::SelfOrigin => parent_origin.is_some() && parent_origin == child_origin.as_deref(),
+                DefaultAllowlist::SelfOrigin => {
+                    parent_origin.is_some()
+                        && parent_origin == child_origin.as_deref()
+                        && declared_origin.as_deref().is_none_or(|d| Some(d) == child_origin.as_deref())
+                }
                 DefaultAllowlist::Delegated => false,
             },
         });

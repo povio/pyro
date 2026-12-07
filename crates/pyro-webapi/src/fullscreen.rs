@@ -8,7 +8,31 @@
 //! fullscreen element, `fullscreenchange` fires at it, the promise resolves); anything else
 //! is denied (`fullscreenerror`, a `TypeError`), as Chromium answers both.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+
+thread_local! {
+    static PENDING_EVENTS: RefCell<Vec<(Vec<(Rc<PageDom>, NodeId)>, &'static str)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Dispatches any pending `fullscreenchange` / `fullscreenerror` events during the rendering
+/// update, before `requestAnimationFrame` callbacks.
+pub fn flush_pending_events() {
+    let batch = PENDING_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    for (events, ty) in batch {
+        for (page, node) in events {
+            if !page.is_disposed() {
+                fire(&page, node, ty);
+            }
+        }
+    }
+}
+
+fn post_fullscreen_task(page: &Rc<PageDom>, task: Box<dyn FnOnce()>) {
+    // Post on the outermost ancestor so detaching a child frame still runs the task to reject.
+    let target = ancestors(page).into_iter().last().map(|(p, _)| p).unwrap_or_else(|| page.clone());
+    target.post_task(task);
+}
 
 use pyro_dom::NodeId;
 use pyro_js::{Deferred, JsError, JsResult, Scope, Value, WeakRealm};
@@ -203,23 +227,6 @@ fn fire(page: &Rc<PageDom>, node: NodeId, ty: &str) {
     crate::target::fire(page, key, &ev);
 }
 
-/// Fires `ty` in a task of its own, after the one that changed the state and settled the
-/// promise: the spec appends the event to the document's pending events, which the next rendering
-/// update fires, so the promise's continuations run first and can listen for it
-/// (`await el.requestFullscreen(); await fullScreenChange()`, WPT fullscreen/rendering/fullscreen-pseudo-class).
-/// `events` are (document, target) pairs in the frame tree's order, the outermost document first.
-fn fire_later(events: Vec<(Rc<PageDom>, NodeId)>, ty: &'static str) {
-    let Some((first, _)) = events.first() else { return };
-    let first = first.clone();
-    first.post_task(Box::new(move || {
-        for (page, node) in events {
-            if !page.is_disposed() {
-                fire(&page, node, ty);
-            }
-        }
-    }));
-}
-
 /// The documents above `page`, innermost first, each with the owner element in it of the frame
 /// that shows the one below (the "container" chain Fullscreen walks).
 fn ancestors(page: &Rc<PageDom>) -> Vec<(Rc<PageDom>, NodeId)> {
@@ -347,9 +354,7 @@ fn request_inner(page: &Rc<PageDom>, el: NodeId, waiter: Option<(WeakRealm, pyro
         page.consume_transient_activation();
     }
     let weak = Rc::downgrade(page);
-    // The rest runs "in parallel" and then in a task, as the spec has it (after a resize
-    // pyro does not do): the state changes, the promise settles, the event fires.
-    page.post_task(Box::new(move || {
+    post_fullscreen_task(page, Box::new(move || {
         // A document that is gone (its frame was removed or navigated) is not fully active: the
         // request is refused with no event, there being no document to fire it at.
         let Some(page) = weak.upgrade().filter(|p| !p.is_disposed() && !p.is_detached()) else {
@@ -454,7 +459,7 @@ pub(crate) fn exit<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>>
 fn exit_inner(page: &Rc<PageDom>, waiter: Option<(WeakRealm, pyro_js::Deferred)>) {
     let joined = page.fullscreen_exit_pending.replace(true);
     let weak = Rc::downgrade(page);
-    page.post_task(Box::new(move || {
+    post_fullscreen_task(page, Box::new(move || {
         let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else {
             if let Some((realm, d)) = waiter {
                 settle(realm, d, Some("Document not active"));
@@ -499,6 +504,15 @@ fn exit_inner(page: &Rc<PageDom>, waiter: Option<(WeakRealm, pyro_js::Deferred)>
         }
         fire_later(events, "fullscreenchange");
     }));
+}
+
+fn fire_later(events: Vec<(Rc<PageDom>, NodeId)>, ty: &'static str) {
+    let Some((first, _)) = events.first() else { return };
+    let first = first.clone();
+    PENDING_EVENTS.with(|q| q.borrow_mut().push((events, ty)));
+    if let Some(hooks) = first.hooks() {
+        hooks.request_animation_frame();
+    }
 }
 
 #[cfg(test)]

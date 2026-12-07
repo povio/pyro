@@ -1325,6 +1325,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);
+    pyro_webapi::fullscreen::flush_pending_events();
     clear_frame_timers(w);
     // HTML video frame callbacks run before the animation frame callbacks, and an animation frame
     // callback they request runs in this same frame (with the same time).
