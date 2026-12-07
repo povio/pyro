@@ -502,10 +502,10 @@
           format = pixelFormat(init.format);
         const width = integer(init.codedWidth, 1),
           height = integer(init.codedHeight, 1);
-        if (width > limits.maxSide || height > limits.maxSide || width * height > limits.maxArea)
-          unsupported();
         const input = layoutOf(format, width, height, init.layout);
         if (input.size > bytes.length) invalid();
+        if (width > limits.maxSide || height > limits.maxSide || width * height > limits.maxArea)
+          unsupported();
         const output = layoutOf(format, width, height);
         const rect = { x: 0, y: 0, width, height };
         // Only decodedImage receives an exclusive, tightly packed native
@@ -642,6 +642,7 @@
         rotation: 0,
         flip: false,
         format: null,
+        color: new VideoColorSpace(),
         conversionColor: null
       });
     }
@@ -652,10 +653,11 @@
     }
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
   }
-  function canvasSource(o, useOrientation = true) {
+  function canvasSource(o, useOrientation = true, targetSpace = 'srgb') {
     if (!frames.has(o)) return null;
+    const space = targetSpace === 'display-p3' ? 'display-p3' : 'srgb';
     const s = requireLive(o),
-      opt = optionsFor(s, { format: 'RGBA' });
+      opt = optionsFor(s, { format: 'RGBA', colorSpace: space });
     const w = s.rect.width,
       h = s.rect.height,
       data = new U8(opt.size);
@@ -692,7 +694,7 @@
           oriented.set(data.subarray(src, src + 4), dst);
         }
     }
-    return [5, oriented, outW, outH, rotated ? s.displayH : s.displayW, rotated ? s.displayW : s.displayH];
+    return [5, oriented, outW, outH, rotated ? s.displayH : s.displayW, rotated ? s.displayW : s.displayH, space];
   }
   function decodedImage(bytes, init, lease) {
     const frame = new VideoFrame(bytes, init, decoderOwned);

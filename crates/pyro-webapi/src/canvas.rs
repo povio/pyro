@@ -1688,7 +1688,7 @@ fn frame_canvas_snapshot<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<
     let realm = value.as_object().and_then(|o| s.object_realm(o)).ok_or_else(invalid)?;
     let home = realm.scope()?;
     let source_page = crate::target::page_of(&home)?;
-    let source = image_source(&home, &source_page, home.rehome(value), "VideoFrame", false, None, true)?.ok_or_else(invalid)?;
+    let source = image_source(&home, &source_page, home.rehome(value), "VideoFrame", false, None, true, Space::Srgb)?.ok_or_else(invalid)?;
     // The frame's pixels are sRGB (its colorSpace says so).
     let source = handle_in(source, Space::Srgb);
     if !source.clean {
@@ -1739,6 +1739,7 @@ fn image_source(
     image_data: bool,
     draw_target: Option<Target>,
     color_space_conversion: bool,
+    target_space: Space,
 ) -> JsResult<Option<ImageHandle>> {
     let not_source = || {
         JsError::Type(format!(
@@ -2005,7 +2006,11 @@ fn image_source(
                     }
                     _ => true,
                 };
-                source = source_of.call(None, &[value, s.boolean(use_orientation)])?;
+                let space_arg = s.string(match target_space {
+                    Space::DisplayP3 => "display-p3",
+                    _ => "srgb",
+                });
+                source = source_of.call(None, &[value, s.boolean(use_orientation), space_arg])?;
             }
         }
     }
@@ -2060,7 +2065,9 @@ fn image_source(
             let data = typed_bytes(s, desc.get_index(1)?)?;
             let pixmap = pyro_canvas::pixmap_from_straight(data, w, h).and_then(Bitmap::new);
             let (width, height, space, float_pixels) = if kind == 5 {
-                (size_u32(desc.get_index(4)?.to_number()?), size_u32(desc.get_index(5)?.to_number()?), Space::Srgb, None)
+                let space = desc.get_index(6)?;
+                let space = if space.is_string() { Space::parse(&space.to_string()?) } else { None };
+                (size_u32(desc.get_index(4)?.to_number()?), size_u32(desc.get_index(5)?.to_number()?), space.unwrap_or(Space::Srgb), None)
             } else {
                 // An ImageData's values are in its colorSpace.
                 let space = desc.get_index(4)?;
@@ -2163,7 +2170,7 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     page.canvas_used.set(true);
     let what = "Window.createImageBitmap";
     let color_space_conversion = if a.len() > 6 { a.get(6).to_bool() } else { true };
-    let Some(source) = image_source(s, &page, a.get(0), what, true, None, color_space_conversion)? else {
+    let Some(source) = image_source(s, &page, a.get(0), what, true, None, color_space_conversion, Space::Srgb)? else {
         return Err(JsError::dom("InvalidStateError", "The source image could not be decoded."));
     };
     let crop = match a.get(1).as_object() {
@@ -2796,7 +2803,7 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
     if !matches!(n, 3 | 5) && n < 9 {
         return Err(JsError::Type(format!("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': Valid arities are: [3, 5, 9], but {n} arguments provided.").into()));
     }
-    let Some(source) = image_source(s, &c.page, a.get(0), what, false, Some(c.target), true)? else { return Ok(s.undefined()) };
+    let Some(source) = image_source(s, &c.page, a.get(0), what, false, Some(c.target), true, c.space)? else { return Ok(s.undefined()) };
     let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
     let Some(v) = v else { return Ok(s.undefined()) };
     // HTML: the source is converted to the canvas's color space.
@@ -4074,7 +4081,7 @@ impl ContextData {
         def.method("createPattern", 2, |s, c, a| {
             let what = "CanvasRenderingContext2D.createPattern";
             a.require(2, what)?;
-            let source = image_source(s, &c.page, a.get(0), what, false, None, true)?;
+            let source = image_source(s, &c.page, a.get(0), what, false, None, true, c.space)?;
             let repetition = if a.get(1).is_null() { String::new() } else { dom_string(a.get(1))? };
             let repetition = match repetition.as_str() {
                 "" | "repeat" => "repeat",

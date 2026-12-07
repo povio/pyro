@@ -736,10 +736,13 @@
     const ABP = ArrayBuffer.prototype, DVP = DataView.prototype;
     const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject, DOMException_ = DOMException;
     const wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has, WeakMap_ = WeakMap;
+    const Map_ = Map, Number_ = Number, DataView_ = DataView;
     return freeze({
       __proto__: null,
       apply, construct: reflectConstruct,
       Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, EvalError, String: String_,
+      Number: Number_, DataView: DataView_, Map: Map_, isFinite: isFinite_, setPrototypeOf,
+      EventTarget: typeof EventTarget === 'function' ? EventTarget : undefined,
       domException: (name, message) => new DOMException_(message, name),
       defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames: Object.getOwnPropertyNames, keys: Object.keys, freeze,
       isFrozen: Object.isFrozen, getPrototypeOf, create, isArray: Array.isArray,
