@@ -528,6 +528,8 @@ pub(crate) struct RealmInner {
     compile_hooks: RefCell<Option<[Persistent; 2]>>,
     /// Whether each class's members are installed in this realm.
     populated: RefCell<Vec<bool>>,
+    /// Prototype members to delete when a lazy class is first populated.
+    deferred_proto_deletes: RefCell<Vec<(ClassId, &'static [&'static str])>>,
     identity: RefCell<rustc_hash::FxHashMap<IdentityKey, sys::JSWeakRef>>,
     /// One JavaScript string per shared host string (by pointer identity),
     /// protected for the realm's life: `tagName` and friends return the same
@@ -810,6 +812,7 @@ impl RealmInner {
         self.interfaces.borrow_mut().take();
         self.compile_hooks.borrow_mut().take();
         self.populated.borrow_mut().clear();
+        self.deferred_proto_deletes.borrow_mut().clear();
         self.helpers.borrow_mut().take();
         self.helper_cache.borrow_mut().clear();
         self.object_proto.borrow_mut().take();
@@ -2114,6 +2117,14 @@ impl<'s> Scope<'s> {
         self.invoke_function_rooted(f, this, args)
     }
 
+    /// Compiles `function_source` via the cached function cache and invokes it with zero
+    /// arguments. Returns `None` if `function_source` does not compile as a single function
+    /// expression (so the caller can fall back to `eval` without double-executing runtime throws).
+    pub fn try_call_iife(&self, function_source: &str) -> Option<JsResult<Value<'s>>> {
+        let f = self.function_for_source(function_source).ok()?;
+        Some(self.invoke_function_rooted(f, None, &crate::RootedVec::new()))
+    }
+
     /// [`Scope::call_function_rooted`] keyed by raw JSON string literal `raw_key`,
     /// decoding `raw_key` via `decode` only on a cache miss.
     pub fn call_function_rooted_raw<E>(
@@ -3132,6 +3143,36 @@ impl<'s> Scope<'s> {
         hooks.set_index(id, hook.value())
     }
 
+    /// Deletes `members` from `C`'s interface prototype object immediately if `C`
+    /// is already populated in this realm, or defers deletion until `C` is populated.
+    pub fn delete_prototype_members<C: JsClass>(&self, members: &'static [&'static str]) -> JsResult<()> {
+        let id = self.class_id::<C>()?;
+        self.delete_prototype_members_id(id, members)
+    }
+
+    /// Like [`Scope::delete_prototype_members`], looking up the class by WebIDL name.
+    /// No-op if no class with `name` is registered on this engine.
+    pub fn delete_prototype_members_by_name(&self, name: &str, members: &'static [&'static str]) -> JsResult<()> {
+        let id = self.realm.engine.classes.borrow().id_of_name(name);
+        match id {
+            Some(id) => self.delete_prototype_members_id(id, members),
+            None => Ok(()),
+        }
+    }
+
+    fn delete_prototype_members_id(&self, id: ClassId, members: &'static [&'static str]) -> JsResult<()> {
+        if self.realm.populated.borrow().get(id as usize).copied().unwrap_or(false) {
+            if let Some(proto) = self.realm.interface_object(self, 0, id)?.as_object() {
+                for &name in members {
+                    proto.delete(name)?;
+                }
+            }
+        } else {
+            self.realm.deferred_proto_deletes.borrow_mut().push((id, members));
+        }
+        Ok(())
+    }
+
     fn class_id<C: JsClass>(&self) -> JsResult<ClassId> {
         self.realm
             .engine
@@ -3552,6 +3593,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         interfaces: RefCell::new(None),
         compile_hooks: RefCell::new(None),
         populated: RefCell::new(Vec::new()),
+        deferred_proto_deletes: RefCell::new(Vec::new()),
         identity: RefCell::new(rustc_hash::FxHashMap::default()),
         shared_strings: RefCell::new(rustc_hash::FxHashMap::default()),
         interned: RefCell::new(crate::interned::InternedStrings::new()),
@@ -4052,6 +4094,26 @@ pub(crate) fn populate_class(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
         if let Err(e) = done {
             realm.populated.borrow_mut()[c as usize] = false;
             return Err(e);
+        }
+        if !realm.deferred_proto_deletes.borrow().is_empty() {
+            let mut pending: Vec<&'static [&'static str]> = Vec::new();
+            realm.deferred_proto_deletes.borrow_mut().retain(|&(cid, members)| {
+                if cid == c {
+                    pending.push(members);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !pending.is_empty() {
+                if let Some(proto) = realm.interface_object(scope, 0, c)?.as_object() {
+                    for members in pending {
+                        for &name in members {
+                            proto.delete(name)?;
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())

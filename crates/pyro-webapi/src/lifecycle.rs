@@ -240,12 +240,14 @@ pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
     fire_svg_load_events(page, doc);
     if let Some(w) = window_key(page, doc) {
         page.note_timing(|t| &mut t.load_start);
-        let ev = EventCore::trusted(page, EventInterface::Event, "load", false, false);
-        // While the window's `load` runs: a frame of this document's own iframe re-inserted now
-        // stays on its initial document (pyro-browser `FrameHost::connected`, as in Chrome).
-        let outer = page.dispatching_load.replace(true);
-        fire_for_document(page, w, doc, &ev);
-        page.dispatching_load.set(outer);
+        if !crate::target::unheard(page, "load") {
+            let ev = EventCore::trusted(page, EventInterface::Event, "load", false, false);
+            // While the window's `load` runs: a frame of this document's own iframe re-inserted now
+            // stays on its initial document (pyro-browser `FrameHost::connected`, as in Chrome).
+            let outer = page.dispatching_load.replace(true);
+            fire_for_document(page, w, doc, &ev);
+            page.dispatching_load.set(outer);
+        }
         page.note_timing(|t| &mut t.load_end);
     }
 }
@@ -304,7 +306,9 @@ pub fn finish_load(page: &Rc<PageDom>, doc: NodeId) {
         }
     }
     if let Some(w) = window_key(page, doc) {
-        fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));
+        if !crate::target::unheard(page, "pageshow") {
+            fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));
+        }
         // The SMIL clock of the document started with `load`: its animations begin.
         if doc == page.document() {
             crate::smil::start(page);

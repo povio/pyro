@@ -216,6 +216,7 @@ export default defineConfig({
       },
       { text: 'PDF', link: '/pdf/overview', activeMatch: '^/pdf/' },
       { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/' },
+      { text: 'Benchmarks', link: '/benchmarks/overview', activeMatch: '^/benchmarks/' },
       {
         text: 'Docs',
         activeMatch: '^/(guide|reference|status)/',

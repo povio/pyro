@@ -865,18 +865,21 @@ impl FrameHost {
         // The realm exists now, with its id and origin, for the events and
         // lookups; its context, bindings and init scripts (all empty) come
         // with its first `scope()`, wherever that happens.
-        let deferred = world.is_some()
+        let deferred = (world.is_some() || key.child.is_none())
             && bindings.is_empty()
             && scripts.iter().all(|script| script.source.trim().is_empty());
         if deferred {
             let host = Rc::downgrade(self);
-            let (setup_nav, setup_dom, setup_world) = (nav, dom, world.clone());
+            let (setup_nav, setup_dom, setup_world) = (nav, dom.clone(), world.clone());
             let setup: pyro_js::DeferredSetup = Box::new(move |realm: &Realm| {
                 let host = host.upgrade().ok_or(JsError::ContextDestroyed)?;
                 host.setup_realm(realm, key, setup_nav, &setup_dom)?;
                 host.finish_realm(realm, key, &setup_world, &[], &[])
             });
             let realm = Engine::defer_realm_in_current_thread(options, setup)?;
+            if world.is_none() {
+                dom.register_realm(&realm);
+            }
             self.push_realm(key, world.clone(), &realm)?;
             self.emit(PageEvent::RealmCreated { frame_id: frame.id, realm: realm.id(), world, origin: frame.origin });
             return Ok(realm);

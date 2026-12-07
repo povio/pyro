@@ -82,18 +82,23 @@
   }
 }
 
-/* WPT status pages (status/*.md, WptStatus.vue): centered to match the no-sidebar navbar. */
-.wpt-status-page .VPDoc {
+/* WPT status & Benchmarks pages: centered to match the no-sidebar navbar. */
+.wpt-status-page .VPDoc,
+.benchmarks-page .VPDoc {
   padding: 36px 24px 96px !important;
 }
 @media (min-width: 768px) {
-  .wpt-status-page .VPDoc {
+  .wpt-status-page .VPDoc,
+  .benchmarks-page .VPDoc {
     padding: 36px 32px 96px !important;
   }
 }
 .wpt-status-page .VPDoc > .container,
 .wpt-status-page .VPDoc > .container > .content,
-.wpt-status-page .VPDoc > .container > .content > .content-container {
+.wpt-status-page .VPDoc > .container > .content > .content-container,
+.benchmarks-page .VPDoc > .container,
+.benchmarks-page .VPDoc > .container > .content,
+.benchmarks-page .VPDoc > .container > .content > .content-container {
   max-width: calc(var(--vp-layout-max-width) - 64px) !important;
   margin: 0 auto !important;
   padding: 0 !important;

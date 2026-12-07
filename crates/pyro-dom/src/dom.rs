@@ -255,8 +255,14 @@ pub struct Dom {
     free_texts: Vec<String>,
     /// True once any `<iframe>`, `<frame>`, `<object>`, or `<embed>` was created.
     pub(crate) iframe_seen: bool,
+    /// True once any `elementtiming` or `containertiming` attribute was set.
+    pub(crate) timing_attr_seen: bool,
     /// True once any `<style>`, `<link>`, or `<script>` was created.
     pub(crate) removal_resource_seen: bool,
+    pub(crate) tracked_iframes: Vec<u32>,
+    pub(crate) tracked_iframes_overflow: bool,
+    pub(crate) tracked_resources: Vec<u32>,
+    pub(crate) tracked_resources_overflow: bool,
     /// True once any `<form>` or element with `toolname` was created or mutated.
     pub tool_forms_seen: bool,
     /// The generation a new slot starts at: above that of every slot the
@@ -519,7 +525,12 @@ impl Dom {
             free_elements: Vec::new(),
             free_texts: Vec::new(),
             iframe_seen: false,
+            timing_attr_seen: false,
             removal_resource_seen: false,
+            tracked_iframes: Vec::new(),
+            tracked_iframes_overflow: false,
+            tracked_resources: Vec::new(),
+            tracked_resources_overflow: false,
             tool_forms_seen: false,
             version: 0,
             tree_version: 0,
@@ -2412,6 +2423,8 @@ impl Dom {
     fn create_element_in_owner(&mut self, owner: u32, name: QualName, push_candidate: bool) -> u32 {
         let is_template = name.ns == ns!(html) && name.local == local_name!("template");
         self.base_seen |= name.local == local_name!("base");
+        let mut track_iframe = false;
+        let mut track_resource = false;
         match name.local {
             local_name!("audio") | local_name!("video") | local_name!("track") => self.media_seen = true,
             local_name!("canvas") => self.canvas_seen = true,
@@ -2420,13 +2433,17 @@ impl Dom {
             local_name!("input") => self.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 self.iframe_seen = true;
+                track_iframe = true;
             }
             local_name!("script") => {
                 self.iframe_seen = true;
                 self.removal_resource_seen = true;
+                track_iframe = true;
+                track_resource = true;
             }
             local_name!("style") | local_name!("link") => {
                 self.removal_resource_seen = true;
+                track_resource = true;
             }
             local_name!("animate") if name.ns == ns!(svg) => self.smil_seen = true,
             _ if name.ns == ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => self.smil_seen = true,
@@ -2441,6 +2458,7 @@ impl Dom {
             None => Box::new(ElementData::new(name)),
         };
         let idx = self.alloc_raw(NodeKind::Element(data), owner);
+        self.track_removal_node(idx, track_iframe, track_resource);
         if !self.registry_associations.is_empty() {
             self.set_registry_idx(idx, self.registry_idx(owner));
         }
@@ -2565,11 +2583,18 @@ impl Dom {
             return Err(DomError::new(DomErrorKind::InvalidCharacter, "processing instruction data contains '?>'"));
         }
         let owner = self.owner_for(doc)?;
-        if target == "xml-stylesheet" {
+        let track_resource = target == "xml-stylesheet";
+        if track_resource {
             self.removal_resource_seen = true;
         }
         let kind = NodeKind::ProcessingInstruction(Box::new(PiData { target: target.into(), data: data.to_owned() }));
-        Ok(self.alloc_id(kind, owner))
+        let id = self.alloc_id(kind, owner);
+        if track_resource {
+            if let Ok(idx) = self.check(id) {
+                self.track_removal_node(idx, false, true);
+            }
+        }
+        Ok(id)
     }
     pub fn create_fragment(&mut self, doc: NodeId) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
@@ -3388,6 +3413,34 @@ impl Dom {
         }
         false
     }
+    /// Tracks a newly allocated node for O(tracked) removal checks on small documents.
+    pub(crate) fn track_removal_node(&mut self, idx: u32, is_iframe: bool, is_resource: bool) {
+        if is_iframe && !self.tracked_iframes_overflow {
+            if self.tracked_iframes.len() >= 64 {
+                self.tracked_iframes_overflow = true;
+            } else {
+                self.tracked_iframes.push(idx);
+            }
+        }
+        if is_resource && !self.tracked_resources_overflow {
+            if self.tracked_resources.len() >= 64 {
+                self.tracked_resources_overflow = true;
+            } else {
+                self.tracked_resources.push(idx);
+            }
+        }
+    }
+
+    pub(crate) fn has_tracked_in_subtree(&self, list: &[u32], root: u32) -> bool {
+        let len = self.slots.len() as u32;
+        list.iter().any(|&r| {
+            r < len
+                && self.slot_live(r)
+                && self.n(r).parent != NIL
+                && self.is_host_including_inclusive_ancestor(root, r)
+        })
+    }
+
     pub(crate) fn is_host_including_inclusive_ancestor(&self, anc: u32, mut node: u32) -> bool {
         loop {
             if self.is_inclusive_ancestor(anc, node) {
@@ -3891,6 +3944,102 @@ impl Dom {
 
     /// The rest of `insert` for `nodes` (not empty), already parentless.
     fn insert_nodes(&mut self, nodes: &[u32], parent: u32, child: u32, suppress: bool) {
+        if nodes.len() == 1
+            && child == NIL
+            && self.shadow_roots == 0
+            && !self.mutation.any_registration()
+            && !self.touch_watch_on()
+            && !self.selectedcontent_seen
+            && self.internals.faces == 0
+            && self.nonces.csp_documents.is_empty()
+            && (!self.n(parent).is_connected() || !self.has_any_listeners())
+            && !self.reactions.any_custom
+            && !self.upgrades.enabled
+        {
+            let k = nodes[0];
+            let p_node = self.n(parent);
+            let k_node = self.n(k);
+            if k_node.owner_doc == p_node.owner_doc
+                && matches!(
+                    &p_node.kind,
+                    NodeKind::Element(pe)
+                        if pe.is_html()
+                            && !matches!(
+                                pe.name.local,
+                                local_name!("script")
+                                    | local_name!("style")
+                                    | local_name!("picture")
+                                    | local_name!("textarea")
+                            )
+                )
+                && matches!(
+                    &k_node.kind,
+                    NodeKind::Element(ke)
+                        if ke.is_html()
+                            && ke.shadow_root == NIL
+                            && matches!(
+                                ke.name.local,
+                                local_name!("div")
+                                    | local_name!("p")
+                                    | local_name!("span")
+                                    | local_name!("li")
+                                    | local_name!("ul")
+                                    | local_name!("ol")
+                                    | local_name!("tr")
+                                    | local_name!("td")
+                                    | local_name!("th")
+                                    | local_name!("tbody")
+                                    | local_name!("thead")
+                                    | local_name!("table")
+                                    | local_name!("section")
+                                    | local_name!("article")
+                                    | local_name!("header")
+                                    | local_name!("footer")
+                                    | local_name!("nav")
+                                    | local_name!("main")
+                                    | local_name!("aside")
+                                    | local_name!("h1")
+                                    | local_name!("h2")
+                                    | local_name!("h3")
+                                    | local_name!("h4")
+                                    | local_name!("h5")
+                                    | local_name!("h6")
+                                    | local_name!("strong")
+                                    | local_name!("em")
+                                    | local_name!("b")
+                                    | local_name!("i")
+                                    | local_name!("small")
+                                    | local_name!("code")
+                                    | local_name!("pre")
+                                    | local_name!("blockquote")
+                                    | local_name!("br")
+                                    | local_name!("hr")
+                                    | local_name!("label")
+                                    | local_name!("dt")
+                                    | local_name!("dd")
+                                    | local_name!("dl")
+                                    | local_name!("figure")
+                                    | local_name!("figcaption")
+                                    | local_name!("button")
+                            )
+                )
+                && (k_node.first_child == NIL
+                    || (k_node.first_child == k_node.last_child
+                        && matches!(self.n(k_node.first_child).kind, NodeKind::Text(_))))
+            {
+                self.link(k, parent, NIL);
+                self.bump_tree();
+                if self.journal_mode.get() == JournalMode::Active {
+                    self.note(Change::Inserted(parent, k));
+                }
+                if let Some(hook) = self.named_item_hook.as_ref() {
+                    if let Some(id) = self.n(k).element().and_then(|e| e.id()).filter(|v| !v.is_empty()) {
+                        hook(id);
+                    }
+                }
+                return;
+            }
+        }
         if child != NIL && !self.live_ranges.is_empty() {
             self.ranges_before_insert(parent, child, nodes.len() as u32);
         }
@@ -4326,6 +4475,13 @@ impl Dom {
     }
     pub fn take_pending_inline_handlers(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.pending_inline_handlers)
+    }
+
+    pub fn has_cleared_adopted_shadow_roots(&self) -> bool {
+        !self.cleared_adopted_shadow_roots.is_empty()
+    }
+    pub fn has_select_elements(&self) -> bool {
+        self.select_seen
     }
 
     pub fn take_cleared_adopted_shadow_roots(&mut self) -> Vec<NodeId> {
@@ -4820,10 +4976,10 @@ impl Dom {
     /// checks (`id`, `for`, `style`, `href`, `type`, `value`, SVG lists,
     /// invokers, `drives_element_behaviour`) when adding a `class` attribute.
     pub fn set_class_name(&mut self, id: NodeId, value: &str) -> DomResult<()> {
-        if self.has_semantic_index.get() {
+        let (i, el) = self.el(id)?;
+        if self.n(i).tree_flags() != 0 && self.has_semantic_index.get() {
             return self.set_attribute_local(id, &local_name!("class"), value);
         }
-        let (i, el) = self.el(id)?;
         if let Some(k) = el.attrs.iter().position(|a| a.name.local == local_name!("class") && a.name.ns == ns!()) {
             self.change_attr(i, k, value);
             return Ok(());
@@ -4891,8 +5047,16 @@ impl Dom {
     /// Every write of element `i`'s attribute list goes through here (`name`:
     /// the attribute written), so what is derived from attributes elsewhere
     /// follows.
+    #[inline]
+    pub fn timing_attr_seen(&self) -> bool {
+        self.timing_attr_seen
+    }
+
     pub(crate) fn edit_attrs<R>(&mut self, i: u32, name: &QualName, f: impl FnOnce(&mut ElementData) -> R) -> R {
         let plain = name.ns == ns!();
+        if plain && matches!(&*name.local, "elementtiming" | "containertiming") {
+            self.timing_attr_seen = true;
+        }
         if plain && !self.invoker_targets.is_empty() {
             let attr = match &*name.local {
                 "interestfor" => Some(InvokerTarget::InterestFor),
@@ -5321,6 +5485,29 @@ impl Dom {
         })
     }
 
+    /// Like [`Dom::text_content_ref`], but writes multi-node descendant text into `buf`
+    /// so callers can reuse a scratch buffer across calls.
+    pub fn text_content_into<'a>(&'a self, id: NodeId, buf: &'a mut String) -> DomResult<Option<&'a str>> {
+        let (i, n) = self.live(id)?;
+        Ok(match &n.kind {
+            NodeKind::Document(_) | NodeKind::Doctype(_) => None,
+            NodeKind::Attr(_) => self.attr_value_idx(i),
+            k => match k.char_data() {
+                Some(d) => Some(d),
+                None => {
+                    if n.first_child != NIL && n.first_child == n.last_child {
+                        if let NodeKind::Text(s) | NodeKind::CData(s) = &self.n(n.first_child).kind {
+                            return Ok(Some(s.as_str()));
+                        }
+                    }
+                    buf.clear();
+                    self.collect_text(i, buf);
+                    Some(buf.as_str())
+                }
+            },
+        })
+    }
+
     /// The concatenated data of the Text descendants of `root` (light tree)
     /// in one walk: borrowed while at most one of them is non-empty.
     pub(crate) fn descendant_text(&self, root: u32) -> std::borrow::Cow<'_, str> {
@@ -5340,7 +5527,7 @@ impl Dom {
                 } else if first.is_empty() {
                     first = s;
                 } else if !s.is_empty() {
-                    let mut o = String::with_capacity(2 * (first.len() + s.len()));
+                    let mut o = String::with_capacity(4096.max(2 * (first.len() + s.len())));
                     o.push_str(first);
                     o.push_str(s);
                     out = Some(o);
@@ -5379,12 +5566,34 @@ impl Dom {
 
     /// Concatenated data of descendant Text nodes (light tree).
     pub(crate) fn collect_text(&self, root: u32, out: &mut String) {
-        let mut cur = self.n(root).first_child;
-        while cur != NIL {
-            if let NodeKind::Text(s) | NodeKind::CData(s) = &self.n(cur).kind {
-                out.push_str(s);
+        let walk = &self.walk;
+        let mut cur = walk[root as usize].first_child;
+        if cur == NIL {
+            return;
+        }
+        loop {
+            match &self.n(cur).kind {
+                NodeKind::Text(s) | NodeKind::CData(s) => out.push_str(s),
+                NodeKind::Element(_) => {
+                    let fc = walk[cur as usize].first_child;
+                    if fc != NIL {
+                        cur = fc;
+                        continue;
+                    }
+                }
+                _ => {}
             }
-            cur = self.following_in(cur, root);
+            loop {
+                let w = walk[cur as usize];
+                if w.next != NIL {
+                    cur = w.next;
+                    break;
+                }
+                if w.parent == root || w.parent == NIL {
+                    return;
+                }
+                cur = w.parent;
+            }
         }
     }
 
@@ -5423,7 +5632,7 @@ impl Dom {
                     }
                     None => value.to_owned(),
                 };
-                let t = self.alloc_raw(NodeKind::Text(text), owner);
+                let t = self.alloc(NodeKind::Text(text), owner);
                 {
                     let tn = self.n_mut(t);
                     tn.parent = i;
@@ -5468,6 +5677,30 @@ impl Dom {
             self.set_script_text(id, "");
         }
         self.set_text_content(id, value)
+    }
+
+    /// Fast path for `Node.prototype.textContent = value` when `value` is a JS string:
+    /// checks `Attr` and `focused(doc)` in a single `check(id)` lookup; returns `Ok(false)`
+    /// if the caller needs the `Attr` or `blur()` slow path.
+    #[inline]
+    pub fn try_set_text_content_fast(&mut self, id: NodeId, doc: NodeId, value: &str) -> DomResult<bool> {
+        let i = self.check(id)?;
+        let n = self.n(i);
+        if matches!(n.kind, NodeKind::Attr(_)) {
+            return Ok(false);
+        }
+        if n.first_child != NIL {
+            let single_text =
+                self.n(n.first_child).next == NIL && matches!(self.n(n.first_child).kind, NodeKind::Text(_));
+            if !single_text && self.focused(doc).ok().flatten().is_some() {
+                return Ok(false);
+            }
+        }
+        if !self.script_texts.is_empty() {
+            self.set_script_text(id, "");
+        }
+        self.set_text_content(id, value)?;
+        Ok(true)
     }
 
     /// Streams every descendant `Text` / `CData` slice under `root` in document

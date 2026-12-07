@@ -1163,6 +1163,15 @@
     });
   })();
 
+  // HTML agent formalism: Window's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
+  if (typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') {
+    const TE = TypeError;
+    defineProperty(Atomics, 'wait', {
+      value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); },
+      writable: true, enumerable: false, configurable: true,
+    });
+  }
+
   const datasetProxies = new WeakMap_();
   const datasetProxy = (real) => {
     const existing = apply(wmGet, datasetProxies, [real]);

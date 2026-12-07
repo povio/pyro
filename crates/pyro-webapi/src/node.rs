@@ -513,11 +513,24 @@ impl JsClass for Node {
             "textContent",
             pyro_js::GetterResult::Any,
             |s, n| {
+                thread_local! {
+                    static TEXT_CONTENT_BUF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+                }
                 let dom = n.page().dom.borrow();
                 if let Ok(Some(units)) = dom.char_data_wtf16(n.id) {
                     return Ok(s.string_utf16(units));
                 }
-                Ok(dom.text_content_ref(n.id).js()?.map_or(s.null(), |t| s.string(&t)))
+                TEXT_CONTENT_BUF.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    let val = dom.text_content_into(n.id, &mut buf).js()?.map_or(s.null(), |t| s.string(t));
+                    if buf.capacity() > 256 * 1024 {
+                        buf.clear();
+                        buf.shrink_to(256 * 1024);
+                    } else {
+                        buf.clear();
+                    }
+                    Ok(val)
+                })
             },
             |s, n, v| {
                 // `DOMString?`: undefined converts to null, which sets "".
@@ -535,6 +548,19 @@ impl JsClass for Node {
                     dom.set_script_text(n.id, "");
                     dom.set_text_content(n.id, text).js()
                 };
+                // Fast path: when `v` is an ASCII string, `n` is not an Attr, and no
+                // blur is needed, do the entire check + mutation in one `dom.borrow_mut()`
+                // without a separate `v.is_string()` FFI call.
+                if let Some(pyro_js::StringUnits::Latin1(bytes)) = v.string_units() {
+                    if bytes.is_ascii() {
+                        // SAFETY: ASCII bytes are valid UTF-8.
+                        let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+                        let page = n.page();
+                        if page.dom.borrow_mut().try_set_text_content_fast(n.id, page.document(), text).js()? {
+                            return Ok(());
+                        }
+                    }
+                }
                 // A string (the usual value) needs no nullish test first.
                 // Fast path: when `v` is a string, `n` is not an Attr, and no
                 // element is focused in the document (so `blur()` is a no-op),
@@ -549,7 +575,8 @@ impl JsClass for Node {
                         let text = DomText::from_value(v)?;
                         return replace_char_data_dom(&mut page.dom.borrow_mut(), n.id, 0, u32::MAX, text).js();
                     }
-                    let has_focus = dom.focused(page.document()).ok().flatten().is_some();
+                    let has_children = dom.first_child(n.id).ok().flatten().is_some();
+                    let has_focus = has_children && dom.focused(page.document()).ok().flatten().is_some();
                     if !is_attr && !has_focus {
                         return v.with_known_str(|text| dom.set_text_content_untrusted(n.id, text).js());
                     }
@@ -640,7 +667,7 @@ impl JsClass for Node {
             let c = node_arg(s, a.get(0), "appendChild")?;
             let page = n.page();
             let mut dom = page.dom.borrow_mut();
-            if dom.focused(page.document()).ok().flatten().is_some() && dom.parent(c).ok().flatten().is_some() {
+            if dom.parent(c).ok().flatten().is_some() && dom.focused(page.document()).ok().flatten().is_some() {
                 drop(dom);
                 crate::input::blur_before_removal(page, c, false);
                 dom = page.dom.borrow_mut();
@@ -650,9 +677,15 @@ impl JsClass for Node {
                 page.set_node_ambient(c, amb);
             }
             dom.append_child(n.id, c).js()?;
+            let needs_drain = dom.has_cleared_adopted_shadow_roots();
+            let needs_csp = dom.has_pending_style_checks() || dom.has_pending_base_checks();
             drop(dom);
-            crate::css::drain_cleared_adopted_sheets(s, page);
-            page.resolve_inline_styles();
+            if needs_drain {
+                crate::css::drain_cleared_adopted_sheets(s, page);
+            }
+            if needs_csp {
+                page.resolve_inline_styles();
+            }
             Ok(a.get(0))
         });
         def.method("insertBefore", 2, |s, n, a| {

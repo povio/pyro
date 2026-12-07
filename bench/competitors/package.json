@@ -1,0 +1,15 @@
+{
+  "name": "pyro-bench-competitors",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@react-pdf/renderer": "^4.3.0",
+    "agent-browser": "^0.45.0",
+    "jspdf": "^4.2.1",
+    "pdf-lib": "^1.17.1",
+    "pdfkit": "^0.15.0",
+    "playwright-core": "1.59.1",
+    "react": "^19.0.0",
+    "rustwright": "^0.3.0"
+  }
+}

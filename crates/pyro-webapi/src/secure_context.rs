@@ -136,10 +136,7 @@ pub(crate) fn hide_subtle_crypto(s: &Scope<'_>) -> JsResult<()> {
     let global = s.global();
     global.delete("SubtleCrypto")?;
     global.delete("CryptoKey")?;
-    if let Some(proto) = global.get_atom("Crypto")?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
-        proto.delete("subtle")?;
-    }
-    Ok(())
+    s.delete_prototype_members_by_name("Crypto", &["subtle"])
 }
 
 /// Restores `SharedArrayBuffer` onto the global when a document becomes cross-origin isolated
@@ -181,36 +178,21 @@ pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
     for name in ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute", "onpointerrawupdate"] {
         global.delete(name)?;
     }
-    if let Some(window) = global.get_atom("Window")?.as_object() {
-        if let Some(proto) = window.get_atom("prototype")?.as_object() {
-            proto.delete("caches")?;
-            for name in ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute"] {
-                proto.delete(name)?;
-            }
-        }
-    }
+    s.delete_prototype_members_by_name(
+        "Window",
+        &["caches", "ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute", "onpointerrawupdate"],
+    )?;
     // `PointerEvent.getCoalescedEvents()` and `onpointerrawupdate` are `[SecureContext]` too.
     for (interface, members) in [
         ("PointerEvent", &["getCoalescedEvents"][..]),
         ("HTMLMediaElement", &["mediaKeys", "setMediaKeys", "sinkId", "setSinkId"][..]),
-        ("Window", &["onpointerrawupdate"][..]),
         ("Document", &["onpointerrawupdate", "modelContext"][..]),
         ("HTMLElement", &["onpointerrawupdate"][..]),
         ("SVGElement", &["onpointerrawupdate"][..]),
         ("MathMLElement", &["onpointerrawupdate"][..]),
     ] {
-        if let Some(proto) = global.get_atom(interface)?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
-            for name in members {
-                proto.delete(name)?;
-            }
-        }
+        s.delete_prototype_members_by_name(interface, members)?;
     }
-    if let Some(navigator) = global.get_atom("Navigator")?.as_object() {
-        if let Some(proto) = navigator.get_atom("prototype")?.as_object() {
-            for name in NAVIGATOR {
-                proto.delete(name)?;
-            }
-        }
-    }
+    s.delete_prototype_members_by_name("Navigator", NAVIGATOR)?;
     Ok(())
 }

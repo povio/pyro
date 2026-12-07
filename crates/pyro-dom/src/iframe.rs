@@ -387,6 +387,9 @@ impl Dom {
         if !self.iframe_seen {
             return;
         }
+        if !self.tracked_iframes_overflow && !self.has_tracked_in_subtree(&self.tracked_iframes, idx) {
+            return;
+        }
         let frames = self.iframe_subtree(idx);
         if frames.is_empty() {
             return;

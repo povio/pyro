@@ -1095,6 +1095,9 @@ pub fn request_native_frame(realm: &Realm) -> JsResult<Rc<Cell<bool>>> {
 /// Runs an animation frame of the realm's window soon, for native work done
 /// in it (`requestVideoFrameCallback`).
 pub(crate) fn request_frame(realm: &Realm) {
+    if realm.is_deferred() {
+        return;
+    }
     let Ok(scope) = realm.scope() else { return };
     let Some(window) = scope.global_data::<Window>() else { return };
     let mut frame = window.animation.borrow_mut();
@@ -1103,6 +1106,9 @@ pub(crate) fn request_frame(realm: &Realm) {
 
 /// Whether an `requestAnimationFrame` callback of the realm's window waits for its next frame.
 pub(crate) fn animation_frame_pending(realm: &Realm) -> bool {
+    if realm.is_deferred() {
+        return false;
+    }
     let Ok(scope) = realm.scope() else { return false };
     let Some(w) = scope.global_data::<Window>() else { return false };
     w.animation.try_borrow().is_ok_and(|frame| !frame.callbacks.is_empty())
@@ -1112,6 +1118,9 @@ pub(crate) fn animation_frame_pending(realm: &Realm) -> bool {
 /// prerendered: its animation frame callbacks and `pagereveal`. Nothing for a document with
 /// neither.
 pub(crate) fn resume_frames(realm: &Realm) {
+    if realm.is_deferred() {
+        return;
+    }
     let Ok(scope) = realm.scope() else { return };
     let Some(window) = scope.global_data::<Window>() else { return };
     let mut frame = window.animation.borrow_mut();
@@ -1125,6 +1134,9 @@ pub(crate) fn resume_frames(realm: &Realm) {
 /// (`pyro_webapi::perf::timeline::request_rendering`): a plain frame timer, never one of the
 /// client-activity eager frames, and none when a frame is already waiting.
 pub(crate) fn request_rendering_frame(realm: &Realm) {
+    if realm.is_deferred() {
+        return;
+    }
     let Ok(scope) = realm.scope() else { return };
     let Some(w) = scope.global_data::<Window>() else { return };
     let mut frame = w.animation.borrow_mut();

@@ -3038,8 +3038,16 @@ impl Browser {
         if !blank && self.loader_for(page).is_some() {
             self.start_document_fetch(page, opts, loader_id.clone(), history)?;
             // The response arrives on a later task: build the realm the commit
-            // will need while this thread would otherwise wait for it.
-            let _ = self.prepare_spare_realm();
+            // will need while this thread would otherwise wait for it, unless
+            // top-level main-world realms are deferred (no scripts or bindings).
+            let needs_eager_realm = page.child.is_some()
+                || self.page(page.page).is_some_and(|p| {
+                    !p.bindings.is_empty()
+                        || p.init_scripts.iter().any(|s| s.world.is_none() && !s.source.trim().is_empty())
+                });
+            if needs_eager_realm {
+                let _ = self.prepare_spare_realm();
+            }
             return Ok(loader_id);
         }
         if !blank {
@@ -3164,7 +3172,15 @@ impl Browser {
         // (`vt_blocked`). A cross-origin iframe may still run its own same-origin cross-document
         // view transition (`root-element-transition-iframe-cross-origin.sub.html`).
         let transitions = same_origin && !local && history != HistoryHandling::Reload && !vt_blocked;
-        let scope = realm.scope().ok();
+        if realm.is_deferred() {
+            let no_inline = !dom.dom.borrow().has_pending_inline_handlers();
+            let no_listener = dom.window_target().is_none_or(|w| !dom.dom.borrow().has_listeners(w));
+            let no_vt = !transitions || pyro_webapi::view_transition::outbound_types(&dom).is_none();
+            if no_inline && no_listener && no_vt {
+                return None;
+            }
+        }
+        let scope = if transitions { realm.scope().ok() } else { None };
         let outbound = pyro_webapi::lifecycle::page_swap(
             &dom,
             scope.as_ref().filter(|_| transitions),

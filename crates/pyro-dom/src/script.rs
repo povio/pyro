@@ -538,6 +538,9 @@ impl Dom {
         if parent != NIL && self.n(parent).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("style")) {
             self.push_resource(parent, ResourceKind::StyleText, ResourceReason::ChildrenChanged);
         }
+        if !self.tracked_resources_overflow && !self.has_tracked_in_subtree(&self.tracked_resources, node) {
+            return;
+        }
         // Only stylesheet owners need removal notifications.
         let mut i = node;
         while i != NIL {

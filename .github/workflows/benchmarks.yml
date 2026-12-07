@@ -1,0 +1,148 @@
+name: Benchmarks
+
+# Runs 3-way benchmarks (Pyro vs Lightpanda vs Chrome) on Linux x64 and enforces
+# that Pyro does not regress behind Chrome or Lightpanda (bench/scripts/bench-ci-gate.mjs).
+
+on:
+  pull_request:
+    paths:
+      - crates/**
+      - packages/pyro/**
+      - bench/**
+      - .github/workflows/benchmarks.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/**
+      - packages/pyro/**
+      - bench/**
+      - .github/workflows/benchmarks.yml
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: Fail on any scenario slower than Lightpanda (ignore known ceilings)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jsc-linux-x64:
+    uses: ./.github/workflows/jsc-linux.yml
+    with:
+      arch: x64
+
+  bench:
+    needs: jsc-linux-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CC: clang
+      CXX: clang++
+      JSC_DIR: ${{ needs.jsc-linux-x64.outputs.dir }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Scratch disk
+        run: |
+          if mountpoint -q /mnt; then
+            sudo mkdir -p /mnt/pyro-target && sudo chown "$(id -u):$(id -g)" /mnt/pyro-target && ln -s /mnt/pyro-target target
+          fi
+          df -h . /mnt 2>/dev/null || df -h .
+      - name: Install build dependencies
+        run: scripts/linux/setup.sh --rust-only
+      - uses: actions/download-artifact@v4
+        with:
+          name: patched-jsc-linux-x64
+          path: patched-jsc
+      - name: Install patched JavaScriptCore
+        run: |
+          mkdir -p "$HOME/.cache/pyro/jsc"
+          mv patched-jsc "$HOME/.cache/pyro/jsc/$JSC_DIR"
+      - uses: ./.github/actions/rust-setup
+        with:
+          cache-key: wpt-registry-linux-x64
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          forge: 'false'
+          sccache: 'true'
+
+      - name: Build release pyro
+        run: cargo build --release -p pyro
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Install benchmark dependencies & competitor browsers
+        run: |
+          (cd bench && bun install --frozen-lockfile)
+          (cd bench/competitors && bun install --frozen-lockfile)
+          npx --yes playwright-core@1.59.1 install chromium-headless-shell --with-deps
+          CHROME_BIN=$(node -e "const fs=require('fs'), p=require('playwright-core').chromium.executablePath(); const alt=p.replace(/chrome-linux(64)?\/chrome$/, 'chrome-headless-shell-linux64/chrome-headless-shell'); console.log(fs.existsSync(alt) ? alt : p);")
+          echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -L "https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-x86_64-linux" \
+            -o "$RUNNER_TEMP/bin/lightpanda"
+          chmod +x "$RUNNER_TEMP/bin/lightpanda"
+          echo "LIGHTPANDA_BIN=$RUNNER_TEMP/bin/lightpanda" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/bin/lightpanda" version
+
+      - name: Run 3-way CDP & Playwright benchmarks
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-out"
+          bun bench/scripts/cdp-perf.mjs \
+            --bin pyro="$PWD/target/release/pyro" \
+            --bin chrome="$PWD/bench/playwright-suite/chrome-serve" \
+            --bin lightpanda="$LIGHTPANDA_BIN" \
+            --playwright \
+            --filter '^(connect|rtt|throughput|runtime|dom|page|target|network|input|pw\.(connectOverCDP|newContext|goto|evaluate|locator|fill|route|flow))' \
+            --rounds 5 \
+            --out "$RUNNER_TEMP/bench-out/cdp-3way.json"
+
+      - name: Run Pyro vs Chrome Page.printToPDF benchmarks
+        run: |
+          bun bench/scripts/cdp-perf.mjs \
+            --bin pyro="$PWD/target/release/pyro" \
+            --bin chrome="$PWD/bench/playwright-suite/chrome-serve" \
+            --filter '^pdf\.' \
+            --rounds 5 \
+            --out "$RUNNER_TEMP/bench-out/pdf-print.json"
+
+      - name: Run 3-way E2E Locators & DOM mutation benchmarks
+        run: |
+          PYRO_BIN="$PWD/target/release/pyro" \
+          CHROME_SERVE="$PWD/bench/playwright-suite/chrome-serve" \
+          LIGHTPANDA_BIN="$LIGHTPANDA_BIN" \
+          bun bench/competitors/bench-locators-3way.mjs \
+            --out "$RUNNER_TEMP/bench-out/locators-3way.json"
+
+      - name: Enforce Pyro >= Chrome & Lightpanda gate
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.strict }}" = "true" ]; then
+            EXTRA_ARGS="--strict"
+          fi
+          bun bench/scripts/bench-ci-gate.mjs \
+            --cdp "$RUNNER_TEMP/bench-out/cdp-3way.json" \
+            --locators "$RUNNER_TEMP/bench-out/locators-3way.json" \
+            --pdf "$RUNNER_TEMP/bench-out/pdf-print.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            $EXTRA_ARGS
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: ${{ runner.temp }}/bench-out/*.json
+          if-no-files-found: ignore
+          retention-days: 14

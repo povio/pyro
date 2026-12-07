@@ -408,13 +408,23 @@ impl EngineHost {
     /// activation, so any cancelling handler asks.
     fn close_running_beforeunload(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<serde_json::Value>> {
         let page_id = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
-        let (frame_id, url, realm) = {
+        let (frame_id, url, realm, page_dom) = {
             let page = self.thread.browser.page(page_id).ok_or_else(|| CdpError::server("page is gone"))?;
-            (page.main_frame.id.0.clone(), page.main_frame.url.clone(), page.main_frame.main_realm().cloned())
+            (
+                page.main_frame.id.0.clone(),
+                page.main_frame.url.clone(),
+                page.main_frame.main_realm().cloned(),
+                page.main_frame.page_dom.clone(),
+            )
         };
         // Chrome answers Page.close before beforeunload runs.
         self.reply(cmd, &json!({}));
         let cancelled = realm.is_some_and(|realm| {
+            if realm.is_deferred()
+                && page_dom.as_ref().is_none_or(|d| !d.dom.borrow().has_pending_inline_handlers())
+            {
+                return false;
+            }
             realm.scope().is_ok_and(|scope| {
                 match scope.call_function_rooted(FIRE_BEFOREUNLOAD, None, &pyro_js::RootedVec::new()) {
                     Ok(v) => v.to_bool(),

@@ -1251,31 +1251,7 @@ pub(crate) const SPEC_STRIDE: usize = 3;
 pub(crate) fn is_eager_dom_interface(name: &str) -> bool {
     matches!(
         name,
-        "EventTarget"
-            | "Node"
-            | "CharacterData"
-            | "Text"
-            | "Comment"
-            | "Document"
-            | "DocumentFragment"
-            | "ShadowRoot"
-            | "Element"
-            | "HTMLElement"
-            | "SVGElement"
-            | "HTMLInputElement"
-            | "HTMLButtonElement"
-            | "HTMLSelectElement"
-            | "HTMLTextAreaElement"
-            | "HTMLLabelElement"
-            | "HTMLFormElement"
-            | "HTMLOptionElement"
-            | "HTMLSlotElement"
-            | "HTMLStyleElement"
-            | "HTMLScriptElement"
-            | "HTMLAnchorElement"
-            | "HTMLIFrameElement"
-            | "DOMRectReadOnly"
-            | "DOMRect"
+        "EventTarget" | "Node" | "Document" | "Element" | "HTMLElement" | "Text"
     )
 }
 

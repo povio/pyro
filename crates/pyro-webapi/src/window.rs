@@ -943,12 +943,7 @@ pub(crate) fn apply_compatibility_mode(s: &Scope<'_>, page: &PageDom) -> JsResul
     if compatibility_mode(&user_agent(page)) == CompatibilityMode::Gecko {
         return Ok(());
     }
-    if let Some(proto) = s.global().get_atom("Navigator")?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
-        for name in ["taintEnabled", "oscpu"] {
-            proto.delete(name)?;
-        }
-    }
-    Ok(())
+    s.delete_prototype_members::<Navigator>(&["taintEnabled", "oscpu"])
 }
 
 pub struct Navigator;
