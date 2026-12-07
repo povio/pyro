@@ -3000,6 +3000,106 @@ fn before_formatted_table(page: &PageDom, dom: &Dom, wrapper: NodeId, host: Node
     None
 }
 
+struct SplitBrFormat {
+    first: Option<Point>,
+    wrapper: Option<NodeId>,
+}
+
+/// When `formatBlock` targets only a subset of `<br>`-separated lines inside
+/// an existing replaceable block (e.g. `<h1>[foo]<br>bar</h1>`), split the block
+/// around the selected lines rather than replacing the entire block.
+fn split_br_block_for_format(
+    dom: &mut Dom,
+    block: NodeId,
+    kids: &[NodeId],
+    tag: &str,
+    start: &Point,
+    end: &Point,
+    first: &Point,
+    last: &Point,
+) -> Option<SplitBrFormat> {
+    let mut runs: Vec<(Vec<NodeId>, Option<NodeId>)> = vec![(Vec::new(), None)];
+    for &k in kids {
+        if local_html(dom, k, "br") {
+            runs.last_mut()?.1 = Some(k);
+            runs.push((Vec::new(), None));
+        } else {
+            runs.last_mut()?.0.push(k);
+        }
+    }
+    if runs.last().is_some_and(|(nodes, br)| nodes.is_empty() && br.is_none()) && runs.len() > 1 {
+        runs.pop();
+    }
+    if runs.len() < 2 {
+        return None;
+    }
+    let touches = |nodes: &[NodeId]| {
+        nodes.iter().any(|&n| {
+            if start == end {
+                n == first.0 || dom.contains(n, first.0).unwrap_or(false)
+                    || n == last.0 || dom.contains(n, last.0).unwrap_or(false)
+            } else {
+                crate::range::compare_boundary_points_dom(dom, (n, editing::len(dom, n)), *start) > 0
+                    && crate::range::compare_boundary_points_dom(dom, (n, 0), *end) < 0
+            }
+        })
+    };
+    let sel_start = runs.iter().position(|(nodes, _)| touches(nodes))?;
+    let sel_end = runs.iter().rposition(|(nodes, _)| touches(nodes))?;
+    if sel_start == 0 && sel_end + 1 == runs.len() {
+        return None;
+    }
+    let parent = dom.parent(block).ok()??;
+    let doc = dom.node_document(block).ok()?;
+    let wrapper = dom.create_element(doc, tag).ok()?;
+    let first_point = runs[sel_start].0.first().map(|&n| editing::deep_forward(dom, (n, 0)));
+    let split_before = sel_start > 0;
+    let split_after = sel_end + 1 < runs.len();
+    let before = if !split_before {
+        Some(block)
+    } else if !split_after {
+        dom.next_sibling(block).ok().flatten()
+    } else {
+        let tail = dom.clone_node(block, false, None).ok()?;
+        let _ = dom.remove_attribute(tail, "id");
+        let after_block = dom.next_sibling(block).ok().flatten();
+        dom.insert_before(parent, tail, after_block).ok()?;
+        for i in (sel_end + 1)..runs.len() {
+            for &n in &runs[i].0 {
+                let _ = dom.append_child(tail, n);
+            }
+            if i + 1 < runs.len() {
+                if let Some(br) = runs[i].1 {
+                    let _ = dom.append_child(tail, br);
+                }
+            }
+        }
+        Some(tail)
+    };
+    if split_before {
+        if let Some(br) = runs[sel_start - 1].1 {
+            let _ = dom.remove_child(block, br);
+        }
+    }
+    if split_after {
+        if let Some(br) = runs[sel_end].1 {
+            let _ = dom.remove_child(block, br);
+        }
+    }
+    dom.insert_before(parent, wrapper, before).ok()?;
+    for i in sel_start..=sel_end {
+        for &n in &runs[i].0 {
+            let _ = dom.append_child(wrapper, n);
+        }
+        if i < sel_end {
+            if let Some(br) = runs[i].1 {
+                let _ = dom.append_child(wrapper, br);
+            }
+        }
+    }
+    Some(SplitBrFormat { first: first_point, wrapper: Some(wrapper) })
+}
+
 fn format_block(page: &Rc<PageDom>, host: NodeId, tag: &str) {
     let (start, end) = editing::host_range(page, host);
     editing::apply_edit(page, host, "formatBlock", None, None, |page| {
@@ -3054,6 +3154,15 @@ fn format_block(page: &Rc<PageDom>, host: NodeId, tag: &str) {
                                 // a custom or preformatted element. Wrap that
                                 // element intact unless its tag is replaceable.
                                 if dom.element(b).is_ok_and(|el| el.is_html()) && FORMAT_BLOCKS.contains(&old_tag.as_str()) {
+                                    if !matches!(old_tag.as_str(), "blockquote") {
+                                        if let Some(split) = split_br_block_for_format(&mut dom, b, &kids, tag, &start, &end, &first, &last) {
+                                            if first_content.is_none() {
+                                                first_content = split.first;
+                                            }
+                                            group = split.wrapper;
+                                            continue;
+                                        }
+                                    }
                                     (p, Some(b), kids, Some(b))
                                 } else {
                                     (p, Some(b), vec![b], None)
@@ -4248,6 +4357,30 @@ pub(crate) fn query_indeterm(page: &PageDom, command: &str) -> bool {
             }
         }
         return (has_ol && has_ul) || (tag == "ol" && has_ol && has_none) || (tag == "ul" && has_ul && has_none);
+    }
+    if cmd == "formatblock" {
+        let Some((start, end)) = editing::selection_range(page) else { return false };
+        let dom = page.dom.borrow();
+        let Some(host) = editing::editing_host(&dom, start.0) else { return false };
+        if editing::editing_host(&dom, end.0) != Some(host) || start == end {
+            return false;
+        }
+        let mut nodes = texts_in(&dom, host, start, end);
+        if nodes.is_empty() {
+            nodes.push(format_block_endpoint(&dom, start, host));
+            nodes.push(format_block_endpoint(&dom, end, host));
+        }
+        let mut first_tag: Option<Option<String>> = None;
+        for n in nodes {
+            if !rich_node(&dom, n) { continue; }
+            let tag = format_block_tag_at(&dom, n, host);
+            match &first_tag {
+                None => first_tag = Some(tag),
+                Some(prev) if prev != &tag => return true,
+                _ => {}
+            }
+        }
+        return false;
     }
     if format_of(&cmd).is_none() {
         return false;
