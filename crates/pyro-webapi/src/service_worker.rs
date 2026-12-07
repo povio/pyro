@@ -2755,7 +2755,7 @@ fn fetched_script(
         // Fetch with the redirect mode "error": no service worker script comes from a redirect.
         Err(error) if error == "redirected" => {
             return fail(reply_error(
-                "TypeError",
+                "SecurityError",
                 &format!("{prefix}: The script resource is behind a redirect, which is disallowed."),
             ))
         }
