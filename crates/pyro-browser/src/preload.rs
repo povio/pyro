@@ -583,6 +583,14 @@ impl Preloads {
 
     /// Notes that the classic script requested at `request` was answered at `response`.
     pub(crate) fn note_script_response(&mut self, request: &str, response: &str) {
+        let with_frag;
+        let response = match (request.split_once('#'), response.contains('#')) {
+            (Some((_, frag)), false) => {
+                with_frag = format!("{response}#{frag}");
+                &with_frag
+            }
+            _ => response,
+        };
         if request != response && (self.script_responses.len() < MAX_MODULE_OPTIONS || self.script_responses.contains_key(request)) {
             self.script_responses.insert(request.to_owned(), response.to_owned());
         }

@@ -290,6 +290,19 @@ pub(crate) fn content_attribute_changed(
     ty: &'static str,
     body: Option<&str>,
 ) -> JsResult<()> {
+    // HTML "event handler content attributes": if the element's node document has no
+    // browsing context (e.g. template.content, new Document(), DOMParser()), do nothing.
+    if !target.page.is_window_key(target.key) {
+        let doc = {
+            let dom = target.page.dom.borrow();
+            dom.key_node(target.key).and_then(|n| dom.node_document(n).ok())
+        };
+        if let Some(doc) = doc {
+            if doc != target.page.document() && crate::custom::sibling_document_page(&target.page, doc).is_none() {
+                return Ok(());
+            }
+        }
+    }
     match body {
         Some(body) if !target.page.scripting_disabled() => {
             if let Some(list) = crate::csp::policy_list(&target.page) {

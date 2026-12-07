@@ -1082,11 +1082,7 @@ impl PageHooks for Hooks {
             .document_tree_child_keys(self.page)
             .into_iter()
             .find(|&c| !host.container_removed(c) && host.with_frame(c, |f| f.name == name).unwrap_or(false))?;
-        let has_name_attr = host
-            .with_frame(child, |f| f.owner)
-            .flatten()
-            .is_some_and(|owner| host.dom.borrow().get_attribute(owner, "name").ok().flatten() == Some(name));
-        if has_name_attr || host.same_origin_domain(self.page, child) {
+        if host.same_origin_domain(self.page, child) {
             host.window_value_for_incumbent(scope, self.page, child).ok().map(Some)
         } else {
             Some(None)
