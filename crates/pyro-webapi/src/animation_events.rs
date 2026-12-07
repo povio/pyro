@@ -1183,6 +1183,7 @@ pub(crate) fn observe(page: &Rc<PageDom>, el: NodeId) {
 /// one flag check without a transition listener, and one stamp check while
 /// the style is unchanged.
 pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
+    crate::smil::sync_classes(page);
     let state = &page.animation_events;
     // Fast path: repeated style/layout reads (`getComputedStyle`, `getBoundingClientRect`)
     // within the same unchanged DOM/style stamp when no animations or transitions are

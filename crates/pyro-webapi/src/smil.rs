@@ -45,7 +45,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use markup5ever::ns;
+use markup5ever::{local_name, ns};
 use pyro_dom::animation::{Composite, Effect, Keyframes, TextKeyframe, TextKeyframes};
 use pyro_dom::{Dom, NodeId};
 
@@ -352,6 +352,7 @@ pub(crate) fn set_current_time(page: &Rc<PageDom>, node: NodeId, seconds: f64) {
     cache.seek_generation.set(cache.seek_generation.get().wrapping_add(1));
     // The events of the move are dispatched in a task: a seek is looked at as a seek.
     cache.seeked.set(true);
+    sync_classes(page);
     schedule_pump(page, Duration::ZERO);
 }
 
@@ -2255,6 +2256,7 @@ pub(crate) fn pump(page: &Rc<PageDom>) {
     }
     // (Handler attributes the parser made are installed before asking who listens.)
     crate::handlers::drain_inline(page);
+    sync_classes(page);
     let cache = &page.animation_events.smil;
     let now_ms = page.timeline_now_ms();
     // The element, event type, repeat number, and SVG time of each event.
@@ -2452,8 +2454,89 @@ pub(crate) fn target_element(page: &PageDom, node: NodeId) -> Option<NodeId> {
 
 /// Whether the document has `<animate>` elements to sample (the layout
 /// engine then samples the page's animations at its syncs).
+/// Whether `page` has any live SMIL animation driving CSS or `class`.
 pub(crate) fn present(page: &PageDom, dom: &Dom) -> bool {
-    page.animation_events.smil.animations(dom, page.document()).is_some_and(|a| a.animates.iter().any(|a| a.css.is_some()))
+    page.animation_events
+        .smil
+        .animations(dom, page.document())
+        .is_some_and(|a| a.animates.iter().any(|a| a.css.is_some() || a.property == "class"))
+}
+
+/// Text-valued attributes (`className`, `<textPath>` `method`/`spacing`, SMIL `class`): no blending,
+/// later contributions win outright.
+pub(crate) struct TextSpace;
+impl Space for TextSpace {
+    type V = String;
+    fn parse(&self, text: &str, _kind: Option<&str>) -> Option<String> {
+        Some(text.trim().to_owned())
+    }
+    fn lerp(&self, a: &String, b: &String, t: f64) -> String {
+        if t < 0.5 { a.clone() } else { b.clone() }
+    }
+    fn add(&self, _a: &String, b: &String) -> String {
+        b.clone()
+    }
+    fn scale(&self, a: &String, _k: f64) -> String {
+        a.clone()
+    }
+    fn zero(&self, _like: &String) -> String {
+        String::new()
+    }
+    fn additive(&self) -> bool {
+        false
+    }
+    fn interpolates(&self) -> bool {
+        false
+    }
+}
+
+/// Applies active SMIL `attributeName="class"` animations onto `Dom::smil_classes` so CSS class
+/// selectors reflect animated classes without mutating the base `class` attribute.
+pub(crate) fn sync_classes(page: &Rc<PageDom>) {
+    let mut updates: Vec<(NodeId, Option<String>)> = Vec::new();
+    {
+        let Ok(dom) = page.dom.try_borrow() else { return };
+        if !dom.smil_seen() && !dom.has_smil_classes() {
+            return;
+        }
+        let doc = page.document();
+        let mut seen: Vec<NodeId> = Vec::new();
+        if let Some(read) = page.animation_events.smil.animations(&dom, doc) {
+            for a in &read.animates {
+                if a.property != "class" || !dom.is_alive(a.target) || seen.contains(&a.target) {
+                    continue;
+                }
+                seen.push(a.target);
+                let contributions = animated(page, a.target, "class");
+                let value = if contributions.is_empty() {
+                    None
+                } else {
+                    let base = dom
+                        .element(a.target)
+                        .ok()
+                        .and_then(|e| e.attr_local(&local_name!("class")))
+                        .unwrap_or("")
+                        .to_owned();
+                    Some(fold(&TextSpace, &contributions, base))
+                };
+                updates.push((a.target, value));
+            }
+        }
+        if dom.has_smil_classes() {
+            for id in dom.smil_class_slots() {
+                if !seen.contains(&id) {
+                    updates.push((id, None));
+                }
+            }
+        }
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
+    for (id, value) in updates {
+        dom.set_smil_classes(id, value.as_deref());
+    }
 }
 
 /// The DOM version the animations were read at: a change of the

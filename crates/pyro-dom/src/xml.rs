@@ -1305,6 +1305,7 @@ fn attach(
             dom.set_registry_idx(id, registry);
         }
         dom.link_raw(id, parent, NIL);
+        dom.note_raw_autofocus(id);
         targets.push((target, dom.n(target).owner_doc));
     }
 }

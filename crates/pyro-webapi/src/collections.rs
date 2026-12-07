@@ -1835,7 +1835,7 @@ impl AnimatedEnumData {
             return self.value();
         }
         let base = self.el.page.dom.borrow().get_attribute_ns(self.el.id, None, self.e.attr).ok().flatten().map(str::to_owned);
-        let text = crate::smil::fold(&TextSpace, &contributions, base.unwrap_or_default());
+        let text = crate::smil::fold(&crate::smil::TextSpace, &contributions, base.unwrap_or_default());
         match self.e.keywords.iter().position(|w| *w == text) {
             Some(i) => i as u16 + 1,
             None if self.e.attr == "orient" => self.e.initial,
@@ -1953,7 +1953,7 @@ impl AnimatedAttrData {
         if contributions.is_empty() {
             return None;
         }
-        Some(crate::smil::fold(&TextSpace, &contributions, self.text().unwrap_or_default()))
+        Some(crate::smil::fold(&crate::smil::TextSpace, &contributions, self.text().unwrap_or_default()))
     }
     /// The numbers the SMIL animations in effect give the attribute (`None` without one).
     fn animated_numbers(&self) -> Option<Vec<f64>> {
@@ -3433,33 +3433,6 @@ fn numbers_distance(a: &[f64], b: &[f64]) -> Option<f64> {
 }
 
 /// Strings, keywords and booleans: they do not interpolate (the first half of a interval is the
-/// first value) and do not add.
-struct TextSpace;
-impl Space for TextSpace {
-    type V = String;
-    fn parse(&self, text: &str, _kind: Option<&str>) -> Option<String> {
-        Some(text.trim().to_owned())
-    }
-    fn lerp(&self, a: &String, b: &String, t: f64) -> String {
-        if t < 0.5 { a.clone() } else { b.clone() }
-    }
-    fn add(&self, _a: &String, b: &String) -> String {
-        b.clone()
-    }
-    fn scale(&self, a: &String, _k: f64) -> String {
-        a.clone()
-    }
-    fn zero(&self, _like: &String) -> String {
-        String::new()
-    }
-    fn additive(&self) -> bool {
-        false
-    }
-    fn interpolates(&self) -> bool {
-        false
-    }
-}
-
 /// A `<number>`, a pair of them (`pair`: `<number-optional-number>`, one number being that number
 /// twice), or a list.
 struct NumberSpace {

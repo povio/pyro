@@ -482,7 +482,7 @@ impl JsClass for Node {
                 let dom = n.page().dom.borrow();
                 let kind = &dom.node(n.id).js()?.kind;
                 Ok(match kind.char_data() {
-                    Some(d) => s.string(d),
+                    Some(_) => char_data_value_js(s, &dom, n.id)?,
                     // An attribute's node value is its value.
                     None if kind.node_type() == NodeType::Attribute => s.string(dom.attr_node_value(n.id).js()?),
                     None => s.null(),
@@ -495,21 +495,19 @@ impl JsClass for Node {
                     let text = if v.is_null() { String::new() } else { dom_string(v)? };
                     return collections::set_attr_value_checked(s, n, &text);
                 }
-                let set = |text: &str| {
-                    let mut dom = n.page().dom.borrow_mut();
-                    let kind = &dom.node(n.id).js()?.kind;
-                    if kind.char_data().is_some() {
-                        dom.set_char_data(n.id, text).js()?;
-                    } else if kind.node_type() == NodeType::Attribute {
-                        dom.set_attr_node_value(n.id, text).js()?;
-                    }
-                    Ok(())
-                };
-                if v.is_null() {
-                    set("")
-                } else {
-                    with_str(v, set)
+                let text = DomText::null_to_empty(v)?;
+                let mut dom = n.page().dom.borrow_mut();
+                let kind = &dom.node(n.id).js()?.kind;
+                if kind.char_data().is_some() {
+                    replace_char_data_dom(&mut dom, n.id, 0, u32::MAX, text).js()?;
+                } else if kind.node_type() == NodeType::Attribute {
+                    let s = match text {
+                        DomText::Utf8(s) => s,
+                        DomText::Wtf16(u) => String::from_utf16_lossy(&u),
+                    };
+                    dom.set_attr_node_value(n.id, &s).js()?;
                 }
+                Ok(())
             },
         );
         def.pure_accessor_typed(
@@ -517,6 +515,9 @@ impl JsClass for Node {
             pyro_js::GetterResult::Any,
             |s, n| {
                 let dom = n.page().dom.borrow();
+                if let Ok(Some(units)) = dom.char_data_wtf16(n.id) {
+                    return Ok(s.string_utf16(units));
+                }
                 Ok(dom.text_content_ref(n.id).js()?.map_or(s.null(), |t| s.string(&t)))
             },
             |s, n, v| {
@@ -543,6 +544,12 @@ impl JsClass for Node {
                     let page = n.page();
                     let mut dom = page.dom.borrow_mut();
                     let is_attr = dom.node(n.id).is_ok_and(|x| x.kind.node_type() == NodeType::Attribute);
+                    let is_char = dom.node(n.id).is_ok_and(|x| x.kind.char_data().is_some());
+                    if is_char {
+                        drop(dom);
+                        let text = DomText::from_value(v)?;
+                        return replace_char_data_dom(&mut page.dom.borrow_mut(), n.id, 0, u32::MAX, text).js();
+                    }
                     let has_focus = dom.focused(page.document()).ok().flatten().is_some();
                     if !is_attr && !has_focus {
                         return v.with_known_str(|text| dom.set_text_content_untrusted(n.id, text).js());
@@ -564,9 +571,19 @@ impl JsClass for Node {
                     blur();
                     return set("");
                 }
-                let text = dom_string(v)?;
+                let text = DomText::from_value(v)?;
                 blur();
-                set(&text)
+                if matches!(text, DomText::Wtf16(_)) {
+                    let mut dom = n.page().dom.borrow_mut();
+                    if dom.node(n.id).is_ok_and(|x| x.kind.char_data().is_some()) {
+                        return replace_char_data_dom(&mut dom, n.id, 0, u32::MAX, text).js();
+                    }
+                }
+                let s = match text {
+                    DomText::Utf8(s) => s,
+                    DomText::Wtf16(u) => String::from_utf16_lossy(&u),
+                };
+                set(&s)
             },
         );
         def.pure_getter_typed("parentNode", pyro_js::GetterResult::ObjectOrNull, |s, n| {
@@ -936,6 +953,29 @@ fn define_non_doctype_child<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) 
 
 // ----- character data -----------------------------------------------------
 
+fn char_data_value_js<'s>(s: &Scope<'s>, dom: &pyro_dom::Dom, id: NodeId) -> JsResult<Value<'s>> {
+    if let Some(units) = dom.char_data_wtf16(id).js()? {
+        return Ok(s.string_utf16(units));
+    }
+    Ok(s.string(dom.char_data(id).js()?))
+}
+
+fn create_char_node(dom: &mut pyro_dom::Dom, doc: NodeId, text: DomText, comment: bool) -> pyro_dom::DomResult<NodeId> {
+    match (comment, text) {
+        (false, DomText::Utf8(s)) => dom.create_text(doc, &s),
+        (false, DomText::Wtf16(u)) => dom.create_text_wtf16(doc, &u),
+        (true, DomText::Utf8(s)) => dom.create_comment(doc, &s),
+        (true, DomText::Wtf16(u)) => dom.create_comment_wtf16(doc, &u),
+    }
+}
+
+fn replace_char_data_dom(dom: &mut pyro_dom::Dom, id: NodeId, offset: u32, count: u32, text: DomText) -> pyro_dom::DomResult<()> {
+    match text {
+        DomText::Utf8(s) => dom.replace_data(id, offset, count, &s),
+        DomText::Wtf16(u) => dom.replace_data_wtf16(id, offset, count, &u),
+    }
+}
+
 pub struct CharacterData;
 impl JsClass for CharacterData {
     const NAME: &'static str = "CharacterData";
@@ -946,32 +986,34 @@ impl JsClass for CharacterData {
         define_non_doctype_child(def);
         def.accessor(
             "data",
-            |s, n| Ok(s.string(n.page().dom.borrow().char_data(n.id).js()?)),
+            |s, n| char_data_value_js(s, &n.page().dom.borrow(), n.id),
             |_s, n, v| {
-                let t = null_to_empty(v)?;
-                n.page().dom.borrow_mut().set_char_data(n.id, &t).js()
+                let t = DomText::null_to_empty(v)?;
+                replace_char_data_dom(&mut n.page().dom.borrow_mut(), n.id, 0, u32::MAX, t).js()
             },
         );
         def.getter("length", |s, n| Ok(s.number(n.page().dom.borrow().char_length(n.id).js()? as f64)));
         def.pure_method("substringData", 2, |s, n, a| {
             a.require(2, "CharacterData.substringData")?;
             let (off, cnt) = (to_u32(a.get(0))?, to_u32(a.get(1))?);
-            let r = n.page().dom.borrow().substring_data(n.id, off, cnt).js()?;
-            Ok(s.string(&r))
+            match n.page().dom.borrow().substring_data_wtf16(n.id, off, cnt).js()? {
+                Ok(r) => Ok(s.string(&r)),
+                Err(units) => Ok(s.string_utf16(&units)),
+            }
         });
         def.method("appendData", 1, |s, n, a| {
-            with_arg_str(&a, 0, "CharacterData.appendData", |d| {
-                let mut dom = n.page().dom.borrow_mut();
-                let len = dom.char_length(n.id).js()?;
-                dom.replace_data(n.id, len, 0, d).js()
-            })?;
+            a.require(1, "CharacterData.appendData")?;
+            let d = DomText::from_value(a.get(0))?;
+            let mut dom = n.page().dom.borrow_mut();
+            let len = dom.char_length(n.id).js()?;
+            replace_char_data_dom(&mut dom, n.id, len, 0, d).js()?;
             Ok(s.undefined())
         });
         def.method("insertData", 2, |s, n, a| {
             a.require(2, "CharacterData.insertData")?;
-            let d = dom_string(a.get(1))?;
             let arg0 = to_u32(a.get(0))?;
-            n.page().dom.borrow_mut().replace_data(n.id, arg0, 0, &d).js()?;
+            let d = DomText::from_value(a.get(1))?;
+            replace_char_data_dom(&mut n.page().dom.borrow_mut(), n.id, arg0, 0, d).js()?;
             Ok(s.undefined())
         });
         def.method("deleteData", 2, |s, n, a| {
@@ -983,10 +1025,10 @@ impl JsClass for CharacterData {
         });
         def.method("replaceData", 3, |s, n, a| {
             a.require(3, "CharacterData.replaceData")?;
-            let d = dom_string(a.get(2))?;
             let arg0 = to_u32(a.get(0))?;
             let arg1 = to_u32(a.get(1))?;
-            n.page().dom.borrow_mut().replace_data(n.id, arg0, arg1, &d).js()?;
+            let d = DomText::from_value(a.get(2))?;
+            replace_char_data_dom(&mut n.page().dom.borrow_mut(), n.id, arg0, arg1, d).js()?;
             Ok(s.undefined())
         });
     }
@@ -1000,8 +1042,8 @@ impl JsClass for Text {
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, a| {
             let page = page_of(s)?;
-            let data = if a.get(0).is_undefined() { String::new() } else { dom_string(a.get(0))? };
-            let id = page.dom.borrow_mut().create_text(page.document(), &data).js()?;
+            let data = if a.get(0).is_undefined() { DomText::Utf8(String::new()) } else { DomText::from_value(a.get(0))? };
+            let id = create_char_node(&mut page.dom.borrow_mut(), page.document(), data, false).js()?;
             wrap_new_node::<Text>(s, &page, id, nt)
         });
         def.getter("assignedSlot", assigned_slot);
@@ -1021,14 +1063,25 @@ impl JsClass for Text {
                 }
                 start = p;
             }
+            let mut units: Option<Vec<u16>> = None;
             let mut out = String::new();
             let mut cur = Some(start);
             while let Some(c) = cur {
                 if dom.node_type(c).js()? != NodeType::Text {
                     break;
                 }
-                out.push_str(dom.char_data(c).js()?);
+                if let Some(u) = dom.char_data_wtf16(c).js()? {
+                    let buf = units.get_or_insert_with(|| out.encode_utf16().collect());
+                    buf.extend_from_slice(u);
+                } else if let Some(buf) = &mut units {
+                    buf.extend(dom.char_data(c).js()?.encode_utf16());
+                } else {
+                    out.push_str(dom.char_data(c).js()?);
+                }
                 cur = dom.next_sibling(c).js()?;
+            }
+            if let Some(buf) = units {
+                return Ok(s.string_utf16(&buf));
             }
             Ok(s.string(&out))
         });
@@ -1055,8 +1108,8 @@ impl JsClass for Comment {
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, a| {
             let page = page_of(s)?;
-            let data = if a.get(0).is_undefined() { String::new() } else { dom_string(a.get(0))? };
-            let id = page.dom.borrow_mut().create_comment(page.document(), &data).js()?;
+            let data = if a.get(0).is_undefined() { DomText::Utf8(String::new()) } else { DomText::from_value(a.get(0))? };
+            let id = create_char_node(&mut page.dom.borrow_mut(), page.document(), data, true).js()?;
             wrap_new_node::<Comment>(s, &page, id, nt)
         });
     }
@@ -2658,15 +2711,15 @@ impl JsClass for Document {
             finish_element_creation(s, n, el, options.is, registry)
         });
         def.method("createTextNode", 1, |s, n, a| {
-            let t = with_arg_str(&a, 0, "Document.createTextNode", |d| {
-                n.page().dom.borrow_mut().create_text(n.id, d).js()
-            })?;
+            a.require(1, "Document.createTextNode")?;
+            let d = DomText::from_value(a.get(0))?;
+            let t = create_char_node(&mut n.page().dom.borrow_mut(), n.id, d, false).js()?;
             Ok(wrap_created_node(s, n.page(), n.id, t)?.value())
         });
         def.method("createComment", 1, |s, n, a| {
-            let t = with_arg_str(&a, 0, "Document.createComment", |d| {
-                n.page().dom.borrow_mut().create_comment(n.id, d).js()
-            })?;
+            a.require(1, "Document.createComment")?;
+            let d = DomText::from_value(a.get(0))?;
+            let t = create_char_node(&mut n.page().dom.borrow_mut(), n.id, d, true).js()?;
             Ok(wrap_created_node(s, n.page(), n.id, t)?.value())
         });
         def.method("createAttribute", 1, |s, n, a| {

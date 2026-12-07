@@ -245,6 +245,47 @@ pub fn null_to_empty(v: Value<'_>) -> JsResult<String> {
     }
 }
 
+/// WebIDL `DOMString` decoded preserving lone UTF-16 surrogates when present.
+pub enum DomText {
+    Utf8(String),
+    Wtf16(Vec<u16>),
+}
+
+impl DomText {
+    pub fn from_value(v: Value<'_>) -> JsResult<Self> {
+        if let Some(units) = v.string_units() {
+            return Ok(match units {
+                pyro_js::StringUnits::Latin1(bytes) => {
+                    if bytes.is_ascii() {
+                        // SAFETY: ASCII bytes are valid UTF-8.
+                        Self::Utf8(unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned())
+                    } else {
+                        Self::Utf8(bytes.iter().map(|&b| b as char).collect())
+                    }
+                }
+                pyro_js::StringUnits::Utf16(u) => match String::from_utf16(u) {
+                    Ok(s) => Self::Utf8(s),
+                    Err(_) => Self::Wtf16(u.to_vec()),
+                },
+            });
+        }
+        let js_str = v.to_js_string()?;
+        let u = js_str.utf16();
+        Ok(match String::from_utf16(u) {
+            Ok(s) => Self::Utf8(s),
+            Err(_) => Self::Wtf16(u.to_vec()),
+        })
+    }
+
+    pub fn null_to_empty(v: Value<'_>) -> JsResult<Self> {
+        if v.is_null() {
+            Ok(Self::Utf8(String::new()))
+        } else {
+            Self::from_value(v)
+        }
+    }
+}
+
 pub fn opt_node<'s>(s: &Scope<'s>, page: &crate::PageDom, id: Option<NodeId>) -> JsResult<Value<'s>> {
     match id {
         Some(id) => Ok(crate::node::wrap_node(s, page, id)?.value()),

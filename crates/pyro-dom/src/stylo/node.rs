@@ -619,14 +619,18 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
         })
     }
     fn has_class(&self, name: &AtomIdent, cs: CaseSensitivity) -> bool {
-        let classes = self.element().classes();
+        let classes = self.cx().dom.effective_classes_idx(self.i(), self.element());
         match cs {
             CaseSensitivity::CaseSensitive => classes.contains(&name.0),
             CaseSensitivity::AsciiCaseInsensitive => classes.iter().any(|c| c.eq_ignore_ascii_case(&name.0)),
         }
     }
     fn has_class_prefix(&self, prefix: &AtomIdent, quirks: bool) -> bool {
-        self.element().classes().iter().any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
+        self.cx()
+            .dom
+            .effective_classes_idx(self.i(), self.element())
+            .iter()
+            .any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
     }
     fn imported_part(&self, _name: &AtomIdent) -> Option<AtomIdent> {
         None
@@ -793,7 +797,7 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
     where
         F: FnMut(&AtomIdent),
     {
-        for a in self.element().classes() {
+        for a in self.cx().dom.effective_classes_idx(self.i(), self.element()) {
             callback(AtomIdent::cast(a));
         }
     }

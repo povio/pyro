@@ -1208,6 +1208,19 @@ fn fill_submit<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>)
     Ok(())
 }
 
+fn event_target_value<'s>(s: &Scope<'s>, e: &EventData, this: Object<'s>) -> JsResult<Value<'s>> {
+    let k = e.state.borrow().target;
+    let v = target_value(s, &e.page, k)?;
+    if v.is_null() && matches!(k, Some(TargetKey::Other(_))) {
+        if let Some(h) = s.get_hidden(this, "__lpEventTarget")? {
+            if !h.is_null() {
+                return Ok(h);
+            }
+        }
+    }
+    Ok(v)
+}
+
 pub struct Event;
 impl JsClass for Event {
     const NAME: &'static str = "Event";
@@ -1220,14 +1233,8 @@ impl JsClass for Event {
         def.constant("AT_TARGET", 2.0);
         def.constant("BUBBLING_PHASE", 3.0);
         def.getter("type", |s, e| Ok(s.string(&e.state.borrow().ty)));
-        def.getter("target", |s, e| {
-            let k = e.state.borrow().target;
-            target_value(s, &e.page, k)
-        });
-        def.getter("srcElement", |s, e| {
-            let k = e.state.borrow().target;
-            target_value(s, &e.page, k)
-        });
+        def.getter_this("target", |s, e, this| event_target_value(s, e, this));
+        def.getter_this("srcElement", |s, e, this| event_target_value(s, e, this));
         def.getter("currentTarget", |s, e| {
             let k = e.state.borrow().current_target;
             target_value(s, &e.page, k)

@@ -820,6 +820,10 @@ impl Dom {
                     // would fetch it at its first layout).
                     let image_deferred = html && local == "img" && self.image_deferred(id);
                     let image_source = (html && local == "img" && !image_deferred).then(|| self.image_source(id)).flatten();
+                    let smil_class = self
+                        .smil_classes
+                        .get(&n)
+                        .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "));
                     let mut attrs: Vec<RAttr<'_>> = Vec::with_capacity(e.attrs.len() + 1);
                     for a in &e.attrs {
                         let name: &str = &a.name.local;
@@ -837,6 +841,7 @@ impl Dom {
                         }
                         if a.name.ns == ns!() {
                             let skip = match (local, name) {
+                                (_, "class") => smil_class.is_some(),
                                 ("input", "value" | "checked") => input_type.is_some(),
                                 ("option", "selected") => html,
                                 ("link", "href") => href.is_some(),
@@ -912,6 +917,9 @@ impl Dom {
                     }
                     if let Some(source) = image_source {
                         attrs.push(RAttr { name: plain("src"), value: Cow::Borrowed(source), valueless: false });
+                    }
+                    if let Some(class) = smil_class {
+                        attrs.push(RAttr { name: plain("class"), value: Cow::Owned(class), valueless: false });
                     }
                     if let Some(ty) = input_type {
                         if matches!(ty, InputType::Checkbox | InputType::Radio) {

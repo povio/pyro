@@ -864,14 +864,17 @@ impl selectors::Element for ElemRef<'_> {
         })
     }
     fn has_class(&self, name: &CssIdent, cs: CaseSensitivity) -> bool {
-        let classes = self.data().classes();
+        let classes = self.dom.effective_classes_idx(self.idx, self.data());
         match cs {
             CaseSensitivity::CaseSensitive => classes.contains(&name.0),
             CaseSensitivity::AsciiCaseInsensitive => classes.iter().any(|c| c.eq_ignore_ascii_case(&name.0)),
         }
     }
     fn has_class_prefix(&self, prefix: &CssIdent, quirks: bool) -> bool {
-        self.data().classes().iter().any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
+        self.dom
+            .effective_classes_idx(self.idx, self.data())
+            .iter()
+            .any(|class| selectors::attr::matches_class_prefix(class, &prefix.0, quirks))
     }
     fn has_custom_state(&self, name: &CssIdent) -> bool {
         self.dom.has_custom_state_idx(self.idx, &name.0)
@@ -1274,8 +1277,8 @@ impl Dom {
                         let want = if html_doc && e.is_html() { lower } else { name };
                         e.name.local == **want
                     }
-                    // The class atoms parsed when the attribute was written.
-                    Some(Simple::Class(name)) => e.has_class(name),
+                    // The class atoms parsed when the attribute was written (or SMIL-animated).
+                    Some(Simple::Class(name)) => self.effective_has_class(cur, e, name),
                     Some(Simple::Attr(name, lower)) => {
                         let want = if html_doc && e.is_html() { lower } else { name };
                         e.attrs.iter().any(|a| a.name.ns == ns!() && a.name.local == **want)

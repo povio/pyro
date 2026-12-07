@@ -319,6 +319,12 @@ pub struct Dom {
     pub(crate) svg_transforms: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<&'static str, std::rc::Weak<crate::svg_point_list::TransformLists>>>,
     pub(crate) svg_strings: rustc_hash::FxHashMap<(u32, crate::svg_string_list::StringListAttribute), Vec<String>>,
     pub(crate) svg_pans: rustc_hash::FxHashMap<u32, (f64, f64, f64)>,
+    /// Exact UTF-16 code units for `CharacterData` nodes that contain lone
+    /// surrogates, keyed by slot; absent when valid UTF-8 suffices.
+    pub(crate) char_wtf16: rustc_hash::FxHashMap<u32, Box<[u16]>>,
+    /// Effective `class` tokens for elements with an active SMIL `class` animation, keyed by
+    /// slot; absent when only the `class` attribute applies.
+    pub(crate) smil_classes: rustc_hash::FxHashMap<u32, crate::node::ClassAtoms>,
     /// Trusted Types' [[ScriptText]] of the `<script>` elements that have one (`Dom::script_text`),
     /// by slot.
     pub(crate) script_texts: rustc_hash::FxHashMap<u32, Box<str>>,
@@ -519,6 +525,8 @@ impl Dom {
             svg_transforms: Default::default(),
             svg_strings: Default::default(),
             svg_pans: Default::default(),
+            char_wtf16: Default::default(),
+            smil_classes: Default::default(),
             script_texts: Default::default(),
             aria_explicit_refs: Default::default(),
             frame_documents: Default::default(),
@@ -623,7 +631,13 @@ impl Dom {
     }
     /// Recomputes element `idx`'s [`summary`] after its classes changed.
     pub(crate) fn resummarize(&mut self, idx: u32) {
-        self.walk[idx as usize].sum = summary(&self.n(idx).kind);
+        let mut sum = summary(&self.n(idx).kind);
+        if let Some(over) = self.smil_classes.get(&idx) {
+            for c in over.as_slice() {
+                sum |= class_bit(c);
+            }
+        }
+        self.walk[idx as usize].sum = sum;
     }
     #[inline]
     pub(crate) fn id_of(&self, idx: u32) -> NodeId {
@@ -683,6 +697,57 @@ impl Dom {
     /// Whether an SVG `<animate>` element was ever created in this DOM.
     pub fn smil_seen(&self) -> bool {
         self.smil_seen
+    }
+    /// Effective class tokens of element `idx`, reflecting active SMIL `class` animations.
+    #[inline]
+    pub fn effective_classes_idx<'a>(&'a self, idx: u32, el: &'a ElementData) -> &'a [Atom] {
+        self.smil_classes.get(&idx).map_or_else(|| el.classes(), |c| c.as_slice())
+    }
+    /// Whether element `idx` effectively has class `name` (accounting for SMIL `class` animations).
+    #[inline]
+    pub fn effective_has_class(&self, idx: u32, el: &ElementData, name: &Atom) -> bool {
+        self.effective_classes_idx(idx, el).contains(name)
+    }
+    /// Whether any node currently carries a SMIL-animated `class` override.
+    #[inline]
+    pub fn has_smil_classes(&self) -> bool {
+        !self.smil_classes.is_empty()
+    }
+    /// Live `NodeId`s that currently carry a SMIL-animated `class` override.
+    pub fn smil_class_slots(&self) -> Vec<NodeId> {
+        self.smil_classes.keys().map(|&i| self.id_of(i)).collect()
+    }
+    /// Sets or clears the SMIL-animated `class` value for `id`; returns `true` if changed.
+    pub fn set_smil_classes(&mut self, id: NodeId, value: Option<&str>) -> bool {
+        let Ok(i) = self.check(id) else { return false };
+        let next = value.map(crate::node::parse_classes);
+        if self.smil_classes.get(&i) == next.as_ref() {
+            return false;
+        }
+        if self.has_style_snapshots.get() {
+            let old = if let NodeKind::Element(el) = &self.n(i).kind {
+                let slice = self.effective_classes_idx(i, el);
+                (!slice.is_empty()).then(|| slice.iter().map(|a| &**a).collect::<Vec<_>>().join(" "))
+            } else {
+                None
+            };
+            let name = QualName::new(None, ns!(), local_name!("class"));
+            self.note_style_attr(i, &name, old.as_deref());
+        }
+        match next {
+            Some(atoms) => {
+                self.smil_classes.insert(i, atoms);
+            }
+            None => {
+                self.smil_classes.remove(&i);
+            }
+        }
+        self.resummarize(i);
+        self.bump();
+        if self.journal_mode.get() == JournalMode::Active {
+            self.note(Change::Attr(i, local_name!("class").get_hash(), false));
+        }
+        true
     }
     /// Whether a frame-embedding element (`<iframe>`, `<object>`, `<embed>`) was ever created.
     pub fn iframe_seen(&self) -> bool {
@@ -2448,9 +2513,21 @@ impl Dom {
         let owner = self.owner_for(doc)?;
         Ok(self.alloc_id(NodeKind::Text(data.to_owned()), owner))
     }
+    pub fn create_text_wtf16(&mut self, doc: NodeId, units: &[u16]) -> DomResult<NodeId> {
+        let id = self.create_text(doc, &String::from_utf16_lossy(units))?;
+        let i = self.check(id)?;
+        self.char_wtf16.insert(i, units.to_vec().into_boxed_slice());
+        Ok(id)
+    }
     pub fn create_comment(&mut self, doc: NodeId, data: &str) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
         Ok(self.alloc_id(NodeKind::Comment(data.to_owned()), owner))
+    }
+    pub fn create_comment_wtf16(&mut self, doc: NodeId, units: &[u16]) -> DomResult<NodeId> {
+        let id = self.create_comment(doc, &String::from_utf16_lossy(units))?;
+        let i = self.check(id)?;
+        self.char_wtf16.insert(i, units.to_vec().into_boxed_slice());
+        Ok(id)
     }
     pub fn create_cdata(&mut self, doc: NodeId, data: &str) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
@@ -4375,15 +4452,27 @@ impl Dom {
             }
             NodeKind::Text(s) => {
                 let s = s.clone();
-                self.alloc(NodeKind::Text(s), doc)
+                let slot = self.alloc(NodeKind::Text(s), doc);
+                if let Some(u) = self.char_wtf16.get(&n).cloned() {
+                    self.char_wtf16.insert(slot, u);
+                }
+                slot
             }
             NodeKind::CData(s) => {
                 let s = s.clone();
-                self.alloc(NodeKind::CData(s), doc)
+                let slot = self.alloc(NodeKind::CData(s), doc);
+                if let Some(u) = self.char_wtf16.get(&n).cloned() {
+                    self.char_wtf16.insert(slot, u);
+                }
+                slot
             }
             NodeKind::Comment(s) => {
                 let s = s.clone();
-                self.alloc(NodeKind::Comment(s), doc)
+                let slot = self.alloc(NodeKind::Comment(s), doc);
+                if let Some(u) = self.char_wtf16.get(&n).cloned() {
+                    self.char_wtf16.insert(slot, u);
+                }
+                slot
             }
             NodeKind::ProcessingInstruction(pi) => {
                 let kind = NodeKind::ProcessingInstruction(pi.clone());
@@ -5401,27 +5490,57 @@ impl Dom {
         self.node(id)?.kind.char_data().ok_or(DomError::Type("not character data"))
     }
 
+    /// Exact UTF-16 units for a `CharacterData` node when it stores lone surrogates.
+    pub fn char_data_wtf16(&self, id: NodeId) -> DomResult<Option<&[u16]>> {
+        let i = self.check(id)?;
+        let _ = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        Ok(self.char_wtf16.get(&i).map(|u| &**u))
+    }
+
     /// `CharacterData.length` in UTF-16 code units.
     pub fn char_length(&self, id: NodeId) -> DomResult<u32> {
-        Ok(utf16_len(self.char_data(id)?))
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        Ok(self.char_wtf16.get(&i).map_or_else(|| utf16_len(s), |u| u.len() as u32))
+    }
+
+    /// `substringData(offset, count)` in UTF-16 code units, preserving lone surrogates.
+    pub fn substring_data_wtf16(&self, id: NodeId, offset: u32, count: u32) -> DomResult<Result<String, Vec<u16>>> {
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        if let Some(units) = self.char_wtf16.get(&i) {
+            let len = units.len() as u64;
+            if offset as u64 > len {
+                return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length"));
+            }
+            let slice = &units[offset as usize..(offset as u64 + count as u64).min(len) as usize];
+            return Ok(String::from_utf16(slice).map_err(|_| slice.to_vec()));
+        }
+        if let Some((a, b)) = utf16_exact_range(s, offset, count)? {
+            return Ok(Ok(s[a..b].to_owned()));
+        }
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let slice = &units[offset as usize..(offset as u64 + count as u64).min(units.len() as u64) as usize];
+        Ok(String::from_utf16(slice).map_err(|_| slice.to_vec()))
     }
 
     /// `substringData(offset, count)` in UTF-16 code units.
     pub fn substring_data(&self, id: NodeId, offset: u32, count: u32) -> DomResult<String> {
-        let s = self.char_data(id)?;
-        let (a, b) = utf16_range(s, offset, count)?;
-        Ok(s[a..b].to_owned())
+        Ok(self.substring_data_wtf16(id, offset, count)?.unwrap_or_else(|u| String::from_utf16_lossy(&u)))
     }
 
-    /// `replaceData(offset, count, data)`; also backs append/insert/delete.
-    pub fn replace_data(&mut self, id: NodeId, offset: u32, count: u32, data: &str) -> DomResult<()> {
-        let i = self.check(id)?;
-        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
-        let (a, b) = utf16_range(s, offset, count)?;
-        let old = s.to_owned();
-        let old_value = self.tracked_textarea_value(self.n(i).parent);
-        self.n_mut(i).kind.char_data_mut().unwrap().replace_range(a..b, data);
-        if self.n(i).kind.char_data() == Some(old.as_str()) {
+    fn finish_replace_data(
+        &mut self,
+        i: u32,
+        old: &str,
+        old_len: u32,
+        offset: u32,
+        count: u32,
+        added_len: u32,
+        old_value: Option<(NodeId, String)>,
+        unchanged: bool,
+    ) {
+        if unchanged {
             // Unchanged text: a mutation for observers and XPath iterators
             // only (see change_attr).
             self.tree_version = self.tree_version.wrapping_add(1);
@@ -5430,12 +5549,71 @@ impl Dom {
             self.note(Change::Text(i));
         }
         if !self.live_ranges.is_empty() {
-            let count = count.min(utf16_len(&old) - offset);
-            self.ranges_after_replace_data(i, offset, count, utf16_len(data));
+            let count = count.min(old_len - offset);
+            self.ranges_after_replace_data(i, offset, count, added_len);
         }
         self.update_tracked_textarea(old_value);
-        self.queue_character_data(i, &old);
+        self.queue_character_data(i, old);
         self.resources_after_text(i);
+    }
+
+    /// `replaceData(offset, count, data)`; also backs append/insert/delete.
+    pub fn replace_data(&mut self, id: NodeId, offset: u32, count: u32, data: &str) -> DomResult<()> {
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        if self.char_wtf16.contains_key(&i) {
+            let units: Vec<u16> = data.encode_utf16().collect();
+            return self.replace_data_wtf16(id, offset, count, &units);
+        }
+        let Some((a, b)) = utf16_exact_range(s, offset, count)? else {
+            let units: Vec<u16> = data.encode_utf16().collect();
+            return self.replace_data_wtf16(id, offset, count, &units);
+        };
+        let old = s.to_owned();
+        let old_len = utf16_len(&old);
+        let old_value = self.tracked_textarea_value(self.n(i).parent);
+        self.n_mut(i).kind.char_data_mut().unwrap().replace_range(a..b, data);
+        let unchanged = self.n(i).kind.char_data() == Some(old.as_str());
+        self.finish_replace_data(i, &old, old_len, offset, count, utf16_len(data), old_value, unchanged);
+        Ok(())
+    }
+
+    /// `replaceData(offset, count, data)` over exact UTF-16 code units (preserving lone surrogates).
+    pub fn replace_data_wtf16(&mut self, id: NodeId, offset: u32, count: u32, units: &[u16]) -> DomResult<()> {
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        let new_utf8 = String::from_utf16(units);
+        if !self.char_wtf16.contains_key(&i) {
+            if let (Ok(data), Some(_)) = (&new_utf8, utf16_exact_range(s, offset, count)?) {
+                return self.replace_data(id, offset, count, data);
+            }
+        }
+        let cur: Vec<u16> = match self.char_wtf16.get(&i) {
+            Some(u) => u.to_vec(),
+            None => s.encode_utf16().collect(),
+        };
+        let cur_len = cur.len() as u64;
+        if offset as u64 > cur_len {
+            return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length"));
+        }
+        let a = offset as usize;
+        let b = (offset as u64 + count as u64).min(cur_len) as usize;
+        let mut next = cur.clone();
+        next.splice(a..b, units.iter().copied());
+        let unchanged = next == cur;
+        let (next_utf8, wtf16_box) = match String::from_utf16(&next) {
+            Ok(valid) => (valid, None),
+            Err(_) => (String::from_utf16_lossy(&next), Some(next.into_boxed_slice())),
+        };
+        let old = s.to_owned();
+        let old_value = self.tracked_textarea_value(self.n(i).parent);
+        *self.n_mut(i).kind.char_data_mut().unwrap() = next_utf8;
+        if let Some(boxed) = wtf16_box {
+            self.char_wtf16.insert(i, boxed);
+        } else {
+            self.char_wtf16.remove(&i);
+        }
+        self.finish_replace_data(i, &old, cur_len as u32, offset, count, units.len() as u32, old_value, unchanged);
         Ok(())
     }
 
@@ -5443,21 +5621,29 @@ impl Dom {
         self.replace_data(id, 0, u32::MAX, data)
     }
 
+    pub fn set_char_data_wtf16(&mut self, id: NodeId, units: &[u16]) -> DomResult<()> {
+        self.replace_data_wtf16(id, 0, u32::MAX, units)
+    }
+
     /// `Text.splitText(offset)`.
     pub fn split_text(&mut self, id: NodeId, offset: u32) -> DomResult<NodeId> {
         let i = self.check(id)?;
-        let s = match &self.n(i).kind {
-            NodeKind::Text(s) | NodeKind::CData(s) => s,
+        let is_cdata = match &self.n(i).kind {
+            NodeKind::Text(_) => false,
+            NodeKind::CData(_) => true,
             _ => return Err(DomError::Type("not a text node")),
         };
-        let (a, _) = utf16_range(s, offset, 0)?;
-        let tail = s[a..].to_owned();
-        let doc = self.n(i).owner_doc;
-        let kind = match &self.n(i).kind {
-            NodeKind::CData(_) => NodeKind::CData(tail),
-            _ => NodeKind::Text(tail),
+        let tail = self.substring_data_wtf16(id, offset, u32::MAX)?;
+        let (tail_utf8, tail_wtf16) = match tail {
+            Ok(s) => (s, None),
+            Err(u) => (String::from_utf16_lossy(&u), Some(u.into_boxed_slice())),
         };
+        let doc = self.n(i).owner_doc;
+        let kind = if is_cdata { NodeKind::CData(tail_utf8) } else { NodeKind::Text(tail_utf8) };
         let new = self.alloc(kind, doc);
+        if let Some(u) = tail_wtf16 {
+            self.char_wtf16.insert(new, u);
+        }
         let parent = self.n(i).parent;
         if parent != NIL {
             let next = self.n(i).next;
@@ -5468,7 +5654,7 @@ impl Dom {
         } else {
             self.candidates.push(new);
         }
-        self.replace_data(id, offset, u32::MAX, "")?;
+        self.replace_data_wtf16(id, offset, u32::MAX, &[])?;
         Ok(self.id_of(new))
     }
 
@@ -5922,6 +6108,8 @@ impl Dom {
             self.svg_strings.remove(&(i, StringListAttribute::RequiredExtensions));
             self.svg_strings.remove(&(i, StringListAttribute::SystemLanguage));
         }
+        if !self.char_wtf16.is_empty() { self.char_wtf16.remove(&i); }
+        if !self.smil_classes.is_empty() { self.smil_classes.remove(&i); }
         if owner == i {
             let doc = self.id_of(i);
             self.forget_registry_definitions(RegistryAssociation::Default, Some(doc));
@@ -6084,6 +6272,43 @@ pub fn utf16_len(s: &str) -> u32 {
         return s.len() as u32;
     }
     s.chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+/// Converts a UTF-16 `(offset, count)` to a byte range when both endpoints fall
+/// on UTF-8 code-point boundaries; returns `Ok(None)` when either splits a surrogate pair.
+fn utf16_exact_range(s: &str, offset: u32, count: u32) -> DomResult<Option<(usize, usize)>> {
+    if s.is_ascii() {
+        let len = s.len() as u64;
+        if offset as u64 > len {
+            return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length"));
+        }
+        let end = (offset as u64 + count as u64).min(len);
+        return Ok(Some((offset as usize, end as usize)));
+    }
+    let to_byte = |target: u64| -> Option<Result<usize, ()>> {
+        let mut u = 0u64;
+        for (b, ch) in s.char_indices() {
+            if u == target {
+                return Some(Ok(b));
+            }
+            u += ch.len_utf16() as u64;
+            if u > target {
+                return Some(Err(()));
+            }
+        }
+        (u >= target).then_some(Ok(s.len()))
+    };
+    let a = match to_byte(offset as u64) {
+        Some(Ok(b)) => Some(b),
+        Some(Err(())) => None,
+        None => return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length")),
+    };
+    let b = match to_byte(offset as u64 + count as u64) {
+        Some(Ok(b)) => Some(b),
+        Some(Err(())) => None,
+        None => Some(s.len()),
+    };
+    Ok(a.zip(b))
 }
 
 /// Converts a UTF-16 (offset, count) to a byte range, clamping count. An

@@ -432,7 +432,7 @@ pub(crate) struct InlineStyleBacking {
 /// Inline storage for parsed `class` attribute tokens: zero heap allocation
 /// for 0 or 1 class (the overwhelming majority of elements).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum ClassAtoms {
+pub(crate) enum ClassAtoms {
     #[default]
     Empty,
     One(Atom),
@@ -441,7 +441,7 @@ enum ClassAtoms {
 
 impl ClassAtoms {
     #[inline]
-    fn as_slice(&self) -> &[Atom] {
+    pub(crate) fn as_slice(&self) -> &[Atom] {
         match self {
             ClassAtoms::Empty => &[],
             ClassAtoms::One(a) => std::slice::from_ref(a),
@@ -768,7 +768,7 @@ fn derives(name: &QualName) -> bool {
     name.ns == markup5ever::ns!() && (name.local == local_name!("id") || name.local == local_name!("class"))
 }
 
-fn parse_classes(value: &str) -> ClassAtoms {
+pub(crate) fn parse_classes(value: &str) -> ClassAtoms {
     if value.is_empty() {
         return ClassAtoms::Empty;
     }

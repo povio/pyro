@@ -536,6 +536,9 @@ pub struct PageDom {
     /// The last mouse input's position and state, for boundary events when
     /// content under a stationary pointer changes.
     pub(crate) pointer: RefCell<Option<crate::input::MouseInput>>,
+    /// True when the last recorded `pointer` came from compatibility mouse events of a touch tap
+    /// (must not re-hit-test newly inserted elements on deferred hover updates).
+    pub(crate) pointer_from_touch: Cell<bool>,
     /// A deferred hover update after the hovered element was removed is
     /// scheduled (`crate::input::update_hover_after_task`).
     pub(crate) hover_update_queued: Cell<bool>,
@@ -543,7 +546,7 @@ pub struct PageDom {
     pub(crate) hover_dirty_on_frame: Cell<bool>,
     /// The hovered node's ancestor chain, for boundary events after it was removed.
     pub(crate) hover_trail: RefCell<crate::input::HoverTrail>,
-    press_target: Cell<Option<NodeId>>,
+    press_targets: Cell<[Option<NodeId>; 5]>,
     pub(crate) pressed_pseudo: Cell<Option<pyro_dom::geometry::GeneratedHit>>,
     /// The scrollbar thumb drag in progress ([`crate::scrollbar_drag`]).
     pub(crate) scrollbar_drag: Cell<Option<crate::scrollbar_drag::Drag>>,
@@ -1627,10 +1630,11 @@ impl PageDom {
             image_anim_dom_version: Cell::new(u64::MAX),
             media: Default::default(),
             pointer: RefCell::new(None),
+            pointer_from_touch: Cell::new(false),
             hover_update_queued: Cell::new(false),
             hover_dirty_on_frame: Cell::new(false),
             hover_trail: RefCell::new(Default::default()),
-            press_target: Cell::new(None),
+            press_targets: Cell::new([None; 5]),
             pressed_pseudo: Cell::new(None),
             scrollbar_drag: Cell::new(None),
             compat_mouse_suppressed: Cell::new(false),
@@ -5176,11 +5180,33 @@ impl PageDom {
         self.hovered.set(el);
     }
     pub(crate) fn set_press_target(&self, el: Option<NodeId>) {
-        self.press_target.set(el);
-        self.pressed_pseudo.set(None);
+        self.set_button_press_target(crate::input::MouseButton::Left, el);
     }
-    pub(crate) fn take_press_target(&self) -> Option<NodeId> {
-        self.press_target.take().filter(|&p| self.dom.borrow().is_alive(p))
+    pub(crate) fn set_button_press_target(&self, button: crate::input::MouseButton, el: Option<NodeId>) {
+        let mut slots = self.press_targets.get();
+        slots[Self::button_slot(button)] = el;
+        self.press_targets.set(slots);
+        if matches!(button, crate::input::MouseButton::Left | crate::input::MouseButton::None) {
+            self.pressed_pseudo.set(None);
+        }
+    }
+    pub(crate) fn take_button_press_target(&self, button: crate::input::MouseButton) -> Option<NodeId> {
+        let mut slots = self.press_targets.get();
+        let taken = slots[Self::button_slot(button)].take();
+        self.press_targets.set(slots);
+        taken.filter(|&p| self.dom.borrow().is_alive(p))
+    }
+    fn button_slot(button: crate::input::MouseButton) -> usize {
+        match button {
+            crate::input::MouseButton::Left | crate::input::MouseButton::None => 0,
+            crate::input::MouseButton::Middle => 1,
+            crate::input::MouseButton::Right => 2,
+            crate::input::MouseButton::Back => 3,
+            crate::input::MouseButton::Forward => 4,
+        }
+    }
+    pub(crate) fn clear_press_targets(&self) {
+        self.press_targets.set([None; 5]);
     }
     pub(crate) fn dialog_return(&self, el: NodeId) -> String {
         self.dialog_returns.borrow().get(&el).cloned().unwrap_or_default()

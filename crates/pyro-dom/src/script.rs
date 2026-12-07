@@ -503,11 +503,17 @@ impl Dom {
                 self.push_resource(node, k, ResourceReason::Connected);
             }
         }
-        if self.is_connected_idx(node) && self.is_autofocus_idx(node) {
-            self.resources.autofocus.push((self.id_of(node), self.id_of(self.n(node).owner_doc)));
-        }
+        self.note_raw_autofocus(node);
         if meta {
             self.process_viewport_meta(node);
+        }
+    }
+
+    /// Records `node` as an autofocus candidate if connected with an `autofocus` attribute
+    /// (shared by mutation connection steps and [`crate::xml::attach`]).
+    pub(crate) fn note_raw_autofocus(&mut self, node: u32) {
+        if self.is_connected_idx(node) && self.is_autofocus_idx(node) {
+            self.resources.autofocus.push((self.id_of(node), self.id_of(self.n(node).owner_doc)));
         }
     }
 
