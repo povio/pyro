@@ -1731,10 +1731,13 @@ fn determine_flex_base_size(
             //    is auto and not definite, in this calculation use fit-content as the
             //    flex item’s cross size. The flex base size is the item’s resulting main size.
 
-            // pyro: a table in a row is laid out in the container's width (fit-content, its percentage
-            // columns taking their share), as in Blink, whatever its `flex-basis` keyword (WPT css-flexbox
-            // `table-as-item-percent-width-cell-001`, `table-with-infinite-max-intrinsic-width`)
-            let table_fit_width = match (child.is_table && dir.is_row(), available_space.main(dir)) {
+            // pyro: an auto-width table in a row is laid out in the container's width (fit-content,
+            // its percentage columns taking their share), as in Blink, whatever its `flex-basis`
+            // keyword (WPT css-flexbox `table-as-item-percent-width-cell-001`,
+            // `table-with-infinite-max-intrinsic-width`), whereas an explicit percentage-width
+            // fixed table with `flex-basis: content` keeps its max-content size.
+            let table_fit_width =
+                match (child.is_table && dir.is_row() && child.size_style.main(dir).is_auto(), available_space.main(dir)) {
                 (true, AvailableSpace::Definite(available)) => {
                     let width = constants.node_inner_size.main(dir).unwrap_or(available);
                     Some(AvailableSpace::Definite((width - child.margin.main_axis_sum(dir)).max(0.0)))

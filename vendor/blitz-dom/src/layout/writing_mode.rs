@@ -195,8 +195,8 @@ impl LayoutPassState<'_> {
 
     /// pyro: the content block size of the grid container `node_id` is an item of, when its
     /// `height` (in its own axes) is a length: the space an orthogonal item has in its inline axis
-    /// while the grid's rows are not sized yet (as Blink; WPT css-grid
-    /// `grid-with-orthogonal-child-within-flexbox`).
+    /// while the grid's rows are not sized yet (used for inline-axis measurement when rows are
+    /// unsized, e.g. `grid-self-baseline-not-applied-if-sizing-cyclic-dependency-002`).
     fn grid_parent_definite_block_size(&self, node_id: NodeId) -> Option<f32> {
         let parent = self.nodes[dom_node_id(node_id)].layout_parent.get()?;
         let parent_node = &self.nodes[parent];
@@ -303,6 +303,8 @@ impl LayoutPassState<'_> {
             && inputs.known_dimensions.width.is_none()
             && is_intrinsic_inline_measurement
             && !placed_by_block_container
+            && !(inputs.sizing_mode == taffy::SizingMode::ContentSize
+                && self.nodes[dom_node_id(node_id)].flags.is_table_root())
         {
             // pyro: the parent measures the box in its own block axis, the box's inline axis (a
             // table's row heights, a grid's or a flex row's cross sizes): the box contributes the
@@ -365,11 +367,12 @@ impl LayoutPassState<'_> {
                     (AvailableSpace::Definite(size), _) => size,
                     (AvailableSpace::MinContent, _)
                         if !placed_by_block_container
+                            && (inputs.axis != taffy::RequestedAxis::Vertical
+                                || self.grid_parent_definite_block_size(node_id).is_none())
                             && (inputs.run_mode == RunMode::PerformLayout
                                 || (cb_block_definite.is_none()
                                     && cb_limit.is_none()
-                                    && scroller_limit.is_none()
-                                    && self.grid_parent_definite_block_size(node_id).is_none())) =>
+                                    && scroller_limit.is_none())) =>
                     {
                         0.0
                     }
@@ -377,7 +380,13 @@ impl LayoutPassState<'_> {
                     _ => cb_limit
                         .or(scroller_limit)
                         .map_or_else(
-                            || self.grid_parent_definite_block_size(node_id).unwrap_or(icb_inline),
+                            || {
+                                if inputs.axis != taffy::RequestedAxis::Vertical {
+                                    self.grid_parent_definite_block_size(node_id).unwrap_or(icb_inline)
+                                } else {
+                                    icb_inline
+                                }
+                            },
                             |limit| limit.min(icb_inline),
                         ),
                 };

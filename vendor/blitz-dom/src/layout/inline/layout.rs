@@ -1863,7 +1863,7 @@ impl LayoutPassState<'_> {
                 // constraint, they are measured here.
                 let content_sizes = inline_layout.content_widths(intrinsic_indent);
                 let max_content_width = content_sizes.max;
-                let min_content_width = if replaced_min_widths.is_empty() {
+                let mut min_content_width = if replaced_min_widths.is_empty() {
                     content_sizes.min
                 } else {
                     let mut saved = Vec::with_capacity(replaced_min_widths.len());
@@ -1887,6 +1887,50 @@ impl LayoutPassState<'_> {
                     }
                     min_w
                 };
+                // Quirks Mode §3.3 (The table cell width calculation quirk): in quirks mode,
+                // adjacent `<img>` boxes inside an auto-width table cell do not break between
+                // each other when calculating min-content width.
+                if self.nodes.quirks_mode
+                    && matches!(available_space.width, AvailableSpace::MinContent | AvailableSpace::Definite(_))
+                    && self.nodes[node_id].primary_styles().is_some_and(|s| {
+                        matches!(
+                            s.get_box().display.inside(),
+                            style::values::specified::box_::DisplayInside::TableCell
+                        ) && matches!(s.get_position().width, style::values::computed::Size::Auto)
+                    })
+                {
+                    let mut run_width = 0.0f32;
+                    let mut max_run_width = 0.0f32;
+                    let mut prev_end: Option<usize> = None;
+                    for ibox in inline_layout.layout.inline_boxes() {
+                        if ibox.kind != parley::InlineBoxKind::InFlow {
+                            continue;
+                        }
+                        let box_w = replaced_min_widths
+                            .iter()
+                            .find(|&&(id, _)| id == ibox.id)
+                            .map_or(ibox.width, |&(_, min_w)| min_w);
+                        let child_node = &self.nodes[NodeId::from_u64(ibox.id)];
+                        let is_img = child_node
+                            .element_data()
+                            .is_some_and(|el| el.name.local == markup5ever::local_name!("img"));
+                        if is_img {
+                            let adjacent = prev_end.is_some_and(|end| {
+                                inline_layout
+                                    .text
+                                    .get(end..ibox.index)
+                                    .is_some_and(|between| between.is_empty())
+                            });
+                            run_width = if adjacent { run_width + box_w } else { box_w };
+                            max_run_width = max_run_width.max(run_width);
+                            prev_end = Some(ibox.index);
+                        } else {
+                            run_width = 0.0;
+                            prev_end = None;
+                        }
+                    }
+                    min_content_width = min_content_width.max(max_run_width);
+                }
 
                 #[cfg(feature = "floats")]
                 let float_width = match available_space.width {

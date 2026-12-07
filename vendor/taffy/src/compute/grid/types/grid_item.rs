@@ -98,6 +98,10 @@ pub(in super::super) struct GridItem {
     /// block flow then runs the other way from the grid's (`Some(true)`); `None` if it is perpendicular, so
     /// that the item's baselines in that axis are synthesized (css-align-3 §9.1).
     pub baseline_flow: Size<Option<bool>>,
+    /// pyro: per axis, whether baseline alignment was skipped because the item's percentage size
+    /// crosses an intrinsic/flexible track AND its baseline depends on that size (synthesized or
+    /// block-end relative).
+    pub cyclic_baseline_excluded: Size<bool>,
     /// pyro: a table cell aligned on its row's baseline (`table_baseline`): `baseline_shim` moves its content
     /// down inside it rather than acting as a margin.
     pub table_baseline: bool,
@@ -234,6 +238,7 @@ impl GridItem {
                 height: (style.subgrid_axis(crate::AbsoluteAxis::Vertical) == crate::AbsoluteAxis::Vertical)
                     .then(|| style.subgrid_reversed(crate::AbsoluteAxis::Vertical)),
             },
+            cyclic_baseline_excluded: Size { width: false, height: false },
             table_baseline: false,
             width_unfloored: false,
             row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
@@ -272,27 +277,12 @@ impl GridItem {
         self.margin.top.is_auto() || self.margin.bottom.is_auto()
     }
 
-    /// Whether the item's block size depends on the size of its row(s), creating a cyclic
-    /// dependency with baseline alignment when its baseline is synthesized from its border-box size.
-    #[inline(always)]
-    pub fn has_cyclic_block_size_dependency(&self) -> bool {
-        self.size.height.0.uses_percentage() && (self.crosses_intrinsic_row || self.crosses_flexible_row)
-    }
-
-    /// Whether the item's inline size depends on the size of its column(s), creating a cyclic
-    /// dependency with baseline alignment when its baseline is synthesized from its border-box size.
-    #[inline(always)]
-    pub fn has_cyclic_inline_size_dependency(&self) -> bool {
-        self.size.width.0.uses_percentage() && (self.crosses_intrinsic_column || self.crosses_flexible_column)
-    }
-
-    /// Whether the item has a percentage size dependency in `axis`.
+    /// Whether the item's size in `axis` depends on the size of its track(s), creating a potential
+    /// cyclic dependency with baseline alignment.
     #[inline(always)]
     pub fn has_cyclic_size_dependency(&self, axis: AbstractAxis) -> bool {
-        match axis {
-            AbstractAxis::Block => self.has_cyclic_block_size_dependency(),
-            AbstractAxis::Inline => self.has_cyclic_inline_size_dependency(),
-        }
+        self.size.get(axis).0.uses_percentage()
+            && (self.crosses_intrinsic_track(axis) || self.crosses_flexible_track(axis))
     }
 
     #[inline(always)]
@@ -300,6 +290,7 @@ impl GridItem {
         !self.excluded.height
             && matches!(self.align_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !self.has_auto_block_margin()
+            && !self.cyclic_baseline_excluded.height
     }
 
     #[inline(always)]
@@ -307,6 +298,7 @@ impl GridItem {
         !self.excluded.width
             && matches!(self.justify_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !(self.margin.left.is_auto() || self.margin.right.is_auto())
+            && !self.cyclic_baseline_excluded.width
     }
 
     /// Whether the item participates in baseline alignment in `axis` via `align-content: baseline`
@@ -324,12 +316,14 @@ impl GridItem {
                     && self.baseline_flow.height.is_some()
                     && !self.self_baseline_in_block()
                     && !self.has_auto_block_margin()
+                    && !self.cyclic_baseline_excluded.height
             }
             AbstractAxis::Inline => {
                 !self.excluded.width
                     && self.baseline_flow.width.is_some()
                     && !self.self_baseline_in_inline()
                     && !(self.margin.left.is_auto() || self.margin.right.is_auto())
+                    && !self.cyclic_baseline_excluded.width
             }
         }
     }

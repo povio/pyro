@@ -5414,6 +5414,7 @@ impl BaseDocument {
                         found.strict.push((child_top, child_bottom));
                     }
                 }
+                self.record_nested_multicol_head_tail(child_id, &style, layout, child_top, child_bottom, found);
                 // pyro: what a column of it holds past its row's end (a line or a monolithic box
                 // taller than the row, held whole) stays in the outer column the row is in, which
                 // holds it whole too: the next outer column does not show it again (Chromium; WPT
@@ -5445,11 +5446,12 @@ impl BaseDocument {
                     }
                 }
                 if let Some(columns) = child.column_fragments().filter(|c| c.nested.is_some()) {
-                    // pyro: and no break goes through its lines where its columns show them (from
-                    // its last layout): the outer columns break between its rows of lines, which a
-                    // balanced outer container's passes then settle on (Chromium; WPT
-                    // css-multicol `multicol-nested-margin-004`, `-005`).
-                    if columns.fragments.len() > 1 {
+                    // pyro: and no break goes through its lines or monolithic boxes where its
+                    // columns show them (from its last layout): the outer columns break between
+                    // its rows of lines and respect monolithic children even when balanced into a
+                    // single column (Chromium; WPT css-multicol `multicol-nested-margin-004`,
+                    // `-005`, `multicol-fill-balance-022`).
+                    if !columns.fragments.is_empty() {
                         let mut inner = Found { container: Some(child_id), ..Found::default() };
                         let inner_top = layout.border.top + layout.padding.top;
                         crate::util::ensure_stack(|| self.collect_breaks(child_id, 0.0, &mut inner, Some(inner_top), (false, false)));
@@ -5469,6 +5471,7 @@ impl BaseDocument {
                         let held = end - start;
                         if fragment.height >= 1.0 && held > fragment.height + 0.5 && held.is_finite() {
                             let range = (child_top + fragment.top, child_top + fragment.top + held);
+                            found.bottom = found.bottom.max(range.1);
                             found.strict.push(range);
                             found.loose.push(range);
                             found.whole.push(range);
@@ -5484,6 +5487,7 @@ impl BaseDocument {
                         found.strict.push((child_top, child_bottom));
                     }
                 }
+                self.record_nested_multicol_head_tail(child_id, &style, layout, child_top, child_bottom, found);
             } else if fragmentable(child, &style) && !self.is_rendered_legend(parent, child_id) {
                 if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON {
                     found.overflow_continuations.insert(child_id, child_top + layout.scrollable_overflow_rect.bottom());
@@ -6104,6 +6108,34 @@ impl BaseDocument {
             if (top_inset > EPSILON || bottom_inset > EPSILON) && !border_box {
                 found.clones.push((child_top, child_bottom, top_inset, bottom_inset));
             }
+        }
+    }
+
+    /// pyro: a nested multi-column container's block-start and block-end borders/padding stay
+    /// attached to its adjacent content (WPT css-multicol `multicol-fill-balance-022`), without
+    /// duplicating `found.clones` which nested containers manage in `nested_ctx`.
+    fn record_nested_multicol_head_tail(
+        &self,
+        _node_id: crate::NodeId,
+        _style: &ComputedValues,
+        layout: &taffy::Layout,
+        child_top: f32,
+        child_bottom: f32,
+        found: &mut Found,
+    ) {
+        let head_extent = layout.border.top + layout.padding.top;
+        if head_extent > EPSILON {
+            let head = (child_top, child_top + head_extent + 2.0 * EPSILON);
+            found.strict.push(head);
+            found.loose.push(head);
+            found.whole.push(head);
+        }
+        let tail_extent = layout.border.bottom + layout.padding.bottom;
+        if tail_extent > EPSILON {
+            let tail = (child_bottom - tail_extent - 2.0 * EPSILON, child_bottom);
+            found.strict.push(tail);
+            found.loose.push(tail);
+            found.whole.push(tail);
         }
     }
 

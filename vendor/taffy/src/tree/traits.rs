@@ -559,6 +559,13 @@ pub trait LayoutGridContainer: LayoutPartialTree {
         false
     }
 
+    /// Whether any in-flow child of this grid has an orthogonal writing mode (`writing-mode` axis
+    /// differs from the container's), so horizontal `ComputeSize` needs row sizing to determine its
+    /// inline available space.
+    fn has_orthogonal_grid_item(&self, _node_id: NodeId) -> bool {
+        false
+    }
+
     /// pyro: after a table's rows have been sized from their cells, distribute each row group's
     /// specified height (and resolve percentage row heights against it) across its row track base sizes.
     fn distribute_table_row_group_heights(&self, _node_id: NodeId, _row_sizes: &mut [f32], _inner_height: Option<f32>) {}
