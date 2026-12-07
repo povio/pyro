@@ -1331,7 +1331,7 @@ impl LayoutPassState<'_> {
         let mut changed = false;
         let is_row_subgrid_node = |doc: &BaseDocument, id: crate::NodeId| {
             doc.nodes[id].element_data().is_some_and(|el| {
-                matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
+                matches!(el.detailed_layout_info(), taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
             })
         };
         for w in columns.windows(2) {
@@ -1349,7 +1349,7 @@ impl LayoutPassState<'_> {
                     continue;
                 }
                 let gap_info = self.doc.nodes[gid].element_data().and_then(|el| {
-                    let taffy::DetailedLayoutInfo::Grid(info) = &el.detailed_layout_info else {
+                    let taffy::DetailedLayoutInfo::Grid(info) = el.detailed_layout_info() else {
                         return None;
                     };
                     let mut prev: Option<(usize, f32)> = None;
@@ -1406,7 +1406,8 @@ impl LayoutPassState<'_> {
                     let fl = self.doc.nodes[gid].final_layout_mut();
                     fl.size.height = (fl.size.height - delta).max(0.0);
                     if let Some(el) = self.doc.nodes[gid].element_data_mut()
-                        && let taffy::DetailedLayoutInfo::Grid(info) = &mut el.detailed_layout_info
+                        && let Some(rare) = el.rare.as_deref_mut()
+                        && let taffy::DetailedLayoutInfo::Grid(info) = &mut rare.detailed_layout_info
                     {
                         for pos in &mut info.rows.positions[r_after..] {
                             pos.start -= delta;
@@ -1437,7 +1438,8 @@ impl LayoutPassState<'_> {
                         }
                     }
                     if let Some(el) = self.doc.nodes[gid].element_data_mut()
-                        && let taffy::DetailedLayoutInfo::Grid(info) = &mut el.detailed_layout_info
+                        && let Some(rare) = el.rare.as_deref_mut()
+                        && let taffy::DetailedLayoutInfo::Grid(info) = &mut rare.detailed_layout_info
                         && let Some(pos) = info.rows.positions.get_mut(r_after)
                     {
                         let new_start = break_at - g_top;
@@ -3851,7 +3853,8 @@ impl LayoutPassState<'_> {
             if is_regular_grid
                 && !row_deltas.is_empty()
                 && let Some(el) = self.nodes[dom_id].element_data_mut()
-                && let taffy::DetailedLayoutInfo::Grid(info) = &mut el.detailed_layout_info
+                && let Some(rare) = el.rare.as_deref_mut()
+                && let taffy::DetailedLayoutInfo::Grid(info) = &mut rare.detailed_layout_info
             {
                 for pos in &mut info.rows.positions {
                     if let Some(&(_, _, d)) = row_deltas
@@ -7060,7 +7063,7 @@ impl BaseDocument {
                 // Subgrids in the row axis share the parent's row tracks and do not collapse
                 // the parent's row gaps (css-gaps-1).
                 let is_row_subgrid = child.element_data().is_some_and(|el| {
-                    matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
+                    matches!(el.detailed_layout_info(), taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
                 });
                 if is_row_subgrid && fragmentable_flex_or_grid(child, &style) {
                     let item_contains_layout = style
@@ -7121,7 +7124,7 @@ impl BaseDocument {
         // grids containing empty/sparse row-subgrids still suppress row gaps at breaks
         // (CSS Grid 1 / CSSWG #11520).
         if let Some(el) = self.nodes[grid_id].element_data()
-            && let taffy::DetailedLayoutInfo::Grid(info) = &el.detailed_layout_info
+            && let taffy::DetailedLayoutInfo::Grid(info) = el.detailed_layout_info()
         {
             found.grid_nodes.push((grid_id, None, top, false));
             let mut prev_end: Option<f32> = None;
@@ -7211,7 +7214,7 @@ impl BaseDocument {
         // Group items into row bands by grid row track (when available) or overlapping block ranges.
         let track_starts: Vec<f32> = self.nodes[grid_id]
             .element_data()
-            .and_then(|el| match &el.detailed_layout_info {
+            .and_then(|el| match el.detailed_layout_info() {
                 taffy::DetailedLayoutInfo::Grid(info) => Some(
                     info.rows
                         .positions

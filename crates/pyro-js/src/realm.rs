@@ -2111,6 +2111,54 @@ impl<'s> Scope<'s> {
         args: &crate::RootedVec,
     ) -> JsResult<Value<'s>> {
         let f = self.function_for_source(function_source)?;
+        self.invoke_function_rooted(f, this, args)
+    }
+
+    /// [`Scope::call_function_rooted`] keyed by raw JSON string literal `raw_key`,
+    /// decoding `raw_key` via `decode` only on a cache miss.
+    pub fn call_function_rooted_raw<E>(
+        &self,
+        raw_key: &str,
+        decode: impl FnOnce() -> Result<String, E>,
+        this: Option<&Persistent>,
+        args: &crate::RootedVec,
+    ) -> Result<JsResult<Value<'s>>, E> {
+        use std::hash::{Hash, Hasher};
+        const MAX_CACHED: usize = 512;
+        let mut hasher = rustc_hash::FxHasher::default();
+        raw_key.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((source, f)) = self.realm.fn_cache.borrow().get(&key) {
+            if source == raw_key {
+                if let Some(o) = f.get(self).as_object() {
+                    return Ok(self.invoke_function_rooted(o, this, args));
+                }
+            }
+        }
+        let function_source = decode()?;
+        let f = match self.eval(&format!("({function_source}\n)"), None, 1) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(f) = f.as_object().filter(|o| o.is_function()) else {
+            return Ok(Err(JsError::Type("Given expression does not evaluate to a function".into())));
+        };
+        if !self.realm.is_lingering() {
+            let mut cache = self.realm.fn_cache.borrow_mut();
+            if cache.len() >= MAX_CACHED {
+                cache.clear();
+            }
+            cache.insert(key, (raw_key.to_owned(), Persistent::new(self, f.value())));
+        }
+        Ok(self.invoke_function_rooted(f, this, args))
+    }
+
+    fn invoke_function_rooted(
+        &self,
+        f: Object<'s>,
+        this: Option<&Persistent>,
+        args: &crate::RootedVec,
+    ) -> JsResult<Value<'s>> {
         let this_v = this.map(|p| p.get(self));
         match this_v {
             Some(t) if !t.is_object() => {
@@ -2251,6 +2299,20 @@ impl<'s> Scope<'s> {
         }
     }
 
+    /// Creates a lightweight native callback without setting `Function.prototype`
+    /// or `name`, for internal reactions (e.g. `Scope::then`) that never escape
+    /// to page script.
+    fn internal_callback(
+        &self,
+        f: impl for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>> + 'static,
+    ) -> Object<'s> {
+        let data: ClosureData = Box::new(f);
+        let h = class::new_payload(&self.realm.engine, u32::MAX, Kind::Closure, self.realm, None, data);
+        let closure_class = self.realm.engine.classes.borrow().closure;
+        let obj = unsafe { sys::JSObjectMake(self.ctx, closure_class, h as *mut c_void) };
+        unsafe { Object::from_raw(self.ctx, obj) }
+    }
+
     /// `Promise.resolve(value).then(on_fulfilled, on_rejected)` with native
     /// reactions (run as microtasks). Uses the realm's original `Promise`.
     /// An undefined value uses a private settled promise whose constructor
@@ -2263,18 +2325,18 @@ impl<'s> Scope<'s> {
     ) -> JsResult<()> {
         let ok = RefCell::new(Some(on_fulfilled));
         let err = RefCell::new(Some(on_rejected));
-        let fok = self.function("", move |s, _this, a| {
+        let fok = self.internal_callback(move |s, _this, a| {
             if let Some(f) = ok.borrow_mut().take() {
                 f(s, a.get(0));
             }
             Ok(s.undefined())
-        })?;
-        let ferr = self.function("", move |s, _this, a| {
+        });
+        let ferr = self.internal_callback(move |s, _this, a| {
             if let Some(f) = err.borrow_mut().take() {
                 f(s, a.get(0));
             }
             Ok(s.undefined())
-        })?;
+        });
         self.realm.cached_helper(self, "then")?.call(None, &[value, fok.value(), ferr.value()])?;
         Ok(())
     }
@@ -2793,6 +2855,16 @@ impl<'s> Scope<'s> {
         self.object_realm(target)
     }
 
+    /// True when `value` is this realm's `Object.prototype` (native pointer check,
+    /// no JavaScript execution).
+    pub fn is_object_prototype(&self, value: Value<'_>) -> bool {
+        if !value.is_object() {
+            return false;
+        }
+        let proto = self.realm.object_proto.borrow();
+        proto.as_ref().is_some_and(|p| value.raw == p.get(self).raw)
+    }
+
     /// The realm `object` was created in (the "associated realm" of a Web IDL
     /// callback), when it is a live realm of this engine: a function's own
     /// realm rather than its caller's, and a Proxy's rather than its target's.
@@ -3248,6 +3320,11 @@ impl<'s> Scope<'s> {
         r.as_object().ok_or_else(|| JsError::Type("properties helper failed".into()))
     }
 
+    pub fn own_properties_flat(&self, object: Object<'_>, own_only: bool) -> JsResult<Object<'s>> {
+        let r = self.realm.cached_helper(self, "propertiesFlat")?.call(None, &[object.value(), self.boolean(own_only)])?;
+        r.as_object().ok_or_else(|| JsError::Type("propertiesFlat helper failed".into()))
+    }
+
     /// CDP `Runtime.ObjectPreview` of an object as JSON text. `description`
     /// replaces the computed one; `promise` is a `[state, result]` array
     /// read through [`Scope::promise_probe`].
@@ -3266,7 +3343,7 @@ impl<'s> Scope<'s> {
     /// pairs: `[[Prototype]]` (when asked), `[[PrimitiveValue]]` of
     /// primitive wrappers and `[[Entries]]` of a Map or Set.
     pub fn internal_properties(&self, object: Object<'_>, with_prototype: bool) -> JsResult<Object<'s>> {
-        let r = self.realm.helper(self, "internals")?.call(None, &[object.value(), self.boolean(with_prototype)])?;
+        let r = self.realm.cached_helper(self, "internals")?.call(None, &[object.value(), self.boolean(with_prototype)])?;
         r.as_object().ok_or_else(|| JsError::Type("internals helper failed".into()))
     }
 
@@ -3275,7 +3352,7 @@ impl<'s> Scope<'s> {
     /// reaction runs once the outermost native call into the engine returns
     /// (JavaScriptCore drains microtasks then), so read it after that.
     pub fn promise_probe(&self, value: Value<'_>) -> JsResult<Option<Object<'s>>> {
-        let r = self.realm.helper(self, "promiseProbe")?.call(None, &[value])?;
+        let r = self.realm.cached_helper(self, "promiseProbe")?.call(None, &[value])?;
         Ok(r.as_object())
     }
 

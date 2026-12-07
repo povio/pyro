@@ -247,7 +247,7 @@ impl<B: Brush> Default for BuildCache<B> {
 }
 
 impl<B: Brush> BuildCache<B> {
-    const MAX_ENTRIES: usize = 4096;
+    const MAX_ENTRIES: usize = 1024;
 
     /// Zero-allocation lookup using borrowed slices; avoids constructing `BuildKey`
     /// (and its heap-allocated `String` / `Vec`s) on cache hits.
@@ -307,5 +307,8 @@ impl<B: Brush> BuildCache<B> {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.len = 0;
+        if self.entries.capacity() > Self::MAX_ENTRIES {
+            self.entries.shrink_to(Self::MAX_ENTRIES);
+        }
     }
 }

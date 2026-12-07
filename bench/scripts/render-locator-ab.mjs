@@ -359,6 +359,47 @@ function build40KbFunctionDeclaration() {
 }
 const PW_40KB_FN = build40KbFunctionDeclaration();
 
+function buildLocatorMatrixHtml() {
+  const rows = [];
+  for (let i = 0; i < 400; i++) {
+    let extra = '';
+    if (i % 40 === 0) {
+      extra = `<button data-testid="pay-${i}">Pay ${i}</button>`;
+    } else if (i % 50 === 0) {
+      extra = `<button disabled class="disabled">Disabled ${i}</button>`;
+    }
+    const link = i % 4 === 0 ? `<a href="#r${i}">Link ${i}</a>` : '';
+    rows.push(
+      `<tr class="row" data-row="${i}"><td class="cell item">R${i}</td><td class="cell empty-cell"></td><td class="cell">${extra}${link}</td></tr>`,
+    );
+  }
+  const controls = [];
+  for (let i = 0; i < 200; i++) {
+    const isCb = i % 5 === 0;
+    const checked = isCb && i % 10 === 0 ? ' checked' : '';
+    const disabled = i % 4 === 0 ? ' disabled' : '';
+    controls.push(
+      `<label for="f-${i}">FieldLabel ${i}</label><input id="f-${i}" type="${isCb ? 'checkbox' : 'text'}" placeholder="Field ${i}" aria-label="AriaField ${i}"${checked}${disabled} value="v${i}" />`,
+    );
+  }
+  const media = [];
+  for (let i = 0; i < 100; i++) {
+    media.push(`<img alt="Banner ${i}" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" /><span title="Tip ${i}">Tip ${i}</span>`);
+  }
+  const cards = [];
+  for (let i = 0; i < 50; i++) {
+    cards.push(
+      `<div class="mcard"><span class="badge">${i % 2 === 0 ? 'ok' : 'skip'}</span><span class="muted">M${i}</span></div>`,
+    );
+  }
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Locator Matrix</title></head><body>
+    <table id="matrix-table"><tbody>${rows.join('')}</tbody></table>
+    <form id="matrix-form">${controls.join('')}</form>
+    <div id="matrix-media">${media.join('')}</div>
+    <div id="matrix-cards">${cards.join('')}</div>
+  </body></html>`;
+}
+
 const PAGES = {
   '/simple': '<!doctype html><html><head><meta charset="utf-8"><title>Simple</title></head><body><h1>Simple</h1><p>One paragraph.</p></body></html>',
   '/big-table': buildBigTableHtml(),
@@ -371,6 +412,7 @@ const PAGES = {
   '/tall': buildTallPageHtml(),
   '/rich-spans': buildRichSpansHtml(),
   '/multipage-pdf': buildMultipagePdfHtml(),
+  '/locator-matrix': buildLocatorMatrixHtml(),
 };
 
 function startServer() {
@@ -977,6 +1019,322 @@ const SCENARIOS = [
         return { samplesMs: samples, checks: { pageCount, pdfBytes } };
       } finally {
         lp.close();
+      }
+    },
+  },
+  // ---- Group D: Expanded CSS & Locator Matrix ----
+  {
+    name: 'css.pseudo_and_combinators',
+    group: 'dom',
+    what: 'CSS pseudo-classes, sibling/child combinators, attr prefix, closest & matches on /locator-matrix',
+    async run(binPath, baseUrl) {
+      const lp = await Pyro.launch({ bin: binPath });
+      try {
+        await using page = await lp.page({ url: `${baseUrl}/locator-matrix` });
+        await page.run([evaluate('document.title', 'title')]);
+        const expr = `(() => {
+          const a = document.querySelectorAll('tr:nth-child(2n) td').length;
+          const b = document.querySelectorAll('input:not([disabled])').length;
+          const c = document.querySelectorAll('input:checked').length;
+          const d = document.querySelectorAll('tr:first-child').length;
+          const e = document.querySelectorAll('tr + tr').length;
+          const f = document.querySelectorAll(':is(button, a)').length;
+          const g = document.querySelectorAll('tr > td.cell').length;
+          const h = document.querySelectorAll('[data-testid^="pay-"]').length;
+          const td = document.querySelector('td.cell');
+          const cl = td && td.closest('table') ? 1 : 0;
+          const mt = td && td.matches('td.cell') ? 1 : 0;
+          return [a, b, c, d, e, f, g, h, cl, mt];
+        })()`;
+        const warmup = 3;
+        const n = itersFor(40, 6);
+        const samples = [];
+        let counts = null;
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const r = await page.send('Runtime.evaluate', { expression: expr, returnByValue: true });
+          const dt = performance.now() - t0;
+          counts = r.result.value;
+          assert(
+            Array.isArray(counts) &&
+              counts[0] === 600 &&
+              counts[1] === 150 &&
+              counts[2] === 20 &&
+              counts[3] === 1 &&
+              counts[4] === 399 &&
+              counts[5] === 116 &&
+              counts[6] === 1200 &&
+              counts[7] === 10 &&
+              counts[8] === 1 &&
+              counts[9] === 1,
+            `unexpected css.pseudo_and_combinators counts: ${JSON.stringify(counts)}`,
+          );
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { counts } };
+      } finally {
+        lp.close();
+      }
+    },
+  },
+  {
+    name: 'css.strict_limit2',
+    group: 'locators',
+    what: 'Strict single/nth CSS locators on /dom-2000 (.first(), .nth(5), #id, compound)',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/dom-2000`);
+        const l1 = page.locator('.item').first();
+        const l2 = page.locator('.item').nth(5);
+        const l3 = page.locator('#i1999');
+        const l4 = page.locator('.item[data-k="3"] span').first();
+        const warmup = 2;
+        const n = itersFor(24, 4);
+        const samples = [];
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const a = await l1.getAttribute('id');
+          const b = await l2.getAttribute('id');
+          const c = await l3.getAttribute('data-k');
+          const d = await l4.textContent();
+          const dt = performance.now() - t0;
+          assert(a === 'i0' && b === 'i5' && c === '4' && d === 'row 3', `css.strict_limit2: ${a} ${b} ${c} ${d}`);
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { a: 'i0', b: 'i5', c: '4', d: 'row 3' } };
+      } finally {
+        await browser.close();
+      }
+    },
+  },
+  {
+    name: 'locator.placeholder_alt_title',
+    group: 'locators',
+    what: 'getByPlaceholder + getByAltText + getByTitle on /locator-matrix',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/locator-matrix`);
+        const l1 = page.getByPlaceholder('Field 199');
+        const l2 = page.getByAltText('Banner 99');
+        const l3 = page.getByTitle('Tip 99');
+        const warmup = 2;
+        const n = itersFor(20, 4);
+        const samples = [];
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const v1 = await l1.inputValue();
+          const v2 = await l2.getAttribute('alt');
+          const v3 = await l3.textContent();
+          const dt = performance.now() - t0;
+          assert(v1 === 'v199' && v2 === 'Banner 99' && v3 === 'Tip 99', `got ${v1} / ${v2} / ${v3}`);
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { v1: 'v199', v2: 'Banner 99', v3: 'Tip 99' } };
+      } finally {
+        await browser.close();
+      }
+    },
+  },
+  {
+    name: 'locator.xpath',
+    group: 'locators',
+    what: 'Repeated XPath locators (//button, //*[@data-testid], //tr[td=...]) on /locator-matrix',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/locator-matrix`);
+        const l1 = page.locator('xpath=//button');
+        const l2 = page.locator('xpath=//*[@data-testid="pay-160"]');
+        const l3 = page.locator('xpath=//tr[td="R200"]');
+        const warmup = 2;
+        const n = itersFor(16, 4);
+        const samples = [];
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const c1 = await l1.count();
+          const t2 = await l2.textContent();
+          const r3 = await l3.getAttribute('data-row');
+          const dt = performance.now() - t0;
+          assert(c1 === 16 && t2 === 'Pay 160' && r3 === '200', `xpath got ${c1} / ${t2} / ${r3}`);
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { c1: 16, t2: 'Pay 160', r3: '200' } };
+      } finally {
+        await browser.close();
+      }
+    },
+  },
+  {
+    name: 'locator.text_variants',
+    group: 'locators',
+    what: 'getByText exact, regex, and legacy text="..." on /cards',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/cards`);
+        const l1 = page.getByText('Product 995 description', { exact: true });
+        const l2 = page.getByText(/Product 99[05] description/);
+        const l3 = page.locator('text="Item 995"');
+        const warmup = 2;
+        const n = itersFor(16, 4);
+        const samples = [];
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const c1 = await l1.count();
+          const c2 = await l2.count();
+          const c3 = await l3.count();
+          const dt = performance.now() - t0;
+          assert(c1 === 1 && c2 === 2 && c3 === 1, `text_variants got ${c1} ${c2} ${c3}`);
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { c1: 1, c2: 2, c3: 1 } };
+      } finally {
+        await browser.close();
+      }
+    },
+  },
+  {
+    name: 'locator.role_states_and_testid_regex',
+    group: 'locators',
+    what: 'getByRole with checked/disabled states + getByTestId regex on /locator-matrix',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/locator-matrix`);
+        const l1 = page.getByRole('checkbox', { checked: true });
+        const l2 = page.getByRole('button', { disabled: true });
+        const l3 = page.getByTestId(/^pay-1\d0$/);
+        const warmup = 2;
+        const n = itersFor(16, 4);
+        const samples = [];
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const c1 = await l1.count();
+          const c2 = await l2.count();
+          const c3 = await l3.count();
+          const dt = performance.now() - t0;
+          assert(c1 === 20 && c2 === 6 && c3 === 2, `role_states_testid_regex got ${c1} ${c2} ${c3}`);
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { c1: 20, c2: 6, c3: 2 } };
+      } finally {
+        await browser.close();
+      }
+    },
+  },
+  {
+    name: 'locator.combinators',
+    group: 'locators',
+    what: '.and(), chained within, filter({ hasNot, hasNotText }), .nth(3) on /locator-matrix',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/locator-matrix`);
+        const lAnd = page.locator('button').and(page.locator('[data-testid^="pay-"]'));
+        const lWithin = page.locator('table').locator('tr').locator('button');
+        const lFilter = page
+          .locator('.mcard')
+          .filter({ hasNot: page.locator('.disabled'), hasNotText: 'skip' });
+        const warmup = 2;
+        const n = itersFor(16, 4);
+        const samples = [];
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const cAnd = await lAnd.count();
+          const nth3 = await lWithin.nth(3).textContent();
+          const cFilt = await lFilter.count();
+          const dt = performance.now() - t0;
+          assert(cAnd === 10 && nth3 === 'Pay 80' && cFilt === 25, `combinators got ${cAnd} / ${nth3} / ${cFilt}`);
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { cAnd: 10, nth3: 'Pay 80', cFilt: 25 } };
+      } finally {
+        await browser.close();
+      }
+    },
+  },
+  {
+    name: 'locator.aria_snapshot',
+    group: 'locators',
+    what: 'page.locator("body").ariaSnapshot() on /interactive',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/interactive`);
+        const body = page.locator('body');
+        const warmup = 2;
+        const n = itersFor(16, 4);
+        const samples = [];
+        let snapLen = 0;
+        for (let i = -warmup; i < n; i++) {
+          const t0 = performance.now();
+          const snap = await body.ariaSnapshot();
+          const dt = performance.now() - t0;
+          assert(typeof snap === 'string' && snap.includes('Target Click'), 'ariaSnapshot missing Target Click');
+          snapLen = snap.length;
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { snapLen } };
+      } finally {
+        await browser.close();
+      }
+    },
+  },
+  {
+    name: 'locator.post_mutation',
+    group: 'locators',
+    what: 'Mutate DOM then query getByRole, getByLabel, and tr:last-child on /locator-matrix',
+    async run(binPath, baseUrl) {
+      const browser = await chromium.launch({ bin: binPath });
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+        const page = await ctx.newPage();
+        await page.goto(`${baseUrl}/locator-matrix`);
+        const warmup = 2;
+        const n = itersFor(12, 3);
+        const samples = [];
+        for (let i = -warmup; i < n; i++) {
+          const idx = i + warmup;
+          const t0 = performance.now();
+          await page.evaluate((k) => {
+            const tb = document.querySelector('#matrix-table tbody');
+            const tr = document.createElement('tr');
+            tr.className = 'row';
+            tr.setAttribute('data-row', String(1000 + k));
+            tr.innerHTML = `<td class="cell item">Dyn ${k}</td><td class="cell"><button>DynBtn ${k}</button></td>`;
+            tb.appendChild(tr);
+            const inp = document.getElementById('f-0');
+            inp.setAttribute('aria-label', 'DynLabel ' + k);
+          }, idx);
+          const btnText = await page.getByRole('button', { name: `DynBtn ${idx}` }).textContent();
+          const lblVal = await page.getByLabel(`DynLabel ${idx}`).inputValue();
+          const lastRow = await page.locator('tr:last-child').getAttribute('data-row');
+          const dt = performance.now() - t0;
+          assert(
+            btnText === `DynBtn ${idx}` && lblVal === 'v0' && lastRow === String(1000 + idx),
+            `post_mutation got ${btnText} / ${lblVal} / ${lastRow}`,
+          );
+          if (i >= 0) samples.push(dt);
+        }
+        return { samplesMs: samples, checks: { mutated: true } };
+      } finally {
+        await browser.close();
       }
     },
   },

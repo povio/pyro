@@ -248,7 +248,7 @@ impl Dom {
             return Ok(out);
         }
         let src = match self.n(i).element() {
-            Some(e) if e.template_contents != NIL => e.template_contents,
+            Some(e) if e.template_contents() != NIL => e.template_contents(),
             _ => i,
         };
         self.serialize_children(src, &mut out);
@@ -278,7 +278,7 @@ impl Dom {
     pub fn xml_inner(&self, id: NodeId) -> DomResult<String> {
         let i = self.check(id)?;
         let src = match self.n(i).element() {
-            Some(e) if e.template_contents != NIL => e.template_contents,
+            Some(e) if e.template_contents() != NIL => e.template_contents(),
             _ => i,
         };
         let mut out = String::new();
@@ -311,7 +311,7 @@ impl Dom {
                     NodeKind::Element(e) => {
                         let scope_len = namespaces.bindings.len();
                         let tag = namespaces.start_tag(&mut out, e);
-                        let src = if e.template_contents != NIL { e.template_contents } else { n };
+                        let src = if e.template_contents() != NIL { e.template_contents() } else { n };
                         if self.n(src).first_child == NIL {
                             // HTML-namespace elements keep an explicit end tag unless void.
                             if e.name.ns != xhtml {
@@ -402,8 +402,8 @@ impl Dom {
             if e.is_html() && is_void(&e.name.local) {
                 return Ok(out);
             }
-            if e.template_contents != NIL {
-                src = e.template_contents;
+            if e.template_contents() != NIL {
+                src = e.template_contents();
             }
             shadow = self.included_shadow(e, &opts);
         }
@@ -523,7 +523,7 @@ impl Dom {
                             continue;
                         }
                         stack.push(Step::Close(n));
-                        let src = if e.template_contents != NIL { e.template_contents } else { n };
+                        let src = if e.template_contents() != NIL { e.template_contents() } else { n };
                         let kids: Vec<u32> = self.child_idx_iter(src).collect();
                         for k in kids.into_iter().rev() {
                             stack.push(Step::Enter(k));

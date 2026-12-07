@@ -553,9 +553,12 @@ fn build_into_layout<B: Brush>(
         // pyro: glue characters next to in-flow boxes (`LayoutInlineBox::glued_before`).
         // Of the in-flow boxes at one text position, the first is after the text before them and
         // the last before the text after them.
-        let in_flow: alloc::vec::Vec<usize> = (0..lcx.inline_boxes.len())
-            .filter(|&i| lcx.inline_boxes[i].inline_box.kind == InlineBoxKind::InFlow)
-            .collect();
+        lcx.object_indices.clear();
+        lcx.object_indices.extend(
+            (0..lcx.inline_boxes.len())
+                .filter(|&i| lcx.inline_boxes[i].inline_box.kind == InlineBoxKind::InFlow),
+        );
+        let in_flow = &lcx.object_indices;
         for (k, &i) in in_flow.iter().enumerate() {
             let index = lcx.inline_boxes[i].inline_box.index.min(text.len());
             if !text.is_char_boundary(index) {

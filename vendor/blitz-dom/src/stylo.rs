@@ -259,7 +259,7 @@ impl crate::document::BaseDocument {
             // - Above threshold with `StyleThreading::Sequential`: `try_lock()` so a single-document
             //   large layout uses Stylo's parallel pool while concurrent multi-document resolves
             //   fall back to sequential with zero lock contention.
-            let traversal_lock = if !enough_work {
+            let traversal_lock = if !crate::parallel_layout_enabled() || !enough_work {
                 None
             } else if matches!(self.style_threading, StyleThreading::Parallel) {
                 Some(
@@ -643,7 +643,7 @@ impl crate::document::BaseDocument {
     pub fn backdrop_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
         let base = self.pseudo_element_style_in_tree(node_id, &style::selector_parser::PseudoElement::Backdrop, false, false)?;
         let node = self.nodes.get(node_id)?;
-        let Some(block) = node.element_data().and_then(|e| e.sampled_backdrop.as_ref()) else {
+        let Some(block) = node.element_data().and_then(|e| e.sampled_backdrop()) else {
             return Some(base);
         };
         let primary = node.primary_styles()?;
@@ -702,7 +702,7 @@ impl crate::document::BaseDocument {
         if !generated_only && let Some(idx) = idx_before_after && !eager_stored {
             if let Some((anim, trans)) = node
                 .element_data()
-                .map(|e| (&e.sampled_pseudos[idx].0, &e.sampled_pseudos[idx].1))
+                .map(|e| (&e.sampled_pseudos()[idx].0, &e.sampled_pseudos()[idx].1))
                 .filter(|(a, t)| a.is_some() || t.is_some())
             {
                 if let Some(primary) = node.primary_styles() {
@@ -716,7 +716,7 @@ impl crate::document::BaseDocument {
         if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
             let (anim, trans) = node
                 .element_data()
-                .map(|e| (&e.sampled_picker.0, &e.sampled_picker.1))?;
+                .map(|e| e.sampled_picker())?;
             if anim.is_none() && trans.is_none() {
                 return Some(base);
             }
@@ -729,10 +729,10 @@ impl crate::document::BaseDocument {
         }
         let sampled = match pseudo {
             style::selector_parser::PseudoElement::Checkmark => {
-                node.element_data().and_then(|e| e.sampled_checkmark.as_ref())
+                node.element_data().and_then(|e| e.sampled_checkmark())
             }
             style::selector_parser::PseudoElement::PickerIcon => {
-                node.element_data().and_then(|e| e.sampled_picker_icon.as_ref())
+                node.element_data().and_then(|e| e.sampled_picker_icon())
             }
             _ => None,
         };
@@ -1937,8 +1937,7 @@ impl<'a> TElement for BlitzNode<'a> {
     fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element_data()
             .expect("Not an element")
-            .style_attribute
-            .as_ref()
+            .style_attribute()
             .map(|f| f.borrow_arc())
     }
 
@@ -2320,7 +2319,7 @@ impl<'a> TElement for BlitzNode<'a> {
     /// answered after that layout (`resolve::refresh_anchored_query_choices`), and the
     /// containing block is an ancestor, so its style is complete by now.
     fn query_anchored_containing_block_writing_mode(&self) -> Option<style::logical_geometry::WritingMode> {
-        let id = self.oof_containing_block.get()?;
+        let id = self.oof_containing_block()?;
         let node = self.tree().get(id)?;
         node.primary_styles().map(|style| style.writing_mode)
     }
@@ -4642,22 +4641,22 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
     // pyro: with the `url()`s of the layers' `cross-fade()`s (`util::image_slots`).
     let slots = |images: &[Image]| -> Vec<Image> { crate::util::image_slots(images).into_iter().cloned().collect() };
     node.data.downcast_element().is_some_and(|el| {
-        out_of_sync(&slots(&style.get_background().background_image.0), &el.background_images)
-            || out_of_sync(&slots(&style.get_svg().mask_image.0), &el.mask_images)
-            || out_of_sync(&crate::layout::damage::border_image_sources(style), &el.border_images)
-            || out_of_sync(std::slice::from_ref(&style.get_list().list_style_image), &el.list_style_images)
-            || out_of_sync(crate::layout::damage::shape_image(style), &el.shape_images)
-            || out_of_sync(&crate::layout::damage::cursor_images(style), &el.cursor_images)
+        out_of_sync(&slots(&style.get_background().background_image.0), el.background_images())
+            || out_of_sync(&slots(&style.get_svg().mask_image.0), el.mask_images())
+            || out_of_sync(&crate::layout::damage::border_image_sources(style), el.border_images())
+            || out_of_sync(std::slice::from_ref(&style.get_list().list_style_image), el.list_style_images())
+            || out_of_sync(crate::layout::damage::shape_image(style), el.shape_images())
+            || out_of_sync(&crate::layout::damage::cursor_images(style), el.cursor_images())
             // pyro: an element whose `content` is one image shows it (`flush_content_image`).
             || {
                 use style::values::computed::{Content, ContentItem};
                 let wants = matches!(&style.get_counters().content,
                     Content::Items(items) if matches!(&items.items[..], [ContentItem::Image(_)]));
-                (wants || el.content_image.is_some() || el.content_gradient || el.content_cross_fade) && !node.is_anonymous()
+                (wants || el.content_image().is_some() || el.content_gradient() || el.content_cross_fade()) && !node.is_anonymous()
             }
             || out_of_sync(
                 &slots(crate::util::content_cross_fade(style).map(std::slice::from_ref).unwrap_or(&[])),
-                &el.content_cross_fade_images,
+                el.content_cross_fade_images(),
             )
             // pyro: the SVG documents its `clip-path`, `filter` and `mask` reference.
             || {

@@ -351,8 +351,9 @@ pub(super) fn place_subgrid_items<Tree: LayoutGridContainer>(
     let flow = style.grid_auto_flow();
     drop(style);
 
-    let mut items: Vec<GridItem> = Vec::new();
-    let mut placements: Vec<ItemPlacement> = Vec::new();
+    let child_count = tree.child_count(node);
+    let mut items: Vec<GridItem> = Vec::with_capacity(child_count);
+    let mut placements: Vec<ItemPlacement> = Vec::with_capacity(child_count);
     for (index, child) in tree.child_ids(node).enumerate() {
         let child_style = tree.get_grid_child_style(child);
         if child_style.box_generation_mode() == BoxGenerationMode::None || child_style.position().is_out_of_flow() {
@@ -363,6 +364,9 @@ pub(super) fn place_subgrid_items<Tree: LayoutGridContainer>(
         item.subgrid = subgrid;
         items.push(item);
         placements.push(placement);
+    }
+    if items.is_empty() {
+        return (items, names);
     }
     clamp_placements(&mut placements, context);
     let (column_counts, row_counts) = compute_grid_size_estimate(explicit.width, explicit.height, &placements);

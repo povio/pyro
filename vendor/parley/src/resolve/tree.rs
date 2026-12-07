@@ -594,8 +594,8 @@ impl<B: Brush> TreeStyleBuilder<B> {
 
         style_table.clear();
         style_runs.clear();
-        style_table.extend_from_slice(&self.style_table);
-        style_runs.extend_from_slice(&self.style_runs);
+        core::mem::swap(&mut self.style_table, style_table);
+        core::mem::swap(&mut self.style_runs, style_runs);
         if let Some((end, properties)) = self.first_line.take() {
             apply_first_line(style_table, style_runs, end, &properties);
         }

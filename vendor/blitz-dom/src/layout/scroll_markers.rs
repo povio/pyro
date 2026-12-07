@@ -80,13 +80,13 @@ impl ScrollPseudos {
 impl Node {
     /// pyro: the element's scroll pseudo-elements, or what this pseudo-element box node is.
     pub(crate) fn scroll_pseudos(&self) -> Option<&ScrollPseudos> {
-        self.element_data()?.scroll.as_deref()
+        self.element_data()?.scroll()
     }
 
     /// pyro: the scroll pseudo-element this node is the box of, and its originating element.
     pub(crate) fn scroll_pseudo(&self) -> Option<(PseudoElement, NodeId)> {
         match self.data {
-            NodeData::AnonymousBlock(ref data) => data.scroll.as_deref()?.pseudo.clone(),
+            NodeData::AnonymousBlock(ref data) => data.scroll()?.pseudo.clone(),
             _ => None,
         }
     }
@@ -544,7 +544,7 @@ impl BaseDocument {
             QualName::new(None, ns!(html), local_name!("div"))
         };
         let mut data = ElementData::new(name, Vec::new());
-        data.scroll = Some(Box::new(ScrollPseudos { pseudo: Some((pseudo, origin)), direction, ..Default::default() }));
+        data.rare_mut().scroll = Some(Box::new(ScrollPseudos { pseudo: Some((pseudo, origin)), direction, ..Default::default() }));
         let id = self.create_node(NodeData::AnonymousBlock(Box::new(data)));
         let in_document = self.nodes[origin].flags.contains(NodeFlags::IS_IN_DOCUMENT);
         let node = &mut self.nodes[id];
@@ -619,7 +619,7 @@ impl BaseDocument {
                 Some(group) => group,
                 None => self.create_scroll_pseudo_node(PseudoElement::ScrollMarkerGroup, container, container, 0),
             };
-            let pseudos = self.nodes[container].element_data_mut().unwrap().scroll.get_or_insert_with(Default::default);
+            let pseudos = self.nodes[container].element_data_mut().unwrap().rare_mut().scroll.get_or_insert_with(Default::default);
             pseudos.group = Some(group);
             pseudos.group_before = before;
             if existing.is_none() || was_before != before {
@@ -656,7 +656,7 @@ impl BaseDocument {
                     }
                     _ => self.create_scroll_pseudo_node(PseudoElement::ScrollMarker, element, group, 0),
                 };
-                self.nodes[element].element_data_mut().unwrap().scroll.get_or_insert_with(Default::default).marker = Some(marker);
+                self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.get_or_insert_with(Default::default).marker = Some(marker);
                 if let Some(style) = self.pseudo_node_style(marker) {
                     self.set_scroll_pseudo_style(marker, style);
                 }
@@ -687,7 +687,7 @@ impl BaseDocument {
                 match (existing, style) {
                     (Some(button), None) => {
                         self.drop_scroll_pseudo_node(button);
-                        self.nodes[element].element_data_mut().unwrap().scroll.as_mut().unwrap().buttons[direction] = None;
+                        self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.as_mut().unwrap().buttons[direction] = None;
                         changed = true;
                     }
                     (existing, Some(_)) => {
@@ -698,7 +698,7 @@ impl BaseDocument {
                                 self.create_scroll_pseudo_node(PseudoElement::ScrollButtonAll, element, element, direction as u8)
                             }
                         };
-                        self.nodes[element].element_data_mut().unwrap().scroll.get_or_insert_with(Default::default).buttons
+                        self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.get_or_insert_with(Default::default).buttons
                             [direction] = Some(button);
                         self.update_scroll_button_state(button);
                         if let Some(style) = self.pseudo_node_style(button) {
@@ -729,11 +729,11 @@ impl BaseDocument {
             if !grouped.contains(&element) && let Some(group) = pseudos.group {
                 self.drop_scroll_pseudo_node(group);
                 siblings_changed = true;
-                let pseudos = self.nodes[element].element_data_mut().unwrap().scroll.as_mut().unwrap();
+                let pseudos = self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.as_mut().unwrap();
                 pseudos.group = None;
             }
             if !column_owners.contains(&element) && (pseudos.column.is_some() || pseudos.column_markers.is_some()) {
-                let pseudos = self.nodes[element].element_data_mut().unwrap().scroll.as_mut().unwrap();
+                let pseudos = self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.as_mut().unwrap();
                 pseudos.column_markers = None;
                 if let Some(column) = pseudos.column.take() {
                     self.drop_scroll_pseudo_node(column);
@@ -744,7 +744,7 @@ impl BaseDocument {
                     self.drop_scroll_pseudo_node(*button);
                 }
                 siblings_changed = true;
-                self.nodes[element].element_data_mut().unwrap().scroll.as_mut().unwrap().buttons = [None; 4];
+                self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.as_mut().unwrap().buttons = [None; 4];
             }
             if !marked.contains(&element) && let Some(marker) = pseudos.marker {
                 // (Dropped with its group, or left it above.)
@@ -756,7 +756,7 @@ impl BaseDocument {
                         self.damage_for_construction(group);
                     }
                 }
-                self.nodes[element].element_data_mut().unwrap().scroll.as_mut().unwrap().marker = None;
+                self.nodes[element].element_data_mut().unwrap().rare_mut().scroll.as_mut().unwrap().marker = None;
             }
             if siblings_changed {
                 if let Some(owner) = self.box_list_owner(element) {
@@ -765,7 +765,7 @@ impl BaseDocument {
                 self.damage_for_construction(element);
             }
             if self.nodes[element].scroll_pseudos().is_none_or(ScrollPseudos::is_empty) {
-                self.nodes[element].element_data_mut().unwrap().scroll = None;
+                self.nodes[element].element_data_mut().unwrap().rare_mut().scroll = None;
                 if !owners.contains(&element) {
                     self.scroll_pseudo_owners.remove(&element);
                 }
@@ -778,7 +778,7 @@ impl BaseDocument {
         let Some(node) = self.nodes.get(node_id) else { return };
         // A marker whose element is still its owner forgets it.
         if let Some((_, origin)) = node.scroll_pseudo()
-            && let Some(pseudos) = self.nodes.get_mut(origin).and_then(|origin| origin.element_data_mut()).and_then(|data| data.scroll.as_mut())
+            && let Some(pseudos) = self.nodes.get_mut(origin).and_then(|origin| origin.element_data_mut()).and_then(|data| data.rare.as_deref_mut()).and_then(|rare| rare.scroll.as_mut())
             && pseudos.marker == Some(node_id)
         {
             pseudos.marker = None;
@@ -1821,7 +1821,7 @@ impl BaseDocument {
             (true, Some(column)) => Some(column),
             (true, None) => {
                 let column = self.create_scroll_pseudo_node(PseudoElement::Column, container, container, 0);
-                self.nodes[container].element_data_mut().unwrap().scroll.get_or_insert_with(Default::default).column = Some(column);
+                self.nodes[container].element_data_mut().unwrap().rare_mut().scroll.get_or_insert_with(Default::default).column = Some(column);
                 Some(column)
             }
         };
@@ -1849,7 +1849,7 @@ impl BaseDocument {
                 .map_or(0, |columns| columns.fragments.iter().filter(|fragment| !fragment.spanner).count()),
             false => 0,
         };
-        if let Some(pseudos) = self.nodes[container].element_data_mut().and_then(|data| data.scroll.as_mut()) {
+        if let Some(pseudos) = self.nodes[container].element_data_mut().and_then(|data| data.rare.as_deref_mut()).and_then(|rare| rare.scroll.as_mut()) {
             pseudos.column_markers = wanted.then_some(count as u32);
         }
         let mut out = Vec::with_capacity(count);
@@ -1858,7 +1858,7 @@ impl BaseDocument {
                 Some(&marker) => marker,
                 None => self.create_scroll_pseudo_node(PseudoElement::ScrollMarker, column.unwrap(), group, 0),
             };
-            if let Some(pseudos) = self.nodes[marker].element_data_mut().and_then(|data| data.scroll.as_mut()) {
+            if let Some(pseudos) = self.nodes[marker].element_data_mut().and_then(|data| data.rare.as_deref_mut()).and_then(|rare| rare.scroll.as_mut()) {
                 pseudos.index = index as u32;
             }
             if let Some(style) = self.pseudo_node_style(marker) {

@@ -43,8 +43,14 @@ pub fn mime_error(ty: ModuleType, mime: &str, url: &str) -> Option<String> {
 /// Encoding "UTF-8 decode", which module scripts of every type use whatever
 /// the response's charset: a UTF-8 BOM is dropped, nothing else is sniffed.
 pub fn utf8_decode(body: &[u8]) -> String {
+    utf8_decode_cow(body).into_owned()
+}
+
+/// Borrowing [`utf8_decode`]: avoids allocating when `body` (after stripping any
+/// UTF-8 BOM) is valid UTF-8.
+pub fn utf8_decode_cow(body: &[u8]) -> std::borrow::Cow<'_, str> {
     let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
-    String::from_utf8_lossy(body).into_owned()
+    String::from_utf8_lossy(body)
 }
 
 /// Whether the engine passes import attributes to module fetchers.
@@ -104,7 +110,8 @@ pub fn complete_with_base(scope: &Scope<'_>, request: ModuleRequest, text: &str,
 
 #[cfg(test)]
 mod tests {
-    use super::{disallowed, mime_error};
+    use super::{disallowed, mime_error, utf8_decode, utf8_decode_cow};
+    use std::borrow::Cow;
     use pyro_js::ModuleType;
 
     #[test]
@@ -141,5 +148,18 @@ mod tests {
         assert!(disallowed(ModuleType::Css, true).is_none());
         assert!(disallowed(ModuleType::Json, false).is_none());
         assert!(disallowed(ModuleType::Unsupported, true).is_some());
+    }
+
+    #[test]
+    fn utf8_decode_cow_borrows_valid_utf8() {
+        let ascii = b"\xef\xbb\xbfexport const x = 1;";
+        let decoded = utf8_decode_cow(ascii);
+        assert!(matches!(decoded, Cow::Borrowed("export const x = 1;")));
+        assert_eq!(utf8_decode(ascii), "export const x = 1;");
+
+        let invalid = b"\xef\xbb\xbfa\xffb";
+        let lossy = utf8_decode_cow(invalid);
+        assert!(matches!(lossy, Cow::Owned(_)));
+        assert_eq!(lossy.as_ref(), "a\u{FFFD}b");
     }
 }

@@ -77,11 +77,18 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 
+const DECODER_SHRINK_THRESHOLD: usize = 256 * 1024;
+const DECODER_RETAIN_CAP: usize = 64 * 1024;
+
 pub struct Decoder {
     config: WsConfig,
     buf: Vec<u8>,
     /// Bytes of `buf` already consumed.
     pos: usize,
+    /// Valid bytes in `buf` (`pos <= end <= buf.len()`). Keeping initialized
+    /// tail capacity lets `read_from` read directly from the socket without
+    /// zero-filling on every call or copying through a staging buffer.
+    end: usize,
     /// Opcode and payload of a fragmented message in progress.
     partial: Option<(u8, Vec<u8>)>,
     failed: bool,
@@ -89,21 +96,56 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(config: WsConfig) -> Self {
-        Self { config, buf: Vec::new(), pos: 0, partial: None, failed: false }
+        Self { config, buf: Vec::new(), pos: 0, end: 0, partial: None, failed: false }
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos == self.end {
+            self.pos = 0;
+            self.end = 0;
+            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
+                self.buf.truncate(DECODER_RETAIN_CAP);
+                self.buf.shrink_to_fit();
+            }
+        } else if self.pos * 2 >= self.end {
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.end -= self.pos;
+            self.pos = 0;
+        }
     }
 
     /// Appends bytes read from the socket.
     pub fn feed(&mut self, data: &[u8]) {
-        if self.pos > 0 && self.pos * 2 >= self.buf.len() {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
+        self.compact();
+        let new_end = self.end + data.len();
+        if new_end <= self.buf.len() {
+            self.buf[self.end..new_end].copy_from_slice(data);
+        } else {
+            self.buf.truncate(self.end);
+            self.buf.extend_from_slice(data);
         }
-        self.buf.extend_from_slice(data);
+        self.end = new_end;
+    }
+
+    /// Reads up to `chunk_size` bytes directly from `reader` into the decoder's
+    /// internal buffer, avoiding an intermediate staging buffer copy.
+    pub fn read_from(&mut self, reader: &mut impl std::io::Read, chunk_size: usize) -> std::io::Result<usize> {
+        self.compact();
+        let need = self.end + chunk_size;
+        if self.buf.len() < need {
+            self.buf.resize(need, 0);
+        }
+        let n = reader.read(&mut self.buf[self.end..need])?;
+        self.end += n;
+        Ok(n)
     }
 
     /// Unconsumed buffered bytes; lets callers bound read-ahead.
     pub fn buffered(&self) -> usize {
-        self.buf.len() - self.pos
+        self.end - self.pos
     }
 
     /// True while a frame or a fragmented message is incomplete.
@@ -124,9 +166,20 @@ impl Decoder {
         result
     }
 
+    fn reset_if_empty(&mut self) {
+        if self.pos == self.end {
+            self.pos = 0;
+            self.end = 0;
+            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
+                self.buf.truncate(DECODER_RETAIN_CAP);
+                self.buf.shrink_to_fit();
+            }
+        }
+    }
+
     fn decode(&mut self) -> Result<Option<Message>, WsError> {
         loop {
-            let input = &self.buf[self.pos..];
+            let input = &self.buf[self.pos..self.end];
             if input.len() < 2 {
                 return Ok(None);
             }
@@ -192,7 +245,15 @@ impl Decoder {
                         return Err(WsError::Protocol("new data frame while a fragmented message is open"));
                     }
                     if fin {
-                        return finish_data(opcode, payload.to_vec()).map(Some);
+                        let res = if opcode == OP_TEXT {
+                            std::str::from_utf8(payload)
+                                .map(|s| Message::Text(s.to_owned()))
+                                .map_err(|_| WsError::InvalidUtf8)
+                        } else {
+                            Ok(Message::Binary(payload.to_vec()))
+                        };
+                        self.reset_if_empty();
+                        return res.map(Some);
                     }
                     self.partial = Some((opcode, payload.to_vec()));
                 }
@@ -203,6 +264,7 @@ impl Decoder {
                     data.extend_from_slice(payload);
                     if fin {
                         let (op, data) = self.partial.take().expect("checked above");
+                        self.reset_if_empty();
                         return finish_data(op, data).map(Some);
                     }
                 }
@@ -211,6 +273,7 @@ impl Decoder {
                 OP_CLOSE => return parse_close(payload).map(|c| Some(Message::Close(c))),
                 _ => return Err(WsError::Protocol("unknown opcode")),
             }
+            self.reset_if_empty();
         }
     }
 }
@@ -269,6 +332,21 @@ impl OutFrame {
         Self { buf }
     }
 
+    /// Returns a frame backed by a pooled allocation if one is available.
+    pub fn take_pooled(payload_capacity: usize) -> Self {
+        let need = MAX_HEADER + payload_capacity;
+        if need <= FRAME_POOL_MAX_CAP {
+            if let Some(buf) = FRAME_POOL.with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop())) {
+                let mut f = Self::with_buffer(buf);
+                if f.buf.capacity() < need {
+                    f.buf.reserve(need - f.buf.len());
+                }
+                return f;
+            }
+        }
+        Self::with_capacity(payload_capacity)
+    }
+
     /// A frame reusing `buf`'s allocation (its contents are discarded).
     pub fn with_buffer(mut buf: Vec<u8>) -> Self {
         buf.clear();
@@ -315,6 +393,13 @@ impl OutFrame {
     }
 }
 
+const FRAME_POOL_LIMIT: usize = 16;
+const FRAME_POOL_MAX_CAP: usize = 16 * 1024;
+
+thread_local! {
+    static FRAME_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Encoded frame bytes owned without copying.
 pub struct FrameBytes {
     buf: Vec<u8>,
@@ -322,6 +407,22 @@ pub struct FrameBytes {
     /// When the frame was finished, for the outbound queue stage.
     #[cfg(feature = "perf-trace")]
     pub queued_at: crate::perf::Stamp,
+}
+
+impl Drop for FrameBytes {
+    fn drop(&mut self) {
+        let cap = self.buf.capacity();
+        if cap > 0 && cap <= FRAME_POOL_MAX_CAP {
+            let buf = std::mem::take(&mut self.buf);
+            let _ = FRAME_POOL.try_with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut() {
+                    if p.len() < FRAME_POOL_LIMIT {
+                        p.push(buf);
+                    }
+                }
+            });
+        }
+    }
 }
 
 impl AsRef<[u8]> for FrameBytes {
@@ -517,6 +618,20 @@ mod tests {
             assert_eq!(decoded_len, len);
             assert_eq!(wire.len(), header + len);
         }
+    }
+
+    #[test]
+    fn read_from_decodes_directly_without_staging_copy() {
+        let mut wire = client_frame(true, OP_TEXT, b"first");
+        wire.extend_from_slice(&client_frame(true, OP_TEXT, b"second"));
+        let mut cursor = std::io::Cursor::new(wire);
+        let mut d = decoder();
+        let n = d.read_from(&mut cursor, 1024).unwrap();
+        assert!(n > 0);
+        assert_eq!(d.next_message(), Ok(Some(Message::Text("first".into()))));
+        assert_eq!(d.next_message(), Ok(Some(Message::Text("second".into()))));
+        assert_eq!(d.next_message(), Ok(None));
+        assert_eq!(d.buffered(), 0);
     }
 
     #[test]

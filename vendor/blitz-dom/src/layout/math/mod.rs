@@ -306,11 +306,7 @@ pub(crate) fn construct_math(doc: &mut BaseDocument, node_id: NodeId, children: 
             return false;
         }
         // A box built again has no bar, no kind and no italic correction until it is laid out.
-        element.math_fraction_bar = None;
-        element.math_stretch = None;
-        element.math_kind = None;
-        element.math_italic_correction = 0.0;
-        element.math_ink = None;
+        element.clear_math();
     }
     let Some(kind) = math_kind(doc, node_id) else { return false };
     let built = match kind {
@@ -329,7 +325,7 @@ pub(crate) fn construct_math(doc: &mut BaseDocument, node_id: NodeId, children: 
     if built {
         doc.nodes[node_id].flags.insert(NodeFlags::IS_MATH_BOX);
         if let Some(element) = doc.nodes[node_id].element_data_mut() {
-            element.math_kind = Some(kind);
+            element.rare_mut().math_kind = Some(kind);
         }
     }
     built
@@ -449,7 +445,7 @@ impl LayoutPassState<'_> {
         let descent = output.size.height + margin.top + margin.bottom - ascent;
         let element = self.nodes[child].element_data();
         let (ink_ascent, ink_descent) = element
-            .and_then(|element| element.math_ink.map(|(a, d)| (margin.top + a, margin.bottom + d)))
+            .and_then(|element| element.math_ink().map(|(a, d)| (margin.top + a, margin.bottom + d)))
             .or_else(|| token_ink_extents(&self.nodes[child], &margin))
             .unwrap_or((ascent, descent));
         let metrics = ChildMetrics {
@@ -461,8 +457,8 @@ impl LayoutPassState<'_> {
             descent,
             ink_ascent,
             ink_descent,
-            italic_correction: element.map_or(0.0, |element| element.math_italic_correction),
-            kind: element.and_then(|element| element.math_kind),
+            italic_correction: element.map_or(0.0, |element| element.math_italic_correction()),
+            kind: element.and_then(|element| element.math_kind()),
         };
         // An operator stretched along the block axis or large is as `operator` makes it (one
         // measured at a known size, stretched along the inline axis by its parent, is not).
@@ -504,7 +500,7 @@ impl LayoutPassState<'_> {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             return LayoutOutput::HIDDEN;
         }
-        let Some(kind) = self.nodes[dom_id].element_data().and_then(|element| element.math_kind) else {
+        let Some(kind) = self.nodes[dom_id].element_data().and_then(|element| element.math_kind()) else {
             return LayoutOutput::HIDDEN;
         };
         let listed: Vec<NodeId> = self.nodes[dom_id].layout_children.borrow().as_ref().map(|c| c.to_vec()).unwrap_or_default();
@@ -627,8 +623,15 @@ impl LayoutPassState<'_> {
             });
         }
         if let Some(element) = self.nodes[dom_id].element_data_mut() {
-            element.math_italic_correction = layout.italic_correction;
-            element.math_ink = layout.ink.map(|(a, d)| (inset.top + a, inset.bottom + d));
+            let ink = layout.ink.map(|(a, d)| (inset.top + a, inset.bottom + d));
+            if layout.italic_correction != 0.0 || ink.is_some() {
+                let rare = element.rare_mut();
+                rare.math_italic_correction = layout.italic_correction;
+                rare.math_ink = ink;
+            } else if let Some(rare) = element.rare.as_deref_mut() {
+                rare.math_italic_correction = 0.0;
+                rare.math_ink = None;
+            }
         }
         output
     }

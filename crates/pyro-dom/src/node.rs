@@ -450,37 +450,31 @@ impl ClassAtoms {
     }
 }
 
-#[derive(Debug)]
-pub struct ElementData {
+pub(crate) mod extra_element_flags {
     /// HTML tree builder learns the intended parent after allocating a token.
-    pub(crate) parser_needs_registry: bool,
-    pub(crate) link_explicitly_enabled: bool,
+    pub const PARSER_NEEDS_REGISTRY: u8 = 1 << 0;
+    pub const LINK_EXPLICITLY_ENABLED: u8 = 1 << 1;
     /// The parser dropped a duplicate attribute of this element's start tag (a parse error):
     /// CSP3 "is element nonceable" does not trust its nonce.
-    pub(crate) had_duplicate_attributes: bool,
+    pub const HAD_DUPLICATE_ATTRIBUTES: u8 = 1 << 2;
     /// HTML script "force async": true for a script element created by
     /// script (`createElement`, cloning), false for one a parser created.
     /// Meaningless for other elements.
-    pub(crate) script_force_async: bool,
+    pub const SCRIPT_FORCE_ASYNC: u8 = 1 << 3;
+    /// CSSOM already checked whether the current style text needs a separate parser input.
+    pub const CHECKED_STYLE_BACKING: u8 = 1 << 4;
+}
+
+/// Rarely-used per-element state moved out of `ElementData` to keep common
+/// elements compact.
+#[derive(Debug)]
+pub(crate) struct ElementRareData {
     /// A `<script>` or `<style>` the document's parser created: the source line of its start tag's
     /// end (its inline text's first line, 1-based); 0 for any other element or script.
     pub(crate) script_start_line: u32,
-    pub name: QualName,
-    /// Read freely; written only through the methods that keep `id` and
-    /// `classes` in step (`set_attrs`, `push_attr`, `remove_attr`,
-    /// `replace_attr_value`, `rename_attr`).
-    pub attrs: Vec<Attr>,
+    pub(crate) template_contents: u32,
     /// Internal CSS input only when CSSOM serialization discarded a parsed numeric sign.
     pub(crate) semantic_style: Option<std::sync::Arc<InlineStyleBacking>>,
-    /// CSSOM already checked whether the current style text needs a separate parser input.
-    pub(crate) checked_style_backing: bool,
-    /// The `id` attribute (no namespace) as an atom, parsed when written.
-    id: Option<Atom>,
-    /// The `class` attribute (no namespace) split on ASCII whitespace,
-    /// parsed when written.
-    classes: ClassAtoms,
-    pub(crate) template_contents: u32,
-    pub(crate) shadow_root: u32,
     pub(crate) control: Option<Box<ControlState>>,
     /// HTML parser "form element pointer" association: the form the tree builder gave this
     /// form-associated element although it is no descendant of it (`<table><form><tr><td><input>`);
@@ -488,15 +482,46 @@ pub struct ElementData {
     /// itself is removed (the "reset the form owner" of an ancestor chain change of the element).
     /// (A generation-checked handle: slots are recycled, so a form released since reads as none.)
     pub(crate) parser_form: Option<NodeId>,
-    /// `element_flags` bits.
-    pub flags: u8,
     /// An HTML `<style>`: the `Dom::style_text_revision` at which its child
     /// text content last changed (0: not since it was created).
     pub(crate) style_text_revision: u64,
+}
+
+impl Default for ElementRareData {
+    fn default() -> Self {
+        Self {
+            script_start_line: 0,
+            template_contents: NIL,
+            semantic_style: None,
+            control: None,
+            parser_form: None,
+            style_text_revision: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ElementData {
+    pub name: QualName,
+    /// Read freely; written only through the methods that keep `id` and
+    /// `classes` in step (`set_attrs`, `push_attr`, `remove_attr`,
+    /// `replace_attr_value`, `rename_attr`).
+    pub attrs: Vec<Attr>,
+    /// The `id` attribute (no namespace) as an atom, parsed when written.
+    id: Option<Atom>,
+    /// The `class` attribute (no namespace) split on ASCII whitespace,
+    /// parsed when written.
+    classes: ClassAtoms,
     /// DOM "is value": the name of the customized built-in element definition this element is
     /// for (`<button is=x-b>`, `createElement("button", {is})`), set when it is created and
     /// never changed by its `is` attribute after that.
     pub is_value: Option<LocalName>,
+    rare: Option<Box<ElementRareData>>,
+    pub(crate) shadow_root: u32,
+    /// `element_flags` bits.
+    pub flags: u8,
+    /// `extra_element_flags` bits.
+    extra_flags: u8,
 }
 
 pub mod element_flags {
@@ -526,24 +551,15 @@ pub mod element_flags {
 impl ElementData {
     pub fn new(name: QualName) -> Self {
         ElementData {
-            parser_needs_registry: false,
-            link_explicitly_enabled: false,
-            had_duplicate_attributes: false,
-            script_force_async: true,
-            script_start_line: 0,
             name,
             attrs: Vec::new(),
-            semantic_style: None,
-            checked_style_backing: false,
             id: None,
             classes: ClassAtoms::Empty,
-            template_contents: NIL,
-            shadow_root: NIL,
-            control: None,
-            parser_form: None,
-            flags: 0,
-            style_text_revision: 0,
             is_value: None,
+            rare: None,
+            shadow_root: NIL,
+            flags: 0,
+            extra_flags: extra_element_flags::SCRIPT_FORCE_ASYNC,
         }
     }
 
@@ -551,27 +567,152 @@ impl ElementData {
     /// keeping small `attrs` capacity to avoid per-element heap churn.
     #[inline]
     pub(crate) fn reset(&mut self, name: QualName) {
-        self.parser_needs_registry = false;
-        self.link_explicitly_enabled = false;
-        self.had_duplicate_attributes = false;
-        self.script_force_async = true;
-        self.script_start_line = 0;
         self.name = name;
         self.attrs.clear();
         if self.attrs.capacity() > 4 {
             self.attrs.shrink_to(4);
         }
-        self.semantic_style = None;
-        self.checked_style_backing = false;
         self.id = None;
         self.classes = ClassAtoms::Empty;
-        self.template_contents = NIL;
-        self.shadow_root = NIL;
-        self.control = None;
-        self.parser_form = None;
-        self.flags = 0;
-        self.style_text_revision = 0;
         self.is_value = None;
+        self.rare = None;
+        self.shadow_root = NIL;
+        self.flags = 0;
+        self.extra_flags = extra_element_flags::SCRIPT_FORCE_ASYNC;
+    }
+
+    #[inline]
+    fn set_extra_flag(&mut self, bit: u8, value: bool) {
+        if value {
+            self.extra_flags |= bit;
+        } else {
+            self.extra_flags &= !bit;
+        }
+    }
+    #[inline]
+    pub(crate) fn parser_needs_registry(&self) -> bool {
+        self.extra_flags & extra_element_flags::PARSER_NEEDS_REGISTRY != 0
+    }
+    #[inline]
+    pub(crate) fn set_parser_needs_registry(&mut self, v: bool) {
+        self.set_extra_flag(extra_element_flags::PARSER_NEEDS_REGISTRY, v);
+    }
+    #[inline]
+    pub(crate) fn take_parser_needs_registry(&mut self) -> bool {
+        let was = self.parser_needs_registry();
+        self.extra_flags &= !extra_element_flags::PARSER_NEEDS_REGISTRY;
+        was
+    }
+    #[inline]
+    pub(crate) fn link_explicitly_enabled(&self) -> bool {
+        self.extra_flags & extra_element_flags::LINK_EXPLICITLY_ENABLED != 0
+    }
+    #[inline]
+    pub(crate) fn set_link_explicitly_enabled(&mut self, v: bool) {
+        self.set_extra_flag(extra_element_flags::LINK_EXPLICITLY_ENABLED, v);
+    }
+    #[inline]
+    pub(crate) fn had_duplicate_attributes(&self) -> bool {
+        self.extra_flags & extra_element_flags::HAD_DUPLICATE_ATTRIBUTES != 0
+    }
+    #[inline]
+    pub(crate) fn set_had_duplicate_attributes(&mut self, v: bool) {
+        self.set_extra_flag(extra_element_flags::HAD_DUPLICATE_ATTRIBUTES, v);
+    }
+    #[inline]
+    pub(crate) fn script_force_async(&self) -> bool {
+        self.extra_flags & extra_element_flags::SCRIPT_FORCE_ASYNC != 0
+    }
+    #[inline]
+    pub(crate) fn set_script_force_async(&mut self, v: bool) {
+        self.set_extra_flag(extra_element_flags::SCRIPT_FORCE_ASYNC, v);
+    }
+    #[inline]
+    pub(crate) fn checked_style_backing(&self) -> bool {
+        self.extra_flags & extra_element_flags::CHECKED_STYLE_BACKING != 0
+    }
+    #[inline]
+    pub(crate) fn set_checked_style_backing(&mut self, v: bool) {
+        self.set_extra_flag(extra_element_flags::CHECKED_STYLE_BACKING, v);
+    }
+
+    #[inline]
+    fn rare_mut(&mut self) -> &mut ElementRareData {
+        self.rare.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub(crate) fn script_start_line(&self) -> u32 {
+        self.rare.as_ref().map_or(0, |r| r.script_start_line)
+    }
+    #[inline]
+    pub(crate) fn set_script_start_line(&mut self, v: u32) {
+        if v != 0 || self.rare.is_some() {
+            self.rare_mut().script_start_line = v;
+        }
+    }
+    #[inline]
+    pub(crate) fn template_contents(&self) -> u32 {
+        self.rare.as_ref().map_or(NIL, |r| r.template_contents)
+    }
+    #[inline]
+    pub(crate) fn set_template_contents(&mut self, v: u32) {
+        if v != NIL || self.rare.is_some() {
+            self.rare_mut().template_contents = v;
+        }
+    }
+    #[inline]
+    pub(crate) fn parser_form(&self) -> Option<NodeId> {
+        self.rare.as_ref().and_then(|r| r.parser_form)
+    }
+    #[inline]
+    pub(crate) fn set_parser_form(&mut self, v: Option<NodeId>) {
+        if v.is_some() {
+            self.rare_mut().parser_form = v;
+        } else if let Some(r) = self.rare.as_mut() {
+            r.parser_form = None;
+        }
+    }
+    #[inline]
+    pub(crate) fn style_text_revision(&self) -> u64 {
+        self.rare.as_ref().map_or(0, |r| r.style_text_revision)
+    }
+    #[inline]
+    pub(crate) fn set_style_text_revision(&mut self, v: u64) {
+        if v != 0 || self.rare.is_some() {
+            self.rare_mut().style_text_revision = v;
+        }
+    }
+    #[inline]
+    pub(crate) fn control(&self) -> Option<&ControlState> {
+        self.rare.as_ref().and_then(|r| r.control.as_deref())
+    }
+    #[inline]
+    pub(crate) fn control_mut_if_present(&mut self) -> Option<&mut ControlState> {
+        self.rare.as_mut().and_then(|r| r.control.as_deref_mut())
+    }
+    #[inline]
+    pub(crate) fn control_or_insert(&mut self) -> &mut ControlState {
+        self.rare_mut().control.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub(crate) fn set_control(&mut self, v: Option<Box<ControlState>>) {
+        if v.is_some() {
+            self.rare_mut().control = v;
+        } else if let Some(r) = self.rare.as_mut() {
+            r.control = None;
+        }
+    }
+    #[inline]
+    pub(crate) fn semantic_style(&self) -> Option<&std::sync::Arc<InlineStyleBacking>> {
+        self.rare.as_ref().and_then(|r| r.semantic_style.as_ref())
+    }
+    #[inline]
+    pub(crate) fn set_semantic_style(&mut self, v: Option<std::sync::Arc<InlineStyleBacking>>) {
+        if v.is_some() {
+            self.rare_mut().semantic_style = v;
+        } else if let Some(r) = self.rare.as_mut() {
+            r.semantic_style = None;
+        }
     }
     /// DOM defines both uncustomized elements and successfully upgraded elements.
     /// Only HTML elements are eligible for the undefined custom element state.
@@ -599,13 +740,13 @@ impl ElementData {
         self.name.ns == markup5ever::ns!(html)
     }
     /// Override for the style parser. DOM attribute access and selector matching use `attrs`.
-    pub fn semantic_inline_style(&self) -> Option<&str> { self.semantic_style.as_ref().and_then(|s| s.semantic.as_deref()) }
+    pub fn semantic_inline_style(&self) -> Option<&str> { self.semantic_style().and_then(|s| s.semantic.as_deref()) }
     /// Specified representations assigned as Typed OM objects rather than parsed CSS strings.
     pub fn typed_style_values(&self) -> Option<&crate::stylo::declarations::TypedStyleValues> {
-        self.semantic_style.as_ref()?.typed.as_ref()
+        self.semantic_style()?.typed.as_ref()
     }
     pub fn checked_inline_style_backing(&self) -> Option<bool> {
-        self.checked_style_backing.then(|| self.semantic_inline_style().is_some())
+        self.checked_style_backing().then(|| self.semantic_inline_style().is_some())
     }
 
     /// The attribute in no namespace named `local` (a dynamic name; see
@@ -673,11 +814,11 @@ impl ElementData {
     }
     /// Replaces every attribute (element creation, cloning).
     pub(crate) fn set_attrs(&mut self, attrs: Vec<Attr>) {
-        if self.checked_style_backing {
+        if self.checked_style_backing() {
             let next = attrs.iter().find(|a| a.name.local == local_name!("style") && a.name.ns == markup5ever::ns!());
             if self.attr_local(&local_name!("style")) != next.map(|a| &*a.value) {
-                self.semantic_style = None;
-                self.checked_style_backing = false;
+                self.set_semantic_style(None);
+                self.set_checked_style_backing(false);
             }
         }
         self.attrs = attrs;
@@ -687,12 +828,12 @@ impl ElementData {
     /// The attributes with their parsed atoms, for [`ElementData::set_attr_state`]
     /// (cloning: nothing is parsed again).
     pub(crate) fn attr_state(&self) -> AttrState {
-        AttrState(self.attrs.clone(), self.id.clone(), self.classes.clone(), self.semantic_style.clone(), self.checked_style_backing)
+        AttrState(self.attrs.clone(), self.id.clone(), self.classes.clone(), self.semantic_style().cloned(), self.checked_style_backing())
     }
     pub(crate) fn set_attr_state(&mut self, state: AttrState) {
         let AttrState(attrs, id, classes, semantic_style, checked_style_backing) = state;
-        self.checked_style_backing = checked_style_backing;
-        self.semantic_style = semantic_style;
+        self.set_checked_style_backing(checked_style_backing);
+        self.set_semantic_style(semantic_style);
         self.attrs = attrs;
         self.id = id;
         self.classes = classes;
@@ -937,5 +1078,6 @@ mod size_tests {
     fn node_header_is_compact() {
         // 7 u32 links/counters + ext_refs + 32-byte kind (String payload + tag).
         assert!(std::mem::size_of::<Node>() <= 64, "Node = {}", std::mem::size_of::<Node>());
+        assert!(std::mem::size_of::<ElementData>() <= 104, "ElementData = {}", std::mem::size_of::<ElementData>());
     }
 }

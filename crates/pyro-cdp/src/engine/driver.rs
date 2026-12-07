@@ -166,8 +166,16 @@ impl Locator {
             || self.level.is_some()
     }
 
-    /// Whether `n` (an element with the locator's role) has the asked states.
-    fn role_states_hold(&self, dom: &Dom, n: NodeId) -> bool {
+    /// Whether `n` (an element with the locator's role) has the asked states,
+    /// using `disabled_memo` + `chain` to memoize `aria-disabled` ancestry when
+    /// `self.disabled.is_some()`.
+    fn role_states_hold(
+        &self,
+        dom: &Dom,
+        n: NodeId,
+        disabled_memo: &mut FxHashMap<NodeId, bool>,
+        chain: &mut Vec<NodeId>,
+    ) -> bool {
         let tri = |want: &Value, have: Option<&str>| match want {
             Value::Bool(true) => have == Some("true"),
             Value::Bool(false) => have != Some("true") && have != Some("mixed"),
@@ -190,8 +198,8 @@ impl Locator {
             }
         }
         if let Some(want) = self.disabled {
-            let aria = self_and_ancestors(dom, n).any(|a| attr(dom, a, "aria-disabled") == Some("true"));
-            if (disabled(dom, n) || aria) != want {
+            let is_disabled = disabled(dom, n) || aria_disabled_true_memo(dom, n, disabled_memo, chain);
+            if is_disabled != want {
                 return false;
             }
         }
@@ -2104,7 +2112,22 @@ fn post_marker(sched: Scheduler<Browser>, done: Rc<Cell<bool>>, hops: u32) {
 }
 
 pub(super) fn normalize(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    normalize_into(s, &mut out);
+    out
+}
+
+/// Appends whitespace-normalized `s` into `out` without intermediate `Vec` allocations.
+#[inline]
+fn normalize_into(s: &str, out: &mut String) {
+    let mut first = true;
+    for word in s.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(word);
+    }
 }
 
 #[inline]
@@ -2112,12 +2135,45 @@ fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
+/// Single-pass check for whether `s` is already ASCII and whitespace-normalized
+/// (no non-ASCII bytes, no non-space ASCII whitespace, no leading/trailing space,
+/// and no consecutive spaces).
+#[inline]
+fn is_normalized_ascii(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0] == b' ' || bytes[bytes.len() - 1] == b' ' {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if b >= 0x80 {
+            return false;
+        }
+        if b == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if b <= 0x0d && is_ascii_ws(b) {
+            return false;
+        } else {
+            prev_space = false;
+        }
+    }
+    true
+}
+
 /// Precomputed pattern for zero-allocation streaming whitespace-normalized text matching.
 struct PreparedPattern<'a> {
     regex: Option<&'a regress::Regex>,
-    /// Normalized `want` text (lowercased when `!exact && regex.is_none()`).
+    regex_prefilter: Option<&'a RegexPrefilter>,
+    /// Normalized `want` text (lowercased when `!case_sensitive && regex.is_none()`).
     normalized: String,
     exact: bool,
+    case_sensitive: bool,
     ascii: bool,
     /// KMP failure table for ASCII substring matching (`normalized.len() <= 64`).
     kmp: [u8; 64],
@@ -2125,17 +2181,27 @@ struct PreparedPattern<'a> {
 
 impl<'a> PreparedPattern<'a> {
     fn new(pat: &'a Pattern, exact: bool) -> Self {
-        if let Some(re) = &pat.regex {
+        Self::new_with(pat, exact, exact)
+    }
+
+    fn new_substring_case_sensitive(pat: &'a Pattern) -> Self {
+        Self::new_with(pat, false, true)
+    }
+
+    fn new_with(pat: &'a Pattern, exact: bool, case_sensitive: bool) -> Self {
+        if let Some(c) = &pat.compiled {
             return Self {
-                regex: Some(re),
+                regex: Some(&c.regex),
+                regex_prefilter: c.prefilter.as_ref(),
                 normalized: String::new(),
                 exact,
+                case_sensitive,
                 ascii: false,
                 kmp: [0; 64],
             };
         }
         let norm = normalize(&pat.text);
-        let normalized = if exact { norm } else { norm.to_lowercase() };
+        let normalized = if case_sensitive { norm } else { norm.to_lowercase() };
         let ascii = normalized.is_ascii();
         let mut kmp = [0u8; 64];
         if ascii && !exact && !normalized.is_empty() && normalized.len() <= 64 {
@@ -2151,7 +2217,7 @@ impl<'a> PreparedPattern<'a> {
                 kmp[i] = j as u8;
             }
         }
-        Self { regex: None, normalized, exact, ascii, kmp }
+        Self { regex: None, regex_prefilter: None, normalized, exact, case_sensitive, ascii, kmp }
     }
 
     #[inline]
@@ -2162,7 +2228,26 @@ impl<'a> PreparedPattern<'a> {
     #[inline]
     fn matches_str(&self, have: &str) -> bool {
         if let Some(re) = self.regex {
-            return re.find(&normalize(have)).is_some();
+            if let Some(pf) = self.regex_prefilter {
+                if !pf.passes_raw(have) {
+                    return false;
+                }
+            }
+            let check = |s: &str| -> bool {
+                self.regex_prefilter.is_none_or(|pf| pf.passes(s)) && re.find(s).is_some()
+            };
+            if is_normalized_ascii(have) {
+                return check(have);
+            }
+            return check(&normalize(have));
+        }
+        if self.exact && self.ascii {
+            if have.len() < self.normalized.len() {
+                return false;
+            }
+            if have == self.normalized {
+                return true;
+            }
         }
         if self.can_stream_ascii() {
             let mut st = StreamTextState::new(self);
@@ -2174,6 +2259,8 @@ impl<'a> PreparedPattern<'a> {
         let h = normalize(have);
         if self.exact {
             h == self.normalized
+        } else if self.case_sensitive {
+            h.contains(&self.normalized)
         } else if self.ascii {
             contains_ascii_icase(&h, &self.normalized)
         } else {
@@ -2300,7 +2387,7 @@ impl<'a> StreamTextState<'a> {
             if nb.is_empty() {
                 return true;
             }
-            let lb = b.to_ascii_lowercase();
+            let lb = if self.pat.case_sensitive { b } else { b.to_ascii_lowercase() };
             let mut j = self.matched;
             while j > 0 && nb[j] != lb {
                 j = self.pat.kmp[j - 1] as usize;
@@ -2335,43 +2422,49 @@ impl<'a> StreamTextState<'a> {
         }
         if chunk.is_ascii() {
             let bytes = chunk.as_bytes();
-            let mut start_idx = 0usize;
-            // Fast first-byte skip for non-exact ASCII substring search when no
-            // prefix is currently matched: `normalized[0]` is guaranteed
-            // non-whitespace lowercase ASCII, so any chunk lacking that byte
-            // (case-insensitively) can be skipped without per-byte KMP/ws work.
-            if !self.pat.exact && self.matched == 0 {
+            if !self.pat.exact {
                 let first = self.pat.normalized.as_bytes()[0];
-                let pos = if first.is_ascii_lowercase() {
-                    bytes.iter().position(|&b| (b | 0x20) == first)
-                } else {
-                    bytes.iter().position(|&b| b == first)
-                };
-                match pos {
-                    None => {
-                        if !bytes.is_empty() {
-                            if !self.started {
-                                if bytes.iter().any(|&b| !is_ascii_ws(b)) {
-                                    self.started = true;
-                                    self.pending_space = is_ascii_ws(bytes[bytes.len() - 1]);
-                                }
-                            } else {
-                                self.pending_space = is_ascii_ws(bytes[bytes.len() - 1]);
-                            }
-                        }
-                        return false;
-                    }
-                    Some(p) => {
-                        // Advance directly to the first matching byte; since
-                        // `first` is non-whitespace and `matched == 0`, any
-                        // preceding whitespace cannot match `normalized[0]`.
+                let icase_first = !self.pat.case_sensitive && first.is_ascii_lowercase();
+                let mut i = 0usize;
+                loop {
+                    if self.matched == 0 {
+                        let tail = &bytes[i..];
+                        let pos = if icase_first {
+                            tail.iter().position(|&b| (b | 0x20) == first)
+                        } else {
+                            tail.iter().position(|&b| b == first)
+                        };
+                        let Some(p) = pos else {
+                            return false;
+                        };
                         self.pending_space = false;
                         self.started = true;
-                        start_idx = p;
+                        i += p;
+                    }
+                    if i >= bytes.len() {
+                        return false;
+                    }
+                    let b = bytes[i];
+                    i += 1;
+                    if is_ascii_ws(b) {
+                        if self.started {
+                            self.pending_space = true;
+                        }
+                    } else {
+                        if self.pending_space {
+                            self.pending_space = false;
+                            if self.push_byte(b' ') {
+                                return true;
+                            }
+                        }
+                        self.started = true;
+                        if self.push_byte(b) {
+                            return true;
+                        }
                     }
                 }
             }
-            for &b in &bytes[start_idx..] {
+            for &b in bytes {
                 if is_ascii_ws(b) {
                     if self.started {
                         self.pending_space = true;
@@ -2456,8 +2549,83 @@ impl<'a> StreamTextState<'a> {
 }
 
 fn text_matches(have: &str, want: &str, exact: bool) -> bool {
-    let pat = Pattern { text: want.to_owned(), regex: None };
+    let pat = Pattern { text: want.to_owned(), compiled: None };
     PreparedPattern::new(&pat, exact).matches_str(have)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegexPrefilter {
+    /// Up to 4 required ASCII literal substrings (all must appear in any match).
+    literals: Vec<String>,
+    /// Up to 4 whitespace-free ASCII tokens extracted from `literals`, checked on raw text.
+    raw_tokens: Vec<String>,
+    icase: bool,
+    /// Lower bound on matched string length (sum of literal lengths).
+    min_len: usize,
+}
+
+impl RegexPrefilter {
+    #[inline]
+    fn passes(&self, s: &str) -> bool {
+        if s.len() < self.min_len {
+            return false;
+        }
+        if self.icase {
+            self.literals.iter().all(|lit| contains_ascii_icase(s, lit))
+        } else {
+            self.literals.iter().all(|lit| s.contains(lit.as_str()))
+        }
+    }
+
+    #[inline]
+    fn passes_raw(&self, raw: &str) -> bool {
+        if raw.len() < self.min_len {
+            return false;
+        }
+        if self.icase {
+            self.raw_tokens.iter().all(|tok| contains_ascii_icase(raw, tok))
+        } else {
+            self.raw_tokens.iter().all(|tok| raw.contains(tok.as_str()))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CompiledRegex {
+    regex: regress::Regex,
+    prefilter: Option<RegexPrefilter>,
+}
+
+fn compile_regex_cached(pattern: &str, flags: &str) -> Result<std::sync::Arc<CompiledRegex>, String> {
+    if let Some(f) = flags.chars().find(|f| !matches!(f, 'i' | 'm' | 's')) {
+        return Err(format!("unsupported regex flag {f:?}"));
+    }
+    thread_local! {
+        static REGEX_CACHE: RefCell<Vec<(String, String, std::sync::Arc<CompiledRegex>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    const MAX_CACHED_REGEX: usize = 64;
+    REGEX_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        if let Some(pos) = c.iter().rposition(|(p, f, _)| p == pattern && f == flags) {
+            if pos + 1 < c.len() {
+                let e = c.remove(pos);
+                let arc = std::sync::Arc::clone(&e.2);
+                c.push(e);
+                return Ok(arc);
+            }
+            return Ok(std::sync::Arc::clone(&c[pos].2));
+        }
+        let re = regress::Regex::with_flags(pattern, flags)
+            .map_err(|e| format!("invalid regex {pattern:?}: {e}"))?;
+        let prefilter = extract_regex_literals(pattern, flags);
+        let compiled = std::sync::Arc::new(CompiledRegex { regex: re, prefilter });
+        if c.len() >= MAX_CACHED_REGEX {
+            c.remove(0);
+        }
+        c.push((pattern.to_owned(), flags.to_owned(), std::sync::Arc::clone(&compiled)));
+        Ok(compiled)
+    })
 }
 
 /// A string to match (see `Locator::exact`), or `{"regex": "...", "flags": "i"}`
@@ -2465,8 +2633,192 @@ fn text_matches(have: &str, want: &str, exact: bool) -> bool {
 #[derive(Clone, Debug)]
 pub(super) struct Pattern {
     pub(super) text: String,
-    /// ECMAScript semantics (look-around, backreferences), like a JS `RegExp`.
-    regex: Option<regress::Regex>,
+    /// ECMAScript semantics (look-around, backreferences), like a JS `RegExp`,
+    /// paired with extracted required ASCII literals for O(N) pre-filtering.
+    compiled: Option<std::sync::Arc<CompiledRegex>>,
+}
+
+/// Extracts guaranteed-present ASCII literal substrings of length >= 2 from an
+/// unalternated regex pattern so non-matching strings can be rejected without
+/// running the regex engine. Returns `None` conservatively on top-level `|`,
+/// non-ASCII patterns, or `(?...)` groups.
+fn extract_regex_literals(pattern: &str, flags: &str) -> Option<RegexPrefilter> {
+    if !pattern.is_ascii() {
+        return None;
+    }
+    let b = pattern.as_bytes();
+    let mut runs: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut i = 0usize;
+    let flush = |cur: &mut String, runs: &mut Vec<String>| {
+        if cur.len() >= 2 {
+            runs.push(std::mem::take(cur));
+        } else {
+            cur.clear();
+        }
+    };
+    while i < b.len() {
+        if in_class {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b[i] {
+            b'\\' => {
+                if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() {
+                    let ch = b[i + 1];
+                    let next = b.get(i + 2).copied();
+                    let optional = matches!(next, Some(b'?' | b'*'))
+                        || (next == Some(b'{') && b.get(i + 3).copied() == Some(b'0'));
+                    if optional {
+                        flush(&mut cur, &mut runs);
+                    } else {
+                        cur.push(ch as char);
+                        if matches!(next, Some(b'+' | b'{')) {
+                            flush(&mut cur, &mut runs);
+                        }
+                    }
+                    i += 2;
+                } else {
+                    flush(&mut cur, &mut runs);
+                    i = match b.get(i + 1).copied() {
+                        Some(b'x') => (i + 4).min(b.len()),
+                        Some(b'u') => {
+                            if b.get(i + 2) == Some(&b'{') {
+                                let mut j = i + 3;
+                                while j < b.len() && b[j] != b'}' {
+                                    j += 1;
+                                }
+                                (j + 1).min(b.len())
+                            } else {
+                                (i + 6).min(b.len())
+                            }
+                        }
+                        Some(b'c') => (i + 3).min(b.len()),
+                        Some(b'p' | b'P') => {
+                            if b.get(i + 2) == Some(&b'{') {
+                                let mut j = i + 3;
+                                while j < b.len() && b[j] != b'}' {
+                                    j += 1;
+                                }
+                                (j + 1).min(b.len())
+                            } else {
+                                (i + 2).min(b.len())
+                            }
+                        }
+                        Some(b'k') => {
+                            if b.get(i + 2) == Some(&b'<') {
+                                let mut j = i + 3;
+                                while j < b.len() && b[j] != b'>' {
+                                    j += 1;
+                                }
+                                (j + 1).min(b.len())
+                            } else {
+                                (i + 2).min(b.len())
+                            }
+                        }
+                        Some(b'0'..=b'9') => {
+                            let mut j = i + 2;
+                            while j < b.len() && b[j].is_ascii_digit() {
+                                j += 1;
+                            }
+                            j
+                        }
+                        Some(_) => i + 2,
+                        None => i + 1,
+                    };
+                }
+            }
+            b'[' => {
+                flush(&mut cur, &mut runs);
+                in_class = true;
+                i += 1;
+            }
+            b'(' => {
+                flush(&mut cur, &mut runs);
+                if i + 1 < b.len() && b[i + 1] == b'?' {
+                    return None;
+                }
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                flush(&mut cur, &mut runs);
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth > 0 => {
+                i += 1;
+            }
+            b'|' => return None,
+            b'^' | b'$' | b'.' | b'*' | b'+' | b'?' | b'}' => {
+                flush(&mut cur, &mut runs);
+                i += 1;
+            }
+            b'{' => {
+                flush(&mut cur, &mut runs);
+                i += 1;
+                while i < b.len() && b[i] != b'}' {
+                    i += 1;
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+            }
+            ch => {
+                let next = b.get(i + 1).copied();
+                let optional = matches!(next, Some(b'?' | b'*'))
+                    || (next == Some(b'{') && b.get(i + 2).copied() == Some(b'0'));
+                if optional {
+                    flush(&mut cur, &mut runs);
+                } else {
+                    cur.push(ch as char);
+                    if matches!(next, Some(b'+' | b'{')) {
+                        flush(&mut cur, &mut runs);
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    flush(&mut cur, &mut runs);
+    if runs.is_empty() {
+        return None;
+    }
+    let min_len = runs.iter().map(String::len).sum();
+    if runs.len() > 4 {
+        runs.sort_by(|a, b| b.len().cmp(&a.len()));
+        runs.truncate(4);
+    }
+    let icase = flags.contains('i');
+    if icase {
+        for r in &mut runs {
+            *r = r.to_ascii_lowercase();
+        }
+    }
+    let mut raw_tokens: Vec<String> = Vec::new();
+    for r in &runs {
+        for tok in r.split_ascii_whitespace() {
+            if tok.len() >= 2 && !raw_tokens.iter().any(|t| t == tok) {
+                raw_tokens.push(tok.to_owned());
+            }
+        }
+    }
+    raw_tokens.sort_by(|a, b| {
+        let ad = a.bytes().any(|c| c.is_ascii_digit());
+        let bd = b.bytes().any(|c| c.is_ascii_digit());
+        bd.cmp(&ad).then_with(|| b.len().cmp(&a.len()))
+    });
+    raw_tokens.truncate(4);
+    Some(RegexPrefilter { literals: runs, raw_tokens, icase, min_len })
 }
 
 impl<'de> Deserialize<'de> for Pattern {
@@ -2482,14 +2834,10 @@ impl<'de> Deserialize<'de> for Pattern {
             },
         }
         Ok(match Raw::deserialize(d)? {
-            Raw::Text(text) => Pattern { text, regex: None },
+            Raw::Text(text) => Pattern { text, compiled: None },
             Raw::Regex { regex, flags } => {
-                if let Some(f) = flags.chars().find(|f| !matches!(f, 'i' | 'm' | 's')) {
-                    return Err(serde::de::Error::custom(format!("unsupported regex flag {f:?}")));
-                }
-                let re = regress::Regex::with_flags(&regex, flags.as_str())
-                    .map_err(|e| serde::de::Error::custom(format!("invalid regex {regex:?}: {e}")))?;
-                Pattern { text: regex, regex: Some(re) }
+                let compiled = compile_regex_cached(&regex, &flags).map_err(serde::de::Error::custom)?;
+                Pattern { text: regex, compiled: Some(compiled) }
             }
         })
     }
@@ -2497,7 +2845,7 @@ impl<'de> Deserialize<'de> for Pattern {
 
 impl Serialize for Pattern {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match &self.regex {
+        match &self.compiled {
             Some(_) => json!({ "regex": self.text }).serialize(s),
             None => self.text.serialize(s),
         }
@@ -2505,9 +2853,38 @@ impl Serialize for Pattern {
 }
 
 impl Pattern {
+    #[inline]
+    fn regex(&self) -> Option<&regress::Regex> {
+        self.compiled.as_ref().map(|c| &c.regex)
+    }
+
+    #[inline]
+    fn is_regex(&self) -> bool {
+        self.compiled.is_some()
+    }
+
+    #[inline]
+    fn regex_prefilter_pass(&self, s: &str) -> bool {
+        self.compiled.as_ref().and_then(|c| c.prefilter.as_ref()).is_none_or(|pf| pf.passes(s))
+    }
+
+    #[inline]
+    fn regex_prefilter_raw_pass(&self, raw: &str) -> bool {
+        self.compiled.as_ref().and_then(|c| c.prefilter.as_ref()).is_none_or(|pf| pf.passes_raw(raw))
+    }
+
     pub(super) fn matches(&self, have: &str, exact: bool) -> bool {
-        match &self.regex {
-            Some(re) => re.find(&normalize(have)).is_some(),
+        match &self.compiled {
+            Some(c) => {
+                if c.prefilter.as_ref().is_some_and(|pf| !pf.passes_raw(have)) {
+                    return false;
+                }
+                if is_normalized_ascii(have) {
+                    return c.prefilter.as_ref().is_none_or(|pf| pf.passes(have)) && c.regex.find(have).is_some();
+                }
+                let norm = normalize(have);
+                c.prefilter.as_ref().is_none_or(|pf| pf.passes(&norm)) && c.regex.find(&norm).is_some()
+            }
             None => text_matches(have, &self.text, exact),
         }
     }
@@ -2515,8 +2892,8 @@ impl Pattern {
     /// Against `have` as is: a case-sensitive substring, or the regex on the
     /// raw text (request bodies and header values).
     pub(super) fn matches_raw(&self, have: &str) -> bool {
-        match &self.regex {
-            Some(re) => re.find(have).is_some(),
+        match &self.compiled {
+            Some(c) => c.prefilter.as_ref().is_none_or(|pf| pf.passes(have)) && c.regex.find(have).is_some(),
             None => have.contains(&self.text),
         }
     }
@@ -2524,8 +2901,8 @@ impl Pattern {
     /// Against `have` as is: exact equality for a string, or the regex on the
     /// raw text (e.g. `data-testid` attribute matching).
     pub(super) fn matches_exact_raw(&self, have: &str) -> bool {
-        match &self.regex {
-            Some(re) => re.find(have).is_some(),
+        match &self.compiled {
+            Some(c) => c.prefilter.as_ref().is_none_or(|pf| pf.passes(have)) && c.regex.find(have).is_some(),
             None => have == self.text,
         }
     }
@@ -3207,13 +3584,6 @@ pub(super) fn labels(dom: &Dom, _doc: NodeId, id: NodeId) -> Vec<NodeId> {
     dom.labels(id).unwrap_or_default()
 }
 
-/// Text of the `<label>`s of a form control, for the `label` locator.
-fn label_text(dom: &Dom, doc: NodeId, id: NodeId) -> Option<String> {
-    let parts: Vec<String> = labels(dom, doc, id).into_iter().map(|l| text_of(dom, l)).collect();
-    let joined = normalize(&parts.join(" "));
-    (!joined.is_empty()).then_some(joined)
-}
-
 /// Playwright's `isElementHiddenForAria`: scripts and templates, elements
 /// not rendered (`display:none`, `visibility:hidden`), light-DOM children of
 /// a shadow host assigned to no slot, and anything inside an
@@ -3344,7 +3714,7 @@ impl NameOpts {
 
 /// Fast non-cryptographic hasher for NodeId sets during locator queries.
 #[derive(Default)]
-struct FxHasher(u64);
+pub(super) struct FxHasher(u64);
 
 impl std::hash::Hasher for FxHasher {
     #[inline]
@@ -3371,7 +3741,7 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 
-type FxHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Accessible name computation (accname 1.2 as Playwright's
 /// `getTextAlternativeInternal` implements it).
@@ -3990,7 +4360,7 @@ struct ElementText {
     immediate: Vec<String>,
 }
 
-type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
 
 #[derive(Default)]
 struct TextCache {
@@ -4057,7 +4427,7 @@ impl TextCache {
                     }
                 }
             }
-            value.normalized = normalize(&value.full);
+            normalize_into(&value.full, &mut value.normalized);
         }
         let value = Rc::new(value);
         self.entries.insert(id, value.clone());
@@ -4108,22 +4478,22 @@ struct TextMatcher<'a> {
 
 impl<'a> TextMatcher<'a> {
     fn new(want: &'a Pattern, exact: bool, legacy: bool) -> Self {
-        let strict = exact && want.regex.is_none();
+        let strict = exact && !want.is_regex();
         let n = normalize(&want.text);
         TextMatcher {
             want,
             strict,
             legacy,
-            normalized_want: if strict || want.regex.is_some() { n } else { n.to_lowercase() },
+            normalized_want: if strict || want.is_regex() { n } else { n.to_lowercase() },
         }
     }
 
     fn lax(&self) -> bool {
-        !self.strict && self.want.regex.is_none()
+        !self.strict && !self.want.is_regex()
     }
 
     fn matches(&self, t: &ElementText) -> bool {
-        if let Some(re) = &self.want.regex {
+        if let Some(re) = self.want.regex() {
             return re.find(&t.normalized).is_some();
         }
         if !self.strict {
@@ -4242,12 +4612,13 @@ fn has_element_child_or_shadow(dom: &Dom, el: NodeId) -> bool {
     false
 }
 
-/// Exact top-down descent for non-legacy `lax` ASCII substring search on a
-/// single element `subroot` already known to match `prepared`.
+/// Exact top-down descent for non-legacy ASCII search on a single element `subroot`
+/// already known to contain `prepared` (`exact_check` is `Some` when `exact: true`).
 fn by_text_topdown_exact(
     dom: &Dom,
     subroot: NodeId,
     prepared: &PreparedPattern<'_>,
+    exact_check: Option<&PreparedPattern<'_>>,
     limit: Option<usize>,
     out: &mut Vec<NodeId>,
 ) {
@@ -4276,9 +4647,11 @@ fn by_text_topdown_exact(
             }
         }
         if !any_child {
-            out.push(el);
-            if limit.is_some_and(|lim| out.len() >= lim) {
-                return;
+            if exact_check.is_none_or(|ex| ex.matches_element_text(dom, el)) {
+                out.push(el);
+                if limit.is_some_and(|lim| out.len() >= lim) {
+                    return;
+                }
             }
         } else {
             for &c in matched_children.iter().rev() {
@@ -4292,7 +4665,7 @@ fn by_text_topdown_exact(
 /// elements inside it: an element matches when its text does and no child
 /// element's text does (the legacy `text="…"` engine also keeps strict
 /// matches whose children match too). Uses single-pass streaming DFS for ASCII
-/// substring search to avoid O(depth * N) repeated subtree scans.
+/// substring and exact search to avoid O(depth * N) repeated subtree scans.
 fn by_text_limited(
     dom: &Dom,
     root: NodeId,
@@ -4302,11 +4675,16 @@ fn by_text_limited(
     limit: Option<usize>,
     out: &mut Vec<NodeId>,
 ) {
-    let prepared = PreparedPattern::new(want, exact);
-    // Single-pass zero-allocation streaming fast path for non-legacy `lax` (ASCII substring)
-    // text search: scans the DOM tree ONCE in document order instead of calling
-    // `matches_element_text` on `<main>` and then again on every child subtree.
-    if !exact && !legacy && prepared.can_stream_ascii() && !prepared.normalized.is_empty() {
+    let prepared_exact = exact.then(|| PreparedPattern::new(want, true));
+    let prepared = if exact && !legacy && !want.is_regex() {
+        PreparedPattern::new_substring_case_sensitive(want)
+    } else {
+        PreparedPattern::new(want, false)
+    };
+    // Single-pass zero-allocation streaming fast path for non-legacy ASCII
+    // substring & exact text search: scans the DOM tree ONCE in document order.
+    if !legacy && prepared.can_stream_ascii() && !prepared.normalized.is_empty() {
+        let exact_ref = prepared_exact.as_ref();
         let mut start = root;
         while let Some(only) = transparent_single_child(dom, start) {
             start = only;
@@ -4330,7 +4708,7 @@ fn by_text_limited(
             )
         {
             let v = dom.value(start).unwrap_or_default();
-            if prepared.matches_str(&v) {
+            if exact_ref.unwrap_or(&prepared).matches_str(&v) {
                 out.push(start);
             }
             return;
@@ -4338,7 +4716,7 @@ fn by_text_limited(
         let has_shadows = dom.shadow_root_count() != 0;
         if has_shadows && open_shadow_root(dom, start).is_some() {
             if prepared.matches_element_text(dom, start) {
-                by_text_topdown_exact(dom, start, &prepared, limit, out);
+                by_text_topdown_exact(dom, start, &prepared, exact_ref, limit, out);
             }
             return;
         }
@@ -4374,7 +4752,7 @@ fn by_text_limited(
                     if has_shadows && open_shadow_root(dom, child).is_some() {
                         // Fall back to exact top-down on shadow hosts.
                         if prepared.matches_element_text(dom, child) {
-                            by_text_topdown_exact(dom, child, &prepared, limit, out);
+                            by_text_topdown_exact(dom, child, &prepared, exact_ref, limit, out);
                             for frame in anc.iter_mut() {
                                 frame.2 = true;
                             }
@@ -4399,12 +4777,14 @@ fn by_text_limited(
                         let hit = st.feed(&v);
                         if hit {
                             if was_zero {
-                                out.push(child);
-                                for frame in anc.iter_mut() {
-                                    frame.2 = true;
-                                }
-                                if limit.is_some_and(|lim| out.len() >= lim) {
-                                    return;
+                                if exact_ref.is_none_or(|ex| ex.matches_str(&v)) {
+                                    out.push(child);
+                                    for frame in anc.iter_mut() {
+                                        frame.2 = true;
+                                    }
+                                    if limit.is_some_and(|lim| out.len() >= lim) {
+                                        return;
+                                    }
                                 }
                                 st.reset();
                                 match_start_depth = 0;
@@ -4437,9 +4817,11 @@ fn by_text_limited(
                 if target_depth == depth {
                     // Match started and ended inside `cur_el`.
                     if !has_element_child_or_shadow(dom, cur_el) {
-                        out.push(cur_el);
+                        if exact_ref.is_none_or(|ex| ex.matches_element_text(dom, cur_el)) {
+                            out.push(cur_el);
+                        }
                     } else {
-                        by_text_topdown_exact(dom, cur_el, &prepared, limit, out);
+                        by_text_topdown_exact(dom, cur_el, &prepared, exact_ref, limit, out);
                     }
                     for frame in anc.iter_mut() {
                         frame.2 = true;
@@ -4455,7 +4837,7 @@ fn by_text_limited(
                     // Cross-element match spanning up to `anc[target_depth - 1]`.
                     let (lca, _, already_emitted) = anc[target_depth - 1];
                     if !already_emitted {
-                        by_text_topdown_exact(dom, lca, &prepared, limit, out);
+                        by_text_topdown_exact(dom, lca, &prepared, exact_ref, limit, out);
                         for frame in anc[..target_depth].iter_mut() {
                             frame.2 = true;
                         }
@@ -4465,7 +4847,7 @@ fn by_text_limited(
                         // Unwind out of `lca` so we don't revisit its subtree.
                         anc.truncate(target_depth - 1);
                     } else if prepared.matches_element_text(dom, cur_el) {
-                        by_text_topdown_exact(dom, cur_el, &prepared, limit, out);
+                        by_text_topdown_exact(dom, cur_el, &prepared, exact_ref, limit, out);
                         for frame in anc.iter_mut() {
                             frame.2 = true;
                         }
@@ -4482,6 +4864,223 @@ fn by_text_limited(
         return;
     }
 
+    if exact && legacy && !want.is_regex() {
+        let ex = prepared_exact.as_ref().expect("exact");
+        let want_empty = ex.normalized.is_empty();
+        let mut run = String::new();
+        let mut stack = Vec::with_capacity(64);
+        stack.push(root);
+        while let Some(el) = stack.pop() {
+            let tag = local(dom, el);
+            if matches!(tag, Some("script" | "noscript" | "style" | "head")) {
+                continue;
+            }
+            let input_button = tag == Some("input")
+                && matches!(
+                    dom.input_type(el),
+                    Ok(pyro_dom::forms::InputType::Submit
+                        | pyro_dom::forms::InputType::Button
+                        | pyro_dom::forms::InputType::Reset)
+                );
+            if input_button {
+                if !skipped_for_text(dom, el) {
+                    let v = dom.value(el).unwrap_or_default();
+                    if ex.matches_str(&v) {
+                        out.push(el);
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            let check_self = !skipped_for_text(dom, el);
+            let mut matched = false;
+            let mut had_run = false;
+            let mut single_text: Option<&str> = None;
+            run.clear();
+            let mark = stack.len();
+            for c in dom.children(el).into_iter().flatten() {
+                match dom.node(c).map(|n| &n.kind) {
+                    Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
+                        if check_self && !matched {
+                            if !run.is_empty() {
+                                run.push_str(t);
+                            } else if let Some(prev) = single_text {
+                                run.push_str(prev);
+                                run.push_str(t);
+                                single_text = None;
+                            } else if !t.is_empty() {
+                                single_text = Some(t);
+                            }
+                        }
+                    }
+                    Ok(NodeKind::Comment(_)) => {}
+                    Ok(NodeKind::Element(_)) => {
+                        stack.push(c);
+                        if check_self && !matched {
+                            if let Some(prev) = single_text.take() {
+                                had_run = true;
+                                if ex.matches_str(prev) {
+                                    matched = true;
+                                }
+                            } else if !run.is_empty() {
+                                had_run = true;
+                                if ex.matches_str(&run) {
+                                    matched = true;
+                                }
+                                run.clear();
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        if check_self && !matched {
+                            if let Some(prev) = single_text.take() {
+                                had_run = true;
+                                if ex.matches_str(prev) {
+                                    matched = true;
+                                }
+                            } else if !run.is_empty() {
+                                had_run = true;
+                                if ex.matches_str(&run) {
+                                    matched = true;
+                                }
+                                run.clear();
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            stack[mark..].reverse();
+            if check_self {
+                if !matched {
+                    if let Some(prev) = single_text.take() {
+                        had_run = true;
+                        matched = ex.matches_str(prev);
+                    } else if !run.is_empty() {
+                        had_run = true;
+                        matched = ex.matches_str(&run);
+                    }
+                }
+                if !matched && want_empty && !had_run {
+                    matched = true;
+                }
+                if matched {
+                    out.push(el);
+                    if limit.is_some_and(|lim| out.len() >= lim) {
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(re) = want.regex() {
+        if !legacy && dom.shadow_root_count() == 0 {
+            if skipped_for_text(dom, root) {
+                return;
+            }
+            struct Frame {
+                el: NodeId,
+                next_child: Option<NodeId>,
+                start_len: usize,
+                child_matched: bool,
+                last_failed_slice: Option<(usize, usize)>,
+            }
+            let mut raw_buf = String::with_capacity(1024);
+            let mut norm_buf = String::with_capacity(256);
+            let mut stack: Vec<Frame> = Vec::with_capacity(32);
+            let test_slice = |raw: &str, norm_buf: &mut String| -> bool {
+                if !want.regex_prefilter_raw_pass(raw) {
+                    return false;
+                }
+                if is_normalized_ascii(raw) {
+                    want.regex_prefilter_pass(raw) && re.find(raw).is_some()
+                } else {
+                    norm_buf.clear();
+                    normalize_into(raw, norm_buf);
+                    want.regex_prefilter_pass(norm_buf) && re.find(norm_buf).is_some()
+                }
+            };
+            stack.push(Frame {
+                el: root,
+                next_child: dom.first_child(root).ok().flatten(),
+                start_len: 0,
+                child_matched: false,
+                last_failed_slice: None,
+            });
+            while let Some(top) = stack.last_mut() {
+                if let Some(child) = top.next_child {
+                    top.next_child = dom.next_sibling(child).ok().flatten();
+                    match dom.node(child).map(|n| &n.kind) {
+                        Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
+                            raw_buf.push_str(t);
+                        }
+                        Ok(NodeKind::Element(e)) => {
+                            let tag = &*e.name.local;
+                            if matches!(tag, "script" | "noscript" | "style" | "head") {
+                                continue;
+                            }
+                            if tag == "input"
+                                && matches!(
+                                    dom.input_type(child),
+                                    Ok(pyro_dom::forms::InputType::Submit
+                                        | pyro_dom::forms::InputType::Button
+                                        | pyro_dom::forms::InputType::Reset)
+                                )
+                            {
+                                let v = dom.value(child).unwrap_or_default();
+                                if test_slice(&v, &mut norm_buf) {
+                                    out.push(child);
+                                    top.child_matched = true;
+                                    if limit.is_some_and(|lim| out.len() >= lim) {
+                                        return;
+                                    }
+                                }
+                                raw_buf.push_str(&v);
+                            } else {
+                                let start_len = raw_buf.len();
+                                stack.push(Frame {
+                                    el: child,
+                                    next_child: dom.first_child(child).ok().flatten(),
+                                    start_len,
+                                    child_matched: false,
+                                    last_failed_slice: None,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let frame = stack.pop().unwrap();
+                    let end_len = raw_buf.len();
+                    let cur_range = (frame.start_len, end_len);
+                    let matched = !frame.child_matched
+                        && frame.last_failed_slice != Some(cur_range)
+                        && test_slice(&raw_buf[frame.start_len..end_len], &mut norm_buf);
+                    if matched {
+                        out.push(frame.el);
+                        if let Some(parent) = stack.last_mut() {
+                            parent.child_matched = true;
+                        }
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            return;
+                        }
+                    } else if frame.child_matched {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.child_matched = true;
+                        }
+                    } else if let Some(parent) = stack.last_mut() {
+                        parent.last_failed_slice = Some(cur_range);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     let m = TextMatcher::new(want, exact, legacy);
     let mut cache = TextCache::new(m.strict && legacy);
     let lax = m.lax();
@@ -4495,6 +5094,9 @@ fn by_text_limited(
         match hit {
             TextHit::None => {
                 if lax {
+                    continue;
+                }
+                if m.strict && !m.normalized_want.is_empty() && !cache.get(dom, el).normalized.contains(&m.normalized_want) {
                     continue;
                 }
             }
@@ -4520,6 +5122,36 @@ fn by_text_limited(
     }
 }
 
+/// Memoized check for whether `el` or any DOM element ancestor has
+/// `aria-disabled="true"` (used by `getByRole(..., { disabled })`).
+fn aria_disabled_true_memo(
+    dom: &Dom,
+    el: NodeId,
+    cache: &mut FxHashMap<NodeId, bool>,
+    chain: &mut Vec<NodeId>,
+) -> bool {
+    if let Some(&v) = cache.get(&el) {
+        return v;
+    }
+    chain.clear();
+    let mut is_disabled = false;
+    for a in self_and_ancestors(dom, el) {
+        if let Some(&cached) = cache.get(&a) {
+            is_disabled = cached;
+            break;
+        }
+        chain.push(a);
+        if attr(dom, a, "aria-disabled") == Some("true") {
+            is_disabled = true;
+            break;
+        }
+    }
+    for &a in chain.iter() {
+        cache.insert(a, is_disabled);
+    }
+    is_disabled
+}
+
 /// Memoized check for whether `el` or any ARIA ancestor is hidden from the
 /// accessibility tree (`style`/`script`/`noscript`/`template`, `display:none`,
 /// `aria-hidden="true"`, or non-slotted light DOM).
@@ -4527,12 +5159,14 @@ fn aria_tree_hidden_memo(
     dom: &Dom,
     style: &pyro_dom::style::StyleEngine,
     el: NodeId,
+    has_shadows: bool,
     cache: &mut FxHashMap<NodeId, bool>,
+    chain: &mut Vec<NodeId>,
 ) -> bool {
     if let Some(&h) = cache.get(&el) {
         return h;
     }
-    let mut chain = Vec::with_capacity(8);
+    chain.clear();
     let mut hidden = false;
     for a in aria_ancestors(dom, el) {
         if let Some(&cached) = cache.get(&a) {
@@ -4542,14 +5176,14 @@ fn aria_tree_hidden_memo(
         let self_hidden = matches!(local(dom, a), Some("style" | "script" | "noscript" | "template"))
             || style.has_display_none(dom, a)
             || aria_true(dom, a, "aria-hidden")
-            || non_slotted(dom, a);
+            || (has_shadows && non_slotted(dom, a));
         chain.push(a);
         if self_hidden {
             hidden = true;
             break;
         }
     }
-    for a in chain {
+    for &a in chain.iter() {
         cache.insert(a, hidden);
     }
     hidden
@@ -4562,8 +5196,11 @@ fn aria_tree_hidden_memo(
 #[inline]
 fn try_match_leaf_accessible_name(
     dom: &Dom,
+    doc: NodeId,
     style: &pyro_dom::style::StyleEngine,
     pseudo_content: &PseudoContent,
+    has_shadows: bool,
+    has_labels: &std::cell::OnceCell<bool>,
     el: NodeId,
     role_s: &str,
     want: &PreparedPattern<'_>,
@@ -4571,19 +5208,36 @@ fn try_match_leaf_accessible_name(
     if !allows_name_from_content(role_s, false) {
         return None;
     }
-    let tag = local(dom, el)?;
+    let e = dom.element(el).ok()?;
+    if !e.is_html() {
+        return None;
+    }
+    let tag = &*e.name.local;
     if matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg") {
         return None;
     }
-    if tag == "button"
-        && (attr(dom, el, "id").is_some()
-            || self_and_ancestors(dom, el).skip(1).any(|a| local(dom, a) == Some("label")))
-    {
-        return None;
+    if tag == "button" {
+        let any_label = *has_labels.get_or_init(|| {
+            let mut found = false;
+            let _ = dom.walk_filtered(doc, pyro_dom::select_query::subtree_bits::HAS_LABEL, |n, _| {
+                if local(dom, n) == Some("label") {
+                    found = true;
+                    return pyro_dom::select_query::WalkControl::Stop;
+                }
+                pyro_dom::select_query::WalkControl::Continue
+            });
+            found
+        });
+        if any_label
+            && (e.attr("id").is_some()
+                || self_and_ancestors(dom, el).skip(1).any(|a| local(dom, a) == Some("label")))
+        {
+            return None;
+        }
     }
-    if aria_attr(dom, el, "aria-labelledby").is_some()
-        || aria_attr(dom, el, "aria-label").is_some()
-        || dom.shadow_root(el).ok().flatten().is_some()
+    if e.attr("aria-labelledby").is_some()
+        || e.attr("aria-label").is_some()
+        || (has_shadows && dom.shadow_root(el).ok().flatten().is_some())
         || *pseudo_content.get_or_init(|| style.may_have_generated_before_after(dom))
     {
         return None;
@@ -4597,6 +5251,15 @@ fn try_match_leaf_accessible_name(
         }
     }
     None
+}
+
+#[inline]
+fn ascii_lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 /// Sorts `nodes` into DFS document order using `EulerWalk` in O(k log k) when
@@ -4705,11 +5368,19 @@ impl Locator {
         if self.of.is_some() {
             return false;
         }
-        if self.test_id.as_ref().is_some_and(|p| p.regex.is_none()) {
+        if self.test_id.as_ref().is_some_and(|p| !p.is_regex()) {
+            return true;
+        }
+        if self
+            .css
+            .as_deref()
+            .is_some_and(|c| c.starts_with('#') && !c.contains([' ', '>', '+', '~', ',']))
+        {
             return true;
         }
         if let Some(role) = &self.role {
-            if let Some(role_id) = RoleId::parse(&role.to_ascii_lowercase()) {
+            let role = ascii_lower_cow(role);
+            if let Some(role_id) = RoleId::parse(&role) {
                 if self.name.is_some() {
                     return true;
                 }
@@ -4839,6 +5510,28 @@ impl Locator {
                 }
             } else if let [root] = roots[..] {
                 found = self.matches_in_limited(page, selectors, root, inner_limit)?;
+            } else if let Some(css) = &self.css {
+                let sel =
+                    selectors.borrow_mut().get(css).map_err(|_| CdpError::invalid_params("invalid css selector"))?;
+                let dom = page.dom.borrow();
+                let mut seen = FxHashSet::default();
+                for root in roots {
+                    let rem = inner_limit.map(|lim| lim.saturating_sub(found.len()));
+                    if rem == Some(0) {
+                        break;
+                    }
+                    let batch = match rem {
+                        Some(lim) => {
+                            dom.query_limited(root, &sel, lim).map_err(|e| CdpError::server(format!("{e:?}")))?
+                        }
+                        None => dom.query_all(root, &sel).map_err(|e| CdpError::server(format!("{e:?}")))?,
+                    };
+                    found.extend(batch.into_iter().filter(|n| seen.insert(*n)));
+                    if inner_limit.is_some_and(|lim| found.len() >= lim) {
+                        found.truncate(inner_limit.unwrap());
+                        break;
+                    }
+                }
             } else {
                 let mut seen = FxHashSet::default();
                 for root in roots {
@@ -4859,31 +5552,59 @@ impl Locator {
             }
         }
         if !self.or.is_empty() {
-            let mut all: FxHashSet<NodeId> = found.iter().copied().collect();
-            for other in &self.or {
-                all.extend(other.resolve_at_limited(page, selectors, base, None)?);
+            if self.or.len() == 1 {
+                let other_found = self.or[0].resolve_at_limited(page, selectors, base, None)?;
+                if found.is_empty() {
+                    found = other_found;
+                } else if !other_found.is_empty() {
+                    let mut all: FxHashSet<NodeId> = found.into_iter().collect();
+                    all.extend(other_found);
+                    let dom = page.dom.borrow();
+                    found = all.into_iter().collect();
+                    sort_nodes_document_order(&dom, page.document(), base, &mut found);
+                }
+            } else {
+                let mut all: FxHashSet<NodeId> = found.iter().copied().collect();
+                for other in &self.or {
+                    all.extend(other.resolve_at_limited(page, selectors, base, None)?);
+                }
+                let dom = page.dom.borrow();
+                found = all.into_iter().collect();
+                sort_nodes_document_order(&dom, page.document(), base, &mut found);
             }
-            let dom = page.dom.borrow();
-            found = all.into_iter().collect();
-            sort_nodes_document_order(&dom, page.document(), base, &mut found);
         }
         for other in &self.and {
-            let keep: FxHashSet<NodeId> = other.resolve_at_limited(page, selectors, base, None)?.into_iter().collect();
-            found.retain(|n| keep.contains(n));
+            if found.is_empty() {
+                break;
+            }
+            if let Some(css) = other.plain_css() {
+                let sel = selectors
+                    .borrow_mut()
+                    .get(css)
+                    .map_err(|_| CdpError::invalid_params("invalid css selector"))?;
+                let dom = page.dom.borrow();
+                found.retain(|&n| dom.element_matches(n, &sel).unwrap_or(false));
+            } else {
+                let keep: FxHashSet<NodeId> =
+                    other.resolve_at_limited(page, selectors, base, None)?.into_iter().collect();
+                found.retain(|n| keep.contains(n));
+            }
         }
         if let Some(f) = &self.filter {
-            // Invert `filter({ has })` when `has` has a selective semantic anchor
-            // (`test_id` or `role`) and no `has_text` pre-filter will already prune
-            // `found`: resolve `has` once at `base` via `SemanticIndex`, then test
-            // ancestry in O(log k) using `EulerWalk` intervals.
+            let can_invert_desc = |h: &Locator| {
+                h.within.is_none()
+                    && h.or.is_empty()
+                    && h.and.is_empty()
+                    && h.nth.is_none()
+                    && (h.test_id.is_some()
+                        || h.role.is_some()
+                        || h.plain_css().is_some_and(|c| !c.contains(":scope")))
+            };
+            // Invert `filter({ has })` when `has` has a selective semantic or plain-CSS
+            // anchor and no `has_text` pre-filter will already prune `found`: resolve
+            // `has` once at `base`, then test ancestry in O(log k) via `EulerWalk`.
             let inverted_has = if f.has_text.is_none() && f.has_not_text.is_none() && found.len() >= 16 {
-                f.has.as_deref().filter(|h| {
-                    h.within.is_none()
-                        && h.or.is_empty()
-                        && h.and.is_empty()
-                        && h.nth.is_none()
-                        && (h.test_id.is_some() || h.role.is_some())
-                })
+                f.has.as_deref().filter(|h| can_invert_desc(h))
             } else {
                 None
             };
@@ -4892,41 +5613,38 @@ impl Locator {
                 if has_matches.is_empty() {
                     found.clear();
                 } else {
-                    let desc_enters: Option<Vec<(u32, u32)>> = {
+                    let has_euler = {
                         let dom = page.dom.borrow();
-                        let res = dom.euler_walk(base).ok().map(|euler| {
-                            let mut v: Vec<(u32, u32)> = has_matches
+                        let ok = if let Ok(euler) = dom.euler_walk(base) {
+                            let mut desc_enters: Vec<(u32, u32)> = has_matches
                                 .iter()
                                 .filter_map(|&m| euler.entry(m).map(|e| (e.enter, e.exit)))
                                 .collect();
-                            v.sort_unstable_by_key(|&(enter, _)| enter);
-                            v
-                        });
-                        res
-                    };
-                    if let Some(desc_enters) = desc_enters {
-                        let prepared = PreparedFilter::new(f);
-                        let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
-                        for n in found {
-                            let has_desc = {
-                                let dom = page.dom.borrow();
-                                let ok = dom.euler_walk(base).ok().and_then(|eu| eu.entry(n)).is_some_and(|e| {
+                            desc_enters.sort_unstable_by_key(|&(enter, _)| enter);
+                            found.retain(|&n| {
+                                euler.entry(n).is_some_and(|e| {
                                     let idx = desc_enters.partition_point(|&(enter, _)| enter <= e.enter);
                                     desc_enters.get(idx).is_some_and(|&(_, exit)| exit <= e.exit)
-                                });
-                                ok
-                            };
-                            if has_desc && prepared.keeps_without_has(page, selectors, n)? {
+                                })
+                            });
+                            true
+                        } else {
+                            false
+                        };
+                        ok
+                    };
+                    let prepared = PreparedFilter::new(f);
+                    let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                    if has_euler {
+                        for n in found {
+                            if prepared.keeps_without_has(page, selectors, n)? {
                                 kept.push(n);
                                 if effective_limit.is_some_and(|lim| kept.len() >= lim) {
                                     break;
                                 }
                             }
                         }
-                        found = kept;
                     } else {
-                        let prepared = PreparedFilter::new(f);
-                        let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
                         for n in found {
                             if prepared.keeps(page, selectors, n)? {
                                 kept.push(n);
@@ -4935,21 +5653,96 @@ impl Locator {
                                 }
                             }
                         }
-                        found = kept;
                     }
+                    found = kept;
                 }
             } else {
                 let prepared = PreparedFilter::new(f);
-                let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
-                for n in found {
-                    if prepared.keeps(page, selectors, n)? {
-                        kept.push(n);
-                        if effective_limit.is_some_and(|lim| kept.len() >= lim) {
-                            break;
+                if f.visible.is_none() && (prepared.has_text.is_some() || prepared.has_not_text.is_some()) {
+                    let dom = page.dom.borrow();
+                    if f.has.is_none() && f.has_not.is_none() {
+                        let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                        for n in found {
+                            if prepared.has_text.as_ref().is_none_or(|p| p.matches_text_content(&dom, n))
+                                && prepared.has_not_text.as_ref().is_none_or(|p| !p.matches_text_content(&dom, n))
+                            {
+                                kept.push(n);
+                                if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                                    break;
+                                }
+                            }
+                        }
+                        found = kept;
+                    } else {
+                        found.retain(|&n| {
+                            prepared.has_text.as_ref().is_none_or(|p| p.matches_text_content(&dom, n))
+                                && prepared.has_not_text.as_ref().is_none_or(|p| !p.matches_text_content(&dom, n))
+                        });
+                        drop(dom);
+                        let mut has_not_done = false;
+                        if found.len() >= 16 {
+                            if let Some(hn) = f.has_not.as_deref().filter(|h| can_invert_desc(h)) {
+                                let hn_matches = hn.resolve_at_limited(page, selectors, base, None)?;
+                                if hn_matches.is_empty() {
+                                    has_not_done = true;
+                                } else {
+                                    let dom = page.dom.borrow();
+                                    if let Ok(euler) = dom.euler_walk(base) {
+                                        let mut desc_enters: Vec<(u32, u32)> = hn_matches
+                                            .iter()
+                                            .filter_map(|&m| euler.entry(m).map(|e| (e.enter, e.exit)))
+                                            .collect();
+                                        desc_enters.sort_unstable_by_key(|&(enter, _)| enter);
+                                        found.retain(|&n| {
+                                            euler.entry(n).is_none_or(|e| {
+                                                let idx = desc_enters.partition_point(|&(enter, _)| enter <= e.enter);
+                                                !desc_enters.get(idx).is_some_and(|&(_, exit)| exit <= e.exit)
+                                            })
+                                        });
+                                        has_not_done = true;
+                                    };
+                                }
+                            }
+                        }
+                        if has_not_done && f.has.is_none() {
+                            if let Some(lim) = effective_limit {
+                                found.truncate(lim);
+                            }
+                        } else {
+                            let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                            for n in found {
+                                let ok_not = has_not_done
+                                    || match &f.has_not {
+                                        Some(hn) => !hn.exists_at(page, selectors, n)?,
+                                        None => true,
+                                    };
+                                if ok_not
+                                    && match &f.has {
+                                        Some(h) => h.exists_at(page, selectors, n)?,
+                                        None => true,
+                                    }
+                                {
+                                    kept.push(n);
+                                    if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                                        break;
+                                    }
+                                }
+                            }
+                            found = kept;
                         }
                     }
+                } else {
+                    let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                    for n in found {
+                        if prepared.keeps(page, selectors, n)? {
+                            kept.push(n);
+                            if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                                break;
+                            }
+                        }
+                    }
+                    found = kept;
                 }
-                found = kept;
             }
         }
         if let Some(nth) = self.nth {
@@ -4979,24 +5772,23 @@ impl Locator {
         }
         let dom = page.dom.borrow();
         let doc = page.document();
-        let inside = |n: &NodeId| *n != root;
         let mut found = Vec::new();
         if let Some(css) = &self.css {
             let sel = selectors.borrow_mut().get(css).map_err(|_| CdpError::invalid_params("invalid css selector"))?;
-            if limit == Some(1) {
-                if let Some(first) = dom.query_first(root, &sel).map_err(|e| CdpError::server(format!("{e:?}")))? {
-                    found.push(first);
-                }
+            if let Some(lim) = limit {
+                found = dom.query_limited(root, &sel, lim).map_err(|e| CdpError::server(format!("{e:?}")))?;
             } else {
                 found = dom.query_all(root, &sel).map_err(|e| CdpError::server(format!("{e:?}")))?;
-                if let Some(lim) = limit {
-                    if found.len() > lim {
-                        found.truncate(lim);
-                    }
-                }
             }
         } else if let Some(xpath) = &self.xpath {
-            let value = pyro_dom::xpath::evaluate(&dom, xpath, pyro_dom::xpath::XPathNode::Node(root))
+            thread_local! {
+                static XPATH_CACHE: RefCell<pyro_dom::xpath::XPathCache> = RefCell::new(Default::default());
+            }
+            let expr = XPATH_CACHE
+                .with(|c| c.borrow_mut().get(xpath))
+                .map_err(|e| CdpError::invalid_params(format!("invalid xpath: {e:?}")))?;
+            let value = expr
+                .evaluate_limited(&dom, pyro_dom::xpath::XPathNode::Node(root), limit)
                 .map_err(|e| CdpError::invalid_params(format!("invalid xpath: {e:?}")))?;
             let pyro_dom::xpath::XPathValue::NodeSet(nodes) = value else {
                 return Err(CdpError::invalid_params("xpath must select nodes"));
@@ -5013,7 +5805,7 @@ impl Locator {
             }
         } else if let Some(id) = &self.test_id {
             let name = self.test_id_attribute.as_deref().unwrap_or("data-testid");
-            if id.regex.is_none() {
+            if !id.is_regex() {
                 found = dom.nodes_with_testid_attr(root, name, &id.text).unwrap_or_default();
                 if let Some(lim) = limit {
                     if found.len() > lim {
@@ -5041,7 +5833,7 @@ impl Locator {
                 by_text_limited(&dom, root, text, self.exact, self.legacy_text, limit, &mut found);
             }
         } else if let Some(role) = &self.role {
-            let role = role.to_ascii_lowercase();
+            let role = ascii_lower_cow(role);
             let Some(role_id) = RoleId::parse(&role) else {
                 return Ok(found);
             };
@@ -5049,33 +5841,53 @@ impl Locator {
             if candidates.is_empty() {
                 return Ok(found);
             }
-            let layout = page.layout();
-            let style = layout.style();
-            let pseudo_content = PseudoContent::new();
-            let names = Names {
-                dom: &dom,
-                layout: &layout,
-                doc,
-                visited: RefCell::new(FxHashSet::default()),
-                pseudo_content: &pseudo_content,
-                chrome: false,
-            };
+            let has_states = self.has_role_states();
+            let mut disabled_memo: FxHashMap<NodeId, bool> = FxHashMap::default();
+            let mut hidden_chain: Vec<NodeId> = Vec::with_capacity(8);
+            if self.include_hidden && self.name.is_none() {
+                for el in candidates {
+                    if role_of_str(&dom, el) == Some(&*role)
+                        && (!has_states || self.role_states_hold(&dom, el, &mut disabled_memo, &mut hidden_chain))
+                    {
+                        found.push(el);
+                        if limit.is_some_and(|lim| found.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+                return Ok(found);
+            }
             let prepared_name = self.name.as_ref().map(|w| PreparedPattern::new(w, self.exact));
+            let has_shadows = dom.shadow_root_count() != 0;
+            let has_labels = std::cell::OnceCell::new();
+            let mut layout_cell: Option<std::cell::Ref<'_, Layout>> = None;
+            let pseudo_content = PseudoContent::new();
+            let mut visited_set = FxHashSet::default();
             let mut hidden_memo: FxHashMap<NodeId, bool> = FxHashMap::default();
             for el in candidates {
-                if role_of_str(&dom, el) != Some(role.as_str()) {
+                if role_of_str(&dom, el) != Some(&*role) {
                     continue;
                 }
-                if !self.role_states_hold(&dom, el) {
+                if has_states && !self.role_states_hold(&dom, el, &mut disabled_memo, &mut hidden_chain) {
                     continue;
                 }
+                let layout = layout_cell.get_or_insert_with(|| page.layout());
+                let style = layout.style();
                 // Check leaf accessible name BEFORE expensive hidden/visibility checks:
                 // rejects 99.9% of non-matching elements (e.g. 2,000-row tables) in ~5 ns each.
                 let mut name_checked = false;
                 if let Some(ref want) = prepared_name {
-                    if let Some(matched) =
-                        try_match_leaf_accessible_name(&dom, style, &pseudo_content, el, role.as_str(), want)
-                    {
+                    if let Some(matched) = try_match_leaf_accessible_name(
+                        &dom,
+                        doc,
+                        style,
+                        &pseudo_content,
+                        has_shadows,
+                        &has_labels,
+                        el,
+                        &role,
+                        want,
+                    ) {
                         if !matched {
                             continue;
                         }
@@ -5083,13 +5895,14 @@ impl Locator {
                     }
                 }
                 if !self.include_hidden {
-                    if aria_tree_hidden_memo(&dom, style, el, &mut hidden_memo) {
+                    if aria_tree_hidden_memo(&dom, style, el, has_shadows, &mut hidden_memo, &mut hidden_chain) {
                         continue;
                     }
-                    let is_select_option = local(&dom, el) == Some("option")
+                    let tag = local(&dom, el);
+                    let is_select_option = tag == Some("option")
                         && self_and_ancestors(&dom, el).skip(1).any(|a| local(&dom, a) == Some("select"));
                     if !is_select_option
-                        && ((local(&dom, el) == Some("optgroup") && closed_select(&dom, el))
+                        && ((tag == Some("optgroup") && closed_select(&dom, el))
                             || !layout.is_visible(&dom, el)
                             || style.has_visibility_hidden_inherited(&dom, el))
                     {
@@ -5098,7 +5911,17 @@ impl Locator {
                 }
                 if !name_checked {
                     if let Some(ref want) = prepared_name {
-                        let got = names.name_for(el, Some(role.as_str()), !self.include_hidden);
+                        let names = Names {
+                            dom: &dom,
+                            layout,
+                            doc,
+                            visited: RefCell::new(visited_set),
+                            pseudo_content: &pseudo_content,
+                            chrome: false,
+                        };
+                        let got = names.name_for(el, Some(&role), !self.include_hidden);
+                        visited_set = names.visited.into_inner();
+                        visited_set.clear();
                         if !want.matches_str(&got) {
                             continue;
                         }
@@ -5111,29 +5934,52 @@ impl Locator {
             }
         } else if let Some(want) = &self.label {
             let prepared = PreparedPattern::new(want, self.exact);
-            for n in elements(&dom, root).filter(inside) {
-                let control = matches!(local(&dom, n), Some("input" | "textarea" | "select" | "button"));
-                let labelled = attr(&dom, n, "aria-label").is_some_and(|l| prepared.matches_str(l))
-                    || (control && label_text(&dom, doc, n).is_some_and(|l| prepared.matches_str(&l)));
-                if labelled {
-                    found.push(n);
-                    if limit.is_some_and(|lim| found.len() >= lim) {
-                        break;
+            let mask = pyro_dom::select_query::subtree_bits::HAS_LABEL
+                | pyro_dom::select_query::subtree_bits::HAS_FORM_CONTROL;
+            let _ = dom.walk_filtered(root, mask, |n, _| {
+                if let Ok(e) = dom.element(n) {
+                    let control =
+                        e.is_html() && matches!(&*e.name.local, "input" | "textarea" | "select" | "button");
+                    let labelled = e.attr("aria-label").is_some_and(|l| prepared.matches_str(l))
+                        || (control && {
+                            let lbls = labels(&dom, doc, n);
+                            match lbls.as_slice() {
+                                [] => false,
+                                [one] if !prepared.normalized.is_empty() || prepared.regex.is_some() => {
+                                    prepared.matches_text_content(&dom, *one)
+                                }
+                                _ => {
+                                    let parts: Vec<String> = lbls.iter().map(|&l| text_of(&dom, l)).collect();
+                                    let joined = normalize(&parts.join(" "));
+                                    !joined.is_empty() && prepared.matches_str(&joined)
+                                }
+                            }
+                        });
+                    if labelled {
+                        found.push(n);
+                        if limit.is_some_and(|lim| found.len() >= lim) {
+                            return pyro_dom::select_query::WalkControl::Stop;
+                        }
                     }
                 }
-            }
+                pyro_dom::select_query::WalkControl::Continue
+            });
         } else if let Some(want) = &self.placeholder {
             let prepared = PreparedPattern::new(want, self.exact);
-            for n in elements(&dom, root).filter(inside) {
-                if matches!(local(&dom, n), Some("input" | "textarea"))
-                    && attr(&dom, n, "placeholder").is_some_and(|p| prepared.matches_str(p))
-                {
-                    found.push(n);
-                    if limit.is_some_and(|lim| found.len() >= lim) {
-                        break;
+            let _ = dom.walk_filtered(root, pyro_dom::select_query::subtree_bits::HAS_PLACEHOLDER, |n, _| {
+                if let Ok(e) = dom.element(n) {
+                    if e.is_html()
+                        && matches!(&*e.name.local, "input" | "textarea")
+                        && e.attr("placeholder").is_some_and(|p| prepared.matches_str(p))
+                    {
+                        found.push(n);
+                        if limit.is_some_and(|lim| found.len() >= lim) {
+                            return pyro_dom::select_query::WalkControl::Stop;
+                        }
                     }
                 }
-            }
+                pyro_dom::select_query::WalkControl::Continue
+            });
         } else if let Some(r) = &self.aria_ref {
             // As Playwright's `aria-ref` engine: the scope is not searched,
             // the ref names the element.
@@ -5296,6 +6142,16 @@ enum Checked {
     Mixed,
 }
 
+impl Serialize for Checked {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Checked::Yes => serializer.serialize_bool(true),
+            Checked::No => serializer.serialize_bool(false),
+            Checked::Mixed => serializer.serialize_str("mixed"),
+        }
+    }
+}
+
 impl Checked {
     fn to_json(self) -> Value {
         match self {
@@ -5370,36 +6226,33 @@ fn act(
     page_quiet: bool,
     quiet_handles: &mut Option<(Weak<PageDom>, u32)>,
 ) -> Attempt {
-    {
+    // Single DOM borrow fuses attachment check, visibility + rect check, and
+    // enabled check to avoid repeated RefCell borrows on every action.
+    let precheck_err = {
         let dom = page.dom.borrow();
         if dom.root_node(id, true).ok() != Some(page.document()) {
-            return Attempt::Retry("element is detached".into());
-        }
-    }
-    // Not visible to Playwright: no area, or `visibility: hidden` (a forced
-    // action only needs the box to aim at). Single layout query fuses
-    // `visible_box` + `is_visible` + error-detail rect.
-    let visible_err = {
-        let dom = page.dom.borrow();
-        let layout = page.layout();
-        let rect = layout.client_rect(&dom, id);
-        let has_area = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
-        let ok = has_area && (opts.force || super::aria_snapshot::box_visible_with_rect(&dom, &layout, id, rect));
-        if ok {
-            None
+            Some("element is detached".to_owned())
         } else {
-            let detail = match rect {
-                Some(r) => format!(" (box {:.1},{:.1} {:.1}x{:.1})", r.x, r.y, r.width, r.height),
-                None => " (not rendered)".into(),
-            };
-            Some(format!("element is not visible{detail}"))
+            let layout = page.layout();
+            let rect = layout.client_rect(&dom, id);
+            let has_area = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+            let visible_ok =
+                has_area && (opts.force || super::aria_snapshot::box_visible_with_rect(&dom, &layout, id, rect));
+            if !visible_ok {
+                let detail = match rect {
+                    Some(r) => format!(" (box {:.1},{:.1} {:.1}x{:.1})", r.x, r.y, r.width, r.height),
+                    None => " (not rendered)".into(),
+                };
+                Some(format!("element is not visible{detail}"))
+            } else if action.needs_enabled() && !opts.force && disabled(&dom, id) {
+                Some("element is disabled".to_owned())
+            } else {
+                None
+            }
         }
     };
-    if let Some(reason) = visible_err {
+    if let Some(reason) = precheck_err {
         return Attempt::Retry(reason);
-    }
-    if action.needs_enabled() && !opts.force && disabled(&page.dom.borrow(), id) {
-        return Attempt::Retry("element is disabled".into());
     }
     match action {
         Action::Check | Action::Uncheck => {
@@ -5951,8 +6804,7 @@ fn expect(
                                 }
                             }),
                             _ => {
-                                let pattern: Pattern = serde_json::from_value(expected.clone())
-                                    .map_err(|e| CdpError::invalid_params(e.to_string()))?;
+                                let pattern = check_regex(expected, "attribute")?;
                                 have.as_deref().is_some_and(|value| {
                                     if assert == Assert::Attribute {
                                         pattern.matches_raw(value)
@@ -5980,7 +6832,15 @@ fn expect(
                 Assert::Empty => {
                     let empty = match local(&dom, el) {
                         Some("input" | "textarea") => dom.value(el).unwrap_or_default().is_empty(),
-                        _ => dom.text_content(el).ok().flatten().unwrap_or_default().trim().is_empty(),
+                        _ => dom
+                            .for_each_text_in(el, |t| {
+                                if t.trim().is_empty() {
+                                    std::ops::ControlFlow::Continue(())
+                                } else {
+                                    std::ops::ControlFlow::Break(false)
+                                }
+                            })
+                            .is_none(),
                     };
                     (empty == expected.as_bool().unwrap_or(true), json!(empty))
                 }
@@ -5997,8 +6857,7 @@ fn expect(
                 Assert::ContainsClass => {
                     let have = attr(&dom, el, "class").unwrap_or("");
                     let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("containsClass needs a string"))?;
-                    let tokens: Vec<&str> = have.split_whitespace().collect();
-                    let ok = want.split_whitespace().all(|c| tokens.contains(&c));
+                    let ok = want.split_whitespace().all(|c| have.split_whitespace().any(|t| t == c));
                     (ok, json!(have))
                 }
                 Assert::Id => {
@@ -6037,7 +6896,15 @@ fn expect(
                     let ok = match expected {
                         Value::String(want) => {
                             let w = normalize(want);
-                            if ignore_case { have.to_lowercase() == w.to_lowercase() } else { have == w }
+                            if ignore_case {
+                                if have.is_ascii() && w.is_ascii() {
+                                    have.eq_ignore_ascii_case(&w)
+                                } else {
+                                    have.to_lowercase() == w.to_lowercase()
+                                }
+                            } else {
+                                have == w
+                            }
                         }
                         _ => check_regex(expected, "name")?.matches(&have, false),
                     };
@@ -6084,7 +6951,15 @@ fn expect(
                     let have = dom.value(el).unwrap_or_default();
                     let ok = match expected {
                         Value::String(want) => {
-                            if ignore_case { have.to_lowercase() == want.to_lowercase() } else { have == *want }
+                            if ignore_case {
+                                if have.is_ascii() && want.is_ascii() {
+                                    have.eq_ignore_ascii_case(want)
+                                } else {
+                                    have.to_lowercase() == want.to_lowercase()
+                                }
+                            } else {
+                                have == *want
+                            }
                         }
                         _ => check_regex(expected, "value")?.matches_raw(&have),
                     };
@@ -6101,12 +6976,24 @@ fn expect(
                     let ok = match expected {
                         Value::String(want) if assert == Assert::Text => {
                             let w = normalize(want);
-                            if ignore_case { have.to_lowercase() == w.to_lowercase() } else { have == w }
+                            if ignore_case {
+                                if have.is_ascii() && w.is_ascii() {
+                                    have.eq_ignore_ascii_case(&w)
+                                } else {
+                                    have.to_lowercase() == w.to_lowercase()
+                                }
+                            } else {
+                                have == w
+                            }
                         }
                         Value::String(want) => {
                             let w = normalize(want);
                             if ignore_case {
-                                have.to_lowercase().contains(&w.to_lowercase())
+                                if have.is_ascii() && w.is_ascii() {
+                                    contains_ascii_icase(&have, &w.to_ascii_lowercase())
+                                } else {
+                                    have.to_lowercase().contains(&w.to_lowercase())
+                                }
                             } else {
                                 have.contains(&w)
                             }
@@ -6128,7 +7015,23 @@ fn expect(
 /// A check's `{"regex": "...", "flags": "i"}` expected value.
 fn check_regex(expected: &Value, what: &str) -> CdpResult<Pattern> {
     match expected {
-        Value::Object(_) => serde_json::from_value(expected.clone()).map_err(|e| CdpError::invalid_params(e.to_string())),
+        Value::Object(map) => {
+            if let Some(Value::String(regex)) = map.get("regex") {
+                let flags = match map.get("flags") {
+                    None => Some(""),
+                    Some(Value::String(f)) => Some(f.as_str()),
+                    _ => None,
+                };
+                if let Some(flags) = flags {
+                    let only_known = map.len() == 1 || (map.len() == 2 && map.contains_key("flags"));
+                    if only_known {
+                        let compiled = compile_regex_cached(regex, flags).map_err(CdpError::invalid_params)?;
+                        return Ok(Pattern { text: regex.clone(), compiled: Some(compiled) });
+                    }
+                }
+            }
+            serde_json::from_value(expected.clone()).map_err(|e| CdpError::invalid_params(e.to_string()))
+        }
         _ => Err(CdpError::invalid_params(format!("{what} needs a string or a {{\"regex\"}} pattern"))),
     }
 }
@@ -7358,7 +8261,24 @@ impl EngineHost {
                 (vec![(step, timeout_of(timeout, None))], true)
             }
             "expect" => {
-                let (step, timeout) = cmd.command.params::<ExpectParams>()?.step()?;
+                let (mut step, timeout) = cmd.command.params::<ExpectParams>()?.step()?;
+                self.bind_step(cmd, &mut step)?;
+                // Synchronous fast path: avoids Vec/Job/Waiter/step-clone allocations
+                // when the assertion already holds on the first check (the common case).
+                if let Some(pid) = self.pages.get(&cmd.page).map(|s| s.id) {
+                    let page = self.main_document(cmd.page)?;
+                    match self.attempt(pid, &page, &step)? {
+                        (Attempt::Done(value), _) => {
+                            self.collector.push(Queued::Frame(msg::result_frame(
+                                cmd.command.id,
+                                &value,
+                                Some(cmd.session_id),
+                            )));
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
+                }
                 (vec![(step, timeout_of(timeout, None))], true)
             }
             "idle" => {
@@ -7381,7 +8301,7 @@ impl EngineHost {
                 }
                 (steps, false)
             }
-            "query" => return self.driver_query(cmd).map(Some),
+            "query" => return self.driver_query(cmd),
             "cancelRun" => return Ok(Some(json!({ "cancelled": self.cancel_runs(cmd.session_id) }))),
             // `Pyro.dialogs {block}`: dialogs this page's driver steps open wait
             // for `Page.handleJavaScriptDialog` like other dialogs (dialog.rs)
@@ -8507,7 +9427,23 @@ impl EngineHost {
         }
     }
 
-    fn driver_query(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Value> {
+    fn driver_query(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<Value>> {
+        #[derive(Serialize)]
+        struct QueryValue<T: Serialize> {
+            value: T,
+        }
+        #[derive(Serialize)]
+        struct RectOut {
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+        }
+        #[derive(Serialize)]
+        struct ErrorObj<'a> {
+            error: &'a str,
+        }
+
         let mut p: QueryParams = cmd.command.params()?;
         let read = p.read()?;
         self.bind_locator(cmd, &mut p.locator)?;
@@ -8517,7 +9453,14 @@ impl EngineHost {
             Some("ai") if read == Read::Aria => {
                 let pid = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
                 return match self.read_aria_ai(pid, &page, &p.locator, &p.frame_seqs.unwrap_or_default())? {
-                    Attempt::Done(v) => Ok(json!({ "value": v })),
+                    Attempt::Done(v) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: v },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
                     _ => Err(CdpError::server(format!("{} matched no element", p.locator.describe()))),
                 };
             }
@@ -8525,19 +9468,103 @@ impl EngineHost {
         }
         if read == Read::Count {
             let found = p.locator.resolve(&page, &self.waiters.selectors)?;
-            return Ok(json!({ "value": found.len() }));
+            self.collector.push(Queued::Frame(msg::result_frame(
+                cmd.command.id,
+                &QueryValue { value: found.len() },
+                Some(cmd.session_id),
+            )));
+            return Ok(None);
         }
         if p.all {
             let found = p.locator.resolve(&page, &self.waiters.selectors)?;
             let values: Vec<Value> =
                 found.iter().map(|&el| read_value(&page, el, read, p.property.as_deref())).collect();
-            return Ok(json!({ "value": values }));
+            self.collector.push(Queued::Frame(msg::result_frame(
+                cmd.command.id,
+                &QueryValue { value: values },
+                Some(cmd.session_id),
+            )));
+            return Ok(None);
         }
         let el = p
             .locator
             .resolve_single(&page, &self.waiters.selectors)?
             .ok_or_else(|| CdpError::server(format!("{} matched no element", p.locator.describe())))?;
-        Ok(json!({ "value": read_value(&page, el, read, p.property.as_deref()) }))
+        let prop = p.property.as_deref();
+        let frame = match read {
+            Read::Count => msg::result_frame(cmd.command.id, &QueryValue { value: Value::Null }, Some(cmd.session_id)),
+            Read::Aria => match super::aria_snapshot::aria_node(&page.dom.borrow(), &page.layout(), page.document(), el) {
+                Ok(node) => msg::result_frame(cmd.command.id, &QueryValue { value: node }, Some(cmd.session_id)),
+                Err(e) => {
+                    msg::result_frame(cmd.command.id, &QueryValue { value: ErrorObj { error: &e } }, Some(cmd.session_id))
+                }
+            },
+            Read::Attribute => {
+                let dom = page.dom.borrow();
+                let val = prop.and_then(|p| attr(&dom, el, p));
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::TextContent => {
+                let val = page.dom.borrow().text_content(el).ok().flatten();
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Text => {
+                let val = normalize(&text_of(&page.dom.borrow(), el));
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Value => {
+                let val = page.dom.borrow().value(el).unwrap_or_default();
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Visible => {
+                let val = is_visible(&page, el);
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Checked => {
+                let val = checked_state(&page.dom.borrow(), el, true);
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Enabled => {
+                let val = !disabled(&page.dom.borrow(), el);
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Editable => {
+                let val = is_editable(&page.dom.borrow(), el);
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Focused => {
+                let val = page.dom.borrow().focused(page.document()).ok().flatten() == Some(el);
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Css => match prop {
+                Some(p) => {
+                    let val = page.layout().computed_style_value(&page.dom.borrow(), el, &css_property(p));
+                    msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+                }
+                None => msg::result_frame(cmd.command.id, &QueryValue { value: Value::Null }, Some(cmd.session_id)),
+            },
+            Read::Name => {
+                let val = accessible_name(&page.dom.borrow(), &page.layout(), page.document(), el);
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::InnerText => {
+                let dom = page.dom.borrow();
+                let val = dom
+                    .inner_text(page.layout().style(), el)
+                    .unwrap_or_else(|_| dom.text_content(el).ok().flatten().unwrap_or_default());
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::InnerHtml => {
+                let val = page.dom.borrow().inner_html(el).unwrap_or_default();
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+            Read::Box => {
+                let val = visible_box(&page, el).map(|r| RectOut { x: r.x, y: r.y, width: r.width, height: r.height });
+                msg::result_frame(cmd.command.id, &QueryValue { value: val }, Some(cmd.session_id))
+            }
+        };
+        self.collector.push(Queued::Frame(frame));
+        Ok(None)
     }
 
     /// `Pyro.cancelRun`: answers `session`'s runs (`Pyro.run`, `act`,
@@ -8683,5 +9710,65 @@ mod tests {
         assert!(step("Control+Shift++").is_ok());
         let error = step("Shift+NoSuchKey").err().unwrap();
         assert_eq!(error.message, "Unknown key: \"NoSuchKey\"");
+    }
+
+    #[test]
+    fn regex_literal_extraction_is_sound() {
+        assert_eq!(
+            extract_regex_literals("Product 99[05] description", ""),
+            Some(RegexPrefilter {
+                literals: vec!["Product 99".into(), " description".into()],
+                raw_tokens: vec!["99".into(), "description".into(), "Product".into()],
+                icase: false,
+                min_len: 22,
+            })
+        );
+        assert_eq!(
+            extract_regex_literals("^pay-1\\d0$", ""),
+            Some(RegexPrefilter {
+                literals: vec!["pay-1".into()],
+                raw_tokens: vec!["pay-1".into()],
+                icase: false,
+                min_len: 5,
+            })
+        );
+        assert_eq!(
+            extract_regex_literals("(foo)?bar", ""),
+            Some(RegexPrefilter {
+                literals: vec!["bar".into()],
+                raw_tokens: vec!["bar".into()],
+                icase: false,
+                min_len: 3,
+            })
+        );
+        assert_eq!(
+            extract_regex_literals("ab{1,3}c", ""),
+            Some(RegexPrefilter {
+                literals: vec!["ab".into()],
+                raw_tokens: vec!["ab".into()],
+                icase: false,
+                min_len: 2,
+            })
+        );
+        assert_eq!(extract_regex_literals("ab{0,3}c", ""), None);
+        assert_eq!(extract_regex_literals("ab?c", ""), None);
+        assert_eq!(extract_regex_literals("foo|bar", ""), None);
+        assert_eq!(extract_regex_literals("(?i)Order", ""), None);
+        assert_eq!(
+            extract_regex_literals("Order #\\d+", "i"),
+            Some(RegexPrefilter {
+                literals: vec!["order #".into()],
+                raw_tokens: vec!["order".into()],
+                icase: true,
+                min_len: 7,
+            })
+        );
+        let pf = extract_regex_literals(r"^Position Closed \u00B7 .* \u00B7 Manual \u00B7 Closed by:", "")
+            .expect("prefilter");
+        assert!(!pf.literals.iter().any(|l| l.contains("00B7")), "{pf:?}");
+        assert!(pf.passes_raw("Position Closed · 2026-01-01 · Manual · Closed by: Admin"));
+        assert!(pf.passes("Position Closed · 2026-01-01 · Manual · Closed by: Admin"));
+        let pf_brace = extract_regex_literals(r"foo\u{B7}bar\x20baz\p{L}qux", "").expect("prefilter");
+        assert_eq!(pf_brace.literals, vec!["foo", "bar", "baz", "qux"]);
     }
 }

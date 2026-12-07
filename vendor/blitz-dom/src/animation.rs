@@ -511,7 +511,7 @@ impl BaseDocument {
     pub(crate) fn animated_marker_style(
         &self, node: &Node, primary: &ServoArc<ComputedValues>, base: Option<&ServoArc<ComputedValues>>,
     ) -> Option<ServoArc<ComputedValues>> {
-        let block = node.element_data()?.sampled_marker.as_ref()?;
+        let block = node.element_data()?.sampled_marker()?;
         self.animated_pseudo_style(node, &style::selector_parser::PseudoElement::Marker, primary, base, block)
     }
 
@@ -719,11 +719,11 @@ impl BaseDocument {
         let Some(data) = self.get_node(node_id).and_then(|node| node.element_data()) else {
             return false;
         };
-        if data.sampled_animations.is_none() && data.sampled_transitions.is_none() {
+        if data.sampled_animations().is_none() && data.sampled_transitions().is_none() {
             return false;
         }
         let guard = self.guard.read();
-        [&data.sampled_animations, &data.sampled_transitions]
+        [data.sampled_animations(), data.sampled_transitions()]
             .into_iter()
             .flatten()
             .any(|block| {
@@ -1103,8 +1103,8 @@ impl BaseDocument {
             return;
         };
         // pyro: the backdrop's values: paint cascades them into its style.
-        if data.sampled_backdrop.is_some() || backdrop.is_some() {
-            data.sampled_backdrop = backdrop;
+        if data.sampled_backdrop().is_some() || backdrop.is_some() {
+            data.rare_mut().sampled_backdrop = backdrop;
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
         }
@@ -1112,8 +1112,8 @@ impl BaseDocument {
             return;
         };
         let mut sync_select_pseudos = false;
-        if data.sampled_checkmark.is_some() || checkmark.is_some() {
-            data.sampled_checkmark = checkmark;
+        if data.sampled_checkmark().is_some() || checkmark.is_some() {
+            data.rare_mut().sampled_checkmark = checkmark;
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
             sync_select_pseudos = true;
@@ -1121,8 +1121,8 @@ impl BaseDocument {
         let Some(data) = node.element_data_mut() else {
             return;
         };
-        if data.sampled_picker_icon.is_some() || picker_icon.is_some() {
-            data.sampled_picker_icon = picker_icon;
+        if data.sampled_picker_icon().is_some() || picker_icon.is_some() {
+            data.rare_mut().sampled_picker_icon = picker_icon;
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
             sync_select_pseudos = true;
@@ -1131,8 +1131,8 @@ impl BaseDocument {
             return;
         };
         // pyro: the marker's values: the list the item is in builds its markers again.
-        if data.sampled_marker.is_some() || marker.is_some() {
-            data.sampled_marker = marker;
+        if data.sampled_marker().is_some() || marker.is_some() {
+            data.rare_mut().sampled_marker = marker;
             let list = node.parent.unwrap_or(id);
             for target in [id, list] {
                 if let Some(node) = self.nodes.get_mut(target) {
@@ -1152,10 +1152,10 @@ impl BaseDocument {
         };
         // pyro: the values on `::before`/`::after`: the element's restyle cascades them into the
         // pseudo-elements' styles (`cascade_sampled_pseudos`).
-        let pseudo_had = data.sampled_pseudos.iter().any(|(a, t)| a.is_some() || t.is_some());
+        let pseudo_had = data.sampled_pseudos().iter().any(|(a, t)| a.is_some() || t.is_some());
         let pseudo_has = pseudos.iter().any(|(a, t)| a.is_some() || t.is_some());
         if pseudo_had || pseudo_has {
-            data.sampled_pseudos = pseudos;
+            data.rare_mut().sampled_pseudos = pseudos;
             if pseudo_has {
                 data.may_have_animations.store(true, Ordering::Relaxed);
             }
@@ -1164,10 +1164,11 @@ impl BaseDocument {
         let Some(data) = node.element_data_mut() else {
             return;
         };
-        let picker_had = data.sampled_picker.0.is_some() || data.sampled_picker.1.is_some();
+        let picker_sampled = data.sampled_picker();
+        let picker_had = picker_sampled.0.is_some() || picker_sampled.1.is_some();
         let picker_has = picker.0.is_some() || picker.1.is_some();
         if picker_had || picker_has {
-            data.sampled_picker = picker;
+            data.rare_mut().sampled_picker = picker;
             if picker_has {
                 data.may_have_animations.store(true, Ordering::Relaxed);
             }
@@ -1179,9 +1180,9 @@ impl BaseDocument {
             return;
         };
         // pyro: the element becomes or stops being a stacking context: its paint lists change.
-        let stacking_changed = data.animation_stacking_context != sampled.stacking_context;
-        data.animation_stacking_context = sampled.stacking_context;
-        let had = data.sampled_animations.is_some() || data.sampled_transitions.is_some();
+        let stacking_changed = data.animation_stacking_context() != sampled.stacking_context;
+        data.set_animation_stacking_context(sampled.stacking_context);
+        let had = data.sampled_animations().is_some() || data.sampled_transitions().is_some();
         let has = animations.is_some() || transitions.is_some();
         if stacking_changed {
             node.insert_damage(style::selector_parser::RestyleDamage::REBUILD_STACKING_CONTEXT);
@@ -1196,9 +1197,13 @@ impl BaseDocument {
         if !had && !has {
             return;
         }
-        data.sampled_animations = animations;
-        data.sampled_transitions = transitions;
-        if has {
+        let has_any = has;
+        {
+            let rare = data.rare_mut();
+            rare.sampled_animations = animations;
+            rare.sampled_transitions = transitions;
+        }
+        if has_any {
             data.may_have_animations.store(true, Ordering::Relaxed);
         }
         node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
@@ -1927,25 +1932,25 @@ pub(crate) fn sampled_rule(
 ) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
     let data = node.element_data()?;
     if transitions {
-        data.sampled_transitions.clone()
+        data.sampled_transitions().cloned()
     } else {
-        data.sampled_animations.clone()
+        data.sampled_animations().cloned()
     }
 }
 
 /// Whether the element has sampled values (no style sharing).
 pub(crate) fn has_sampled(node: &Node) -> bool {
-    node.element_data().is_some_and(|d| {
-        d.sampled_animations.is_some()
-            || d.sampled_transitions.is_some()
-            || d.sampled_pseudos.iter().any(|(a, t)| a.is_some() || t.is_some())
-            || d.sampled_picker.0.is_some()
-            || d.sampled_picker.1.is_some()
+    node.element_data().and_then(|d| d.rare()).is_some_and(|r| {
+        r.sampled_animations.is_some()
+            || r.sampled_transitions.is_some()
+            || r.sampled_pseudos.iter().any(|(a, t)| a.is_some() || t.is_some())
+            || r.sampled_picker.0.is_some()
+            || r.sampled_picker.1.is_some()
     })
 }
 
 /// pyro: after the element's restyle, the values sampled for its `::before` and `::after`
-/// (`ElementData::sampled_pseudos`) cascaded into their styles, at the animations and
+/// (`ElementRareData::sampled_pseudos`) cascaded into their styles, at the animations and
 /// transitions levels.
 pub(crate) fn cascade_sampled_pseudos<'a>(
     node: &'a Node,
@@ -1953,7 +1958,7 @@ pub(crate) fn cascade_sampled_pseudos<'a>(
     data: &mut style::data::ElementData,
 ) {
     let Some(element) = node.element_data() else { return };
-    if element.sampled_pseudos.iter().all(|(a, t)| a.is_none() && t.is_none()) {
+    if element.sampled_pseudos().iter().all(|(a, t)| a.is_none() && t.is_none()) {
         return;
     }
     if data.styles.pseudos.is_empty() {
@@ -1961,7 +1966,7 @@ pub(crate) fn cascade_sampled_pseudos<'a>(
     }
     let Some(primary) = data.styles.primary.clone() else { return };
     for (i, pseudo) in PSEUDOS.iter().enumerate() {
-        let (animations, transitions) = &element.sampled_pseudos[i];
+        let (animations, transitions) = &element.sampled_pseudos()[i];
         if animations.is_none() && transitions.is_none() {
             continue;
         }

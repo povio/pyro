@@ -37,7 +37,7 @@ pub(crate) fn is_replaced(element: &ElementData) -> bool {
     // pyro: a broken image with alt text is a box of that text (`ElementData::image_broken`),
     // unless its `content` replaces it with an image (WPT css-content
     // `element-replacement-image-alt`).
-    if element.image_broken && !is_content_image(element) {
+    if element.image_broken() && !is_content_image(element) {
         return false;
     }
     if element.name.local == local_name!("embed")
@@ -93,9 +93,9 @@ pub(crate) fn is_document_object(element: &ElementData) -> bool {
 /// (`BaseDocument::flush_content_image`) in place of its children: replaced content laid out
 /// and painted like `<img>`, once the image has loaded.
 pub(crate) fn is_content_image(element: &ElementData) -> bool {
-    element.content_gradient
-        || element.content_cross_fade
-        || element.content_image.is_some()
+    element.content_gradient()
+        || element.content_cross_fade()
+        || element.content_image().is_some()
         && matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
             if !matches!(**image, crate::node::ImageData::None))
 }
@@ -273,7 +273,7 @@ fn pyro_size_ratio(element: &ElementData) -> Option<f32> {
 /// pyro: whether `element` is laid out as an atomic inline box when inline-level:
 /// an inline box tag ([`is_inline_box_element`]) or an `<object>` showing an image or a document.
 pub(crate) fn is_inline_box(element: &ElementData) -> bool {
-    if element.image_broken && !is_content_image(element) {
+    if element.image_broken() && !is_content_image(element) {
         return false;
     }
     if element.name.local == local_name!("embed") && !embed_represents_content(element) {

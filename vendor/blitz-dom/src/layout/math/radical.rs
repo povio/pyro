@@ -31,7 +31,7 @@ use crate::{BaseDocument, NodeId};
 /// dropped.
 pub(crate) fn construct(doc: &mut BaseDocument, node_id: NodeId, _kind: MathKind, children: &mut ThinVec<NodeId>) -> bool {
     if let Some(element) = doc.nodes[node_id].element_data_mut() {
-        element.math_radical = None;
+        element.clear_math_radical();
     }
     super::build_children(doc, node_id, children)
 }
@@ -160,7 +160,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
     };
     if let Some(element) = state.nodes[node_id].element_data_mut() {
         if element.name.ns == ns!(mathml) {
-            element.math_radical = Some(Box::new(radical));
+            element.rare_mut().math_radical = Some(Box::new(radical));
         }
     }
     MathLayout { content_width, ascent, descent, children: placements, italic_correction: 0.0, ..Default::default() }

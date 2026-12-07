@@ -5079,7 +5079,7 @@ const REVIEW_PAGE: &str = r#"<!doctype html><html><head><style>
 fn review_steps(html: &str, steps: Vec<(String, Mutate)>) -> (Vec<String>, Vec<(String, u64, u64)>) {
     let page = Page::new(html);
     let mut r = Renderer::new();
-    paint(&mut r, &page.snapshot(1, page.tree()));
+    r.sync_layout(&page.snapshot(1, page.tree()), &fetcher()).unwrap();
     let mut failures = Vec::new();
     let mut counts = Vec::new();
     for (what, mutate) in steps {
@@ -6318,5 +6318,49 @@ fn mathml_operator_spacing_follows_text_and_position() {
             attr("#o", "lspace", "12px"),
             attr("#o", "form", "postfix"),
         ],
+    );
+}
+
+#[test]
+fn direct_non_cell_children_of_table_have_non_empty_element_boxes() {
+    use pyro_dom::snapshot::render_key;
+    let html = r##"<!doctype html><body style="margin:0">
+        <div id=t1 style="display:table"><div id=b1 style="width:100px;height:50px">hi</div></div>
+        <div id=t2 style="display:table"><div id=b2>hello world</div></div>
+        <div id=t3 style="display:table"><span id=s3>hello world</span></div>
+        <div id=t4 style="display:table"><a id=a4 href="#">hello</a><div>block</div></div>
+        <div id=t5 style="display:table"><div style="display:table-row"><a id=a5 href="#">hello</a></div></div>
+        <div id=t6 style="display:table"><div style="display:table-row-group"><a id=a6 href="#">hello</a></div></div>
+        <div id=t7 style="display:table"><div style="display:table-cell">a</div><div id=b7 style="width:50px;height:40px">b</div></div>
+        <div id=t8 style="display:table">
+            <span id=ib8 style="display:inline-block;width:40px;height:30px"></span>
+            <div id=fl8 style="display:flex"><span style="width:30px;height:20px">hi</span></div>
+            <div id=nt8 style="display:table"><div style="display:table-cell;width:25px;height:25px">x</div></div>
+        </div>
+    </body>"##;
+    let page = Page::new(html);
+    let mut r = Renderer::new();
+    r.sync_layout(&page.snapshot(1, page.tree()), &fetcher()).unwrap();
+    for sel in ["#t1", "#b1", "#t2", "#b2", "#t3", "#s3", "#t4", "#a4", "#t5", "#a5", "#t6", "#a6", "#t7", "#b7", "#ib8", "#fl8", "#nt8"] {
+        let bx = r.element_box(1, render_key(page.find(sel))).unwrap_or_else(|| panic!("missing box for {sel}"));
+        assert!(bx.width > 0.0 && bx.height > 0.0, "{sel} laid out as {}x{}", bx.width, bx.height);
+    }
+
+    // Dynamic mutation: appending a direct non-cell child to a display:table that already has a row.
+    steps_match_fresh_builds(
+        r#"<div id=tbl style="display:table"><div style="display:table-row"><div style="display:table-cell">a</div></div></div>"#,
+        vec![(
+            "append direct div child to display:table".into(),
+            Box::new(|p| {
+                let tbl = p.find("#tbl");
+                let mut d = p.dom.borrow_mut();
+                let div = d.create_element(p.doc, "div").unwrap();
+                d.set_attribute(div, "id", "dyn").unwrap();
+                d.set_attribute(div, "style", "width:60px;height:30px;background:green").unwrap();
+                let txt = d.create_text(p.doc, "dyn").unwrap();
+                d.append_child(div, txt).unwrap();
+                d.append_child(tbl, div).unwrap();
+            }),
+        )],
     );
 }

@@ -1,5 +1,6 @@
 //! `Runtime` domain over pyro-js (upstream delegates this to v8_inspector).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -10,7 +11,7 @@ use serde_json::json;
 use super::remote::{self, Described};
 use super::{EngineHost, Queued};
 use crate::msg::{self, CdpError, CdpResult};
-use crate::runtime_protocol::{CallArgument, ExceptionDetails, ExecutionContextId, RemoteObject};
+use crate::runtime_protocol::{CallArgument, ExceptionDetails, ExecutionContextId, RemoteObject, RemoteValue};
 use crate::target::{PageCommand, PageKey};
 
 pub(crate) fn context_id(realm: RealmId) -> ExecutionContextId {
@@ -73,6 +74,95 @@ struct ResultBody<'a> {
     exception_details: Option<&'a ExceptionDetails>,
 }
 
+/// Direct JSON frame writer for `{"id":..,"result":{"result":..},"sessionId":..}`
+/// on the common no-exception, no-preview `RemoteObject` shapes, avoiding
+/// `serde_json::to_writer` overhead. Falls back to `msg::result_frame` for any
+/// string needing escaping or uncommon field combinations.
+fn fast_remote_result_frame(id: u64, remote: &RemoteObject, session_id: &str) -> crate::ws::OutFrame {
+    if remote.preview.is_none()
+        && remote.unserializable_value.is_none()
+        && msg::is_plain_json_str(session_id)
+    {
+        if let Some(frame) = try_write_remote_result_frame(id, remote, session_id) {
+            return frame;
+        }
+    }
+    msg::result_frame(id, &ResultBody { result: remote, exception_details: None }, Some(session_id))
+}
+
+fn try_write_remote_result_frame(id: u64, remote: &RemoteObject, session_id: &str) -> Option<crate::ws::OutFrame> {
+    let mut frame = crate::ws::OutFrame::take_pooled(256);
+    let buf = frame.payload();
+    buf.extend_from_slice(br#"{"id":"#);
+    msg::write_u64(buf, id);
+    buf.extend_from_slice(br#","result":{"result":{"type":""#);
+    buf.extend_from_slice(remote.kind.as_bytes());
+    buf.push(b'"');
+    if let Some(sub) = remote.subtype {
+        buf.extend_from_slice(br#","subtype":""#);
+        buf.extend_from_slice(sub.as_bytes());
+        buf.push(b'"');
+    }
+    if let Some(cn) = remote.class_name.as_deref() {
+        if !msg::is_plain_json_str(cn) {
+            return None;
+        }
+        buf.extend_from_slice(br#","className":""#);
+        buf.extend_from_slice(cn.as_bytes());
+        buf.push(b'"');
+    }
+    if let Some(val) = &remote.value {
+        buf.extend_from_slice(br#","value":"#);
+        match val {
+            RemoteValue::Json(serde_json::Value::Null) => buf.extend_from_slice(b"null"),
+            RemoteValue::Json(serde_json::Value::Bool(b)) => {
+                buf.extend_from_slice(if *b { b"true" } else { b"false" });
+            }
+            RemoteValue::Json(serde_json::Value::Number(n)) => {
+                if let Some(i) = n.as_i64() {
+                    msg::write_i64(buf, i);
+                } else if let Some(u) = n.as_u64() {
+                    msg::write_u64(buf, u);
+                } else {
+                    return None;
+                }
+            }
+            RemoteValue::Json(serde_json::Value::String(s)) => {
+                if !msg::is_plain_json_str(s) {
+                    return None;
+                }
+                buf.push(b'"');
+                buf.extend_from_slice(s.as_bytes());
+                buf.push(b'"');
+            }
+            RemoteValue::Raw(raw) => {
+                buf.extend_from_slice(raw.get().as_bytes());
+            }
+            RemoteValue::Json(_) => return None,
+        }
+    }
+    if let Some(desc) = remote.description.as_deref() {
+        if !msg::is_plain_json_str(desc) {
+            return None;
+        }
+        buf.extend_from_slice(br#","description":""#);
+        buf.extend_from_slice(desc.as_bytes());
+        buf.push(b'"');
+    }
+    if let Some(oid) = remote.object_id.as_deref() {
+        if !msg::is_plain_json_str(oid) {
+            return None;
+        }
+        buf.extend_from_slice(br#","objectId":""#);
+        buf.extend_from_slice(oid.as_bytes());
+        buf.push(b'"');
+    }
+    buf.extend_from_slice(br#"}},"sessionId":""#);
+    buf.extend_from_slice(session_id.as_bytes());
+    buf.extend_from_slice(br#""}"#);
+    Some(frame)
+}
+
 impl Reply {
     fn value(&self, scope: &Scope<'_>, value: Value<'_>) {
         if self.done.get() {
@@ -92,7 +182,11 @@ impl Reply {
         }
         let _t = crate::perf::span("remote.register+reply");
         match result.and_then(|d| remote::register(d, &handles, self.context, self.group.as_deref())) {
-            Ok(remote) => self.send(&ResultBody { result: &remote, exception_details: None }),
+            Ok(remote) => {
+                if !self.done.replace(true) {
+                    self.collector.push(Queued::Frame(fast_remote_result_frame(self.id, &remote, &self.session_id)));
+                }
+            }
             Err(e) => self.error(&e),
         }
     }
@@ -255,25 +349,153 @@ impl PendingReplies {
 }
 
 pub(super) fn is_thenable(value: Value<'_>) -> bool {
-    value.as_object().is_some_and(|o| o.get("then").is_ok_and(|t| t.is_function()))
+    value.as_object().is_some_and(|o| o.get_atom("then").is_ok_and(|t| t.is_function()))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EvaluateParams {
-    expression: String,
+struct EvaluateParams<'a> {
+    #[serde(borrow)]
+    expression: Cow<'a, str>,
     context_id: Option<ExecutionContextId>,
     #[serde(default)]
     return_by_value: bool,
     #[serde(default)]
     await_promise: bool,
-    object_group: Option<String>,
+    #[serde(borrow)]
+    object_group: Option<Cow<'a, str>>,
     #[serde(default)]
     generate_preview: bool,
     /// The evaluation is a user gesture: the document gets sticky
     /// activation (Playwright sets it on every evaluation).
     #[serde(default)]
     user_gesture: bool,
+}
+
+fn fast_parse_evaluate(raw: &str) -> Option<EvaluateParams<'_>> {
+    let b = raw.as_bytes();
+    let mut i = msg::skip_json_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = msg::skip_json_ws(b, i + 1);
+    if b.get(i) == Some(&b'}') {
+        return None;
+    }
+    let mut expression: Option<&str> = None;
+    let mut context_id: Option<ExecutionContextId> = None;
+    let mut return_by_value = false;
+    let mut await_promise = false;
+    let mut object_group: Option<&str> = None;
+    let mut generate_preview = false;
+    let mut user_gesture = false;
+    let mut seen: u8 = 0;
+
+    loop {
+        let (key, next) = msg::scan_plain_str(raw, i)?;
+        i = msg::skip_json_ws(b, next);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i = msg::skip_json_ws(b, i + 1);
+        match key {
+            "expression" => {
+                if (seen & 1) != 0 {
+                    return None;
+                }
+                seen |= 1;
+                let (v, end) = msg::scan_plain_str(raw, i)?;
+                expression = Some(v);
+                i = end;
+            }
+            "contextId" => {
+                if (seen & 2) != 0 {
+                    return None;
+                }
+                seen |= 2;
+                if b[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    let (v, end) = msg::parse_i64_digits(b, i)?;
+                    context_id = Some(v);
+                    i = end;
+                }
+            }
+            "returnByValue" => {
+                if (seen & 4) != 0 {
+                    return None;
+                }
+                seen |= 4;
+                let (v, end) = msg::parse_json_bool(b, i)?;
+                return_by_value = v;
+                i = end;
+            }
+            "awaitPromise" => {
+                if (seen & 8) != 0 {
+                    return None;
+                }
+                seen |= 8;
+                let (v, end) = msg::parse_json_bool(b, i)?;
+                await_promise = v;
+                i = end;
+            }
+            "objectGroup" => {
+                if (seen & 16) != 0 {
+                    return None;
+                }
+                seen |= 16;
+                if b[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    let (v, end) = msg::scan_plain_str(raw, i)?;
+                    object_group = Some(v);
+                    i = end;
+                }
+            }
+            "generatePreview" => {
+                if (seen & 32) != 0 {
+                    return None;
+                }
+                seen |= 32;
+                let (v, end) = msg::parse_json_bool(b, i)?;
+                generate_preview = v;
+                i = end;
+            }
+            "userGesture" => {
+                if (seen & 64) != 0 {
+                    return None;
+                }
+                seen |= 64;
+                let (v, end) = msg::parse_json_bool(b, i)?;
+                user_gesture = v;
+                i = end;
+            }
+            _ => {
+                i = msg::skip_json_value(b, i, 0)?;
+            }
+        }
+        i = msg::skip_json_ws(b, i);
+        match b.get(i) {
+            Some(&b',') => i = msg::skip_json_ws(b, i + 1),
+            Some(&b'}') => {
+                i = msg::skip_json_ws(b, i + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    Some(EvaluateParams {
+        expression: Cow::Borrowed(expression?),
+        context_id,
+        return_by_value,
+        await_promise,
+        object_group: object_group.map(Cow::Borrowed),
+        generate_preview,
+        user_gesture,
+    })
 }
 
 /// CDP `userGesture`: activation of the document of `scope`'s realm.
@@ -286,13 +508,29 @@ fn with_user_gesture<R>(scope: &Scope<'_>, enabled: bool, run: impl FnOnce() -> 
     run()
 }
 
+struct CallFunctionOnParams<'a> {
+    /// Raw JSON string literal borrowed from the message: avoids unescaping/allocating
+    /// Playwright's ~40 KB declaration on every cache hit.
+    function_declaration: &'a str,
+    object_id: Option<Cow<'a, str>>,
+    execution_context_id: Option<ExecutionContextId>,
+    arguments: Vec<CallArgument>,
+    return_by_value: bool,
+    await_promise: bool,
+    object_group: Option<Cow<'a, str>>,
+    generate_preview: bool,
+    /// The evaluation is a user gesture: the document gets sticky
+    /// activation (Playwright sets it on every evaluation).
+    user_gesture: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CallFunctionOnParams<'a> {
-    /// Borrowed from the message: Playwright sends a ~40 KB declaration per call.
+struct SerdeCallFunctionOnParams<'a> {
     #[serde(borrow)]
-    function_declaration: std::borrow::Cow<'a, str>,
-    object_id: Option<String>,
+    function_declaration: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    object_id: Option<Cow<'a, str>>,
     execution_context_id: Option<ExecutionContextId>,
     #[serde(default)]
     arguments: Vec<CallArgument>,
@@ -300,19 +538,195 @@ struct CallFunctionOnParams<'a> {
     return_by_value: bool,
     #[serde(default)]
     await_promise: bool,
-    object_group: Option<String>,
+    #[serde(borrow)]
+    object_group: Option<Cow<'a, str>>,
     #[serde(default)]
     generate_preview: bool,
-    /// The evaluation is a user gesture: the document gets sticky
-    /// activation (Playwright sets it on every evaluation).
     #[serde(default)]
     user_gesture: bool,
 }
 
+fn fast_parse_call_function_on(raw: &str) -> Option<CallFunctionOnParams<'_>> {
+    let b = raw.as_bytes();
+    let mut i = msg::skip_json_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = msg::skip_json_ws(b, i + 1);
+    if b.get(i) == Some(&b'}') {
+        return None;
+    }
+    let mut function_declaration: Option<&str> = None;
+    let mut object_id: Option<&str> = None;
+    let mut execution_context_id: Option<ExecutionContextId> = None;
+    let mut arguments_raw: Option<&str> = None;
+    let mut return_by_value = false;
+    let mut await_promise = false;
+    let mut object_group: Option<&str> = None;
+    let mut generate_preview = false;
+    let mut user_gesture = false;
+    let mut seen: u16 = 0;
+
+    let parse_bool = |b: &[u8], pos: usize| -> Option<(bool, usize)> {
+        if b[pos..].starts_with(b"true") {
+            Some((true, pos + 4))
+        } else if b[pos..].starts_with(b"false") {
+            Some((false, pos + 5))
+        } else {
+            None
+        }
+    };
+
+    loop {
+        let (key, next) = msg::scan_plain_str(raw, i)?;
+        i = msg::skip_json_ws(b, next);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i = msg::skip_json_ws(b, i + 1);
+        match key {
+            "functionDeclaration" => {
+                if (seen & 1) != 0 {
+                    return None;
+                }
+                seen |= 1;
+                let end = msg::skip_json_string(b, i)?;
+                function_declaration = Some(&raw[i..end]);
+                i = end;
+            }
+            "objectId" => {
+                if (seen & 2) != 0 {
+                    return None;
+                }
+                seen |= 2;
+                if b[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    let (v, end) = msg::scan_plain_str(raw, i)?;
+                    object_id = Some(v);
+                    i = end;
+                }
+            }
+            "executionContextId" => {
+                if (seen & 4) != 0 {
+                    return None;
+                }
+                seen |= 4;
+                if b[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    let start = i;
+                    if b.get(i) == Some(&b'-') {
+                        i += 1;
+                    }
+                    let dstart = i;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == dstart || matches!(b.get(i), Some(b'.' | b'e' | b'E')) {
+                        return None;
+                    }
+                    execution_context_id = Some(raw[start..i].parse().ok()?);
+                }
+            }
+            "arguments" => {
+                if (seen & 8) != 0 {
+                    return None;
+                }
+                seen |= 8;
+                let end = msg::skip_json_value(b, i, 0)?;
+                arguments_raw = Some(&raw[i..end]);
+                i = end;
+            }
+            "returnByValue" => {
+                if (seen & 16) != 0 {
+                    return None;
+                }
+                seen |= 16;
+                let (v, end) = parse_bool(b, i)?;
+                return_by_value = v;
+                i = end;
+            }
+            "awaitPromise" => {
+                if (seen & 32) != 0 {
+                    return None;
+                }
+                seen |= 32;
+                let (v, end) = parse_bool(b, i)?;
+                await_promise = v;
+                i = end;
+            }
+            "objectGroup" => {
+                if (seen & 64) != 0 {
+                    return None;
+                }
+                seen |= 64;
+                if b[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    let (v, end) = msg::scan_plain_str(raw, i)?;
+                    object_group = Some(v);
+                    i = end;
+                }
+            }
+            "generatePreview" => {
+                if (seen & 128) != 0 {
+                    return None;
+                }
+                seen |= 128;
+                let (v, end) = parse_bool(b, i)?;
+                generate_preview = v;
+                i = end;
+            }
+            "userGesture" => {
+                if (seen & 256) != 0 {
+                    return None;
+                }
+                seen |= 256;
+                let (v, end) = parse_bool(b, i)?;
+                user_gesture = v;
+                i = end;
+            }
+            _ => {
+                i = msg::skip_json_value(b, i, 0)?;
+            }
+        }
+        i = msg::skip_json_ws(b, i);
+        match b.get(i) {
+            Some(&b',') => i = msg::skip_json_ws(b, i + 1),
+            Some(&b'}') => {
+                i = msg::skip_json_ws(b, i + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    let arguments = match arguments_raw {
+        Some(s) if s == "[]" => Vec::new(),
+        Some(s) => serde_json::from_str::<Vec<CallArgument>>(s).ok()?,
+        None => Vec::new(),
+    };
+    Some(CallFunctionOnParams {
+        function_declaration: function_declaration?,
+        object_id: object_id.map(Cow::Borrowed),
+        execution_context_id,
+        arguments,
+        return_by_value,
+        await_promise,
+        object_group: object_group.map(Cow::Borrowed),
+        generate_preview,
+        user_gesture,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GetPropertiesParams {
-    object_id: String,
+struct GetPropertiesParams<'a> {
+    #[serde(borrow)]
+    object_id: Cow<'a, str>,
     #[serde(default)]
     own_properties: bool,
     #[serde(default)]
@@ -325,7 +739,7 @@ struct GetPropertiesParams {
 
 #[derive(Serialize)]
 struct InternalPropertyDescriptor {
-    name: String,
+    name: Cow<'static, str>,
     value: RemoteObject,
 }
 
@@ -455,28 +869,43 @@ impl EngineHost {
             }
             "evaluate" => self.evaluate(cmd).map(|()| None),
             "callFunctionOn" => self.call_function_on(cmd).map(|()| None),
-            "getProperties" => self.get_properties(cmd).map(Some),
+            "getProperties" => self.get_properties(cmd).map(|()| None),
             "releaseObject" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct P {
-                    object_id: String,
-                }
-                let id = cmd.command.params::<P>()?.object_id;
+                let id = match cmd.command.raw_params().and_then(|r| msg::parse_single_string_param(r.get(), "objectId")) {
+                    Some(id) => Cow::Borrowed(id),
+                    None => {
+                        #[derive(Deserialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct P<'a> {
+                            #[serde(borrow)]
+                            object_id: Cow<'a, str>,
+                        }
+                        cmd.command.params_borrowed::<P<'_>>()?.object_id
+                    }
+                };
                 // Drop the handle outside the borrow: releasing may run GC work.
                 let released = self.session_mut(cmd.session_id)?.handles.borrow_mut().release(&id);
                 drop(released);
-                Ok(Some(json!({})))
+                self.collector.push(Queued::Frame(msg::empty_result_frame(cmd.command.id, Some(cmd.session_id))));
+                Ok(None)
             }
             "releaseObjectGroup" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct P {
-                    object_group: String,
-                }
-                let group = cmd.command.params::<P>()?.object_group;
+                let group =
+                    match cmd.command.raw_params().and_then(|r| msg::parse_single_string_param(r.get(), "objectGroup")) {
+                        Some(g) => Cow::Borrowed(g),
+                        None => {
+                            #[derive(Deserialize)]
+                            #[serde(rename_all = "camelCase")]
+                            struct P<'a> {
+                                #[serde(borrow)]
+                                object_group: Cow<'a, str>,
+                            }
+                            cmd.command.params_borrowed::<P<'_>>()?.object_group
+                        }
+                    };
                 self.session_mut(cmd.session_id)?.handles.borrow_mut().release_group(&group);
-                Ok(Some(json!({})))
+                self.collector.push(Queued::Frame(msg::empty_result_frame(cmd.command.id, Some(cmd.session_id))));
+                Ok(None)
             }
             _ => Err(CdpError::unsupported(&cmd.command.method)),
         }
@@ -535,27 +964,91 @@ impl EngineHost {
     }
 
     fn evaluate(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<()> {
-        let p: EvaluateParams = cmd.command.params()?;
+        let p: EvaluateParams<'_> = match cmd.command.raw_params().and_then(|r| fast_parse_evaluate(r.get())) {
+            Some(p) => p,
+            None => cmd.command.params_borrowed()?,
+        };
         let realm = self.target_realm(cmd.page, p.context_id)?;
-        let group = p.object_group.map(Rc::from);
-        let reply = self.reply_for(cmd, p.return_by_value, p.generate_preview, group, &realm)?;
+        let context = context_id(realm.id());
+        let handles =
+            self.sessions.get(cmd.session_id).ok_or_else(|| CdpError::server("session is gone"))?.handles.clone();
         let exception_id = self.next_exception_id();
         let scope = realm.scope().map_err(remote::js_to_cdp)?;
         let eval = crate::perf::span("js.eval");
         // DevTools evaluation is exempt from the page's Trusted Types eval/Function checks, as
         // Chrome exempts it from CSP: a driver's own code compiles on enforcing pages too.
-        let evaluated = with_user_gesture(&scope, p.user_gesture, || scope.compile_exempt(|| scope.eval(&p.expression, None, 1)));
+        let evaluated = with_user_gesture(&scope, p.user_gesture, || {
+            scope.compile_exempt(|| scope.eval(&p.expression, None, 1))
+        });
         drop(eval);
         match evaluated {
-            Ok(value) => reply.settle(&self.pending, &scope, value, p.await_promise, exception_id),
-            Err(pyro_js::JsError::Terminated) => reply.error(&terminated()),
-            Err(error) => reply.exception(&scope, &error.details(&scope), exception_id),
+            Ok(value) => {
+                if !p.await_promise || !is_thenable(value) {
+                    let describe = crate::perf::span("remote.describe");
+                    let result = remote::describe(&scope, value, p.return_by_value).map(|mut d| {
+                        if p.generate_preview && d.keep.is_some() {
+                            remote::add_preview(&scope, value, &mut d.remote);
+                        }
+                        d
+                    });
+                    drop(describe);
+                    let _t = crate::perf::span("remote.register+reply");
+                    match result.and_then(|d| remote::register(d, &handles, context, p.object_group.as_deref())) {
+                        Ok(remote) => self.collector.push(Queued::Frame(fast_remote_result_frame(
+                            cmd.command.id,
+                            &remote,
+                            cmd.session_id,
+                        ))),
+                        Err(e) => self.collector.push(Queued::Frame(msg::error_frame(
+                            Some(cmd.command.id),
+                            &e,
+                            Some(cmd.session_id),
+                        ))),
+                    }
+                } else {
+                    let group = p.object_group.as_deref().map(Rc::from);
+                    let reply = self.reply_for(cmd, p.return_by_value, p.generate_preview, group, &realm)?;
+                    reply.settle(&self.pending, &scope, value, true, exception_id);
+                }
+            }
+            Err(pyro_js::JsError::Terminated) => {
+                self.collector.push(Queued::Frame(msg::error_frame(
+                    Some(cmd.command.id),
+                    &terminated(),
+                    Some(cmd.session_id),
+                )));
+            }
+            Err(error) => {
+                let details = remote::exception_details(&scope, &error.details(&scope), exception_id, Some(context));
+                let result = details.exception.clone().unwrap_or_else(RemoteObject::undefined);
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &ResultBody { result: &result, exception_details: Some(&details) },
+                    Some(cmd.session_id),
+                )));
+            }
         }
         Ok(())
     }
 
     fn call_function_on(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<()> {
-        let p: CallFunctionOnParams<'_> = cmd.command.params_borrowed()?;
+        let p: CallFunctionOnParams<'_> = match cmd.command.raw_params().and_then(|r| fast_parse_call_function_on(r.get())) {
+            Some(p) => p,
+            None => {
+                let s: SerdeCallFunctionOnParams<'_> = cmd.command.params_borrowed()?;
+                CallFunctionOnParams {
+                    function_declaration: s.function_declaration.get(),
+                    object_id: s.object_id,
+                    execution_context_id: s.execution_context_id,
+                    arguments: s.arguments,
+                    return_by_value: s.return_by_value,
+                    await_promise: s.await_promise,
+                    object_group: s.object_group,
+                    generate_preview: s.generate_preview,
+                    user_gesture: s.user_gesture,
+                }
+            }
+        };
         let handles =
             self.sessions.get(cmd.session_id).ok_or_else(|| CdpError::server("session is gone"))?.handles.clone();
         // The target object decides the realm (and, unless overridden, the
@@ -574,8 +1067,6 @@ impl EngineHost {
             None => return Err(CdpError::invalid_params("Either objectId or executionContextId must be specified")),
         };
         let context = context_id(realm.id());
-        let group = p.object_group.map(Rc::from).or(inherited_group);
-        let reply = self.reply_for(cmd, p.return_by_value, p.generate_preview, group, &realm)?;
         let exception_id = self.next_exception_id();
         let scope = realm.scope().map_err(remote::js_to_cdp)?;
         // Arguments live on the heap while the function source is compiled
@@ -587,19 +1078,72 @@ impl EngineHost {
         }
         let call = crate::perf::span("js.call_function");
         let called = with_user_gesture(&scope, p.user_gesture, || {
-            scope.compile_exempt(|| scope.call_function_rooted(&p.function_declaration, this.as_deref(), &args))
-        });
+            scope.compile_exempt(|| {
+                scope.call_function_rooted_raw(
+                    p.function_declaration,
+                    || {
+                        serde_json::from_str::<String>(p.function_declaration)
+                            .map_err(|e| CdpError::invalid_params(format!("Invalid parameters: {e}")))
+                    },
+                    this.as_deref(),
+                    &args,
+                )
+            })
+        })?;
         drop(call);
         match called {
-            Ok(value) => reply.settle(&self.pending, &scope, value, p.await_promise, exception_id),
-            Err(pyro_js::JsError::Terminated) => reply.error(&terminated()),
-            Err(error) => reply.exception(&scope, &error.details(&scope), exception_id),
+            Ok(value) => {
+                if !p.await_promise || !is_thenable(value) {
+                    let describe = crate::perf::span("remote.describe");
+                    let result = remote::describe(&scope, value, p.return_by_value).map(|mut d| {
+                        if p.generate_preview && d.keep.is_some() {
+                            remote::add_preview(&scope, value, &mut d.remote);
+                        }
+                        d
+                    });
+                    drop(describe);
+                    let group_ref = p.object_group.as_deref().or(inherited_group.as_deref());
+                    let _t = crate::perf::span("remote.register+reply");
+                    match result.and_then(|d| remote::register(d, &handles, context, group_ref)) {
+                        Ok(remote) => self.collector.push(Queued::Frame(fast_remote_result_frame(
+                            cmd.command.id,
+                            &remote,
+                            cmd.session_id,
+                        ))),
+                        Err(e) => self.collector.push(Queued::Frame(msg::error_frame(
+                            Some(cmd.command.id),
+                            &e,
+                            Some(cmd.session_id),
+                        ))),
+                    }
+                } else {
+                    let group = p.object_group.as_deref().map(Rc::from).or(inherited_group);
+                    let reply = self.reply_for(cmd, p.return_by_value, p.generate_preview, group, &realm)?;
+                    reply.settle(&self.pending, &scope, value, true, exception_id);
+                }
+            }
+            Err(pyro_js::JsError::Terminated) => {
+                self.collector.push(Queued::Frame(msg::error_frame(
+                    Some(cmd.command.id),
+                    &terminated(),
+                    Some(cmd.session_id),
+                )));
+            }
+            Err(error) => {
+                let details = remote::exception_details(&scope, &error.details(&scope), exception_id, Some(context));
+                let result = details.exception.clone().unwrap_or_else(RemoteObject::undefined);
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &ResultBody { result: &result, exception_details: Some(&details) },
+                    Some(cmd.session_id),
+                )));
+            }
         }
         Ok(())
     }
 
-    fn get_properties(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<serde_json::Value> {
-        let p: GetPropertiesParams = cmd.command.params()?;
+    fn get_properties(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<()> {
+        let p: GetPropertiesParams<'_> = cmd.command.params_borrowed()?;
         let handles =
             self.sessions.get(cmd.session_id).ok_or_else(|| CdpError::server("session is gone"))?.handles.clone();
         let (context, parent, group) = {
@@ -618,94 +1162,174 @@ impl EngineHost {
             }
             Ok(d)
         };
-        let list = scope.own_properties(object, p.own_properties).map_err(remote::js_to_cdp)?;
-        let len = list.get("length").and_then(|l| l.to_number()).map_err(remote::js_to_cdp)? as u32;
-        let mut collected: Vec<(PropertyDescriptor, Vec<(Described, Slot)>)> = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            let entry = list.get_index(i).map_err(remote::js_to_cdp)?;
-            let entry = entry.as_object().ok_or_else(|| CdpError::server("malformed property descriptor"))?;
-            let flag = |k: &str| entry.get(k).map(|v| v.to_bool()).unwrap_or(false);
-            let present = |k: &str| entry.has(k);
-            let is_accessor = present("get") || present("set");
+        let flat = scope.own_properties_flat(object, p.own_properties).map_err(remote::js_to_cdp)?;
+        let len = flat.get_atom("length").and_then(|l| l.to_number()).map_err(remote::js_to_cdp)? as u32;
+        #[derive(Clone, Copy)]
+        enum PropSlot {
+            Value,
+            Get,
+            Set,
+            Symbol,
+        }
+        let mut result: Vec<PropertyDescriptor> = Vec::with_capacity((len / 3) as usize);
+        let mut pending_handles: Vec<(usize, PropSlot, Persistent)> = Vec::new();
+        let mut idx = 0u32;
+        while idx + 1 < len {
+            let name_idx = idx;
+            let flags = flat.get_index(idx + 1).and_then(|v| v.to_number()).map_err(remote::js_to_cdp)? as u32;
+            idx += 2;
+            let has_val = (flags & 16) != 0;
+            let has_get = (flags & 32) != 0;
+            let has_set = (flags & 64) != 0;
+            let has_sym = (flags & 128) != 0;
+            let val_idx = if has_val { let i = idx; idx += 1; Some(i) } else { None };
+            let get_idx = if has_get { let i = idx; idx += 1; Some(i) } else { None };
+            let set_idx = if has_set { let i = idx; idx += 1; Some(i) } else { None };
+            let sym_idx = if has_sym { let i = idx; idx += 1; Some(i) } else { None };
+            let is_accessor = has_get || has_set;
             if p.accessor_properties_only && !is_accessor {
                 continue;
             }
-            let name = entry.get("name").ok().and_then(|n| n.as_string()).unwrap_or_default();
+            let name = flat.get_index(name_idx).ok().and_then(|n| n.as_string()).unwrap_or_default();
             if p.non_indexed_properties_only
-                && !present("symbol")
+                && !has_sym
                 && name.parse::<u32>().is_ok_and(|i| i.to_string() == name)
             {
                 continue;
             }
-            let mut parts = Vec::new();
-            for (key, slot) in
-                [("value", Slot::Value), ("get", Slot::Get), ("set", Slot::Set), ("symbol", Slot::Symbol)]
-            {
-                if present(key) {
-                    let v = entry.get(key).map_err(remote::js_to_cdp)?;
-                    parts.push((describe(v)?, slot));
-                } else if is_accessor && matches!(slot, Slot::Get | Slot::Set) {
-                    // Chrome reports the missing half of an accessor as undefined.
-                    parts.push((Described { remote: RemoteObject::undefined(), keep: None }, slot));
+            let prop_i = result.len();
+            let value = if let Some(i) = val_idx {
+                let d = describe(flat.get_index(i).map_err(remote::js_to_cdp)?)?;
+                if let Some(keep) = d.keep {
+                    pending_handles.push((prop_i, PropSlot::Value, keep));
                 }
-            }
-            collected.push((
-                PropertyDescriptor {
-                    name,
-                    value: None,
-                    writable: (!is_accessor).then(|| flag("writable")),
-                    get: None,
-                    set: None,
-                    configurable: flag("configurable"),
-                    enumerable: flag("enumerable"),
-                    is_own: flag("isOwn"),
-                    symbol: None,
-                },
-                parts,
-            ));
+                Some(d.remote)
+            } else {
+                None
+            };
+            let get = if let Some(i) = get_idx {
+                let d = describe(flat.get_index(i).map_err(remote::js_to_cdp)?)?;
+                if let Some(keep) = d.keep {
+                    pending_handles.push((prop_i, PropSlot::Get, keep));
+                }
+                Some(d.remote)
+            } else if is_accessor {
+                Some(RemoteObject::undefined())
+            } else {
+                None
+            };
+            let set = if let Some(i) = set_idx {
+                let d = describe(flat.get_index(i).map_err(remote::js_to_cdp)?)?;
+                if let Some(keep) = d.keep {
+                    pending_handles.push((prop_i, PropSlot::Set, keep));
+                }
+                Some(d.remote)
+            } else if is_accessor {
+                Some(RemoteObject::undefined())
+            } else {
+                None
+            };
+            let symbol = if let Some(i) = sym_idx {
+                let d = describe(flat.get_index(i).map_err(remote::js_to_cdp)?)?;
+                if let Some(keep) = d.keep {
+                    pending_handles.push((prop_i, PropSlot::Symbol, keep));
+                }
+                Some(d.remote)
+            } else {
+                None
+            };
+            result.push(PropertyDescriptor {
+                name,
+                value,
+                writable: (!is_accessor).then(|| (flags & 1) != 0),
+                get,
+                set,
+                configurable: (flags & 2) != 0,
+                enumerable: (flags & 4) != 0,
+                is_own: (flags & 8) != 0,
+                symbol,
+            });
         }
         // Internal slots ([[Prototype]], [[PrimitiveValue]], [[Entries]],
         // a promise's state); not with accessorPropertiesOnly, as Chrome.
-        let mut internal: Vec<(String, Described)> = Vec::new();
+        let mut internal_properties: Vec<InternalPropertyDescriptor> = Vec::new();
+        let mut internal_handles: Vec<(usize, Persistent)> = Vec::new();
         if !p.accessor_properties_only {
-            let pairs = scope.internal_properties(object, true).map_err(remote::js_to_cdp)?;
-            let n = pairs.get("length").and_then(|l| l.to_number()).map_err(remote::js_to_cdp)? as u32;
-            for i in 0..n {
-                let Some(pair) = pairs.get_index(i).ok().and_then(|v| v.as_object()) else { continue };
-                let name = pair.get_index(0).ok().and_then(|n| n.as_string()).unwrap_or_default();
-                let value = pair.get_index(1).map_err(remote::js_to_cdp)?;
-                internal.push((name, describe(value)?));
-            }
-            if let Some((state, result)) = remote::promise_state(&scope, object.value()) {
-                internal.push(("[[PromiseState]]".to_owned(), describe(scope.string(&state))?));
-                if let Some(result) = result {
-                    internal.push(("[[PromiseResult]]".to_owned(), describe(result.get(&scope))?));
+            if scope.is_plain_object(object.value()) {
+                let d = describe(object.prototype())?;
+                if let Some(keep) = d.keep {
+                    internal_handles.push((0, keep));
+                }
+                internal_properties.push(InternalPropertyDescriptor {
+                    name: Cow::Borrowed("[[Prototype]]"),
+                    value: d.remote,
+                });
+            } else {
+                let pairs = scope.internal_properties(object, true).map_err(remote::js_to_cdp)?;
+                let n = pairs.get_atom("length").and_then(|l| l.to_number()).map_err(remote::js_to_cdp)? as u32;
+                for i in 0..n {
+                    let Some(pair) = pairs.get_index(i).ok().and_then(|v| v.as_object()) else { continue };
+                    let name = pair.get_index(0).ok().and_then(|n| n.as_string()).unwrap_or_default();
+                    let value = pair.get_index(1).map_err(remote::js_to_cdp)?;
+                    let d = describe(value)?;
+                    if let Some(keep) = d.keep {
+                        internal_handles.push((internal_properties.len(), keep));
+                    }
+                    internal_properties.push(InternalPropertyDescriptor { name: Cow::Owned(name), value: d.remote });
+                }
+                if let Some((state, res)) = remote::promise_state(&scope, object.value()) {
+                    let d = describe(scope.string(&state))?;
+                    internal_properties.push(InternalPropertyDescriptor {
+                        name: Cow::Borrowed("[[PromiseState]]"),
+                        value: d.remote,
+                    });
+                    if let Some(res) = res {
+                        let d = describe(res.get(&scope))?;
+                        if let Some(keep) = d.keep {
+                            internal_handles.push((internal_properties.len(), keep));
+                        }
+                        internal_properties.push(InternalPropertyDescriptor {
+                            name: Cow::Borrowed("[[PromiseResult]]"),
+                            value: d.remote,
+                        });
+                    }
                 }
             }
         }
-        let mut result = Vec::with_capacity(collected.len());
-        for (mut descriptor, parts) in collected {
-            for (described, slot) in parts {
-                // Property handles inherit the object's group (CDP semantics).
-                let remote = remote::register(described, &handles, context, group.as_deref())?;
-                match slot {
-                    Slot::Value => descriptor.value = Some(remote),
-                    Slot::Get => descriptor.get = Some(remote),
-                    Slot::Set => descriptor.set = Some(remote),
-                    Slot::Symbol => descriptor.symbol = Some(remote),
+        if !pending_handles.is_empty() || !internal_handles.is_empty() {
+            let group_ref = group.as_deref();
+            let mut table = handles.borrow_mut();
+            // Property handles inherit the object's group (CDP semantics).
+            for (prop_i, slot, keep) in pending_handles {
+                let id = table.insert(context, group_ref, Rc::new(keep))?;
+                let target = match slot {
+                    PropSlot::Value => result[prop_i].value.as_mut(),
+                    PropSlot::Get => result[prop_i].get.as_mut(),
+                    PropSlot::Set => result[prop_i].set.as_mut(),
+                    PropSlot::Symbol => result[prop_i].symbol.as_mut(),
+                };
+                if let Some(remote) = target {
+                    remote.object_id = Some(id);
                 }
             }
-            result.push(descriptor);
+            for (idx, keep) in internal_handles {
+                let id = table.insert(context, group_ref, Rc::new(keep))?;
+                internal_properties[idx].value.object_id = Some(id);
+            }
         }
-        if internal.is_empty() {
-            return Ok(json!({ "result": result }));
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GetPropertiesResult {
+            result: Vec<PropertyDescriptor>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            internal_properties: Vec<InternalPropertyDescriptor>,
         }
-        let mut internal_properties = Vec::with_capacity(internal.len());
-        for (name, described) in internal {
-            let value = remote::register(described, &handles, context, group.as_deref())?;
-            internal_properties.push(InternalPropertyDescriptor { name, value });
-        }
-        Ok(json!({ "result": result, "internalProperties": internal_properties }))
+        self.collector.push(Queued::Frame(msg::result_frame(
+            cmd.command.id,
+            &GetPropertiesResult { result, internal_properties },
+            Some(cmd.session_id),
+        )));
+        Ok(())
     }
 
     fn next_exception_id(&mut self) -> i64 {
@@ -793,14 +1417,6 @@ impl EngineHost {
             );
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    Value,
-    Get,
-    Set,
-    Symbol,
 }
 
 fn terminated() -> CdpError {

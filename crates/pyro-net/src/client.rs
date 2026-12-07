@@ -316,13 +316,50 @@ enum Cmd {
     WebTransport(Box<webtransport::Start>),
 }
 
+struct IoChannel {
+    sender: mpsc::UnboundedSender<Cmd>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Allowed to spawn the I/O thread on demand (initially true, cleared while
+    /// suspended for fork or dropped, restored by [`resume_after_fork`]).
+    can_spawn: bool,
+    shared: Arc<Shared>,
+    cookies: Arc<Mutex<CookieJar>>,
+}
+
+impl IoChannel {
+    fn ensure_io_thread(&mut self) -> std::io::Result<()> {
+        if self.thread.is_some() {
+            return Ok(());
+        }
+        if !self.can_spawn || self.shared.suspending.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("network thread stopped"));
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (s2, c2) = (self.shared.clone(), self.cookies.clone());
+        let thread = std::thread::Builder::new().name("pyro-net-io".into()).spawn(move || io_main(rx, s2, c2))?;
+        self.sender = tx;
+        self.thread = Some(thread);
+        self.can_spawn = false;
+        Ok(())
+    }
+
+    fn send(&mut self, cmd: Cmd) -> Result<(), mpsc::error::SendError<Cmd>> {
+        if matches!(cmd, Cmd::Cancel(_)) && self.thread.is_none() {
+            return Ok(());
+        }
+        if self.ensure_io_thread().is_err() {
+            return Err(mpsc::error::SendError(cmd));
+        }
+        self.sender.send(cmd)
+    }
+}
+
 struct Inner {
-    /// Replaced when the I/O thread restarts after a fork ([`suspend_for_fork`]).
-    tx: Mutex<mpsc::UnboundedSender<Cmd>>,
+    /// Channel and lazily-spawned I/O thread handle (`ensure_io_thread`).
+    tx: Mutex<IoChannel>,
     next_id: AtomicU64,
     cookies: Arc<Mutex<CookieJar>>,
     shared: Arc<Shared>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     activity: Arc<Mutex<ActivityMap>>,
     /// Requests paused at the request stage off the I/O thread
     /// ([`LocalPause`]), until their decision arrives.
@@ -898,15 +935,25 @@ impl Drop for Inner {
         self.abort_local();
         // Closing the channel stops the I/O loop, which fails in-flight
         // requests with `Aborted` before exiting.
-        let (dead, _) = mpsc::unbounded_channel();
-        *self.tx.get_mut().unwrap_or_else(|e| e.into_inner()) = dead;
-        if let Some(t) = self.thread.lock().unwrap().take() {
+        let thread = {
+            let io = self.tx.get_mut().unwrap_or_else(|e| e.into_inner());
+            io.can_spawn = false;
+            if !io.sender.is_closed() {
+                let (dead, _) = mpsc::unbounded_channel();
+                io.sender = dead;
+            }
+            io.thread.take()
+        };
+        if let Some(t) = thread {
             // The last handle may go on the I/O thread itself (a sink or an
             // upgraded `RequestCanceller` there owned it). A thread cannot
             // join itself: its loop ends once it is back at the closed channel.
             if t.thread().id() != std::thread::current().id() {
                 let _ = t.join();
             }
+        } else {
+            // No live I/O thread ran `CloseObservers`, so close observers now.
+            self.shared.observers.close();
         }
     }
 }
@@ -939,7 +986,7 @@ impl RequestCanceller {
 
 impl NetClient {
     pub fn new(config: NetConfig) -> std::io::Result<Self> {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (dead, _) = mpsc::unbounded_channel();
         let cache = crate::cache::HttpCache::new(config.http_cache_max_bytes, config.http_cache_max_entry_bytes);
         let proxy = config.proxy.clone().map(|p| Arc::new(ProxyState::new(p)));
         let shared = Arc::new(Shared {
@@ -968,14 +1015,17 @@ impl NetClient {
             tls: ContextTls::new(),
         });
         let cookies = Arc::new(Mutex::new(CookieJar::new()));
-        let (s2, c2) = (shared.clone(), cookies.clone());
-        let thread = std::thread::Builder::new().name("pyro-net-io".into()).spawn(move || io_main(rx, s2, c2))?;
         let inner = Arc::new(Inner {
-            tx: Mutex::new(tx),
+            tx: Mutex::new(IoChannel {
+                sender: dead,
+                thread: None,
+                can_spawn: true,
+                shared: shared.clone(),
+                cookies: cookies.clone(),
+            }),
             next_id: AtomicU64::new(1),
             cookies,
             shared,
-            thread: Mutex::new(Some(thread)),
             activity: Arc::default(),
             local: Mutex::default(),
             cancel_hooks: Mutex::default(),
@@ -1350,6 +1400,11 @@ impl Inner {
         Some(interceptor)
     }
 
+    #[allow(dead_code)]
+    fn ensure_io_thread(&self) -> std::io::Result<()> {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).ensure_io_thread()
+    }
+
     fn send_fetch(&self, id: RequestId, req: Box<Request>, sink: ResponseSink, start: Instant, staged: Option<Staged>) {
         let sent = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Fetch(id, req, sink, start, staged));
         if let Err(mpsc::error::SendError(Cmd::Fetch(_, _, mut sink, _, _))) = sent {
@@ -1359,8 +1414,13 @@ impl Inner {
 
     /// Fails every request paused off the I/O thread with `Aborted`.
     fn abort_local(&self) {
-        let paused: Vec<Arc<LocalPause>> =
-            self.local.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, pause)| pause).collect();
+        let paused: Vec<Arc<LocalPause>> = {
+            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            if local.is_empty() {
+                return;
+            }
+            local.drain().map(|(_, pause)| pause).collect()
+        };
         for pause in paused {
             pause.abort(&self.shared);
         }
@@ -1771,30 +1831,34 @@ pub fn suspend_for_fork() {
     let clients: Vec<Arc<Inner>> =
         CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|c| c.upgrade()).collect();
     for inner in clients {
-        inner.shared.suspending.store(true, Ordering::Relaxed);
+        inner.shared.suspending.store(true, Ordering::Release);
         inner.abort_local();
-        let (dead, _) = mpsc::unbounded_channel();
-        *inner.tx.lock().unwrap_or_else(|e| e.into_inner()) = dead;
-        if let Some(t) = inner.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let thread = {
+            let mut io = inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+            io.can_spawn = false;
+            if !io.sender.is_closed() {
+                let (dead, _) = mpsc::unbounded_channel();
+                io.sender = dead;
+            }
+            io.thread.take()
+        };
+        if let Some(t) = thread {
             let _ = t.join();
         }
     }
 }
 
-/// Restarts the I/O threads [`suspend_for_fork`] stopped.
+/// Allows I/O threads stopped by [`suspend_for_fork`] to restart lazily on
+/// the first real network command.
 pub fn resume_after_fork() -> std::io::Result<()> {
     let clients: Vec<Arc<Inner>> =
         CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|c| c.upgrade()).collect();
     for inner in clients {
-        let mut thread = inner.thread.lock().unwrap_or_else(|e| e.into_inner());
-        if thread.is_some() {
-            continue;
+        let mut io = inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+        inner.shared.suspending.store(false, Ordering::Release);
+        if io.thread.is_none() {
+            io.can_spawn = true;
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        let (s2, c2) = (inner.shared.clone(), inner.cookies.clone());
-        *thread = Some(std::thread::Builder::new().name("pyro-net-io".into()).spawn(move || io_main(rx, s2, c2))?);
-        *inner.tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
-        inner.shared.suspending.store(false, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1846,7 +1910,7 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
     struct CloseObservers(Arc<Shared>);
     impl Drop for CloseObservers {
         fn drop(&mut self) {
-            if !self.0.suspending.load(Ordering::Relaxed) {
+            if !self.0.suspending.load(Ordering::Acquire) {
                 self.0.observers.close();
             }
         }
@@ -5617,5 +5681,121 @@ mod location_tests {
         assert_eq!(join("top.txt?%\u{2603}".as_bytes()), "http://a.test/dir/top.txt?%%E2%98%83");
         assert_eq!(join(b"top.txt?\xFF"), "http://a.test/dir/top.txt?%FF");
         assert_eq!(join(b"/plain"), "http://a.test/plain");
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    fn has_thread(client: &NetClient) -> bool {
+        client.inner.tx.lock().unwrap().thread.is_some()
+    }
+
+    #[test]
+    fn lazy_io_thread_starts_on_first_real_command_and_closes_observers_on_drop() {
+        let client = NetClient::new(NetConfig::default()).unwrap();
+        let sub = client.subscribe();
+        assert!(!has_thread(&client), "no I/O thread before real network activity");
+
+        // Cancelling without a live I/O thread does not spawn one.
+        let id = client.next_request_id();
+        client.cancel(id);
+        assert!(!has_thread(&client));
+
+        // Dropping without ever spawning the I/O thread still closes observers.
+        drop(client);
+        assert!(matches!(sub.try_recv(), Err(crate::SubscriptionError::Closed)));
+    }
+
+    #[test]
+    fn suspend_and_resume_keep_io_thread_lazy_until_real_request() {
+        const CHILD: &str = "PYRO_NET_LAZY_FORK_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "client::fork_tests::suspend_and_resume_keep_io_thread_lazy_until_real_request", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let client = NetClient::new(NetConfig::default()).unwrap();
+        let sub = client.subscribe();
+        // Repeated suspend when thread is None is a no-op.
+        suspend_for_fork();
+        assert!(!has_thread(&client));
+        resume_after_fork().unwrap();
+        assert!(!has_thread(&client), "resume_after_fork must stay lazy");
+
+        // Cancel remains a no-op with no I/O thread.
+        let id = client.next_request_id();
+        client.cancel(id);
+        assert!(!has_thread(&client));
+
+        // First real fetch spawns the I/O thread and delivers events.
+        let data_url = Url::parse("data:text/plain,hello").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        client.fetch(
+            Request::get(data_url, Destination::Fetch),
+            Box::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        assert!(has_thread(&client), "fetch must spawn the I/O thread lazily");
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, ResponseEvent::Finished { .. }) {
+                saw_finished = true;
+                break;
+            }
+        }
+        assert!(saw_finished);
+
+        // Suspend stops the live I/O thread while keeping observers open across resume.
+        suspend_for_fork();
+        assert!(!has_thread(&client));
+        assert!(!matches!(sub.try_recv(), Err(crate::SubscriptionError::Closed)));
+        resume_after_fork().unwrap();
+        assert!(!has_thread(&client), "resume_after_fork after live suspend must still be lazy");
+
+        // Second suspend with thread already None is a safe no-op.
+        suspend_for_fork();
+        resume_after_fork().unwrap();
+        assert!(!has_thread(&client));
+
+        // Real request after resume works again.
+        let (tx, rx) = std::sync::mpsc::channel();
+        client.fetch(
+            Request::get(Url::parse("data:text/plain,again").unwrap(), Destination::Fetch),
+            Box::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        assert!(has_thread(&client));
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, ResponseEvent::Finished { .. }) {
+                saw_finished = true;
+                break;
+            }
+        }
+        assert!(saw_finished);
+
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match sub.try_recv() {
+                Err(crate::SubscriptionError::Closed) => break,
+                _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                other => panic!("observers did not close: {other:?}"),
+            }
+        }
     }
 }

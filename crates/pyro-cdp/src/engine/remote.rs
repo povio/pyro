@@ -5,6 +5,7 @@
 //! caller inserts it afterwards. Running JavaScript can drain microtasks,
 //! which may run other pending CDP replies that use the same table.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -91,11 +92,35 @@ pub(crate) fn describe(scope: &Scope<'_>, value: Value<'_>, by_value: bool) -> C
             plain(RemoteObject {
                 kind: "bigint",
                 unserializable_value: Some(format!("{digits}n")),
-                description: Some(format!("{digits}n")),
+                description: Some(Cow::Owned(format!("{digits}n"))),
                 ..RemoteObject::default()
             })
         }
         JsType::Symbol | JsType::Object => {
+            if by_value && value.ty() == JsType::Object {
+                let fast_kind = if scope.is_plain_object(value) {
+                    Some(None)
+                } else if value.is_array() {
+                    Some(Some("array"))
+                } else {
+                    None
+                };
+                if let Some(subtype) = fast_kind {
+                    let json = match value.to_json(0) {
+                        Ok(Some(text)) => serde_json::value::RawValue::from_string(text).ok(),
+                        _ => None,
+                    };
+                    return match json {
+                        Some(json) => plain(RemoteObject {
+                            kind: "object",
+                            subtype,
+                            value: Some(RemoteValue::Raw(json)),
+                            ..RemoteObject::default()
+                        }),
+                        None => Err(CdpError::server("Object couldn't be returned by value")),
+                    };
+                }
+            }
             if !by_value {
                 // Native fast path for the handle-returning cases Playwright hits
                 // most: DOM wrappers and ordinary objects. Everything else (arrays,
@@ -108,19 +133,22 @@ pub(crate) fn describe(scope: &Scope<'_>, value: Value<'_>, by_value: bool) -> C
                         remote: RemoteObject {
                             kind: "object",
                             subtype: node.is_some().then_some("node"),
-                            class_name: Some(name.to_owned()),
-                            description: Some(node.unwrap_or_else(|| name.to_owned())),
+                            class_name: Some(Cow::Borrowed(name)),
+                            description: Some(match node {
+                                Some(n) => Cow::Owned(n),
+                                None => Cow::Borrowed(name),
+                            }),
                             ..RemoteObject::default()
                         },
                         keep: Some(Persistent::new(scope, value)),
                     });
                 }
-                if scope.is_plain_object(value) {
+                if scope.is_plain_object(value) || scope.is_object_prototype(value) {
                     return Ok(Described {
                         remote: RemoteObject {
                             kind: "object",
-                            class_name: Some("Object".to_owned()),
-                            description: Some("Object".to_owned()),
+                            class_name: Some(Cow::Borrowed("Object")),
+                            description: Some(Cow::Borrowed("Object")),
                             ..RemoteObject::default()
                         },
                         keep: Some(Persistent::new(scope, value)),
@@ -155,8 +183,8 @@ pub(crate) fn describe(scope: &Scope<'_>, value: Value<'_>, by_value: bool) -> C
                 remote: RemoteObject {
                     kind,
                     subtype,
-                    class_name: d.class_name,
-                    description: description.or(d.description),
+                    class_name: d.class_name.map(Cow::Owned),
+                    description: description.or(d.description).map(Cow::Owned),
                     ..RemoteObject::default()
                 },
                 keep: Some(Persistent::new(scope, value)),
@@ -276,7 +304,7 @@ pub(crate) fn exception_details(
     };
     if is_error_object {
         let name = exception.name.as_deref().unwrap_or("Error");
-        remote.description = Some(v8_style_description(name, &exception.message, &frames));
+        remote.description = Some(v8_style_description(name, &exception.message, &frames).into());
     }
     let (line, column) = match frames.first() {
         Some(f) if f.line_number >= 0 => (f.line_number, f.column_number.max(0)),

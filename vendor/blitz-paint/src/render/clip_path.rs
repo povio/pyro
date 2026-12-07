@@ -1021,10 +1021,10 @@ impl ElementCx<'_, '_> {
             None => {
                 // pyro: another document's `<clipPath>` still loading clips everything (an empty
                 // path, as Chromium has it; WPT css-masking `clip-path-url-reference-empty-while-loading`).
-                if external_loading(&self.element.reference_images, url) {
+                if external_loading(self.element.reference_images(), url) {
                     return Some(ElementClip::Nothing);
                 }
-                let (source, id) = external_reference(&self.element.reference_images, url)?;
+                let (source, id) = external_reference(self.element.reference_images(), url)?;
                 let (name, units) = blitz_dom::node::svg_source_element(&source, &id, "clipPathUnits")?;
                 if name != "clipPath" {
                     return None;
@@ -1786,7 +1786,7 @@ fn layered_filter(
         return None;
     }
     let current_color = style.clone_color();
-    let references = node.element_data().map_or(&[][..], |element| &element.reference_images[..]);
+    let references = node.element_data().map_or(&[][..], |element| element.reference_images());
     if let Some(steps) = crate::filters::filter_steps(list, scale, &current_color, dom, size, references, false) {
         return Some(steps);
     }

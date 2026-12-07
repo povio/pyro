@@ -266,7 +266,7 @@ pub(crate) struct GlyphCache {
 }
 
 impl GlyphCache {
-    const MAX_ENTRIES: usize = 16384;
+    const MAX_ENTRIES: usize = 4096;
 
     pub(crate) fn get(&self, key: &GlyphKey<'_>) -> Option<(&harfrust::GlyphBuffer, RunMetrics)> {
         self.entries
@@ -285,6 +285,9 @@ impl GlyphCache {
         if self.len >= Self::MAX_ENTRIES {
             self.entries.clear();
             self.len = 0;
+            if self.entries.capacity() > Self::MAX_ENTRIES {
+                self.entries.shrink_to(Self::MAX_ENTRIES);
+            }
         }
         self.len += 1;
         let hash = key.hash(&self.hasher);

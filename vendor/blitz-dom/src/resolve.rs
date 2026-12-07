@@ -1254,13 +1254,18 @@ impl BaseDocument {
     /// pyro: the elements queries forced to render are rendered only as relevance gives them now:
     /// called at each frame (`update_content_visibility` determines them at its next layout). The
     /// contents of `hidden` elements forced for a query are skipped again.
-    pub fn clear_content_visibility_forcing(&mut self) {
+    pub fn clear_content_visibility_forcing(&mut self) -> bool {
         use crate::node::NodeFlags;
-        for id in std::mem::take(&mut self.cv_forced) {
+        let forced = std::mem::take(&mut self.cv_forced);
+        if forced.is_empty() {
+            return false;
+        }
+        for id in forced {
             let Some(node) = self.nodes.get_mut(id) else { continue };
             node.flags.remove(NodeFlags::CV_FORCED | NodeFlags::CV_HIDDEN_FORCED);
             node.insert_damage(ALL_DAMAGE);
         }
+        true
     }
 
     /// pyro: lays out the contents of the `content-visibility: hidden` ancestors of `node` (all of
@@ -2380,7 +2385,7 @@ impl BaseDocument {
     /// edge, with its padding (8px) for a symbol.
     fn outside_marker_after_right_edge(&self, node_id: NodeId) -> Option<(f64, f64)> {
         let element = self.nodes[node_id].element_data()?;
-        let item = element.list_item_data.as_deref()?;
+        let item = element.list_item_data()?;
         let crate::node::ListItemLayoutPosition::Outside(marker) = &item.position else { return None };
         let style = self.nodes[node_id].primary_styles()?;
         if style.writing_mode.is_bidi_ltr() || style.writing_mode.is_vertical() {
@@ -3210,7 +3215,8 @@ impl BaseDocument {
             }
         }
 
-        let results: Vec<ConstructionTaskResult> = if deferred_construction_nodes.len() >= PARALLEL_INLINE_THRESHOLD {
+        let results: Vec<ConstructionTaskResult> =
+            if crate::parallel_layout_enabled() && deferred_construction_nodes.len() >= PARALLEL_INLINE_THRESHOLD {
             let line_break_override = self.layout_ctx.line_break_override();
             let scale = self.viewport.scale();
             let nodes = &self.nodes;
@@ -3277,6 +3283,9 @@ impl BaseDocument {
                         }
                     }
                 });
+            drop(base_font_ctx);
+            self.thread_layout_contexts.clear();
+            self.thread_font_contexts.clear();
             result_slots.into_iter().map(Option::unwrap).collect()
         } else {
             let scale = self.viewport.scale();

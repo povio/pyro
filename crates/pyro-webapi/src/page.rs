@@ -473,6 +473,9 @@ pub struct PageDom {
     /// current load is for, whether it is still loading, and whether the
     /// finished load is decodable (`decode()` resolves).
     pub(crate) images: RefCell<FxHashMap<NodeId, (String, bool, bool)>>,
+    /// `<img>` elements whose wrappers must stay kept until a queued `load`/`error` task runs
+    /// (e.g. `Source::Invalid` or CSP-blocked images where `images` already has `pending = false`).
+    pub(crate) kept_loading_images: RefCell<FxHashSet<NodeId>>,
     /// pyro: HTML's list of available images, by (absolute URL, CORS state: 0 none, 1 anonymous,
     /// 2 use-credentials), oldest first.
     available_images: RefCell<Vec<((String, u8), AvailableImage)>>,
@@ -1605,6 +1608,7 @@ impl PageDom {
             submitting: RefCell::new(Vec::new()),
             hovered: Cell::new(None),
             images: RefCell::new(FxHashMap::default()),
+            kept_loading_images: RefCell::new(FxHashSet::default()),
             available_images: RefCell::new(Vec::new()),
             css_image_dims: RefCell::new(FxHashMap::default()),
             css_image_gen: Cell::new(0),

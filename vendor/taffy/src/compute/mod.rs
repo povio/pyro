@@ -370,8 +370,9 @@ fn compute_in_flow_root_layout(
         style.padding().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
     let border =
         style.border().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
+    let raw_margin = style.margin();
     let margin =
-        style.margin().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
+        raw_margin.resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
     let scrollbar_size = style.scrollbar_gutter_size();
     let is_rtl = style.direction().is_rtl();
 
@@ -381,10 +382,7 @@ fn compute_in_flow_root_layout(
     // pyro: `auto` horizontal margins of an in-flow root narrower than the initial containing
     // block take the space left (CSS 2.1 § 10.3.3): a root table with `margin: 0 auto` is centred
     // (WPT CSS2 `box-display/root-box-002`). A floated root's are zero.
-    let auto_margins = {
-        let raw = style.margin();
-        (raw.left.is_auto(), raw.right.is_auto())
-    };
+    let auto_margins = (raw_margin.left.is_auto(), raw_margin.right.is_auto());
     let free = available_space
         .width
         .into_option()

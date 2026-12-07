@@ -1250,12 +1250,15 @@ fn storage_cookies_are_isolated_and_default_context_is_distinct() {
 }
 
 #[test]
-fn storage_invalid_batch_is_atomic_and_partitioned_cookies_fail_explicitly() {
+fn storage_invalid_batch_is_atomic() {
     let mut h = Harness::new();
     for bad in [
         json!({"name":"bad;name","value":"x","domain":"example.com"}),
         json!({"name":"x","value":"x","domain":"example.com","path":"relative"}),
-        json!({"name":"x","value":"x","domain":"example.com","partitionKey":{"topLevelSite":"https://example.com","hasCrossSiteAncestor":false}}),
+        json!({"name":"x","value":"x","domain":"example.com","sameParty":true}),
+        json!({"name":"x","value":"x","domain":"example.com","partitionKey":{}}),
+        json!({"name":"x","value":"x","domain":"example.com","partitionKey":{"topLevelSite":"not-a-url"}}),
+        json!({"name":"x","value":"x","domain":"example.com","partitionKey":{"topLevelSite":"https://example.com","hasCrossSiteAncestor":"nope"}}),
         json!({"name":"x","value":"x","domain":"example.com","sameSite":"invalid"}),
     ] {
         let result = h.call(
@@ -1269,6 +1272,64 @@ fn storage_invalid_batch_is_atomic_and_partitioned_cookies_fail_explicitly() {
         assert_eq!(h.call(None, "Storage.getCookies", json!({}))["result"]["cookies"], json!([]));
     }
     assert!(h.call(None, "Storage.getCookies", json!({"browserContextId":4}))["error"].is_object());
+}
+
+#[test]
+fn storage_and_network_cookies_support_partition_key() {
+    let mut h = Harness::new();
+    let frame = h.frame_id.clone();
+    let ctx = h.call(None, "Target.getTargetInfo", json!({"targetId": frame}))["result"]["targetInfo"]["browserContextId"].clone();
+    let result = h.call(
+        None,
+        "Storage.setCookies",
+        json!({"browserContextId": ctx, "cookies":[
+            {"name":"sid","value":"unpartitioned","domain":".example.com","path":"/","secure":true},
+            {"name":"__cf_bm","value":"cf1","domain":".example.com","path":"/","secure":true,"httpOnly":true,"sameSite":"None","partitionKey":{"topLevelSite":"https://example.com","hasCrossSiteAncestor":false}},
+            {"name":"__cf_bm","value":"cf-cross","domain":".example.com","path":"/","secure":true,"httpOnly":true,"sameSite":"None","partitionKey":{"topLevelSite":"https://example.com","hasCrossSiteAncestor":true}},
+            {"name":"legacy","value":"1","domain":"sub.example.com","partitionKey":"https://sub.example.com/some/path"}
+        ]}),
+    );
+    assert_eq!(result["result"], json!({}), "{result}");
+
+    let cookies = h.call(None, "Storage.getCookies", json!({"browserContextId": ctx}))["result"]["cookies"].clone();
+    let list = cookies.as_array().unwrap();
+    assert_eq!(list.len(), 4, "{cookies}");
+
+    let cf_first = list.iter().find(|c| c["value"] == "cf1").unwrap();
+    assert_eq!(cf_first["name"], "__cf_bm");
+    assert_eq!(cf_first["partitionKey"], json!({"topLevelSite":"https://example.com","hasCrossSiteAncestor":false}));
+
+    let cf_cross = list.iter().find(|c| c["value"] == "cf-cross").unwrap();
+    assert_eq!(cf_cross["partitionKey"], json!({"topLevelSite":"https://example.com","hasCrossSiteAncestor":true}));
+
+    let legacy = list.iter().find(|c| c["name"] == "legacy").unwrap();
+    assert_eq!(legacy["partitionKey"], json!({"topLevelSite":"https://example.com","hasCrossSiteAncestor":false}));
+
+    // Unpartitioned and partitioned cookies with the same name/domain/path coexist.
+    let set_unpart = h.page(
+        "Network.setCookie",
+        json!({"name":"__cf_bm","value":"cf-unpart","domain":".example.com","path":"/","secure":true}),
+    );
+    assert_eq!(set_unpart["result"]["success"], true);
+    let set_part = h.page(
+        "Network.setCookies",
+        json!({"cookies":[{"name":"other","value":"v","domain":"example.com","partitionKey":{"topLevelSite":"https://other.test"}}]}),
+    );
+    assert_eq!(set_part["result"], json!({}));
+    assert_eq!(h.call(None, "Storage.getCookies", json!({"browserContextId": ctx}))["result"]["cookies"].as_array().unwrap().len(), 6);
+
+    // Network.deleteCookies with partitionKey removes only the matching partition.
+    let del = h.page(
+        "Network.deleteCookies",
+        json!({"name":"__cf_bm","domain":"example.com","path":"/","partitionKey":{"topLevelSite":"https://example.com","hasCrossSiteAncestor":false}}),
+    );
+    assert_eq!(del["result"], json!({}));
+    let remaining = h.call(None, "Storage.getCookies", json!({"browserContextId": ctx}))["result"]["cookies"].clone();
+    let remaining = remaining.as_array().unwrap();
+    assert_eq!(remaining.len(), 5);
+    assert!(remaining.iter().any(|c| c["value"] == "cf-unpart"));
+    assert!(remaining.iter().any(|c| c["value"] == "cf-cross"));
+    assert!(!remaining.iter().any(|c| c["value"] == "cf1"));
 }
 
 #[test]

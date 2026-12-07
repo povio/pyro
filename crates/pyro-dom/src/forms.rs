@@ -138,7 +138,7 @@ impl Dom {
             return None;
         }
         let el = self.n(parent).element()?;
-        let control = el.control.as_ref();
+        let control = el.control();
         if control.is_some_and(|control| control.value.is_some())
             || !(self.value_ranges.contains_key(&parent) || control.is_some_and(|c| c.selection_set))
         {
@@ -739,7 +739,7 @@ impl Dom {
             }
             return;
         }
-        let has_control = self.n(i).element().is_some_and(|e| e.control.is_some());
+        let has_control = self.n(i).element().is_some_and(|e| e.control().is_some());
         if !has_control {
             return;
         }
@@ -757,7 +757,7 @@ impl Dom {
         if new_mode != ValueMode::Value || !new.has_length_limits() {
             return;
         }
-        let Some(stored) = self.n(i).element().and_then(|e| e.control.as_ref()).and_then(|c| c.value.clone()) else {
+        let Some(stored) = self.n(i).element().and_then(|e| e.control()).and_then(|c| c.value.clone()) else {
             return;
         };
         let sanitized = self.sanitize_for(i, new, &stored);
@@ -967,7 +967,7 @@ impl Dom {
     /// radios use it).
     fn raw_checkedness_idx(&self, idx: u32) -> bool {
         let Some(e) = self.n(idx).element() else { return false };
-        match &e.control {
+        match e.control() {
             Some(c) if c.dirty_checked => c.checked.unwrap_or(false),
             _ => e.attr_local(&local_name!("checked")).is_some(),
         }
@@ -1072,7 +1072,7 @@ impl Dom {
             "type" => InputType::parse(old) != InputType::Radio,
             "name" | "form" => true,
             "checked" => {
-                old.is_none() && !self.n(i).element().and_then(|e| e.control.as_ref()).is_some_and(|c| c.dirty_checked)
+                old.is_none() && !self.n(i).element().and_then(|e| e.control()).is_some_and(|c| c.dirty_checked)
             }
             _ => false,
         };
@@ -1085,7 +1085,7 @@ impl Dom {
         if self.input_type_idx(i) != InputType::Email {
             return;
         }
-        let Some(stored) = self.n(i).element().and_then(|e| e.control.as_ref()).and_then(|c| c.value.clone()) else {
+        let Some(stored) = self.n(i).element().and_then(|e| e.control()).and_then(|c| c.value.clone()) else {
             return;
         };
         let sanitized = self.sanitize_for(i, InputType::Email, &stored);
@@ -1122,7 +1122,7 @@ impl Dom {
         }
         // The parser's form element pointer gave it a form it is not inside of: valid while both
         // are in one tree.
-        let pf = e.parser_form.and_then(|id| self.check(id).ok()).unwrap_or(NIL);
+        let pf = e.parser_form().and_then(|id| self.check(id).ok()).unwrap_or(NIL);
         if pf != NIL && self.html_local(pf) == Some(&local_name!("form")) && self.root_idx(pf) == self.root_idx(idx) {
             return pf;
         }
@@ -1207,7 +1207,7 @@ impl Dom {
     }
     fn option_explicit(&self, idx: u32) -> bool {
         let e = self.n(idx).element().unwrap();
-        match e.control.as_ref().and_then(|c| c.selected) {
+        match e.control().and_then(|c| c.selected) {
             Some(s) => s,
             None => e.attr_local(&local_name!("selected")).is_some(),
         }
@@ -1319,7 +1319,7 @@ impl Dom {
             options[winner + 1..].iter().copied().filter(|&o| !inserted(o) && self.option_explicit(o)).collect();
         for o in later {
             if let Some(e) = self.n_mut(o).element_mut() {
-                e.control.get_or_insert_with(Default::default).selected = Some(false);
+                e.control_or_insert().selected = Some(false);
             }
             // Selectedness is form-control state: `:checked` restyles.
             self.bump();
@@ -1336,7 +1336,7 @@ impl Dom {
             self.select_options_idx(select).into_iter().filter(|&o| self.option_explicit(o)).skip(1).collect();
         for o in selected {
             if let Some(e) = self.n_mut(o).element_mut() {
-                e.control.get_or_insert_with(Default::default).selected = Some(false);
+                e.control_or_insert().selected = Some(false);
             }
             // Selectedness is form-control state: `:checked` restyles.
             self.bump();
@@ -1348,7 +1348,7 @@ impl Dom {
         for &option in options {
             if selected.contains(&option) && !self.option_explicit(option) {
                 if let Some(e) = self.n_mut(option).element_mut() {
-                    e.control.get_or_insert_with(Default::default).selected = Some(true);
+                    e.control_or_insert().selected = Some(true);
                 }
             }
         }
@@ -1515,7 +1515,7 @@ impl Dom {
         }
         // The selectedness setting algorithm runs when options come and go,
         // not after script deselected them all.
-        let deselected = self.n(select).element().unwrap().control.as_ref().and_then(|c| c.no_selection.as_deref());
+        let deselected = self.n(select).element().unwrap().control().and_then(|c| c.no_selection.as_deref());
         if deselected == Some(opts.as_slice()) {
             return Vec::new();
         }
@@ -1617,7 +1617,7 @@ impl Dom {
     /// After an option's `selected` attribute changed: while its dirtiness
     /// is false the selectedness follows the attribute again.
     pub(crate) fn option_selected_attr_changed(&mut self, i: u32) {
-        let clean = self.n(i).element().and_then(|e| e.control.as_ref()).is_some_and(|c| c.selected_clean);
+        let clean = self.n(i).element().and_then(|e| e.control()).is_some_and(|c| c.selected_clean);
         if clean && self.html_local(i) == Some(&local_name!("option")) {
             let id = self.id_of(i);
             if let Ok(c) = self.control_state_mut(id) {
@@ -1632,9 +1632,9 @@ impl Dom {
     fn set_no_selection(&mut self, select: u32, opts: Option<Vec<u32>>) {
         let Some(el) = self.n_mut(select).element_mut() else { return };
         match opts {
-            Some(opts) => el.control.get_or_insert_with(Default::default).no_selection = Some(opts.into()),
+            Some(opts) => el.control_or_insert().no_selection = Some(opts.into()),
             None => {
-                if let Some(c) = el.control.as_mut() {
+                if let Some(c) = el.control_mut_if_present() {
                     c.no_selection = None;
                 }
             }
@@ -1697,7 +1697,7 @@ impl Dom {
             "input" => {
                 let ty = self.input_type_idx(i);
                 match ty.value_mode() {
-                    ValueMode::Value => match e.control.as_ref().and_then(|c| c.value.as_ref()) {
+                    ValueMode::Value => match e.control().and_then(|c| c.value.as_ref()) {
                         // Free text is stored sanitized. Other states keep
                         // what the user typed (a number input's bad input)
                         // or what an earlier type allowed, and range
@@ -1721,13 +1721,12 @@ impl Dom {
                     ValueMode::Default => e.attr_local(&local_name!("value")).unwrap_or("").to_owned(),
                     ValueMode::DefaultOn => e.attr_local(&local_name!("value")).unwrap_or("on").to_owned(),
                     ValueMode::Filename => e
-                        .control
-                        .as_ref()
+                        .control()
                         .and_then(|c| c.value.clone())
                         .map_or(String::new(), |f| format!("C:\\fakepath\\{f}")),
                 }
             }
-            "textarea" => match e.control.as_ref().and_then(|c| c.value.as_ref()) {
+            "textarea" => match e.control().and_then(|c| c.value.as_ref()) {
                 Some(v) => v.clone(),
                 None => self.child_text_content(id).replace("\r\n", "\n").replace('\r', "\n"),
             },
@@ -1757,7 +1756,7 @@ impl Dom {
                         // An email or URL field can show unsanitized text
                         // whose value equals `v`: that text changes too.
                         let shown =
-                            self.n(i).element().and_then(|e| e.control.as_ref()).and_then(|c| c.value.as_deref());
+                            self.n(i).element().and_then(|e| e.control()).and_then(|c| c.value.as_deref());
                         let changed = shown.is_some_and(|s| s != v) || self.value(id)? != v;
                         if changed { self.replace_all_value_ranges(i); }
                         let end = utf16_len(&v);
@@ -2008,7 +2007,7 @@ impl Dom {
     /// shows is not: WPT the-input-element/email-set-value.html).
     fn edit_text(&self, i: u32) -> DomResult<String> {
         if self.is_input(i) && matches!(self.input_type_idx(i), InputType::Number | InputType::Email | InputType::Url) {
-            if let Some(v) = self.n(i).element().and_then(|e| e.control.as_ref()).and_then(|c| c.value.as_ref()) {
+            if let Some(v) = self.n(i).element().and_then(|e| e.control()).and_then(|c| c.value.as_ref()) {
                 return Ok(v.clone());
             }
         }
@@ -2022,7 +2021,7 @@ impl Dom {
     }
 
     fn selection_for_length(&self, id: NodeId, len: u32) -> DomResult<ControlSelection> {
-        let control = self.element(id)?.control.as_ref();
+        let control = self.element(id)?.control();
         let range = control.filter(|c| c.selection_set)
             .map_or((0, 0), |c| (c.selection.0.min(len), c.selection.1.min(len)));
         let direction = control.and_then(|c| c.selection_direction)
@@ -2069,7 +2068,7 @@ impl Dom {
         let selection = self.selection(id)?;
         let i = self.check(id)?;
         let e = self.n_mut(i).element_mut().ok_or(DomError::Type("not an element"))?;
-        e.control.get_or_insert_with(Default::default).selection_direction = backward.map(|b| (b, selection));
+        e.control_or_insert().selection_direction = backward.map(|b| (b, selection));
         Ok(())
     }
 
@@ -2083,7 +2082,7 @@ impl Dom {
     /// state no selector reads, so no restyle.
     pub fn clear_edited_since_focus(&mut self, id: NodeId) {
         if let Ok(i) = self.check(id) {
-            if let Some(c) = self.n_mut(i).element_mut().and_then(|e| e.control.as_mut()) {
+            if let Some(c) = self.n_mut(i).element_mut().and_then(|e| e.control_mut_if_present()) {
                 c.edited_since_focus = false;
             }
         }
@@ -2734,7 +2733,7 @@ impl Dom {
         // Any element with `setCustomValidity` suffers from a custom error, also one that is
         // never a candidate (`<output>`, `<object>`, `<fieldset>`, a hidden input).
         v.custom_error =
-            e.control.as_ref().is_some_and(|c| c.custom_validity.as_deref().is_some_and(|m| !m.is_empty()));
+            e.control().is_some_and(|c| c.custom_validity.as_deref().is_some_and(|m| !m.is_empty()));
         let listed = match &**local {
             "input" => !matches!(self.input_type_idx(i), InputType::Hidden | InputType::Reset | InputType::Button),
             "select" | "textarea" => true,
@@ -2767,7 +2766,7 @@ impl Dom {
                         v.value_missing = named && group_required && !group.iter().any(|&r| self.checkedness_idx(r));
                     }
                     InputType::File => {
-                        v.value_missing = required_attr && e.control.as_ref().and_then(|c| c.value.as_ref()).is_none()
+                        v.value_missing = required_attr && e.control().and_then(|c| c.value.as_ref()).is_none()
                     }
                     _ => v.value_missing = required && value.is_empty(),
                 }
@@ -2810,7 +2809,7 @@ impl Dom {
                 }
                 // What was typed into a number input is not a number.
                 if ty == InputType::Number && value.is_empty() {
-                    v.bad_input = e.control.as_ref().and_then(|c| c.value.as_ref()).is_some_and(|raw| !raw.is_empty());
+                    v.bad_input = e.control().and_then(|c| c.value.as_ref()).is_some_and(|raw| !raw.is_empty());
                 }
             }
             "textarea" => v.value_missing = required && value.is_empty(),
@@ -2825,7 +2824,7 @@ impl Dom {
         // tooLong/tooShort only apply after user edits (dirty value flag),
         // and only where maxlength/minlength do.
         let limited = local == "textarea" || (local == "input" && self.input_type_idx(i).has_length_limits());
-        let dirty = limited && e.control.as_ref().is_some_and(|c| c.dirty_value && c.user_edited);
+        let dirty = limited && e.control().is_some_and(|c| c.dirty_value && c.user_edited);
         if dirty && !value.is_empty() {
             let len = crate::dom::utf16_len(&value) as i64;
             if let Some(max) = e.attr_local(&local_name!("maxlength")).and_then(|m| m.trim().parse::<i64>().ok()) {
@@ -2851,7 +2850,7 @@ impl Dom {
     }
     pub fn custom_validity(&self, id: NodeId) -> DomResult<Option<&str>> {
         let i = self.check(id)?;
-        Ok(self.n(i).element().and_then(|e| e.control.as_ref()).and_then(|c| c.custom_validity.as_deref()))
+        Ok(self.n(i).element().and_then(|e| e.control()).and_then(|c| c.custom_validity.as_deref()))
     }
 }
 

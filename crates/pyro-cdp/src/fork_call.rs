@@ -28,11 +28,236 @@ use std::os::fd::RawFd;
 /// How often a fork whose child lost the JIT memory is made again.
 const ATTEMPTS: usize = 4;
 
+/// A batch of `fork()` calls sharing one signal mask and (for checked forks)
+/// one verdict pipe.
+pub(crate) struct Batch {
+    regions: &'static [jit::Region],
+    verdict: Option<(RawFd, RawFd)>,
+    mask: libc::sigset_t,
+    active: bool,
+}
+
+impl Batch {
+    /// Blocks signals across the calling thread until [`Self::finish_parent`] or
+    /// drop (or child return).
+    ///
+    /// # Safety
+    /// As `fork()`: the calling thread is the only one any child goes on with.
+    pub(crate) unsafe fn begin() -> Self {
+        let regions = jit::regions();
+        let mask = block_signals();
+        Batch { regions, verdict: None, mask, active: true }
+    }
+
+    /// Checked fork (`conn`, `template`), retrying if the child lost a JIT
+    /// region and reusing the batch's signal mask and verdict pipe.
+    ///
+    /// # Safety
+    /// Caller's `fork()` contract.
+    pub(crate) unsafe fn fork_checked(&mut self) -> libc::pid_t {
+        if !self.regions.is_empty() && self.verdict.is_none() {
+            self.verdict = verdict_pipe();
+        }
+        for attempt in 1..=ATTEMPTS {
+            // SAFETY: caller's contract; signals are blocked across the batch.
+            let pid = unsafe { libc::fork() };
+            let error = std::io::Error::last_os_error().raw_os_error();
+            if pid == 0 {
+                // SAFETY: child owns its copies of `verdict` and `mask`.
+                unsafe { verify_in_child(self.regions, self.verdict.take()) };
+                restore_signals(&self.mask);
+                self.active = false;
+                return 0;
+            }
+            if pid < 0 {
+                if let Some(error) = error {
+                    set_errno(error);
+                }
+                return pid;
+            }
+            let whole = match self.verdict {
+                // SAFETY: signals are blocked; child writes 1 byte before exiting or returning.
+                Some((read, _)) => unsafe { read_verdict(read, pid) },
+                None => true,
+            };
+            if whole {
+                return pid;
+            }
+            // SAFETY: our child, which has exited or is about to.
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            eprintln!("pyro: fork: the child did not get the JIT memory (attempt {attempt} of {ATTEMPTS}), forking again");
+        }
+        set_errno(libc::EAGAIN);
+        -1
+    }
+
+    /// Spare fork without blocking the parent on `verdict_pipe`: signals remain
+    /// blocked across `fork()`, and the spare child checks its JIT regions and
+    /// `_exit(0)`s immediately (closing its template socket) if any were lost.
+    ///
+    /// # Safety
+    /// Caller's `fork()` contract.
+    pub(crate) unsafe fn fork_spare(&mut self) -> libc::pid_t {
+        // SAFETY: caller's contract; signals are blocked across the batch.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            if let Some((read, write)) = self.verdict.take() {
+                // SAFETY: spare does not report over the batch verdict pipe.
+                unsafe {
+                    libc::close(read);
+                    libc::close(write);
+                }
+            }
+            if !self.regions.iter().all(jit::Region::mapped) {
+                // SAFETY: ends the spare at once; closing its fds wakes the template.
+                unsafe { libc::_exit(0) };
+            }
+            restore_signals(&self.mask);
+            self.active = false;
+            return 0;
+        }
+        if pid < 0 {
+            if let Some(error) = std::io::Error::last_os_error().raw_os_error() {
+                set_errno(error);
+            }
+        }
+        pid
+    }
+
+    /// Pipelined checked fork for burst connections: allocates a per-child
+    /// verdict pipe and forks without blocking on `read_verdict()` so multiple
+    /// children can verify JIT regions and start up concurrently. Call
+    /// [`Self::finish_pipelined`] on each returned `(pid, read)` in the parent.
+    ///
+    /// # Safety
+    /// Caller's `fork()` contract.
+    pub(crate) unsafe fn fork_pipelined(&mut self) -> (libc::pid_t, Option<RawFd>) {
+        let verdict = if self.regions.is_empty() { None } else { verdict_pipe() };
+        // SAFETY: caller's contract; signals are blocked across the batch.
+        let pid = unsafe { libc::fork() };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        if pid == 0 {
+            if let Some((read, write)) = self.verdict.take() {
+                // SAFETY: child does not use the batch's shared verdict pipe.
+                unsafe {
+                    libc::close(read);
+                    libc::close(write);
+                }
+            }
+            // SAFETY: child owns its copies of `verdict` and `mask`.
+            unsafe { verify_in_child(self.regions, verdict) };
+            restore_signals(&self.mask);
+            self.active = false;
+            return (0, None);
+        }
+        if pid < 0 {
+            if let Some((read, write)) = verdict {
+                // SAFETY: parent's ends of the unused per-child verdict pipe.
+                unsafe {
+                    libc::close(read);
+                    libc::close(write);
+                }
+            }
+            if let Some(error) = error {
+                set_errno(error);
+            }
+            return (pid, None);
+        }
+        let read = verdict.map(|(read, write)| {
+            // SAFETY: parent only reads the verdict.
+            unsafe { libc::close(write) };
+            read
+        });
+        (pid, read)
+    }
+
+    /// Completes a pipelined fork in the parent by reading the child's JIT
+    /// verdict and closing `read`. Returns `false` (and reaps `pid`) if the
+    /// child lost a JIT region and must be retried.
+    ///
+    /// # Safety
+    /// Must only be called in the parent with `(pid, read)` returned by
+    /// [`Self::fork_pipelined`].
+    pub(crate) unsafe fn finish_pipelined(&mut self, pid: libc::pid_t, read: Option<RawFd>) -> bool {
+        let whole = match read {
+            // SAFETY: signals are blocked; child writes 1 byte before exiting or returning.
+            Some(read) => unsafe {
+                let whole = read_verdict(read, pid);
+                libc::close(read);
+                whole
+            },
+            None => true,
+        };
+        if !whole {
+            // SAFETY: our child, which has exited or is about to.
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            eprintln!("pyro: fork: pipelined child {pid} did not get the JIT memory, retrying");
+        }
+        whole
+    }
+
+    /// Closes the batch verdict pipe and restores the signal mask in the parent.
+    ///
+    /// # Safety
+    /// Must only be called in the parent at the end of the batch.
+    pub(crate) unsafe fn finish_parent(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some((read, write)) = self.verdict.take() {
+            // SAFETY: parent's ends of the batch verdict pipe.
+            unsafe {
+                libc::close(read);
+                libc::close(write);
+            }
+        }
+        restore_signals(&self.mask);
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // SAFETY: if still active, this is the parent (children clear `active`).
+        unsafe { self.finish_parent() };
+    }
+}
+
+/// Checks `regions` in the child, sends the verdict if `verdict` is open,
+/// closes both ends, and exits immediately if any region is missing.
+unsafe fn verify_in_child(regions: &[jit::Region], verdict: Option<(RawFd, RawFd)>) {
+    let whole = regions.iter().all(jit::Region::mapped);
+    if let Some((read, write)) = verdict {
+        // SAFETY: both ends are this process's copies.
+        unsafe {
+            libc::close(read);
+            libc::write(write, [u8::from(whole)].as_ptr().cast(), 1);
+            libc::close(write);
+        }
+    }
+    if !whole {
+        // Nothing of this process is usable: its first JavaScript
+        // call would jump into memory it does not have.
+        // SAFETY: ends the process at once.
+        unsafe { libc::_exit(0) };
+    }
+}
+
+/// Reads the child's 1-byte JIT verification verdict from `read`.
+unsafe fn read_verdict(read: RawFd, pid: libc::pid_t) -> bool {
+    let mut byte = [1u8];
+    // EOF (the child died before it answered) counts as whole:
+    // whoever waits for the child learns of its end.
+    let got = if pid > 0 { unsafe { libc::read(read, byte.as_mut_ptr().cast(), 1) } } else { 0 };
+    got != 1 || byte[0] == 1
+}
+
 /// `fork()` whose child has the parent's JIT memory: the child's pid in the
 /// parent, 0 in the child, -1 (with `errno`) when no child could be made.
 ///
 /// # Safety
 /// As `fork()`: the calling thread is the only one the child goes on with.
+#[allow(dead_code)]
 pub(crate) unsafe fn fork() -> libc::pid_t {
     // SAFETY: the caller's contract.
     unsafe { fork_checked(jit::regions(), || libc::fork()) }
@@ -47,21 +272,8 @@ unsafe fn fork_checked(regions: &[jit::Region], mut fork: impl FnMut() -> libc::
         let pid = fork();
         let error = std::io::Error::last_os_error().raw_os_error();
         if pid == 0 {
-            let whole = regions.iter().all(jit::Region::mapped);
-            if let Some((read, write)) = verdict {
-                // SAFETY: both ends are this process's copies.
-                unsafe {
-                    libc::close(read);
-                    libc::write(write, [u8::from(whole)].as_ptr().cast(), 1);
-                    libc::close(write);
-                }
-            }
-            if !whole {
-                // Nothing of this process is usable: its first JavaScript
-                // call would jump into memory it does not have.
-                // SAFETY: ends the process at once.
-                unsafe { libc::_exit(0) };
-            }
+            // SAFETY: child owns its copies of `verdict`.
+            unsafe { verify_in_child(regions, verdict) };
             restore_signals(&mask);
             return 0;
         }
@@ -70,12 +282,9 @@ unsafe fn fork_checked(regions: &[jit::Region], mut fork: impl FnMut() -> libc::
             // still blocked, so the read is not interrupted.
             Some((read, write)) => unsafe {
                 libc::close(write);
-                let mut byte = [1u8];
-                // EOF (the child died before it answered) counts as whole:
-                // whoever waits for the child learns of its end.
-                let got = if pid > 0 { libc::read(read, byte.as_mut_ptr().cast(), 1) } else { 0 };
+                let whole = read_verdict(read, pid);
                 libc::close(read);
-                got != 1 || byte[0] == 1
+                whole
             },
             None => true,
         };
@@ -130,7 +339,21 @@ fn restore_signals(mask: &libc::sigset_t) {
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) };
 }
 
-fn set_errno(error: i32) {
+pub(crate) fn get_errno() -> i32 {
+    // SAFETY: the thread's own errno.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            *libc::__error()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location()
+        }
+    }
+}
+
+pub(crate) fn set_errno(error: i32) {
     // SAFETY: the thread's own errno.
     unsafe {
         #[cfg(target_os = "macos")]
@@ -176,7 +399,19 @@ mod jit {
         user_wired_count: u16,
     }
 
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+
     unsafe extern "C" {
+        fn mach_vm_region(
+            task: libc::mach_port_t,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: i32,
+            info: *mut i32,
+            count: *mut u32,
+            object_name: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
         fn mach_vm_region_recurse(
             task: libc::mach_port_t,
             address: *mut u64,
@@ -185,6 +420,7 @@ mod jit {
             info: *mut i32,
             count: *mut u32,
         ) -> libc::kern_return_t;
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
     }
 
     /// The first region that ends after `address`, with its tag.
@@ -214,7 +450,30 @@ mod jit {
     impl Region {
         /// Whether this process has memory at the region's first address.
         pub(super) fn mapped(&self) -> bool {
-            region_from(self.start).is_some_and(|(found, _)| found.start <= self.start)
+            let mut start = self.start;
+            let mut size = 0u64;
+            let mut info = [0i32; VM_REGION_BASIC_INFO_COUNT_64 as usize];
+            let mut count = VM_REGION_BASIC_INFO_COUNT_64;
+            let mut object_name: libc::mach_port_t = 0;
+            // SAFETY: every pointer is to a local sized for VM_REGION_BASIC_INFO_64.
+            let result = unsafe {
+                #[allow(deprecated)]
+                let task = libc::mach_task_self();
+                let kr = mach_vm_region(
+                    task,
+                    &mut start,
+                    &mut size,
+                    VM_REGION_BASIC_INFO_64,
+                    info.as_mut_ptr(),
+                    &mut count,
+                    &mut object_name,
+                );
+                if object_name != 0 {
+                    mach_port_deallocate(task, object_name);
+                }
+                kr
+            };
+            result == 0 && size > 0 && start <= self.start
         }
     }
 
@@ -449,5 +708,73 @@ mod tests {
         };
         assert_eq!(pid, -1);
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+    }
+
+    #[test]
+    fn batch_reuses_verdict_pipe_and_runs_unchecked_spares() {
+        if !in_own_process(
+            "fork_call::tests::batch_reuses_verdict_pipe_and_runs_unchecked_spares",
+            "PYRO_FORK_CALL_BATCH_TEST",
+        ) {
+            return;
+        }
+        let region = jit_region();
+        // SAFETY: single-threaded test process; children only exit immediately.
+        let mut batch = unsafe { Batch::begin() };
+        let mut pids = Vec::new();
+        for _ in 0..3 {
+            let pid = unsafe { batch.fork_checked() };
+            assert!(pid >= 0, "{}", std::io::Error::last_os_error());
+            if pid == 0 {
+                unsafe { libc::_exit(if region.mapped() { 0 } else { 7 }) };
+            }
+            pids.push(pid);
+        }
+        for _ in 0..2 {
+            let pid = unsafe { batch.fork_spare() };
+            assert!(pid >= 0, "{}", std::io::Error::last_os_error());
+            if pid == 0 {
+                unsafe { libc::_exit(if region.mapped() { 0 } else { 7 }) };
+            }
+            pids.push(pid);
+        }
+        unsafe { batch.finish_parent() };
+        for pid in pids {
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        }
+    }
+
+    #[test]
+    fn batch_pipelines_multiple_forks() {
+        if !in_own_process(
+            "fork_call::tests::batch_pipelines_multiple_forks",
+            "PYRO_FORK_CALL_PIPELINED_TEST",
+        ) {
+            return;
+        }
+        let region = jit_region();
+        // SAFETY: single-threaded test process; children only exit immediately.
+        let mut batch = unsafe { Batch::begin() };
+        let mut pending = Vec::new();
+        for _ in 0..4 {
+            let (pid, read) = unsafe { batch.fork_pipelined() };
+            assert!(pid >= 0, "{}", std::io::Error::last_os_error());
+            if pid == 0 {
+                drop(pending);
+                unsafe { libc::_exit(if region.mapped() { 0 } else { 7 }) };
+            }
+            pending.push((pid, read));
+        }
+        for (pid, read) in &pending {
+            assert!(unsafe { batch.finish_pipelined(*pid, *read) });
+        }
+        unsafe { batch.finish_parent() };
+        for (pid, _) in pending {
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        }
     }
 }

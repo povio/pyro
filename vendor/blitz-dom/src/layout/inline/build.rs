@@ -914,7 +914,7 @@ fn push_word_spaces(
 /// pyro: whether the inline root is a list item with an outside marker (`layout::list`).
 fn outside_marker(root: &crate::Node) -> bool {
     root.element_data()
-        .and_then(|element| element.list_item_data.as_deref())
+        .and_then(|element| element.list_item_data())
         .is_some_and(|item| matches!(item.position, ListItemLayoutPosition::Outside(_)))
 }
 
@@ -942,7 +942,7 @@ fn push_inside_marker(
         ..
     }) = node
         .element_data()
-        .and_then(|el| el.list_item_data.as_deref())
+        .and_then(|el| el.list_item_data())
     else {
         return false;
     };
@@ -1313,7 +1313,7 @@ fn build_inline_layout_with(
     // `marker-content-012`).
     if (marker_line || (outside_marker(root_node) && !strut_build))
         && let Some(Marker::Image { height, .. }) =
-            root_node.element_data().and_then(|el| el.list_item_data.as_deref()).map(|item| &item.marker)
+            root_node.element_data().and_then(|el| el.list_item_data()).map(|item| &item.marker)
     {
         {
             let mut marker_style = parley_style.clone();

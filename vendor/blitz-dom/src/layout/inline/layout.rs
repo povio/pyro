@@ -905,7 +905,7 @@ impl LayoutPassState<'_> {
         // pyro: a float with a `shape-outside` float area (CSS Shapes 1)
         let wm = self.layout_wm;
         let node = &self.nodes[node_id];
-        let image = node.element_data().and_then(|e| e.shape_images.first()).and_then(Option::as_ref).map(|d| &d.image);
+        let image = node.element_data().and_then(|e| e.shape_images().first()).and_then(Option::as_ref).map(|d| &d.image);
         let bands = node.primary_styles().and_then(|style| {
             crate::layout::shape_outside::float_bands_for(&style, margin_box, margin, wm, containing_block_width, image)
         });

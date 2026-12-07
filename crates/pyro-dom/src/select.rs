@@ -5,6 +5,7 @@
 use std::borrow::Borrow;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use cssparser::{ParseError, Parser as CssParser, ToCss};
 use markup5ever::{local_name, ns, LocalName, Namespace};
@@ -545,16 +546,19 @@ pub fn parse_selectors_in(text: &str, namespaces: &[(String, String)]) -> DomRes
         .map_err(|_| DomError::new(DomErrorKind::Syntax, "is not a valid selector"))
 }
 
-/// A selector list for the DOM's query APIs: Stylo's (`crate::stylo::select`),
-/// or pyro-dom's when only it parses one. Lists of type, id, class and attribute
-/// tests under descendant and child combinators also have a compiled form
-/// (`crate::select_query`), which the queries take instead.
-#[derive(Clone)]
-pub struct Query {
+struct QueryInner {
     stylo: Option<crate::stylo::select::List>,
     lp: Option<Selectors>,
-    fast: Option<std::sync::Arc<FastList>>,
+    fast: Option<FastList>,
+    fallback_filter: Option<crate::select_query::FallbackFilter>,
 }
+
+/// A selector list for the DOM's query APIs: Stylo's (`crate::stylo::select`),
+/// or pyro-dom's when only it parses one. Lists of type, id, class, attribute,
+/// and common pseudo-class tests under descendant, child, and sibling combinators
+/// also have a compiled form (`crate::select_query`), which the queries take instead.
+#[derive(Clone)]
+pub struct Query(Arc<QueryInner>);
 
 /// Parses a selector list for [`Dom::query_first`] and friends; invalid
 /// syntax maps to a `SyntaxError` DOMException.
@@ -569,21 +573,30 @@ pub fn parse_query(text: &str) -> DomResult<Query> {
         (None, Some(list)) => crate::select_query::compile(list),
         (None, None) => None,
     };
-    Ok(Query { stylo, lp, fast: fast.map(std::sync::Arc::new) })
+    let fallback_filter = if fast.is_none() {
+        match (&stylo, &lp) {
+            (Some(list), _) => crate::select_query::fallback_filter(list),
+            (None, Some(list)) => crate::select_query::fallback_filter(list),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+    Ok(Query(Arc::new(QueryInner { stylo, lp, fast, fallback_filter })))
 }
 
 impl Query {
     /// Whether the queries take the compiled form (tests).
     #[doc(hidden)]
     pub fn is_compiled(&self) -> bool {
-        self.fast.is_some()
+        self.0.fast.is_some()
     }
 }
 
 impl Dom {
     /// `querySelector`: the first element below `root` matching `q`.
     pub fn query_first(&self, root: NodeId, q: &Query) -> DomResult<Option<NodeId>> {
-        if let Some(fast) = &q.fast {
+        if let Some(fast) = &q.0.fast {
             let r = self.check(root)?;
             let mut first = NIL;
             self.fast_select(r, fast, true, |i| {
@@ -592,11 +605,13 @@ impl Dom {
             });
             return Ok(self.opt_id(first));
         }
-        match (&q.stylo, &q.lp) {
+        match (&q.0.stylo, &q.0.lp) {
             (_, Some(lp)) => self.query_selector(root, lp),
             (Some(list), None) => {
                 let r = self.check(root)?;
-                Ok(crate::stylo::select::query(self, r, list, true).first().map(|&i| self.id_of(i)))
+                let mut out = Vec::with_capacity(1);
+                crate::stylo::select::query_filtered(self, r, list, q.0.fallback_filter.as_ref(), Some(1), &mut out);
+                Ok(out.first().map(|&i| self.id_of(i)))
             }
             (None, None) => Ok(None),
         }
@@ -609,22 +624,53 @@ impl Dom {
         Ok(out)
     }
 
+    /// [`Dom::query_all`] with an upper bound `limit` on the number of matches.
+    pub fn query_limited(&self, root: NodeId, q: &Query, limit: usize) -> DomResult<Vec<NodeId>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if limit == 1 {
+            return Ok(self.query_first(root, q)?.into_iter().collect());
+        }
+        let mut out = Vec::with_capacity(limit.min(32));
+        self.query_limited_into(root, q, Some(limit), &mut out)?;
+        Ok(out)
+    }
+
     /// [`Dom::query_all`] appending to `out`, a buffer the caller may keep
     /// for the next query (no growth of a fresh vector per call).
     pub fn query_all_into(&self, root: NodeId, q: &Query, out: &mut Vec<NodeId>) -> DomResult<()> {
-        if let Some(fast) = &q.fast {
+        self.query_limited_into(root, q, None, out)
+    }
+
+    /// [`Dom::query_all_into`] with an optional `limit`.
+    pub fn query_limited_into(&self, root: NodeId, q: &Query, limit: Option<usize>, out: &mut Vec<NodeId>) -> DomResult<()> {
+        if limit == Some(0) {
+            return Ok(());
+        }
+        let start_len = out.len();
+        if let Some(fast) = &q.0.fast {
             let r = self.check(root)?;
             self.fast_select(r, fast, false, |i| {
                 out.push(self.id_of(i));
-                true
+                limit.is_none_or(|lim| out.len() - start_len < lim)
             });
             return Ok(());
         }
-        match (&q.stylo, &q.lp) {
-            (_, Some(lp)) => out.extend(self.query_selector_all(root, lp)?),
+        match (&q.0.stylo, &q.0.lp) {
+            (_, Some(lp)) => {
+                let all = self.query_selector_all(root, lp)?;
+                if let Some(lim) = limit {
+                    out.extend(all.into_iter().take(lim));
+                } else {
+                    out.extend(all);
+                }
+            }
             (Some(list), None) => {
                 let r = self.check(root)?;
-                out.extend(crate::stylo::select::query(self, r, list, false).into_iter().map(|i| self.id_of(i)));
+                let mut raw = Vec::new();
+                crate::stylo::select::query_filtered(self, r, list, q.0.fallback_filter.as_ref(), limit, &mut raw);
+                out.extend(raw.into_iter().map(|i| self.id_of(i)));
             }
             (None, None) => {}
         }
@@ -633,11 +679,11 @@ impl Dom {
 
     /// `Element.matches(selectors)`.
     pub fn element_matches(&self, el: NodeId, q: &Query) -> DomResult<bool> {
-        if let Some(fast) = &q.fast {
-            let (_, n) = self.live(el)?;
-            return self.fast_matches(n, fast).ok_or(DomError::Type("not an element"));
+        if let Some(fast) = &q.0.fast {
+            let (i, n) = self.live(el)?;
+            return self.fast_matches(i, n, fast).ok_or(DomError::Type("not an element"));
         }
-        match (&q.stylo, &q.lp) {
+        match (&q.0.stylo, &q.0.lp) {
             (Some(list), _) => {
                 let i = self.check(el)?;
                 if !self.n(i).is_element() {
@@ -652,11 +698,11 @@ impl Dom {
 
     /// `Element.closest(selectors)`.
     pub fn element_closest(&self, el: NodeId, q: &Query) -> DomResult<Option<NodeId>> {
-        if let Some(fast) = &q.fast {
+        if let Some(fast) = &q.0.fast {
             let (i, n) = self.live(el)?;
             return Ok(self.fast_closest(i, n, fast).map(|i| self.id_of(i)));
         }
-        match (&q.stylo, &q.lp) {
+        match (&q.0.stylo, &q.0.lp) {
             (Some(list), _) => {
                 let i = self.check(el)?;
                 if !self.n(i).is_element() {
@@ -671,9 +717,12 @@ impl Dom {
 }
 
 /// Small parse cache: SPA code calls the same selectors repeatedly.
+/// Uses a 2-generation map (`map` + `prev_map`) so crossing the cap rotates
+/// generations instead of wiping all hot entries at once.
 #[derive(Default)]
 pub struct SelectorCache {
     map: FxHashMap<Box<str>, Query>,
+    prev_map: FxHashMap<Box<str>, Query>,
     /// The same queries keyed by the selector's characters as a JavaScript
     /// string stores them (one map per width), for callers that have those
     /// and no `String`: `Element.matches` runs thousands of times per
@@ -691,10 +740,21 @@ impl SelectorCache {
         if let Some(s) = self.map.get(text) {
             return Ok(s.clone());
         }
+        if let Some((k, s)) = self.prev_map.remove_entry(text) {
+            self.rotate_map_if_full();
+            self.map.insert(k, s.clone());
+            return Ok(s);
+        }
         let s = parse_query(text)?;
-        self.make_room(self.map.len());
+        self.rotate_map_if_full();
         self.map.insert(text.into(), s.clone());
         Ok(s)
+    }
+
+    fn rotate_map_if_full(&mut self) {
+        if self.map.len() >= SELECTOR_CACHE_CAP {
+            self.prev_map = std::mem::take(&mut self.map);
+        }
     }
 
     /// Empties the cache when a map about to gain an entry (holding `len`)
@@ -702,7 +762,6 @@ impl SelectorCache {
     /// convert to one text, so `utf16` can outgrow `map`.
     fn make_room(&mut self, len: usize) {
         if len >= SELECTOR_CACHE_CAP {
-            self.map.clear();
             self.latin1.clear();
             self.utf16.clear();
             self.last = None;
@@ -712,7 +771,7 @@ impl SelectorCache {
     /// Entries in the cache's maps (tests).
     #[doc(hidden)]
     pub fn entry_count(&self) -> usize {
-        self.map.len() + self.latin1.len() + self.utf16.len()
+        self.map.len() + self.prev_map.len() + self.latin1.len() + self.utf16.len()
     }
 
     /// `f` on the query of a selector given as Latin-1 characters, without
@@ -988,7 +1047,7 @@ impl Dom {
             // whose group has no checked radio button, a progress bar without a value.
             Indeterminate => match self.html_local(idx).map(|l| &**l) {
                 Some("input") => match self.input_type_idx(idx) {
-                    crate::forms::InputType::Checkbox => e.control.as_ref().is_some_and(|c| c.indeterminate),
+                    crate::forms::InputType::Checkbox => e.control().is_some_and(|c| c.indeterminate),
                     crate::forms::InputType::Radio => {
                         self.radio_group(idx).into_iter().all(|r| !self.checkedness_idx(r))
                     }
@@ -1057,7 +1116,7 @@ impl Dom {
             // change or a submission validates the form, cleared by reset.
             // Only controls get it, so `Valid`/`Invalid` see a candidate.
             UserValid | UserInvalid => {
-                e.control.as_ref().is_some_and(|c| c.user_validity)
+                e.control().is_some_and(|c| c.user_validity)
                     && self.matches_state(idx, if *pc == UserValid { &Valid } else { &Invalid })
             }
             Valid | Invalid => {

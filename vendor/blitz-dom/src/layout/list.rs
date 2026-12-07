@@ -53,12 +53,12 @@ pub(super) fn collect_list_item_children(
             let inside = matches!(layout.position, ListItemLayoutPosition::Inside);
             // (A marker styled by `::marker` is built again: its style may have changed.)
             let same = layout.style_node.is_none()
-                && element_data.list_item_data.as_ref().is_some_and(|old| {
+                && element_data.list_item_data().is_some_and(|old| {
                     old.style_node.is_none()
                         && old.marker == layout.marker
                         && matches!(old.position, ListItemLayoutPosition::Inside) == inside
                 });
-            element_data.list_item_data = Some(Box::new(layout));
+            element_data.set_list_item_data(Some(Box::new(layout)));
             if !same {
                 marker_changed(node);
             }
@@ -68,7 +68,7 @@ pub(super) fn collect_list_item_children(
             // Unset marker in case it was previously set
             let node = &mut doc.nodes[child];
             if let Some(element_data) = node.element_data_mut() {
-                if element_data.list_item_data.take().is_some() {
+                if element_data.take_list_item_data().is_some() {
                     marker_changed(node);
                 }
             }
@@ -213,7 +213,7 @@ fn node_list_item_child(
     if let Some(url) = &content_image {
         let stored = doc.nodes[child_id]
             .element_data()
-            .and_then(|element| element.list_style_images.first().cloned().flatten())
+            .and_then(|element| element.list_style_images().first().cloned().flatten())
             .map(|data| data.url.as_str().to_string());
         if stored.as_deref() != Some(url.as_str()) {
             doc.flush_image_layers_from_style(child_id, crate::util::ImageLayerKind::ListStyle);
@@ -408,7 +408,7 @@ pub(crate) fn marker_content_image(doc: &BaseDocument, node_id: NodeId) -> Optio
 /// pyro: the marker an item's `list-style-image` makes once it has loaded: its natural size.
 fn image_marker(element: &crate::node::ElementData, resolution: f32) -> Option<Marker> {
     use crate::node::{ImageData, Status};
-    let image = element.list_style_images.first()?.as_ref()?;
+    let image = element.list_style_images().first()?.as_ref()?;
     if !matches!(image.status, Status::Ok) {
         return None;
     }

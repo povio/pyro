@@ -762,7 +762,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 || !self.rendered(id)
                 || (id != root_id
                     && node.layout_parent.get().is_none()
-                    && node.oof_containing_block.get().is_none())
+                    && node.oof_containing_block().is_none())
             {
                 continue;
             }
@@ -1410,7 +1410,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             && (collapsed_span
                 || (element.and_then(|e| e.raster_image_data()).is_some()
                     && !overflows_visibly
-                    && !element.is_some_and(|e| e.vtt_overlay.is_some()))
+                    && !element.is_some_and(|e| e.vtt_overlay().is_some()))
                 || element.and_then(|e| e.sub_doc_data()).is_some()
                 || element.and_then(|e| e.text_input_data()).is_some()
                 || contain_paint
@@ -1783,7 +1783,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             &current_color,
             self.dom,
             (size.width, size.height),
-            node.element_data().map_or(&[][..], |element| &element.reference_images[..]),
+            node.element_data().map_or(&[][..], |element| element.reference_images()),
             false,
         );
         #[cfg(not(feature = "svg"))]
@@ -2075,7 +2075,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             &current_color,
             self.dom,
             ((cx.frame.border_box.width() / self.scale) as f32, (cx.frame.border_box.height() / self.scale) as f32),
-            node.element_data().map_or(&[][..], |element| &element.reference_images[..]),
+            node.element_data().map_or(&[][..], |element| element.reference_images()),
             true,
         )
         .as_deref()
@@ -3964,7 +3964,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 _ => None,
             },
             text_input: element.text_input_data(),
-            list_item: element.list_item_data.as_deref(),
+            list_item: element.list_item_data(),
             devtools: self.dom.devtools(),
             custom_widget_scene,
         }
@@ -4142,7 +4142,7 @@ fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
     let contained = |style: &ComputedValues| !style.get_box().used_containment().is_empty();
     // pyro: a root its `content: url()` replaces renders no `body` (WPT css-content
     // `element-replacement-root-canvas-bg-from-body`).
-    let replaced = root.element_data().is_some_and(|element| element.content_image.is_some());
+    let replaced = root.element_data().is_some_and(|element| element.content_image().is_some());
     if has_background(&root_style)
         || contained(&root_style)
         || replaced
@@ -4326,7 +4326,7 @@ fn child_clip_rect_for(clipped: bool, outer: Rect, inner: Rect) -> Rect {
 
 fn is_ua_clipped_replaced(element: &ElementData) -> bool {
     // pyro: not a broken image showing its alt text: a box of text, clipped as any box.
-    if element.image_broken {
+    if element.image_broken() {
         return false;
     }
     let name = &element.name.local;
@@ -6015,7 +6015,7 @@ impl ElementCx<'_, '_> {
         if !device.forced_colors().is_active()
             || !self.node.flags.is_inline_root()
             || self.element.is_drawable_canvas()
-            || self.element.math_stretch.is_some()
+            || self.element.math_stretch().is_some()
             || self.style.get_inherited_text().forced_color_adjust
                 != style::values::computed::ForcedColorAdjust::Auto
             || self.style.get_inherited_box().visibility != StyloVisibility::Visible
@@ -6104,7 +6104,7 @@ impl ElementCx<'_, '_> {
         }
         // pyro: a stretched or large MathML operator is drawn as its variant glyph or glyph
         // assembly (`draw_math_stretch`) in place of its text.
-        if self.element.math_stretch.is_some() {
+        if self.element.math_stretch().is_some() {
             return;
         }
         // (Where a positioned inline box left for its paint-tree entry is painted from: `draw_inline_pass`.)
@@ -7382,7 +7382,7 @@ impl ElementCx<'_, '_> {
     /// pyro: an inside marker that is an image (`list-style-image`): at the start of the
     /// item's first line, its bottom on the baseline (the inline layout left room for it).
     fn draw_inside_marker_image(&self, scene: &mut impl PaintScene, pos: Point, width: f32, height: f32) {
-        let image = self.element.list_style_images.first().and_then(Option::as_ref);
+        let image = self.element.list_style_images().first().and_then(Option::as_ref);
         if image.is_none() && !self.generated_marker() {
             return;
         }
@@ -7804,7 +7804,7 @@ impl ElementCx<'_, '_> {
         height: f32,
         marker_layout: &parley::Layout<blitz_dom::node::TextBrush>,
     ) {
-        let image = self.element.list_style_images.first().and_then(Option::as_ref);
+        let image = self.element.list_style_images().first().and_then(Option::as_ref);
         if image.is_none() && !self.generated_marker() {
             return;
         }
@@ -10194,7 +10194,7 @@ impl ElementCx<'_, '_> {
         let p = self.frame.padding_width;
         let clipped_by_element = self.element.raster_image_data().is_some()
             && !replaced_overflow_is_visible(self.element, &self.style)
-            && self.element.vtt_overlay.is_none()
+            && self.element.vtt_overlay().is_none()
             && p.x0 == 0.0
             && p.y0 == 0.0
             && p.x1 == 0.0
@@ -10220,7 +10220,7 @@ impl ElementCx<'_, '_> {
     /// pyro: the gradient a box's `content` replaces it with (`ElementData::content_gradient`): an
     /// image without a natural size, so it fills the content box.
     fn draw_content_gradient(&self, scene: &mut impl PaintScene) {
-        if !self.element.content_gradient {
+        if !self.element.content_gradient() {
             return;
         }
         let Some(gradient) = blitz_dom::util::content_gradient(&self.style) else { return };
@@ -10243,7 +10243,7 @@ impl ElementCx<'_, '_> {
 
     /// pyro: the `cross-fade()` image a box's `content` replaces it with (`ElementData::content_cross_fade`).
     fn draw_content_cross_fade(&self, scene: &mut impl PaintScene) {
-        if !self.element.content_cross_fade {
+        if !self.element.content_cross_fade() {
             return;
         }
         let Some(stylo_image) = blitz_dom::util::content_cross_fade(&self.style) else { return };
@@ -10283,7 +10283,7 @@ impl ElementCx<'_, '_> {
     /// box at the height its layout placed it, in its `color` (Chromium's
     /// `MathMLPainter::PaintFractionBar`).
     fn draw_math_fraction_bar(&self, scene: &mut impl PaintScene) {
-        let Some([top, thickness]) = self.element.math_fraction_bar else { return };
+        let Some([top, thickness]) = self.element.math_fraction_bar() else { return };
         let content = self.frame.content_box;
         if content.width() <= 0.0 || thickness <= 0.0 {
             return;
@@ -10298,7 +10298,7 @@ impl ElementCx<'_, '_> {
     /// over the radicand and the sign's glyph at the start of the content box (its end when
     /// `rtl`), both in the element's `color` (Chromium's `MathMLPainter::PaintRadicalSymbol`).
     fn draw_math_radical(&self, scene: &mut impl PaintScene) {
-        let Some(radical) = self.element.math_radical.as_deref() else { return };
+        let Some(radical) = self.element.math_radical() else { return };
         if self.style.get_inherited_box().visibility != StyloVisibility::Visible {
             return;
         }
@@ -10338,7 +10338,7 @@ impl ElementCx<'_, '_> {
     /// the size variant of its character or the parts of its glyph assembly, in the element's
     /// `color`, in place of its text (Chromium's `MathMLPainter::PaintStretchyOrLargeOperator`).
     fn draw_math_stretch(&self, scene: &mut impl PaintScene) {
-        let Some(stretch) = self.element.math_stretch.as_ref() else { return };
+        let Some(stretch) = self.element.math_stretch() else { return };
         if self.style.get_inherited_box().visibility != StyloVisibility::Visible {
             return;
         }
@@ -10561,7 +10561,7 @@ impl ElementCx<'_, '_> {
     fn content_image_filter(&self) -> Option<Arc<anyrender::Filter>> {
         use style::values::computed::{Content, ContentItem};
         use style::values::generics::image::GenericImage;
-        self.element.content_image.as_ref()?;
+        self.element.content_image()?;
         let Content::Items(items) = &self.style.get_counters().content else { return None };
         let [ContentItem::Image(image @ GenericImage::Filter(_))] = &items.items[..] else { return None };
         crate::filters::image_filter(image, self.scale, &self.style.clone_color(), self.context.dom).1
@@ -10591,7 +10591,7 @@ impl ElementCx<'_, '_> {
         }
         // pyro: a broken image without alt text, given a size: Chromium's 1px rgb(192, 192, 192)
         // border round its content box and its broken-image icon 2px in (`draw_broken_image_icon`).
-        if self.element.image_failed && !self.element.image_broken {
+        if self.element.image_failed() && !self.element.image_broken() {
             let content = self.frame.content_box;
             if content.width() > 0.0 && content.height() > 0.0 {
                 let line = self.scale;
@@ -10726,7 +10726,7 @@ impl ElementCx<'_, '_> {
                 },
             );
         }
-        if let Some(overlay) = self.element.vtt_overlay.as_deref() {
+        if let Some(overlay) = self.element.vtt_overlay() {
             self.paint_overlay_document(overlay, scene);
         }
     }

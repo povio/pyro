@@ -752,3 +752,26 @@ fn a_removed_frames_bodies_are_evicted() {
     settle(&mut thread);
     assert!(bodies.get(&key).is_none(), "gone with its frame");
 }
+
+/// Regression test for #443: a detached `<img>` with an invalid URL (`http://`)
+/// sets `complete = true` (`pending = false`) immediately, then queues `image_error_task`.
+/// `reconcile_pins` + GC before that task runs must not drop the wrapper or its `onerror` handler.
+#[test]
+fn detached_invalid_url_image_fires_error_after_reconcile_and_gc() {
+    let (mut thread, page, _) = setup(
+        "<!doctype html><div id=victim></div><script>\
+         globalThis.done = false;\
+         (() => {\
+           const img = document.createElement('img');\
+           img.src = 'http://';\
+           img.onerror = () => { globalThis.done = img.complete; };\
+         })();\
+         </script><script>\
+         document.getElementById('victim').remove();\
+         for (let i = 0; i < 4000; i++) { new Array(256); }\
+         </script>",
+    );
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    settle(&mut thread);
+    assert_eq!(eval(&thread, page, "String(globalThis.done)"), "true");
+}

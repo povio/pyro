@@ -41,17 +41,47 @@ struct NormalizedCookie {
     secure: bool,
     http_only: bool,
     same_site: SameSite,
+    partition_key: Option<String>,
+    partition_has_cross_site_ancestor: bool,
 }
 
 fn invalid_cookie() -> CdpError {
     CdpError::invalid_params("Invalid cookie fields")
 }
 
+/// Parses a CDP `partitionKey` (a `CookiePartitionKey` object `{ topLevelSite,
+/// hasCrossSiteAncestor? }` or a legacy `topLevelSite` string) into `(site,
+/// has_cross_site_ancestor)` normalized with `pyro_net::cookies::partition_key`.
+fn parse_partition_key(value: Option<Value>) -> CdpResult<Option<(String, bool)>> {
+    let normalize_site = |raw: &str| -> CdpResult<String> {
+        let url = Url::parse(raw).map_err(|_| invalid_cookie())?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid_cookie());
+        }
+        pyro_net::cookies::partition_key(&url).ok_or_else(invalid_cookie)
+    };
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some((normalize_site(&s)?, false))),
+        Some(Value::Object(map)) => {
+            let site = map.get("topLevelSite").and_then(Value::as_str).ok_or_else(invalid_cookie)?;
+            let cross = match map.get("hasCrossSiteAncestor") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid_cookie()),
+            };
+            Ok(Some((normalize_site(site)?, cross)))
+        }
+        Some(_) => Err(invalid_cookie()),
+    }
+}
+
 impl CookieParam {
     fn normalize(self) -> CdpResult<NormalizedCookie> {
-        if self.partition_key.is_some() || self.same_party {
-            return Err(CdpError::server("Setting partitioned and SameParty cookies through CDP is not supported"));
+        if self.same_party {
+            return Err(CdpError::server("Setting SameParty cookies through CDP is not supported"));
         }
+        let partition = parse_partition_key(self.partition_key)?;
         if self.priority.as_deref().is_some_and(|p| p != "Medium")
             || self.source_scheme.as_deref().is_some_and(|s| s != "Unset")
             || self.source_port.is_some_and(|p| p != -1)
@@ -86,13 +116,15 @@ impl CookieParam {
             secure: self.secure || url.as_ref().is_some_and(|u| u.scheme() == "https"),
             http_only: self.http_only,
             same_site,
+            partition_key: partition.as_ref().map(|(site, _)| site.clone()),
+            partition_has_cross_site_ancestor: partition.as_ref().is_some_and(|(_, cross)| *cross),
         })
     }
 }
 
 impl NormalizedCookie {
     fn apply(&self, jar: &mut CookieJar) -> bool {
-        jar.set_cookie(
+        jar.set_cookie_with_partition(
             &self.name,
             &self.value,
             &self.domain,
@@ -101,6 +133,8 @@ impl NormalizedCookie {
             self.secure,
             self.http_only,
             self.same_site,
+            self.partition_key.clone(),
+            self.partition_has_cross_site_ancestor,
         )
     }
 }
@@ -235,16 +269,20 @@ impl EngineHost {
                     partition_key: Option<Value>,
                 }
                 let p: Params = cmd.command.params()?;
-                if p.partition_key.is_some() {
-                    return Err(CdpError::unsupported("Network.deleteCookies partitionKey"));
-                }
+                let partition = parse_partition_key(p.partition_key)?;
                 let url_host =
                     p.url.as_deref().and_then(|u| Url::parse(u).ok()).and_then(|u| u.host_str().map(str::to_owned));
                 let domain = p.domain.or(url_host);
                 if p.url.is_none() && domain.is_none() {
                     return Err(CdpError::invalid_params("At least one of the url and domain needs to be specified"));
                 }
-                net.cookies().lock().unwrap().delete(&p.name, domain.as_deref(), p.path.as_deref());
+                net.cookies().lock().unwrap().delete_in_partition(
+                    &p.name,
+                    domain.as_deref(),
+                    p.path.as_deref(),
+                    partition.as_ref().map(|(k, _)| k.as_str()),
+                    partition.as_ref().is_some_and(|(_, cross)| *cross),
+                );
                 Ok(Some(json!({})))
             }
             "clearBrowserCookies" => {

@@ -220,7 +220,7 @@ fn document_has_child(d: &Dom, doc: u32, pred: impl Fn(u32) -> bool) -> bool {
 
 fn assign_parser_registry(dom: &mut Dom, node: u32, parent: u32) {
     let Some(el) = dom.n_mut(node).element_mut() else { return };
-    if std::mem::take(&mut el.parser_needs_registry) {
+    if el.take_parser_needs_registry() {
         let registry = dom.parser_registry_for(node, parent);
         dom.set_registry_idx(node, registry);
     }
@@ -323,7 +323,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             let created = self.new_element(d, name, attrs, template);
             if flags.had_duplicate_attributes {
                 if let Some(e) = d.n_mut(created).element_mut() {
-                    e.had_duplicate_attributes = true;
+                    e.set_had_duplicate_attributes(true);
                 }
             }
             Ok(created)
@@ -431,7 +431,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         if let Some(d) = self.declarative.borrow().iter().rev().find(|d| d.0 == *target) {
             return d.1;
         }
-        self.dom.with(|d| d.n(*target).element().map(|e| e.template_contents).unwrap_or(NIL))
+        self.dom.with(|d| d.n(*target).element().map(|e| e.template_contents()).unwrap_or(NIL))
     }
     fn same_node(&self, x: &u32, y: &u32) -> bool {
         x == y
@@ -496,7 +496,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                     .n(parent)
                     .element()
                     .filter(|e| e.is_html() && e.name.local == local_name!("template"))
-                    .map(|e| e.template_contents)
+                    .map(|e| e.template_contents())
                     .filter(|&contents| contents != NIL);
                 let (target, before) = match contents {
                     Some(contents) => (contents, NIL),
@@ -570,7 +570,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             }
             let form = d.id_of(*form);
             if let Some(e) = d.n_mut(*target).element_mut() {
-                e.parser_form = Some(form);
+                e.set_parser_form(Some(form));
             }
         });
     }
@@ -886,7 +886,7 @@ impl<A: DomAccess> Sink<A> {
                 .find(|a| a.name.ns == ns!() && &*a.name.local == "is")
                 .map(|a| html5ever::LocalName::from(&*a.value));
         }
-        el.parser_needs_registry = true;
+        el.set_parser_needs_registry(true);
         el.set_attrs(
             attrs.into_iter().map(|a| crate::node::Attr { name: a.name, value: (&*a.value).into() }).collect(),
         );
@@ -895,12 +895,12 @@ impl<A: DomAccess> Sink<A> {
         // to false. A fragment parser's scripts keep it: once connected they
         // run as soon as possible (`createContextualFragment`, as Chrome).
         if self.elem_flags & element_flags::FRAGMENT_PARSED == 0 {
-            el.script_force_async = false;
+            el.set_script_force_async(false);
             // The line of the start tag's end, where its inline text starts: the line its classic
             // script is evaluated from (as Chrome numbers inline script lines in the document),
             // and where a CSP violation of its inline `<script>` or `<style>` is located.
             if el.name.local == local_name!("script") || el.name.local == local_name!("style") {
-                el.script_start_line = u32::try_from(self.current_line.get()).unwrap_or(u32::MAX);
+                el.set_script_start_line(u32::try_from(self.current_line.get()).unwrap_or(u32::MAX));
             }
         }
         if is_style {
@@ -911,7 +911,7 @@ impl<A: DomAccess> Sink<A> {
         if template {
             let inert = d.inert_doc_for_pub(owner);
             let frag = d.alloc_raw(NodeKind::Fragment(FragmentData::new(i, None, 0)), inert);
-            d.n_mut(i).element_mut().unwrap().template_contents = frag;
+            d.n_mut(i).element_mut().unwrap().set_template_contents(frag);
         }
         d.note_inline_handlers(i);
         d.note_inline_style(i);
@@ -2072,14 +2072,14 @@ fn parse_fragment_with(
     let mut opts = fragment_tree_options(dom, owner_id)?;
     // A template's contents belong to its inert document, which has no browsing context:
     // parsed with scripting disabled (`<noscript>` contents are markup), as Chromium does.
-    if dom.n(ctx).element().is_some_and(|e| e.template_contents != NIL) {
+    if dom.n(ctx).element().is_some_and(|e| e.template_contents() != NIL) {
         opts.tree_builder.scripting_enabled = false;
     }
     // Temporary document for the parser; nodes are adopted into `owner`.
     let tmp_id = dom.create_document(crate::node::DocumentKind::Html, "about:blank");
     dom.set_allow_declarative_shadow_roots(tmp_id, matches!(mode, FragmentMode::Modern { .. }))?;
     let tmp = tmp_id.idx;
-    let registry = if dom.n(ctx).element().is_some_and(|e| e.template_contents != NIL) {
+    let registry = if dom.n(ctx).element().is_some_and(|e| e.template_contents() != NIL) {
         RegistryAssociation::Null
     } else {
         dom.registry_association(registry_source)?
@@ -2173,7 +2173,7 @@ pub fn set_inner_html_with(dom: &mut Dom, element: NodeId, html: &str, run_scrip
     let i = dom.check(element)?;
     // For <template>, replace the template contents instead.
     let target = match dom.n(i).element() {
-        Some(e) if e.template_contents != NIL => dom.id_of(e.template_contents),
+        Some(e) if e.template_contents() != NIL => dom.id_of(e.template_contents()),
         _ => element,
     };
     let ctx = match &dom.n(i).kind {
@@ -2265,7 +2265,7 @@ pub fn set_html_unsafe_with(dom: &mut Dom, target: NodeId, html: &str, run_scrip
     let i = dom.check(target)?;
     let (ctx, into) = match &dom.n(i).kind {
         NodeKind::Fragment(f) if f.shadow.is_some() => (dom.id_of(f.host), target),
-        NodeKind::Element(e) if e.template_contents != NIL => (target, dom.id_of(e.template_contents)),
+        NodeKind::Element(e) if e.template_contents() != NIL => (target, dom.id_of(e.template_contents())),
         NodeKind::Element(_) => (target, target),
         _ => return Err(DomError::Type("setHTMLUnsafe context must be an element")),
     };

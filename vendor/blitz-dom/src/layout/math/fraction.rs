@@ -310,7 +310,11 @@ impl LayoutPassState<'_> {
         // The bar, centred on the math axis (Chromium's `MathMLPainter::PaintFractionBar`).
         let bar = (params.thickness > 0.0).then(|| [baseline - params.axis_height - params.thickness / 2.0, params.thickness]);
         if let Some(element) = self.nodes[dom_id].element_data_mut() {
-            element.math_fraction_bar = bar;
+            if let Some(bar) = bar {
+                element.rare_mut().math_fraction_bar = Some(bar);
+            } else {
+                element.clear_math_fraction_bar();
+            }
         }
 
         // Out-of-flow children are positioned by their containing block: their static position is
@@ -346,7 +350,7 @@ pub(crate) fn construct_fraction(doc: &mut BaseDocument, node_id: NodeId, childr
     if element.name.ns != ns!(mathml) || element.name.local != local_name!("mfrac") {
         return false;
     }
-    element.math_fraction_bar = None;
+    element.clear_math_fraction_bar();
     let node = &doc.nodes[node_id];
     if !is_ordinary_fraction(doc, node) {
         return false;

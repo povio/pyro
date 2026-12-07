@@ -109,7 +109,8 @@ fn precompile_static_modules(engine: &pyro_js::Engine, files: &pyro_net::StaticF
     if mode == Precompile::Off || files.is_empty() || !pyro_js::Engine::has_module_precompile() {
         return;
     }
-    let started = Instant::now();
+    let stats = crate::fork_stats::init();
+    let started = stats.then(Instant::now);
     let (mut tried, mut kept, mut bytes) = (0usize, 0usize, 0usize);
     for (url, file) in files.memory_files() {
         // `.cjs` has the JavaScript MIME type and is never a module.
@@ -120,13 +121,15 @@ fn precompile_static_modules(engine: &pyro_js::Engine, files: &pyro_net::StaticF
         }
         tried += 1;
         // The text a page's fetch of the file hands to the engine.
-        let source = pyro_webapi::module_script::utf8_decode(&file.body);
+        let source = pyro_webapi::module_script::utf8_decode_cow(&file.body);
         if engine.precompile_module(&source, url.as_str(), mode == Precompile::Functions) {
             kept += 1;
             bytes += file.body.len();
         }
     }
-    crate::fork_stats::precompiled(tried, kept, bytes, engine.module_precompile_stats().functions, started.elapsed());
+    if let Some(started) = started {
+        crate::fork_stats::precompiled(tried, kept, bytes, engine.module_precompile_stats().functions, started.elapsed());
+    }
 }
 
 /// Whether a template or a forked connection's process leaves its teardown
@@ -239,8 +242,9 @@ enum Message {
         profile: PreparedProfile,
         socket: PathBuf,
     },
-    /// A spare took a connection: wakes its template to fork a replacement.
-    Taken,
+    /// A derived template bound its sockets: wakes the root to dispatch
+    /// queued forwards and pending derives.
+    Listening,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -299,6 +303,8 @@ pub struct Template {
     pid: libc::pid_t,
     /// The write end of the template's stdin (see below). Never written to.
     _stdin: OwnedFd,
+    /// Read end of the readiness pipe (`ready_w` writes 1 byte after binding).
+    ready_r: std::sync::Mutex<Option<OwnedFd>>,
     /// Its exit status once reaped: it is not to be signalled or waited for again.
     exited: std::sync::Mutex<Option<std::process::ExitStatus>>,
     socket: PathBuf,
@@ -318,12 +324,11 @@ pub struct Template {
 ///   helper threads that compete with the other forks for cores, and the
 ///   connection usually ends before that code pays for itself. Baseline JIT
 ///   and LLInt stay on. `JSC_useDFGJIT=true` gets the default tiers back.
-/// - `jitMemoryReservationSize` 32 MB instead of 512 MB: macOS's `fork()`
+/// - `jitMemoryReservationSize` 12 MB instead of 512 MB: macOS's `fork()`
 ///   walks the whole `MAP_JIT` reservation and copies the code in it, so a
-///   fork took 15 ms of the template's time with 512 MB, 3.5 ms with 32 MB.
-///   Pages of a mid-size SPA use about 6 MB of it; at 16 MB JavaScriptCore
-///   already compiles less (it raises its tier-up thresholds as the pool
-///   fills: 2.6% more instructions per page).
+///   smaller reservation measurably reduces `fork()` time while patched JSC
+///   decouples `ExecutableAllocator` memory-pressure throttling when at least
+///   4 MB of pool headroom remains. `JSC_jitMemoryReservationSize` overrides it.
 /// - `heapGrowthMaxIncrease=3` (JavaScriptCore's own default; other
 ///   processes run at 1, see `pyro_js::configure_process`): a fork may
 ///   allocate about three times the template's live heap before it collects
@@ -334,7 +339,7 @@ pub struct Template {
 ///   instructions for 9 MB more memory each on average. The template still
 ///   settles (one full collection) before it forks.
 const FORK_JSC_DEFAULTS: [(&str, &str); 3] =
-    [("JSC_useDFGJIT", "false"), ("JSC_jitMemoryReservationSize", "33554432"), ("JSC_heapGrowthMaxIncrease", "3")];
+    [("JSC_useDFGJIT", "false"), ("JSC_jitMemoryReservationSize", "12582912"), ("JSC_heapGrowthMaxIncrease", "3")];
 
 impl Template {
     /// Starts the template process: a fork of this one, which goes on as
@@ -351,6 +356,7 @@ impl Template {
         // any file where it binds, and `remove_stale_sockets` runs later.
         let socket = socket_path(std::process::id());
         let (stdin, ours) = pipe()?;
+        let (ready_r, ready_w) = pipe()?;
         // SAFETY: the caller's contract; the child continues on this thread.
         // A bare `fork()`: there is no JIT code yet (`fork_call`).
         let pid = unsafe { libc::fork() };
@@ -361,6 +367,7 @@ impl Template {
             #[cfg(pyro_pgo_training)]
             crate::pgo_training::forked();
             drop(ours);
+            drop(ready_r);
             // SAFETY: both descriptors are ours.
             unsafe { libc::dup2(stdin.as_raw_fd(), 0) };
             drop(stdin);
@@ -374,7 +381,7 @@ impl Template {
             }
             let options =
                 ServeOptions { fork: false, parent_pid: None, template: Some(socket.clone()), ..options.clone() };
-            let code = match run_template(&options, &socket) {
+            let code = match run_template_with_ready(&options, &socket, Some(ready_w)) {
                 Ok(()) => 0,
                 // The server reports what is wrong with the options itself.
                 Err(TemplateError::Options(_)) => 2,
@@ -386,49 +393,78 @@ impl Template {
             std::process::exit(code);
         }
         drop(stdin);
+        drop(ready_w);
         TEMPLATE_PID.store(pid, std::sync::atomic::Ordering::Relaxed);
         Ok(Template {
             pid,
             _stdin: ours,
+            ready_r: std::sync::Mutex::new(Some(ready_r)),
             exited: std::sync::Mutex::new(None),
             socket,
             ready: std::sync::OnceLock::new(),
         })
     }
 
-    /// The template's exit status if it has exited (reaps it).
-    fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+    /// Waits for the template to exit once its readiness pipe reached EOF.
+    fn wait_exit(&self) -> std::io::Result<std::process::ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
         let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
-        if exited.is_none() {
-            let mut status = 0;
-            // SAFETY: our own child, not reaped yet.
-            match unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } {
-                0 => {}
-                pid if pid == self.pid => *exited = Some(std::process::ExitStatus::from_raw(status)),
-                _ => return Err(std::io::Error::last_os_error()),
-            }
+        if let Some(status) = *exited {
+            return Ok(status);
         }
-        Ok(*exited)
+        let mut status = 0;
+        let pid = retry_interrupted(|| {
+            // SAFETY: our own child, not reaped yet.
+            let pid = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            if pid < 0 { Err(std::io::Error::last_os_error()) } else { Ok(pid) }
+        })?;
+        debug_assert_eq!(pid, self.pid);
+        let status = std::process::ExitStatus::from_raw(status);
+        *exited = Some(status);
+        Ok(status)
     }
 
     /// Waits until the template listens (once: later calls answer the same,
     /// concurrent ones wait together).
     pub fn wait_ready(&self) -> std::io::Result<()> {
         let ready = self.ready.get_or_init(|| {
+            let Some(ready_r) = self.ready_r.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return Err("template readiness pipe already consumed".into());
+            };
+            let mut reader = std::fs::File::from(ready_r);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while UnixStream::connect(&self.socket).is_err() {
-                match self.try_wait() {
-                    Ok(Some(status)) => return Err(format!("template process exited: {status}")),
-                    Err(e) => return Err(e.to_string()),
-                    Ok(None) => {}
-                }
-                if Instant::now() > deadline {
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err("template process did not start".into());
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+                let mut pfd = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: valid pollfd on an open descriptor owned by `reader`.
+                let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(err.to_string());
+                }
+                if n == 0 {
+                    return Err("template process did not start".into());
+                }
+                let mut byte = [0u8; 1];
+                match retry_interrupted(|| reader.read(&mut byte)) {
+                    Ok(1) => return Ok(()),
+                    Ok(0) => {
+                        return match self.wait_exit() {
+                            Ok(status) => Err(format!("template process exited: {status}")),
+                            Err(e) => Err(e.to_string()),
+                        };
+                    }
+                    Ok(_) => unreachable!(),
+                    Err(e) => return Err(e.to_string()),
+                }
             }
-            Ok(())
         });
         ready.clone().map_err(std::io::Error::other)
     }
@@ -534,25 +570,66 @@ pub fn connect(
     // The root also takes one whose derived template is not listening
     // (yet): its socket file can exist a moment before it does, and a
     // connect then is refused.
-    let derived = profile.map(|id| conn_socket(&PathBuf::from(format!("{}.{id}", template.display()))));
-    let mut stream = match derived.filter(|p| p.exists()).map(UnixStream::connect) {
+    let mut stream = match profile.map(|id| UnixStream::connect(format!("{}.{id}.conn", template.display()))) {
         Some(Ok(stream)) => stream,
         _ => UnixStream::connect(conn_socket(template))?,
     };
-    send(&mut stream, &Message::Connect { buffered, profile }, &[socket.as_raw_fd(), write_end.as_raw_fd()])?;
+    send_connect(&mut stream, &buffered, profile, &[socket.as_raw_fd(), write_end.as_raw_fd()])?;
     drop(write_end);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new().name("pyro-fork-wait".into()).spawn(move || {
-        // Kept open until the connection ends: closing it now lets the next
-        // connection reuse its descriptor number while this one's task is
-        // still winding down in the server.
-        let _socket = socket;
-        let mut read_end = std::fs::File::from(read_end);
-        let mut byte = [0u8; 1];
-        // EOF once the connection's process (the only holder of the write end) has exited.
-        while matches!(read_end.read(&mut byte), Ok(n) if n > 0) {}
-        let _ = tx.send(());
-    })?;
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        set_nonblocking(read_end.as_raw_fd())?;
+        // SAFETY: `read_end` is an OwnedFd exclusively owned by the AsyncFd and stays open until dropped.
+        let async_fd = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(read_end, tokio::io::Interest::READABLE)
+        }?;
+        handle.spawn(async move {
+            // Kept open until the connection ends: closing it now lets the next
+            // connection reuse its descriptor number while this one's task is
+            // still winding down in the server.
+            let _socket = socket;
+            let mut buf = [0u8; 64];
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    ready = async_fd.readable() => {
+                        let Ok(mut guard) = ready else { break };
+                        loop {
+                            match retry_interrupted(|| read_fd(async_fd.get_ref().as_raw_fd(), &mut buf)) {
+                                Ok(0) => {
+                                    let _ = tx.send(());
+                                    return;
+                                }
+                                Ok(_) => continue,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    guard.clear_ready();
+                                    break;
+                                }
+                                Err(_) => {
+                                    let _ = tx.send(());
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+    } else {
+        std::thread::Builder::new().name("pyro-fork-wait".into()).spawn(move || {
+            // Kept open until the connection ends: closing it now lets the next
+            // connection reuse its descriptor number while this one's task is
+            // still winding down in the server.
+            let _socket = socket;
+            let mut read_end = std::fs::File::from(read_end);
+            let mut byte = [0u8; 1];
+            // EOF once the connection's process (the only holder of the write end) has exited.
+            while matches!(read_end.read(&mut byte), Ok(n) if n > 0) {}
+            let _ = tx.send(());
+        })?;
+    }
     Ok(rx)
 }
 
@@ -688,6 +765,12 @@ struct TemplateProcess {
     /// and we close ours to drop it. Forked at `spares_generation`.
     spares: VecDeque<UnixStream>,
     spares_generation: u64,
+    /// Non-blocking pipe spares write 1 byte to when they accept a connection.
+    spare_taken_read: Option<OwnedFd>,
+    spare_taken_write: Option<OwnedFd>,
+    /// Non-blocking self-pipe `child_notification` writes 1 byte to on `SIGCHLD`.
+    sigchld_read: Option<OwnedFd>,
+    sigchld_write: Option<OwnedFd>,
 }
 
 /// Entry point of a template process launched as `serve --template <socket>`
@@ -716,7 +799,24 @@ impl From<String> for TemplateError {
     }
 }
 
+fn signal_ready(ready_w: OwnedFd) {
+    let _ = retry_interrupted(|| {
+        // SAFETY: one byte from a valid buffer to an owned pipe write end.
+        let n = unsafe { libc::write(ready_w.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n) }
+    });
+    drop(ready_w);
+}
+
 fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateError> {
+    run_template_with_ready(options, socket, None)
+}
+
+fn run_template_with_ready(
+    options: &ServeOptions,
+    socket: &Path,
+    ready_w: Option<OwnedFd>,
+) -> Result<(), TemplateError> {
     // A fork needs every other thread gone: a page's workers wait for the child.
     pyro_webapi::hold_for_fork();
     // Before profile preload, VM and network threads, and every template fork.
@@ -732,11 +832,9 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
     if !supported() {
         return Err("this JavaScriptCore cannot fork (build the patched one: scripts/jsc/build.sh)".to_string().into());
     }
-    // The static-file preload runs on a thread of its own: let it finish.
-    let _ = profile.net.static_files.preloaded();
     // Fonts without CoreText, loaded before any fork (children inherit
     // them): see pyro_render::use_fork_safe_fonts. On a thread of their own
-    // while this one creates the engine: each is half of the start.
+    // while this one creates the engine (and static files preload concurrently).
     #[cfg(feature = "render")]
     let fonts = {
         crate::engine::set_fork_template(true);
@@ -747,6 +845,22 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
     let time_zones = pyro_js::prepare_time_zones();
 
     let thread = EngineHost::prepare_thread_with(&profile, true);
+    let mut thread = match thread {
+        Ok(thread) => thread,
+        Err(e) => {
+            if let Some(time_zones) = time_zones {
+                let _ = time_zones.join();
+            }
+            #[cfg(feature = "render")]
+            if let Some(fonts) = fonts {
+                let _ = fonts.join();
+            }
+            let _ = profile.net.static_files.join_preload();
+            return Err(e.message.into());
+        }
+    };
+    profile.net.static_files.join_preload().map_err(|_| "preloading static files panicked".to_string())?;
+    precompile_static_modules(&thread.browser.engine, &profile.net.static_files);
     // Whatever happened: no thread of ours may be left when this process forks.
     if let Some(time_zones) = time_zones {
         time_zones.join().map_err(|_| "building the time zone table panicked".to_string())?;
@@ -755,8 +869,6 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
     if let Some(fonts) = fonts {
         fonts.join().map_err(|_| "loading the system fonts panicked".to_string())?;
     }
-    let mut thread = thread.map_err(|e| e.message)?;
-    precompile_static_modules(&thread.browser.engine, &profile.net.static_files);
     let profiles: Vec<PreparedProfile> = profile.prepared.iter().map(one_page).collect();
     let pages = EngineHost::preboot(&mut thread, &profiles);
     let (outbox, outbound) = Outbox::channel(DEFAULT_OUTBOUND_BUDGET);
@@ -769,9 +881,15 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
     let browser = Browser::with_prepared(host, profiles);
     let snapshot = Snapshot { browser, outbox, outbound, profiles: states, generation: 0 };
 
-    // The connection socket first: the server takes the control socket as the sign that both listen.
+    // The connection socket first: the server takes the control socket (and readiness pipe) as the sign that both listen.
     let conns = bind_nonblocking(&conn_socket(socket))?;
     let listener = bind_nonblocking(socket)?;
+    let (spare_taken_read, spare_taken_write) = nonblocking_pipe().map_err(|e| e.to_string())?;
+    let (sigchld_read, sigchld_write) = nonblocking_pipe().map_err(|e| e.to_string())?;
+    SIGCHLD_WAKE_FD.store(sigchld_write.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+    if let Some(ready_w) = ready_w {
+        signal_ready(ready_w);
+    }
     let watch = pyro_runtime::FdWatch::new(listener.as_raw_fd());
     let mut t = TemplateProcess {
         snapshot,
@@ -797,11 +915,17 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
         pending_derives: VecDeque::new(),
         spares: VecDeque::new(),
         spares_generation: 0,
+        spare_taken_read: Some(spare_taken_read),
+        spare_taken_write: Some(spare_taken_write),
+        sigchld_read: Some(sigchld_read),
+        sigchld_write: Some(sigchld_write),
     };
-    t.watch_listener();
+    t.reset_watch();
 
     install_child_notifications();
     'serve: loop {
+        t.drain_spare_taken();
+        t.drain_sigchld();
         t.reap_children();
         t.accept_all();
         t.end_leases();
@@ -816,51 +940,123 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
         // Before any fork: a child must not report what this process did.
         t.report_statuses();
         if ready {
-            while let Some(derive) = t.derives.pop_front() {
-                if derive.base.is_some_and(|base| t.snapshot.browser.prepared_profile_failure(base).is_some()) {
-                    continue; // the root fails it with its base
-                }
-                if t.fork_template(derive) {
-                    continue 'serve; // this process is now that profile's template
-                }
+            if t.spares_generation != t.snapshot.generation {
+                t.spares.clear(); // their pages are out of date: they exit
+                t.spares_generation = t.snapshot.generation;
             }
-            while let Some((buffered, fds, profile, _)) = t.waiting.pop_front() {
-                if let Some(child) = t.fork_connection(&options.server, buffered, fds, profile) {
-                    // Only the forked child gets here, and it is done.
-                    exit_child(child);
+            t.derives.retain(|derive| {
+                !derive.base.is_some_and(|base| t.snapshot.browser.prepared_profile_failure(base).is_some())
+            });
+            if !t.derives.is_empty() || !t.waiting.is_empty() || t.spares.len() < spares_wanted() {
+                if let Some(mut session) = ForkSession::begin(&t.snapshot) {
+                    let mut forked_derived = false;
+                    let mut attempted_derive = false;
+                    while let Some(derive) = t.derives.pop_front() {
+                        attempted_derive = true;
+                        let id = derive.id;
+                        if t.fork_template(&mut session, derive) {
+                            continue 'serve; // this process is now that profile's template
+                        }
+                        if t.derived_pids.contains_key(&id) {
+                            forked_derived = true;
+                        }
+                    }
+                    if t.is_root && attempted_derive {
+                        t.forward_waiting();
+                        t.deliver_pending_derives();
+                    } else if !t.is_root && forked_derived {
+                        notify(&t.root, &Message::Listening);
+                    }
+                    if t.waiting.len() == 1 {
+                        if let Some((buffered, fds, profile, _)) = t.waiting.pop_front() {
+                            if let Some(child) = t.fork_connection(&mut session, &options.server, buffered, fds, profile) {
+                                // Only the forked child gets here, and it is done.
+                                exit_child(child);
+                            }
+                        }
+                    } else if t.waiting.len() > 1 {
+                        let mut pending: Vec<(libc::pid_t, Option<RawFd>, Vec<u8>, Vec<OwnedFd>, Option<usize>)> =
+                            Vec::with_capacity(t.waiting.len());
+                        while let Some((buffered, fds, profile, _)) = t.waiting.pop_front() {
+                            let (forked, read) = session.fork_pipelined(&t.snapshot, "conn");
+                            match forked {
+                                Forked::Child => {
+                                    drop(pending);
+                                    t.leave_template();
+                                    t.spare_taken_write = None;
+                                    unsafe { libc::close(t.conns.as_raw_fd()) };
+                                    crate::fork_stats::mark("taken");
+                                    exit_child(t.serve_child(&options.server, buffered, fds, "conn", profile));
+                                }
+                                Forked::Parent(pid) => pending.push((pid, read, buffered, fds, profile)),
+                                Forked::Failed => {}
+                            }
+                        }
+                        for (pid, read, buffered, fds, profile) in pending {
+                            if !session.finish_pipelined(pid, read) {
+                                if let Some(child) =
+                                    t.fork_connection(&mut session, &options.server, buffered, fds, profile)
+                                {
+                                    exit_child(child);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(child) = t.refill_spares(&mut session, &options.server) {
+                        exit_child(child);
+                    }
+                    session.finish(&t.snapshot);
                 }
-            }
-            if let Some(child) = t.refill_spares(&options.server) {
-                exit_child(child);
             }
         }
-        // Boot what is booting; wake for the next message. With no spare
-        // (`PYRO_FORK_SPARES=0`) the event loop sleeps on the connection
-        // socket alone: a template with no page running (the root, when
-        // nothing was prepared) looks at its control socket that often.
-        let busy = !ready
-            || !t.forwards.is_empty()
-            || !t.pending_derives.is_empty()
-            || !t.terminating.is_empty()
-            || t.spares.is_empty();
-        let deadline = Instant::now() + Duration::from_millis(if busy { 20 } else { 1000 });
+        // Boot what is booting; wake for the next message, connection, taken
+        // spare, or exact transition deadline.
+        if !ready && t.snapshot.browser.host().has_pending_events() {
+            t.snapshot.browser.host_mut().flush();
+            t.snapshot.drain();
+            continue 'serve;
+        }
+        let boot_until = (!ready).then(|| boot_deadline(&t.snapshot)).flatten();
+        let derive_until = earliest_derive_deadline(&t.forwards, &t.pending_derives);
+        let term_until = earliest_terminating_deadline(&t.terminating);
+        let deadline = [boot_until, derive_until, term_until].into_iter().flatten().min();
         t.watch_listener();
-        let watch = t.watch.clone();
-        // With no spare the event loop watches the connection socket. A
-        // polling page can keep that loop busy, so also notice registrations
-        // on the control socket instead of waiting for the whole deadline.
-        let control = t.spares.is_empty().then(|| t.listener.as_raw_fd());
-        let outcome = t.snapshot.browser.host_mut().run_until_work(Some(deadline), || {
-            watch.take_ready() || control.is_some_and(readable)
-        });
+        let watch = &t.watch;
+        let _ = watch.take_ready();
+        let outcome = if !ready && !pyro_browser::clock::virtual_time() {
+            let booting = collect_boot_watches(&t.snapshot);
+            let host = t.snapshot.browser.host_mut();
+            host.thread.event_loop.run_until(&mut host.thread.browser, deadline, false, |b| {
+                if watch.take_ready() {
+                    return true;
+                }
+                let now = Instant::now();
+                booting.iter().any(|w| boot_transitioned(b, w, now))
+            })
+        } else {
+            t.snapshot.browser.host_mut().run_until_work(deadline, || watch.take_ready())
+        };
         t.snapshot.browser.host_mut().flush();
         t.snapshot.drain();
         if matches!(outcome, pyro_runtime::RunOutcome::Idle) {
-            let mut fds = vec![t.listener.as_raw_fd(), t.conns.as_raw_fd(), 0];
+            let mut fds = vec![t.listener.as_raw_fd(), 0];
+            if t.spares.is_empty() {
+                fds.push(t.conns.as_raw_fd());
+            }
+            fds.extend(t.spare_taken_read.iter().map(|f| f.as_raw_fd()));
+            fds.extend(t.sigchld_read.iter().map(|f| f.as_raw_fd()));
             fds.extend(t.spares.iter().map(|s| s.as_raw_fd()));
             fds.extend(t.leases.values().map(|s| s.as_raw_fd()));
             fds.extend(t.forker.iter().map(|f| f.as_raw_fd()));
-            poll_readable(&fds, if busy { 20 } else { -1 });
+            let timeout_ms = match deadline {
+                Some(d) => {
+                    let rem = d.saturating_duration_since(Instant::now());
+                    i32::try_from(rem.as_millis() + u128::from(rem.subsec_nanos() % 1_000_000 != 0))
+                        .unwrap_or(i32::MAX)
+                }
+                None => -1,
+            };
+            poll_readable(&fds, timeout_ms);
         }
         // The write end is closed: only the forker held it.
         let forker_gone = t.forker.as_ref().is_some_and(|f| readable(f.as_raw_fd()));
@@ -874,16 +1070,35 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
 }
 
 impl TemplateProcess {
-    /// Wakes the loop for control messages, and for connections while no
-    /// spare is there to take them.
-    fn watch_listener(&mut self) {
-        let fd = if self.spares.is_empty() { self.conns.as_raw_fd() } else { self.listener.as_raw_fd() };
-        self.watch = pyro_runtime::FdWatch::new(fd);
+    fn reset_watch(&mut self) {
+        self.watch = pyro_runtime::FdWatch::new(self.listener.as_raw_fd());
         self.watch.set_interest(true, false);
+        self.snapshot.browser.host_mut().thread.event_loop.watch_fd(Some(self.watch.clone()));
+        self.watch_listener();
+    }
+
+    /// Wakes the loop for control messages, pipe events, and connections while
+    /// no spare is there to take them.
+    fn watch_listener(&self) {
         // The server (every template has its stdin) or this template's forker
         // gone: the template ends now, not at its next look.
-        self.watch.also_wake_for([0, self.forker.as_ref().map_or(-1, |f| f.as_raw_fd())]);
-        self.snapshot.browser.host_mut().thread.event_loop.watch_fd(Some(self.watch.clone()));
+        let forker = self.forker.as_ref().map_or(-1, |f| f.as_raw_fd());
+        let spare_taken = self.spare_taken_read.as_ref().map_or(-1, |f| f.as_raw_fd());
+        let conns = if self.spares.is_empty() { self.conns.as_raw_fd() } else { -1 };
+        let sigchld = self.sigchld_read.as_ref().map_or(-1, |f| f.as_raw_fd());
+        self.watch.also_wake_for([0, forker, spare_taken, conns, sigchld]);
+    }
+
+    fn drain_spare_taken(&self) {
+        if let Some(fd) = &self.spare_taken_read {
+            drain_pipe(fd.as_raw_fd());
+        }
+    }
+
+    fn drain_sigchld(&self) {
+        if let Some(fd) = &self.sigchld_read {
+            drain_pipe(fd.as_raw_fd());
+        }
     }
 
     /// Reads every pending message: registrations are handled now,
@@ -892,7 +1107,7 @@ impl TemplateProcess {
         while let Ok((mut stream, _)) = self.listener.accept() {
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let Ok((message, fds)) = recv(&mut stream) else { continue };
+            let Ok((message, fds)) = recv_message(&mut stream) else { continue };
             match message {
                 Message::Connect { buffered, profile } if fds.len() == 2 => {
                     self.take_connection(buffered, profile, fds)
@@ -958,7 +1173,7 @@ impl TemplateProcess {
                     };
                     let _ = send(&mut stream, &reply, &[]);
                 }
-                Message::Taken => {}
+                Message::Listening => {}
                 Message::Derive { base, id, profile, socket } => {
                     self.derives.push_back(Derive { base: Some(base), id, profile, socket });
                     let _ = send(&mut stream, &Registered { profile_id: Some(id), error: None, status: None }, &[]);
@@ -972,7 +1187,7 @@ impl TemplateProcess {
         while let Ok((mut stream, _)) = self.conns.accept() {
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            if let Ok((Message::Connect { buffered, profile }, fds)) = recv(&mut stream) {
+            if let Ok((Message::Connect { buffered, profile }, fds)) = recv_message(&mut stream) {
                 if fds.len() == 2 {
                     self.take_connection(buffered, profile, fds);
                 }
@@ -1008,9 +1223,9 @@ impl TemplateProcess {
                 self.waiting.push_back((buffered, fds, profile, since));
                 continue;
             }
-            let raw: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
+            let raw = [fds[0].as_raw_fd(), fds[1].as_raw_fd()];
             let sent = UnixStream::connect(conn_socket(&path))
-                .and_then(|mut s| send(&mut s, &Message::Connect { buffered: buffered.clone(), profile }, &raw));
+                .and_then(|mut s| send_connect(&mut s, &buffered, profile, &raw));
             if sent.is_err() && since.elapsed() < DERIVE_WAIT {
                 self.forwards.push_back((path, buffered, profile, fds, since));
             }
@@ -1468,7 +1683,7 @@ impl TemplateProcess {
     /// `derive.id`, listening on its own socket, and starts booting that
     /// profile's page unless it has its base's. Whether this process is now
     /// that child.
-    fn fork_template(&mut self, derive: Derive) -> bool {
+    fn fork_template(&mut self, session: &mut ForkSession, derive: Derive) -> bool {
         let (conns, listener) = match bind_nonblocking(&conn_socket(&derive.socket))
             .and_then(|c| bind_nonblocking(&derive.socket).map(|l| (c, l)))
         {
@@ -1485,7 +1700,21 @@ impl TemplateProcess {
                 return false;
             }
         };
-        match fork_process(&self.snapshot, "template") {
+        let (spare_taken_read, spare_taken_write) = match nonblocking_pipe() {
+            Ok(ends) => ends,
+            Err(e) => {
+                self.report_failure(derive.id, format!("its template could not be forked: {e}"));
+                return false;
+            }
+        };
+        let (sigchld_read, sigchld_write) = match nonblocking_pipe() {
+            Ok(ends) => ends,
+            Err(e) => {
+                self.report_failure(derive.id, format!("its template could not be forked: {e}"));
+                return false;
+            }
+        };
+        match session.fork_checked(&self.snapshot, "template") {
             Forked::Parent(pid) => {
                 self.derived_pids.insert(derive.id, pid);
                 self.lifelines.insert(derive.id, lifeline);
@@ -1496,8 +1725,13 @@ impl TemplateProcess {
                 false
             }
             Forked::Child => {
+                SIGCHLD_WAKE_FD.store(sigchld_write.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+                self.sigchld_read = Some(sigchld_read);
+                self.sigchld_write = Some(sigchld_write);
                 self.listener = listener; // closes this child's copies of the parent's
                 self.conns = conns;
+                self.spare_taken_read = Some(spare_taken_read);
+                self.spare_taken_write = Some(spare_taken_write);
                 self.socket = derive.socket;
                 self.is_root = false;
                 self.own = Some(derive.id);
@@ -1517,7 +1751,7 @@ impl TemplateProcess {
                 self.pinned.clear();
                 self.leases.clear(); // the root's ends: only the root watches them
                 self.pending_derives.clear();
-                self.watch_listener();
+                self.reset_watch();
                 let profiles = &mut self.snapshot.profiles;
                 while profiles.len() <= derive.id {
                     profiles.push(ProfileState { set_up: true, ..ProfileState::new(&derive.profile) });
@@ -1541,15 +1775,17 @@ impl TemplateProcess {
     /// `None`; in the child, serves the connection and returns its exit code.
     fn fork_connection(
         &mut self,
+        session: &mut ForkSession,
         config: &ServerConfig,
         buffered: Vec<u8>,
         fds: Vec<OwnedFd>,
         profile: Option<usize>,
     ) -> Option<i32> {
-        match fork_process(&self.snapshot, "conn") {
+        match session.fork_checked(&self.snapshot, "conn") {
             Forked::Parent(_) | Forked::Failed => None, // the parent's copies of the fds close here
             Forked::Child => {
                 self.leave_template();
+                self.spare_taken_write = None;
                 unsafe { libc::close(self.conns.as_raw_fd()) };
                 crate::fork_stats::mark("taken");
                 Some(self.serve_child(config, buffered, fds, "conn", profile))
@@ -1559,14 +1795,14 @@ impl TemplateProcess {
 
     /// Forks spares up to the wanted count. Returns in the parent with
     /// `None`; in a spare, once it has served its connection, its exit code.
-    fn refill_spares(&mut self, config: &ServerConfig) -> Option<i32> {
+    fn refill_spares(&mut self, session: &mut ForkSession, config: &ServerConfig) -> Option<i32> {
         if self.spares_generation != self.snapshot.generation {
             self.spares.clear(); // their pages are out of date: they exit
             self.spares_generation = self.snapshot.generation;
         }
         while self.spares.len() < spares_wanted() {
             let Ok((ours, theirs)) = UnixStream::pair() else { return None };
-            match fork_process(&self.snapshot, "spare") {
+            match session.fork_spare(&self.snapshot, "spare") {
                 Forked::Failed => return None,
                 Forked::Parent(_) => self.spares.push_back(ours),
                 Forked::Child => {
@@ -1581,31 +1817,32 @@ impl TemplateProcess {
 
     /// A spare takes the next connection from its template's connection
     /// socket itself, so that a test never waits on the template (which may
-    /// be forking). Meanwhile its pages keep running (timers, polling), as
-    /// the template's do. EOF from the template means it dropped this spare
-    /// (its pages are out of date) or died.
+    /// be forking). Sleeps directly in `poll(2)` with zero CPU or COW faults
+    /// until a connection arrives or `to_template` signals EOF (template
+    /// dropped this spare or died).
     fn wait_as_spare(&mut self, config: &ServerConfig, to_template: UnixStream) -> i32 {
-        let watch = pyro_runtime::FdWatch::new(self.conns.as_raw_fd());
-        watch.set_interest(true, false);
-        // Dropped by its template, or the template is gone: it exits now.
-        watch.also_wake_for([to_template.as_raw_fd(), -1]);
-        self.snapshot.browser.host_mut().thread.event_loop.watch_fd(Some(watch.clone()));
+        let spare_taken_write = self.spare_taken_write.take();
+        let watch_fds = [self.conns.as_raw_fd(), to_template.as_raw_fd()];
         loop {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            let outcome = self.snapshot.browser.host_mut().run_until_work(Some(deadline), || watch.take_ready());
-            self.snapshot.browser.host_mut().flush();
-            self.snapshot.drain();
-            if matches!(outcome, pyro_runtime::RunOutcome::Idle) {
-                poll_readable(&[self.conns.as_raw_fd(), to_template.as_raw_fd()], 250);
-            }
             if readable(to_template.as_raw_fd()) {
                 crate::fork_stats::child_done("spare-unused", None);
                 return 0;
             }
-            let Ok((mut stream, _)) = self.conns.accept() else { continue };
+            let mut stream = match self.conns.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    poll_readable(&watch_fds, -1);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    poll_readable(&watch_fds, -1);
+                    continue;
+                }
+            };
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let Ok((Message::Connect { buffered, profile }, fds)) = recv(&mut stream) else { continue };
+            let Ok((Message::Connect { buffered, profile }, fds)) = recv_message(&mut stream) else { continue };
             if fds.len() != 2 {
                 continue;
             }
@@ -1621,9 +1858,9 @@ impl TemplateProcess {
             let failed = profile.is_some_and(|id| self.snapshot.browser.prepared_profile_failure(id).is_some());
             let elsewhere = profile.is_some_and(|id| self.holders.get(id).is_some_and(|h| h.is_some()));
             if stale || unknown || (elsewhere && !failed) {
-                let raw: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
+                let raw = [fds[0].as_raw_fd(), fds[1].as_raw_fd()];
                 if let Ok(mut s) = UnixStream::connect(&self.socket) {
-                    let _ = send(&mut s, &Message::Connect { buffered, profile }, &raw);
+                    let _ = send_connect(&mut s, &buffered, profile, &raw);
                 }
                 if stale {
                     crate::fork_stats::child_done("spare-unused", None);
@@ -1632,10 +1869,9 @@ impl TemplateProcess {
                 continue;
             }
             drop(to_template); // this spare is gone from the template's list
-            if let Ok(mut s) = UnixStream::connect(&self.socket) {
-                let _ = send(&mut s, &Message::Taken, &[]); // and it wakes to fork a replacement
+            if let Some(write) = spare_taken_write {
+                notify_pipe(write.as_raw_fd()); // and it wakes to fork a replacement
             }
-            self.snapshot.browser.host_mut().thread.event_loop.watch_fd(None);
             unsafe { libc::close(self.conns.as_raw_fd()) };
             crate::fork_stats::mark("taken");
             return self.serve_child(config, buffered, fds, "spare", profile);
@@ -1652,6 +1888,10 @@ impl TemplateProcess {
             cache.set_write_mode(pyro_js::bytecode_cache::WriteMode::Background);
         }
         self.snapshot.browser.host_mut().thread.event_loop.watch_fd(None);
+        SIGCHLD_WAKE_FD.store(-1, std::sync::atomic::Ordering::Relaxed);
+        self.sigchld_read = None;
+        self.sigchld_write = None;
+        self.spare_taken_read = None;
         self.waiting.clear();
         self.forwards.clear();
         self.spares.clear();
@@ -1708,61 +1948,119 @@ enum Forked {
     Failed,
 }
 
-/// `fork()` with JavaScriptCore and the network told before and after.
-/// `kind` names the child for `PYRO_FORK_STATS`.
-fn fork_process(snapshot: &Snapshot, kind: &str) -> Forked {
-    let engine = &snapshot.browser.host().thread.browser.engine;
-    pyro_net::client::suspend_for_fork();
-    if let Err(e) = engine.prepare_for_fork() {
-        eprintln!("pyro: template: {e}");
-        let _ = pyro_net::client::resume_after_fork();
-        return Forked::Failed;
-    }
-    // JSC's VMTraps queue thread (it fires watchdog timers) is the one expected
-    // survivor: JSPrepareForFork holds it where it has no lock (patch 0026),
-    // and JSDidFork starts a new one in the child.
-    let others: Vec<String> = other_threads().into_iter().filter(|n| n != "JSC VMTraps Signal Sender").collect();
-    if !others.is_empty() {
-        eprintln!("pyro: template: threads alive at fork: {others:?}");
-    }
-    // SAFETY: only this thread is alive (checked above, best effort), and
-    // each process continues on it after JSC and the network are told.
-    // Not a bare `fork()`: the child must have the JIT code (`fork_call`).
-    let forking = Instant::now();
-    let pid = unsafe { crate::fork_call::fork() };
-    let fork_us = forking.elapsed().as_micros() as u64;
-    if pid == 0 {
-        #[cfg(pyro_pgo_training)]
-        crate::pgo_training::forked();
-        crate::fork_stats::child_started();
-        // SAFETY: the network is stopped and this is the sole surviving thread.
-        // Keep inherited handles, but isolate their pipe from sibling readers.
-        if let Err(e) = unsafe { snapshot.browser.host().thread.event_loop.reset_after_fork() } {
-            eprintln!("pyro: child wake pipe reset failed: {e}");
-            exit_child(1);
+/// Holds JavaScriptCore, `pyro-net`, signals, and the `fork_call` verdict
+/// pipe suspended/prepared across a batch of forks in one loop turn.
+struct ForkSession {
+    call: Option<crate::fork_call::Batch>,
+}
+
+impl ForkSession {
+    fn begin(snapshot: &Snapshot) -> Option<Self> {
+        let engine = &snapshot.browser.host().thread.browser.engine;
+        pyro_net::client::suspend_for_fork();
+        if let Err(e) = engine.prepare_for_fork() {
+            eprintln!("pyro: template: {e}");
+            let _ = pyro_net::client::resume_after_fork();
+            return None;
         }
+        // JSC's VMTraps queue thread (it fires watchdog timers) is the one expected
+        // survivor: JSPrepareForFork holds it where it has no lock (patch 0026),
+        // and JSDidFork starts a new one in the child.
+        let others: Vec<String> = other_threads().into_iter().filter(|n| n != "JSC VMTraps Signal Sender").collect();
+        if !others.is_empty() {
+            eprintln!("pyro: template: threads alive at fork: {others:?}");
+        }
+        // SAFETY: only this thread is alive (checked above, best effort), and
+        // each process continues on it after JSC and the network are told.
+        let call = unsafe { crate::fork_call::Batch::begin() };
+        Some(ForkSession { call: Some(call) })
     }
-    engine.did_fork(pid == 0);
-    if pid == 0 && crate::fork_stats::init() {
-        crate::fork_stats::child_modules(engine.module_precompile_stats());
+
+    fn fork_checked(&mut self, snapshot: &Snapshot, kind: &str) -> Forked {
+        self.fork_with(snapshot, kind, |call| unsafe { call.fork_checked() })
     }
-    install_child_notifications();
-    if let Err(e) = pyro_net::client::resume_after_fork() {
-        eprintln!("pyro: network restart failed: {e}");
+
+    fn fork_spare(&mut self, snapshot: &Snapshot, kind: &str) -> Forked {
+        self.fork_with(snapshot, kind, |call| unsafe { call.fork_spare() })
+    }
+
+    fn fork_pipelined(&mut self, snapshot: &Snapshot, kind: &str) -> (Forked, Option<RawFd>) {
+        let mut read_fd = None;
+        let forked = self.fork_with(snapshot, kind, |call| {
+            let (pid, read) = unsafe { call.fork_pipelined() };
+            read_fd = read;
+            pid
+        });
+        (forked, read_fd)
+    }
+
+    fn finish_pipelined(&mut self, pid: libc::pid_t, read: Option<RawFd>) -> bool {
+        let call = self.call.as_mut().expect("active fork session");
+        unsafe { call.finish_pipelined(pid, read) }
+    }
+
+    fn fork_with(
+        &mut self,
+        snapshot: &Snapshot,
+        kind: &str,
+        f: impl FnOnce(&mut crate::fork_call::Batch) -> libc::pid_t,
+    ) -> Forked {
+        let call = self.call.as_mut().expect("active fork session");
+        let stats = crate::fork_stats::init();
+        let forking = stats.then(Instant::now);
+        let pid = f(call);
+        let fork_us = forking.map_or(0, |t| t.elapsed().as_micros() as u64);
         if pid == 0 {
-            exit_child(1);
+            self.call.take();
+            #[cfg(pyro_pgo_training)]
+            crate::pgo_training::forked();
+            if stats {
+                crate::fork_stats::child_started();
+            }
+            // SAFETY: the network is stopped and this is the sole surviving thread.
+            // Keep inherited handles, but isolate their pipe from sibling readers.
+            if let Err(e) = unsafe { snapshot.browser.host().thread.event_loop.reset_after_fork() } {
+                eprintln!("pyro: child wake pipe reset failed: {e}");
+                exit_child(1);
+            }
+            let engine = &snapshot.browser.host().thread.browser.engine;
+            engine.did_fork(true);
+            if stats {
+                crate::fork_stats::child_modules(engine.module_precompile_stats());
+            }
+            if let Err(e) = pyro_net::client::resume_after_fork() {
+                eprintln!("pyro: network restart failed: {e}");
+                exit_child(1);
+            }
+            return Forked::Child;
+        }
+        if pid > 0 {
+            if stats {
+                crate::fork_stats::forked(kind, pid, fork_us);
+            }
+            return Forked::Parent(pid);
+        }
+        eprintln!("pyro: template: fork failed: {}", std::io::Error::last_os_error());
+        Forked::Failed
+    }
+
+    fn finish(mut self, snapshot: &Snapshot) {
+        let Some(mut call) = self.call.take() else { return };
+        // SAFETY: parent restores signals and closes the batch verdict pipe once.
+        unsafe { call.finish_parent() };
+        snapshot.browser.host().thread.browser.engine.did_fork(false);
+        if let Err(e) = pyro_net::client::resume_after_fork() {
+            eprintln!("pyro: network restart failed: {e}");
         }
     }
-    if pid > 0 {
-        crate::fork_stats::forked(kind, pid, fork_us);
-    }
-    match pid {
-        0 => Forked::Child,
-        p if p < 0 => {
-            eprintln!("pyro: template: fork failed: {}", std::io::Error::last_os_error());
-            Forked::Failed
+}
+
+impl Drop for ForkSession {
+    fn drop(&mut self) {
+        if let Some(mut call) = self.call.take() {
+            // SAFETY: only reachable in parent if `finish` was skipped.
+            unsafe { call.finish_parent() };
         }
-        p => Forked::Parent(p),
     }
 }
 
@@ -1788,8 +2086,11 @@ impl Snapshot {
             self.browser.host_mut().flush();
             // Synchronous replies come through the sink, later ones through the outbox.
             let mut frames: Vec<Value> = sink.drain(..).filter_map(|f| frame_json(f.finish_text().as_ref())).collect();
-            while let Some(Outbound::Frame(f)) = self.outbound.try_recv() {
-                frames.extend(frame_json(f.as_ref()));
+            while let Some(item) = self.outbound.try_recv() {
+                match item {
+                    Outbound::Frame(f) => frames.extend(frame_json(f.as_ref())),
+                    Outbound::Exceeded => return Err(format!("{method}: outbound budget exceeded")),
+                }
             }
             if let Some(reply) = frames.into_iter().find(|v| v["id"] == serde_json::json!(id)) {
                 return match reply.get("error") {
@@ -1797,10 +2098,11 @@ impl Snapshot {
                     None => Ok(reply["result"].clone()),
                 };
             }
-            if Instant::now() > deadline {
+            if Instant::now() >= deadline {
                 return Err(format!("{method} timed out"));
             }
-            self.browser.host_mut().run_until_work(Some(Instant::now() + Duration::from_millis(20)), || false);
+            let outbound = &self.outbound;
+            self.browser.host_mut().run_until_work(Some(deadline), || outbound.has_pending());
         }
     }
 
@@ -1878,6 +2180,114 @@ fn one_page(p: &PreparedProfile) -> PreparedProfile {
     PreparedProfile { pool: 1, refill_after_close: false, ..p.clone() }
 }
 
+fn page_is_quiet(work: &Option<pyro_browser::PageWork>, timeouts: usize, loaded_for: Duration) -> bool {
+    work.as_ref().is_none_or(|w| w.quiet()) && timeouts == 0
+        || work.as_ref().is_some_and(|w| w.tasks == 0 && w.requests == 0 && w.navigations == 0)
+            && loaded_for >= QUIET_WAIT
+        || loaded_for >= LOAD_WAIT
+}
+
+/// Earliest `QUIET_WAIT` / `LOAD_WAIT` transition deadline across booting pages.
+fn boot_deadline(snapshot: &Snapshot) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    for (id, page) in snapshot.browser.prepared_pages() {
+        let host = snapshot.browser.host();
+        let loaded = host.page_loaded(page);
+        let work = host.page_work(page);
+        let timeouts = host.page_timeouts_due(page, QUIET_WAIT);
+        let state = &snapshot.profiles[id];
+        let loaded_for = state.loaded_at.map_or(Duration::ZERO, |t| t.elapsed());
+        let quiet = page_is_quiet(&work, timeouts, loaded_for);
+        let waited = state.started.elapsed();
+        if loaded && quiet || !loaded && waited >= LOAD_WAIT {
+            continue;
+        }
+        let at = if !loaded {
+            state.started + LOAD_WAIT
+        } else if work.as_ref().is_some_and(|w| w.tasks == 0 && w.requests == 0 && w.navigations == 0) {
+            state.loaded_at.map_or(state.started + LOAD_WAIT, |t| t + QUIET_WAIT)
+        } else {
+            state.loaded_at.map_or(state.started + LOAD_WAIT, |t| t + LOAD_WAIT)
+        };
+        earliest = Some(earliest.map_or(at, |e| e.min(at)));
+    }
+    earliest
+}
+
+fn earliest_derive_deadline(
+    forwards: &VecDeque<Forward>,
+    pending_derives: &VecDeque<(PathBuf, Derive, Instant)>,
+) -> Option<Instant> {
+    forwards
+        .iter()
+        .map(|(_, _, _, _, since)| *since + DERIVE_WAIT)
+        .chain(pending_derives.iter().map(|(_, _, since)| *since + DERIVE_WAIT))
+        .min()
+}
+
+fn earliest_terminating_deadline(terminating: &[(libc::pid_t, Instant, bool)]) -> Option<Instant> {
+    if terminating.is_empty() {
+        return None;
+    }
+    terminating
+        .iter()
+        .filter_map(|(_, deadline, killed)| (!*killed).then_some(*deadline))
+        .min()
+        .or_else(|| Some(Instant::now() + Duration::from_millis(20)))
+}
+
+struct BootWatch {
+    page_id: pyro_browser::PageId,
+    was_loaded: bool,
+    loaded_at: Option<Instant>,
+    started: Instant,
+}
+
+fn browser_page_loaded(b: &pyro_browser::Browser, page: pyro_browser::PageId) -> bool {
+    let Some(p) = b.page(page) else { return false };
+    let arrived = p.main_frame.url != "about:blank" && p.main_frame.unreachable.is_none();
+    p.main_frame.loaded && p.pending_loader().is_none() && arrived
+}
+
+fn collect_boot_watches(snapshot: &Snapshot) -> Vec<BootWatch> {
+    let mut watches = Vec::new();
+    for (id, page_key) in snapshot.browser.prepared_pages() {
+        let host = snapshot.browser.host();
+        let loaded = host.page_loaded(page_key);
+        let work = host.page_work(page_key);
+        let timeouts = host.page_timeouts_due(page_key, QUIET_WAIT);
+        let state = &snapshot.profiles[id];
+        let loaded_for = state.loaded_at.map_or(Duration::ZERO, |t| t.elapsed());
+        let quiet = page_is_quiet(&work, timeouts, loaded_for);
+        let waited = state.started.elapsed();
+        if loaded && quiet || !loaded && waited >= LOAD_WAIT {
+            continue;
+        }
+        let Some(page_id) = host.pages.get(&page_key).map(|s| s.id) else { continue };
+        watches.push(BootWatch {
+            page_id,
+            was_loaded: browser_page_loaded(&host.thread.browser, page_id),
+            loaded_at: state.loaded_at,
+            started: state.started,
+        });
+    }
+    watches
+}
+
+fn boot_transitioned(b: &pyro_browser::Browser, w: &BootWatch, now: Instant) -> bool {
+    let now_loaded = browser_page_loaded(b, w.page_id);
+    if !w.was_loaded {
+        return now_loaded || now.saturating_duration_since(w.started) >= LOAD_WAIT;
+    }
+    if !now_loaded {
+        return true;
+    }
+    let work = b.page_work(w.page_id);
+    let timeouts = b.page_timeouts_due(w.page_id, QUIET_WAIT);
+    let loaded_for = w.loaded_at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+    page_is_quiet(&work, timeouts, loaded_for)
+}
+
 /// Every page has loaded, gone quiet, run its setup and gone quiet again;
 /// pages are settled first, so forks start from their live size. A page
 /// that keeps timers due (polling) counts as quiet once it has been loaded
@@ -1887,75 +2297,91 @@ fn one_page(p: &PreparedProfile) -> PreparedProfile {
 /// and its page has settled. A profile whose setup fails (or whose page
 /// does not load in time to run it) fails: see [`Snapshot::fail`].
 fn ready_to_fork(snapshot: &mut Snapshot) -> bool {
-    let mut ready = true;
-    for (id, page) in snapshot.browser.prepared_pages() {
-        let host = snapshot.browser.host();
-        let loaded = host.page_loaded(page);
-        let work = host.page_work(page);
-        let timeouts = host.page_timeouts_due(page, QUIET_WAIT);
-        let state = &mut snapshot.profiles[id];
-        if !loaded {
-            state.loaded_at = None;
-        } else if state.loaded_at.is_none() {
-            state.loaded_at = Some(Instant::now());
-        }
-        let loaded_for = state.loaded_at.map_or(Duration::ZERO, |t| t.elapsed());
-        // Quiet now, and no `setTimeout` due within QUIET_WAIT (an app that
-        // lands, or redirects, from a timer); else, once loaded for
-        // QUIET_WAIT, nothing in flight and nothing queued: a response whose
-        // completion is posted but has not run is no request any more, only
-        // a task, and its handler is often the landing redirect itself.
-        let quiet = work.as_ref().is_none_or(|w| w.quiet()) && timeouts == 0
-            || work.as_ref().is_some_and(|w| w.tasks == 0 && w.requests == 0 && w.navigations == 0)
-                && loaded_for > QUIET_WAIT
-            || loaded_for > LOAD_WAIT;
-        let waited = state.started.elapsed();
-        if !(loaded && quiet || !loaded && waited > LOAD_WAIT) {
-            ready = false;
-            continue;
-        }
-        // A derived profile waiting for this page, else this profile's own setup.
-        let derived = snapshot.profiles.iter().position(|s| s.derive_from == Some(id) && !s.set_up);
-        let pending = derived.or((!snapshot.profiles[id].set_up).then_some(id));
-        if let Some(target) = pending {
-            snapshot.profiles[target].set_up = true;
-            snapshot.profiles[target].derive_from = None;
-            let outcome = if loaded {
-                snapshot.set_up(target, id).map_err(|e| setup_error(&e))
-            } else {
-                let url = &snapshot.browser.prepared_profiles()[id].url;
-                let why = match snapshot.browser.host().page_needs_navigation(page) {
-                    true => "its navigation failed",
-                    false => "it was still loading",
-                };
-                Err(format!("setup: the page did not load within {} s ({url}: {why})", LOAD_WAIT.as_secs()))
-            };
-            match outcome {
-                Ok(()) => {
-                    // Whatever the steps started has to go quiet again.
-                    snapshot.profiles[target].settled = false;
-                    snapshot.profiles[target].started = Instant::now();
-                    snapshot.profiles[target].loaded_at = None;
-                }
-                Err(error) => snapshot.fail(target, error),
+    loop {
+        let mut ready = true;
+        let mut ran_setup = false;
+        for (id, page) in snapshot.browser.prepared_pages() {
+            let host = snapshot.browser.host();
+            let loaded = host.page_loaded(page);
+            let work = host.page_work(page);
+            let timeouts = host.page_timeouts_due(page, QUIET_WAIT);
+            let state = &mut snapshot.profiles[id];
+            if !loaded {
+                state.loaded_at = None;
+            } else if state.loaded_at.is_none() {
+                state.loaded_at = Some(Instant::now());
             }
-            ready = false;
-            continue;
+            let loaded_for = state.loaded_at.map_or(Duration::ZERO, |t| t.elapsed());
+            // Quiet now, and no `setTimeout` due within QUIET_WAIT (an app that
+            // lands, or redirects, from a timer); else, once loaded for
+            // QUIET_WAIT, nothing in flight and nothing queued: a response whose
+            // completion is posted but has not run is no request any more, only
+            // a task, and its handler is often the landing redirect itself.
+            let quiet = page_is_quiet(&work, timeouts, loaded_for);
+            let waited = state.started.elapsed();
+            if !(loaded && quiet || !loaded && waited >= LOAD_WAIT) {
+                ready = false;
+                continue;
+            }
+            // A derived profile waiting for this page, else this profile's own setup.
+            let derived = snapshot.profiles.iter().position(|s| s.derive_from == Some(id) && !s.set_up);
+            let pending = derived.or((!snapshot.profiles[id].set_up).then_some(id));
+            if let Some(target) = pending {
+                snapshot.profiles[target].set_up = true;
+                snapshot.profiles[target].derive_from = None;
+                let outcome = if loaded {
+                    snapshot.set_up(target, id).map_err(|e| setup_error(&e))
+                } else {
+                    let url = &snapshot.browser.prepared_profiles()[id].url;
+                    let why = match snapshot.browser.host().page_needs_navigation(page) {
+                        true => "its navigation failed",
+                        false => "it was still loading",
+                    };
+                    Err(format!("setup: the page did not load within {} s ({url}: {why})", LOAD_WAIT.as_secs()))
+                };
+                match outcome {
+                    Ok(()) => {
+                        // Whatever the steps started has to go quiet again.
+                        snapshot.profiles[target].settled = false;
+                        snapshot.profiles[target].started = Instant::now();
+                        snapshot.profiles[target].loaded_at = None;
+                        ran_setup = true;
+                    }
+                    Err(error) => snapshot.fail(target, error),
+                }
+                ready = false;
+                continue;
+            }
+            if loaded && !snapshot.profiles[id].settled {
+                snapshot.profiles[id].settled = true;
+                snapshot.browser.host().thread.browser.engine.settle();
+            }
+            // Set up (or never loaded, and forked as it is): connections start from it.
+            let state = &mut snapshot.profiles[id];
+            if !state.status.is_final() {
+                state.status = ProfileStatus::Ready;
+            }
         }
-        if loaded && !snapshot.profiles[id].settled {
-            snapshot.profiles[id].settled = true;
-            snapshot.browser.host().thread.browser.engine.settle();
+        if !ran_setup {
+            return ready;
         }
-        // Set up (or never loaded, and forked as it is): connections start from it.
-        let state = &mut snapshot.profiles[id];
-        if !state.status.is_final() {
-            state.status = ProfileStatus::Ready;
-        }
+        snapshot.browser.host_mut().flush();
+        snapshot.drain();
     }
-    ready
 }
 
-extern "C" fn child_notification(_: libc::c_int) {}
+static SIGCHLD_WAKE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn child_notification(_: libc::c_int) {
+    let fd = SIGCHLD_WAKE_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let saved = crate::fork_call::get_errno();
+        let byte = [1u8];
+        // SAFETY: `libc::write` is async-signal-safe; `fd` is a non-blocking pipe write end and errno is restored.
+        unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+        crate::fork_call::set_errno(saved);
+    }
+}
 
 fn install_child_notifications() {
     // Keep exited children waitable, and interrupt idle polling so templates reap promptly.
@@ -2115,6 +2541,20 @@ fn other_threads() -> Vec<String> {
 /// Names of this process's threads other than the calling one.
 #[cfg(target_os = "macos")]
 fn other_threads() -> Vec<String> {
+    let mut task_info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `task_info` is sized for `PROC_PIDTASKINFO` of the current process.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            std::ptr::from_mut(&mut task_info).cast(),
+            std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int,
+        )
+    };
+    if got == std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int && task_info.pti_threadnum <= 1 {
+        return Vec::new();
+    }
     let mut names = Vec::new();
     unsafe {
         let mut list: libc::thread_act_array_t = std::ptr::null_mut();
@@ -2163,8 +2603,17 @@ fn bind_nonblocking(path: &Path) -> Result<UnixListener, String> {
 }
 
 fn poll_readable(fds: &[RawFd], timeout_ms: i32) {
-    let mut pfds: Vec<libc::pollfd> =
-        fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    let mut stack = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 16];
+    let mut heap;
+    let pfds = if fds.len() <= stack.len() {
+        for (dst, &fd) in stack.iter_mut().zip(fds) {
+            dst.fd = fd;
+        }
+        &mut stack[..fds.len()]
+    } else {
+        heap = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect::<Vec<_>>();
+        heap.as_mut_slice()
+    };
     unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
 }
 
@@ -2180,7 +2629,70 @@ fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((r, w))
 }
 
-// ---- Framing: a u32 length, JSON, and fds attached to the first byte -----
+fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is an open file descriptor; flags are plain ints.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let (r, w) = pipe()?;
+    set_nonblocking(r.as_raw_fd())?;
+    set_nonblocking(w.as_raw_fd())?;
+    #[cfg(target_os = "macos")]
+    // SAFETY: `w` is a valid pipe descriptor; F_SETNOSIGPIPE takes an int flag.
+    if unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((r, w))
+}
+
+fn read_fd(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: `fd` is an open descriptor and `buf` is a valid mutable byte slice.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn notify_pipe(fd: RawFd) {
+    loop {
+        // SAFETY: one byte from a valid buffer to an open pipe descriptor.
+        if unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) } == 1 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
+fn drain_pipe(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `fd` is a non-blocking pipe descriptor and `buf` is valid.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return;
+    }
+}
+
+// ---- Framing: a u32 length, JSON or binary Connect, and fds attached to the first byte -----
+
+const CONNECT_BINARY_TAG: u8 = 0x01;
+
+#[repr(C, align(8))]
+struct CmsgBuf([u8; 64]);
 
 fn retry_interrupted<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     loop {
@@ -2191,20 +2703,24 @@ fn retry_interrupted<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> st
     }
 }
 
-fn send(stream: &mut UnixStream, message: &impl Serialize, fds: &[RawFd]) -> std::io::Result<()> {
-    let body = serde_json::to_vec(message).map_err(std::io::Error::other)?;
-    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
-    bytes.extend_from_slice(&body);
-    let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
-    let mut control = vec![0u8; unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize];
+fn send_parts(stream: &mut UnixStream, part0: &[u8], part1: &[u8], fds: &[RawFd]) -> std::io::Result<()> {
+    assert!(fds.len() <= MAX_FDS);
+    let mut iov = [
+        libc::iovec { iov_base: part0.as_ptr() as *mut libc::c_void, iov_len: part0.len() },
+        libc::iovec { iov_base: part1.as_ptr() as *mut libc::c_void, iov_len: part1.len() },
+    ];
+    let iovlen = if part1.is_empty() { 1 } else { 2 };
+    let mut control = CmsgBuf([0u8; 64]);
+    let space = unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize;
+    assert!(std::mem::size_of::<CmsgBuf>() >= space);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = iovlen as _;
     if !fds.is_empty() {
         let len = std::mem::size_of_val(fds) as u32;
-        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_control = control.0.as_mut_ptr().cast();
         msg.msg_controllen = unsafe { libc::CMSG_SPACE(len) } as _;
-        // SAFETY: control has room for one header with MAX_FDS descriptors.
+        // SAFETY: `control` is 8-byte aligned and sized >= CMSG_SPACE(MAX_FDS * sizeof(RawFd)).
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
@@ -2221,20 +2737,102 @@ fn send(stream: &mut UnixStream, message: &impl Serialize, fds: &[RawFd]) -> std
             Ok(n as usize)
         }
     })?;
-    stream.write_all(&bytes[n..])
+    if n < part0.len() {
+        stream.write_all(&part0[n..])?;
+        if !part1.is_empty() {
+            stream.write_all(part1)?;
+        }
+    } else {
+        let rem = n - part0.len();
+        if rem < part1.len() {
+            stream.write_all(&part1[rem..])?;
+        }
+    }
+    Ok(())
 }
 
-fn recv<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> std::io::Result<(T, Vec<OwnedFd>)> {
-    let mut first = vec![0u8; 64 * 1024];
-    let mut iov = libc::iovec { iov_base: first.as_mut_ptr().cast(), iov_len: first.len() };
-    let mut control = vec![0u8; unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize];
+fn send(stream: &mut UnixStream, message: &impl Serialize, fds: &[RawFd]) -> std::io::Result<()> {
+    let body = serde_json::to_vec(message).map_err(std::io::Error::other)?;
+    let len = u32::try_from(body.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large"))?;
+    send_parts(stream, &len.to_le_bytes(), &body, fds)
+}
+
+fn send_connect(
+    stream: &mut UnixStream,
+    buffered: &[u8],
+    profile: Option<usize>,
+    fds: &[RawFd],
+) -> std::io::Result<()> {
+    let mut header = [0u8; 14];
+    let header_len = match profile {
+        None => {
+            header[4] = CONNECT_BINARY_TAG;
+            header[5] = 0;
+            6
+        }
+        Some(id) => {
+            header[4] = CONNECT_BINARY_TAG;
+            header[5] = 1;
+            header[6..14].copy_from_slice(&(id as u64).to_le_bytes());
+            14
+        }
+    };
+    let payload_len = (header_len - 4) + buffered.len();
+    let len = u32::try_from(payload_len)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "connect frame too large"))?;
+    header[..4].copy_from_slice(&len.to_le_bytes());
+    send_parts(stream, &header[..header_len], buffered, fds)
+}
+
+fn decode_message(payload: &[u8]) -> std::io::Result<Message> {
+    if payload.first() == Some(&CONNECT_BINARY_TAG) {
+        let Some(&has_profile) = payload.get(1) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated binary connect"));
+        };
+        let (profile, offset) = match has_profile {
+            0 => (None, 2),
+            1 => {
+                let Some(bytes) = payload.get(2..10) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "truncated binary connect profile",
+                    ));
+                };
+                let id = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+                let id = usize::try_from(id)
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "profile id overflow"))?;
+                (Some(id), 10)
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid binary connect profile flag",
+                ));
+            }
+        };
+        return Ok(Message::Connect { buffered: payload[offset..].to_vec(), profile });
+    }
+    serde_json::from_slice(payload).map_err(std::io::Error::other)
+}
+
+fn recv_frame<T>(
+    stream: &mut UnixStream,
+    parse: impl FnOnce(&[u8]) -> std::io::Result<T>,
+) -> std::io::Result<(T, Vec<OwnedFd>)> {
+    const STACK_BUF: usize = 4096;
+    let mut stack = [0u8; STACK_BUF];
+    let mut iov = libc::iovec { iov_base: stack.as_mut_ptr().cast(), iov_len: stack.len() };
+    let mut control = CmsgBuf([0u8; 64]);
+    let space = unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize;
+    assert!(std::mem::size_of::<CmsgBuf>() >= space);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = control.len() as _;
+    msg.msg_control = control.0.as_mut_ptr().cast();
+    msg.msg_controllen = control.0.len() as _;
     let n = retry_interrupted(|| {
-        msg.msg_controllen = control.len() as _;
+        msg.msg_controllen = control.0.len() as _;
         msg.msg_flags = 0;
         let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
         if n < 0 {
@@ -2262,26 +2860,50 @@ fn recv<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> std::io::Resul
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
-    let mut bytes = first[..n as usize].to_vec();
-    while bytes.len() < 4 {
-        let mut more = [0u8; 4];
-        let k = retry_interrupted(|| stream.read(&mut more))?;
+    let mut have = n;
+    while have < 4 {
+        let k = retry_interrupted(|| stream.read(&mut stack[have..]))?;
         if k == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        bytes.extend_from_slice(&more[..k]);
+        have += k;
     }
-    let len = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")) as usize;
-    while bytes.len() < 4 + len {
-        let mut more = vec![0u8; 4 + len - bytes.len()];
-        let k = retry_interrupted(|| stream.read(&mut more))?;
-        if k == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
+    let len = u32::from_le_bytes(stack[..4].try_into().expect("4 bytes")) as usize;
+    let total = 4usize
+        .checked_add(len)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "message too large"))?;
+    let message = if total <= STACK_BUF {
+        while have < total {
+            let k = retry_interrupted(|| stream.read(&mut stack[have..total]))?;
+            if k == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            have += k;
         }
-        bytes.extend_from_slice(&more[..k]);
-    }
-    let message = serde_json::from_slice(&bytes[4..4 + len]).map_err(std::io::Error::other)?;
+        parse(&stack[4..total])?
+    } else {
+        let mut body = vec![0u8; len];
+        let copied = have - 4;
+        body[..copied].copy_from_slice(&stack[4..have]);
+        let mut offset = copied;
+        while offset < len {
+            let k = retry_interrupted(|| stream.read(&mut body[offset..]))?;
+            if k == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            offset += k;
+        }
+        parse(&body)?
+    };
     Ok((message, fds))
+}
+
+fn recv<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> std::io::Result<(T, Vec<OwnedFd>)> {
+    recv_frame(stream, |body| serde_json::from_slice(body).map_err(std::io::Error::other))
+}
+
+fn recv_message(stream: &mut UnixStream) -> std::io::Result<(Message, Vec<OwnedFd>)> {
+    recv_frame(stream, decode_message)
 }
 
 #[cfg(test)]
@@ -2322,7 +2944,7 @@ mod tests {
             let target = unsafe { libc::pthread_self() } as usize;
             let (read_fd, _write_fd) = pipe().unwrap();
             let sender = std::thread::spawn(move || {
-                let body = serde_json::to_vec(&Message::Taken).unwrap();
+                let body = serde_json::to_vec(&Message::Lease).unwrap();
                 let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
                 bytes.extend_from_slice(&body);
                 if fragmented {
@@ -2335,13 +2957,13 @@ mod tests {
                 if fragmented {
                     writer.write_all(&bytes[2..]).unwrap();
                 } else {
-                    send(&mut writer, &Message::Taken, &[read_fd.as_raw_fd()]).unwrap();
+                    send(&mut writer, &Message::Lease, &[read_fd.as_raw_fd()]).unwrap();
                 }
             });
-            let result: std::io::Result<(Message, Vec<OwnedFd>)> = recv(&mut reader);
+            let result: std::io::Result<(Message, Vec<OwnedFd>)> = recv_message(&mut reader);
             sender.join().unwrap();
             let (message, descriptors) = result.expect("SIGCHLD must not truncate a framed message");
-            assert!(matches!(message, Message::Taken));
+            assert!(matches!(message, Message::Lease));
             assert_eq!(descriptors.len(), usize::from(!fragmented));
             for fd in descriptors {
                 assert_ne!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
@@ -2422,7 +3044,7 @@ mod tests {
         let completion =
             connect(&template, socket, vec![1, 2, 3], Some(7)).expect("root accepts while derived is not listening");
         let (mut stream, _) = root.accept().unwrap();
-        let (message, fds): (Message, _) = recv(&mut stream).unwrap();
+        let (message, fds): (Message, _) = recv_message(&mut stream).unwrap();
         match message {
             Message::Connect { buffered, profile } => {
                 assert_eq!(buffered, [1, 2, 3]);
@@ -2442,10 +3064,120 @@ mod tests {
         derived.set_nonblocking(true).unwrap();
         let completion = connect(&template, socket, Vec::new(), Some(7)).unwrap();
         let (mut stream, _) = derived.accept().unwrap();
-        let (message, fds): (Message, _) = recv(&mut stream).unwrap();
+        let (message, fds): (Message, _) = recv_message(&mut stream).unwrap();
         assert!(matches!(message, Message::Connect { profile: Some(7), .. }));
         assert_eq!(root.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         drop(fds);
         completion.blocking_recv().unwrap();
+    }
+
+    #[test]
+    fn connect_uses_async_fd_under_tokio_runtime() {
+        let (_files, template, root, socket) = connection_fixture();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let mut completion = connect(&template, socket, b"hello".to_vec(), None).unwrap();
+            let (mut stream, _) = root.accept().unwrap();
+            let (message, fds) = recv_message(&mut stream).unwrap();
+            assert!(matches!(message, Message::Connect { ref buffered, profile: None } if buffered == b"hello"));
+            assert_eq!(fds.len(), 2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(matches!(completion.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            drop(fds);
+            tokio::time::timeout(Duration::from_secs(2), completion)
+                .await
+                .expect("completion did not resolve on EOF")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn binary_and_oversized_connect_frames_round_trip() {
+        for (profile, len) in [(None, 0), (Some(42), 17), (None, 5000), (Some(99), 8192)] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            let (read_fd, _write_fd) = pipe().unwrap();
+            let expected = payload.clone();
+            let t = std::thread::spawn(move || {
+                send_connect(&mut writer, &expected, profile, &[read_fd.as_raw_fd()]).unwrap();
+            });
+            let (message, fds) = recv_message(&mut reader).unwrap();
+            t.join().unwrap();
+            assert_eq!(fds.len(), 1);
+            match message {
+                Message::Connect { buffered, profile: got_profile } => {
+                    assert_eq!(got_profile, profile);
+                    assert_eq!(buffered, payload);
+                }
+                _ => panic!("expected Connect"),
+            }
+        }
+        // JSON Connect frames still decode cleanly.
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        send(&mut writer, &Message::Connect { buffered: vec![7, 8, 9], profile: Some(3) }, &[]).unwrap();
+        let (message, _) = recv_message(&mut reader).unwrap();
+        assert!(matches!(message, Message::Connect { ref buffered, profile: Some(3) } if buffered == &[7, 8, 9]));
+    }
+
+    #[test]
+    fn readiness_pipe_wakes_immediately_when_signaled() {
+        use std::os::unix::process::ExitStatusExt;
+        let (_stdin_r, stdin_w) = pipe().unwrap();
+        let (ready_r, ready_w) = pipe().unwrap();
+        let template = Template {
+            pid: -1,
+            _stdin: stdin_w,
+            ready_r: std::sync::Mutex::new(Some(ready_r)),
+            exited: std::sync::Mutex::new(Some(std::process::ExitStatus::from_raw(0))),
+            socket: PathBuf::from("/tmp/pyro-ready-unit-test.sock"),
+            ready: std::sync::OnceLock::new(),
+        };
+        signal_ready(ready_w);
+        template.wait_ready().unwrap();
+        // Subsequent calls return the cached result immediately.
+        template.wait_ready().unwrap();
+        // Skip Drop so `remove_socket_files(current_pid)` cannot race with parallel socket tests.
+        std::mem::forget(template);
+    }
+
+    #[test]
+    fn deadline_helpers_pick_earliest_transition() {
+        let now = Instant::now();
+        assert!(earliest_terminating_deadline(&[]).is_none());
+        let d1 = now + Duration::from_millis(400);
+        let d2 = now + Duration::from_millis(100);
+        assert_eq!(earliest_terminating_deadline(&[(1, d1, false), (2, d2, false)]), Some(d2));
+        assert!(earliest_terminating_deadline(&[(1, d1, true)]).is_some());
+
+        let mut forwards = VecDeque::new();
+        let mut pending = VecDeque::new();
+        assert!(earliest_derive_deadline(&forwards, &pending).is_none());
+        let t1 = now - Duration::from_secs(10);
+        let t2 = now - Duration::from_secs(20);
+        forwards.push_back((PathBuf::from("a"), Vec::new(), None, Vec::new(), t1));
+        pending.push_back((
+            PathBuf::from("b"),
+            Derive { base: Some(0), id: 1, profile: one_page(&PreparedProfile {
+                url: "http://a.test/".into(),
+                init_scripts: Vec::new(),
+                cookies: Vec::new(),
+                viewport: None,
+                pool: 1,
+                refill_after_close: false,
+                setup: Vec::new(),
+                base: Some(0),
+                user_agent: None,
+                proxy_server: None,
+                proxy_bypass_list: None,
+                locale: None,
+                timezone_id: None,
+            }), socket: PathBuf::from("c") },
+            t2,
+        ));
+        assert_eq!(earliest_derive_deadline(&forwards, &pending), Some(t2 + DERIVE_WAIT));
+
+        assert!(page_is_quiet(&None, 0, Duration::ZERO));
+        assert!(!page_is_quiet(&None, 1, Duration::ZERO));
+        assert!(page_is_quiet(&Some(pyro_browser::PageWork::default()), 1, QUIET_WAIT));
     }
 }

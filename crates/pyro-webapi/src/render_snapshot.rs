@@ -241,6 +241,45 @@ impl PageDom {
         }
     }
 
+    /// Whether this document's visual state is already fully represented by the browser
+    /// thread's live Blitz document (`pyro_layout::paint_page`), so screenshots/screencasts
+    /// can paint directly on the browser thread without serializing a `Snapshot` or
+    /// maintaining a second `BaseDocument` on `RenderWorker`.
+    pub fn can_paint_live(&self) -> bool {
+        if !self.highlights.borrow().is_empty()
+            || !self.target_text.borrow().is_empty()
+            || !self.canvas_bitmaps_for_render().is_empty()
+            || !self.video_frames().is_empty()
+            || !self.image_anim_times().is_empty()
+            || self.pre_paint_render.borrow().is_some()
+            || self.has_layout_worklet()
+            || crate::editing::composed_selection_range(self).is_some()
+        {
+            return false;
+        }
+        let dom = self.dom.borrow();
+        let doc = self.document();
+        if dom.hovered(doc).is_some()
+            || dom.focused(doc).ok().flatten().is_some()
+            || dom.activated(doc).is_some()
+            || dom.is_xml_document(doc)
+            || !dom.frame_table(doc).entries.is_empty()
+            || !dom.frame_animations.is_empty()
+            || !dom.frame_video_cues.is_empty()
+        {
+            return false;
+        }
+        let layout = self.layout.borrow();
+        if !layout.scrolled_elements().is_empty()
+            || !layout.sticky_offsets(&dom).is_empty()
+            || !layout.scroll_targets(&dom).is_empty()
+            || !layout.content_visibility_state(&dom).is_empty()
+        {
+            return false;
+        }
+        true
+    }
+
     /// The viewport and scroll of a render snapshot, without the document.
     pub fn render_view(&self) -> RenderSnapshot {
         self.snapshot_as("", None, Form::None, &[])

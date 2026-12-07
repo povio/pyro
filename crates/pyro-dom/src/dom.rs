@@ -41,9 +41,9 @@ pub(crate) const SUM_NAME: u32 = SUM_ELEMENT | (SUM_ELEMENT - 1);
 /// A 32-bit digest of a node for selector queries (`crate::select_query`):
 /// 0 for a node that is no element; for an element, bit 15 is set, bits
 /// 0-14 are a hash of its local name and bits 16-31 a one-bit-per-token
-/// Bloom filter of its classes. Equal names have equal hashes, and a class
-/// the element has sets its bit, so a mismatch proves a type or class test
-/// fails; a match proves nothing.
+/// Bloom filter of its classes and plain attribute names. Equal names have
+/// equal hashes, and a class or attribute the element has sets its bit, so
+/// a mismatch proves a type, class or attribute test fails; a match proves nothing.
 #[inline]
 pub(crate) fn summary(kind: &NodeKind) -> u32 {
     match kind {
@@ -51,6 +51,11 @@ pub(crate) fn summary(kind: &NodeKind) -> u32 {
             let mut bloom = 0u32;
             for c in e.classes() {
                 bloom |= class_bit(c);
+            }
+            for a in &e.attrs {
+                if a.name.ns == ns!() {
+                    bloom |= attr_bit(&a.name.local);
+                }
             }
             name_hash(&e.name.local) | bloom
         }
@@ -73,6 +78,17 @@ pub(crate) fn name_hash(local: &markup5ever::LocalName) -> u32 {
 #[inline]
 pub(crate) fn class_bit(class: &Atom) -> u32 {
     1 << (16 + (mix(class.get_hash()) >> 60) as u32)
+}
+
+/// The bit of [`summary`]'s upper 16-bit Bloom filter that plain attribute `local` sets.
+#[inline]
+pub(crate) fn attr_bit(local: &markup5ever::LocalName) -> u32 {
+    let h = if local.bytes().any(|b| b.is_ascii_uppercase()) {
+        markup5ever::LocalName::from(local.to_ascii_lowercase()).get_hash()
+    } else {
+        local.get_hash()
+    };
+    1 << (16 + (mix(h) >> 60) as u32)
 }
 
 #[inline]
@@ -639,7 +655,7 @@ impl Dom {
         }
         self.walk[idx as usize].sum = sum;
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn id_of(&self, idx: u32) -> NodeId {
         NodeId { idx, gen: self.generation_at(idx) }
     }
@@ -667,6 +683,7 @@ impl Dom {
     pub fn slot_count(&self) -> u32 {
         self.slots.len() as u32
     }
+    #[inline(always)]
     pub(crate) fn generation_at(&self, idx: u32) -> u32 {
         self.slots.get(idx as usize).map_or(0, |s| s.gen)
     }
@@ -1043,7 +1060,7 @@ impl Dom {
     /// created); `None` for a stale id or another node.
     pub fn style_element_text_revision(&self, el: NodeId) -> Option<u64> {
         let e = self.node(el).ok()?.element()?;
-        (e.is_html() && e.name.local == local_name!("style")).then_some(e.style_text_revision)
+        (e.is_html() && e.name.local == local_name!("style")).then_some(e.style_text_revision())
     }
 
     /// The changes no `note` refines: everything may have changed.
@@ -1056,7 +1073,7 @@ impl Dom {
     pub(crate) fn style_csp_changed(&mut self, i: u32) {
         let revision = self.style_text_revision.wrapping_add(1);
         if let NodeKind::Element(e) = &mut self.n_mut(i).kind {
-            e.style_text_revision = revision;
+            e.set_style_text_revision(revision);
         }
         self.style_text_revision = revision;
         self.bump();
@@ -1077,7 +1094,7 @@ impl Dom {
         let revision = self.style_text_revision.wrapping_add(1);
         if let NodeKind::Element(e) = &mut self.n_mut(parent).kind {
             if e.is_html() && e.name.local == local_name!("style") {
-                e.style_text_revision = revision;
+                e.set_style_text_revision(revision);
                 self.style_text_revision = revision;
             }
         }
@@ -2430,7 +2447,7 @@ impl Dom {
         if is_template {
             let inert = self.inert_doc_for(owner);
             let frag = self.alloc(NodeKind::Fragment(FragmentData::new(idx, None, 0)), inert);
-            self.n_mut(idx).element_mut().unwrap().template_contents = frag;
+            self.n_mut(idx).element_mut().unwrap().set_template_contents(frag);
         }
         if push_candidate {
             self.candidates.push(idx);
@@ -3038,7 +3055,7 @@ impl Dom {
     }
     pub fn template_contents(&self, template: NodeId) -> DomResult<Option<NodeId>> {
         let t = self.check(template)?;
-        Ok(self.n(t).element().and_then(|e| self.opt_id(e.template_contents)))
+        Ok(self.n(t).element().and_then(|e| self.opt_id(e.template_contents())))
     }
     /// Host of a shadow root or template-contents fragment.
     pub fn fragment_host(&self, frag: NodeId) -> DomResult<Option<NodeId>> {
@@ -4033,7 +4050,7 @@ impl Dom {
         // HTML "reset the form owner": the node itself left its place, so the form the parser
         // gave it from outside its ancestors no longer holds (its ancestors' removal keeps it).
         if let Some(e) = self.n_mut(node).element_mut() {
-            e.parser_form = None;
+            e.set_parser_form(None);
         }
         // Removing steps (form owners) come before disconnectedCallback.
         if self.internals.faces != 0 {
@@ -4182,7 +4199,7 @@ impl Dom {
                 // pyro: and its `style` attribute is checked against the new document's CSP
                 // (Chrome re-runs the attribute's change steps on a document move).
                 self.note_inline_style(i);
-                let contents = self.n(i).element().map_or(NIL, |e| e.template_contents);
+                let contents = self.n(i).element().map_or(NIL, |e| e.template_contents());
                 if contents != NIL {
                     templates.push(contents);
                 }
@@ -4419,7 +4436,7 @@ impl Dom {
             NodeKind::Element(e) => {
                 let name = e.name.clone();
                 let attrs = e.attr_state();
-                let control = e.control.as_ref().map(|c| {
+                let control = e.control().map(|c| {
                     // Clone steps copy value/checkedness for input elements. The selection is
                     // not copied: the clone's selection is the default (0, 0) with no direction,
                     // so setting its `selectionDirection` is a change that fires `select` (WPT
@@ -4431,7 +4448,7 @@ impl Dom {
                         selectedcontent_option: None,
                         // `<output>` has no cloning steps: a clone's default value is its text.
                         output_default_override: None,
-                        ..(**c).clone()
+                        ..(*c).clone()
                     })
                 });
                 // HTML script cloning steps: "already started" is copied.
@@ -4448,7 +4465,7 @@ impl Dom {
                 let el = self.n_mut(id.idx).element_mut().unwrap();
                 el.is_value = is_value;
                 el.set_attr_state(attrs);
-                el.control = control;
+                el.set_control(control);
                 el.flags |= started;
                 self.capture_hyperlink_blob(id.idx);
                 self.resummarize(id.idx);
@@ -4513,8 +4530,8 @@ impl Dom {
                 self.link(kc, copy, NIL);
             }
             // Template contents are cloned too (HTML "cloning steps").
-            let src_tc = self.n(n).element().map_or(NIL, |e| e.template_contents);
-            let dst_tc = self.n(copy).element().map_or(NIL, |e| e.template_contents);
+            let src_tc = self.n(n).element().map_or(NIL, |e| e.template_contents());
+            let dst_tc = self.n(copy).element().map_or(NIL, |e| e.template_contents());
             if src_tc != NIL && dst_tc != NIL {
                 let inert = self.n(dst_tc).owner_doc;
                 let kids: Vec<u32> = self.child_idx_iter(src_tc).collect();
@@ -4771,15 +4788,15 @@ impl Dom {
         let backing = (semantic.is_some() || typed.is_some()).then(|| {
             std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed })
         });
-        let semantic_only = el.semantic_style != backing && slot.is_some_and(|k| *el.attrs[k].value == *canonical);
+        let semantic_only = el.semantic_style() != backing.as_ref() && slot.is_some_and(|k| *el.attrs[k].value == *canonical);
         // pyro: a CSSOM write is no `style` attribute CSP checks (as Chrome).
         self.cssom_style_write(id, |dom| match slot {
             Some(k) => dom.change_attr(i, k, &canonical),
             None => dom.append_attr(i, QualName::new(None, ns!(), local.clone()), &canonical),
         });
         let el = self.n_mut(i).element_mut().unwrap();
-        el.semantic_style = backing;
-        el.checked_style_backing = true;
+        el.set_semantic_style(backing);
+        el.set_checked_style_backing(true);
         if semantic_only {
             self.bump();
             self.note(Change::attr(i, &QualName::new(None, ns!(), local)));
@@ -4906,13 +4923,14 @@ impl Dom {
         let old_href = if track_href { crate::blob_hyperlinks::hyperlink_href(el).map(Box::<str>::from) } else { None };
         let r = f(el);
         if plain && name.local == local_name!("disabled") && el.is_html() && el.name.local == local_name!("link") {
-            el.link_explicitly_enabled = el.attr_local(&name.local).is_none();
+            el.set_link_explicitly_enabled(el.attr_local(&name.local).is_none());
         }
         debug_assert!(el.derived_in_step());
         let base = plain && name.local == local_name!("href") && el.is_html() && el.name.local == local_name!("base");
         if track_href && old_href.as_deref() != crate::blob_hyperlinks::hyperlink_href(el) {
             self.capture_hyperlink_blob(i);
         }
+        self.euler_after_attr(i);
         if let Some(old) = old_range_type {
             let new_type = self.input_type_idx(i);
             if old != new_type {
@@ -4951,7 +4969,7 @@ impl Dom {
                 lists.attribute_changed(self.n(i).element().unwrap().attr_local(&name.local).unwrap_or_default());
             }
         }
-        if plain && name.local == local_name!("class") {
+        if plain {
             self.resummarize(i);
         }
         if let Some(old) = old_id {
@@ -5005,7 +5023,7 @@ impl Dom {
         let node = self.n(idx);
         let Some(element) = node.element() else { return };
         if !node.in_document_tree() || !element.is_html() || element.name.local != local_name!("link")
-            || element.link_explicitly_enabled || element.attr("disabled").is_some()
+            || element.link_explicitly_enabled() || element.attr("disabled").is_some()
             || element.attr("rel").is_none_or(|rel| rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("alternate")))
         {
             return;
@@ -5036,7 +5054,7 @@ impl Dom {
             };
         };
         if !element.is_html() || !matches!(&*element.name.local, "style" | "link")
-            || !node.in_document_tree() || element.link_explicitly_enabled {
+            || !node.in_document_tree() || element.link_explicitly_enabled() {
             return false;
         }
         let title = element.attr("title").filter(|title| !title.is_empty());
@@ -5083,8 +5101,8 @@ impl Dom {
         let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
         if name.ns == ns!() && name.local == local_name!("style") {
             let el = self.n_mut(i).element_mut().unwrap();
-            el.semantic_style = None;
-            el.checked_style_backing = false;
+            el.set_semantic_style(None);
+            el.set_checked_style_backing(false);
         }
         self.note_style_attr(i, &name, Some(&old));
         // pyro: CSP checks every write of a `style` attribute (Chrome: also an unchanged value).
@@ -5156,8 +5174,8 @@ impl Dom {
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
         let attr = self.edit_attrs(i, &name, |el| {
             if name.ns == ns!() && name.local == local_name!("style") {
-                el.semantic_style = None;
-                el.checked_style_backing = false;
+                el.set_semantic_style(None);
+                el.set_checked_style_backing(false);
             }
             el.remove_attr(k)
         });
@@ -5809,7 +5827,7 @@ impl Dom {
     // ----- control state -----------------------------------------------
 
     pub fn control_state(&self, id: NodeId) -> DomResult<Option<&ControlState>> {
-        Ok(self.el(id)?.1.control.as_deref())
+        Ok(self.el(id)?.1.control())
     }
     pub fn control_state_mut(&mut self, id: NodeId) -> DomResult<&mut ControlState> {
         let i = self.check(id)?;
@@ -5817,7 +5835,7 @@ impl Dom {
         self.bump();
         self.note(Change::State(i));
         let el = self.n_mut(i).element_mut().ok_or(DomError::Type("not an element"))?;
-        Ok(el.control.get_or_insert_with(Default::default))
+        Ok(el.control_or_insert())
     }
 
     // ----- external references & collection ----------------------------
@@ -5966,8 +5984,8 @@ impl Dom {
                 if e.shadow_root != NIL {
                     out.push(e.shadow_root);
                 }
-                if e.template_contents != NIL {
-                    out.push(e.template_contents);
+                if e.template_contents() != NIL {
+                    out.push(e.template_contents());
                 }
                 out.extend_from_slice(self.attr_nodes_of(i));
             }

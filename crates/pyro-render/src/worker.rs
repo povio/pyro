@@ -10,28 +10,40 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::{
-    compare, decode_png, diff_image, encode_jpeg, encode_png, encode_rgb24, encode_yuv420p, Area, Backend, Fetcher,
-    Renderer, RgbaImage, Snapshot, Timings,
+    compare, decode_png, diff_image, encode_jpeg, encode_png, encode_rgb24, encode_yuv420p, Area, Backend, DirtyTile,
+    Fetcher, Painted, Renderer, RgbaImage, Snapshot, Timings,
 };
 
 /// A baseline, cached per name on the connection. The PNG is decoded on the
 /// render thread the first time a render is compared with it (never on a
 /// hash hit), then kept decoded.
+pub type SharedBaselineImage = Arc<OnceLock<Result<RgbaImage, String>>>;
+
 pub struct Baseline {
     /// xxh3 of the PNG bytes.
     pub digest: u64,
     png: Mutex<Option<Vec<u8>>>,
-    image: OnceLock<Result<RgbaImage, String>>,
+    image: SharedBaselineImage,
     /// Display-list hash of a render that matched it exactly (0: none yet).
     scene_hash: AtomicU64,
 }
 
 impl Baseline {
     pub fn from_png(png: Vec<u8>, scene_hash: Option<u64>) -> Baseline {
+        let digest = crate::digest(&png);
+        Self::from_png_with_shared(png, digest, scene_hash, Arc::new(OnceLock::new()))
+    }
+
+    pub fn from_png_with_shared(
+        png: Vec<u8>,
+        digest: u64,
+        scene_hash: Option<u64>,
+        image: SharedBaselineImage,
+    ) -> Baseline {
         Baseline {
-            digest: crate::digest(&png),
+            digest,
             png: Mutex::new(Some(png)),
-            image: OnceLock::new(),
+            image,
             scene_hash: AtomicU64::new(scene_hash.unwrap_or(0)),
         }
     }
@@ -40,7 +52,7 @@ impl Baseline {
         Baseline {
             digest: 0,
             png: Mutex::new(None),
-            image: OnceLock::from(Ok(image)),
+            image: Arc::new(OnceLock::from(Ok(image))),
             scene_hash: AtomicU64::new(scene_hash.unwrap_or(0)),
         }
     }
@@ -196,6 +208,50 @@ pub enum Job {
     },
     /// Writes pages painted elsewhere ([`crate::Renderer::paint_pdf_page`]).
     PdfWrite { paint: Box<crate::PdfPaint>, done: Box<dyn FnOnce(Result<crate::PdfOutput, String>) + Send> },
+    /// Rasterizes and encodes a scene already painted on the browser thread's single document.
+    RasterCapture {
+        painted: Painted,
+        /// When `Some(page)` on CPU backend, caches the rasterized framebuffer in
+        /// `RenderWorker`'s `live_fb` for subsequent [`Job::RasterDirtyTile`] updates.
+        cache_fb_page: Option<u64>,
+        format: ImageFormat,
+        backend: Backend,
+        out: Option<PathBuf>,
+        done: Box<dyn FnOnce(Result<Captured, String>) + Send>,
+    },
+    /// Rasterizes a partial dirty-rect tile into `RenderWorker`'s cached viewport framebuffer
+    /// and encodes the full image (zero `BaseDocument` on `RenderWorker`).
+    RasterDirtyTile {
+        tile: DirtyTile,
+        format: ImageFormat,
+        out: Option<PathBuf>,
+        done: Box<dyn FnOnce(Result<Captured, String>) + Send>,
+    },
+    /// Rasterizes and encodes a screencast frame already painted on the browser thread.
+    RasterFrame {
+        painted: Painted,
+        format: ImageFormat,
+        unless: Option<u64>,
+        done: Box<dyn FnOnce(Result<Option<Captured>, String>) + Send>,
+    },
+    /// Rasterizes and compares a screenshot assertion already painted on the browser thread.
+    RasterMatch {
+        painted: Painted,
+        cache_fb_page: Option<u64>,
+        baseline: Option<Arc<Baseline>>,
+        opts: MatchOptions,
+        done: Box<dyn FnOnce(Result<MatchOutcome, String>) + Send>,
+    },
+    /// Compares a cached viewport framebuffer on `RenderWorker` directly against `baseline`
+    /// without re-painting on the browser thread or re-rasterizing.
+    RasterMatchCached {
+        scene_hash: u64,
+        width: u32,
+        height: u32,
+        baseline: Option<Arc<Baseline>>,
+        opts: MatchOptions,
+        done: Box<dyn FnOnce(Result<MatchOutcome, String>) + Send>,
+    },
     /// Drops a page's persistent document ([`crate::Live`]).
     Forget { page: u64 },
 }
@@ -208,6 +264,7 @@ pub struct WorkerGone;
 /// queued jobs.
 pub struct RenderWorker {
     tx: Sender<Job>,
+    live_fb_key: Arc<Mutex<Option<(u64, u32, u32)>>>,
 }
 
 /// Run on the render thread a second after its last job ([`set_idle_release`]).
@@ -232,41 +289,89 @@ const RENDER_STACK_BYTES: usize = 8 * 1024 * 1024;
 impl RenderWorker {
     pub fn spawn() -> std::io::Result<RenderWorker> {
         let (tx, rx) = channel::<Job>();
+        let live_fb_key = Arc::new(Mutex::new(None));
+        let worker_fb_key = live_fb_key.clone();
         // The browser thread's stack (pyro-cdp `BROWSER_STACK_BYTES`): the render lays the page out
         // again, once per tree level as there, and paints it recursively. Those recursions grow the
         // stack on demand (blitz-dom `util::ensure_stack`), so no depth overflows it; 8 MB keeps
         // pages up to about 3,000 levels on the thread's own stack, without mapping segments.
         std::thread::Builder::new().name("pyro-render".into()).stack_size(RENDER_STACK_BYTES).spawn(move || {
-            let mut renderer = None;
+            let mut renderer: Option<Renderer> = None;
             // A job ran since the idle hook did.
             let mut due = false;
             loop {
-                let job = match (due, IDLE_RELEASE.get()) {
-                    (true, Some(release)) => match rx.recv_timeout(IDLE_RELEASE_AFTER) {
+                let job = if due {
+                    match rx.recv_timeout(IDLE_RELEASE_AFTER) {
                         Ok(job) => job,
                         Err(RecvTimeoutError::Timeout) => {
-                            release();
+                            *worker_fb_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            if let Ok(job) = rx.try_recv() {
+                                let r = renderer.get_or_insert_with(Renderer::new);
+                                run(r, job);
+                                *worker_fb_key.lock().unwrap_or_else(|e| e.into_inner()) = r.live_fb_key();
+                                due = true;
+                                continue;
+                            }
+                            if let Some(r) = renderer.as_mut() {
+                                r.trim_idle_caches();
+                            }
+                            if let Some(release) = IDLE_RELEASE.get() {
+                                release();
+                            }
                             due = false;
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
-                    },
-                    _ => match rx.recv() {
+                    }
+                } else {
+                    match rx.recv() {
                         Ok(job) => job,
                         Err(_) => break,
-                    },
+                    }
                 };
                 let r = renderer.get_or_insert_with(Renderer::new);
                 run(r, job);
+                *worker_fb_key.lock().unwrap_or_else(|e| e.into_inner()) = r.live_fb_key();
                 due = true;
             }
         })?;
-        Ok(RenderWorker { tx })
+        Ok(RenderWorker { tx, live_fb_key })
     }
 
     /// Queues a job; `Err` when the thread is gone.
     pub fn submit(&self, job: Job) -> Result<(), WorkerGone> {
+        if matches!(
+            job,
+            Job::Forget { .. }
+                | Job::Capture { .. }
+                | Job::RasterCapture { .. }
+                | Job::RasterDirtyTile { .. }
+                | Job::Match { .. }
+        ) {
+            *self.live_fb_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         self.tx.send(job).map_err(|_| WorkerGone)
+    }
+
+    /// Submits [`Job::RasterMatchCached`] only if `RenderWorker`'s `live_fb` is
+    /// guaranteed to hold `(scene_hash, width, height)` when the job runs.
+    pub fn try_submit_cached_match(
+        &self,
+        scene_hash: u64,
+        width: u32,
+        height: u32,
+        baseline: Option<Arc<Baseline>>,
+        opts: MatchOptions,
+        done: Box<dyn FnOnce(Result<MatchOutcome, String>) + Send>,
+    ) -> Result<bool, WorkerGone> {
+        let guard = self.live_fb_key.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some((scene_hash, width, height)) {
+            self.tx
+                .send(Job::RasterMatchCached { scene_hash, width, height, baseline, opts, done })
+                .map_err(|_| WorkerGone)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -293,6 +398,37 @@ fn run(r: &mut Renderer, job: Job) {
             let out = catch_unwind(AssertUnwindSafe(|| r.write_pdf(*paint).map_err(|e| e.to_string())))
                 .unwrap_or_else(|_| Err("the PDF writer panicked".into()));
             done(out);
+        }
+        Job::RasterCapture { painted, cache_fb_page, format, backend, out, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                raster_capture(r, painted, cache_fb_page, format, backend, out.as_deref())
+            }))
+            .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
+        }
+        Job::RasterDirtyTile { tile, format, out, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| raster_dirty_tile(r, tile, format, out.as_deref())))
+                .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
+        }
+        Job::RasterFrame { painted, format, unless, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| raster_frame(r, painted, format, unless)))
+                .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
+        }
+        Job::RasterMatch { painted, cache_fb_page, baseline, opts, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                raster_match_baseline(r, painted, cache_fb_page, baseline.as_deref(), opts)
+            }))
+            .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
+        }
+        Job::RasterMatchCached { scene_hash, width, height, baseline, opts, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                raster_match_cached(r, scene_hash, width, height, baseline.as_deref(), opts)
+            }))
+            .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            done(res);
         }
         Job::Forget { page } => r.forget(page),
     }
@@ -467,6 +603,250 @@ pub fn frame(
     Ok(Some(Captured { size: bytes.len(), bytes, width, height, scene_hash, timings }))
 }
 
+pub fn raster_capture(
+    r: &mut Renderer,
+    painted: Painted,
+    cache_fb_page: Option<u64>,
+    format: ImageFormat,
+    backend: Backend,
+    out: Option<&Path>,
+) -> Result<Captured, String> {
+    let cpu = process_cpu();
+    let (image, scene_hash, mut timings) = r.raster_live_capture(painted, backend, cache_fb_page);
+    let (width, height) = (image.width, image.height);
+    let t = Instant::now();
+    let (mut bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
+    timings.encode = t.elapsed();
+    let size = bytes.len();
+    if let Some(path) = out {
+        let t = Instant::now();
+        append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        timings.write = t.elapsed();
+        bytes = Vec::new();
+    } else if let Some(page) = cache_fb_page.filter(|_| backend == Backend::Cpu) {
+        r.cache_live_fb_encoded(page, width, height, format, &bytes);
+    }
+    timings.cpu = process_cpu().saturating_sub(cpu);
+    Ok(Captured { bytes, size, width, height, scene_hash, timings })
+}
+
+pub fn raster_dirty_tile(
+    r: &mut Renderer,
+    tile: DirtyTile,
+    format: ImageFormat,
+    out: Option<&Path>,
+) -> Result<Captured, String> {
+    let cpu = process_cpu();
+    if tile.rect.2 == 0 || tile.rect.3 == 0 {
+        if let Some((mut bytes, scene_hash)) =
+            r.take_cached_live_fb_encoded(tile.page, tile.full_width, tile.full_height, format)
+        {
+            let mut timings = tile.timings;
+            let size = bytes.len();
+            if let Some(path) = out {
+                let t = Instant::now();
+                append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                timings.write = t.elapsed();
+                bytes = Vec::new();
+            }
+            timings.cpu = process_cpu().saturating_sub(cpu);
+            return Ok(Captured {
+                bytes,
+                size,
+                width: tile.full_width,
+                height: tile.full_height,
+                scene_hash,
+                timings,
+            });
+        }
+    }
+    let page = tile.page;
+    let (image, scene_hash, mut timings) = r.raster_dirty_tile(tile).map_err(|e| e.to_string())?;
+    let (width, height) = (image.width, image.height);
+    let t = Instant::now();
+    let (mut bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
+    timings.encode = t.elapsed();
+    let size = bytes.len();
+    if let Some(path) = out {
+        let t = Instant::now();
+        append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        timings.write = t.elapsed();
+        bytes = Vec::new();
+    } else {
+        r.cache_live_fb_encoded(page, width, height, format, &bytes);
+    }
+    timings.cpu = process_cpu().saturating_sub(cpu);
+    Ok(Captured { bytes, size, width, height, scene_hash, timings })
+}
+
+pub fn raster_frame(
+    r: &mut Renderer,
+    painted: Painted,
+    format: ImageFormat,
+    unless: Option<u64>,
+) -> Result<Option<Captured>, String> {
+    let scene_hash = painted.hash;
+    if unless == Some(scene_hash) {
+        return Ok(None);
+    }
+    if let Some(bytes) = r.try_take_live_fb_encoded_by_hash(scene_hash, painted.width, painted.height, format) {
+        return Ok(Some(Captured {
+            size: bytes.len(),
+            bytes,
+            width: painted.width,
+            height: painted.height,
+            scene_hash,
+            timings: painted.timings,
+        }));
+    }
+    let (image, mut timings) = if let Some(hit) = r.try_reuse_live_fb(&painted) {
+        hit
+    } else {
+        r.raster(painted, Backend::Cpu)
+    };
+    let (width, height) = (image.width, image.height);
+    let t = Instant::now();
+    let (bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
+    timings.encode = t.elapsed();
+    Ok(Some(Captured { size: bytes.len(), bytes, width, height, scene_hash, timings }))
+}
+
+fn compare_image_with_baseline(
+    image: &RgbaImage,
+    scene_hash: u64,
+    mut timings: Timings,
+    baseline: Option<&Baseline>,
+    opts: MatchOptions,
+) -> Result<MatchOutcome, String> {
+    let (width, height) = (image.width, image.height);
+    let outcome = |pass, hash_hit, diff_pixels, timings| MatchOutcome {
+        pass,
+        hash_hit,
+        recorded: false,
+        diff_pixels,
+        scene_hash,
+        width,
+        height,
+        timings,
+        actual: None,
+        diff: None,
+    };
+    let Some(b) = baseline else {
+        let t = Instant::now();
+        let actual = encode_png(image);
+        timings.encode = t.elapsed();
+        let mut o = outcome(true, false, 0, timings);
+        o.recorded = true;
+        o.actual = Some(actual);
+        return Ok(o);
+    };
+    let t = Instant::now();
+    let expected = b.image()?;
+    timings.decode = t.elapsed();
+    let t = Instant::now();
+    let allowed = opts.allowed(width, height);
+    let cmp = compare(image, expected, opts.tolerance, Some(allowed));
+    timings.compare = t.elapsed();
+    let pass = cmp.diff_pixels <= allowed;
+    if cmp.equal && opts.backend == Backend::Cpu {
+        b.scene_hash.store(scene_hash, Ordering::Release);
+    }
+    if pass {
+        return Ok(outcome(true, false, cmp.diff_pixels, timings));
+    }
+    let t = Instant::now();
+    let full = compare(image, expected, opts.tolerance, None);
+    let diff = diff_image(image, expected, opts.tolerance);
+    timings.compare += t.elapsed();
+    let t = Instant::now();
+    let mut o = outcome(false, false, full.diff_pixels, timings);
+    o.actual = Some(encode_png(image));
+    o.diff = Some(encode_png(&diff));
+    o.timings.encode = t.elapsed();
+    Ok(o)
+}
+
+pub fn raster_match_cached(
+    r: &mut Renderer,
+    scene_hash: u64,
+    width: u32,
+    height: u32,
+    baseline: Option<&Baseline>,
+    opts: MatchOptions,
+) -> Result<MatchOutcome, String> {
+    if let Some(b) = baseline {
+        if opts.backend == Backend::Cpu && b.scene_hash() == Some(scene_hash) {
+            return Ok(MatchOutcome {
+                pass: true,
+                hash_hit: true,
+                recorded: false,
+                diff_pixels: 0,
+                scene_hash,
+                width,
+                height,
+                timings: Timings::default(),
+                actual: None,
+                diff: None,
+            });
+        }
+    }
+    r.with_live_fb_by_hash(scene_hash, width, height, |image| {
+        compare_image_with_baseline(image, scene_hash, Timings::default(), baseline, opts)
+    })
+    .ok_or_else(|| "live framebuffer cache miss".to_string())?
+}
+
+pub fn raster_match_baseline(
+    r: &mut Renderer,
+    painted: Painted,
+    cache_fb_page: Option<u64>,
+    baseline: Option<&Baseline>,
+    opts: MatchOptions,
+) -> Result<MatchOutcome, String> {
+    let (scene_hash, width, height) = (painted.hash, painted.width, painted.height);
+    if let Some(b) = baseline {
+        if opts.backend == Backend::Cpu && b.scene_hash() == Some(scene_hash) {
+            return Ok(MatchOutcome {
+                pass: true,
+                hash_hit: true,
+                recorded: false,
+                diff_pixels: 0,
+                scene_hash,
+                width,
+                height,
+                timings: painted.timings,
+                actual: None,
+                diff: None,
+            });
+        }
+    }
+    let (image, timings) = if opts.backend == Backend::Cpu {
+        if let Some(hit) = r.try_reuse_live_fb(&painted) {
+            hit
+        } else {
+            let (image, timings) = r.raster(painted, opts.backend);
+            if let Some(page) = cache_fb_page {
+                r.cache_live_fb_from_image(page, scene_hash, &image);
+            }
+            (image, timings)
+        }
+    } else {
+        r.raster(painted, opts.backend)
+    };
+    let res = compare_image_with_baseline(&image, scene_hash, timings, baseline, opts);
+    r.recycle_rgba(image.data);
+    res
+}
+
 pub fn match_baseline(
     r: &mut Renderer,
     snap: &Snapshot,
@@ -495,7 +875,15 @@ pub fn match_baseline(
             return Ok(outcome(true, true, 0, painted.timings));
         }
     }
-    let (image, mut timings) = r.raster(painted, opts.backend);
+    let (image, mut timings) = if opts.backend == Backend::Cpu {
+        if let Some(hit) = r.try_reuse_live_fb(&painted) {
+            hit
+        } else {
+            r.raster(painted, opts.backend)
+        }
+    } else {
+        r.raster(painted, opts.backend)
+    };
     let Some(b) = baseline else {
         let t = Instant::now();
         let actual = encode_png(&image);

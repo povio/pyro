@@ -222,7 +222,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      }
  }
  
-@@ -206,7 +293,39 @@
+@@ -206,7 +293,41 @@
  pub fn button_input_display(input: stylo::Display) -> stylo::Display {
      match input.outside() {
          stylo::DisplayOutside::None => input,
@@ -237,6 +237,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
 +/// pyro: the display a `<fieldset>` is laid out with (HTML § 15.3.13 "The fieldset and legend
 +/// elements"; Blink's LayoutFieldset): an inline-level one is an inline-block (`inline-flex` and
 +/// `inline-grid` stay), a table or table-internal one a block.
++#[inline]
 +pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
 +    use stylo::{DisplayInside, DisplayOutside};
 +    match (input.outside(), input.inside()) {
@@ -251,6 +252,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
 +/// pyro: the display a rendered `<legend>` is laid out with (HTML § 15.3.13): blockified,
 +/// keeping `none` and `contents`, turning `inline-table`/`inline-flex`/`inline-grid` into their
 +/// block-level counterparts, and turning table-internal/ruby/inline/run-in into `block`.
++#[inline]
 +pub fn legend_display(input: stylo::Display) -> stylo::Display {
 +    use stylo::{DisplayInside, DisplayOutside};
 +    match (input.outside(), input.inside()) {
@@ -263,7 +265,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          _ => stylo::Display::Block,
      }
  }
-@@ -229,11 +348,16 @@
+@@ -229,11 +350,16 @@
          stylo::DisplayInside::Flex => taffy::Display::Flex,
          #[cfg(feature = "grid")]
          stylo::DisplayInside::Grid => taffy::Display::Grid,
@@ -280,16 +282,39 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::DisplayInside::TableCell => taffy::Display::Block,
          // TODO: Support display:contents in Taffy
          // TODO: Support table layout in Taffy
-@@ -316,7 +440,7 @@
+@@ -287,6 +413,7 @@
+     calc.resolve(stylo::CSSPixelLength::new(parent_size)).px()
+ }
+ 
++#[inline]
+ pub fn inset_rect(style: &stylo::ComputedValues) -> taffy::Rect<taffy::LengthPercentageAuto> {
+     if style.get_box().position == stylo::Position::Static {
+         return taffy::Rect::auto();
+@@ -300,6 +427,7 @@
+     }
+ }
+ 
++#[inline]
+ pub fn position(input: stylo::Position) -> taffy::Position {
+     match input {
+         stylo::Position::Static => taffy::Position::Static,
+@@ -314,16 +442,23 @@
+ /// `position: absolute`) descendants, independently of its `position` value.
+ ///
  /// <https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Containing_block#identifying_the_containing_block>
- pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
+-pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
++#[inline]
++fn establishes_fixed_containing_block_with_box(
++    style: &stylo::ComputedValues,
++    box_style: &style::properties::style_structs::Box,
++) -> bool {
      use style::values::computed::{Perspective, Rotate, Scale, Translate};
 -    use style::values::specified::box_::{Contain, ContainerType, WillChangeBits};
 +    use style::values::specified::box_::{Contain, WillChangeBits};
  
-     let box_style = style.get_box();
+-    let box_style = style.get_box();
      if !box_style.transform.0.is_empty()
-@@ -324,6 +448,10 @@
+         || !matches!(box_style.translate, Translate::None)
          || !matches!(box_style.rotate, Rotate::None)
          || !matches!(box_style.scale, Scale::None)
          || !matches!(box_style.perspective, Perspective::None)
@@ -300,7 +325,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      {
          return true;
      }
-@@ -335,18 +463,23 @@
+@@ -335,27 +470,38 @@
      ) {
          return true;
      }
@@ -331,7 +356,50 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
      let effects = style.get_effects();
      !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
-@@ -473,14 +606,16 @@
+ }
+ 
++#[inline]
++pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
++    establishes_fixed_containing_block_with_box(style, style.get_box())
++}
++
+ /// Whether a style establishes a containing block for `position: absolute` descendants even
+ /// when it is not positioned (e.g. `will-change: position`).
+ ///
+ /// <https://drafts.csswg.org/css-will-change/#will-change>
++#[inline]
+ pub fn establishes_absolute_containing_block(style: &stylo::ComputedValues) -> bool {
+     use style::values::specified::box_::WillChangeBits;
+ 
+@@ -371,17 +517,24 @@
+ /// Positioned (non-`static`) elements are containing blocks for `absolute` boxes; elements that
+ /// establish a fixed containing block (transforms, filters, `will-change`, `contain`, ...) are
+ /// containing blocks for both `absolute` and `fixed` boxes.
++#[inline]
+ pub fn containing_block_claims(style: &stylo::ComputedValues) -> taffy::ContainingBlockClaims {
+-    let is_positioned = style.get_box().position != stylo::Position::Static;
+-    let fixed = establishes_fixed_containing_block(style);
++    use style::values::specified::box_::WillChangeBits;
++
++    let box_style = style.get_box();
++    let is_positioned = box_style.position != stylo::Position::Static;
++    let fixed = establishes_fixed_containing_block_with_box(style, box_style);
+     taffy::ContainingBlockClaims {
+-        absolute: is_positioned || fixed || establishes_absolute_containing_block(style),
++        absolute: is_positioned
++            || fixed
++            || box_style.will_change.bits.intersects(WillChangeBits::POSITION),
+         fixed,
+     }
+ }
+ 
+ /// [`containing_block_claims`] for a non-atomic inline box, to which transforms and containment
+ /// do not apply.
++#[inline]
+ pub fn inline_containing_block_claims(
+     style: &stylo::ComputedValues,
+ ) -> taffy::ContainingBlockClaims {
+@@ -473,14 +626,16 @@
          stylo::AlignFlags::FLEX_START => taffy::AlignContent::FLEX_START,
          stylo::AlignFlags::STRETCH => taffy::AlignContent::STRETCH,
          stylo::AlignFlags::FLEX_END => taffy::AlignContent::FLEX_END,
@@ -352,7 +420,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return taffy::AlignContent::NORMAL,
      };
-@@ -517,7 +652,10 @@
+@@ -517,7 +672,10 @@
          (_, stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Bottom)) => {
              taffy::AlignContent::END
          }
@@ -364,7 +432,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          _ => return None,
      };
      align.safety = taffy::AlignmentSafety::Safe;
-@@ -578,10 +716,13 @@
+@@ -578,10 +736,13 @@
  pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<taffy::AlignItems> {
      let mut align = match input.value() {
          stylo::AlignFlags::AUTO => return None,
@@ -379,7 +447,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::AlignFlags::SELF_START => taffy::AlignItems::SELF_START,
          stylo::AlignFlags::SELF_END => taffy::AlignItems::SELF_END,
          stylo::AlignFlags::START => taffy::AlignItems::START,
-@@ -591,10 +732,12 @@
+@@ -591,10 +752,12 @@
          stylo::AlignFlags::RIGHT if is_horiz_rtl => taffy::AlignItems::START,
          stylo::AlignFlags::RIGHT => taffy::AlignItems::END,
          stylo::AlignFlags::CENTER => taffy::AlignItems::CENTER,
@@ -395,7 +463,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return None,
      };
-@@ -739,6 +882,29 @@
+@@ -739,6 +902,29 @@
      }
  }
  
@@ -425,7 +493,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  // CSS Grid styles
  // ===============
  
-@@ -967,6 +1133,8 @@
+@@ -967,6 +1153,8 @@
          display: self::display(display),
          box_sizing: self::box_sizing(style.clone_box_sizing()),
          item_is_table: display.inside() == stylo::DisplayInside::Table,
@@ -434,7 +502,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          item_is_replaced: false,
          item_is_compressible_replaced: false,
          position: self::position(style.clone_position()),
-@@ -974,7 +1142,7 @@
+@@ -974,7 +1162,7 @@
              x: self::overflow(style.clone_overflow_x()),
              y: self::overflow(style.clone_overflow_y()),
          },
@@ -443,7 +511,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          scrollbar_width: 0.0,
          contain: self::contain(style.clone_contain(), style.clone_display()),
  
-@@ -982,6 +1150,10 @@
+@@ -982,6 +1170,10 @@
          float: self::float(style.clone_float()),
          #[cfg(feature = "floats")]
          clear: self::clear(style.clone_clear()),
@@ -454,7 +522,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          size: taffy::Size {
              width: self::dimension(&pos.width),
-@@ -995,7 +1167,21 @@
+@@ -995,7 +1187,21 @@
              width: self::max_size(&pos.max_width),
              height: self::max_size(&pos.max_height),
          },
@@ -477,7 +545,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          inset: self::inset_rect(style),
          margin: taffy::Rect {
-@@ -1031,7 +1217,7 @@
+@@ -1031,7 +1237,7 @@
          justify_content: self::justify_content(
              pos.justify_content,
              pos.flex_direction,
@@ -486,7 +554,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
              display,
          ),
          #[cfg(any(feature = "flexbox", feature = "grid"))]
-@@ -1041,12 +1227,12 @@
+@@ -1041,12 +1247,12 @@
          #[cfg(feature = "grid")]
          justify_items: self::default_item_alignment(
              (pos.justify_items.computed.0).0,
@@ -855,7 +923,15 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          } else {
              display
          }
-@@ -86,6 +140,9 @@
+@@ -74,6 +128,7 @@
+ 
+     /// Create a new [`TaffyStyloStyle`] from a stylo style and [`StyleFlags`], expressed in the
+     /// style's own writing mode
++    #[inline]
+     pub fn new(style: T, flags: StyleFlags) -> Self {
+         #[cfg(feature = "writing-mode")]
+         let layout_wm = style.writing_mode;
+@@ -86,11 +141,15 @@
              align_axis_is_inline: false,
              #[cfg(feature = "writing-mode")]
              percent_basis: None,
@@ -865,7 +941,13 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          }
      }
  
-@@ -102,6 +159,9 @@
+     /// Create a new [`TaffyStyloStyle`] expressed in the axes of `layout_wm`, the writing mode of
+     /// the algorithm laying this box out. Without the `writing-mode` feature it is ignored.
++    #[inline]
+     #[cfg_attr(not(feature = "writing-mode"), allow(unused_variables))]
+     pub fn new_in(style: T, flags: StyleFlags, layout_wm: WritingMode) -> Self {
+         Self {
+@@ -102,6 +161,9 @@
              align_axis_is_inline: false,
              #[cfg(feature = "writing-mode")]
              percent_basis: None,
@@ -875,7 +957,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          }
      }
  
-@@ -118,6 +178,23 @@
+@@ -118,6 +180,23 @@
          }
      }
  
@@ -899,7 +981,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline(always)]
      fn align_axis_is_inline(&self) -> bool {
          #[cfg(feature = "writing-mode")]
-@@ -198,6 +275,23 @@
+@@ -198,6 +277,23 @@
          self.flags.contains(StyleFlags::IS_REPLACED)
      }
  
@@ -923,7 +1005,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn box_sizing(&self) -> taffy::BoxSizing {
          convert::box_sizing(self.style.get_position().box_sizing)
-@@ -210,6 +304,9 @@
+@@ -210,6 +306,9 @@
  
      #[inline]
      fn overflow(&self) -> taffy::Point<taffy::Overflow> {
@@ -933,7 +1015,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          let box_styles = self.style.get_box();
          let overflow = taffy::Point {
              x: convert::overflow(box_styles.overflow_x),
-@@ -218,15 +315,53 @@
+@@ -218,15 +317,53 @@
          self.layout_wm().logical_point(overflow)
      }
  
@@ -989,7 +1071,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      }
  
      #[inline]
-@@ -237,6 +372,19 @@
+@@ -237,6 +374,19 @@
      #[inline]
      fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
          let mut claims = convert::containing_block_claims(&self.style);
@@ -1009,7 +1091,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          claims.absolute |= self.flags.contains(StyleFlags::SPAN_ABSOLUTE_CB);
          claims.fixed |= self.flags.contains(StyleFlags::SPAN_FIXED_CB);
          claims
-@@ -249,6 +397,9 @@
+@@ -249,6 +399,9 @@
  
      #[inline]
      fn size(&self) -> taffy::Size<taffy::Dimension> {
@@ -1019,7 +1101,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          let position_styles = self.style.get_position();
          self.size(taffy::Size {
              width: convert::dimension(&position_styles.width),
-@@ -257,16 +408,50 @@
+@@ -257,16 +410,53 @@
      }
  
      #[inline]
@@ -1032,6 +1114,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +        })
 +    }
 +
++    #[inline]
 +    fn max_size_percentage_basis(&self) -> taffy::Size<Option<bool>> {
 +        let position = self.style.get_position();
 +        let classify = |max: &stylo::MaxSize| {
@@ -1058,7 +1141,9 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +        });
 +        // pyro: `min-height` (block-axis min-size) does not apply to table cells (CSS 2.1 §10.7;
 +        // Chromium ignores it: WPT `flex-align-baseline-table-001`, `grid-align-baseline-table-001`).
-+        if self.effective_display().inside() == stylo::DisplayInside::TableCell {
++        if !size.height.is_auto()
++            && self.effective_display().inside() == stylo::DisplayInside::TableCell
++        {
 +            size.height = taffy::style_helpers::auto();
 +        }
 +        size
@@ -1072,15 +1157,22 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          let position_styles = self.style.get_position();
          self.size(taffy::Size {
              width: convert::max_size(&position_styles.max_width),
-@@ -276,12 +461,54 @@
+@@ -276,12 +466,54 @@
  
      #[inline]
      fn aspect_ratio(&self) -> Option<f32> {
 -        let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio);
+-        self.layout_wm().logical_aspect_ratio(ratio)
 +        if self.flags.contains(StyleFlags::IS_AUDIO_CONTROL) {
 +            return None;
 +        }
 +        let aspect_ratio = self.style.get_position().aspect_ratio;
++        // pyro: `auto <ratio>` on a replaced element with a natural aspect ratio is `auto`: the
++        // natural ratio, which its measure function applies.
++        if aspect_ratio.auto && self.flags.contains(StyleFlags::HAS_NATURAL_RATIO) {
++            return None;
++        }
++        let ratio = convert::aspect_ratio(aspect_ratio)?;
 +        // pyro: `aspect-ratio` does not apply to internal table boxes (css-sizing-4 §2; WPT
 +        // css-sizing `aspect-ratio/table-element-001`).
 +        {
@@ -1098,15 +1190,9 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +                return None;
 +            }
 +        }
-+        // pyro: `auto <ratio>` on a replaced element with a natural aspect ratio is `auto`: the
-+        // natural ratio, which its measure function applies.
-+        if aspect_ratio.auto && self.flags.contains(StyleFlags::HAS_NATURAL_RATIO) {
-+            return None;
-+        }
-+        let ratio = convert::aspect_ratio(aspect_ratio);
-         self.layout_wm().logical_aspect_ratio(ratio)
-     }
- 
++        self.layout_wm().logical_aspect_ratio(Some(ratio))
++    }
++
 +    #[inline]
 +    fn natural_aspect_ratio(&self) -> Option<f32> {
 +        if !self.style.get_position().aspect_ratio.auto {
@@ -1118,8 +1204,8 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    #[inline]
 +    fn aspect_ratio_of_content_box(&self) -> bool {
 +        self.style.get_position().aspect_ratio.auto && !self.flags.contains(StyleFlags::IS_REPLACED)
-+    }
-+
+     }
+ 
      #[inline]
      fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
 +        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
@@ -1128,7 +1214,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          let margin_styles = self.style.get_margin();
          self.rect(taffy::Rect {
              left: convert::margin(&margin_styles.margin_left),
-@@ -293,6 +520,9 @@
+@@ -293,6 +525,9 @@
  
      #[inline]
      fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
@@ -1138,7 +1224,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          let padding_styles = self.style.get_padding();
          if let Some(basis) = self.percent_basis() {
              let resolve = |value: &stylo::LengthPercentage| {
-@@ -318,24 +548,27 @@
+@@ -318,24 +553,27 @@
  
      #[inline]
      fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
@@ -1182,7 +1268,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          })
      }
  }
-@@ -343,12 +576,64 @@
+@@ -343,12 +581,65 @@
  // BlockContainerStyle impl
  #[cfg(feature = "block")]
  impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyloStyle<T> {
@@ -1190,14 +1276,15 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    /// box is a flow root already) establishes an independent formatting context.
 +    #[inline]
 +    fn establishes_independent_formatting_context(&self) -> bool {
-+        let clamp = &self.style.get_box().line_clamp;
++        let box_style = self.style.get_box();
++        let clamp = &box_style.line_clamp;
 +        // pyro: so does a size container (css-conditional-5 § 3.1 `container-type: size |
 +        // inline-size`: "causes the box to establish an independent formatting context"; no layout
 +        // containment, so its baseline stays); it keeps clear of floats (WPT container-queries
 +        // `inline-size-bfc-floats`).
 +        (!clamp.webkit_legacy && !clamp.max_lines.is_none())
-+            || !matches!(self.style.get_box().block_step_size, style::values::computed::Perspective::None)
-+            || self.style.get_box().container_type.intersects(
++            || !matches!(box_style.block_step_size, style::values::computed::Perspective::None)
++            || box_style.container_type.intersects(
 +                style::values::specified::box_::ContainerType::SIZE
 +                    | style::values::specified::box_::ContainerType::INLINE_SIZE,
 +            )
@@ -1247,7 +1334,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn align_content(&self) -> taffy::AlignContent {
          let display = self.effective_display();
-@@ -375,12 +660,27 @@
+@@ -375,12 +666,27 @@
  
      #[inline]
      fn justify_items(&self) -> taffy::AlignItems {
@@ -1275,10 +1362,11 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      /// Item alignment in the layout writing mode's inline axis; `left`/`right` resolve against it.
      #[inline]
      fn inline_item_alignment(&self, input: stylo::AlignFlags) -> Option<taffy::AlignItems> {
-@@ -479,9 +779,80 @@
+@@ -479,9 +785,82 @@
  // BlockItemStyle impl
  #[cfg(feature = "block")]
  impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyle<T> {
++    #[inline]
 +    fn max_size_calculation(&self) -> taffy::Size<Option<(taffy::Dimension, taffy::CalcSizeFunction)>> {
 +        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
 +            return taffy::Size { width: None, height: None };
@@ -1294,14 +1382,15 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    /// box is a flow root already) establishes an independent formatting context.
 +    #[inline]
 +    fn establishes_independent_formatting_context(&self) -> bool {
-+        let clamp = &self.style.get_box().line_clamp;
++        let box_style = self.style.get_box();
++        let clamp = &box_style.line_clamp;
 +        // pyro: so does a size container (css-conditional-5 § 3.1 `container-type: size |
 +        // inline-size`: "causes the box to establish an independent formatting context"; no layout
 +        // containment, so its baseline stays); it keeps clear of floats (WPT container-queries
 +        // `inline-size-bfc-floats`).
 +        (!clamp.webkit_legacy && !clamp.max_lines.is_none())
-+            || !matches!(self.style.get_box().block_step_size, style::values::computed::Perspective::None)
-+            || self.style.get_box().container_type.intersects(
++            || !matches!(box_style.block_step_size, style::values::computed::Perspective::None)
++            || box_style.container_type.intersects(
 +                style::values::specified::box_::ContainerType::SIZE
 +                    | style::values::specified::box_::ContainerType::INLINE_SIZE,
 +            )
@@ -1357,7 +1446,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      }
  
      #[inline]
-@@ -494,10 +865,11 @@
+@@ -494,10 +873,11 @@
  
      #[inline]
      fn justify_self(&self) -> Option<taffy::AlignSelf> {
@@ -1373,7 +1462,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      }
  
      #[inline]
-@@ -508,21 +880,79 @@
+@@ -508,21 +888,79 @@
      #[cfg(feature = "floats")]
      #[inline]
      fn float(&self) -> taffy::Float {
@@ -1455,10 +1544,11 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn flex_direction(&self) -> taffy::FlexDirection {
          convert::flex_direction(self.style.get_position().flex_direction)
-@@ -585,6 +1015,27 @@
+@@ -585,6 +1023,28 @@
          convert::flex_basis(&self.style.get_position().flex_basis)
      }
  
++    #[inline]
 +    fn flex_basis_calculation(&self) -> Option<taffy::CalcSizeFunction> {
 +        let stylo::FlexBasis::Size(size) = &self.style.get_position().flex_basis else { return None };
 +        match size.prepared_size() {
@@ -1483,7 +1573,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn flex_grow(&self) -> f32 {
          self.style.get_position().flex_grow.0
-@@ -595,6 +1046,27 @@
+@@ -595,6 +1055,27 @@
          self.style.get_position().flex_shrink.0
      }
  
@@ -1511,7 +1601,47 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn align_self(&self) -> Option<taffy::AlignSelf> {
          self.self_alignment(
-@@ -874,6 +1346,76 @@
+@@ -824,6 +1305,7 @@
+         self.auto_columns_source().0.iter().map(convert::track_size)
+     }
+ 
++    #[inline]
+     fn grid_template_areas(&self) -> Option<Self::GridTemplateAreas<'_>> {
+         match &self.style.get_position().grid_template_areas {
+             GridTemplateAreas::Areas(areas) => {
+@@ -833,6 +1315,7 @@
+         }
+     }
+ 
++    #[inline]
+     fn grid_template_area_row_count(&self) -> u16 {
+         match &self.style.get_position().grid_template_areas {
+             GridTemplateAreas::Areas(areas) => convert::saturating_u16(areas.0.strings.len()),
+@@ -840,6 +1323,7 @@
+         }
+     }
+ 
++    #[inline]
+     fn grid_template_area_column_count(&self) -> u16 {
+         match &self.style.get_position().grid_template_areas {
+             GridTemplateAreas::Areas(areas) => convert::saturating_u16(areas.0.width),
+@@ -847,6 +1331,7 @@
+         }
+     }
+ 
++    #[inline]
+     fn grid_template_column_names(&self) -> Option<Self::TemplateLineNames<'_>> {
+         match self.template_columns_source() {
+             stylo::GenericGridTemplateComponent::None => None,
+@@ -858,6 +1343,7 @@
+         }
+     }
+ 
++    #[inline]
+     fn grid_template_row_names(&self) -> Option<Self::TemplateLineNames<'_>> {
+         match self.template_rows_source() {
+             stylo::GenericGridTemplateComponent::None => None,
+@@ -874,6 +1360,78 @@
          convert::grid_auto_flow(self.style.get_position().grid_auto_flow)
      }
  
@@ -1551,6 +1681,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    /// pyro: synthesized baselines sit on the line-under edge (alphabetic) or in the middle (central:
 +    /// vertical writing modes with upright or mixed text orientation), as Blink's
 +    /// `LogicalBoxFragment::FirstBaselineOrSynthesize`.
++    #[inline]
 +    fn baseline_synthesis(&self) -> taffy::Size<f32> {
 +        let wm = self.style.writing_mode;
 +        let block = if !wm.is_vertical() {
@@ -1577,6 +1708,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    }
 +
 +    /// pyro: a subgrid's `normal` gap is its parent's.
++    #[inline]
 +    fn gap_is_normal(&self) -> taffy::Size<bool> {
 +        let position = self.style.get_position();
 +        taffy::Size {
@@ -1588,7 +1720,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn gap(&self) -> taffy::Size<taffy::LengthPercentage> {
          let position_styles = self.style.get_position();
-@@ -917,16 +1459,108 @@
+@@ -917,16 +1475,113 @@
          self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
              .unwrap_or(taffy::AlignItems::NORMAL)
      }
@@ -1596,6 +1728,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    /// pyro: `display: grid-lanes` (css-grid-3): its orientation from `grid-lanes-direction`, else from the
 +    /// templates (rows when `grid-template-columns` is `none` and `grid-template-rows` is not), its
 +    /// `fit-tolerance` (`normal` is `1em`), `dense` packing and reversed directions.
++    #[inline]
 +    fn grid_lanes(&self) -> Option<taffy::GridLanes> {
 +        use style::values::computed::length::FitTolerance;
 +        use style::values::specified::position::{GridLanesDirection, GridLanesPack};
@@ -1656,6 +1789,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    /// pyro: a grid container in flow whose template in the parent's `axis` is `subgrid` (its own other axis
 +    /// in an orthogonal flow), with neither layout nor paint containment (each makes it an independent
 +    /// formatting context, css-grid-2 §7.2).
++    #[inline]
 +    fn is_subgrid(&self, axis: taffy::AbsoluteAxis) -> bool {
 +        use style::values::computed::Contain;
 +        if !matches!(
@@ -1664,14 +1798,15 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +        ) {
 +            return false;
 +        }
-+        if matches!(self.style.clone_position(), stylo::Position::Absolute | stylo::Position::Fixed) {
++        let box_style = self.style.get_box();
++        if matches!(box_style.position, stylo::Position::Absolute | stylo::Position::Fixed) {
 +            return false;
 +        }
-+        if self.style.get_box().used_containment().intersects(Contain::LAYOUT | Contain::PAINT) {
++        if box_style.used_containment().intersects(Contain::LAYOUT | Contain::PAINT) {
 +            return false;
 +        }
 +        // A size container has layout containment too (css-contain-3 §2)
-+        if self.style.get_box().container_type.intersects(
++        if box_style.container_type.intersects(
 +            style::values::specified::box_::ContainerType::SIZE | style::values::specified::box_::ContainerType::INLINE_SIZE,
 +        ) {
 +            return false;
@@ -1684,12 +1819,14 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    }
 +
 +    /// pyro: the parent's inline axis is this box's block axis in an orthogonal flow
++    #[inline]
 +    fn subgrid_axis(&self, axis: taffy::AbsoluteAxis) -> taffy::AbsoluteAxis {
 +        self.own_axis(axis)
 +    }
 +
 +    /// pyro: whether the parent's tracks in `axis` and this subgrid's in the matching axis of its own run
 +    /// opposite ways on the screen
++    #[inline]
 +    fn subgrid_reversed(&self, axis: taffy::AbsoluteAxis) -> bool {
 +        self.own_axis_reversed(axis)
 +    }
@@ -1697,7 +1834,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn grid_column(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
          self.grid_column_placement()
-@@ -950,6 +1584,16 @@
+@@ -950,6 +1605,16 @@
  }
  
  impl<T: Deref<Target = ComputedValues>> taffy::OofItemStyle for TaffyStyloStyle<T> {
@@ -1714,7 +1851,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn align_self(&self) -> Option<taffy::AlignSelf> {
          self.oof_self_alignment(
-@@ -968,7 +1612,8 @@
+@@ -968,7 +1633,8 @@
  
      #[inline]
      fn is_table(&self) -> bool {

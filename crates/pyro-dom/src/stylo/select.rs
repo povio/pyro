@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use selectors::SelectorList;
 use style::dom::{TElement, TNode};
-use style::dom_apis::{self, MayUseInvalidation, QueryAll, QueryFirst};
+use style::dom_apis::{self};
 use style::selector_parser::{SelectorImpl, SelectorParser};
 use style::shared_lock::SharedRwLock;
 
@@ -48,20 +48,114 @@ fn with_cx<R>(dom: &Dom, idx: u32, f: impl FnOnce(&Cx) -> R) -> R {
 }
 
 /// The elements under `root` (a document, fragment or element; descendants
-/// only) matching `list`, in tree order; at most one when `first`.
-pub(crate) fn query(dom: &Dom, root: u32, list: &List, first: bool) -> Vec<u32> {
+/// only) matching `list`, in tree order; at most `limit` when `Some`.
+/// Uses `FallbackFilter` to pre-filter on the dense 16-byte `Walk` slice
+/// (and warm `EulerWalk` if available) before invoking Stylo's matcher.
+pub(crate) fn query_filtered(
+    dom: &Dom,
+    root: u32,
+    list: &List,
+    filter: Option<&crate::select_query::FallbackFilter>,
+    limit: Option<usize>,
+    out: &mut Vec<u32>,
+) {
+    if limit == Some(0) {
+        return;
+    }
     with_cx(dom, root, |cx| {
-        let root = SNode::with_cx(cx, root);
-        if first {
-            let mut out = None;
-            dom_apis::query_selector::<SNode<&Cx>, QueryFirst>(root, list, &mut out, MayUseInvalidation::No);
-            out.map(|e| e.as_node().opaque().0 as u32).into_iter().collect()
-        } else {
-            let mut out = Default::default();
-            dom_apis::query_selector::<SNode<&Cx>, QueryAll>(root, list, &mut out, MayUseInvalidation::No);
-            out.iter().map(|e: &SNode<&Cx>| e.as_node().opaque().0 as u32).collect()
+        use selectors::matching::{
+            matches_selector_list, MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
+            SelectorCaches,
+        };
+        let mut caches = SelectorCaches::default();
+        let mut ctx = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            cx.quirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        let root_node = SNode::with_cx(cx, root);
+        let root_element = root_node.as_element();
+        ctx.scope_element = root_element.map(|e| selectors::Element::opaque(&e));
+        ctx.current_host = match root_element {
+            Some(el) => selectors::Element::containing_shadow_host(&el).map(|h| selectors::Element::opaque(&h)),
+            None => root_node
+                .as_shadow_root()
+                .map(|sr| selectors::Element::opaque(&style::dom::TShadowRoot::host(&sr))),
+        };
+
+        let quirks = cx.quirks == style::context::QuirksMode::Quirks;
+        let sum_name = filter.map_or(0, |f| f.sum_name);
+        let sum_bits = (if quirks { 0 } else { filter.map_or(0, |f| f.sum_classes) })
+            | filter.map_or(0, |f| f.sum_attrs);
+        let (sum_mask, sum_exp) = crate::select_query::sum_mask_expected(sum_name, sum_bits);
+        let req_all = filter.map_or(0, |f| f.required_all);
+        let req_any = filter.map_or(0, |f| f.required_any);
+
+        if (req_all | req_any) != 0 {
+            let tv = dom.tree_version();
+            let euler_guard = dom.euler_cache.borrow();
+            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == root && w.tree_version == tv) {
+                let pre = euler.pre_order_slots();
+                let len = pre.len();
+                if len <= 1
+                    || crate::select_query::subtree_pruned(euler.subtree_mask(dom.id_of(pre[0])), req_all, req_any)
+                {
+                    return;
+                }
+                let walk = dom.walk_slice();
+                let mut pos = 1usize;
+                while pos < len {
+                    let cur = pre[pos];
+                    let Some(entry) = euler.entry_by_idx(cur) else {
+                        pos += 1;
+                        continue;
+                    };
+                    if crate::select_query::subtree_pruned(entry.subtree_mask, req_all, req_any) {
+                        pos = entry.exit as usize;
+                        continue;
+                    }
+                    let w = walk[cur as usize];
+                    if (w.sum & sum_mask) == sum_exp {
+                        if matches_selector_list(list, SNode::with_cx(cx, cur), &mut ctx) {
+                            out.push(cur);
+                            if limit.is_some_and(|lim| out.len() >= lim) {
+                                return;
+                            }
+                        }
+                    }
+                    pos += 1;
+                }
+                return;
+            }
         }
-    })
+
+        let walk = dom.walk_slice();
+        let mut cur = walk[root as usize].first_child;
+        while cur != NIL {
+            let w = walk[cur as usize];
+            if (w.sum & sum_mask) == sum_exp {
+                if matches_selector_list(list, SNode::with_cx(cx, cur), &mut ctx) {
+                    out.push(cur);
+                    if limit.is_some_and(|lim| out.len() >= lim) {
+                        return;
+                    }
+                }
+            }
+            cur = crate::select_query::next_in_walk(walk, cur, w, root);
+        }
+    });
+}
+
+/// The elements under `root` (a document, fragment or element; descendants
+/// only) matching `list`, in tree order; at most one when `first`.
+#[allow(dead_code)]
+pub(crate) fn query(dom: &Dom, root: u32, list: &List, first: bool) -> Vec<u32> {
+    let mut out = Vec::new();
+    query_filtered(dom, root, list, None, first.then_some(1), &mut out);
+    out
 }
 
 /// `Element.matches`.
@@ -133,5 +227,21 @@ mod tests {
         let (a, b) = (state("a"), state("b"));
         assert!(a.contains(ElementState::INRANGE) && !a.contains(ElementState::OUTOFRANGE), "{a:?}");
         assert!(b.contains(ElementState::OUTOFRANGE) && !b.contains(ElementState::INRANGE), "{b:?}");
+    }
+
+    #[test]
+    fn shadow_root_query_matches_host() {
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom_ref, "http://test/", "<!doctype html><div id='h'></div>");
+        let mut dom = dom_ref.borrow_mut();
+        let host = dom.get_element_by_id(doc, "h").unwrap().unwrap();
+        let sr = dom.attach_shadow(host, crate::node::ShadowRootMode::Open).unwrap();
+        let span = dom.create_element(doc, "span").unwrap();
+        dom.append_child(sr, span).unwrap();
+
+        let q_host = crate::select::parse_query(":host").unwrap();
+        let q_desc = crate::select::parse_query(":host span").unwrap();
+        assert_eq!(dom.query_first(sr, &q_host).unwrap(), None);
+        assert_eq!(dom.query_first(sr, &q_desc).unwrap(), Some(span));
     }
 }

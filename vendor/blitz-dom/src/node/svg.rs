@@ -1550,10 +1550,10 @@ pub(crate) fn references_out_of_sync(
     style: &style::properties::ComputedValues,
 ) -> bool {
     let candidates = reference_candidates(element, style);
-    if candidates.len() != element.reference_images.len() {
+    if candidates.len() != element.reference_images().len() {
         return true;
     }
-    std::iter::zip(candidates, element.reference_images.iter()).any(|(candidate, stored)| {
+    std::iter::zip(candidates, element.reference_images().iter()).any(|(candidate, stored)| {
         match (candidate, stored) {
             // pyro: or another request for it (its modifiers changed).
             (ReferenceCandidate::Url(url, modifiers), Some(data)) => {

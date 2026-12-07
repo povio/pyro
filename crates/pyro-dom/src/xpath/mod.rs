@@ -30,6 +30,10 @@ mod eval;
 mod parser;
 mod tokenizer;
 
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
 use crate::dom::Dom;
 use crate::node::NodeId;
 
@@ -98,19 +102,26 @@ pub struct XPathExpression {
     source: String,
     /// Some prefixed name test has no namespace URI yet.
     unresolved: bool,
+    /// Pre-compiled fast-path plan for common locator queries.
+    fast: Option<eval::FastPlan>,
 }
 
 impl XPathExpression {
     pub fn parse(source: &str) -> Result<XPathExpression, XPathError> {
-        let mut e = XPathExpression { expr: parser::parse(source)?, source: source.to_owned(), unresolved: false };
-        e.unresolved = !e.prefixes().is_empty();
-        Ok(e)
+        let (expr, unresolved) = parser::parse_with_meta(source)?;
+        let fast = if unresolved { None } else { eval::compile_fast_plan(&expr) };
+        Ok(XPathExpression { expr, source: source.to_owned(), unresolved, fast })
     }
 
     /// Parses an XPath expression in XSLT mode (allows XSLT functions like
     /// `document()`, `function-available()`, `current()`, etc.).
     pub fn parse_xslt(source: &str) -> Result<XPathExpression, XPathError> {
-        let mut e = XPathExpression { expr: parser::parse_xslt(source)?, source: source.to_owned(), unresolved: false };
+        let mut e = XPathExpression {
+            expr: parser::parse_xslt(source)?,
+            source: source.to_owned(),
+            unresolved: false,
+            fast: None,
+        };
         e.unresolved = !e.prefixes().is_empty();
         Ok(e)
     }
@@ -167,10 +178,21 @@ impl XPathExpression {
 
     /// Evaluates against `context` (XPath §1 context: position 1, size 1).
     pub fn evaluate(&self, dom: &Dom, context: XPathNode) -> Result<XPathValue, XPathError> {
+        self.evaluate_limited(dom, context, None)
+    }
+
+    /// Evaluates against `context`, stopping early once `limit` nodes are collected
+    /// when a node-set fast path applies.
+    pub fn evaluate_limited(
+        &self,
+        dom: &Dom,
+        context: XPathNode,
+        limit: Option<usize>,
+    ) -> Result<XPathValue, XPathError> {
         if self.unresolved {
             return Err(unresolved(&self.source));
         }
-        eval::evaluate(dom, &self.expr, &self.source, context)
+        eval::evaluate_limited(dom, &self.expr, self.fast.as_ref(), &self.source, context, limit)
     }
 
     /// Evaluates an XSLT expression with explicit context position, size, and environment.
@@ -201,13 +223,48 @@ impl XPathExpression {
     }
 }
 
+/// 2-generation parse cache for XPath expressions.
+#[derive(Default)]
+pub struct XPathCache {
+    map: FxHashMap<Box<str>, Arc<XPathExpression>>,
+    prev_map: FxHashMap<Box<str>, Arc<XPathExpression>>,
+}
+
+const XPATH_CACHE_CAP: usize = 256;
+
+impl XPathCache {
+    pub fn get(&mut self, source: &str) -> Result<Arc<XPathExpression>, XPathError> {
+        if let Some(e) = self.map.get(source) {
+            return Ok(e.clone());
+        }
+        if let Some((k, e)) = self.prev_map.remove_entry(source) {
+            if self.map.len() >= XPATH_CACHE_CAP {
+                self.prev_map = std::mem::take(&mut self.map);
+            }
+            self.map.insert(k, e.clone());
+            return Ok(e);
+        }
+        let parsed = Arc::new(XPathExpression::parse(source)?);
+        if self.map.len() >= XPATH_CACHE_CAP {
+            self.prev_map = std::mem::take(&mut self.map);
+        }
+        self.map.insert(source.into(), parsed.clone());
+        Ok(parsed)
+    }
+}
+
 fn unresolved(source: &str) -> XPathError {
     XPathError::Namespace(format!("The string '{source}' contains unresolvable namespaces."))
 }
 
 /// Parses and evaluates `source` without a namespace resolver.
 pub fn evaluate(dom: &Dom, source: &str, context: XPathNode) -> Result<XPathValue, XPathError> {
-    XPathExpression::parse(source)?.evaluate(dom, context)
+    let (expr, unresolved_ns) = parser::parse_with_meta(source)?;
+    if unresolved_ns {
+        return Err(unresolved(source));
+    }
+    let fast = eval::compile_fast_plan(&expr);
+    eval::evaluate_limited(dom, &expr, fast.as_ref(), source, context, None)
 }
 
 impl XPathValue {

@@ -155,6 +155,20 @@ pub use parley::FontContext;
 pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
 pub use tree::NodeTree;
 
+static PARALLEL_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Enables or disables parallel Stylo traversal and Rayon inline construction
+/// across the process (`false` in `serve --fork` templates so worker thread
+/// pools are never spawned before `fork()`).
+pub fn set_parallel_layout(enabled: bool) {
+    PARALLEL_LAYOUT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn parallel_layout_enabled() -> bool {
+    PARALLEL_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Convert a Blitz [`NodeId`] into a [`taffy::NodeId`] (which wraps a `u64`).
 #[inline]
 pub fn taffy_node_id(id: NodeId) -> taffy::NodeId {
