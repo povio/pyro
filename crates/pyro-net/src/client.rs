@@ -3539,6 +3539,10 @@ impl Io {
                         (None, true, scheme, realm)
                     }
                     Err(e) => {
+                        if cors_cross && cors::needs_preflight(&req) {
+                            let origin = req.origin.as_deref().unwrap_or("null");
+                            self.preflight.lock().unwrap().clear(&req, origin);
+                        }
                         // Network Error Logging: a failure to get a response (a report upload has no policy).
                         if let (Some((phase, kind)), true) = (nel_failure(&e), req.destination != Destination::Report) {
                             self.shared.nel.record(
@@ -3943,8 +3947,13 @@ impl Io {
             let kind = if manual_opaque_redirect {
                 ResponseKind::OpaqueRedirect
             } else if cors_cross {
-                cors::cors_check(&resp_headers, req.origin.as_deref().unwrap_or("null"), req.credentials)
-                    .map_err(NetError::Cors)?;
+                let origin = req.origin.as_deref().unwrap_or("null");
+                if let Err(err) = cors::cors_check(&resp_headers, origin, req.credentials) {
+                    if cors::needs_preflight(&req) {
+                        self.preflight.lock().unwrap().clear(&req, origin);
+                    }
+                    return Err(NetError::Cors(err));
+                }
                 ResponseKind::Cors
             } else if req.mode == RequestMode::NoCors && !basic_tainting {
                 ResponseKind::Opaque
