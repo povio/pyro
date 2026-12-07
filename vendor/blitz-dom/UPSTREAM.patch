@@ -12446,7 +12446,7 @@ diff --git a/packages/blitz-dom/src/layout/anchor_index.rs b/packages/blitz-dom/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/anchor_index.rs
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,292 @@
 +use crate::{BaseDocument, NodeId};
 +use std::collections::HashMap;
 +use std::ops::Range;
@@ -12454,13 +12454,10 @@ new file mode 100644
 +
 +type Name = (Option<NodeId>, DashedIdent);
 +
-+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-+enum Exposure { Ordered, InFlow(Option<NodeId>) }
-+
 +#[derive(Default)]
 +pub(crate) struct AnchorIndex {
 +    order: Option<Order>,
-+    groups: HashMap<Name, HashMap<(Option<NodeId>, Exposure), Bucket>>,
++    groups: HashMap<Name, HashMap<Option<NodeId>, Bucket>>,
 +    pub(crate) work: std::cell::Cell<u64>,
 +}
 +
@@ -12472,7 +12469,7 @@ new file mode 100644
 +    boundaries: HashMap<Name, Vec<(usize, Option<NodeId>)>>,
 +    dom: HashMap<NodeId, usize>,
 +    boxes: HashMap<NodeId, Range<usize>>,
-+    islands: HashMap<NodeId, Option<NodeId>>,
++    inflow_end: HashMap<NodeId, usize>,
 +    ids: Vec<NodeId>,
 +}
 +
@@ -12551,31 +12548,47 @@ new file mode 100644
 +            if let Some(parent) = parent {
 +                children.entry(parent).or_default().push(id);
 +            } else {
-+                roots.push((id, false, None));
++                roots.push(id);
 +            }
 +        }
 +        let mut boxes: HashMap<NodeId, Range<usize>> = HashMap::new();
++        let mut inflow_end: HashMap<NodeId, usize> = HashMap::new();
 +        let mut clock = 0;
-+        let mut islands = HashMap::new();
-+        while let Some((id, exit, inherited)) = roots.pop() {
++        enum Step {
++            Enter(NodeId),
++            InflowEnd(NodeId),
++            Exit(NodeId),
++        }
++        let mut stack: Vec<Step> = roots.into_iter().map(Step::Enter).collect();
++        while let Some(step) = stack.pop() {
 +            tick(work);
-+            if exit {
-+                boxes.get_mut(&id).unwrap().end = clock;
-+                continue;
-+            }
-+            if boxes.contains_key(&id) {
-+                continue;
-+            }
-+            boxes.insert(id, clock..clock + 1);
-+            clock += 1;
-+            let island = if doc.nodes[id].is_out_of_flow() { Some(id) } else { inherited };
-+            islands.insert(id, island);
-+            roots.push((id, true, island));
-+            if let Some(kids) = children.remove(&id) {
-+                roots.extend(kids.into_iter().map(|id| (id, false, island)));
++            match step {
++                Step::Exit(id) => {
++                    boxes.get_mut(&id).unwrap().end = clock;
++                }
++                Step::InflowEnd(id) => {
++                    inflow_end.insert(id, clock);
++                }
++                Step::Enter(id) => {
++                    if boxes.contains_key(&id) {
++                        continue;
++                    }
++                    boxes.insert(id, clock..clock + 1);
++                    clock += 1;
++                    stack.push(Step::Exit(id));
++                    if let Some(kids) = children.remove(&id) {
++                        let (inflow, oof): (Vec<_>, Vec<_>) =
++                            kids.into_iter().partition(|&kid| !doc.nodes[kid].is_out_of_flow());
++                        stack.extend(oof.into_iter().map(Step::Enter));
++                        stack.push(Step::InflowEnd(id));
++                        stack.extend(inflow.into_iter().map(Step::Enter));
++                    } else {
++                        inflow_end.insert(id, clock);
++                    }
++                }
 +            }
 +        }
-+        Self { dom, boxes, ids, boundaries, islands }
++        Self { dom, boxes, inflow_end, ids, boundaries }
 +    }
 +}
 +
@@ -12697,32 +12710,32 @@ new file mode 100644
 +                };
 +                if let Some(span) = order.boxes.get(&geometry_root) {
 +                    let boundary = boundary(id);
-+                    let entry = (span.start, order.dom[&id]);
-+                    entries.entry((boundary, Exposure::Ordered)).or_default().push(entry);
-+                    if !node.is_out_of_flow() {
-+                        entries.entry((boundary, Exposure::InFlow(order.islands[&geometry_root]))).or_default().push(entry);
-+                    }
++                    entries.entry(boundary).or_default().push((span.start, order.dom[&id]));
 +                }
 +            }
 +            entries.into_iter().map(|(key, values)| (key, Bucket::new(values, work))).collect()
 +        });
 +        let full = order.boxes.get(&container)?;
++        let inflow_end = *order.inflow_end.get(&container)?;
 +        let exclude = order.boxes.get(&target).filter(|span| full.contains(&span.start));
 +        let boundary = boundary(origin);
-+        let mut best = None;
-+        for (exposure, limit) in [(Exposure::InFlow(order.islands[&container]), usize::MAX), (Exposure::Ordered, *order.dom.get(&origin)?)] {
-+            if let Some(bucket) = buckets.get(&(boundary, exposure)) {
-+                if let Some(span) = exclude {
-+                    best = best.max(bucket.best(full.start..span.start, limit, work)).max(bucket.best(
-+                        span.end..full.end,
-+                        limit,
-+                        work,
-+                    ));
-+                } else {
-+                    best = best.max(bucket.best(full.clone(), limit, work));
-+                }
++        let bucket = buckets.get(&boundary)?;
++        let limit = *order.dom.get(&origin)?;
++        let query_without_exclude = |range: Range<usize>, max_rank: usize| -> Option<usize> {
++            if range.start >= range.end {
++                return None;
 +            }
-+        }
++            match exclude {
++                Some(span) if span.start < range.end && span.end > range.start => {
++                    bucket.best(range.start..span.start.max(range.start), max_rank, work).max(
++                        bucket.best(span.end.min(range.end)..range.end, max_rank, work),
++                    )
++                }
++                _ => bucket.best(range, max_rank, work),
++            }
++        };
++        let best = query_without_exclude(full.start..inflow_end, usize::MAX)
++            .max(query_without_exclude(inflow_end..full.end, limit));
 +        best.map(|rank| order.ids[rank])
 +    }
 +}
@@ -28418,7 +28431,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                          output.baselines.last.or(output.baselines.first)
                      } else {
                          output.baselines.first.or(output.baselines.last)
-@@ -573,6 +1710,50 @@
+@@ -573,6 +1710,52 @@
                  } else {
                      None
                  };
@@ -28445,6 +28458,8 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                // baseline (`alphabetic_atomics`).
 +                let dominant = if !central_line || !exports_baseline {
 +                    None
++                } else if uses_last_baseline && own_last_baseline {
++                    output.baselines.dominant_last
 +                } else if uses_last_baseline {
 +                    output.baselines.dominant_last.or(output.baselines.dominant_first)
 +                } else {
@@ -28469,7 +28484,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                  // Vertical margins adjust the space the box reserves in the line. A box with a
                  // baseline splits that space into ascent (`margin.top + baseline`) and descent
                  // (`margin.bottom + height - baseline`), either of which may be negative. A box
-@@ -592,36 +1773,173 @@
+@@ -592,36 +1775,173 @@
          let text_indent = self.nodes[node_id]
              .primary_styles()
              .map(|s| s.slow_clone_text_indent())
@@ -28655,7 +28670,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              let (is_floated, margin) = {
                                  let style =
                                      self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
-@@ -658,7 +1976,17 @@
+@@ -658,7 +1978,17 @@
                          let mut left_band: f32 = 0.0;
                          let mut right_band: f32 = 0.0;
                          let mut width: f32 = 0.0;
@@ -28673,7 +28688,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              let (float, clear, margin) = {
                                  let style =
                                      self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
-@@ -708,6 +2036,9 @@
+@@ -708,6 +2038,9 @@
                          .min(max_content_width + float_width)
                          .max(min_content_width),
                  };
@@ -28683,7 +28698,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
                  let style_width = node_size.width.map(|w| w * scale);
                  let min_width = node_min_size.width.map(|w| w * scale);
-@@ -720,6 +2051,19 @@
+@@ -720,6 +2053,19 @@
                      - pbw
              });
  
@@ -28703,7 +28718,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          #[cfg(not(feature = "floats"))]
          let _ = block_ctx; // Suppress unused variable warning
  
-@@ -729,6 +2073,18 @@
+@@ -729,6 +2075,18 @@
          #[cfg(feature = "floats")]
          if is_bfc_root {
              block_ctx.set_width((width + pbw) / scale);
@@ -28722,7 +28737,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Create sub-context to account for the inline layout's padding/border
-@@ -752,7 +2108,7 @@
+@@ -752,7 +2110,7 @@
                  .inline_layout_data = Some(inline_layout);
  
              let measured_size = inputs.known_dimensions.unwrap_or(taffy::Size {
@@ -28731,7 +28746,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                  // Height is ignored if RequestedAxis if Horizontal
                  height: 0.0,
              });
-@@ -762,7 +2118,7 @@
+@@ -762,7 +2120,7 @@
                  .or(node_size)
                  .unwrap_or(measured_size + content_box_inset.sum_axes())
                  .maybe_clamp(node_min_size, node_max_size)
@@ -28740,7 +28755,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
              return LayoutOutput::from_outer_size(clamped_size);
          }
-@@ -773,28 +2129,46 @@
+@@ -773,28 +2131,46 @@
              .px();
          inline_layout
              .layout
@@ -28790,7 +28805,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Out-of-flow candidates bubbled up from this container and its in-flow subtree.
-@@ -808,166 +2182,893 @@
+@@ -808,166 +2184,893 @@
          let mut line_bottoms = [0.0f64; 2];
          #[cfg(feature = "floats")]
          let mut line_count_so_far = 0usize;
@@ -29825,7 +29840,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Propagate the height consumed by floats placed within this container to the
-@@ -979,32 +3080,114 @@
+@@ -979,32 +3082,114 @@
              container_pb.top + float_height_contribution,
          );
  
@@ -29956,7 +29971,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          } else {
              0.0
          };
-@@ -1047,9 +3230,89 @@
+@@ -1047,9 +3232,89 @@
              }
          }
  
@@ -30047,7 +30062,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                  height = height.max(float_height_contribution * scale)
              };
          }
-@@ -1066,23 +3329,51 @@
+@@ -1066,23 +3331,51 @@
          // Unbreakable content (e.g. `white-space: pre` text) may overflow the max advance the
          // lines were broken at. `width` is the advance the lines were broken at, so the actual
          // extent of the line boxes must be taken from the laid-out lines for `content_size`.
@@ -30102,7 +30117,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
          let container_direction = self.nodes[node_id].layout_style().direction();
  
-@@ -1090,21 +3381,53 @@
+@@ -1090,21 +3383,53 @@
          // the block axis. Floats are positioned relative to the formatting context and are not
          // moved. The offset is stored on the text layout for painting and hit-testing.
          let align_content = BlockContainerStyle::align_content(&self.nodes[node_id].layout_style());
@@ -30159,7 +30174,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          let lines = has_inline_boxes.then(|| inline_layout.layout.lines());
          for line in lines.into_iter().flatten() {
              let mut line_has_in_flow_content = false;
-@@ -1113,6 +3436,13 @@
+@@ -1113,6 +3438,13 @@
                      line_has_in_flow_content |= run.advance() > 0.0;
                  }
                  if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
@@ -30173,7 +30188,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                      let order = ibox_order;
                      ibox_order += 1;
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -1172,7 +3502,6 @@
+@@ -1172,7 +3504,6 @@
                              .bottom
                              .maybe_resolve(container_content_size.height, resolve_calc_value),
                      };
@@ -30181,7 +30196,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                      drop(style);
  
                      if is_absolute {
-@@ -1186,10 +3515,20 @@
+@@ -1186,10 +3517,20 @@
                          //   box, or below it if in-flow content precedes it on the line (its
                          //   hypothetical box would start a new line after that content).
                          let line_metrics = line.metrics();
@@ -30205,7 +30220,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              (
                                  taffy::Line { start: x, end: x },
                                  taffy::Line {
-@@ -1198,21 +3537,55 @@
+@@ -1198,21 +3539,55 @@
                                  },
                              )
                          } else {
@@ -30270,7 +30285,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              node: taffy::NodeId::from(ibox.id),
                              order,
                              position,
-@@ -1220,11 +3593,11 @@
+@@ -1220,11 +3595,11 @@
                                  x: AxisStaticPosition::from_alignment(
                                      justify_self.resolve_self_relative(
                                          item_direction,
@@ -30284,7 +30299,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                                  ),
                                  y: AxisStaticPosition::from_alignment(
                                      align_self.resolve_self_relative(
-@@ -1238,18 +3611,36 @@
+@@ -1238,18 +3613,36 @@
                              },
                          });
                      } else if is_floated {
@@ -30325,7 +30340,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                          let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
  
                          let is_relative = position == taffy::Position::Relative;
-@@ -1266,23 +3657,45 @@
+@@ -1266,23 +3659,45 @@
                              taffy::Point::ZERO
                          };
  
@@ -30384,7 +30399,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              output.oof_candidates.translate(location);
                              oof_candidates.append(&mut output.oof_candidates);
                          }
-@@ -1297,20 +3710,197 @@
+@@ -1297,20 +3712,197 @@
          // println!("known_dimensions: w: {:?} h: {:?}", inputs.known_dimensions.width, inputs.known_dimensions.height);
          // println!("\n");
  
@@ -30585,7 +30600,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Put layout back
-@@ -1320,12 +3910,7 @@
+@@ -1320,12 +3912,7 @@
              .unwrap()
              .inline_layout_data = Some(inline_layout);
  
@@ -30599,7 +30614,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
          LayoutOutput {
              size: final_size,
-@@ -1360,14 +3945,19 @@
+@@ -1360,14 +3947,19 @@
                  )
              },
              baselines: taffy::Baselines {
@@ -30622,7 +30637,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
              oof_candidates,
              oof_positioning_area: Some(OofPositioningArea {
                  size: final_size - oof_position_inset.sum_axes(),
-@@ -1384,3 +3974,439 @@
+@@ -1384,3 +3976,439 @@
  fn f32_max(a: f32, b: f32) -> f32 {
      a.max(b)
  }
@@ -37003,8 +37018,8 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    /// height, size): a parent that hands one back as a known size hands back the result.
 +    calc_size_results: Vec<(NodeId, u8, f32, Option<f32>)>,
 +    try_styles: std::collections::HashMap<NodeId, style::servo_arc::Arc<style::properties::ComputedValues>>,
-+    /// pyro: the scrollable overflow size of the scroll container whose out-of-flow boxes are being placed.
-+    oof_scrollable: Option<(NodeId, taffy::Size<f32>)>,
++    /// pyro: the scrollable overflow rect of the scroll container whose out-of-flow boxes are being placed.
++    oof_scrollable: Option<(NodeId, taffy::Rect<f32>)>,
 +    try_options: std::cell::RefCell<std::collections::HashMap<(Option<crate::NodeId>, usize), ([usize; 5], usize)>>,
 +    /// pyro: the multi-column container whose strip is being laid out and the border-box height
 +    /// its content's percentage heights resolve against (its column height, `layout::multicol`).
@@ -39848,7 +39863,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                      #[cfg(feature = "writing-mode")]
                      let (intrinsic_sizes, default_object_size) =
                          if node.writing_mode().is_vertical() {
-@@ -488,126 +3099,848 @@
+@@ -488,124 +3099,846 @@
                              (intrinsic_sizes, default_object_size)
                          };
  
@@ -40066,16 +40081,20 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          }
 -                        compute_flexbox_layout(self, node_id, inputs)
 +                        ChildLayout::Flex
-+                    }
+                     }
+-                    Display::Grid => compute_grid_layout(self, node_id, inputs),
+-                    Display::None => taffy::LayoutOutput::HIDDEN,
 +                    Display::Grid => ChildLayout::Grid,
 +                    Display::None => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
-+                }
-+            }
+                 }
+             }
+-            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
 +            NodeData::Document(_) => ChildLayout::FlowRoot,
-+
+ 
+-            _ => taffy::LayoutOutput::HIDDEN,
 +            _ => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
-+        }
-+    }
+         }
+     }
 +
 +    /// A table root's layout (see [`Self::dispatch_child_layout`]).
 +    #[inline(never)]
@@ -40226,9 +40245,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    taffy::BoxSizing::ContentBox => {
 +                        own + style.padding.resolve_or_zero(parent.width, resolve_calc_value).vertical_axis_sum()
 +                            + style.border.resolve_or_zero(parent.width, resolve_calc_value).vertical_axis_sum()
-                     }
--                    Display::Grid => compute_grid_layout(self, node_id, inputs),
--                    Display::None => taffy::LayoutOutput::HIDDEN,
++                    }
 +                })
 +            };
 +            // An inflexible item of a column flex container has its definite flex basis as its height: the
@@ -40335,7 +40352,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +            for candidate in output.oof_candidates.as_mut_slice() {
 +                if candidate.containing_block.is_some() {
 +                    continue;
-                 }
++                }
 +                candidate.containing_block = self.table_part_containing_block(
 +                    table_id,
 +                    &context,
@@ -40508,16 +40525,14 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +            if let Some(own) = id.and_then(|id| crate::layout::table::table_part_relative_offset(doc, id, parent)) {
 +                offset.x += own.x;
 +                offset.y += own.y;
-             }
--            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
++            }
 +        }
 +        Some((
 +            taffy::Size { width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) },
 +            taffy::Point { x: x0 + offset.x, y: top + y0 + offset.y },
 +        ))
 +    }
- 
--            _ => taffy::LayoutOutput::HIDDEN,
++
 +    /// pyro: a table caption's margins in the table's axes (the table box lays its captions out
 +    /// along its own axes, `lay_out_table_captions`), as physical margins resolved against `basis`.
 +    /// A caption in an orthogonal writing mode has its `margin-*` physical sides on the same
@@ -40747,7 +40762,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                self.set_unrounded_layout(taffy_node_id(*caption), &layout);
 +            }
 +            *context.grid_box.borrow_mut() = Some((top, grid_height));
-         }
++        }
 +        output.size.height = top + grid_height + bottom;
 +        output.baselines.first = output.baselines.first.map(|baseline| baseline + top);
 +        output.baselines.last = output.baselines.last.map(|baseline| baseline + top);
@@ -40755,9 +40770,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        output.baselines.dominant_first = output.baselines.dominant_first.map(|baseline| baseline + top);
 +        output.baselines.dominant_last = output.baselines.dominant_last.map(|baseline| baseline + top);
 +        top
-     }
- }
- 
++    }
++}
++
 +/// pyro: what [`LayoutPassState::dispatch_child_layout`] runs for a box.
 +enum ChildLayout {
 +    /// A leaf box, laid out.
@@ -40777,11 +40792,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    MathFraction,
 +    /// pyro: a MathML box of the class `ElementData::math_kind` (`layout::math`).
 +    MathBox,
-+}
-+
+ }
+ 
  impl TraversePartialTree for LayoutPassState<'_> {
-     type ChildIter<'a>
-         = RefCellChildIter<'a>
 @@ -650,24 +3983,92 @@
  
      type CustomIdent = Atom;
@@ -40913,7 +40926,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
              tree.compute_child_layout_internal(node_id, inputs, None)
          })
-@@ -693,93 +4115,1234 @@
+@@ -693,93 +4115,1243 @@
          Self: 'a;
  
      fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
@@ -40929,20 +40942,29 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        style
 +    }
 +
-+    fn set_oof_scrollable_size(&mut self, id: NodeId, size: Option<taffy::Size<f32>>) {
-+        self.oof_scrollable = size.map(|size| (id, size));
++    fn set_oof_scrollable_size(&mut self, id: NodeId, rect: Option<taffy::Rect<f32>>) {
++        self.oof_scrollable = rect.map(|rect| (id, rect));
 +    }
 +
 +    /// css-position-4 scrollable containing block: a box with a valid default anchor, whose containing
 +    /// block is a scroll container, is contained by the container's scrollable overflow rectangle.
-+    fn oof_scrollable_area(&self, id: NodeId, container: NodeId, area: taffy::Size<f32>) -> Option<taffy::Size<f32>> {
-+        let (owner, size) = self.oof_scrollable?;
++    fn oof_scrollable_area(&self, id: NodeId, container: NodeId, area: taffy::Size<f32>, offset: taffy::Point<f32>) -> Option<(taffy::Size<f32>, taffy::Point<f32>)> {
++        let (owner, rect) = self.oof_scrollable?;
 +        if owner != container { return None; }
 +        let (node, container) = (self.node_from_id(id), self.node_from_id(container));
 +        let style = node.primary_styles()?;
 +        if !style.get_box().position.is_absolutely_positioned() { return None; }
 +        self.default_anchor_rect(node, container, &style)?;
-+        Some(taffy::Size { width: size.width.max(area.width), height: size.height.max(area.height) })
++        Some((
++            taffy::Size {
++                width: (rect.right - rect.left).max(area.width),
++                height: (rect.bottom - rect.top).max(area.height),
++            },
++            taffy::Point {
++                x: offset.x + rect.left.min(0.0),
++                y: offset.y + rect.top.min(0.0),
++            },
++        ))
 +    }
 +
 +    fn position_try_options(&self, id: NodeId) -> ([usize; 5], usize, Option<bool>) {
@@ -42215,7 +42237,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline(always)]
-@@ -787,11 +5350,34 @@
+@@ -787,11 +5359,34 @@
          &mut self,
          node_id: NodeId,
          inputs: taffy::LayoutInput,
@@ -42254,7 +42276,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -806,6 +5392,28 @@
+@@ -806,6 +5401,28 @@
      where
          Self: 'a;
  
@@ -42283,7 +42305,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
          self.get_core_container_style(node_id)
      }
-@@ -834,6 +5442,28 @@
+@@ -834,6 +5451,28 @@
          self.child_layout_style(self.node_from_id(child_node_id))
      }
  
@@ -42312,7 +42334,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn set_detailed_grid_info(
          &mut self,
          node_id: NodeId,
-@@ -844,6 +5474,108 @@
+@@ -844,6 +5483,108 @@
              element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
          }
      }
@@ -42421,7 +42443,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl RoundTree for LayoutPassState<'_> {
-@@ -852,7 +5584,19 @@
+@@ -852,7 +5593,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -42442,7 +42464,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +5612,30 @@
+@@ -868,6 +5621,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -42473,7 +42495,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +5740,434 @@
+@@ -972,3 +5749,434 @@
          })
      }
  }
@@ -86468,7 +86490,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +435,4358 @@
+@@ -143,326 +435,4361 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -88207,7 +88229,10 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                if !is_wholly_unreachable(child_rect_in_self) {
 +                    overflow = unite_overflow(overflow, child_rect_in_self);
 +                }
-+                if let Some(padding) = scroll_padding {
++                if let Some(padding) = scroll_padding
++                    && self.nodes[child_id].transform().is_none()
++                    && self.nodes[child_id].plane_3d().is_none()
++                {
 +                    let padded = self.padded_inflow_box(child_id, children, padding, scale);
 +                    // (A child empty in both axes adds nothing, before it is mapped into a column.)
 +                    if padded != Rect::ZERO {

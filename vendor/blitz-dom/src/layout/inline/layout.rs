@@ -1733,6 +1733,8 @@ impl LayoutPassState<'_> {
                 // baseline (`alphabetic_atomics`).
                 let dominant = if !central_line || !exports_baseline {
                     None
+                } else if uses_last_baseline && own_last_baseline {
+                    output.baselines.dominant_last
                 } else if uses_last_baseline {
                     output.baselines.dominant_last.or(output.baselines.dominant_first)
                 } else {
