@@ -744,8 +744,8 @@
   const illegalConstructor = () => new TE('Illegal constructor');
 
   class MLOperand {
-    constructor(t) {
-      if (t !== token) throw illegalConstructor();
+    constructor() {
+      if (arguments[0] !== token) throw illegalConstructor();
     }
     get dataType() {
       const n = isObject(this) ? operandNodes.get(this) : undefined;
@@ -761,8 +761,8 @@
   namedInterface(MLOperand, 'MLOperand');
 
   class MLTensor {
-    constructor(t) {
-      if (t !== token) throw illegalConstructor();
+    constructor() {
+      if (arguments[0] !== token) throw illegalConstructor();
     }
     get dataType() {
       return tensorBrand(this).dataType;
@@ -791,8 +791,8 @@
   namedInterface(MLTensor, 'MLTensor');
 
   class MLGraph {
-    constructor(t) {
-      if (t !== token) throw illegalConstructor();
+    constructor() {
+      if (arguments[0] !== token) throw illegalConstructor();
     }
     get devices() {
       const gs = isObject(this) ? graphs.get(this) : undefined;
@@ -810,14 +810,16 @@
   const unsupportedGpu = () => domError('NotSupportedError', 'Interoperability with WebGPU is not supported: this engine has no WebGPU');
 
   class MLContext {
-    constructor(t) {
-      if (t !== token) throw illegalConstructor();
+    constructor() {
+      if (arguments[0] !== token) throw illegalConstructor();
     }
     get accelerated() {
       return contextState(this, 'accelerated').accelerated;
     }
     get lost() {
-      return contextState(this, 'lost').lost;
+      const s = isObject(this) ? contexts.get(this) : undefined;
+      if (!s) return PromiseC.reject(illegal('lost'));
+      return s.lost;
     }
     destroy() {
       loseContext(contextState(this, 'destroy'), 'The context was destroyed');
@@ -1050,8 +1052,8 @@
   namedInterface(MLGraphBuilder, 'MLGraphBuilder');
 
   class ML {
-    constructor(t) {
-      if (t !== token) throw illegalConstructor();
+    constructor() {
+      if (arguments[0] !== token) throw illegalConstructor();
     }
     createContext(options = undefined) {
       return asyncOp(() => {

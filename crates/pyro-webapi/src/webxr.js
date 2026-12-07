@@ -2714,7 +2714,7 @@
         throw new TypeErrorC('colorFormat requires WebGL2.');
       }
       if (d.textureType === 'texture-array' && !gl.isV2) {
-        throw dom("textureType 'texture-array' requires WebGL2.", 'InvalidStateError');
+        throw new TypeErrorC("textureType 'texture-array' requires WebGL2.");
       }
       if (d.textureType !== 'texture-array' && d.layout === 'stereo') {
         d.layout = 'stereo-left-right';
@@ -2756,6 +2756,9 @@
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
       if (d.viewPixelHeight !== undefined && +d.viewPixelHeight <= 0) throw new TypeErrorC('viewPixelHeight must be positive.');
+      if (d.radius !== undefined && +d.radius < 0) throw new TypeErrorC('radius must be non-negative.');
+      if (d.aspectRatio !== undefined && +d.aspectRatio <= 0) throw new TypeErrorC('aspectRatio must be positive.');
+      if (d.centralAngle !== undefined && (+d.centralAngle < 0 || +d.centralAngle > 2 * MathC.PI)) throw new TypeErrorC('centralAngle out of range.');
       return new XRCylinderLayer(token, d);
     }
     createEquirectLayer(init = {}) {
