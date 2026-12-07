@@ -2507,7 +2507,8 @@ impl<'d> Eval<'d> {
         let mut wanted: FxHashSet<&str> =
             ids.iter().flat_map(|s| s.split(is_xml_space)).filter(|t| !t.is_empty()).collect();
         let owner = ctx.owner();
-        let root = self.dom.root_idx(owner);
+        let doc = self.dom.n(owner).owner_doc;
+        let root = if doc != NIL { doc } else { self.dom.root_idx(owner) };
         let mut out = Vec::new();
         let mut cur = root;
         while cur != NIL && !wanted.is_empty() {
@@ -2714,5 +2715,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn id_on_disconnected_node_searches_owner_document() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dom_ref: crate::parse::DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = crate::parse::parse_document(&dom_ref, "http://test/", "<!doctype html><div id='target'></div>");
+        let mut dom = dom_ref.borrow_mut();
+        let target = dom.get_element_by_id(doc, "target").unwrap().unwrap();
+        let detached = dom.create_element(doc, "span").unwrap();
+        let xp = super::super::XPathExpression::parse("id('target') | .").unwrap();
+        let res = xp.evaluate(&dom, XPathNode::Node(detached)).unwrap();
+        assert_eq!(res, XPathValue::NodeSet(vec![XPathNode::Node(target), XPathNode::Node(detached)]));
     }
 }

@@ -77,9 +77,14 @@ pub(crate) fn query_filtered(
             MatchingForInvalidation::No,
         );
         let root_node = SNode::with_cx(cx, root);
-        if dom.n(root).is_element() {
-            ctx.scope_element = Some(selectors::Element::opaque(&root_node));
-        }
+        let root_element = root_node.as_element();
+        ctx.scope_element = root_element.map(|e| selectors::Element::opaque(&e));
+        ctx.current_host = match root_element {
+            Some(el) => selectors::Element::containing_shadow_host(&el).map(|h| selectors::Element::opaque(&h)),
+            None => root_node
+                .as_shadow_root()
+                .map(|sr| selectors::Element::opaque(&style::dom::TShadowRoot::host(&sr))),
+        };
 
         let quirks = cx.quirks == style::context::QuirksMode::Quirks;
         let sum_name = filter.map_or(0, |f| f.sum_name);
@@ -222,5 +227,21 @@ mod tests {
         let (a, b) = (state("a"), state("b"));
         assert!(a.contains(ElementState::INRANGE) && !a.contains(ElementState::OUTOFRANGE), "{a:?}");
         assert!(b.contains(ElementState::OUTOFRANGE) && !b.contains(ElementState::INRANGE), "{b:?}");
+    }
+
+    #[test]
+    fn shadow_root_query_matches_host() {
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom_ref, "http://test/", "<!doctype html><div id='h'></div>");
+        let mut dom = dom_ref.borrow_mut();
+        let host = dom.get_element_by_id(doc, "h").unwrap().unwrap();
+        let sr = dom.attach_shadow(host, crate::node::ShadowRootMode::Open).unwrap();
+        let span = dom.create_element(doc, "span").unwrap();
+        dom.append_child(sr, span).unwrap();
+
+        let q_host = crate::select::parse_query(":host").unwrap();
+        let q_desc = crate::select::parse_query(":host span").unwrap();
+        assert_eq!(dom.query_first(sr, &q_host).unwrap(), None);
+        assert_eq!(dom.query_first(sr, &q_desc).unwrap(), Some(span));
     }
 }

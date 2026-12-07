@@ -1205,7 +1205,14 @@ pub(crate) fn compile<I: Source>(list: &SelectorList<I>) -> Option<FastList> {
         selectors.push(Complex { compounds: compounds.into() });
     }
     let anchor = match &selectors[..] {
-        [one] => one.compounds.iter().enumerate().find_map(|(k, c)| Some((c.id.clone()?, k == 0))),
+        [one] => one.compounds.iter().enumerate().find_map(|(k, c)| {
+            // An `#id` anchor walks descendants of `#id`, which never contains
+            // siblings of `#id` when a `+` or `~` combinator sits to its right.
+            let only_descendant_combs = one.compounds[..k]
+                .iter()
+                .all(|right| matches!(right.comb, FastComb::Descendant | FastComb::Child));
+            only_descendant_combs.then(|| Some((c.id.clone()?, k == 0))).flatten()
+        }),
         _ => None,
     };
     let testid_anchor = if anchor.is_none() {
@@ -2851,6 +2858,29 @@ mod tests {
                     assert_eq!(got, want, "mismatch for `{sel}` (pass={pass}, root={root:?})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sibling_combinator_with_id_anchor_finds_siblings() {
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(
+            &dom_ref,
+            "http://test/",
+            r#"<!doctype html><html><body>
+                <div id="adj"></div><div id="hit1" class="c"></div><span id="s"></span><div id="hit2"></div>
+            </body></html>"#,
+        );
+        let dom = dom_ref.borrow();
+        let hit1 = dom.get_element_by_id(doc, "hit1").unwrap().unwrap();
+        let hit2 = dom.get_element_by_id(doc, "hit2").unwrap().unwrap();
+        for pass in 0..2 {
+            if pass == 1 {
+                let _ = dom.euler_walk(doc).unwrap();
+            }
+            assert_eq!(dom.query_all(doc, &parse_query("#adj + div").unwrap()).unwrap(), vec![hit1]);
+            assert_eq!(dom.query_all(doc, &parse_query("#adj + .c").unwrap()).unwrap(), vec![hit1]);
+            assert_eq!(dom.query_all(doc, &parse_query("#adj ~ div").unwrap()).unwrap(), vec![hit1, hit2]);
         }
     }
 }

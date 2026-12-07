@@ -64974,7 +64974,28 @@ diff --git a/packages/blitz-dom/src/lib.rs b/packages/blitz-dom/src/lib.rs
  pub use markup5ever::{
      LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName, local_name,
      namespace_prefix, namespace_url, ns,
-@@ -123,6 +171,7 @@
+@@ -107,6 +155,20 @@
+ pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
+ pub use tree::NodeTree;
+ 
++static PARALLEL_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++
++/// Enables or disables parallel Stylo traversal and Rayon inline construction
++/// across the process (`false` in `serve --fork` templates so worker thread
++/// pools are never spawned before `fork()`).
++pub fn set_parallel_layout(enabled: bool) {
++    PARALLEL_LAYOUT.store(enabled, std::sync::atomic::Ordering::Relaxed);
++}
++
++#[inline]
++pub(crate) fn parallel_layout_enabled() -> bool {
++    PARALLEL_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ /// Convert a Blitz [`NodeId`] into a [`taffy::NodeId`] (which wraps a `u64`).
+ #[inline]
+ pub fn taffy_node_id(id: NodeId) -> taffy::NodeId {
+@@ -123,6 +185,7 @@
  pub use style::media_queries::MediaType;
  pub use style::stylist::RegisterCustomPropertyResult;
  pub type SelectorList = selectors::SelectorList<style::selector_parser::SelectorImpl>;
@@ -86473,7 +86494,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +435,4290 @@
+@@ -143,326 +435,4291 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -89441,7 +89462,8 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            }
 +        }
 +
-+        let results: Vec<ConstructionTaskResult> = if deferred_construction_nodes.len() >= PARALLEL_INLINE_THRESHOLD {
++        let results: Vec<ConstructionTaskResult> =
++            if crate::parallel_layout_enabled() && deferred_construction_nodes.len() >= PARALLEL_INLINE_THRESHOLD {
 +            let line_break_override = self.layout_ctx.line_break_override();
 +            let scale = self.viewport.scale();
 +            let nodes = &self.nodes;
@@ -93409,7 +93431,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            // - Above threshold with `StyleThreading::Sequential`: `try_lock()` so a single-document
 +            //   large layout uses Stylo's parallel pool while concurrent multi-document resolves
 +            //   fall back to sequential with zero lock contention.
-+            let traversal_lock = if !enough_work {
++            let traversal_lock = if !crate::parallel_layout_enabled() || !enough_work {
 +                None
 +            } else if matches!(self.style_threading, StyleThreading::Parallel) {
 +                Some(
