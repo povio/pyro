@@ -436,6 +436,7 @@ trivial_to_animated_value!(usize);
 trivial_to_animated_value!(AbsoluteColor);
 trivial_to_animated_value!(crate::values::computed::FontPalette);
 trivial_to_animated_value!(crate::values::generics::color::ColorMixFlags);
+trivial_to_animated_value!(crate::values::specified::Blend);
 // Note: This implementation is for ToAnimatedValue of ShapeSource.
 //
 // SVGPathData uses Box<[T]>. If we want to derive ToAnimatedValue for all the

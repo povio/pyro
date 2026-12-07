@@ -1611,6 +1611,7 @@ pub fn changed_longhands_with<'a>(
                 (Some(a), Some(b)) if a == b => false,
                 (Some(a), Some(b)) => {
                     allow_discrete
+                        || longhand == style::properties::LonghandId::BackgroundImage
                         || (!longhand.is_discrete_animatable()
                             && a.animate_with_size_policy(&b, Procedure::Interpolate { progress: 0.5 }, after.slow_clone_interpolate_size() == style::values::computed::InterpolateSize::AllowKeywords)
                                 .is_ok_and(|v| !crate::animation::defers_matrix(&v)))

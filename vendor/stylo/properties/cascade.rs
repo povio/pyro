@@ -2532,10 +2532,6 @@ fn substitute_all(
                             let Some(test) = test else { continue };
                             let result = test.evaluate(&mut |predicate| {
                                 predicate.for_each_property(&mut |name| {
-                                    // An already guarded query evaluates to false without a var() edge.
-                                    if context.index_map.var.get(&name).is_some_and(|&i| context.var_info[i].var.is_some()) {
-                                        return;
-                                    }
                                     visit_link(VarType::Custom(name), index, references_from_non_custom_properties,
                                         context, lowlink, self_ref);
                                 });
