@@ -749,15 +749,25 @@ fn reapply_highlight(page: &Rc<PageDom>, host: NodeId, start: Point, end: Point,
 pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -> bool {
     let Some((start, end)) = editing::selection_range(page) else { return false };
     let Some(fmt) = Format::parse(kind, value) else {
-        if kind != Kind::Foreground { return false; }
-        if start == end {
-            // The next insertion takes its style from the live caret again.
-            page.typing_values.take();
+        if !matches!(kind, Kind::Foreground | Kind::Background) { return false; }
+        let lower = value.trim().to_ascii_lowercase();
+        let data = if matches!(lower.as_str(), "inherit" | "initial" | "reset" | "currentcolor") {
+            lower
         } else {
-            super::record_unchanged_foreground(page, host);
-            editing::input_event(page, host, "input", "", None, false);
+            value.to_owned()
+        };
+        if start == end {
+            if kind == Kind::Foreground {
+                // The next insertion takes its style from the live caret again.
+                page.typing_values.take();
+            }
+            return kind == Kind::Foreground;
         }
-        return true;
+        if kind == Kind::Foreground {
+            super::record_unchanged_foreground(page, host);
+        }
+        editing::input_event(page, host, "input", kind.input_type(), Some(&data), false);
+        return kind == Kind::Foreground;
     };
     if reapply_highlight(page, host, start, end, &fmt) { return true; }
     let mut nodes = formattable_nodes(page, &page.dom.borrow(), host, start, end);
@@ -1144,6 +1154,7 @@ pub(crate) fn format_typed(
                     break;
                 }
             }
+            unwrap_trailing_hoist_break(dom, host, typed, carriers);
             let font = if tag == "b" { super::FontToggle::Bold } else { super::FontToggle::Italic };
             super::clear_remaining_font(page, dom, font, host, typed, (typed, 0), (typed, units))?;
             continue;
@@ -1287,4 +1298,71 @@ pub(super) fn format_spaced_run(page: &Rc<PageDom>, host: NodeId, command: &str,
         super::select_texts(page, &texts, reversed);
     });
     true
+}
+
+/// Unwrap a trailing `<br>` shell created when hoisting newly typed text out of
+/// a formatting ancestor (e.g. `<b>abc[]<br></b>` -> `<b>abc</b>d<br>`).
+fn unwrap_trailing_hoist_break(dom: &mut Dom, host: NodeId, typed: NodeId, carriers: &[&str]) {
+    let sole_break = |dom: &Dom, mut cur: NodeId| -> Option<NodeId> {
+        loop {
+            if editing::local(dom, cur) == "br" {
+                return (editing::editing_host(dom, cur) == Some(host)).then_some(cur);
+            }
+            if dom.child_count(cur).ok() != Some(1) {
+                return None;
+            }
+            cur = dom.first_child(cur).ok().flatten()?;
+        }
+    };
+    let block = editing::block_of(dom, typed, host);
+    let mut top = typed;
+    while let Ok(Some(p)) = dom.parent_element(top) {
+        if p == host || p == block || dom.next_sibling(top).ok().flatten().is_some() {
+            break;
+        }
+        top = p;
+    }
+    let Some(after) = dom.next_sibling(top).ok().flatten() else { return };
+    if !dom.element(after).is_ok_and(|e| e.is_html() && carriers.contains(&e.local_name().as_ref())) {
+        return;
+    }
+    let Ok(Some(parent)) = dom.parent_element(after) else { return };
+    if dom.child_count(after).ok().unwrap_or(0) >= 2 {
+        if let Ok(Some(first)) = dom.first_child(after) {
+            if sole_break(dom, first) == Some(first) {
+                return;
+            }
+            if let Some(br) = sole_break(dom, first) {
+                if top != typed && editing::local(dom, top) == editing::local(dom, first) {
+                    let _ = dom.append_child(top, br);
+                    let _ = dom.remove_node(first);
+                }
+            }
+        }
+        return;
+    }
+    if dom.next_sibling(after).ok().flatten().is_some() || sole_break(dom, after).is_none() {
+        return;
+    }
+    let mut at = parent;
+    while at != block && at != host {
+        if dom.next_sibling(at).ok().flatten().is_some() {
+            return;
+        }
+        let Ok(Some(p)) = dom.parent_element(at) else { break };
+        at = p;
+    }
+    if let Some(br) = sole_break(dom, after) {
+        if top != typed {
+            if let Ok(Some(inner)) = dom.first_child(after) {
+                if br == inner || (editing::local(dom, top) == editing::local(dom, inner)) {
+                    let _ = dom.append_child(top, br);
+                    let _ = dom.remove_node(after);
+                    return;
+                }
+            }
+        }
+        let _ = dom.insert_before(parent, br, Some(after));
+        let _ = dom.remove_node(after);
+    }
 }

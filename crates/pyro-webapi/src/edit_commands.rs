@@ -3717,6 +3717,8 @@ fn listify_bare_text(
         right.filter(|&n| matches(n) && (left.is_none()
             || dom.first_child(n).ok().flatten().is_none_or(|first| editing::editing_host(dom, first) == Some(host))))
     };
+    let replace_quoted_p = quoted && local_html(dom, container, "p")
+        && begin == 0 && end == children.len() && dom.attributes(container).ok()?.is_empty();
     let doc = dom.node_document(host).ok()?;
     let mut item = dom.create_element(doc, "li").ok()?;
     let mut points = [(text, from), (last, to)];
@@ -3733,8 +3735,9 @@ fn listify_bare_text(
         dom.append_child(left, item).ok()?;
     } else {
         let list = dom.create_element(doc, tag).ok()?;
-        if split_before {
-            dom.insert_before(host, list, Some(container)).ok()?;
+        if split_before || replace_quoted_p {
+            let parent = dom.parent_element(container).ok()??;
+            dom.insert_before(parent, list, Some(container)).ok()?;
         } else if split_after {
             let after = dom.next_sibling(container).ok()?;
             dom.insert_before(host, list, after).ok()?;
@@ -3761,7 +3764,7 @@ fn listify_bare_text(
     }
     if let Some(br) = closing_break { dom.remove_node(br).ok()?; }
     if let Some(br) = opening_break { dom.remove_node(br).ok()?; }
-    if split_block && dom.child_count(container).ok() == Some(0) {
+    if (split_block || replace_quoted_p) && dom.child_count(container).ok() == Some(0) {
         dom.remove_node(container).ok()?;
     }
     Some((points[0], points[1]))
@@ -4151,26 +4154,39 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
                     return;
                 }
                 let blocks = selected_blocks(&dom, host, start, end);
-                let Ok(list) = dom.create_element(doc, tag) else { return };
-                let first = blocks[0];
-                let (parent, before) = if first == host {
-                    (host, dom.child_at(host, 0).ok().flatten())
-                } else {
-                    (dom.parent(first).ok().flatten().unwrap_or(host), Some(first))
-                };
-                let _ = dom.insert_before(parent, list, before);
-                for b in blocks {
-                    let Ok(li) = dom.create_element(doc, "li") else { continue };
-                    let kids: Vec<NodeId> = dom.children(b).map(|c| c.collect()).unwrap_or_default();
-                    for k in kids {
-                        if k != list {
+                if blocks.iter().all(|&b| matches!(editing::local(&dom, b).as_str(), "dt" | "dd")) {
+                    for b in blocks {
+                        let Ok(list) = dom.create_element(doc, tag) else { continue };
+                        let Ok(li) = dom.create_element(doc, "li") else { continue };
+                        let kids: Vec<NodeId> = dom.children(b).map(|c| c.collect()).unwrap_or_default();
+                        for k in kids {
                             let _ = dom.append_child(li, k);
                         }
+                        let _ = dom.append_child(list, li);
+                        let _ = dom.append_child(b, list);
                     }
-                    let _ = dom.append_child(list, li);
-                    if b != host {
-                        if let Ok(Some(p)) = dom.parent(b) {
-                            let _ = dom.remove_child(p, b);
+                } else {
+                    let Ok(list) = dom.create_element(doc, tag) else { return };
+                    let first = blocks[0];
+                    let (parent, before) = if first == host {
+                        (host, dom.child_at(host, 0).ok().flatten())
+                    } else {
+                        (dom.parent(first).ok().flatten().unwrap_or(host), Some(first))
+                    };
+                    let _ = dom.insert_before(parent, list, before);
+                    for b in blocks {
+                        let Ok(li) = dom.create_element(doc, "li") else { continue };
+                        let kids: Vec<NodeId> = dom.children(b).map(|c| c.collect()).unwrap_or_default();
+                        for k in kids {
+                            if k != list {
+                                let _ = dom.append_child(li, k);
+                            }
+                        }
+                        let _ = dom.append_child(list, li);
+                        if b != host {
+                            if let Ok(Some(p)) = dom.parent(b) {
+                                let _ = dom.remove_child(p, b);
+                            }
                         }
                     }
                 }
@@ -4377,8 +4393,8 @@ pub(crate) fn query_state(page: &PageDom, doc: NodeId, command: &str) -> bool {
                 return false;
             };
             if start != end {
-                let start_cell = ancestor_named(&dom, start.0, host, &["td", "th"]);
-                let end_cell = ancestor_named(&dom, end.0, host, &["td", "th"]);
+                let start_cell = ancestor_named(&dom, start.0, host, &["td", "th", "dt", "dd"]);
+                let end_cell = ancestor_named(&dom, end.0, host, &["td", "th", "dt", "dd"]);
                 if start_cell.is_some() && start_cell != end_cell {
                     let leaves = inline_texts(page, &dom, host, start, end);
                     return if leaves.is_empty() {
