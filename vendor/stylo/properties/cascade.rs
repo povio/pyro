@@ -793,9 +793,9 @@ fn find_non_custom_references(
         result |= value.references.non_custom_references(is_root_element);
     }
     if dependent_types.intersects(DependentDataTypes::COLOR) {
-        // The value depends on the used color-scheme (e.g. a `<color>` property referencing
-        // `light-dark()` or a system color).
-        result |= ReferenceFlags::COLOR_SCHEME;
+        // The value depends on the used color-scheme / accent-color (e.g. a registered `<color>`
+        // property referencing `light-dark()` or a system color).
+        result |= ReferenceFlags::COLOR_SCHEME | ReferenceFlags::ACCENT_COLOR;
     }
     result
 }
@@ -1091,7 +1091,7 @@ impl<'a> Cascade<'a> {
                     context.builder.get_inherited_ui().color_scheme_bits();
             },
             MozDefaultAppearance | MathDepth | FontWeight | FontWidth | FontStyle
-            | FontSizeAdjust | ForcedColorAdjust | LineHeight => {},
+            | FontSizeAdjust | ForcedColorAdjust | LineHeight | AccentColor => {},
         }
     }
 
@@ -2129,6 +2129,7 @@ impl<'a> Cascade<'a> {
             LonghandId::FontSize => ReferenceFlags::FONT_UNITS,
             LonghandId::LineHeight => ReferenceFlags::LH_UNITS | ReferenceFlags::FONT_UNITS,
             LonghandId::ColorScheme => ReferenceFlags::COLOR_SCHEME,
+            LonghandId::AccentColor => ReferenceFlags::ACCENT_COLOR,
             _ => return,
         };
 

@@ -2862,7 +2862,7 @@ impl Dom {
     }
 
     /// DOM "find flattened slottables".
-    fn flatten_slot(&self, slot: u32, out: &mut Vec<u32>) {
+    pub(crate) fn flatten_slot(&self, slot: u32, out: &mut Vec<u32>) {
         if !self.in_shadow_tree(slot) {
             return;
         }
@@ -2881,6 +2881,17 @@ impl Dom {
                 out.push(c);
             }
         }
+    }
+
+    /// Flattened slottables for CSS `:has-slotted` on a shadow-tree `<slot>`: `None` unless the
+    /// slot is in a shadow tree, has at least one assigned node, and flattens to >= 1 slottable.
+    pub(crate) fn has_slotted_items(&self, slot: u32) -> Option<Vec<u32>> {
+        if !(self.is_slot(slot) && self.in_shadow_tree(slot)) || self.slot_assigned(slot).is_empty() {
+            return None;
+        }
+        let mut flat = Vec::new();
+        self.flatten_slot(slot, &mut flat);
+        (!flat.is_empty()).then_some(flat)
     }
 
     /// `HTMLSlotElement.assignedNodes({flatten})`.

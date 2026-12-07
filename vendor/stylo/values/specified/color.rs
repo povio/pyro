@@ -72,12 +72,6 @@ impl ColorMix {
                     percentage = try_parse_percentage(input);
                 }
 
-                // TODO(Bug 2037742) - Enable calc()-expressions that can only be resolved at
-                // computed value time (due to relative lengths, sibling-index(), etc.).
-                if matches!(percentage, Some(ref p) if p.to_percentage().is_none()) {
-                    return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-                }
-
                 items.push((color, percentage));
 
                 if input.try_parse(|i| i.expect_comma()).is_err() {
@@ -99,23 +93,20 @@ impl ColorMix {
 
             // Normalize percentages per:
             // https://drafts.csswg.org/css-values-5/#normalize-mix-percentages
-            let (mut sum_specified, mut missing) = (0.0, 0);
-            for (_, percentage) in items.iter() {
-                if let Some(p) = percentage {
-                    // Percentage was enforced to be resolvable at parse time.
-                    sum_specified += p.to_percentage().unwrap();
-                } else {
-                    missing += 1;
-                }
-            }
-
-            // When any specified percentage is a calc(), omitted percentages are left
-            // unresolved so they serialize to nothing per
-            // https://drafts.csswg.org/css-color-5/#serial-color-mix, and are filled in
-            // at mix time instead.
             let any_calc = items
                 .iter()
                 .any(|(_, p)| matches!(p, Some(p) if p.is_calc()));
+
+            let (mut sum_specified, mut missing) = (0.0, 0);
+            if !any_calc {
+                for (_, percentage) in items.iter() {
+                    if let Some(p) = percentage {
+                        sum_specified += p.to_percentage().unwrap();
+                    } else {
+                        missing += 1;
+                    }
+                }
+            }
 
             let default_for_missing_items = if any_calc {
                 None
@@ -574,6 +565,23 @@ pub enum SystemColor {
 impl SystemColor {
     #[inline]
     fn compute(&self, cx: &Context) -> ComputedColor {
+        if matches!(self, SystemColor::Accentcolor | SystemColor::Accentcolortext) {
+            if cx.for_non_inherited_property {
+                cx.rule_cache_conditions.borrow_mut().set_uncacheable();
+            }
+            if let crate::values::generics::color::GenericColorOrAuto::Color(ref accent) =
+                cx.builder.get_inherited_ui().accent_color
+            {
+                return match self {
+                    SystemColor::Accentcolor => accent.clone(),
+                    SystemColor::Accentcolortext => match accent.as_absolute() {
+                        Some(abs) => ComputedColor::Absolute(ComputedColor::resolve_contrast_color(abs)),
+                        None => ComputedColor::ContrastColor(Box::new(accent.clone())),
+                    },
+                    _ => unreachable!(),
+                };
+            }
+        }
         if cx.for_non_inherited_property {
             cx.rule_cache_conditions
                 .borrow_mut()
@@ -715,6 +723,33 @@ impl Color {
             },
             None => specified.to_computed_color(None),
         }
+    }
+
+    /// Parse and compute a color using an optional element's computed style (`accent-color`,
+    /// `color-scheme`) against `device` (for `<canvas>` `fillStyle` / `strokeStyle`).
+    #[cfg(feature = "servo")]
+    pub fn parse_and_compute_with_style(
+        context: &ParserContext,
+        input: &mut Parser,
+        device: &Device,
+        style: Option<&crate::properties::ComputedValues>,
+    ) -> Result<ComputedColor, ()> {
+        let specified = input
+            .parse_entirely(|input| Self::parse_internal(context, input, PreserveAuthored::No))
+            .map_err(|_| ())?;
+        let mut conditions = crate::rule_cache::RuleCacheConditions::default();
+        let mut tree_counting_caches = crate::context::TreeCountingCaches::default();
+        let builder = crate::properties::StyleBuilder::for_inheritance(device, None, style, None);
+        let computed_ctx = Context::new(
+            builder,
+            device.quirks_mode(),
+            &mut conditions,
+            crate::stylesheets::container_rule::ContainerSizeQuery::none(),
+            crate::rule_tree::RuleCascadeFlags::empty(),
+            &crate::dom::DummyElementContext {},
+            &mut tree_counting_caches,
+        );
+        specified.to_computed_color(Some(&computed_ctx))
     }
 }
 

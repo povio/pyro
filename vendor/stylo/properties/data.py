@@ -88,6 +88,8 @@ PRIORITARY_PROPERTY_DEPENDENCIES = {
     # It depends on forced-color-adjust because it's one of the
     # "ignored_when_colors_disabled" properties.
     "color-scheme": ["forced-color-adjust"],
+    # accent-color resolves AccentColor / AccentColorText system colors.
+    "accent-color": ["forced-color-adjust", "color-scheme"],
     # Affects all lengths.
     "zoom": [],
     # Affects the `math` keyword font-size.

@@ -1279,7 +1279,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  }
 diff -ruN a/custom_properties.rs b/custom_properties.rs
 --- a/custom_properties.rs	2026-11-11 19:55:57
-+++ b/custom_properties.rs	2026-12-07 07:20:09
++++ b/custom_properties.rs	2026-12-07 14:03:02
 @@ -77,6 +77,10 @@
      /// information when uncomputing a style that needs to be put back into the
      /// cascade.
@@ -1291,7 +1291,38 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
  }
  
  trivial_to_computed_value!(VariableValue);
-@@ -457,6 +461,7 @@
+@@ -326,6 +330,7 @@
+                 Self::FONT_UNITS => SingleNonCustomReference::FontUnits,
+                 Self::LH_UNITS => SingleNonCustomReference::LhUnits,
+                 Self::COLOR_SCHEME => SingleNonCustomReference::ColorScheme,
++                Self::ACCENT_COLOR => SingleNonCustomReference::AccentColor,
+                 Self::ROOT_FONT_UNITS
+                 | Self::ROOT_LH_UNITS
+                 | Self::VAR
+@@ -346,6 +351,7 @@
+     FontUnits = 0,
+     LhUnits,
+     ColorScheme,
++    AccentColor,
+ }
+ 
+ impl SingleNonCustomReference {
+@@ -355,12 +361,13 @@
+             Self::FontUnits => PrioritaryPropertyId::FontSize,
+             Self::LhUnits => PrioritaryPropertyId::LineHeight,
+             Self::ColorScheme => PrioritaryPropertyId::ColorScheme,
++            Self::AccentColor => PrioritaryPropertyId::AccentColor,
+         }
+     }
+ }
+ 
+ /// A map from NonCustomReferenceMap to a T.
+-pub struct NonCustomReferenceMap<T>([Option<T>; 3]);
++pub struct NonCustomReferenceMap<T>([Option<T>; 4]);
+ 
+ impl<T> Default for NonCustomReferenceMap<T> {
+     fn default() -> Self {
+@@ -457,6 +464,7 @@
              url_data: url_data.clone(),
              references: Default::default(),
              explicitly_attr_tainted: false,
@@ -1299,7 +1330,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
          }
      }
  
-@@ -475,6 +480,7 @@
+@@ -475,6 +483,7 @@
              last_token_type,
              references: References::default(),
              explicitly_attr_tainted: false,
@@ -1307,7 +1338,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
          }
      }
  
-@@ -540,11 +546,14 @@
+@@ -540,11 +549,14 @@
          if !context.missing_closing_characters.is_empty() {
              // Unescaped backslash at EOF in a quoted string is ignored.
              if css.ends_with("\\")
@@ -1324,7 +1355,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
                  css.pop();
              }
              css.push_str(&context.missing_closing_characters);
-@@ -553,6 +562,7 @@
+@@ -553,6 +565,7 @@
          css.truncate(css.trim_ascii_end().len());
          css.shrink_to_fit();
          references.refs.shrink_to_fit();
@@ -1332,7 +1363,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
  
          Ok(Self {
              css,
-@@ -561,6 +571,7 @@
+@@ -561,6 +574,7 @@
              last_token_type,
              references,
              explicitly_attr_tainted: false,
@@ -1340,7 +1371,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
          })
      }
  
-@@ -644,6 +655,7 @@
+@@ -644,6 +658,7 @@
              last_token_type: token_type,
              references: Default::default(),
              explicitly_attr_tainted: false,
@@ -1348,7 +1379,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
          }
      }
  
-@@ -741,7 +753,7 @@
+@@ -741,7 +756,7 @@
      stylist: &Stylist,
      context: &mut computed::Context,
      attribute_tracker: &mut AttributeTracker,
@@ -1357,7 +1388,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
      debug_assert_ne!(kind, SubstitutionFunctionKind::Env);
      let is_var = matches!(kind, SubstitutionFunctionKind::Var);
      let registration = stylist.get_custom_property_registration(name);
-@@ -752,18 +764,18 @@
+@@ -752,18 +767,18 @@
              .builder
              .substitution_functions
              .insert_var(registration, name, computed_value);
@@ -1379,7 +1410,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
  
      let Ok(substitution) = substitution else {
          if is_var {
-@@ -771,7 +783,7 @@
+@@ -771,7 +786,7 @@
          } else {
              context.builder.substitution_functions.remove_attr(name);
          }
@@ -1388,7 +1419,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
      };
  
      // If variable fallback results in a wide keyword, deal with it now.
-@@ -826,13 +838,13 @@
+@@ -826,13 +841,13 @@
                      };
                  },
              }
@@ -1404,7 +1435,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
                  url_data,
                  registration,
                  context,
-@@ -841,9 +853,10 @@
+@@ -841,9 +856,10 @@
                  Ok(v) => v,
                  Err(()) => {
                      handle_invalid_at_computed_value_time(name, registration, context);
@@ -1416,7 +1447,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
              context
                  .builder
                  .substitution_functions
-@@ -862,8 +875,13 @@
+@@ -862,8 +878,13 @@
                  .substitution_functions
                  .insert_attr(name, value);
          },
@@ -2459,7 +2490,7 @@ diff -ruN a/matching.rs b/matching.rs
              // This is the common case; no need to examine pseudos here.
 diff -ruN a/parser.rs b/parser.rs
 --- a/parser.rs	2026-11-11 19:55:57
-+++ b/parser.rs	2026-11-23 06:58:46
++++ b/parser.rs	2026-12-07 13:36:36
 @@ -13,7 +13,7 @@
  use cssparser::{Parser, SourceLocation, UnicodeRange};
  use selectors::parser::ParseRelative;
@@ -2583,9 +2614,173 @@ diff -ruN a/parser.rs b/parser.rs
      /// Temporarily sets the rule_type and executes the callback function, returning its result.
      pub fn nest_for_rule<R>(
          &mut self,
+@@ -368,6 +435,162 @@
+ 
+ impl Parse for UnicodeRange {
+     fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+-        Ok(UnicodeRange::parse(input)?)
++        if let Ok(range) = input.try_parse(UnicodeRange::parse) {
++            return Ok(range);
++        }
++        // Comments between tokens are valid CSS separators inside `<urange>`
++        // (`u/**/+/**/a/**/?`), whereas whitespace is not (`u +a`).
++        parse_urange_with_comments(input).map_err(|()| ParseError::custom(style_traits::StyleParseErrorKind::UnspecifiedError))
+     }
+ }
++
++fn parse_urange_with_comments(input: &mut Parser) -> Result<UnicodeRange, ()> {
++    use cssparser::{BasicParseErrorKind, Token};
++
++    fn is_hex(s: &str) -> bool {
++        !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
++    }
++
++    fn next_non_comment<'i>(input: &mut Parser<'i>) -> Option<(Token<'i>, &'i str)> {
++        loop {
++            let start = input.position();
++            match input.next_including_whitespace_and_comments() {
++                Ok(Token::Comment(_)) => continue,
++                Ok(tok) => {
++                    let tok = tok.clone();
++                    let raw = input.slice_from(start);
++                    return Some((tok, raw));
++                }
++                Err(e) if matches!(e.kind, BasicParseErrorKind::EndOfInput) => return None,
++                Err(_) => return None,
++            }
++        }
++    }
++
++    // Consume the initial `u` / `U` ident without leading whitespace issues (Parser::next_including_whitespace
++    // skips leading whitespace before calling `parse` via caller, wait: next() skips leading whitespace too;
++    // actually `Parse::parse` starts right at the first non-whitespace token!).
++    let Ok(u) = input.expect_ident() else { return Err(()) };
++    if !u.eq_ignore_ascii_case("u") {
++        return Err(());
++    }
++
++    let Some((tok, raw)) = next_non_comment(input) else { return Err(()) };
++    enum AfterPlus<'a> {
++        WithPlus(&'a str),
++        DelimPlus,
++    }
++    let after = match tok {
++        Token::Delim('+') => AfterPlus::DelimPlus,
++        Token::Number { has_sign: true, .. } | Token::Dimension { has_sign: true, .. } if raw.starts_with('+') => {
++            AfterPlus::WithPlus(&raw[1..])
++        }
++        _ => return Err(()),
++    };
++
++    // Collect start hex + optional '?' wildcard / '-end' according to CSS Syntax § 5.4.
++    let mut start_str = String::new();
++    let mut end_str: Option<String> = None;
++    let mut questions = 0usize;
++
++    let first_part = match after {
++        AfterPlus::WithPlus(s) => Some((None, s)),
++        AfterPlus::DelimPlus => {
++            let Some((t2, r2)) = next_non_comment(input) else { return Err(()) };
++            Some((Some(t2), r2))
++        }
++    };
++
++    let (t2, r2) = first_part.ok_or(())?;
++    match t2 {
++        Some(Token::WhiteSpace(_)) => return Err(()),
++        Some(Token::Delim('?')) => {
++            questions = 1;
++        }
++        Some(Token::Ident(_)) => {
++            if let Some((a, b)) = r2.split_once('-') {
++                if !is_hex(a) {
++                    return Err(());
++                }
++                start_str.push_str(a);
++                if b.is_empty() {
++                    return Err(());
++                }
++                end_str = Some(b.to_owned());
++            } else {
++                start_str.push_str(r2);
++            }
++        }
++        Some(Token::Number { has_sign: false, .. }) | Some(Token::Dimension { has_sign: false, .. }) => {
++            start_str.push_str(r2);
++        }
++        // Handle `+` attached to number/dimension before comments (`AfterPlus::WithPlus`).
++        None => {
++            start_str.push_str(r2);
++        }
++        _ => return Err(()),
++    }
++
++    if !start_str.is_empty() && !is_hex(&start_str) {
++        return Err(());
++    }
++
++    // Read trailing `?` delimiters or `-end` tokens (only separated by comments, no whitespace).
++    if end_str.is_none() {
++        let mut saw_question = questions > 0;
++        loop {
++            let state = input.state();
++            let Some((ntok, nraw)) = next_non_comment(input) else { break };
++            match ntok {
++                Token::Delim('?') => {
++                    saw_question = true;
++                    questions += 1;
++                }
++                Token::Number { has_sign: true, .. }
++                | Token::Dimension { has_sign: true, .. }
++                | Token::Ident(_)
++                    if !saw_question && nraw.starts_with('-') =>
++                {
++                    end_str = Some(nraw[1..].to_owned());
++                    break;
++                }
++                _ => {
++                    input.reset(&state);
++                    break;
++                }
++            }
++        }
++    }
++
++    let total = start_str.len() + questions;
++    if total == 0 || total > 6 {
++        return Err(());
++    }
++
++    let (start, end) = if questions > 0 {
++        let base = if start_str.is_empty() {
++            0
++        } else {
++            u32::from_str_radix(&start_str, 16).map_err(|_| ())?
++        };
++        let shift = (questions * 4) as u32;
++        let lo = base << shift;
++        let hi = lo | ((1u32 << shift) - 1);
++        (lo, hi)
++    } else if let Some(end_s) = end_str {
++        if end_s.len() > 6 || !is_hex(&end_s) {
++            return Err(());
++        }
++        let lo = u32::from_str_radix(&start_str, 16).map_err(|_| ())?;
++        let hi = u32::from_str_radix(&end_s, 16).map_err(|_| ())?;
++        (lo, hi)
++    } else {
++        let v = u32::from_str_radix(&start_str, 16).map_err(|_| ())?;
++        (v, v)
++    };
++
++    if start > end || end > 0x10FFFF {
++        return Err(());
++    }
++    Ok(UnicodeRange { start, end })
++}
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-12-07 08:39:55
++++ b/properties/cascade.rs	2026-12-07 13:57:02
 @@ -329,6 +329,8 @@
          tree_counting_caches,
      );
@@ -2613,10 +2808,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  LonghandIdSet::late_group()
              }
          },
-@@ -476,6 +489,15 @@
+@@ -474,6 +487,15 @@
+         Appearance::Base => *box_style.get__moz_default_appearance() != Appearance::None,
+         _ => false,
      }
- }
- 
++}
++
 +/// pyro: whether the element is a select (a widget `appearance: base-select` applies to).
 +fn is_select_widget(context: &computed::Context) -> bool {
 +    use computed::Appearance;
@@ -2624,11 +2821,9 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +        context.builder.get_box().get__moz_default_appearance(),
 +        Appearance::Listbox | Appearance::Menulist
 +    )
-+}
-+
+ }
+ 
  fn tweak_when_ignoring_colors(
-     context: &computed::Context,
-     longhand_id: LonghandId,
 @@ -542,10 +564,10 @@
                  .push(PropertyDeclaration::BackgroundColor(color.into()))
          },
@@ -2726,7 +2921,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          if let Some(id) = PrioritaryPropertyId::from_longhand(id) {
              self.note_prioritary_property(id);
          }
-@@ -721,7 +788,7 @@
+@@ -721,14 +788,14 @@
          return result;
      };
      let dependent_types = syntax.dependent_types();
@@ -2735,6 +2930,16 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      if may_reference_length {
          result |= value.references.non_custom_references(is_root_element);
      }
+     if dependent_types.intersects(DependentDataTypes::COLOR) {
+-        // The value depends on the used color-scheme (e.g. a `<color>` property referencing
+-        // `light-dark()` or a system color).
+-        result |= ReferenceFlags::COLOR_SCHEME;
++        // The value depends on the used color-scheme / accent-color (e.g. a registered `<color>`
++        // property referencing `light-dark()` or a system color).
++        result |= ReferenceFlags::COLOR_SCHEME | ReferenceFlags::ACCENT_COLOR;
+     }
+     result
+ }
 @@ -802,6 +869,15 @@
      references_from_non_custom_properties: NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
      /// Set of prioritary properties that have already been applied.
@@ -2796,6 +3001,15 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      Self::recompute_math_font_size_if_needed(context);
                  }
                  if self.seen.longhands.contains(LonghandId::XLang)
+@@ -1000,7 +1091,7 @@
+                     context.builder.get_inherited_ui().color_scheme_bits();
+             },
+             MozDefaultAppearance | MathDepth | FontWeight | FontWidth | FontStyle
+-            | FontSizeAdjust | ForcedColorAdjust | LineHeight => {},
++            | FontSizeAdjust | ForcedColorAdjust | LineHeight | AccentColor => {},
+         }
+     }
+ 
 @@ -1081,6 +1172,19 @@
      ) {
          debug_assert!(!longhand_id.is_logical());
@@ -2860,10 +3074,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -1506,6 +1638,43 @@
+@@ -1504,6 +1636,43 @@
+             return;
+         }
          builder.mutate_font().set_font_size(new_size);
-     }
- 
++    }
++
 +    /// pyro: `font-size: math` for servo (MathML Core § 3.1.2): the parent's size scaled by the
 +    /// change of `math-depth`, by the first available font's MATH script scale-downs or else
 +    /// 0.71 a level (no `script-min-size` clamping, as Blink).
@@ -2899,11 +3115,9 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            keyword_info: context.builder.get_font().slow_clone_font_size().keyword_info,
 +        };
 +        context.builder.mutate_font().set_font_size(size);
-+    }
-+
+     }
+ 
      /// Special handling of font-size: math (used for MathML).
-     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
-     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
 @@ -1674,11 +1843,14 @@
          shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
          attribute_tracker: &mut AttributeTracker,
@@ -2997,7 +3211,15 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      return;
                  }
                  let value = ComputedRegisteredValue::universal(Arc::clone(unparsed_value));
-@@ -2087,7 +2293,7 @@
+@@ -1923,6 +2129,7 @@
+             LonghandId::FontSize => ReferenceFlags::FONT_UNITS,
+             LonghandId::LineHeight => ReferenceFlags::LH_UNITS | ReferenceFlags::FONT_UNITS,
+             LonghandId::ColorScheme => ReferenceFlags::COLOR_SCHEME,
++            LonghandId::AccentColor => ReferenceFlags::ACCENT_COLOR,
+             _ => return,
+         };
+ 
+@@ -2087,7 +2294,7 @@
      decls: &Declarations,
      shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
      attr_tracker: &mut AttributeTracker,
@@ -3006,7 +3228,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // The cycle dependencies removal in this function is a variant
      // of Tarjan's algorithm. It is mostly based on the pseudo-code
      // listed in
-@@ -2135,6 +2341,7 @@
+@@ -2135,6 +2342,7 @@
          /// Number of variables visited. This is used as the order index
          /// when we visit a new unresolved variable.
          count: usize,
@@ -3014,7 +3236,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          /// The map from a substitution function name to its order index.
          index_map: OrderIndexMap,
          /// Mapping from a non-custom dependency to its order index.
-@@ -2160,6 +2367,8 @@
+@@ -2160,6 +2368,8 @@
          cache: &'a mut ShorthandsWithPropertyReferencesCache,
          /// Tracks and resolves attributes queried by `attr()`.
          attribute_tracker: &'a mut AttributeTracker<'e>,
@@ -3023,7 +3245,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      impl<'a, 'b: 'a, 'c, 'd, 'e> Context<'a, 'b, 'c, 'd, 'e> {
-@@ -2254,6 +2463,7 @@
+@@ -2254,6 +2464,7 @@
          lowlink: &mut usize,
          self_ref: &mut bool,
          non_custom_references: &mut ReferenceFlags,
@@ -3031,7 +3253,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      ) {
          macro_rules! check_declaration_value_cycle {
              ($arg:expr) => {{
-@@ -2270,6 +2480,7 @@
+@@ -2270,6 +2481,7 @@
                      &mut arg_lowlink,
                      &mut arg_self_ref,
                      non_custom_references,
@@ -3039,7 +3261,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  );
                  *lowlink = cmp::min(*lowlink, arg_lowlink);
                  *self_ref |= arg_self_ref;
-@@ -2278,20 +2489,101 @@
+@@ -2278,20 +2490,101 @@
          }
  
          // FIXME: Maybe avoid visiting the same var twice if not needed?
@@ -3146,7 +3368,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  env_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2313,21 +2605,20 @@
+@@ -2313,21 +2606,20 @@
                              })
                              .is_some();
                          if !present && let Some(ref fallback) = env_fn.fallback {
@@ -3173,7 +3395,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                      .value
                                      .map(|arg| Cow::Owned(arg.into_owned()))
                              },
-@@ -2336,7 +2627,7 @@
+@@ -2336,7 +2628,7 @@
                          };
                          let Some(arg) = arg else {
                              if let Some(ref fallback) = attr_fn.fallback {
@@ -3182,7 +3404,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                              }
                              continue;
                          };
-@@ -2359,14 +2650,16 @@
+@@ -2359,14 +2651,16 @@
                              attr_fn.fallback.as_ref(),
                          )
                      },
@@ -3200,7 +3422,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  var_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2377,10 +2670,21 @@
+@@ -2377,10 +2671,21 @@
                          };
                          let Some(name) = name else {
                              if let Some(ref fallback) = var_fn.fallback {
@@ -3223,7 +3445,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                      },
                  };
-@@ -2420,7 +2724,7 @@
+@@ -2420,7 +2725,7 @@
                  }
  
                  if !primary_valid && let Some(fallback) = fallback {
@@ -3232,7 +3454,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              }
          }
-@@ -2485,6 +2789,7 @@
+@@ -2485,6 +2790,7 @@
          // of the match so we can create the corresponding nodes once we've pushed this variable.
          let mut value_non_custom_refs = ReferenceFlags::empty();
          let mut registered = false;
@@ -3240,7 +3462,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          let value = match var {
              VarType::Custom(ref name) | VarType::Attr(ref name) => {
                  let map = &context.computed_context.builder.substitution_functions;
-@@ -2506,6 +2811,11 @@
+@@ -2506,6 +2812,11 @@
                  let is_root = context.computed_context.is_root_element();
                  value_non_custom_refs = find_non_custom_references(registration, value, is_root);
                  registered = !registration.is_universal();
@@ -3252,7 +3474,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let has_dependency = value
                      .references
                      .flags
-@@ -2588,11 +2898,15 @@
+@@ -2588,11 +2899,15 @@
                  &mut lowlink,
                  &mut self_ref,
                  &mut value_non_custom_refs,
@@ -3268,7 +3490,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              if registered && !value_non_custom_refs.is_empty() {
                  value_non_custom_refs.for_each_non_custom(is_root, |r| {
                      visit_link(
-@@ -2652,6 +2966,7 @@
+@@ -2652,6 +2967,7 @@
                          &mut lowlink,
                          &mut self_ref,
                          &mut Default::default(),
@@ -3276,7 +3498,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      );
                  }
              }
-@@ -2709,14 +3024,21 @@
+@@ -2709,14 +3025,21 @@
                      };
                      // We know we're not in a loop now, perform substitution.
                      // TODO(emilio): Merge with the cycle detection loop instead?
@@ -3300,7 +3522,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              VarType::NonCustom(non_custom) => {
-@@ -2729,6 +3051,7 @@
+@@ -2729,6 +3052,7 @@
  
      let mut context = Context {
          count: 0,
@@ -3308,7 +3530,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          index_map: OrderIndexMap::default(),
          non_custom_index_map: NonCustomReferenceMap::default(),
          stack: SmallVec::new(),
-@@ -2739,6 +3062,7 @@
+@@ -2739,6 +3063,7 @@
          decls,
          cache: &mut *shorthand_cache,
          attribute_tracker: attr_tracker,
@@ -3316,7 +3538,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      };
      let mut first = true;
      let mut reset = |context: &mut Context| {
-@@ -2747,6 +3071,44 @@
+@@ -2747,6 +3072,44 @@
          }
          first = false;
      };
@@ -3361,7 +3583,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // Note that `seen` doesn't contain names inherited from our parent, but
      // those can't have variable references (since we inherit the computed
      // variables) so we don't want to spend cycles traversing them anyway.
-@@ -2782,6 +3144,50 @@
+@@ -2782,6 +3145,50 @@
              &mut lowlink,
              &mut self_ref,
              &mut Default::default(),
@@ -3455,8 +3677,17 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-12-07 02:44:33
-@@ -137,8 +137,12 @@
++++ b/properties/data.py	2026-12-07 13:32:53
+@@ -88,6 +88,8 @@
+     # It depends on forced-color-adjust because it's one of the
+     # "ignored_when_colors_disabled" properties.
+     "color-scheme": ["forced-color-adjust"],
++    # accent-color resolves AccentColor / AccentColorText system colors.
++    "accent-color": ["forced-color-adjust", "color-scheme"],
+     # Affects all lengths.
+     "zoom": [],
+     # Affects the `math` keyword font-size.
+@@ -137,8 +139,12 @@
      "-webkit-text-fill-color",
      "-webkit-text-stroke-color",
      "text-decoration-color",
@@ -3469,7 +3700,7 @@ diff -ruN a/properties/data.py b/properties/data.py
      "caret-color",
      "background-color",
      "border-top-color",
-@@ -150,6 +154,7 @@
+@@ -150,6 +156,7 @@
      "border-block-end-color",
      "border-inline-start-color",
      "outline-color",
@@ -3477,7 +3708,7 @@ diff -ruN a/properties/data.py b/properties/data.py
      "color",
  ])
  
-@@ -186,7 +191,7 @@
+@@ -186,7 +193,7 @@
  
  def to_rust_ident(name):
      name = name.replace("-", "_")
@@ -3486,7 +3717,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          name += "_"
      return name
  
-@@ -248,6 +253,21 @@
+@@ -248,6 +255,21 @@
      return name.replace(logical, physical).replace("inset-", "")
  
  
@@ -3508,7 +3739,7 @@ diff -ruN a/properties/data.py b/properties/data.py
  class Property(object):
      def __init__(
          self,
-@@ -271,6 +291,8 @@
+@@ -271,6 +293,8 @@
          self.gecko_pref = gecko_pref
          self.idl_method = idl_method(name, self.camel_case)
          self.rule_types_allowed = rule_values_from_arg(rule_types_allowed)
@@ -3517,7 +3748,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          # For enabled_in, the setup is as follows:
          # It needs to be one of the four values: ["", "ua", "chrome", "content"]
          #  * "chrome" implies "ua", and implies that they're explicitly
-@@ -342,9 +364,19 @@
+@@ -342,9 +366,19 @@
          allow_quirks=False,
          ignored_when_colors_disabled=False,
          vector=None,
@@ -3538,7 +3769,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          Property.__init__(
              self,
              name=name,
-@@ -502,12 +534,46 @@
+@@ -502,12 +536,46 @@
              ty = "Box<{}>".format(ty)
          return ty
  
@@ -3586,7 +3817,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              "BorderSpacing",
              "BoxShadow",
              "Filter",
-@@ -554,6 +620,9 @@
+@@ -554,6 +622,9 @@
          if self.predefined_type:
              return self.predefined_type in {
                  "BackgroundOrigin",
@@ -3596,7 +3827,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "WhiteSpaceCollapse",
                  "FontVariantCaps",
                  "FontVariantPosition",
-@@ -583,6 +652,7 @@
+@@ -583,6 +654,7 @@
                  "MaskType",
                  "ObjectFit",
                  "BoxSizing",
@@ -3604,7 +3835,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "FlexDirection",
                  "ListStylePosition",
                  "TextWrapStyle",
-@@ -591,6 +661,7 @@
+@@ -591,6 +663,7 @@
                  "TextRendering",
                  "TextCombineUpright",
                  "RubyAlign",
@@ -3612,7 +3843,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextSizeAdjust",
                  "Hyphens",
                  "EmptyCells",
-@@ -600,16 +671,28 @@
+@@ -600,16 +673,28 @@
                  "ShapeRendering",
                  "TextAnchor",
                  "ImageOrientation",
@@ -3641,7 +3872,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TopLayer",
                  "FloatEdge",
                  "ImageLayerAttachment",
-@@ -628,6 +711,8 @@
+@@ -628,6 +713,8 @@
                  "BorderStyle",
                  "table::CaptionSide",
                  "Clear",
@@ -3650,7 +3881,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "Contain",
                  "ContentVisibility",
                  "ContainerType",
-@@ -643,7 +728,10 @@
+@@ -643,7 +730,10 @@
                  "FontVariantLigatures",
                  "FontVariantNumeric",
                  "GridAutoFlow",
@@ -3661,7 +3892,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "ImageRendering",
                  "Inert",
                  "Interactivity",
-@@ -670,6 +758,8 @@
+@@ -670,6 +760,8 @@
                  "OverscrollBehavior",
                  "PageOrientation",
                  "PointerEvents",
@@ -3670,7 +3901,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "PositionTryOrder",
                  "PositionVisibility",
                  "PrintColorAdjust",
-@@ -681,11 +771,19 @@
+@@ -681,11 +773,19 @@
                  "ScrollSnapAlign",
                  "ScrollSnapAxis",
                  "ScrollSnapStop",
@@ -3690,7 +3921,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextBoxEdge",
                  "TextBoxTrim",
                  "TextDecorationLine",
-@@ -1159,7 +1257,6 @@
+@@ -1159,7 +1259,6 @@
  
      props.remove("overflow-wrap")
      props.remove("text-align")
@@ -3698,7 +3929,7 @@ diff -ruN a/properties/data.py b/properties/data.py
      props.remove("white-space-collapse")
      props.remove("text-wrap-mode")
      props.remove("word-break")
-@@ -1226,10 +1323,12 @@
+@@ -1226,10 +1325,12 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -3711,7 +3942,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              ]
              + PropertyRestrictions.shorthand(data, "padding")
              + PropertyRestrictions.shorthand(data, "margin")
-@@ -1238,6 +1337,7 @@
+@@ -1238,6 +1339,7 @@
              + PropertyRestrictions.spec(data, "css-text")
              + PropertyRestrictions.spec(data, "css-shapes")
              + PropertyRestrictions.spec(data, "css-text-decor")
@@ -3719,7 +3950,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          )
          props = props.union(PropertyRestrictions.svg_text_properties())
          props = props.union(PropertyRestrictions.webkit_text_properties())
-@@ -1261,15 +1361,18 @@
+@@ -1261,15 +1363,18 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -3738,7 +3969,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          )
          props = props.union(PropertyRestrictions.svg_text_properties())
          props = props.union(PropertyRestrictions.webkit_text_properties())
-@@ -1323,8 +1426,17 @@
+@@ -1323,8 +1428,17 @@
                  "cursor",
                  "direction",
                  "hyphens",
@@ -3758,7 +3989,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "text-emphasis-position",
 diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 --- a/properties/declaration_block.rs	2026-11-11 19:55:57
-+++ b/properties/declaration_block.rs	2026-12-07 07:20:09
++++ b/properties/declaration_block.rs	2026-12-07 13:32:55
 @@ -588,6 +588,14 @@
  
          if let Some((value, _importance)) = self.get(longhand_or_custom) {
@@ -3774,7 +4005,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              value.to_css(dest)
          } else {
              // Step 3
-@@ -1099,6 +1107,45 @@
+@@ -1099,6 +1107,97 @@
      ///
      /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
      pub fn to_css(&self, dest: &mut CssStringWriter) -> fmt::Result {
@@ -3797,11 +4028,43 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +    pub fn css_for_reparse(&self) -> Result<Option<CssString>, fmt::Error> {
 +        let mut signed = LonghandIdSet::new();
 +        let mut has_legacy_var = false;
++        let mut uncollapsed_var_shorthands: Vec<(ShorthandId, Importance, CssString)> = Vec::new();
++        let mut seen_shorthands: Vec<ShorthandId> = Vec::new();
 +        let mut scratch = CssString::new();
-+        for declaration in self.declarations() {
++        for (declaration, importance) in self.declaration_importance_iter() {
 +            if let PropertyDeclaration::WithVariables(d) = declaration {
-+                if d.value.from_shorthand.is_some_and(|s| s.is_legacy_shorthand()) {
-+                    has_legacy_var = true;
++                if let Some(shorthand) = d.value.from_shorthand {
++                    if shorthand.is_legacy_shorthand() {
++                        has_legacy_var = true;
++                    } else if !seen_shorthands.contains(&shorthand)
++                        && shorthand
++                            .longhands()
++                            .all(|l| self.contains(PropertyDeclarationId::Longhand(l)))
++                    {
++                        seen_shorthands.push(shorthand);
++                        let mut current_longhands = SmallVec::<[&PropertyDeclaration; 10]>::new();
++                        let mut imp_count = 0usize;
++                        for (decl, imp) in self.declaration_importance_iter() {
++                            if let PropertyDeclarationId::Longhand(id) = decl.id()
++                                && shorthand.longhands().any(|l| l == id)
++                            {
++                                if imp.important() {
++                                    imp_count += 1;
++                                }
++                                current_longhands.push(decl);
++                            }
++                        }
++                        let mixed_imp = imp_count > 0 && imp_count != current_longhands.len();
++                        if mixed_imp
++                            || shorthand
++                                .get_shorthand_appendable_value(&current_longhands)
++                                .is_none()
++                        {
++                            let mut css = CssString::new();
++                            d.value.variable_value.to_css(&mut CssWriter::new(&mut css))?;
++                            uncollapsed_var_shorthands.push((shorthand, importance, css));
++                        }
++                    }
 +                }
 +            }
 +            let PropertyDeclarationId::Longhand(id) = declaration.id() else { continue };
@@ -3810,9 +4073,29 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +            result?;
 +            if saw_signed_zero { signed.insert(id); }
 +        }
-+        if signed.is_empty() && !has_legacy_var { return Ok(None); }
++        if signed.is_empty() && !has_legacy_var && uncollapsed_var_shorthands.is_empty() {
++            return Ok(None);
++        }
 +        scratch.clear();
-+        crate::values::serialize_for_reparse(|| self.serialize_block(&mut scratch, Some(&signed), &[])).0?;
++        uncollapsed_var_shorthands.sort_by_key(|(s, _, _)| std::cmp::Reverse(s.longhands().count()));
++        let mut first = true;
++        for (shorthand, importance, css) in &uncollapsed_var_shorthands {
++            append_serialization(
++                &mut scratch,
++                shorthand,
++                AppendableValue::Css(css),
++                *importance,
++                &mut first,
++            )?;
++        }
++        let mut tail = CssString::new();
++        crate::values::serialize_for_reparse(|| self.serialize_block(&mut tail, Some(&signed), &[])).0?;
++        if !tail.is_empty() {
++            if !first {
++                scratch.push(' ');
++            }
++            scratch.push_str(&tail);
++        }
 +        Ok(Some(scratch))
 +    }
 +
@@ -3820,7 +4103,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          let mut is_first_serialization = true; // trailing serializations should have a prepended space
  
          // Step 1 -> dest = result list
-@@ -1112,6 +1159,22 @@
+@@ -1112,6 +1211,22 @@
          // attempted to serialize appear here.
          let mut already_serialized = NonCustomPropertyIdSet::new();
  
@@ -3843,7 +4126,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          // Step 3
          'declaration_loop: for (declaration, importance) in self.declaration_importance_iter() {
              // Step 3.1
-@@ -1134,6 +1197,12 @@
+@@ -1134,6 +1249,12 @@
                  },
              };
  
@@ -3856,7 +4139,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              // Step 3.2
              if already_serialized.contains(longhand_id.into()) {
                  continue;
-@@ -1141,15 +1210,33 @@
+@@ -1141,15 +1262,33 @@
  
              // Steps 3.3 & 3.4
              for shorthand in longhand_id.shorthands() {
@@ -3890,7 +4173,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
                  {
                      // TODO(Bug 1540681): Remove when shipping line-clamp.
                      continue;
-@@ -1784,7 +1871,25 @@
+@@ -1784,7 +1923,25 @@
          state: &mut state,
      };
      let mut iter = RuleBodyParser::new(input, &mut parser);
@@ -12151,7 +12434,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-06 18:41:58
++++ b/style_adjuster.rs	2026-12-07 13:32:55
 @@ -184,8 +184,101 @@
          self.style
              .mutate_box()
@@ -12860,7 +13143,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        self.adjust_for_math_float(element);
 +        #[cfg(feature = "servo")]
 +        if self.style.get_box().get_display().is_pyro_math()
-+            && !element.is_some_and(|e| e.is_mathml_element())
++            && (!element.is_some_and(|e| e.is_mathml_element()) || self.style.pseudo.is_some())
 +        {
 +            let d = self.style.get_box().get_display().without_math();
 +            self.style.mutate_box().set_display(d);
@@ -17125,7 +17408,7 @@ diff -ruN a/substitution/ident.rs b/substitution/ident.rs
 +}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-12-07 09:38:18
++++ b/substitution/mod.rs	2026-12-07 13:57:17
 @@ -6,7 +6,11 @@
  //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
  
@@ -17444,7 +17727,44 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              Self::Env(function) => function.for_each_unparsed_value(f),
              Self::Attr(function) => function.for_each_unparsed_value(f),
          }
-@@ -545,6 +691,25 @@
+@@ -515,10 +661,10 @@
+ 
+ /// Set of flags to references this custom property makes.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, MallocSizeOf, ToShmem)]
+-pub struct ReferenceFlags(u8);
++pub struct ReferenceFlags(u16);
+ 
+ bitflags! {
+-    impl ReferenceFlags : u8 {
++    impl ReferenceFlags : u16 {
+         /// At least one custom property depends on font-relative units.
+         const FONT_UNITS = 1 << 0;
+         /// At least one custom property depends on root element's font-relative units.
+@@ -529,22 +675,43 @@
+         const ROOT_LH_UNITS = 1 << 3;
+         /// The value depends on the used color-scheme (e.g. a registered `<color>` property).
+         const COLOR_SCHEME = 1 << 4;
+-        /// All dependencies not depending on the root element.
+-        const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
+-        /// All dependencies depending on the root element.
+-        const ROOT_DEPENDENCIES = Self::ROOT_FONT_UNITS.0 | Self::ROOT_LH_UNITS.0;
+-        /// All non-custom dependencies
+-        const NON_CUSTOM = Self::NON_ROOT_DEPENDENCIES.0 | Self::ROOT_DEPENDENCIES.0;
+         /// At least one attr() reference.
+         const ATTR = 1 << 5;
+         /// At least one env() reference.
+         const ENV = 1 << 6;
+         /// At least one var() reference.
+         const VAR = 1 << 7;
++        /// The value depends on `accent-color` (`AccentColor` / `AccentColorText`).
++        const ACCENT_COLOR = 1 << 8;
++        /// All dependencies not depending on the root element.
++        const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
++        /// All dependencies depending on the root element.
++        const ROOT_DEPENDENCIES = Self::ROOT_FONT_UNITS.0 | Self::ROOT_LH_UNITS.0;
++        /// All non-custom dependencies
++        const NON_CUSTOM = Self::NON_ROOT_DEPENDENCIES.0 | Self::ROOT_DEPENDENCIES.0;
+     }
  }
  
  impl ReferenceFlags {
@@ -17470,7 +17790,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      fn from_unit(value: &CowRcStr) -> Self {
          // For registered properties, any reference to font-relative dimensions
          // make it dependent on font-related properties.
-@@ -646,7 +811,7 @@
+@@ -646,7 +813,7 @@
      }
  
      #[inline(always)]
@@ -17479,7 +17799,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let mut taint = Self::default();
          taint.push(0, end);
          taint
-@@ -670,6 +835,8 @@
+@@ -670,6 +837,8 @@
      pub last_token_type: TokenSerializationType,
      /// Whether any attr()-tainted values were involved in the substitution.
      pub attr_tainted: bool,
@@ -17488,7 +17808,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  }
  
  impl<'a> Substitution<'a> {
-@@ -680,6 +847,7 @@
+@@ -680,6 +849,7 @@
              first_token_type: v.first_token_type,
              last_token_type: v.last_token_type,
              attr_tainted,
@@ -17496,7 +17816,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  
-@@ -692,12 +860,14 @@
+@@ -692,12 +862,14 @@
          property_id: Option<PropertyIdRef>,
      ) -> Result<ComputedRegisteredValue, ()> {
          if registration.is_universal() {
@@ -17513,7 +17833,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              value.attr_tainted |= self.attr_tainted;
              return Ok(value);
          }
-@@ -734,6 +904,7 @@
+@@ -734,6 +906,7 @@
              first_token_type,
              last_token_type,
              attr_tainted,
@@ -17521,7 +17841,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  }
-@@ -750,8 +921,19 @@
+@@ -750,8 +923,19 @@
      pub computed_context: &'b computed::Context<'c>,
      /// Tracks the attributes queried by `attr()`.
      pub attribute_tracker: &'b mut AttributeTracker<'t>,
@@ -17541,7 +17861,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  }
  
  impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
-@@ -770,6 +952,12 @@
+@@ -770,6 +954,12 @@
              computed_context,
              attribute_tracker,
              seen: SmallVec::new(),
@@ -17554,7 +17874,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  
-@@ -780,7 +968,7 @@
+@@ -780,7 +970,7 @@
          variable_value: &'a VariableValue,
          attr_taint: Option<&mut AttrTaint>,
      ) -> Result<Substitution<'a>, ()> {
@@ -17563,7 +17883,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              variable_value,
              /* start = */ 0,
              /* end = */ variable_value.css.len(),
-@@ -788,16 +976,47 @@
+@@ -788,7 +978,38 @@
              variable_value.last_token_type,
              &variable_value.references.refs,
              attr_taint,
@@ -17573,8 +17893,8 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +            sub.preserve_whitespace = true;
 +        }
 +        Ok(sub)
-     }
- 
++    }
++
 +    /// Substitutes a locally parsed attribute value inside `@function` while preserving cycle
 +    /// tracking and function frame state.
 +    pub(crate) fn substitute_nested_value(
@@ -17600,11 +17920,10 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +        self.early_random_count = nested.early_random_count;
 +        self.function_units |= nested.function_units;
 +        Ok((sub.css.into_owned(), sub.attr_tainted))
-+    }
-+
+     }
+ 
      /// Substitutes one of a function's nested values, which is part of `source`.
-     pub fn substitute_declaration_value(
-         &mut self,
+@@ -797,7 +1018,7 @@
          value: &'a ArbitraryDeclarationValue,
          source: &'a VariableValue,
      ) -> Result<Substitution<'a>, ()> {
@@ -17613,7 +17932,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              source,
              value.start.get(),
              value.end.get(),
-@@ -805,10 +1024,54 @@
+@@ -805,9 +1026,31 @@
              value.last_token_type,
              &value.references.refs,
              /* attr_taint */ None,
@@ -17643,13 +17962,12 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +    }
 +
      fn substitute_chunk(
-+        &mut self,
-+        source: &'a VariableValue,
-+        start: usize,
-+        end: usize,
-+        first_token_type: TokenSerializationType,
-+        last_token_type: TokenSerializationType,
-+        references: &'a [SubstitutionFunctionReference],
+         &mut self,
+         source: &'a VariableValue,
+@@ -816,7 +1059,30 @@
+         first_token_type: TokenSerializationType,
+         last_token_type: TokenSerializationType,
+         references: &'a [SubstitutionFunctionReference],
 +        attr_taint: Option<&mut AttrTaint>,
 +    ) -> Result<Substitution<'a>, ()> {
 +        self.substitute_chunk_with(
@@ -17665,18 +17983,19 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +    }
 +
 +    fn substitute_chunk_with(
-         &mut self,
-         source: &'a VariableValue,
-         start: usize,
-@@ -817,6 +1080,7 @@
-         last_token_type: TokenSerializationType,
-         references: &'a [SubstitutionFunctionReference],
++        &mut self,
++        source: &'a VariableValue,
++        start: usize,
++        end: usize,
++        first_token_type: TokenSerializationType,
++        last_token_type: TokenSerializationType,
++        references: &'a [SubstitutionFunctionReference],
          mut attr_taint: Option<&mut AttrTaint>,
 +        preserve_failed_in_style: bool,
      ) -> Result<Substitution<'a>, ()> {
          if start == end {
              // Empty string. Easy.
-@@ -840,15 +1104,29 @@
+@@ -840,15 +1106,29 @@
          let mut attr_tainted = false;
          for reference in references {
              if reference.start != cur_pos {
@@ -17708,7 +18027,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  
              // Optimize the property: var(--...) case to avoid allocating at all.
              if reference.start == start && reference.end == end {
-@@ -873,7 +1151,7 @@
+@@ -873,7 +1153,7 @@
          // Push the rest of the value if needed.
          if cur_pos != end {
              substituted.push(
@@ -17717,7 +18036,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                  next_token_type,
                  last_token_type,
                  /* attr_taint */ None,
-@@ -932,3 +1210,61 @@
+@@ -932,3 +1212,61 @@
          attr_taint,
      })
  }
@@ -22265,7 +22584,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 +}
 diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 --- a/values/generics/color.rs	2026-11-11 19:55:57
-+++ b/values/generics/color.rs	2026-12-06 23:32:55
++++ b/values/generics/color.rs	2026-12-07 13:32:54
 @@ -14,6 +14,24 @@
  use std::fmt::{self, Write};
  use style_traits::{CssWriter, ToCss, owned_slice::OwnedSlice};
@@ -22309,6 +22628,15 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
      }
  }
  
+@@ -151,7 +173,7 @@
+             }
+         }
+         Some(if omitted > 0 {
+-            (1.0 - specified_sum) / omitted as f32
++            ((1.0 - specified_sum) / omitted as f32).max(0.0)
+         } else {
+             0.0
+         })
 @@ -240,6 +262,9 @@
  
  /// Caret color is effectively a ColorOrAuto, but resolves `auto` to
@@ -26322,8 +26650,56 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
          context: &ParserContext,
 diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 --- a/values/specified/color.rs	2026-11-11 19:55:57
-+++ b/values/specified/color.rs	2026-12-06 23:22:00
-@@ -123,7 +123,7 @@
++++ b/values/specified/color.rs	2026-12-07 13:57:01
+@@ -72,12 +72,6 @@
+                     percentage = try_parse_percentage(input);
+                 }
+ 
+-                // TODO(Bug 2037742) - Enable calc()-expressions that can only be resolved at
+-                // computed value time (due to relative lengths, sibling-index(), etc.).
+-                if matches!(percentage, Some(ref p) if p.to_percentage().is_none()) {
+-                    return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+-                }
+-
+                 items.push((color, percentage));
+ 
+                 if input.try_parse(|i| i.expect_comma()).is_err() {
+@@ -99,31 +93,28 @@
+ 
+             // Normalize percentages per:
+             // https://drafts.csswg.org/css-values-5/#normalize-mix-percentages
+-            let (mut sum_specified, mut missing) = (0.0, 0);
+-            for (_, percentage) in items.iter() {
+-                if let Some(p) = percentage {
+-                    // Percentage was enforced to be resolvable at parse time.
+-                    sum_specified += p.to_percentage().unwrap();
+-                } else {
+-                    missing += 1;
+-                }
+-            }
+-
+-            // When any specified percentage is a calc(), omitted percentages are left
+-            // unresolved so they serialize to nothing per
+-            // https://drafts.csswg.org/css-color-5/#serial-color-mix, and are filled in
+-            // at mix time instead.
+             let any_calc = items
+                 .iter()
+                 .any(|(_, p)| matches!(p, Some(p) if p.is_calc()));
+ 
++            let (mut sum_specified, mut missing) = (0.0, 0);
++            if !any_calc {
++                for (_, percentage) in items.iter() {
++                    if let Some(p) = percentage {
++                        sum_specified += p.to_percentage().unwrap();
++                    } else {
++                        missing += 1;
++                    }
++                }
++            }
++
+             let default_for_missing_items = if any_calc {
+                 None
+             } else {
                  match missing {
                      0 => None,
                      m if m == items.len() => Some(Percentage::new(1.0 / items.len() as f32)),
@@ -26332,12 +26708,10 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
                  }
              };
  
-@@ -175,6 +175,58 @@
-             self.color.to_css(dest)
-         }
+@@ -177,6 +168,58 @@
      }
-+}
-+
+ }
+ 
 +/// `<blend-mode>` accepted by `color-layers()`.
 +/// https://drafts.csswg.org/css-color-6/#color-layers
 +#[derive(
@@ -26388,10 +26762,12 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +    Color,
 +    /// `luminosity`
 +    Luminosity,
- }
- 
++}
++
  /// Specified color value
-@@ -195,6 +247,8 @@
+ #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
+ pub enum Color {
+@@ -195,6 +238,8 @@
      LightDark(Box<GenericLightDark<Self>>),
      /// The contrast-color function.
      ContrastColor(Box<Color>),
@@ -26400,12 +26776,34 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
      /// Quirksmode-only rule for inheriting color from the body
      MozInheritFromBody,
  }
-@@ -601,6 +655,30 @@
-                     i.parse_nested_block(|i| Self::parse_internal(context, i, preserve_authored))
-                 }) {
+@@ -520,6 +565,23 @@
+ impl SystemColor {
+     #[inline]
+     fn compute(&self, cx: &Context) -> ComputedColor {
++        if matches!(self, SystemColor::Accentcolor | SystemColor::Accentcolortext) {
++            if cx.for_non_inherited_property {
++                cx.rule_cache_conditions.borrow_mut().set_uncacheable();
++            }
++            if let crate::values::generics::color::GenericColorOrAuto::Color(ref accent) =
++                cx.builder.get_inherited_ui().accent_color
++            {
++                return match self {
++                    SystemColor::Accentcolor => accent.clone(),
++                    SystemColor::Accentcolortext => match accent.as_absolute() {
++                        Some(abs) => ComputedColor::Absolute(ComputedColor::resolve_contrast_color(abs)),
++                        None => ComputedColor::ContrastColor(Box::new(accent.clone())),
++                    },
++                    _ => unreachable!(),
++                };
++            }
++        }
+         if cx.for_non_inherited_property {
+             cx.rule_cache_conditions
+                 .borrow_mut()
+@@ -603,6 +665,30 @@
                      return Ok(Color::ContrastColor(Box::new(c)));
-+                }
-+
+                 }
+ 
 +                if let Ok((blend_mode, layers)) = input.try_parse(|i| {
 +                    i.expect_function_matching("color-layers")?;
 +                    i.parse_nested_block(|i| {
@@ -26428,10 +26826,46 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +                            layers: OwnedSlice::from_slice(&layers),
 +                        },
 +                    )));
-                 }
- 
++                }
++
                  Err(e)
-@@ -656,6 +734,20 @@
+             },
+         }
+@@ -637,6 +723,33 @@
+             },
+             None => specified.to_computed_color(None),
+         }
++    }
++
++    /// Parse and compute a color using an optional element's computed style (`accent-color`,
++    /// `color-scheme`) against `device` (for `<canvas>` `fillStyle` / `strokeStyle`).
++    #[cfg(feature = "servo")]
++    pub fn parse_and_compute_with_style(
++        context: &ParserContext,
++        input: &mut Parser,
++        device: &Device,
++        style: Option<&crate::properties::ComputedValues>,
++    ) -> Result<ComputedColor, ()> {
++        let specified = input
++            .parse_entirely(|input| Self::parse_internal(context, input, PreserveAuthored::No))
++            .map_err(|_| ())?;
++        let mut conditions = crate::rule_cache::RuleCacheConditions::default();
++        let mut tree_counting_caches = crate::context::TreeCountingCaches::default();
++        let builder = crate::properties::StyleBuilder::for_inheritance(device, None, style, None);
++        let computed_ctx = Context::new(
++            builder,
++            device.quirks_mode(),
++            &mut conditions,
++            crate::stylesheets::container_rule::ContainerSizeQuery::none(),
++            crate::rule_tree::RuleCascadeFlags::empty(),
++            &crate::dom::DummyElementContext {},
++            &mut tree_counting_caches,
++        );
++        specified.to_computed_color(Some(&computed_ctx))
+     }
+ }
+ 
+@@ -656,6 +769,20 @@
                  c.to_css(dest)?;
                  dest.write_char(')')
              },
@@ -26452,7 +26886,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              Color::System(system) => system.to_css(dest),
              Color::MozInheritFromBody => dest.write_str("-moz-inherit-from-body"),
          }
-@@ -712,6 +804,10 @@
+@@ -712,6 +839,10 @@
              Self::ContrastColor(ref c) => {
                  c.honored_in_forced_colors_mode(context, allow_transparent)
              },
@@ -26463,7 +26897,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          }
      }
  
-@@ -841,6 +937,11 @@
+@@ -841,6 +972,11 @@
                  ) {
                      $color.components.0 = normalize($color.components.0);
                  }
@@ -26475,7 +26909,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  
                  // Computed RGB and XYZ components can not be NaN.
                  if !$color.is_legacy_syntax() && $color.color_space.is_rgb_or_xyz_like() {
-@@ -859,7 +960,15 @@
+@@ -859,7 +995,15 @@
                  ComputedColor::Absolute(color)
              },
              Color::ColorFunction(ref color_function) => {
@@ -26492,7 +26926,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              },
              Color::LightDark(ref ld) => ld.compute(context.ok_or(())?),
              Color::ColorMix(ref mix) => {
-@@ -891,6 +1000,29 @@
+@@ -891,6 +1035,29 @@
                      ComputedColor::ContrastColor(Box::new(computed))
                  }
              },
@@ -26522,7 +26956,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              Color::System(system) => system.compute(context.ok_or(())?),
              Color::MozInheritFromBody => {
                  ComputedColor::Absolute(context.ok_or(())?.device().body_text_color())
-@@ -928,6 +1060,19 @@
+@@ -928,6 +1095,19 @@
              ComputedColor::ContrastColor(ref c) => {
                  Self::ContrastColor(Box::new(ToComputedValue::from_computed_value(&**c)))
              },
@@ -26542,10 +26976,11 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          }
      }
  }
-@@ -966,12 +1111,21 @@
+@@ -965,13 +1145,22 @@
+ /// keyword to the parent color instead of self's color.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
  pub struct ColorPropertyValue(pub Color);
- 
++
 +std::thread_local! {
 +    /// pyro: while a highlight pseudo-element is cascaded on a parent style that carries the parent
 +    /// element's highlight colours (css-pseudo-4 highlight inheritance), the colour of the
@@ -26553,7 +26988,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +    /// and not against the inherited highlight colour (the parent style's `color`).
 +    pub static HIGHLIGHT_ORIGINATING_COLOR: std::cell::Cell<Option<AbsoluteColor>> = const { std::cell::Cell::new(None) };
 +}
-+
+ 
  impl ToComputedValue for ColorPropertyValue {
      type ComputedValue = AbsoluteColor;
  
@@ -26565,14 +27000,13 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          self.0
              .to_computed_value(context)
              .resolve_to_absolute(current_color)
-@@ -994,10 +1148,21 @@
- 
+@@ -995,9 +1184,20 @@
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
-+
+ 
 +/// pyro: outline-color.
 +pub type OutlineColor = crate::values::generics::color::GenericOutlineColor<Color>;
- 
++
  impl Parse for CaretColor {
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 -        ColorOrAuto::parse(context, input).map(GenericCaretColor)
@@ -26588,7 +27022,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
      }
  }
  
-@@ -1184,6 +1349,8 @@
+@@ -1184,6 +1384,8 @@
      Auto,
      /// Respect specified colors.
      None,
@@ -26597,11 +27031,10 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  }
  
  /// Possible values for the forced-colors media query.
-@@ -1204,5 +1371,119 @@
-     /// Returns whether forced-colors is active for this page.
+@@ -1205,4 +1407,118 @@
      pub fn is_active(self) -> bool {
          matches!(self, Self::Active)
-+    }
+     }
 +}
 +
 +/// The three contributions in a computed dynamic range limit, in CSS serialization order.
@@ -26614,7 +27047,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +    Constrained,
 +    /// The unrestricted peak.
 +    NoLimit,
-+}
+ }
 +
 +impl DynamicRangeLevel {
 +    pub(crate) const ORDER: [Self; 3] = [Self::Standard, Self::Constrained, Self::NoLimit];
@@ -26648,8 +27081,8 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 +            })?;
 +            Ok(Self::Mix(items.into_boxed_slice()))
 +        })
-     }
- }
++    }
++}
 +
 +impl ToCss for DynamicRangeLimit {
 +    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {

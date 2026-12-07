@@ -440,14 +440,34 @@ fn parsed_color(value: &str) -> Option<pyro_dom::canvas_color::CanvasColor> {
 /// black (an OffscreenCanvas, a disconnected element).
 fn context_color(c: &ContextData, value: &str) -> Option<pyro_dom::canvas_color::CanvasColor> {
     let black = [0.0, 0.0, 0.0, 1.0];
-    let current = match c.target {
-        Target::Element(canvas) if value.to_ascii_lowercase().contains("currentcolor") => {
-            let color = c.page.try_layout().map(|layout| layout.computed_style_value(&c.page.dom.borrow(), canvas, "color"));
-            color.and_then(|v| pyro_dom::canvas_color::parse(&v, black)).map_or(black, |v| v.rgba)
+    let lower = value.to_ascii_lowercase();
+    let needs_current = lower.contains("currentcolor");
+    let needs_style = lower.contains("accentcolor");
+    if needs_current || needs_style {
+        if let Target::Element(canvas) = c.target {
+            if let Some(layout) = c.page.try_layout() {
+                let dom = c.page.dom.borrow();
+                let current = if needs_current {
+                    let color = layout.computed_style_value(&dom, canvas, "color");
+                    pyro_dom::canvas_color::parse(&color, black).map_or(black, |v| v.rgba)
+                } else {
+                    black
+                };
+                if needs_style {
+                    let style = layout.style().stylo_style(&dom, canvas);
+                    return pyro_dom::canvas_color::parse_in_with_style(
+                        value,
+                        current,
+                        c.space,
+                        style.as_deref(),
+                        Some(layout.viewport()),
+                    );
+                }
+                return pyro_dom::canvas_color::parse_in(value, current, c.space);
+            }
         }
-        _ => black,
-    };
-    pyro_dom::canvas_color::parse_in(value, current, c.space)
+    }
+    pyro_dom::canvas_color::parse_in(value, black, c.space)
 }
 
 /// The color of a [`canvas_color`] serialization.
