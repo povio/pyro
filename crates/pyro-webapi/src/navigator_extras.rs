@@ -226,6 +226,9 @@ pub struct ContextServices {
     clipboard: RefCell<Vec<ClipboardEntry>>,
     /// Counts the clipboard's changes: a `ClipboardItem` read earlier is stale once it moved on.
     clipboard_generation: Cell<u64>,
+    /// Sequence counter and active async write cancellation callback (per browser context).
+    clipboard_write_seq: Cell<u64>,
+    clipboard_pending: RefCell<Option<(u64, std::rc::Weak<PageDom>, pyro_js::WeakRealm, pyro_js::Persistent)>>,
     /// Documents that have accessed `navigator.clipboard` (for `clipboardchange` notifications).
     clipboard_pages: RefCell<Vec<std::rc::Weak<PageDom>>>,
     /// Documents with PermissionStatus change listeners.
@@ -439,8 +442,24 @@ impl ContextServices {
         self.clipboard.borrow().iter().filter(|e| !e.2).map(|e| (e.0.clone(), e.1.clone())).collect()
     }
 
+    /// Cancels any prior pending async `navigator.clipboard.write()` in this context.
+    fn cancel_pending_clipboard_write(&self) {
+        let Some((_, weak_page, weak_realm, cancel)) = self.clipboard_pending.borrow_mut().take() else {
+            return;
+        };
+        if !weak_page.upgrade().is_some_and(|p| !p.is_disposed()) {
+            return;
+        }
+        let Some(realm) = weak_realm.upgrade() else { return };
+        let Ok(s) = realm.scope() else { return };
+        if let Some(func) = cancel.get(&s).as_object() {
+            let _ = func.call(None, &[]);
+        }
+    }
+
     /// Replaces the clipboard with text entries (copy, cut).
     pub(crate) fn write_clipboard_strings(&self, items: Vec<(String, String)>) {
+        self.cancel_pending_clipboard_write();
         *self.clipboard.borrow_mut() = items.into_iter().map(|(ty, data)| (ty, data, false)).collect();
         self.clipboard_generation.set(self.clipboard_generation.get() + 1);
         self.notify_clipboard_change();
@@ -477,10 +496,11 @@ impl ContextServices {
             return;
         }
         let types = self.mandatory_clipboard_types();
+        let change_id = self.clipboard_generation.get();
         for p in live {
             if !p.is_detached() && !p.is_prerendering() && p.hooks().is_none_or(|h| h.window_has_focus()) {
                 p.pending_clipboard_change.set(false);
-                dispatch_clipboard_change(&p, &types);
+                dispatch_clipboard_change(&p, &types, change_id);
             } else {
                 p.pending_clipboard_change.set(true);
             }
@@ -488,7 +508,7 @@ impl ContextServices {
     }
 }
 
-fn dispatch_clipboard_change(page: &Rc<PageDom>, types: &[&str]) {
+fn dispatch_clipboard_change(page: &Rc<PageDom>, types: &[&str], change_id: u64) {
     let Some(realm) = page.main_world_realm() else { return };
     let Ok(s) = realm.scope() else { return };
     let Ok(navigator) = crate::worker_scope::module_holder(&s, page) else { return };
@@ -498,7 +518,7 @@ fn dispatch_clipboard_change(page: &Rc<PageDom>, types: &[&str]) {
     let Some(fire) = fire.as_object() else { return };
     let vals: Vec<Value<'_>> = types.iter().map(|t| s.string(t)).collect();
     let Ok(arr) = s.array(&vals) else { return };
-    let _ = fire.call(None, &[arr.value()]);
+    let _ = fire.call(None, &[arr.value(), s.number(change_id as f64)]);
 }
 
 /// Fires a queued `clipboardchange` event when a document gains focus after the clipboard changed while unfocused.
@@ -509,8 +529,9 @@ pub(crate) fn flush_pending_clipboard_change(page: &Rc<PageDom>) {
     if page.is_disposed() || page.is_detached() || page.is_prerendering() {
         return;
     }
-    let types = page.context_services().mandatory_clipboard_types();
-    dispatch_clipboard_change(page, &types);
+    let services = page.context_services();
+    let types = services.mandatory_clipboard_types();
+    dispatch_clipboard_change(page, &types, services.clipboard_generation.get());
 }
 
 /// Member `name` (`userAgentData`, `permissions`, `clipboard`, `geolocation` or
@@ -714,12 +735,54 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
             ));
         }
         let services = page.context_services();
+        if !args.get(1).is_undefined() {
+            let seq = args.get(1).to_number()? as u64;
+            let mut pending = services.clipboard_pending.borrow_mut();
+            if pending.as_ref().is_some_and(|p| p.0 == seq) {
+                *pending = None;
+            }
+        }
         *services.clipboard.borrow_mut() = entries;
         services.clipboard_generation.set(services.clipboard_generation.get() + 1);
         services.notify_clipboard_change();
         Ok(s.undefined())
     })?;
     native.set_atom("clipboardWrite", write.value())?;
+    let start_write = s.function("clipboardStartWrite", |s, _, args| {
+        let page = crate::target::page_of(s)?;
+        let services = page.context_services();
+        services.cancel_pending_clipboard_write();
+        let seq = services.clipboard_write_seq.get() + 1;
+        services.clipboard_write_seq.set(seq);
+        let cancel = pyro_js::Persistent::new(s, args.get(0));
+        *services.clipboard_pending.borrow_mut() = Some((seq, std::rc::Rc::downgrade(&page), s.realm().downgrade(), cancel));
+        Ok(s.number(seq as f64))
+    })?;
+    native.set_atom("clipboardStartWrite", start_write.value())?;
+    let is_pending = s.function("clipboardIsPending", |s, _, args| {
+        let seq = args.get(0).to_number()? as u64;
+        let page = crate::target::page_of(s)?;
+        let services = page.context_services();
+        let ok = services.clipboard_pending.borrow().as_ref().is_some_and(|p| p.0 == seq);
+        Ok(s.boolean(ok))
+    })?;
+    native.set_atom("clipboardIsPending", is_pending.value())?;
+    let clear_pending = s.function("clipboardClearPending", |s, _, args| {
+        let seq = args.get(0).to_number()? as u64;
+        let page = crate::target::page_of(s)?;
+        let services = page.context_services();
+        let mut pending = services.clipboard_pending.borrow_mut();
+        if pending.as_ref().is_some_and(|p| p.0 == seq) {
+            *pending = None;
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("clipboardClearPending", clear_pending.value())?;
+    let cancel_pending = s.function("clipboardCancelPending", |s, _, _| {
+        crate::target::page_of(s)?.context_services().cancel_pending_clipboard_write();
+        Ok(s.undefined())
+    })?;
+    native.set_atom("clipboardCancelPending", cancel_pending.value())?;
     let generation = s.function("clipboardGeneration", |s, _, _| {
         let page = crate::target::page_of(s)?;
         Ok(s.number(page.context_services().clipboard_generation.get() as f64))

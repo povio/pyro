@@ -2073,9 +2073,13 @@ impl PageNav {
     /// invokes its text `directives` (the first matching one is scrolled to, centered, and the
     /// text is painted as `::target-text`); the element the fragment names is the fallback.
     fn scroll_to_fragment_or_text(&self, target: &Url, directives: Option<&str>) {
+        let page = self.page_dom.borrow().upgrade();
         if let Some(directives) = directives {
-            let page = self.page_dom.borrow().upgrade();
-            if page.is_some_and(|page| pyro_webapi::highlights::invoke_text_directives(&page, directives)) {
+            if page.as_ref().is_some_and(|page| pyro_webapi::highlights::invoke_text_directives(page, directives)) {
+                return;
+            }
+            if let Some(page) = page.as_ref().filter(|p| !p.is_completely_loaded()) {
+                pyro_webapi::highlights::begin_same_doc_fragment_scroll(page, target.fragment(), Some(directives.to_owned()));
                 return;
             }
         }

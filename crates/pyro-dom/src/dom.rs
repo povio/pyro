@@ -1244,7 +1244,9 @@ impl Dom {
             base_url: None,
             html_base: Default::default(),
             url_target: url_target(url),
+            text_target: None,
             frame_margins: (None, None),
+            frame_scrolling_disabled: false,
             ids: Default::default(),
             inert_doc: NIL,
             scripting: false,
@@ -1375,6 +1377,20 @@ impl Dom {
         }
     }
 
+    pub fn frame_scrolling_disabled(&self, doc: NodeId) -> bool {
+        self.document_data(doc).is_ok_and(|d| d.frame_scrolling_disabled)
+    }
+
+    pub fn set_frame_scrolling_disabled(&mut self, doc: NodeId, disabled: bool) {
+        let Ok(i) = self.check(doc) else { return };
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            if d.frame_scrolling_disabled != disabled {
+                d.frame_scrolling_disabled = disabled;
+                self.bump_tree();
+            }
+        }
+    }
+
     pub fn vertical_scroll_disabled(&self, doc: NodeId) -> bool {
         self.document_data(doc).is_ok_and(|d| d.vertical_scroll_disabled)
     }
@@ -1418,8 +1434,26 @@ impl Dom {
         let retargeted = match &mut self.n_mut(i).kind {
             NodeKind::Document(d) => {
                 let target = url_target(url);
-                let retargeted = d.url_target != target;
+                let retargeted = d.url_target != target || d.text_target.take().is_some();
                 d.url_target = target;
+                retargeted
+            }
+            _ => return Err(DomError::Type("not a document")),
+        };
+        if retargeted {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    /// Updates the document's text-directive `:target` element (`:~:text=...`).
+    pub fn set_text_target(&mut self, doc: NodeId, el: Option<NodeId>) -> DomResult<()> {
+        let idx = el.map(|id| self.check(id)).transpose()?;
+        let i = self.check(doc)?;
+        let retargeted = match &mut self.n_mut(i).kind {
+            NodeKind::Document(d) => {
+                let retargeted = d.text_target != idx;
+                d.text_target = idx;
                 retargeted
             }
             _ => return Err(DomError::Type("not a document")),
@@ -1438,7 +1472,7 @@ impl Dom {
                 d.parsed_url.take();
                 if update_target {
                     let target = url_target(url);
-                    let retargeted = d.url_target != target;
+                    let retargeted = d.url_target != target || d.text_target.take().is_some();
                     d.url_target = target;
                     retargeted
                 } else {

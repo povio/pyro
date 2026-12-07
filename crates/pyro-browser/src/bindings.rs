@@ -263,6 +263,31 @@ impl PageHooks for Hooks {
         self.frames.upgrade().is_some_and(|host| host.request_focus(self.page, &self.loader, target, token))
     }
 
+    fn focus_child_frame(&self, owner: pyro_dom::NodeId, backward: bool) -> bool {
+        let Some(host) = self.frames.upgrade().filter(|host| host.matches(self.page, &self.loader)) else {
+            return false;
+        };
+        let Some(child_key) = host.owner(owner) else { return false };
+        let Some(child_dom) = host.page_dom(child_key).filter(|p| !p.is_disposed()) else {
+            return false;
+        };
+        pyro_webapi::input::focus_next_from(&child_dom, None, backward)
+    }
+
+    fn exit_frame_focus(&self, backward: bool) -> bool {
+        let Some(host) = self.frames.upgrade().filter(|host| host.matches(self.page, &self.loader)) else {
+            return false;
+        };
+        let Some((Some(parent_id), Some(owner))) = host.with_frame(self.page, |f| (f.parent.clone(), f.owner)) else {
+            return false;
+        };
+        let Some(parent_key) = host.key(&parent_id) else { return false };
+        let Some(parent_dom) = host.page_dom(parent_key).filter(|p| !p.is_disposed()) else {
+            return false;
+        };
+        pyro_webapi::input::focus_next_from(&parent_dom, Some(owner), backward)
+    }
+
     fn wants_link_hover(&self) -> bool {
         // Only a top-level document's rule sets start speculation, and only those with a pointer rule.
         self.page.child.is_none() && self.frames.upgrade().is_some_and(|host| host.pointer_rules.get())
@@ -806,6 +831,19 @@ impl PageHooks for Hooks {
             Some(acc as f32)
         };
         (parse("marginwidth"), parse("marginheight"))
+    }
+    fn frame_scrolling_disabled(&self) -> bool {
+        let Some(host) = self.frames.upgrade() else { return false };
+        let Some((parent_id, owner)) = host.frame(self.page).and_then(|f| Some((f.parent.clone()?, f.owner?))) else {
+            return false;
+        };
+        let Some(parent_key) = host.key(&parent_id) else { return false };
+        let Some(parent_page) = host.page_dom(parent_key) else { return false };
+        let Ok(dom) = parent_page.dom.try_borrow() else { return false };
+        dom.get_attribute(owner, "scrolling").ok().flatten().is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("noscroll")
+        })
     }
     fn autofocus_same_origin_ancestors(&self) -> bool {
         let Some(host) = self.frames.upgrade() else { return true };

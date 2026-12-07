@@ -334,12 +334,23 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
 
 /// Owner application of focus without recursively requesting owner policy.
 pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &FocusTransition) {
+    focus_element_transition_inner(page, el, token, true);
+}
+
+/// Focuses an ancestor browsing-context container on behalf of a child frame whose own element
+/// took focus (a child document inside an inert container can still focus its elements, updating
+/// the ancestor's `activeElement` to the frame element).
+pub fn focus_owner_with_transition(page: &Rc<PageDom>, el: NodeId, token: &FocusTransition) {
+    focus_element_transition_inner(page, el, token, false);
+}
+
+fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusTransition, check_focusable: bool) {
     if !token.is_current() || !focus_document_is_live(page) {
         return;
     }
     adopt_transition(page, token);
     let doc = page.document();
-    if !live_element(page, doc, el) || !can_focus(page, el) {
+    if !live_element(page, doc, el) || (check_focusable && !can_focus(page, el)) {
         return;
     }
     let prev = page.dom.borrow().focused(doc).ok().flatten();
@@ -354,7 +365,7 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     if let Some(prev) = prev {
         run_blur(page, doc, prev, blur_related, token);
     }
-    if !live_document(page, doc, token) || !live_element(page, doc, el) || !can_focus(page, el) {
+    if !live_document(page, doc, token) || !live_element(page, doc, el) || (check_focusable && !can_focus(page, el)) {
         return;
     }
     {
@@ -3873,17 +3884,38 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
             set_active(page, doc, None);
         }
     }
+    let current = {
+        let dom = page.dom.borrow();
+        let doc = page.document();
+        // HTML "sequential focus navigation starting point": with nothing focused, the node a
+        // text directive scrolled to (still in the document) is where the Tab starts from.
+        let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
+        dom.focused(doc).ok().flatten().or(start)
+    };
+    if !focus_next_from(page, current, backward) {
+        // Past the last (or first) focusable area focus moves to the
+        // browser's UI (the page keeps its focused element): a Space held
+        // on the control no longer activates it, as when it blurs.
+        if page.space_target.take().is_some() {
+            let doc = page.document();
+            let current = page.dom.borrow().focused(doc).ok().flatten();
+            if current.is_some() && page.dom.borrow().activated(doc) == current {
+                set_active(page, doc, None);
+            }
+        }
+    }
+}
+
+/// Advances sequential focus navigation in `page` from `current`, descending into non-inert
+/// child frames and exiting child frames back to their container when reaching the scope's end.
+pub fn focus_next_from(page: &Rc<PageDom>, current: Option<NodeId>, backward: bool) -> bool {
     let next = {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let doc = page.document();
         let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_scroller_tab_stop(&layout, &dom, n);
         let step = |cur: Option<NodeId>| dom.sequential_focus_target_with_layout(doc, cur, backward, &area, &layout);
-        // HTML "sequential focus navigation starting point": with nothing focused, the node a
-        // text directive scrolled to (still in the document) is where the Tab starts from.
-        let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
         let start_col = page.sequential_start_column.take().filter(|&(n, _)| dom.is_connected(n).unwrap_or(false));
-        let current = dom.focused(doc).ok().flatten().or(start);
         let owner_of = |n: NodeId| dom.focusgroup_owner_of(n).map(|(o, _)| o);
         let leaving = current.and_then(owner_of);
         // Tab out of the end of a popover its invoker opened continues after the invoker, whose
@@ -3983,6 +4015,10 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
     };
     match next {
         Some(n) => {
+            let is_owner = is_frame_owner(&page.dom.borrow(), n);
+            if is_owner && page.hooks().is_some_and(|h| h.focus_child_frame(n, backward)) {
+                return true;
+            }
             // The stop on a default summary is no focusable area for `focus()`: Tab focuses the
             // details through the forced path, as the dialog focusing steps do.
             let (default_stop, carousel_stop) = {
@@ -4004,19 +4040,9 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
                     let _ = page.dom.borrow_mut().set_marker_focus(doc, Some(true));
                 }
             }
+            true
         }
-        // Past the last (or first) focusable area focus moves to the
-        // browser's UI (the page keeps its focused element): a Space held
-        // on the control no longer activates it, as when it blurs.
-        None => {
-            if page.space_target.take().is_some() {
-                let doc = page.document();
-                let current = page.dom.borrow().focused(doc).ok().flatten();
-                if current.is_some() && page.dom.borrow().activated(doc) == current {
-                    set_active(page, doc, None);
-                }
-            }
-        }
+        None => page.hooks().is_some_and(|h| h.exit_frame_focus(backward)),
     }
 }
 
@@ -4567,6 +4593,7 @@ pub fn pointer_over_frame_owner(page: &Rc<PageDom>, owner: NodeId, m: &MouseInpu
     if page.is_disposed() || c.current.is_some() || c.pending.is_some() {
         return;
     }
+    *page.pointer.borrow_mut() = Some(m.clone());
     hover_capture_target(page, owner, m);
 }
 

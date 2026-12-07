@@ -180,7 +180,7 @@ impl FrameHost {
                 return false;
             }
             if let (Some(page), Some(owner)) = (&pair[0].page_dom, pair[1].owner) {
-                pyro_webapi::input::focus_element_with_transition(page, owner, token);
+                pyro_webapi::input::focus_owner_with_transition(page, owner, token);
             }
         }
         if !self.focus_chain_current(&chain, token) {

@@ -102,8 +102,12 @@ pub struct DocumentData {
     /// The URL's fragment, percent-decoded, as an id (`:target`); `None`
     /// without one (or when it does not decode to UTF-8).
     pub(crate) url_target: Option<Atom>,
+    /// Node index of the element matched by a URL text directive (`:~:text=...`), if any (`:target`).
+    pub(crate) text_target: Option<u32>,
     /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
     pub(crate) frame_margins: (Option<f32>, Option<f32>),
+    /// Container `<iframe>`/`<frame>` `scrolling="no"` suppresses viewport scrollbars.
+    pub(crate) frame_scrolling_disabled: bool,
     /// Elements of the document tree by id (`getElementById`) and labels
     /// by `for`.
     pub(crate) ids: crate::tree_scope::ScopeIndex,

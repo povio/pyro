@@ -274,6 +274,7 @@ impl JsClass for IntersectionObserverEntry {
     type Data = EntryData;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
+        def.constructor(1, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
         def.getter("target", |s, d| Ok(crate::node::wrap_node(s, &d.target.page, d.target.id)?.value()));
         def.getter("time", |s, d| Ok(s.number(d.time)));
         def.getter("isIntersecting", |s, d| Ok(s.boolean(d.geometry.intersecting)));

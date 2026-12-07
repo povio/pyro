@@ -4611,8 +4611,12 @@ impl Browser {
     /// navigation) or one started with a user activation, of a top-level document that has no
     /// opener (a popup `window.open` made keeps one unless `noopener`), or of a frame
     /// same-origin with its top-level document. A traversal and a frame's `src` never do.
-    fn text_directive_allowed(&self, page: FrameKey, opts: &NavigateOpts, url: &str) -> bool {
+    fn text_directive_allowed(&self, page: FrameKey, opts: &NavigateOpts, url: &str, mime: &str) -> bool {
         use crate::NavigationReason;
+        let essence = pyro_net::parse_content_type(mime).0;
+        if !essence.eq_ignore_ascii_case("text/html") && !essence.eq_ignore_ascii_case("text/plain") {
+            return false;
+        }
         let Some(state) = self.doc(page) else { return false };
         let gesture = state.nav.directive_gesture.get();
         let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return false };
@@ -4620,12 +4624,16 @@ impl Browser {
             let top_origin = self.doc(FrameKey::from(page.page)).map(|d| d.main_frame.origin.clone());
             return matches!(opts.reason, NavigationReason::Script | NavigationReason::Anchor | NavigationReason::FormGet) && gesture == Some(true) && top_origin.as_deref() == Some(origin_of(url).as_str());
         }
-        // A window that kept its opener invokes none (the opener could read the scroll position
-        // through the document).
-        let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some()
-            && !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
-        if has_opener {
-            return false;
+        // A window that kept a cross-origin opener invokes none (the opener could read the scroll
+        // position through a cross-origin side channel). A same-origin opener already shares access.
+        let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+        let opener_cleared = host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
+        if let (Some(opener_host), false) = (has_opener, opener_cleared) {
+            let opener_origin = opener_host.frame(FrameKey::from(opener_host.page)).map(|f| f.origin);
+            let same_origin_opener = opener_origin.as_deref().is_some_and(|o| o != "null" && o == origin_of(url));
+            if !same_origin_opener {
+                return false;
+            }
         }
         match opts.reason {
             NavigationReason::AddressBar => opts.cdp_request_id.is_some() || gesture != Some(false),
@@ -4676,7 +4684,7 @@ impl Browser {
         let mut text_directive = None;
         if unreachable.is_none() {
             if let Some((url, directives)) = strip_fragment_directive(&resource.url) {
-                let allowed = self.text_directive_allowed(page, opts, &resource.url);
+                let allowed = self.text_directive_allowed(page, opts, &resource.url, &resource.mime);
                 text_directive = Some((directives, allowed));
                 resource.url = url.clone();
                 stripped = NavigateOpts { url, ..opts.clone() };
