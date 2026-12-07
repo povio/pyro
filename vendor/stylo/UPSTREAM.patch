@@ -1279,7 +1279,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  }
 diff -ruN a/custom_properties.rs b/custom_properties.rs
 --- a/custom_properties.rs	2026-11-11 19:55:57
-+++ b/custom_properties.rs	2026-12-07 07:41:07
++++ b/custom_properties.rs	2026-12-07 07:20:09
 @@ -77,6 +77,10 @@
      /// information when uncomputing a style that needs to be put back into the
      /// cascade.
@@ -1307,17 +1307,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
          }
      }
  
-@@ -533,18 +539,22 @@
-         let mut context = SubstitutionParserContext::new(parser_context, start_position);
-         let (first_token_type, last_token_type) =
-             parse_declaration_value(input, &mut context, &mut references, Delimiter::None)?;
--        let mut css = input
--            .slice_from(start_position)
-+        let raw_slice = input.slice_from(start_position);
-+        let had_raw = !raw_slice.is_empty();
-+        let mut css = raw_slice
-             .trim_ascii_start()
-             .to_owned();
+@@ -540,11 +546,14 @@
          if !context.missing_closing_characters.is_empty() {
              // Unescaped backslash at EOF in a quoted string is ignored.
              if css.ends_with("\\")
@@ -1334,15 +1324,15 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
                  css.pop();
              }
              css.push_str(&context.missing_closing_characters);
-@@ -553,6 +563,7 @@
+@@ -553,6 +562,7 @@
          css.truncate(css.trim_ascii_end().len());
          css.shrink_to_fit();
          references.refs.shrink_to_fit();
-+        let preserve_whitespace = had_raw && css.is_empty() && references.refs.is_empty();
++        let preserve_whitespace = css.is_empty() && references.refs.is_empty();
  
          Ok(Self {
              css,
-@@ -561,6 +572,7 @@
+@@ -561,6 +571,7 @@
              last_token_type,
              references,
              explicitly_attr_tainted: false,
@@ -1350,7 +1340,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
          })
      }
  
-@@ -644,6 +656,7 @@
+@@ -644,6 +655,7 @@
              last_token_type: token_type,
              references: Default::default(),
              explicitly_attr_tainted: false,
@@ -1358,7 +1348,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
          }
      }
  
-@@ -741,7 +754,7 @@
+@@ -741,7 +753,7 @@
      stylist: &Stylist,
      context: &mut computed::Context,
      attribute_tracker: &mut AttributeTracker,
@@ -1367,7 +1357,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
      debug_assert_ne!(kind, SubstitutionFunctionKind::Env);
      let is_var = matches!(kind, SubstitutionFunctionKind::Var);
      let registration = stylist.get_custom_property_registration(name);
-@@ -752,18 +765,18 @@
+@@ -752,18 +764,18 @@
              .builder
              .substitution_functions
              .insert_var(registration, name, computed_value);
@@ -1389,7 +1379,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
  
      let Ok(substitution) = substitution else {
          if is_var {
-@@ -771,7 +784,7 @@
+@@ -771,7 +783,7 @@
          } else {
              context.builder.substitution_functions.remove_attr(name);
          }
@@ -1398,7 +1388,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
      };
  
      // If variable fallback results in a wide keyword, deal with it now.
-@@ -826,13 +839,13 @@
+@@ -826,13 +838,13 @@
                      };
                  },
              }
@@ -1414,7 +1404,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
                  url_data,
                  registration,
                  context,
-@@ -841,9 +854,10 @@
+@@ -841,9 +853,10 @@
                  Ok(v) => v,
                  Err(()) => {
                      handle_invalid_at_computed_value_time(name, registration, context);
@@ -1426,7 +1416,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
              context
                  .builder
                  .substitution_functions
-@@ -862,8 +876,13 @@
+@@ -862,8 +875,13 @@
                  .substitution_functions
                  .insert_attr(name, value);
          },
