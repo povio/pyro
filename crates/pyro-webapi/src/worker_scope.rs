@@ -1784,6 +1784,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
 /// The VM goes last: everything holding handles into it is released first.
 fn tear_down(event_loop: EventLoop<WorkerLoop>, state: WorkerLoop) {
     crate::media_source::worker_gone();
+    crate::media_stream::worker_gone();
     state.events.release();
     crate::service_worker_scope::tear_down();
     // Ends the nested workers this worker started (`worker::dispose`).
@@ -2316,6 +2317,7 @@ impl JsClass for DedicatedWorkerGlobalScope {
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
         crate::canvas::define_video_globals(def);
+        crate::media_stream::define_worker_globals(def);
         // [Replaceable]: assignment shadows it; the worker's name stays.
         def.accessor(
             "name",

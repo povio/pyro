@@ -301,35 +301,21 @@ where
         "BackgroundFetchRecord",
         "SpeechGrammar",
         "SpeechGrammarList",
-        "SpeechRecognitionErrorEvent",
+        "SpeechSynthesis",
+        "SpeechSynthesisVoice",
         "SpeechSynthesisUtterance",
         "SpeechSynthesisEvent",
         "SpeechSynthesisErrorEvent"
     );
-    macro_rules! speech_alias {
-        ($alias:literal => $target:literal) => {
-            def.global_value_accessor(
-                $alias,
-                |s, w| {
-                    let value = crate::navigator_extras::member(s, w.page(), $target)?;
-                    crate::lazy_module::replace(s, w.page(), $alias, value)?;
-                    Ok(value)
-                },
-                |s, w, v| crate::lazy_module::replace(s, w.page(), $alias, v),
-            );
-        };
-    }
-    speech_alias!("webkitSpeechGrammar" => "SpeechGrammar");
-    speech_alias!("webkitSpeechGrammarList" => "SpeechGrammarList");
     macro_rules! speech_recognition_global {
         ($name:literal) => {
             def.global_value_accessor(
                 $name,
                 |s, w| {
-                    if !w.page().is_fully_active() {
+                    if !w.page().is_fully_active() || !crate::secure_context::secure(s, w.page()) {
                         return Ok(s.undefined());
                     }
-                    let value = crate::navigator_extras::member(s, w.page(), "SpeechRecognition")?;
+                    let value = crate::navigator_extras::member(s, w.page(), $name)?;
                     crate::lazy_module::replace(s, w.page(), $name, value)?;
                     Ok(value)
                 },
@@ -338,7 +324,13 @@ where
         };
     }
     speech_recognition_global!("SpeechRecognition");
-    speech_recognition_global!("webkitSpeechRecognition");
+    speech_recognition_global!("SpeechRecognitionErrorEvent");
+    speech_recognition_global!("SpeechRecognitionAlternative");
+    speech_recognition_global!("SpeechRecognitionResult");
+    speech_recognition_global!("SpeechRecognitionResultList");
+    speech_recognition_global!("SpeechRecognitionEvent");
+    speech_recognition_global!("SpeechRecognitionPhrase");
+    def.global_getter("speechSynthesis", |s, w| crate::navigator_extras::member(s, w.page(), "speechSynthesis"));
     def.global_getter("crashReport", |s, w| {
         if !w.page().is_fully_active() {
             return Ok(s.null());

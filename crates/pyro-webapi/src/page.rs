@@ -2125,6 +2125,7 @@ impl PageDom {
         crate::service_worker::client_gone(self);
         crate::indexeddb::dispose(self);
         crate::media::dispose(self);
+        crate::media_stream::release_document(self);
         // Drop roots and embedder hooks outside RefCell borrows: destructors
         // can release wrappers or other resources owned by this page.
         drop(self.hooks.take());

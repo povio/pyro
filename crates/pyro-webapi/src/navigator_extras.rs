@@ -624,6 +624,15 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation()))
     })?;
     native.set_atom("hasActivation", has_activation.value())?;
+    let has_sticky_activation = s.function("hasStickyActivation", |s, _, _| {
+        Ok(s.boolean(crate::target::page_of(s)?.has_dom_sticky_activation()))
+    })?;
+    native.set_atom("hasStickyActivation", has_sticky_activation.value())?;
+    let same_origin_ancestors = s.function("sameOriginAncestors", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(!page.is_nested_frame() || page.hooks().is_none_or(|h| h.autofocus_same_origin_ancestors())))
+    })?;
+    native.set_atom("sameOriginAncestors", same_origin_ancestors.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature`; a refusal is
     // also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {

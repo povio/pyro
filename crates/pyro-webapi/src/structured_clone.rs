@@ -72,13 +72,18 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     if let Some(bridge) = crate::media_source::clone_handle_bridge(s, value)? {
                         return crate::media_source::make_handle(s, bridge);
                     }
+                    if let Some(track) = crate::media_stream::clone_track(s, value)? {
+                        return Ok(track);
+                    }
                     match canvas_object(s, value, true)? {
                         Some(object) => crate::canvas::make_canvas_object(s, &object),
                         None => Ok(s.undefined()),
                     }
                 }
                 9 => {
-                    if !crate::media_source::detach_handle(s, value) {
+                    if !crate::media_source::detach_handle(s, value)
+                        && !crate::media_stream::detach_track(s, value)?
+                    {
                         detach_canvas_object(s, value)?;
                     }
                     Ok(s.undefined())
@@ -98,7 +103,9 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // Whether a listed ImageBitmap or OffscreenCanvas can still be transferred, checked
                 // once the value is serialized: DataCloneError when a getter detached it meanwhile.
                 17 => Ok(s.boolean(
-                    crate::media_source::can_transfer_handle(s, value)? || canvas_object(s, value, true)?.is_some(),
+                    crate::media_source::can_transfer_handle(s, value)?
+                        || crate::media_stream::can_transfer_track(s, value)?
+                        || canvas_object(s, value, true)?.is_some(),
                 )),
                 14 => {
                     crate::audio_data::detach(s, value);
@@ -541,6 +548,8 @@ enum CodecResource {
         bridge: std::sync::Arc<crate::media_source::WorkerSourceBridge>,
         cluster: crate::page::AgentCluster,
     },
+    /// A transferred `MediaStreamTrack` (Window <-> DedicatedWorker).
+    MediaStreamTrack(crate::media_stream::TransferredTrack),
 }
 
 /// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
@@ -616,6 +625,7 @@ impl CodecResource {
             // The bytes, as a Uint8Array nothing else holds: `wasmModules.make` compiles them.
             Self::Module { bytes, .. } => crate::encoding::uint8_array(s, bytes),
             Self::MediaSourceHandle { bridge, .. } => crate::media_source::make_handle(s, bridge.clone()),
+            Self::MediaStreamTrack(track) => track.wrap(s),
         }
     }
 
@@ -626,6 +636,7 @@ impl CodecResource {
             Self::Frame(frame) => frame.cluster == page.agent_cluster(),
             Self::Module { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaSourceHandle { cluster, .. } => *cluster == page.agent_cluster(),
+            Self::MediaStreamTrack(track) => track.readable_in(page),
         }
     }
 
@@ -636,12 +647,13 @@ impl CodecResource {
             Self::Frame(frame) => frame.data.len() + frame.meta.len(),
             Self::Module { bytes, .. } => bytes.len(),
             Self::MediaSourceHandle { .. } => 0,
+            Self::MediaStreamTrack(_) => 0,
         }
     }
 
     /// Whether deserializing it needs WebCodecs exposed in the receiving realm.
     fn needs_webcodecs(&self) -> bool {
-        !matches!(self, Self::Module { .. } | Self::MediaSourceHandle { .. })
+        !matches!(self, Self::Module { .. } | Self::MediaSourceHandle { .. } | Self::MediaStreamTrack(_))
     }
 }
 
@@ -817,6 +829,9 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             if crate::media_source::can_transfer_handle(s, value)? {
                 return Ok(s.string("H"));
             }
+            if crate::media_stream::can_transfer_track(s, value)? {
+                return Ok(s.string("MT"));
+            }
             if crate::audio_data::parts(s, value)?.is_some() {
                 return Ok(s.string("A"));
             }
@@ -830,6 +845,7 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
         }
         9 => {
             if !crate::media_source::detach_handle(s, value)
+                && !crate::media_stream::detach_track(s, value)?
                 && !crate::audio_data::detach(s, value)
                 && !FrameResource::close(s, value)?
             {
@@ -896,6 +912,17 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             let cluster = crate::target::page_of(s)?.agent_cluster();
             let index = WIRE_CODECS.with_borrow_mut(|codecs| {
                 codecs.push(CodecResource::MediaSourceHandle { bridge, cluster });
+                codecs.len() - 1
+            });
+            Ok(s.number(index as f64))
+        }
+        // A transferred MediaStreamTrack: stored beside the text with its shared source and cluster.
+        26 => {
+            let Some(track) = crate::media_stream::export_track_wire(s, value)? else {
+                return Ok(s.undefined());
+            };
+            let index = WIRE_CODECS.with_borrow_mut(|codecs| {
+                codecs.push(CodecResource::MediaStreamTrack(track));
                 codecs.len() - 1
             });
             Ok(s.number(index as f64))

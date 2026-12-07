@@ -201,9 +201,15 @@
             // Read native WebCodecs slots without consulting public getters.
             const resource = host(source, 11);
             if (resource !== undefined) return '["Q",' + resource + ']';
-            if (resourceSet && call(mapHas, resourceSet, [source]) && host(source, 8) === 'H') {
-                const handleIdx = host(source, 25);
-                if (handleIdx !== undefined) return '["Q",' + handleIdx + ']';
+            if (resourceSet && call(mapHas, resourceSet, [source])) {
+                const rKind = host(source, 8);
+                if (rKind === 'H') {
+                    const handleIdx = host(source, 25);
+                    if (handleIdx !== undefined) return '["Q",' + handleIdx + ']';
+                } else if (rKind === 'MT') {
+                    const trackIdx = host(source, 26);
+                    if (trackIdx !== undefined) return '["Q",' + trackIdx + ']';
+                }
             }
             const kind = call(objectTag, source);
             switch (kind) {
@@ -319,6 +325,8 @@
                 host(resources[i], 11);
             } else if (kind === 'H' && !call(mapHas, memory, [resources[i]])) {
                 host(resources[i], 25);
+            } else if (kind === 'MT' && !call(mapHas, memory, [resources[i]])) {
+                host(resources[i], 26);
             }
         }
         for (let i = 0; i < transfer.length; ++i) call(abTransfer, transfer[i]);
