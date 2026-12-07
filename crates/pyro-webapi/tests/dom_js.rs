@@ -3757,15 +3757,28 @@ fn worker_constructor_checks_and_load_failure_without_a_network() {
             "const err = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
              [err(() => new Worker('http://[')), err(() => new Worker()), err(() => Worker('w.js')),
               err(() => new Worker('w.js', {type: 'module'}).terminate()), err(() => new Worker('w.js', {type: 'other'})),
-              err(() => new Worker('https://example.test/w.js')), typeof SharedWorker, 'ServiceWorker' in window].join()",
+              typeof SharedWorker, 'ServiceWorker' in window].join()",
         ),
         if pyro_js::Capabilities::detect().modules {
-            "SyntaxError,TypeError,TypeError,ok,TypeError,SecurityError,function,true"
+            "SyntaxError,TypeError,TypeError,ok,TypeError,function,true"
         } else {
-            "SyntaxError,TypeError,TypeError,NotSupportedError,TypeError,SecurityError,function,true"
+            "SyntaxError,TypeError,TypeError,NotSupportedError,TypeError,function,true"
         }
     );
     assert_eq!(e.page.pinned_count(), base, "a rejected construction leaves nothing behind");
+    // Cross-origin scripts succeed synchronously and fail asynchronously with a plain trusted error Event.
+    assert_eq!(
+        eval(
+            r,
+            "window.xlog = []; window.xw = new Worker('https://example.test/w.js');
+             xw.onerror = (ev) => xlog.push([ev.type, ev.isTrusted, ev.constructor.name].join(':'));
+             xlog.length",
+        ),
+        "0"
+    );
+    tasks.drain();
+    assert_eq!(eval(r, "xlog.join(',')"), "error:true:Event");
+    assert_eq!(e.page.pinned_count(), base, "unpinned once cross-origin failure is reported");
     // This embedder has no network: the error comes in a later task, as a plain trusted Event.
     assert_eq!(
         eval(

@@ -4990,7 +4990,12 @@ impl Io {
         let blob = req.blob.as_ref().ok_or_else(|| NetError::Other("unknown or revoked blob: URL".into()))?;
         let len = blob.bytes.len() as u64;
         let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(&blob.mime).unwrap_or(HeaderValue::from_static("")));
+        let content_type = if crate::request::parse_mime_type(&blob.mime).is_some() {
+            HeaderValue::from_str(&blob.mime).unwrap_or(HeaderValue::from_static(""))
+        } else {
+            HeaderValue::from_static("")
+        };
+        headers.insert(header::CONTENT_TYPE, content_type);
         let (status, body) = match req.headers.get(header::RANGE) {
             None => (StatusCode::OK, blob.bytes.clone()),
             Some(value) => {

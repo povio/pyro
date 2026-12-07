@@ -826,7 +826,7 @@ fn split_header_value(value: &str) -> Vec<&str> {
 
 /// MIME Sniffing "parse a MIME type", as (lowercased essence, lowercased charset parameter);
 /// None on failure (a type or subtype that is not an HTTP token).
-fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
     let token = |s: &str| {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     };

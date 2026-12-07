@@ -2679,12 +2679,11 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::xhr::WorkerXMLHttpRequest>();
     engine.register::<crate::xhr::XMLHttpRequestUpload>();
     engine.register::<crate::file_reader::FileReaderSync>();
+    // Nested dedicated workers (`Worker` is `[Exposed=(Window,DedicatedWorker,SharedWorker)]`).
+    crate::worker::register(engine);
     if shared_worker {
         return engine.register::<SharedWorkerGlobalScope>();
     }
-    // Nested dedicated workers (HTML: `Worker` is exposed in dedicated
-    // workers). Not yet in shared workers: see docs/webapi/WORKER.md.
-    crate::worker::register(engine);
     crate::audio_data::register(engine);
     crate::encoded_chunks::register(engine);
     crate::media_source::register(engine);
