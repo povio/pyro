@@ -2099,6 +2099,7 @@ impl JsClass for WorkerGlobalScope {
         crate::scheduler::define_global(def);
         crate::canvas::define_worker_globals(def);
         crate::media_capabilities::define_globals(def);
+        crate::shape_detection::define_globals(def);
         crate::network_information::define_globals(def);
         // CSS Font Loading: `FontFace` and the worker's `FontFaceSet`.
         crate::font_loading::define_globals(def);

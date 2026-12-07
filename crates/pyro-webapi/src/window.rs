@@ -398,6 +398,7 @@ where
     crate::presentation::define_globals(def);
     crate::usb::define_globals(def);
     crate::media_capabilities::define_globals(def);
+    crate::shape_detection::define_globals(def);
     crate::network_information::define_globals(def);
     crate::paint_worklet::define_globals(def);
     crate::audio_worklet::define_globals(def);
@@ -1061,6 +1062,34 @@ impl JsClass for Navigator {
                 pattern.to_number()?;
             }
             Ok(s.boolean(p.has_sticky_activation()))
+        });
+        def.method("getAutoplayPolicy", 1, |s, p, a| {
+            if a.len() == 0 {
+                return Err(JsError::Type(
+                    "Failed to execute 'getAutoplayPolicy' on 'Navigator': 1 argument required, but only 0 present.".into(),
+                ));
+            }
+            let arg = a.get(0);
+            if arg.is_object() {
+                if let Some(n) = s.unwrap::<crate::node::Node>(arg) {
+                    let dom = n.page().dom.borrow();
+                    if let Ok(e) = dom.element(n.id) {
+                        if e.is_html() && matches!(&*e.name.local, "audio" | "video") {
+                            return Ok(s.string("allowed"));
+                        }
+                    }
+                }
+                if crate::webaudio::is_audio_context(s, p, arg)? {
+                    return Ok(s.string("allowed"));
+                }
+            }
+            let kind = arg.to_string()?;
+            if matches!(kind.as_str(), "mediaelement" | "audiocontext") {
+                return Ok(s.string("allowed"));
+            }
+            Err(JsError::Type(format!(
+                "Failed to execute 'getAutoplayPolicy' on 'Navigator': The provided value '{kind}' is not a valid enum value of type AutoplayPolicyMediaType."
+            ).into()))
         });
         def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
         def.promise_method("requestMIDIAccess", 0, |s, p, a| {

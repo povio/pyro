@@ -2137,6 +2137,61 @@ fn image_source(
     }
 }
 
+/// Validates an `ImageBitmapSource` for Shape Detection (`FaceDetector`, `BarcodeDetector`, `TextDetector`):
+/// returns `Ok(true)` for a usable non-empty image, `Ok(false)` for a zero-dimension SVG/image,
+/// or `Err(InvalidStateError / SecurityError / TypeError)`.
+pub(crate) fn inspect_image_bitmap_source<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    value: Value<'s>,
+    what: &str,
+) -> JsResult<bool> {
+    let mut is_svg_image = false;
+    if let Some(n) = s.unwrap::<crate::node::Node>(value) {
+        let source_page = n.page().clone();
+        let local = {
+            let dom = source_page.dom.borrow();
+            dom.element(n.id)
+                .ok()
+                .filter(|e| e.is_html() || &*e.name.local == "image")
+                .map(|e| e.name.local.to_string())
+        };
+        match local.as_deref() {
+            Some("img") => {
+                if !source_page.image_complete(n.id) || source_page.dom.borrow().natural_size(n.id).is_none() {
+                    return Err(JsError::dom(
+                        "InvalidStateError",
+                        "The HTMLImageElement provided is in an incomplete or broken state.",
+                    ));
+                }
+            }
+            Some("video") => {
+                if crate::media::current_frame(&source_page, n.id).is_none() {
+                    return Err(JsError::dom(
+                        "InvalidStateError",
+                        "The HTMLVideoElement provided has no decoded frame.",
+                    ));
+                }
+            }
+            Some("image") => is_svg_image = true,
+            _ => {}
+        }
+    }
+    match image_source(s, page, value, what, true, None, true)? {
+        Some(handle) => {
+            if !handle.clean {
+                return Err(JsError::dom("SecurityError", "The image source is cross-origin tainted."));
+            }
+            Ok(handle.width > 0 && handle.height > 0)
+        }
+        None if is_svg_image => Err(JsError::dom(
+            "InvalidStateError",
+            "The SVGImageElement provided is in an incomplete or broken state.",
+        )),
+        None => Ok(false),
+    }
+}
+
 /// pyro: the URL of a computed `url("...")` (a CSSImageValue's text), unescaped.
 fn css_url_of(text: &str) -> Option<String> {
     let inner = text.trim().strip_prefix("url(")?.strip_suffix(')')?.trim();

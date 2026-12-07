@@ -92,6 +92,7 @@ mod font_access;
 mod presentation;
 mod wallet;
 mod media_capabilities;
+mod shape_detection;
 mod network_information;
 mod eme;
 mod payment;

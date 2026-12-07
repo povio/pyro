@@ -13,6 +13,7 @@ const GLOBALS: &[&str] = &[
     "SubtleCrypto",
     "CryptoKey",
     "Lock",
+    "FaceDetector", "BarcodeDetector", "TextDetector",
     "MediaDevices", "MediaDeviceInfo", "InputDeviceInfo",
     "FontData", "queryLocalFonts",
     "DocumentPictureInPicture", "DocumentPictureInPictureEvent", "documentPictureInPicture",
