@@ -494,25 +494,37 @@
   // The output of `node` (state) for quantum q at frame f0.
   function pull(n, q, f0, output = 0) {
     const bus = renderNode(n, q, f0);
+    if (n.zeroDelayCycle) return silentBus(n.blockSize);
     // A worklet node has a bus of its own per output port.
     if (n.outputPorts) return n.outputPorts[output] ?? silentBus(n.blockSize);
     // A splitter exposes each discrete input channel as its own mono output port.
     return n.splitChannels ? (bus[output] ? [bus[output]] : silentBus(n.blockSize)) : bus;
   }
+  const cycleStack = [];
   function renderNode(n, q, f0) {
     if (n.q === q) return n.out;
-    if (n.busy) return silentBus(n.blockSize);
+    if (n.busy) {
+      const idx = cycleStack.indexOf(n);
+      if (idx !== -1) {
+        for (let i = idx; i < cycleStack.length; i++) cycleStack[i].zeroDelayCycle = true;
+      }
+      return silentBus(n.blockSize);
+    }
     n.busy = true;
+    n.zeroDelayCycle = false;
+    cycleStack.push(n);
     try {
       const track = ctxOf(n.ctx).trackConvolverActivity;
       if (track) n.activeInput = false;
       n.out = n.process(f0, q);
+      if (n.zeroDelayCycle) n.out = silentBus(n.blockSize);
       if (track) {
         // A scheduled source can be active even when it outputs zero. A
         // processor may also be emitting its own tail after its inputs end.
         n.active = n.activeInput || n.processingFrame === f0 || n.out.some(ch => ch.some(v => v !== 0));
       }
     } finally {
+      cycleStack.pop();
       n.busy = false;
     }
     n.q = q;
@@ -692,7 +704,7 @@
       const [token, ctx, channels, offline] = args;
       if (token !== secret) throw illegal();
       super(secret, ctx, {
-        numberOfOutputs: 0, channelCount: channels, mode: 'explicit', maxChannelCount: offline ? channels : 2,
+        numberOfOutputs: offline ? 0 : 1, channelCount: channels, mode: 'explicit', maxChannelCount: offline ? channels : 2,
         checkCount(count) {
           if (offline) {
             if (count !== channels) {
@@ -1865,6 +1877,7 @@
   webidl(AudioBufferSourceNode, 'AudioBufferSourceNode');
   function acquire(buffer) {
     const b = buffers.get(buffer);
+    b.data = b.data.map((c) => c.slice());
     return { rate: b.rate, length: b.length, channels: b.data.map((c) => c.slice()) };
   }
   function processBufferSource(n, f0, q) {
@@ -3387,12 +3400,12 @@
     c.chunks.shift();
     if (c.chunks.length) setTimer(() => render(c), 0);
     flushEnded(c);
+    chunk.resolve(rendered);
     if (final) {
       c.state = 'closed';
       setTimer(() => fire(c.self, 'statechange'), 0);
+      apply(dispatch, c.self, [new OfflineAudioCompletionEvent('complete', { renderedBuffer: rendered })]);
     }
-    chunk.resolve(rendered);
-    if (final) apply(dispatch, c.self, [new OfflineAudioCompletionEvent('complete', { renderedBuffer: rendered })]);
   }
 
   class OfflineAudioCompletionEvent extends Ev {
