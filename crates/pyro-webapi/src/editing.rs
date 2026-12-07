@@ -685,6 +685,32 @@ pub(crate) fn delete_range(dom: &mut Dom, host: NodeId, start: Point, end: Point
     delete_range_with_merging(dom, host, start, end, placeholder, true)
 }
 
+/// Removes an emptied text node and any inline formatting wrappers left empty
+/// above it (staying below `host` and `block`), returning the insertion point
+/// where the removed subtree stood.
+fn prune_empty_inline(dom: &mut Dom, host: NodeId, block: NodeId, text: NodeId) -> Option<Point> {
+    if !is_text(dom, text) || len(dom, text) != 0 {
+        return None;
+    }
+    let parent = dom.parent(text).ok()??;
+    let protected = |dom: &Dom, n: NodeId| matches!(local(dom, n).as_str(), "body" | "head" | "html");
+    if parent == host || parent == block || is_block(dom, parent) || protected(dom, parent) {
+        return None;
+    }
+    let idx = dom.index_in_parent(text).unwrap_or(0);
+    let _ = dom.remove_child(parent, text);
+    let mut cur = parent;
+    let mut fallback = (parent, idx);
+    while cur != host && cur != block && !is_block(dom, cur) && !protected(dom, cur) && dom.child_count(cur).ok() == Some(0) {
+        let Ok(Some(gp)) = dom.parent(cur) else { break };
+        let idx = dom.index_in_parent(cur).unwrap_or(0);
+        let _ = dom.remove_child(gp, cur);
+        fallback = (gp, idx);
+        cur = gp;
+    }
+    Some(fallback)
+}
+
 fn delete_range_with_merging(
     dom: &mut Dom,
     host: NodeId,
@@ -715,26 +741,13 @@ fn delete_range_with_merging(
     if start.0 == end.0 && is_text(dom, start.0) {
         let _ = dom.replace_data(start.0, start.1, end.1 - start.1, "");
         if placeholder && len(dom, start.0) == 0 {
-            if let Ok(Some(parent)) = dom.parent(start.0) {
-                let protected = |dom: &Dom, n: NodeId| matches!(local(dom, n).as_str(), "body" | "head" | "html");
-                if parent != host && parent != start_block && !is_block(dom, parent) && !protected(dom, parent) {
-                    let _ = dom.remove_child(parent, start.0);
-                    let mut cur = parent;
-                    let mut fallback = (parent, 0u32);
-                    while cur != host && cur != start_block && !is_block(dom, cur) && !protected(dom, cur) && dom.child_count(cur).ok() == Some(0) {
-                        let Ok(Some(gp)) = dom.parent(cur) else { break };
-                        let idx = dom.index_in_parent(cur).unwrap_or(0);
-                        let _ = dom.remove_child(gp, cur);
-                        fallback = (gp, idx);
-                        cur = gp;
-                    }
-                    if placeholder {
-                        if let Some(caret) = placeholder_if_empty(dom, start_block) {
-                            return caret;
-                        }
-                    }
-                    return fallback;
+            if let Some(fallback) = prune_empty_inline(dom, host, start_block, start.0) {
+                if let Some(caret) = placeholder_if_empty(dom, start_block) {
+                    return caret;
                 }
+                return fallback;
+            }
+            if let Ok(Some(parent)) = dom.parent(start.0) {
                 if parent == start_block {
                     if let Some(caret) = br_for_empty_anonymous_line(dom, parent, start.0) {
                         return caret;
@@ -766,18 +779,8 @@ fn delete_range_with_merging(
         // Prune empty inline wrappers left behind when end.0 (e.g. a single space inside
         // `<span style="white-space:pre;"> </span>`) was completely emptied by the delete.
         if placeholder && is_text(dom, end.0) && len(dom, end.0) == 0 {
-            if let Ok(Some(parent)) = dom.parent(end.0) {
-                let protected = |dom: &Dom, n: NodeId| matches!(local(dom, n).as_str(), "body" | "head" | "html");
-                if parent != host && parent != start_block && parent != end_block && !is_block(dom, parent) && !protected(dom, parent) {
-                    let _ = dom.remove_child(parent, end.0);
-                    let mut cur = parent;
-                    while cur != host && cur != start_block && cur != end_block && !is_block(dom, cur) && !protected(dom, cur) && dom.child_count(cur).ok() == Some(0) {
-                        let Ok(Some(gp)) = dom.parent(cur) else { break };
-                        let _ = dom.remove_child(gp, cur);
-                        cur = gp;
-                    }
-                }
-            }
+            let prune_block = if start_block == end_block { start_block } else { end_block };
+            let _ = prune_empty_inline(dom, host, prune_block, end.0);
         }
         // Remove everything strictly between the two points.
         let mut emptied_parents = Vec::new();
@@ -1394,6 +1397,18 @@ fn delete_content(
         && placeholder_block(dom, to.0)
     {
         let _ = dom.remove_child(from.0, to.0);
+        if from.0 != host && dom.child_count(from.0).ok() == Some(0) {
+            if let Ok(Some(gp)) = dom.parent(from.0) {
+                let idx = dom.index_in_parent(from.0).unwrap_or(0);
+                let _ = dom.remove_child(gp, from.0);
+                prune_empty_ancestors(dom, host, host, gp);
+                return if dom.is_connected(gp).unwrap_or(false) {
+                    (gp, idx.min(dom.child_count(gp).unwrap_or(0)))
+                } else {
+                    host_start(dom, host)
+                };
+            }
+        }
         return from;
     }
     if start == end && from.0 == to.0 && is_text(dom, from.0) {
@@ -1411,7 +1426,7 @@ fn delete_content(
         if dom.child_count(right_list).ok() == Some(0) {
             let _ = dom.remove_node(right_list);
         }
-        return caret;
+        return collapse_whitespace_only_list_item(page, dom, host, caret);
     }
     if start == end && from.0 == to.0 && !is_text(dom, from.0) && to.1 == from.1 + 1 {
         if let Ok(Some(child)) = dom.child_at(from.0, from.1) {
@@ -1427,10 +1442,32 @@ fn delete_content(
         }
     }
     if start != end {
-        delete_range(dom, host, start, end, true)
+        let caret = delete_range(dom, host, start, end, true);
+        collapse_whitespace_only_list_item(page, dom, host, caret)
     } else {
         merge_blocks(page, dom, host, from, to).unwrap_or(start)
     }
+}
+
+/// If a range deletion leaves a list item containing only collapsible
+/// whitespace, remove that whitespace and insert a `<br>` placeholder.
+fn collapse_whitespace_only_list_item(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Point {
+    let block = block_of(dom, caret.0, host);
+    if block == host || local(dom, block) != "li" {
+        return caret;
+    }
+    let children: Vec<NodeId> = dom.children(block).map(|c| c.collect()).unwrap_or_default();
+    if children.is_empty() || !children.iter().all(|&n| {
+        is_text(dom, n)
+            && whitespace::collapses(page, dom, n)
+            && dom.char_data(n).is_ok_and(|s| s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
+    }) {
+        return caret;
+    }
+    for n in children {
+        let _ = dom.remove_child(block, n);
+    }
+    placeholder_if_empty(dom, block).unwrap_or(caret)
 }
 
 fn adjacent_list_boundary(dom: &Dom, host: NodeId, from: Point, to: Point) -> Option<NodeId> {
@@ -2778,7 +2815,7 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
             }
         }
     }
-    let kids: Vec<NodeId> = dom.children(frag).map(|c| c.collect()).unwrap_or_default();
+    let mut kids: Vec<NodeId> = dom.children(frag).map(|c| c.collect()).unwrap_or_default();
     let Some(&last) = kids.last() else { return caret };
     let caret = insertion_point(dom, caret);
     let single_image = kids.len() == 1 && dom.element(last).is_ok_and(|el| el.is_html() && el.local_name() == &markup5ever::local_name!("img"));
@@ -2797,8 +2834,55 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
     } else {
         (caret.0, dom.child_at(caret.0, caret.1).ok().flatten())
     };
+    let frag_has_anchor = dom.descendants(frag).is_ok_and(|mut d| d.any(|n| local(dom, n) == "a"));
     let (parent, before) = if !sanitize && kids.iter().all(|&n| is_text(dom, n) || !is_block(dom, n)) {
-        html_fragment_boundary(page, dom, host, parent, before).unwrap_or((parent, before))
+        if let Some((outer, reference)) = html_fragment_boundary(page, dom, host, parent, before) {
+            if frag_has_anchor && outer != host && local(dom, outer) == "a" {
+                if let Some(edge) = reference {
+                    if let Some(outer_parent) = dom.parent_element(outer).ok().flatten() {
+                        if let Some(sibling) = crate::edit_commands::alignment::split_edge(dom, outer_parent, edge, false, &mut []) {
+                            (outer_parent, Some(sibling))
+                        } else { (outer, reference) }
+                    } else { (outer, reference) }
+                } else { (outer, reference) }
+            } else { (outer, reference) }
+        } else { (parent, before) }
+    } else { (parent, before) };
+    let frag_has_block = kids.iter().any(|&n| is_block(dom, n) || matches!(local(dom, n).as_str(), "hr" | "li"));
+    let inside_list = enclosing_html(dom, parent, &["ol", "ul"]).is_some_and(|l| editing_host(dom, l) == Some(host));
+    if !sanitize && !inside_list {
+        if let Ok(doc) = dom.node_document(host) {
+            let sep = dom.document_data(doc).map(|d| d.default_paragraph_separator).unwrap_or("div");
+            for k in &mut kids {
+                if local(dom, *k) == "li" {
+                    if let Ok(rep) = dom.create_element(doc, sep) {
+                        while let Ok(Some(c)) = dom.first_child(*k) {
+                            let _ = dom.append_child(rep, c);
+                        }
+                        let _ = dom.insert_before(frag, rep, Some(*k));
+                        let _ = dom.remove_child(frag, *k);
+                        *k = rep;
+                    }
+                }
+            }
+        }
+    }
+    let last = *kids.last().unwrap_or(&last);
+    let (parent, before) = if !sanitize && frag_has_block {
+        if let Some(p_el) = enclosing_html(dom, parent, &["p"]).filter(|&p| p != host && editing_host(dom, p) == Some(host)) {
+            if let Ok(Some(p_parent)) = dom.parent(p_el) {
+                let result = if let Some(b) = before {
+                    let right_p = crate::edit_commands::alignment::split_edge(dom, p_parent, b, false, &mut []);
+                    (p_parent, right_p.or_else(|| dom.next_sibling(p_el).ok().flatten()))
+                } else {
+                    (p_parent, dom.next_sibling(p_el).ok().flatten())
+                };
+                if dom.child_count(p_el).ok() == Some(0) {
+                    let _ = dom.remove_child(p_parent, p_el);
+                }
+                result
+            } else { (parent, before) }
+        } else { (parent, before) }
     } else { (parent, before) };
     // Content replaces an empty block's placeholder <br>.
     let placeholder =
@@ -2918,10 +3002,16 @@ pub(crate) fn insert_replaced_element(page: &Rc<PageDom>, host: NodeId, image_sr
     let (node, offset) = if start == end {
         start
     } else {
-        delete_range_with_merging(&mut dom, host, start, end, false, image_src.is_some())
+        let caret = delete_range_with_merging(&mut dom, host, start, end, false, image_src.is_some());
+        if image_src.is_some() {
+            let block = block_of(&dom, caret.0, host);
+            prune_empty_inline(&mut dom, host, block, caret.0).unwrap_or(caret)
+        } else {
+            caret
+        }
     };
     let split_text = is_text(&dom, node) && offset > 0 && offset < len(&dom, node);
-    let (parent, before) = if is_text(&dom, node) {
+    let (mut parent, mut before) = if is_text(&dom, node) {
         let Ok(Some(p)) = dom.parent(node) else { return false };
         let before = if offset == 0 {
             Some(node)
@@ -2940,6 +3030,24 @@ pub(crate) fn insert_replaced_element(page: &Rc<PageDom>, host: NodeId, image_sr
     } else {
         (node, dom.child_at(node, offset).ok().flatten())
     };
+    if image_src.is_some() {
+        while parent != host
+            && dom.element(parent).is_ok_and(|el| el.is_html())
+            && page.layout().computed_style_value(&dom, parent, "display") == "inline"
+            && matches!(
+                local(&dom, parent).as_str(),
+                "a" | "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "sub" | "sup" | "font" | "span"
+            )
+        {
+            let at_start = before.is_some() && before == dom.first_child(parent).ok().flatten();
+            if !at_start && before.is_some() {
+                break;
+            }
+            let Ok(Some(gp)) = dom.parent(parent) else { break };
+            before = if at_start { Some(parent) } else { dom.next_sibling(parent).ok().flatten() };
+            parent = gp;
+        }
+    }
     let Ok(doc) = dom.node_document(host) else { return false };
     let tag = if image_src.is_some() { "img" } else { "hr" };
     let Ok(el) = dom.create_element(doc, tag) else { return false };
@@ -3001,7 +3109,11 @@ pub(crate) fn insert_html(page: &Rc<PageDom>, host: NodeId, html: &str, input_ty
     edit_with(page, host, input_type, None, transfer.as_ref(), |page| {
         let caret = {
             let mut dom = page.dom.borrow_mut();
-            let caret = if start != end { delete_range(&mut dom, host, start, end, true) } else { start };
+            let caret = if start != end {
+                let caret = delete_range(&mut dom, host, start, end, true);
+                let block = block_of(&dom, caret.0, host);
+                prune_empty_inline(&mut dom, host, block, caret.0).unwrap_or(caret)
+            } else { start };
             let context = if is_text(&dom, caret.0) { dom.parent(caret.0).ok().flatten() } else { Some(caret.0) };
             let context = context.filter(|&c| dom.node_type(c).ok() == Some(NodeType::Element)).unwrap_or(host);
             match pyro_dom::parse::parse_fragment(&mut dom, context, html) {
