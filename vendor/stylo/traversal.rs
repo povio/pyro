@@ -361,7 +361,13 @@ where
 fn custom_properties_only_recascade_possible<E: TElement>(context: &StyleContext<E>, data: &ElementData) -> bool {
     use crate::properties::PropertyDeclaration;
     let Some(old) = data.styles.get_primary() else { return false };
-    if !data.styles.pseudos.is_empty() || old.has_visited_or_attr_references() || old.is_display_contents() {
+    if !data.styles.pseudos.is_empty()
+        || old.has_visited_or_attr_references()
+        || old.is_display_contents()
+        || old
+            .flags
+            .contains(crate::computed_value_flags::ComputedValueFlags::INHERITS_RESET_STYLE)
+    {
         return false;
     }
     let Some(rules) = old.rules.as_ref() else { return false };

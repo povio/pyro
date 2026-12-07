@@ -1105,6 +1105,7 @@ impl DocumentMutator<'_> {
         self.process_removed_subtree(node_id);
         self.doc.unlist_hoisted_leaving(node_id);
 
+        let child_index = self.doc.nodes[node_id].child_index();
         let node = &mut self.doc.nodes[node_id];
 
         // Update child_idx values
@@ -1112,8 +1113,12 @@ impl DocumentMutator<'_> {
             self.mutations_occurred |= node_is_in_document;
             let parent = &mut self.doc.nodes[parent_id];
             parent.insert_damage(CHILDREN_CHANGED);
-            let index = parent.index_of_child(node_id).unwrap_or(0);
-            parent.children.retain(|id| *id != node_id);
+            let index = child_index.unwrap_or(0);
+            if parent.children.get(index) == Some(&node_id) {
+                parent.children.remove(index);
+            } else {
+                parent.children.retain(|id| *id != node_id);
+            }
             if node_is_in_document {
                 let removed_element = self.doc.nodes[node_id].is_element();
                 self.restyle_for_child_list_change(parent_id, index..index, removed_element);
@@ -1546,14 +1551,36 @@ impl DocumentMutator<'_> {
             // argument's `:nth-child()`, `:first-child` or `:last-child`
             // (`invalidate_relative_selectors_for_ts_state`); the inserted children are
             // covered by their own insertion.
+            let used_ts = self.doc.relative_ts_state_dependencies();
             let positional = TSStateForInvalidation::NTH
                 | TSStateForInvalidation::NTH_EDGE_FIRST
                 | TSStateForInvalidation::NTH_EDGE_LAST;
-            for id in parent.children[..changed.start]
-                .iter()
-                .chain(&parent.children[changed.end..])
-            {
-                self.doc.invalidate_relative_selectors_for_ts_state(*id, positional);
+            if used_ts.intersects(positional) {
+                if used_ts.contains(TSStateForInvalidation::NTH) {
+                    for id in parent.children[..changed.start]
+                        .iter()
+                        .chain(&parent.children[changed.end..])
+                    {
+                        self.doc.invalidate_relative_selectors_for_ts_state(*id, positional);
+                    }
+                } else {
+                    if used_ts.contains(TSStateForInvalidation::NTH_EDGE_FIRST) {
+                        if let Some(first) = parent.children.iter().copied().find(is_element) {
+                            self.doc.invalidate_relative_selectors_for_ts_state(
+                                first,
+                                TSStateForInvalidation::NTH_EDGE_FIRST,
+                            );
+                        }
+                    }
+                    if used_ts.contains(TSStateForInvalidation::NTH_EDGE_LAST) {
+                        if let Some(last) = parent.children.iter().rev().copied().find(is_element) {
+                            self.doc.invalidate_relative_selectors_for_ts_state(
+                                last,
+                                TSStateForInvalidation::NTH_EDGE_LAST,
+                            );
+                        }
+                    }
+                }
             }
         } else {
             let children = mem::take(&mut self.doc.nodes[parent_id].children);

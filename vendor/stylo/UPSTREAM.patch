@@ -2166,8 +2166,8 @@ diff -ruN a/invalidation/element/element_wrapper.rs b/invalidation/element/eleme
              Some(snapshot) if snapshot.has_attrs() => snapshot.has_class(name, case_sensitivity),
 diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/invalidation_map.rs
 --- a/invalidation/element/invalidation_map.rs	2026-11-11 19:55:57
-+++ b/invalidation/element/invalidation_map.rs	2026-12-07 08:12:55
-@@ -399,6 +399,11 @@
++++ b/invalidation/element/invalidation_map.rs	2026-12-08 00:35:56
+@@ -399,6 +399,13 @@
      pub used: bool,
      /// Flag indicating if invalidating a relative selector requires ancestor traversal.
      pub needs_ancestors_traversal: bool,
@@ -2176,26 +2176,30 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
 +    /// in the relative selector map), so an embedder can tell with one flag
 +    /// test that a state change cannot change any `:has()` match.
 +    pub state_dependencies: ElementState,
++    /// pyro: union of `ts_state_to_selector` states in the relative selector map.
++    pub ts_state_dependencies: TSStateForInvalidation,
  }
  
  impl Default for AdditionalRelativeSelectorInvalidationMap {
-@@ -416,6 +421,7 @@
+@@ -416,6 +423,8 @@
              any_to_selector: SmallVec::default(),
              used: false,
              needs_ancestors_traversal: false,
 +            state_dependencies: ElementState::empty(),
++            ts_state_dependencies: TSStateForInvalidation::empty(),
          }
      }
  
-@@ -424,6 +430,7 @@
+@@ -424,6 +433,8 @@
          self.ts_state_to_selector.clear();
          self.type_to_selector.clear();
          self.any_to_selector.clear();
 +        self.state_dependencies = ElementState::empty();
++        self.ts_state_dependencies = TSStateForInvalidation::empty();
      }
  
      /// Shrink the capacity of hash maps if needed.
-@@ -595,6 +602,17 @@
+@@ -595,6 +606,17 @@
      fn this_scope_dependencies(&mut self) -> &mut Option<Vec<Dependency>>;
      fn update_states(&mut self, element_state: ElementState, document_state: DocumentState);
  
@@ -2213,7 +2217,16 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      // In normal invalidations, type-based dependencies don't need to be explicitly tracked;
      // elements don't change their types, and mutations cause invalidations to go descendant
      // (Where they are about to be styled anyway), and/or later-sibling direction (Where they
-@@ -703,6 +721,26 @@
+@@ -612,6 +634,8 @@
+         unreachable!();
+     }
+ 
++    fn note_ts_state(&mut self, _state: TSStateForInvalidation) {}
++
+     // Same story as type invalidation maps.
+     fn any_vec(&mut self) -> &mut AnyDependencyMap {
+         unreachable!();
+@@ -703,6 +727,26 @@
              return add_attr_dependency(&local_name!("size"), collector);
          },
          NonTSPseudoClass::Lang(..) => local_name!("lang"),
@@ -2240,7 +2253,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
          NonTSPseudoClass::CustomState(ref name) => {
              return add_custom_state_dependency(&name.0, collector);
          },
-@@ -720,6 +758,7 @@
+@@ -720,6 +764,7 @@
      if element_state.is_empty() {
          return Ok(());
      }
@@ -2248,7 +2261,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      let dependency = collector.dependency();
      collector.state_map().insert(
          StateDependency {
-@@ -913,6 +952,13 @@
+@@ -913,6 +958,13 @@
          }
      }
  
@@ -2262,7 +2275,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
          if self.relative_inner_collector.is_none() {
              &mut self.map.other_attribute_affecting_selectors
-@@ -946,6 +992,10 @@
+@@ -946,6 +998,10 @@
          }
      }
  
@@ -2273,7 +2286,15 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      fn type_map(&mut self) -> &mut LocalNameDependencyMap {
          debug_assert!(
              self.relative_inner_collector.is_some(),
-@@ -1436,6 +1486,11 @@
+@@ -1291,6 +1347,7 @@
+     if state.is_empty() {
+         return Ok(());
+     }
++    collector.note_ts_state(state);
+     let dependency = collector.dependency();
+     collector.ts_state_map().insert(
+         TSStateDependency {
+@@ -1436,6 +1493,11 @@
          &mut self
              .relative_selector_invalidation_map
              .state_affecting_selectors
@@ -2285,7 +2306,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      }
  
      fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
-@@ -1463,6 +1518,10 @@
+@@ -1463,6 +1525,10 @@
          *self.document_state |= document_state;
      }
  
@@ -2296,9 +2317,57 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      fn type_map(&mut self) -> &mut LocalNameDependencyMap {
          &mut self
              .additional_relative_selector_invalidation_map
+@@ -1475,6 +1541,11 @@
+             .ts_state_to_selector
+     }
+ 
++    fn note_ts_state(&mut self, state: TSStateForInvalidation) {
++        self.additional_relative_selector_invalidation_map
++            .ts_state_dependencies |= state;
++    }
++
+     fn any_vec(&mut self) -> &mut AnyDependencyMap {
+         &mut self
+             .additional_relative_selector_invalidation_map
+diff -ruN a/invalidation/element/invalidator.rs b/invalidation/element/invalidator.rs
+--- a/invalidation/element/invalidator.rs	2026-11-11 19:55:57
++++ b/invalidation/element/invalidator.rs	2026-12-08 00:11:39
+@@ -823,6 +823,17 @@
+     ) -> bool {
+         let mut any_descendant = false;
+ 
++        let can_skip_unstyled = invalidations.iter().all(|inv| {
++            inv.dependency.next.is_none()
++                && matches!(
++                    inv.dependency.invalidation_kind(),
++                    DependencyInvalidationKind::Normal(
++                        NormalDependencyInvalidationKind::Element
++                            | NormalDependencyInvalidationKind::Descendants
++                    )
++                )
++        });
++
+         let mut sibling_invalidations = InvalidationVector::new();
+         for child in parent.dom_children() {
+             let child = match child.as_element() {
+@@ -830,6 +841,14 @@
+                 None => continue,
+             };
+ 
++            if can_skip_unstyled
++                && sibling_invalidations.is_empty()
++                && child.borrow_data().is_none()
++                && !self.processor.should_process_descendants(child)
++            {
++                continue;
++            }
++
+             any_descendant |= self.invalidate_child(
+                 child,
+                 invalidations,
 diff -ruN a/invalidation/element/relative_selector.rs b/invalidation/element/relative_selector.rs
 --- a/invalidation/element/relative_selector.rs	2026-11-11 19:55:57
-+++ b/invalidation/element/relative_selector.rs	2026-11-18 10:25:16
++++ b/invalidation/element/relative_selector.rs	2026-12-08 00:22:56
 @@ -325,6 +325,11 @@
      dependencies: FxHashMap<E, ElementDependencies<'a>>,
      /// Dependencies that created an invalidation right away.
@@ -2361,6 +2430,18 @@ diff -ruN a/invalidation/element/relative_selector.rs b/invalidation/element/rel
              self.invalidations
                  .push(AlreadyInvalidatedEntry::new(element, host, dependency));
          }
+@@ -1070,6 +1082,11 @@
+             traversal_map: &self.sibling_traversal_map,
+         };
+         let result = TreeStyleInvalidator::new(element, None, &mut processor).invalidate();
++        if result.has_invalidated_descendants() {
++            processor.data.hint.insert(RestyleHint::RESTYLE_DESCENDANTS);
++        }
++        drop(processor);
++        drop(data);
+         (self.invalidated)(element, &result);
+     }
+ 
 diff -ruN a/invalidation/element/state_and_attributes.rs b/invalidation/element/state_and_attributes.rs
 --- a/invalidation/element/state_and_attributes.rs	2026-11-11 19:55:57
 +++ b/invalidation/element/state_and_attributes.rs	2026-12-05 22:09:43
@@ -18403,7 +18484,7 @@ diff -ruN a/substitution/var.rs b/substitution/var.rs
              // are substituting against a partially-resolved map -- this happens while applying
 diff -ruN a/traversal.rs b/traversal.rs
 --- a/traversal.rs	2026-11-11 19:55:57
-+++ b/traversal.rs	2026-11-28 18:40:35
++++ b/traversal.rs	2026-12-08 00:44:58
 @@ -288,7 +288,24 @@
              ancestor.and_then(|a| a.borrow_data().map(|data| data.styles.primary().clone()));
      }
@@ -18440,7 +18521,7 @@ diff -ruN a/traversal.rs b/traversal.rs
  
      context.thread_local.bloom_filter.assert_complete(element);
      context.thread_local.current_dom_depth = context.thread_local.bloom_filter.matching_depth();
-@@ -325,14 +344,80 @@
+@@ -325,14 +344,86 @@
      )
      .resolve_style(style.as_deref(), layout_parent_style.as_deref())
      .into();
@@ -18461,7 +18542,13 @@ diff -ruN a/traversal.rs b/traversal.rs
 +fn custom_properties_only_recascade_possible<E: TElement>(context: &StyleContext<E>, data: &ElementData) -> bool {
 +    use crate::properties::PropertyDeclaration;
 +    let Some(old) = data.styles.get_primary() else { return false };
-+    if !data.styles.pseudos.is_empty() || old.has_visited_or_attr_references() || old.is_display_contents() {
++    if !data.styles.pseudos.is_empty()
++        || old.has_visited_or_attr_references()
++        || old.is_display_contents()
++        || old
++            .flags
++            .contains(crate::computed_value_flags::ComputedValueFlags::INHERITS_RESET_STYLE)
++    {
 +        return false;
 +    }
 +    let Some(rules) = old.rules.as_ref() else { return false };
@@ -18478,8 +18565,8 @@ diff -ruN a/traversal.rs b/traversal.rs
 +#[cfg(not(feature = "servo"))]
 +fn custom_properties_only_recascade_possible<E: TElement>(_context: &StyleContext<E>, _data: &ElementData) -> bool {
 +    false
-+}
-+
+ }
+ 
 +/// pyro: the new styles of an element recascaded only because its parent's
 +/// custom properties changed and nothing else it inherits
 +/// (`ElementDataFlags::CUSTOM_PROPERTIES_ONLY_CHANGED`): when none of its rules
@@ -18507,8 +18594,8 @@ diff -ruN a/traversal.rs b/traversal.rs
 +        },
 +        pseudos: Default::default(),
 +    })
- }
- 
++}
++
 +#[cfg(not(feature = "servo"))]
 +fn custom_properties_only_recascade<E: TElement>(
 +    _context: &StyleContext<E>,
@@ -18521,7 +18608,7 @@ diff -ruN a/traversal.rs b/traversal.rs
  /// Calculates the style for a single node.
  #[inline]
  #[allow(unsafe_code)]
-@@ -568,6 +653,11 @@
+@@ -568,6 +659,11 @@
  
              resolver.cascade_styles_with_default_parents(cascade_inputs)
          },

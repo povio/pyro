@@ -404,6 +404,8 @@ pub struct AdditionalRelativeSelectorInvalidationMap {
     /// in the relative selector map), so an embedder can tell with one flag
     /// test that a state change cannot change any `:has()` match.
     pub state_dependencies: ElementState,
+    /// pyro: union of `ts_state_to_selector` states in the relative selector map.
+    pub ts_state_dependencies: TSStateForInvalidation,
 }
 
 impl Default for AdditionalRelativeSelectorInvalidationMap {
@@ -422,6 +424,7 @@ impl AdditionalRelativeSelectorInvalidationMap {
             used: false,
             needs_ancestors_traversal: false,
             state_dependencies: ElementState::empty(),
+            ts_state_dependencies: TSStateForInvalidation::empty(),
         }
     }
 
@@ -431,6 +434,7 @@ impl AdditionalRelativeSelectorInvalidationMap {
         self.type_to_selector.clear();
         self.any_to_selector.clear();
         self.state_dependencies = ElementState::empty();
+        self.ts_state_dependencies = TSStateForInvalidation::empty();
     }
 
     /// Shrink the capacity of hash maps if needed.
@@ -629,6 +633,8 @@ trait Collector {
     fn ts_state_map(&mut self) -> &mut TSStateDependencyMap {
         unreachable!();
     }
+
+    fn note_ts_state(&mut self, _state: TSStateForInvalidation) {}
 
     // Same story as type invalidation maps.
     fn any_vec(&mut self) -> &mut AnyDependencyMap {
@@ -1341,6 +1347,7 @@ fn add_ts_pseudo_class_dependency<C: Collector>(
     if state.is_empty() {
         return Ok(());
     }
+    collector.note_ts_state(state);
     let dependency = collector.dependency();
     collector.ts_state_map().insert(
         TSStateDependency {
@@ -1532,6 +1539,11 @@ impl<'a, 'b> Collector for RelativeSelectorDependencyCollector<'a, 'b> {
         &mut self
             .additional_relative_selector_invalidation_map
             .ts_state_to_selector
+    }
+
+    fn note_ts_state(&mut self, state: TSStateForInvalidation) {
+        self.additional_relative_selector_invalidation_map
+            .ts_state_dependencies |= state;
     }
 
     fn any_vec(&mut self) -> &mut AnyDependencyMap {

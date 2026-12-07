@@ -4031,6 +4031,20 @@ impl crate::BaseDocument {
             || self.nodes.shadow_roots.values().any(|root| root.styles.data.relative_invalidation_map_attributes().used)
     }
 
+    pub(crate) fn relative_ts_state_dependencies(&self) -> TSStateForInvalidation {
+        let data = self.stylist.cascade_data();
+        use style::stylesheets::Origin;
+        let mut state = [Origin::UserAgent, Origin::User, Origin::Author]
+            .into_iter()
+            .fold(TSStateForInvalidation::empty(), |acc, origin| {
+                acc | data.borrow_for_origin(origin).relative_invalidation_map_attributes().ts_state_dependencies
+            });
+        for root in self.nodes.shadow_roots.values() {
+            state |= root.styles.data.relative_invalidation_map_attributes().ts_state_dependencies;
+        }
+        state
+    }
+
     fn invalidate_relative_selectors(
         &self,
         node: BlitzNode<'_>,
