@@ -867,6 +867,27 @@ pub fn compute_block_layout(
     if height_follows_ratio {
         clamped_style_size.height = None;
     }
+    let child_style = tree.get_block_child_style(node_id);
+    // pyro: when `width` is `auto` and derived from a definite `height` through `aspect-ratio`,
+    // keep `clamped_style_size.width` unset for non-scroll-containers with `min-width: auto` so
+    // `compute_inner` applies the automatic minimum size from content (CSS Sizing 4 §5.1).
+    let width_follows_ratio = sizes.width_from_ratio
+        && known_dimensions.width.is_none()
+        && min_max_definite_size.width.is_none()
+        && inputs.sizing_mode == SizingMode::InherentSize
+        && !overflow.x.is_scroll_container()
+        && child_style.min_size().width.is_auto()
+        && child_style.min_size_keyword().width.is_auto();
+    drop(child_style);
+    if width_follows_ratio {
+        clamped_style_size.width = None;
+    }
+    let content_keyword = |keyword: Dimension| keyword.is_sizing_keyword() && !keyword.is_stretch();
+    let (own_min_h, own_max_h) = tree.get_block_container_style(node_id).own_height_keywords();
+    let has_height_content_keyword = !height_follows_ratio
+        && (content_keyword(own_min_h) || content_keyword(own_max_h))
+        && inputs.sizing_mode == SizingMode::InherentSize
+        && known_dimensions.height.is_none();
 
     let styled_based_known_dimensions =
         known_dimensions.or(min_max_definite_size).or(clamped_style_size).maybe_max(padding_border_size);
@@ -874,8 +895,10 @@ pub fn compute_block_layout(
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
     // is ComputeSize (and thus the container's size is all that we're interested in)
     if run_mode == RunMode::ComputeSize {
-        if let Size { width: Some(width), height: Some(height) } = styled_based_known_dimensions {
-            return LayoutOutput::from_outer_size(Size { width, height });
+        if !has_height_content_keyword {
+            if let Size { width: Some(width), height: Some(height) } = styled_based_known_dimensions {
+                return LayoutOutput::from_outer_size(Size { width, height });
+            }
         }
 
         // We can also short-circuit if the width is known and only the width has been requested.
@@ -894,6 +917,7 @@ pub fn compute_block_layout(
             node_id,
             LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
             height_follows_ratio,
+            has_height_content_keyword,
             inherited_bfc,
         ),
         _ => compute_inner_in_new_bfc(
@@ -901,6 +925,7 @@ pub fn compute_block_layout(
             node_id,
             LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
             height_follows_ratio,
+            has_height_content_keyword,
         ),
     };
 
@@ -922,6 +947,7 @@ fn compute_inner_in_new_bfc(
     node_id: NodeId,
     inputs: LayoutInput,
     height_follows_ratio: bool,
+    has_height_content_keyword: bool,
 ) -> LayoutOutput {
     let mut root_bfc = BlockFormattingContext::new();
     #[cfg(feature = "float_layout")]
@@ -939,7 +965,7 @@ fn compute_inner_in_new_bfc(
         }
     }
     let mut root_ctx = root_bfc.root_block_context();
-    compute_inner(tree, node_id, inputs, height_follows_ratio, &mut root_ctx)
+    compute_inner(tree, node_id, inputs, height_follows_ratio, has_height_content_keyword, &mut root_ctx)
 }
 
 /// Computes the layout of [`LayoutBlockContainer`] according to the block layout algorithm
@@ -949,6 +975,7 @@ fn compute_inner(
     inputs: LayoutInput,
     // pyro: the height is the used width's through the preferred aspect ratio (css-sizing-4 §5).
     height_follows_ratio: bool,
+    has_height_content_keyword: bool,
     #[allow(unused_mut)] mut block_ctx: &mut BlockContext<'_>,
 ) -> LayoutOutput {
     let LayoutInput {
@@ -1064,6 +1091,7 @@ fn compute_inner(
     // while probing intrinsic sizes, so measure passes stay content-based. Only a
     // newly-filled axis is adopted (and clamped); an incoming known size is left
     // as the parent resolved it (re-clamping would undo padding/border overrides).
+    let input_width_none = known_dimensions.width.is_none();
     let known_dimensions = if height_follows_ratio {
         // pyro: the height is settled once the content is laid out
         known_dimensions
@@ -1079,6 +1107,7 @@ fn compute_inner(
             .maybe_clamp(min_size, max_size);
         Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
     };
+    let width_from_ratio = input_width_none && known_dimensions.width.is_some();
     let percentage_basis_dimensions = Size {
         width: known_dimensions.width,
         height: known_dimensions
@@ -1144,13 +1173,30 @@ fn compute_inner(
     let justify_items = style.justify_items();
     // pyro: `margin-trim`
     let margin_trim = style.margin_trim();
+    let min_width_is_content = width_from_ratio
+        && !overflow.x.is_scroll_container()
+        && inputs.sizing_mode == SizingMode::InherentSize
+        && style.min_size().width.is_auto();
     drop(style);
+    let min_width_is_content =
+        min_width_is_content && tree.get_block_child_style(node_id).min_size_keyword().width.is_auto();
 
     // 1. Generate items
     let mut items = generate_item_list(tree, node_id, container_content_box_size);
 
     // 2. Compute container width
-    let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
+    let container_outer_width = if let Some(width) = known_dimensions.width {
+        if min_width_is_content {
+            let percentage_height = percentage_basis_dimensions
+                .height
+                .or(container_content_box_size.height);
+            let min_content = determine_content_based_container_width(tree, &items, AvailableSpace::MinContent, percentage_height)
+                + content_box_inset.horizontal_axis_sum();
+            width.max(min_content.maybe_min(max_size.width))
+        } else {
+            width
+        }
+    } else {
         let available_width = available_space.width.maybe_sub(content_box_inset.horizontal_axis_sum());
         // pyro: percentage heights in the children resolve against a definite height of the
         // container in this pass too, as at final layout (a float of `height: 100px` around a
@@ -1176,11 +1222,13 @@ fn compute_inner(
             _ => (min_size.width, max_size.width),
         };
         intrinsic_width.maybe_clamp(min_width, max_width).maybe_max(Some(padding_border_size.width))
-    });
+    };
 
     // Short-circuit if computing size and both dimensions known
-    if let (RunMode::ComputeSize, Some(container_outer_height)) = (run_mode, known_dimensions.height) {
-        return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
+    if !has_height_content_keyword {
+        if let (RunMode::ComputeSize, Some(container_outer_height)) = (run_mode, known_dimensions.height) {
+            return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
+        }
     }
 
     // We can also short-circuit if the width is known and only the width has been requested.
@@ -1977,7 +2025,7 @@ fn determine_content_based_container_width(
                 AvailableSpace::MaxContent => Some(f32::INFINITY),
                 AvailableSpace::MinContent => Some(0.0),
             };
-            known_dimensions.width = Some(clamp_width_by_keywords(tree, item, width, available, None, Size::NONE));
+            known_dimensions.width = Some(clamp_width_by_keywords(tree, item, width, available, None, Size::NONE, false));
         }
 
         // pyro: in an intrinsic size a percentage resolves against zero, also inside `calc()`:
@@ -2030,7 +2078,7 @@ fn determine_content_based_container_width(
         let width = match (known_dimensions.width, available_space.width) {
             (Some(_), _) => width,
             // (`stretch` only against a definite width: there is nothing to stretch to otherwise)
-            (None, available) => clamp_width_by_keywords(tree, item, width, available.into_option(), None, Size::NONE),
+            (None, available) => clamp_width_by_keywords(tree, item, width, available.into_option(), None, Size::NONE, false),
         };
 
         // pyro: a table is never narrower than its min-content width, whatever its `width` or
@@ -2105,12 +2153,16 @@ fn clamp_width_by_keywords(
     stretch_width: Option<f32>,
     container_width: Option<f32>,
     parent_size: Size<Option<f32>>,
+    resolve_stretch: bool,
 ) -> f32 {
     let calculation = item.max_size_calculation.width;
     if item.min_size_keyword.width.is_auto() && item.max_size_keyword.width.is_auto() && calculation.is_none() {
         return width;
     }
     let mut resolve = |keyword: Dimension, basis: Option<f32>| -> Option<f32> {
+        if !resolve_stretch && keyword.is_stretch() {
+            return None;
+        }
         let resolution = resolve_sizing_keyword(keyword, stretch_width, basis, |val, basis| tree.calc(val, basis))?;
         Some(match resolution {
             SizingKeywordResolution::Exact(width) => width,
@@ -2291,6 +2343,7 @@ fn block_item_known_dimensions(
                 Some(stretch_width),
                 Some(container_inner_width),
                 parent_size,
+                true,
             ));
         }
         // pyro: `min-height`/`max-height` that are sizing keywords: the content height at the
@@ -2618,7 +2671,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     });
                     Some(clamp_width_by_keywords(
                         tree, item, preferred.maybe_clamp(item.min_size.width, item.max_size.width),
-                        Some(available_width), Some(container_inner_width), parent_size,
+                        Some(available_width), Some(container_inner_width), parent_size, true,
                     ).maybe_max(item.min_size.width))
                 } else {
                     item_known_width
@@ -2895,6 +2948,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                                     Some(stretch_width),
                                     Some(container_inner_width),
                                     parent_size,
+                                    true,
                                 )
                             };
                             if width.max(item.padding_border_sum.width) > slot.border_width + FIT_TOLERANCE {

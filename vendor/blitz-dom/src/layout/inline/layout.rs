@@ -1139,9 +1139,15 @@ impl LayoutPassState<'_> {
             .or(clamped_style_size)
             .maybe_max(padding_border_size);
 
+        let height_content_keyword = inputs.sizing_mode == SizingMode::InherentSize && {
+            let content = |keyword: taffy::Dimension| keyword.is_sizing_keyword() && !keyword.is_stretch();
+            let (min, max) = taffy::BlockContainerStyle::own_height_keywords(&style);
+            content(min) || content(max)
+        };
+
         // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
         // is ComputeSize (and thus the container's size is all that we're interested in)
-        if run_mode == RunMode::ComputeSize {
+        if run_mode == RunMode::ComputeSize && !(height_content_keyword && known_dimensions.height.is_none()) {
             if let Size {
                 width: Some(width),
                 height: Some(height),
@@ -1537,6 +1543,13 @@ impl LayoutPassState<'_> {
         let percent_span_edges = inline_layout.percent_span_edges;
         // pyro: an in-flow atomic inline on a central baseline keeps its alphabetic baseline.
         let mut alphabetic_atomics = false;
+        // pyro: for shrink-to-fit containers (`known_dimensions.width` unknown and definite
+        // `available_space.width`), a replaced inline box's min-content width can differ from its
+        // max-content width (e.g. percentage width/max-width: `intrinsic-percent-replaced-028`),
+        // so track per-box min-content widths alongside the max-content widths stored in `ibox.width`.
+        let track_replaced_min = known_dimensions.width.is_none()
+            && matches!(available_space.width, AvailableSpace::Definite(_));
+        let mut replaced_min_widths: Vec<(u64, f32)> = Vec::new();
         for ibox in inline_layout.layout.inline_boxes_mut() {
             // pyro: a span's edge has its width from the build, unless its margin or padding
             // is a percentage: of the containing block's width (CSS 2.1 § 8.3, 8.4), zero for
@@ -1629,6 +1642,7 @@ impl LayoutPassState<'_> {
                 && !style
                     .flags
                     .intersects(StyleFlags::IS_REPLACED | StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT);
+            let is_replaced = style.flags.contains(StyleFlags::IS_REPLACED);
             let contain_layout = box_style.used_containment().contains(Contain::LAYOUT);
             let exports_baseline = !(contain_layout
                 || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
@@ -1639,8 +1653,18 @@ impl LayoutPassState<'_> {
                 ibox.height = 0.0;
                 ibox.baseline = None;
             } else {
-                let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
+                let mut box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
                 let child_id = NodeId::from_u64(ibox.id);
+                if track_replaced_min && is_replaced {
+                    let min_inputs = LayoutInput {
+                        available_space: Size { width: AvailableSpace::MinContent, ..box_inputs.available_space },
+                        ..box_inputs
+                    };
+                    let min_out = self.compute_child_layout(taffy::NodeId::from(ibox.id), min_inputs);
+                    let min_w = (margin.left + margin.right + min_out.size.width) * scale;
+                    replaced_min_widths.push((ibox.id, min_w));
+                    box_inputs.available_space.width = AvailableSpace::MaxContent;
+                }
                 let mut output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
                 // Flex size-only layout omits its baseline, and Taffy's measure
                 // cache strips baselines on ComputeSize cache hits (e.g. during
@@ -1838,8 +1862,31 @@ impl LayoutPassState<'_> {
                 // sizes depend on whether this measures under a min-content or max-content
                 // constraint, they are measured here.
                 let content_sizes = inline_layout.content_widths(intrinsic_indent);
-                let min_content_width = content_sizes.min;
                 let max_content_width = content_sizes.max;
+                let min_content_width = if replaced_min_widths.is_empty() {
+                    content_sizes.min
+                } else {
+                    let mut saved = Vec::with_capacity(replaced_min_widths.len());
+                    for ibox in inline_layout.layout.inline_boxes_mut() {
+                        if ibox.kind.is_span_edge() {
+                            continue;
+                        }
+                        if let Some(&(_, min_w)) = replaced_min_widths.iter().find(|&&(id, _)| id == ibox.id) {
+                            saved.push((ibox.id, ibox.width));
+                            ibox.width = min_w;
+                        }
+                    }
+                    let min_w = inline_layout.content_widths(intrinsic_indent).min;
+                    for ibox in inline_layout.layout.inline_boxes_mut() {
+                        if ibox.kind.is_span_edge() {
+                            continue;
+                        }
+                        if let Some(&(_, max_w)) = saved.iter().find(|&&(id, _)| id == ibox.id) {
+                            ibox.width = max_w;
+                        }
+                    }
+                    min_w
+                };
 
                 #[cfg(feature = "floats")]
                 let float_width = match available_space.width {

@@ -4632,6 +4632,9 @@ impl Renderer {
         let (g, id) = (self.geometry.get(&page)?, m.node(key)?);
         let node = m.doc.get_node(id)?;
         if !g.in_layout_tree(&m.doc, id) {
+            if let Some(pieces) = g.row_or_group_pieces(&m.doc, id, true) {
+                return Some(pieces.into_iter().map(|r| [r.x0, r.y0, r.width(), r.height()]).collect());
+            }
             let quads = g.element_quads(&m.doc, id)?;
             if quads.fragments.len() > 1 {
                 let rects = quads

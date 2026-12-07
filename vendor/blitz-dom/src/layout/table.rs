@@ -162,6 +162,84 @@ impl TableTreeWrapper<'_, '_> {
         if !ctx.is_fixed && n > 0 && self.has_percent_cell(ctx) {
             return self.percent_column_widths(inputs, ctx, style);
         }
+        if ctx.is_fixed && n > 0 {
+            if let Some(fixed_percents) = ctx.fixed_percents.as_ref() {
+                let parent = inputs.parent_size.width;
+                let padding = style.padding.resolve_or_zero(parent, resolve_calc_value);
+                let border = style.border.resolve_or_zero(parent, resolve_calc_value);
+                let extra = padding.left + padding.right + border.left + border.right;
+                let border_box = |w: Option<f32>| {
+                    w.map(|w| match style.box_sizing {
+                        taffy::BoxSizing::ContentBox => w + extra,
+                        taffy::BoxSizing::BorderBox => w.max(extra),
+                    })
+                };
+                let min_width = border_box(style.min_size.width.maybe_resolve(parent, resolve_calc_value));
+                let max_width = border_box(style.max_size.width.maybe_resolve(parent, resolve_calc_value));
+                let table_width = inputs.known_dimensions.width.or_else(|| {
+                    border_box(style.size.width.maybe_resolve(parent, resolve_calc_value))
+                        .map(|w| w.min(max_width.unwrap_or(f32::INFINITY)).max(min_width.unwrap_or(0.0)))
+                });
+                if let Some(w) = table_width {
+                    let gap = style.gap.width.resolve_or_zero(Some(w), resolve_calc_value);
+                    let assignable = (w - extra - gap * (n - 1) as f32).max(0.0);
+                    let fixed_widths: Vec<Option<f32>> = style
+                        .grid_template_columns
+                        .iter()
+                        .zip(fixed_percents)
+                        .map(|(col, pct)| match (pct, col) {
+                            (None, taffy::GridTemplateComponent::Single(t))
+                                if t.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG =>
+                            {
+                                Some(t.max.into_raw().value())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let sum_fixed: f32 = fixed_widths.iter().flatten().sum();
+                    let has_positive_fixed = fixed_widths.iter().flatten().any(|&fw| fw > 0.0);
+                    let pct_targets: Vec<Option<f32>> = fixed_percents
+                        .iter()
+                        .map(|p| p.map(|(pct, col_extra)| (pct * assignable + col_extra).max(0.0)))
+                        .collect();
+                    let sum_pct_target: f32 = pct_targets.iter().flatten().sum();
+                    let mut adjusted = style.clone();
+                    if has_positive_fixed && sum_fixed + sum_pct_target < assignable {
+                        // Underconstrained mix of fixed and percentage columns (no auto columns):
+                        // percentage columns keep their computed percentage widths, and positive
+                        // fixed columns absorb excess width proportionally.
+                        let norm = if sum_fixed < 1.0 { 1.0 / sum_fixed } else { 1.0 };
+                        for (col, fw) in adjusted.grid_template_columns.iter_mut().zip(&fixed_widths) {
+                            if let Some(fw) = *fw {
+                                if fw > 0.0 {
+                                    let track: TrackSizingFunction =
+                                        style_helpers::minmax(style_helpers::length(fw), style_helpers::fr(fw * norm));
+                                    *col = track.into();
+                                }
+                            }
+                        }
+                    } else {
+                        // Fixed columns keep their lengths (`0` stays `0`) and percentage columns
+                        // scale proportionally to fill/fit the remaining assignable width.
+                        let positive_weights = sum_pct_target > 0.0;
+                        let fallback_sum: f32 = fixed_percents.iter().flatten().map(|&(p, _)| p.max(0.0)).sum();
+                        let weight_sum = if positive_weights { sum_pct_target } else { fallback_sum };
+                        let norm = if weight_sum > 0.0 && weight_sum < 1.0 { 1.0 / weight_sum } else { 1.0 };
+                        for ((col, pct_entry), target) in
+                            adjusted.grid_template_columns.iter_mut().zip(fixed_percents).zip(pct_targets)
+                        {
+                            if let Some((pct, _)) = pct_entry {
+                                let raw = if positive_weights { target.unwrap_or(0.0) } else { (*pct).max(0.0) };
+                                let track: TrackSizingFunction =
+                                    style_helpers::minmax(style_helpers::length(0.0), style_helpers::fr(raw * norm));
+                                *col = track.into();
+                            }
+                        }
+                    }
+                    return Some(adjusted);
+                }
+            }
+        }
         if ctx.is_fixed || n == 0 {
             return None;
         }
@@ -809,6 +887,9 @@ pub struct TableContext {
     /// `LayoutGridContainer::track_counts`/`resolved_placement` instead of placing the cells on every layout.
     /// `None` when a cell's rows or span are outside what `place_cells` handles; the grid then places them.
     pub placement: Option<CellPlacement>,
+    /// For fixed tables with percentage columns and no auto columns, per-column `(pct, extra)`
+    /// needed to weight excess/deficit distribution when `extra != 0.0`.
+    fixed_percents: Option<Vec<Option<(f32, f32)>>>,
     /// pyro: some cell is aligned on its row's baseline (`TableCell::baseline`).
     baseline_cells: bool,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
@@ -2229,9 +2310,12 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     };
     // Trailing `<col>` columns and trailing span-only empty columns beyond the last column where any
     // cell originates (unless a `<col>` gives them a positive definite width) are dropped in
-    // separated-borders tables so they don't add phantom `border-spacing` (Chromium's `NGTable`;
-    // e.g. `<th colspan="6">` over a 4-column table).
-    let used_columns = if border_collapse == BorderCollapse::Collapse || cursor.origin_columns == 0 {
+    // separated-borders auto tables so they don't add phantom `border-spacing` (Chromium's `NGTable`;
+    // e.g. `<th colspan="6">` over a 4-column table). Fixed tables preserve all columns spanned in
+    // row 0 or declared by `<col>`.
+    let used_columns = if is_fixed {
+        cursor.num_columns.max(column_sizes.len() as u16)
+    } else if border_collapse == BorderCollapse::Collapse || cursor.origin_columns == 0 {
         cursor.num_columns
     } else {
         cursor.origin_columns
@@ -2319,6 +2403,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         single_cell_columns[cell.column as usize] += 1;
     }
     let has_rowspan = cells.iter().any(|cell| cell.rowspan > 1);
+    let mut fixed_percents: Option<Vec<Option<(f32, f32)>>> = None;
     if is_fixed {
         // In the fixed table layout algorithm, percentage column widths resolve against
         // the table's content width minus the horizontal border-spacing between columns,
@@ -2330,6 +2415,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             BorderCollapse::Collapse => 0.0,
         };
         let inner_spacing = spacing_x * num_columns.saturating_sub(1) as f32;
+        let mut raw_percents: Vec<Option<(f32, f32)>> = vec![None; column_sizes.len()];
         let mut percent_track = |percent: f32, extra: f32| -> TrackSizingFunction {
             let extra = extra - percent * inner_spacing;
             if extra == 0.0 {
@@ -2339,11 +2425,13 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             }
         };
 
-        for column in column_sizes.iter_mut() {
+        for (col_idx, column) in column_sizes.iter_mut().enumerate() {
             if column.max.is_auto() {
                 *column = remaining_column;
             } else if column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG {
-                *column = percent_track(column.max.into_raw().value(), 0.0);
+                let pct = column.max.into_raw().value();
+                raw_percents[col_idx] = Some((pct, 0.0));
+                *column = percent_track(pct, 0.0);
             }
         }
 
@@ -2351,24 +2439,39 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         // cell's horizontal padding and border must be added to the column width.
         for (col_idx, percent, extra) in percent_columns {
             if let Some(column) = column_sizes.get_mut(col_idx as usize) {
+                raw_percents[col_idx as usize] = Some((percent, extra));
                 *column = percent_track(percent, extra);
             }
         }
 
-        // When there are no auto (`fr`) columns, excess table width is distributed
-        // to fixed-length columns in proportion to their widths (CSS Tables 3
-        // § "Distributing width to columns"; WPT `fixed-layout-excess-width-distribution-001`):
-        // a track flexing by its own width (`minmax(W, W fr)`) never goes below W and
-        // shares the free space in that proportion, while percentage columns keep their width.
+        // When there are no auto (`fr`) columns:
+        // - If there are percentage columns, fixed columns keep their lengths (`0` stays `0`)
+        //   and percentage columns scale/fill the remaining assignable width proportionally.
+        // - If there are only positive fixed columns, excess width distributes in proportion to
+        //   their lengths (`minmax(W, W fr)`), while `0`-width columns stay `0`.
+        // - If all columns are `0`-width, width is distributed evenly (`minmax(0, 1fr)`).
         let has_auto = column_sizes.iter().any(|c| c.max.into_raw().tag() == taffy::CompactLength::FR_TAG);
-        let has_positive_length = column_sizes
-            .iter()
-            .any(|c| c.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG && c.max.into_raw().value() > 0.0);
-        if !has_auto && has_positive_length {
-            for column in column_sizes.iter_mut() {
-                if column.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
-                    let width = column.max.into_raw().value();
-                    *column = style_helpers::minmax(style_helpers::length(width), style_helpers::fr(width));
+        let has_percent = raw_percents.iter().any(Option::is_some);
+        if !has_auto {
+            if has_percent {
+                fixed_percents = Some(raw_percents);
+            } else {
+                let has_positive_length = column_sizes
+                    .iter()
+                    .any(|c| c.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG && c.max.into_raw().value() > 0.0);
+                if has_positive_length {
+                    for column in column_sizes.iter_mut() {
+                        if column.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
+                            let width = column.max.into_raw().value();
+                            *column = style_helpers::minmax(style_helpers::length(width), style_helpers::fr(width));
+                        }
+                    }
+                } else {
+                    for column in column_sizes.iter_mut() {
+                        if column.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
+                            *column = style_helpers::minmax(style_helpers::length(0.0), style_helpers::fr(1.0));
+                        }
+                    }
                 }
             }
         }
@@ -2648,6 +2751,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         widths: AtomicRefCell::new(CellWidths::default()),
         placed: AtomicRefCell::new(PlacedCells::default()),
         placement,
+        fixed_percents,
         baseline_cells,
         calc_values,
     };
@@ -4090,7 +4194,7 @@ fn collect_table_cells(
                         taffy::CompactLength::PERCENT_TAG => {
                             if is_fixed {
                                 let pct = style.size.width.value() / span_f;
-                                let per_extra = if span > 1 { (extra - span_spacing) / span_f } else { extra };
+                                let per_extra = if span > 1 { 0.0 } else { extra };
                                 percent_columns.push((c, pct, per_extra));
                                 style_helpers::percent(pct)
                             } else {

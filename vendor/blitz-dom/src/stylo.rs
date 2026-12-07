@@ -766,14 +766,15 @@ impl crate::document::BaseDocument {
             return stored.and_then(|(_, eager)| eager);
         }
         // pyro: a scroll pseudo-element with a generated box answers with the box's own style;
-        // a `::scroll-marker` or `::scroll-marker-group` that generates no box has no style
-        // (`getComputedStyle` returns an empty declaration: WPT css-overflow
-        // `target-current-scroll-marker-update`).
+        // a `::scroll-marker` that generates no box has no style (`getComputedStyle` returns an
+        // empty declaration: WPT css-overflow `target-current-scroll-marker-update`), while
+        // `::scroll-marker-group` still computes its style from the rule cascade even on
+        // non-scroll-containers (`scroll-marker-group-003`).
         if pseudo.is_scroll_button() || matches!(*pseudo, PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup) {
             if let Some(style) = self.scroll_pseudo_box_style(node_id, pseudo) {
                 return Some(style);
             }
-            if matches!(*pseudo, PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup) {
+            if *pseudo == PseudoElement::ScrollMarker {
                 return None;
             }
         }

@@ -1490,6 +1490,7 @@ fn determine_flex_base_size(
         };
 
         // pyro: sizing keywords in the min and max cross sizes: the item measured in the cross axis
+        let mut cross_keyword_resolved = false;
         for minimum in [true, false] {
             let keyword = if minimum { child.min_size_keyword.cross(dir) } else { child.max_size_keyword.cross(dir) };
             if !keyword.is_sizing_keyword() {
@@ -1499,9 +1500,28 @@ fn determine_flex_base_size(
             let resolved =
                 resolve_size_keyword(tree, child.node, keyword, dir.cross_axis(), Size::NONE, child_parent_size, stretch);
             if let Some(size) = resolved {
+                cross_keyword_resolved = true;
                 match minimum {
                     true => child.min_size.set_cross(dir, Some(size)),
                     false => child.max_size.set_cross(dir, Some(size)),
+                }
+            }
+        }
+        if cross_keyword_resolved
+            && (child.size_style.main(dir).is_auto()
+                || (child.size_style.main(dir).is_sizing_keyword() && !child.size_style.main(dir).is_stretch()))
+        {
+            if let Some(cross) = child.size.cross(dir) {
+                let clamped = cross.maybe_clamp(child.min_size.cross(dir), child.max_size.cross(dir));
+                if let Some(ratio) = child.natural_ratio {
+                    let padding_border = (child.padding + child.border).sum_axes();
+                    let content_cross = (clamped - padding_border.cross(dir)).max(0.0);
+                    let content_main = if dir.is_row() { content_cross * ratio } else { content_cross / ratio };
+                    child.size.set_main(dir, Some(content_main + padding_border.main(dir)));
+                } else if let Some(ratio) = child.aspect_ratio {
+                    let inner_cross = (clamped - child.ratio_inset.cross(dir)).max(0.0);
+                    let inner_main = if dir.is_row() { inner_cross * ratio } else { inner_cross / ratio };
+                    child.size.set_main(dir, Some(inner_main + child.ratio_inset.main(dir)));
                 }
             }
         }

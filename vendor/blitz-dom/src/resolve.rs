@@ -1965,6 +1965,7 @@ impl BaseDocument {
                     && self.nodes[child_id]
                         .primary_styles()
                         .is_none_or(|s| s.clone_float() == style::computed_values::float::T::None)
+                    && self.flows_in_block(node_id)
                     && self.has_ancestor_scroll_container(node_id)
                 {
                     let c = self.transform_pass_layout(child_id);
@@ -2089,12 +2090,13 @@ impl BaseDocument {
                 _ => (0.0, 0.0),
             };
             let (bl, bt) = ((layout.border.left + gl) as f64, (layout.border.top + gt) as f64);
-            overflow = overflow.union(Rect::new(
+            let grid_rect = Rect::new(
                 (grid.left as f64 + bl) * scale,
                 (grid.top as f64 + bt) * scale,
                 (grid.right as f64 + bl) * scale,
                 (grid.bottom as f64 + bt) * scale,
-            ));
+            );
+            overflow = unite_overflow(overflow, grid_rect.union(scrollport));
         }
 
         // pyro: a right-to-left item's outside marker, painted after its border box's right edge
@@ -2780,6 +2782,37 @@ impl BaseDocument {
             }
         }
         out
+    }
+
+    /// pyro: whether `node_id` is an ordinary in-flow block box inside a block container (not an
+    /// independent formatting context such as a flex/grid item, `flow-root`, or `inline-block`),
+    /// whose overflowing child's end margin can extend an ancestor scroll container.
+    fn flows_in_block(&self, node_id: NodeId) -> bool {
+        use style::values::computed::Overflow;
+        use style::values::specified::box_::{Contain, DisplayInside, DisplayOutside};
+        let node = &self.nodes[node_id];
+        let parent_block = node
+            .layout_parent
+            .get()
+            .or(node.parent)
+            .is_some_and(|p| self.nodes[p].taffy_display() == taffy::Display::Block);
+        if !parent_block {
+            return false;
+        }
+        if node.is_anonymous() {
+            return true;
+        }
+        node.primary_styles().is_some_and(|s| {
+            let d = s.clone_display();
+            !s.writing_mode.is_vertical()
+                && d.inside() == DisplayInside::Flow
+                && d.outside() == DisplayOutside::Block
+                && s.clone_overflow_x() == Overflow::Visible
+                && s.clone_overflow_y() == Overflow::Visible
+                && !s.get_box().used_containment().intersects(Contain::LAYOUT | Contain::PAINT)
+                && s.clone_float() == style::values::computed::Float::None
+                && !crate::layout::multicol::is_multicol_style(&s)
+        })
     }
 
     /// pyro: whether `node_id` has an ancestor scroll container (`overflow: hidden | scroll | auto`,
