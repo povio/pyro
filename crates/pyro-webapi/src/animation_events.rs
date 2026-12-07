@@ -1325,6 +1325,25 @@ fn finish_overlay_exits(page: &Rc<PageDom>) {
 /// sync right before the read's full one (two syncs per read of a changed
 /// document).
 pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
+    // Embedded `<object>` / `<embed>` documents contribute their SVG intrinsic size to the
+    // parent box; refresh their frame documents even when only the child DOM mutated.
+    if let (Ok(dom), Some(hooks)) = (page.dom.try_borrow(), page.hooks()) {
+        if dom.iframe_seen() {
+            let owners: Vec<NodeId> = dom
+                .document_element(page.document())
+                .ok()
+                .flatten()
+                .and_then(|root| dom.descendants(root).ok())
+                .into_iter()
+                .flatten()
+                .filter(|&node| dom.is_document_object(node))
+                .collect();
+            drop(dom);
+            if !owners.is_empty() {
+                hooks.refresh_frame_documents(&owners);
+            }
+        }
+    }
     // Fast path: repeated layout reads (`getBoundingClientRect`, `offset*`,
     // `client*`) within the same unchanged DOM/style stamp when no animations
     // or transitions are tracked and layout is already synced.

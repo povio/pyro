@@ -214,6 +214,26 @@ fn svg_foreign_objects(doc: &BaseDocument, svg: NodeId) -> Vec<NodeId> {
     let mut stack: Vec<NodeId> = doc.nodes[svg].children.iter().rev().copied().collect();
     while let Some(id) = stack.pop() {
         let node = &doc.nodes[id];
+        if node.primary_styles().is_none_or(|s| s.clone_display().is_none()) {
+            continue;
+        }
+        if node.element_data().is_some_and(|e| {
+            e.name.ns == ns!(svg)
+                && matches!(
+                    &*e.name.local,
+                    "defs"
+                        | "symbol"
+                        | "pattern"
+                        | "clipPath"
+                        | "mask"
+                        | "marker"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "filter"
+                )
+        }) {
+            continue;
+        }
         if is_foreign_object(node) {
             out.push(id);
             continue;

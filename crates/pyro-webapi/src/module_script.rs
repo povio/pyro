@@ -82,8 +82,16 @@ pub fn complete_with_base(scope: &Scope<'_>, request: ModuleRequest, text: &str,
         ModuleType::Json => request.resolve_json(scope, text),
         ModuleType::Text => request.resolve_text(scope, text),
         ModuleType::Css => {
-            let url = base_url.or_else(|| Some(request.url()));
-            match crate::css::module_sheet(scope, text, url) {
+            let req_url = request.url().to_owned();
+            let base = base_url.or(Some(req_url.as_str()));
+            let sheet_res = match crate::target::page_of(scope) {
+                Ok(page) => {
+                    let sheet = crate::css_modules::complete_css_module(&page, &req_url, text, base);
+                    crate::css::constructed_wrapper(scope, &sheet)
+                }
+                Err(_) => crate::css::module_sheet(scope, text, base),
+            };
+            match sheet_res {
                 Ok(sheet) => request.resolve_object(scope, sheet),
                 Err(e) => request.reject(scope, &e),
             }

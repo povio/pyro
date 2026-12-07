@@ -20,10 +20,37 @@ fn owner_page(n: &NodeData) -> Rc<PageDom> {
     crate::input::sibling_page_of(n.page(), n.id).unwrap_or_else(|| n.page().clone())
 }
 
+/// SVG 2: an outermost `<svg>` root of an SVG subdocument (`<object>`/`<embed>`/`<iframe>`)
+/// sizes to the container's CSS viewport unless styled otherwise.
+fn nested_svg_root_rect(owner: &PageDom, id: NodeId, mut r: pyro_dom::layout::Rect) -> pyro_dom::layout::Rect {
+    if !owner.is_nested_frame() {
+        return r;
+    }
+    let is_svg_doc_root = {
+        let dom = owner.dom.borrow();
+        let doc = owner.document();
+        dom.is_xml_document(doc)
+            && dom.document_element(doc).ok().flatten() == Some(id)
+            && dom.element(id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "svg")
+            && dom
+                .get_attribute(id, "style")
+                .ok()
+                .flatten()
+                .is_none_or(|s| !s.contains("width") && !s.contains("height"))
+    };
+    if is_svg_doc_root && (r.width > 0.0 || r.height > 0.0) {
+        let layout = owner.layout();
+        r.width = f64::from(layout.inner_width());
+        r.height = f64::from(layout.inner_height());
+    }
+    r
+}
+
 pub(crate) fn bounding_rect<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
     let (page, owner) = (n.page(), &owner_page(n));
     crate::animation_events::layout_flush(owner, n.id);
     let r = owner.layout().bounding_client_rect(&owner.dom.borrow(), n.id);
+    let r = nested_svg_root_rect(owner, n.id, r);
     // HTML-in-Canvas: a drawable element's canvas transform places it (none: as laid out).
     let r = crate::html_in_canvas::transformed_rect(owner, n.id, r);
     crate::canvas::rect_value(s, page, false, r.layout_units())
@@ -35,6 +62,7 @@ pub(crate) fn client_rects<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s
     let rects = owner.layout().client_rects(&owner.dom.borrow(), n.id);
     let mut vals = pyro_js::RootedVec::new();
     for r in rects {
+        let r = nested_svg_root_rect(owner, n.id, r);
         vals.push(s, crate::canvas::rect_value(s, page, false, r.layout_units())?);
     }
     crate::canvas::rect_list(s, page, &vals.iter(s).collect::<Vec<_>>())
@@ -66,6 +94,7 @@ pub(crate) fn range_client_rects(
         Ok(compare(&dom, (node, 0), (start, start_offset)) > 0 && compare(&dom, (node, length(node)?), (end, end_offset)) < 0)
     };
     let mut rects = Vec::new();
+    let mut pending_svg = Vec::new();
     for node in dom.descendants(common).js()? {
         match dom.node_type(node).js()? {
             NodeType::Element => {
@@ -94,17 +123,84 @@ pub(crate) fn range_client_rects(
                 if to < len && low(to) && high(to) {
                     to += 1;
                 }
-                let part = layout.text_range_rects(&dom, node, from.min(to), to.max(from));
-                if part.is_empty() && from == 0 && to == len && len > 0 {
-                    rects.extend(layout.text_rect(&dom, node));
-                } else {
+                let (a, b) = (from.min(to), to.max(from));
+                let part = layout.text_range_rects(&dom, node, a, b);
+                if !part.is_empty() {
                     rects.extend(part);
+                } else if a < b {
+                    pending_svg.push((rects.len(), node, a, b, from == 0 && to == len && len > 0));
+                } else if from == 0 && to == len && len > 0 {
+                    rects.extend(layout.text_rect(&dom, node));
                 }
             }
             _ => {}
         }
     }
+    if !pending_svg.is_empty() {
+        let mut fallback = Vec::with_capacity(pending_svg.len());
+        for &(_, node, _, _, full) in &pending_svg {
+            fallback.push(full.then(|| layout.text_rect(&dom, node)).flatten());
+        }
+        drop(dom);
+        drop(layout);
+        let mut offset = 0usize;
+        for ((idx, node, a, b, _), fb) in pending_svg.into_iter().zip(fallback) {
+            if let Some(r) = svg_text_range_rect(page, node, a, b).or(fb) {
+                rects.insert(idx + offset, r);
+                offset += 1;
+            }
+        }
+    }
     Ok(rects)
+}
+
+fn svg_text_range_rect(page: &Rc<PageDom>, text_node: NodeId, start: u32, end: u32) -> Option<pyro_dom::layout::Rect> {
+    if start >= end {
+        return None;
+    }
+    crate::animation_events::layout_flush(page, text_node);
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let mut cur = dom.parent_element(text_node).ok().flatten();
+    let mut svg_text_el = None;
+    while let Some(id) = cur {
+        let Ok(el) = dom.element(id) else { break };
+        if el.name.ns != markup5ever::ns!(svg) {
+            break;
+        }
+        if &*el.name.local == "text" {
+            svg_text_el = Some(id);
+            break;
+        }
+        cur = dom.parent_element(id).ok().flatten();
+    }
+    let text_el = svg_text_el?;
+    let tlayout = crate::svg_text::layout_of(page, &dom, &layout, text_el);
+    let mut union: Option<(f64, f64, f64, f64)> = None;
+    for (i, c) in tlayout.chars.iter().enumerate() {
+        if c.cont || c.node != text_node || c.offset < start || c.offset >= end {
+            continue;
+        }
+        let r = tlayout.extent(i);
+        union = Some(match union {
+            None => (r.x, r.y, r.x + r.width, r.y + r.height),
+            Some((x0, y0, x1, y1)) => (x0.min(r.x), y0.min(r.y), x1.max(r.x + r.width), y1.max(r.y + r.height)),
+        });
+    }
+    let (x0, y0, x1, y1) = union?;
+    let ctm = pyro_dom::svg_geometry::screen_ctm(&dom, &layout, text_el);
+    let pt = |x: f64, y: f64| (ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]);
+    let corners = [pt(x0, y0), pt(x1, y0), pt(x0, y1), pt(x1, y1)];
+    let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    Some(pyro_dom::layout::Rect {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(0.0),
+        height: (max_y - min_y).max(0.0),
+    })
 }
 
 /// Range geometry for (start container, start offset, end container, end
@@ -149,6 +245,9 @@ pub(crate) fn range_rect<'s>(
         }
         if t == start && start == end {
             if let Some(rect) = page.layout().text_range_rect(&page.dom.borrow(), t, start_offset, end_offset) {
+                return crate::canvas::rect_value(s, page, false, rect.layout_units());
+            }
+            if let Some(rect) = svg_text_range_rect(page, t, start_offset.min(end_offset), end_offset.max(start_offset)) {
                 return crate::canvas::rect_value(s, page, false, rect.layout_units());
             }
         }

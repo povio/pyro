@@ -3249,7 +3249,10 @@ impl ModuleFetcher for PageModuleFetcher {
                     ..ScriptFetch::default()
                 };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
-            } else if opts.credentials.is_some() {
+            } else if ty == ModuleType::Css && opts.credentials.is_none() {
+                let opts = ScriptFetch { module: Some(ty), ..opts };
+                b.fetch_imported_module(page, url, opts, Box::new(complete));
+            } else if ty != ModuleType::JavaScript || opts.credentials.is_some() {
                 let opts = ScriptFetch { module: Some(ty), ..opts };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
             } else {
@@ -5458,6 +5461,7 @@ impl Browser {
     /// cryptographic nonce were taken at its end tag (`source`, `nonce`),
     /// before blocking stylesheets held it.
     fn prepare_script_with(&mut self, page: FrameKey, node: NodeId, source: Option<String>, nonce: Option<String>) {
+        self.flush_pending_shadow_adopted(page);
         let Some(load) = self.doc(page).and_then(|p| p.filter_map(|p| p.load.as_ref())) else { return };
         let dom = load.dom.clone();
         let base = load.url.clone();
@@ -6968,6 +6972,7 @@ impl Browser {
             }
         }
         if let (true, Some(dom)) = (container_load, &frame.page_dom) {
+            self.flush_pending_shadow_adopted(page);
             pyro_webapi::lifecycle::finish_load(dom, dom.document());
         }
         if let Some(parent) = parent_key {
@@ -7746,10 +7751,16 @@ fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::Scri
 fn register_import_map_str(scope: &pyro_js::Scope<'_>, source: &str, base: &str) -> bool {
     match scope.add_import_map(source, base) {
         Ok(warnings) => {
+            if let Ok(page) = pyro_webapi::target::page_of(scope) {
+                pyro_webapi::css_modules::record_import_map(&page, source, base);
+            }
             warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}")));
             true
         }
         Err(JsError::Unsupported(what)) => {
+            if let Ok(page) = pyro_webapi::target::page_of(scope) {
+                pyro_webapi::css_modules::record_import_map(&page, source, base);
+            }
             scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}"));
             false
         }
@@ -7757,6 +7768,69 @@ fn register_import_map_str(scope: &pyro_js::Scope<'_>, source: &str, base: &str)
             scope.report_exception(&e);
             false
         }
+    }
+}
+
+impl Browser {
+    pub(crate) fn flush_pending_shadow_adopted(&mut self, page: FrameKey) {
+        if self
+            .doc(page)
+            .is_some_and(|d| d.main_frame.page_dom.as_ref().is_some_and(|dom| dom.dom.borrow().has_pending_shadow_adopted()))
+        {
+            self.flush_pending_import_maps(page);
+            if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+                pyro_webapi::css_modules::drain_shadow_adopted(&dom);
+            }
+        }
+    }
+
+    pub(crate) fn fetch_css_module_for_shadow(&mut self, page: FrameKey, url: String) {
+        let Some((bindings, loader_id, base)) = self.doc(page).and_then(|d| {
+            let p = d.main_frame.page_dom.clone()?;
+            Some((p, d.main_frame.loader_id.clone(), d.main_frame.base_url.clone()))
+        }) else {
+            return;
+        };
+        if bindings.is_disposed() || pyro_webapi::css_modules::has_css_module(&bindings, &url) {
+            return;
+        }
+        let doc_id = bindings.document();
+        let opts = ScriptFetch {
+            module: Some(ModuleType::Css),
+            referrer: Some(base),
+            ..ScriptFetch::default()
+        };
+        let fetch_url = url.clone();
+        self.fetch_imported_module(
+            page,
+            url,
+            opts,
+            Box::new(move |b, res| {
+                if b.doc(page).is_none_or(|d| d.main_frame.loader_id != loader_id)
+                    || bindings.is_disposed()
+                    || bindings.document() != doc_id
+                {
+                    return;
+                }
+                match res {
+                    Ok(text) => {
+                        let response_base = b
+                            .doc(page)
+                            .and_then(|p| p.preloads.script_response_url(&fetch_url))
+                            .unwrap_or_else(|| fetch_url.clone());
+                        pyro_webapi::css_modules::complete_css_module(
+                            &bindings,
+                            &fetch_url,
+                            &text,
+                            Some(&response_base),
+                        );
+                    }
+                    Err(_) => {
+                        pyro_webapi::css_modules::fail_css_module(&bindings, &fetch_url);
+                    }
+                }
+            }),
+        );
     }
 }
 

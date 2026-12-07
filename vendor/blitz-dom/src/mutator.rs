@@ -784,7 +784,14 @@ impl DocumentMutator<'_> {
         }
         match tag.as_deref() {
             Some("iframe" | "frame") if set || node_is_in_document => self.load_iframe(node_id),
-            Some("object" | "embed") if set => self.load_iframe(node_id),
+            Some("object" | "embed") if set => {
+                self.load_iframe(node_id);
+                if node_is_in_document {
+                    let node = &mut self.doc.nodes[node_id];
+                    node.insert_damage(ALL_DAMAGE);
+                    node.mark_ancestors_dirty();
+                }
+            }
             Some("object" | "embed") => {
                 self.remove_sub_document(node_id);
                 self.load_image(node_id);

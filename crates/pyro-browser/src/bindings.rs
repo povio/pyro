@@ -229,6 +229,17 @@ impl PageHooks for Hooks {
         crate::update_same_origin_frame_documents_of(&host, top.as_ref(), self.page, owners);
     }
 
+    fn fetch_css_module(&self, url: &str) {
+        let page = self.page;
+        let loader = self.loader.clone();
+        let url = url.to_owned();
+        self.sched.post(TaskSource::Networking, move |b| {
+            if b.doc(page).is_some_and(|d| d.main_frame.loader_id == loader) {
+                b.fetch_css_module_for_shadow(page, url);
+            }
+        });
+    }
+
     fn refresh_transition_frame_documents(&self) -> Vec<pyro_dom::geometry::TransitionFrame> {
         let Some(host) = self.frames.upgrade() else { return Vec::new() };
         if !host.matches(self.page, &self.loader) {

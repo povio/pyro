@@ -212,6 +212,14 @@ enum JournalMode {
     Disabled,
 }
 
+/// CSS Images 3 intrinsic dimensions of an image element (`<svg:image>`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct IntrinsicDims {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub ratio: Option<f64>,
+}
+
 pub struct Dom {
     pub(crate) blob_hyperlinks: Option<Box<crate::blob_hyperlinks::BlobHyperlinks>>,
     /// Process-unique id (caches keyed by DOM identity and `version`).
@@ -357,6 +365,9 @@ pub struct Dom {
     /// Shadow roots adopted into an unrelated document whose `adoptedStyleSheets`
     /// must be cleared per the Constructable Stylesheets spec.
     cleared_adopted_shadow_roots: Vec<NodeId>,
+    /// Declarative shadow roots whose `shadowrootadoptedstylesheets` specifiers
+    /// still need to be resolved and adopted.
+    pending_shadow_adopted: Vec<(NodeId, String)>,
     pub(crate) mutation: MutationState,
     /// Ranges to adjust on mutation (`crate::live_range`); empty when none exists.
     pub(crate) live_ranges: Vec<std::rc::Weak<crate::live_range::LiveRange>>,
@@ -433,6 +444,8 @@ pub struct Dom {
     pub(crate) nonces: crate::nonce::NonceState,
     /// Natural sizes of loaded `<img>` elements, set by the embedder.
     natural_sizes: rustc_hash::FxHashMap<NodeId, (f64, f64)>,
+    /// Intrinsic dimensions `(width, height, ratio)` for CSS Images 3 default sizing (`<svg:image>`).
+    intrinsic_dims: rustc_hash::FxHashMap<NodeId, IntrinsicDims>,
     /// `naturalWidth`/`naturalHeight` where they differ from what layout uses: an SVG image's
     /// natural dimensions completed against the default object size (CSS Images 3).
     reported_natural_sizes: rustc_hash::FxHashMap<NodeId, (f64, f64)>,
@@ -525,6 +538,7 @@ impl Dom {
             shadow_roots: 0,
             pending_inline_handlers: Vec::new(),
             cleared_adopted_shadow_roots: Vec::new(),
+            pending_shadow_adopted: Vec::new(),
             base_seen: false,
             viewport_meta_version: 0,
             parsing_written: false,
@@ -567,6 +581,7 @@ impl Dom {
             details: Default::default(),
             nonces: Default::default(),
             natural_sizes: Default::default(),
+            intrinsic_dims: Default::default(),
             reported_natural_sizes: Default::default(),
             svg_intrinsic_sizes: Default::default(),
             image_sources: Default::default(),
@@ -669,6 +684,10 @@ impl Dom {
     pub fn smil_seen(&self) -> bool {
         self.smil_seen
     }
+    /// Whether a frame-embedding element (`<iframe>`, `<object>`, `<embed>`) was ever created.
+    pub fn iframe_seen(&self) -> bool {
+        self.iframe_seen
+    }
 
     /// Whether a `style` attribute that mentions `transition` was ever set or parsed in this
     /// store: its elements' style changes may start transitions (React and UI kits set
@@ -683,6 +702,29 @@ impl Dom {
     pub fn natural_size(&self, el: NodeId) -> Option<(f64, f64)> {
         self.check(el).ok()?;
         self.natural_sizes.get(&el).copied()
+    }
+    /// CSS Images 3 intrinsic dimensions (`width`, `height`, `ratio`) for `el`, falling back to [`Self::natural_size`].
+    pub fn intrinsic_dims(&self, el: NodeId) -> Option<IntrinsicDims> {
+        self.check(el).ok()?;
+        self.intrinsic_dims.get(&el).copied().or_else(|| {
+            self.natural_sizes.get(&el).map(|&(w, h)| IntrinsicDims {
+                width: Some(w),
+                height: Some(h),
+                ratio: (w > 0.0 && h > 0.0).then_some(w / h),
+            })
+        })
+    }
+    /// Records or clears CSS Images 3 intrinsic dimensions of `el`.
+    pub fn set_intrinsic_dims(&mut self, el: NodeId, dims: Option<IntrinsicDims>) {
+        let Ok(i) = self.check(el) else { return };
+        let changed = match dims {
+            Some(d) => self.intrinsic_dims.insert(el, d) != Some(d),
+            None => self.intrinsic_dims.remove(&el).is_some(),
+        };
+        if changed {
+            self.bump();
+            self.note(Change::Attr(i, 0, false));
+        }
     }
     /// `naturalWidth` and `naturalHeight` of an image element: [`Dom::set_reported_natural_size`]'s
     /// value, else its [`Dom::natural_size`].
@@ -2717,6 +2759,12 @@ impl Dom {
 
     /// Whether `i`'s root is a shadow root (a bit kept by `tree_scope`).
     #[inline]
+    /// Whether `id` is in a user-agent shadow tree (e.g. an SVG `<use>` instance).
+    pub fn is_in_ua_shadow_tree(&self, id: NodeId) -> bool {
+        self.check(id).is_ok_and(|i| self.in_ua_shadow_tree(i))
+    }
+
+    #[inline]
     /// Whether `i` is in a user-agent shadow tree (a `<use>` instance), at
     /// any depth of shadow trees.
     pub(crate) fn in_ua_shadow_tree(&self, mut i: u32) -> bool {
@@ -4030,7 +4078,7 @@ impl Dom {
                     registry
                 };
                 self.n_mut(i).owner_doc = doc;
-                if shadow_flags.is_some() && !same_template_family {
+                if shadow_flags.is_some() && !same_template_family && !self.is_fragment_parse_host(old) {
                     let sr_id = self.id_of(i);
                     self.cleared_adopted_shadow_roots.push(sr_id);
                 }
@@ -4177,6 +4225,35 @@ impl Dom {
 
     pub fn take_cleared_adopted_shadow_roots(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.cleared_adopted_shadow_roots)
+    }
+
+    pub fn has_pending_shadow_adopted(&self) -> bool {
+        !self.pending_shadow_adopted.is_empty()
+    }
+
+    pub fn push_pending_shadow_adopted(&mut self, shadow_root: NodeId, specifiers: String) {
+        if specifiers.split_ascii_whitespace().next().is_some() {
+            self.pending_shadow_adopted.push((shadow_root, specifiers));
+            self.touch_hook();
+        }
+    }
+
+    pub fn take_pending_shadow_adopted(&mut self, doc: NodeId) -> Vec<(NodeId, String)> {
+        if self.pending_shadow_adopted.is_empty() {
+            return Vec::new();
+        }
+        let Ok(d) = self.check(doc) else { return Vec::new() };
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for (sr, spec) in std::mem::take(&mut self.pending_shadow_adopted) {
+            if self.check(sr).is_ok_and(|i| self.n(i).owner_doc == d) {
+                taken.push((sr, spec));
+            } else if self.check(sr).is_ok() {
+                kept.push((sr, spec));
+            }
+        }
+        self.pending_shadow_adopted = kept;
+        taken
     }
 
     /// The pending entries whose node document is `doc`. One `Dom` holds the documents of every
@@ -4350,13 +4427,21 @@ impl Dom {
         // A clonable shadow tree comes along, even in a shallow clone.
         let src_sr = self.n(n).element().map_or(NIL, |e| e.shadow_root);
         if src_sr != NIL {
-            if let NodeKind::Fragment(FragmentData { shadow: Some(mode), flags, ref reference_target, .. }) = self.n(src_sr).kind {
+            if let NodeKind::Fragment(FragmentData { shadow: Some(mode), flags, ref reference_target, ref ids, .. }) = self.n(src_sr).kind {
                 if flags & shadow_flags::CLONABLE != 0 {
                     let reference_target = reference_target.clone();
+                    let adopted_stylesheets = ids.as_deref().and_then(|s| s.adopted_stylesheets.clone());
                     // The copy is as available to its host's ElementInternals as the original (Chrome): the host's constructor runs after the clone.
                     let dst_sr = self.new_shadow_root(copy, mode, flags);
                     if let NodeKind::Fragment(f) = &mut self.n_mut(dst_sr).kind {
                         f.reference_target = reference_target;
+                        if let Some(scope) = f.ids.as_deref_mut() {
+                            scope.adopted_stylesheets = adopted_stylesheets.clone();
+                        }
+                    }
+                    if let Some(raw) = adopted_stylesheets {
+                        let dst_id = self.id_of(dst_sr);
+                        self.push_pending_shadow_adopted(dst_id, raw);
                     }
                     let registry = self.registry_idx(src_sr);
                     let registry = if registry == RegistryAssociation::Default { self.registry_idx(doc).effective_global() } else { registry };

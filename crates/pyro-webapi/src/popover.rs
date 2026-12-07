@@ -143,15 +143,14 @@ fn fire_toggle(
     cancelable: bool,
     source: Option<NodeId>,
 ) -> bool {
+    let source_present = source.is_some();
     let (key, source) = {
         let dom = page.dom.borrow();
         (dom.node_key(el), source.and_then(|s| dom.node_key(s)))
     };
     let Some(key) = key else { return true };
     let ev = EventCore::trusted(page, EventInterface::ToggleEvent, ty, false, cancelable);
-    if source.is_some() {
-        ev.state.borrow_mut().composed = true;
-    }
+    ev.state.borrow_mut().composed = source_present;
     {
         let mut f = ev.fields.borrow_mut();
         f.old_state = state_name(old).into();

@@ -2570,12 +2570,14 @@ impl SvgLengthData {
                     .ok()
                     .flatten()
                     .map(str::to_owned);
+                let non_negative = matches!(a.attr, "width" | "height" | "r" | "rx" | "ry" | "fr");
                 let base = raw.as_deref()
                     .and_then(|raw| {
                         parse_svg_length(raw)
                             .or_else(|| {
                                 eval_svg_calc(raw, &|k| Self::attribute_factor(el, a.dir, k)).map(|v| (v, 0))
                             })
+                            .filter(|(v, _)| !non_negative || *v >= 0.0)
                             .or_else(|| is_css_var_length(raw).then_some((0.0, 0)))
                     })
                     .or_else(|| parse_svg_length(a.initial))
@@ -2995,8 +2997,9 @@ pub fn matrix_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<[f64; 6]> {
     Ok(matrix.get())
 }
 
-/// `createSVGTransformFromMatrix`, `SVGTransform.setMatrix`, `SVGMatrix.multiply`'s `optional DOMMatrix2DInit`:
-/// an `SVGMatrix` (or any object with `a`..`f` / `m11`..`m42`, identity by default; null/undefined is identity).
+/// `optional DOMMatrix2DInit` (`SVGSVGElement.createSVGTransformFromMatrix`,
+/// `SVGTransform.setMatrix`, `SVGMatrix.multiply`): an `SVGMatrix`, `undefined`/`null` (the
+/// identity), or any object with `a`..`f` and/or `m11`..`m42` (validated with SameValueZero).
 pub fn matrix_init_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<[f64; 6]> {
     if let Some(matrix) = s.unwrap::<SvgMatrix>(value) {
         return Ok(matrix.get());
@@ -3007,30 +3010,31 @@ pub fn matrix_init_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<[f64; 6
     let Some(init) = value.as_object() else {
         return Err(JsError::Type("The provided value is not of type 'DOMMatrix2DInit'.".into()));
     };
-    let pairs = [("a", "m11"), ("b", "m12"), ("c", "m21"), ("d", "m22"), ("e", "m41"), ("f", "m42")];
+    const SHORT: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    const LONG: [&str; 6] = ["m11", "m12", "m21", "m22", "m41", "m42"];
     let mut short = [None; 6];
-    let mut long = [None; 6];
-    for (slot, (name, _)) in short.iter_mut().zip(&pairs) {
+    for (slot, name) in short.iter_mut().zip(SHORT) {
         let member = init.get_atom(name)?;
         if !member.is_undefined() {
-            *slot = Some(transform_number(member)?);
-        }
-    }
-    for (slot, (_, name)) in long.iter_mut().zip(&pairs) {
-        let member = init.get_atom(name)?;
-        if !member.is_undefined() {
-            *slot = Some(transform_number(member)?);
+            *slot = Some(member.to_number()?);
         }
     }
     let mut matrix = IDENTITY_MATRIX;
-    for (i, ((sv, lv), (sname, lname))) in short.into_iter().zip(long).zip(&pairs).enumerate() {
-        if let (Some(a), Some(b)) = (sv, lv) {
-            if !(a == b || (a.is_nan() && b.is_nan())) {
-                return Err(JsError::Type(format!("The '{sname}' property should equal the '{lname}' property.").into()));
+    for (i, ((slot, short_val), long_name)) in matrix.iter_mut().zip(short).zip(LONG).enumerate() {
+        let member = init.get_atom(long_name)?;
+        let long_val = if !member.is_undefined() { Some(member.to_number()?) } else { None };
+        match (short_val, long_val) {
+            (Some(a), Some(m)) => {
+                // SameValueZero: 0 == -0 is true, NaN == NaN is true.
+                if !(a == m || (a.is_nan() && m.is_nan())) {
+                    return Err(JsError::Type(
+                        format!("Failed to parse 'DOMMatrix2DInit': '{}' and '{}' disagree.", SHORT[i], long_name).into(),
+                    ));
+                }
+                *slot = a;
             }
-        }
-        if let Some(v) = lv.or(sv) {
-            matrix[i] = v;
+            (Some(v), None) | (None, Some(v)) => *slot = v,
+            (None, None) => {}
         }
     }
     Ok(matrix)
@@ -3772,6 +3776,20 @@ impl SvgPointData {
             }
             Self::Translate(node) => {
                 let mut dom = node.page.dom.borrow_mut();
+                let mut cur = dom.parent_element(node.id).ok().flatten();
+                while let Some(pid) = cur {
+                    let Ok(pe) = dom.element(pid) else { break };
+                    if pe.namespace() != &markup5ever::ns!(svg) || &*pe.name.local == "foreignObject" {
+                        break;
+                    }
+                    if &*pe.name.local == "svg" {
+                        return Err(JsError::dom(
+                            "NoModificationAllowedError",
+                            "SVGSVGElement.currentTranslate is read-only on non-outermost SVG elements.",
+                        ));
+                    }
+                    cur = dom.parent_element(pid).ok().flatten();
+                }
                 let (x, y, scale) = dom.svg_pan(node.id);
                 let position = if horizontal { (f64::from(value), y, scale) } else { (x, f64::from(value), scale) };
                 dom.set_svg_pan(node.id, position);

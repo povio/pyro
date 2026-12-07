@@ -52,6 +52,8 @@ pub(crate) struct CharBox {
     pub descent: f64,
     /// `rotate`, in degrees.
     pub rotate: f64,
+    /// Writing-mode / orientation offset already reflected in [`Self::extent`].
+    base_rotate: f64,
     pub vertical: bool,
     /// The inline axis points up (`sideways-lr`).
     pub backward: bool,
@@ -123,7 +125,7 @@ impl TextLayout {
             let c = &self.chars[i];
             // The point in the (unrotated) frame of the character's origin.
             let (dx, dy) = (x - c.start.0, y - c.start.1);
-            let (sin, cos) = (-c.rotate).to_radians().sin_cos();
+            let (sin, cos) = (-(c.rotate - c.base_rotate)).to_radians().sin_cos();
             let p = (c.start.0 + dx * cos - dy * sin, c.start.1 + dx * sin + dy * cos);
             let r = self.extent(i);
             if p.0 >= r.x && p.0 <= r.x + r.width && p.1 >= r.y && p.1 <= r.y + r.height {
@@ -169,6 +171,7 @@ struct ElStyle {
     letter_spacing: f32,
     word_spacing: f32,
     vertical: bool,
+    sideways: bool,
     backward: bool,
     upright: bool,
     mixed: bool,
@@ -326,6 +329,27 @@ fn build_layout(page: &PageDom, dom: &Dom, layout: &Layout, root: NodeId) -> Tex
     b.build()
 }
 
+/// Writing-mode and `text-orientation` glyph rotation relative to horizontal,
+/// or relative to the path tangent when laid out on `<textPath>`.
+fn glyph_orientation_rotation(st: &ElStyle, ch: char, on_path: bool) -> f64 {
+    let is_upright = !st.sideways && (st.upright || (st.mixed && is_upright_char(ch)));
+    if on_path {
+        if st.backward {
+            180.0
+        } else if st.vertical && is_upright {
+            -90.0
+        } else {
+            0.0
+        }
+    } else if st.backward {
+        -90.0
+    } else if st.sideways || (st.vertical && !is_upright) {
+        90.0
+    } else {
+        0.0
+    }
+}
+
 fn is_upright_char(c: char) -> bool {
     matches!(c as u32,
         0x1100..=0x11FF | 0x2E80..=0x303F | 0x3040..=0x30FF | 0x3100..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF
@@ -398,6 +422,7 @@ impl<'a> Builder<'a> {
             letter_spacing: px_value(&prop("letter-spacing")),
             word_spacing: px_value(&prop("word-spacing")),
             vertical,
+            sideways,
             backward: mode == "sideways-lr",
             upright: !sideways && orientation.trim() == "upright",
             mixed: !sideways && orientation.trim() != "sideways",
@@ -685,6 +710,7 @@ impl<'a> Builder<'a> {
         // `text-anchor` applied) is laid along the path. A character's glyph sits with the middle of its
         // advance on the path (SVG 2 11.7.2), turned to the path's direction there; beyond either end of
         // the path it continues along the end's direction. `dy` moves it across the path.
+        let mut on_path = vec![false; n];
         for &tp in &self.paths {
             let (s, e) = self.range_of(tp);
             let run: Vec<usize> = (s..e.min(n)).filter(|&i| !entries[i].cont).collect();
@@ -704,18 +730,22 @@ impl<'a> Builder<'a> {
                 let back = adv[i] / 2.0;
                 pos[i] = (x + cos * (past - back) - sin * across, y + sin * (past - back) + cos * across);
                 rot[i] += angle;
+                on_path[i] = true;
             }
         }
         // The marks and second halves of pairs sit where their cluster does.
         for i in 0..n {
             if entries[i].cont {
                 pos[i] = pos[i - 1];
+                rot[i] = rot[i - 1];
+                on_path[i] = on_path[i - 1];
             }
         }
 
         let chars = (0..n)
             .map(|i| {
                 let st = &styles[i];
+                let ch = entries[i].ch;
                 let shift = match st.baseline.as_str() {
                     "hanging" => ascent[i] * 0.8,
                     "middle" => st.size * 0.25,
@@ -725,6 +755,7 @@ impl<'a> Builder<'a> {
                     "text-after-edge" | "text-bottom" | "ideographic" | "bottom" => -descent[i],
                     _ => 0.0,
                 } + st.baseline_shift;
+                let orientation_rot = glyph_orientation_rotation(st, ch, on_path[i]);
                 CharBox {
                     node: entries[i].node,
                     offset: entries[i].offset,
@@ -733,7 +764,8 @@ impl<'a> Builder<'a> {
                     adv: adv[i],
                     ascent: ascent[i],
                     descent: descent[i],
-                    rotate: rot[i],
+                    rotate: rot[i] + orientation_rot,
+                    base_rotate: orientation_rot,
                     vertical: st.vertical,
                     backward: st.backward,
                     shift,

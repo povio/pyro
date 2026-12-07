@@ -2166,7 +2166,7 @@ impl Layout {
 
     /// `el`'s memoized computed style (the default without one: static,
     /// not `display: contents`, ...).
-    fn computed(&self, dom: &Dom, el: NodeId) -> ComputedStyle {
+    pub(crate) fn computed(&self, dom: &Dom, el: NodeId) -> ComputedStyle {
         self.style.computed(dom, el).unwrap_or_default()
     }
 
@@ -2191,7 +2191,7 @@ impl Layout {
         self.sync_before_rect_query(dom);
         // (Its box first: it renders skipped `content-visibility: auto` contents it is in.)
         let _ = self.layout_box(dom, el);
-        if !self.is_visible(dom, el) {
+        if !self.is_visible(dom, el) || crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
             return Rect::default();
         }
         self.bounding_client_rect_for_visible(dom, el)
@@ -2603,7 +2603,10 @@ impl Layout {
     /// The bounding rect, or `None` when the element isn't rendered.
     pub fn client_rect(&self, dom: &Dom, el: NodeId) -> Option<Rect> {
         self.sync_before_rect_query(dom);
-        self.is_visible(dom, el).then(|| self.bounding_client_rect_for_visible(dom, el))
+        if !self.is_visible(dom, el) || crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
+            return None;
+        }
+        Some(self.bounding_client_rect_for_visible(dom, el))
     }
 
     /// `el`'s CSS boxes as quads in client coordinates (CDP

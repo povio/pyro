@@ -3113,9 +3113,9 @@ impl Node {
                     | "stroke" | "stroke-width" | "stroke-opacity" | "stroke-linecap"
                     | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset"
                     | "opacity" | "color" | "visibility" | "display"
-                    | "font-family" | "font-size" | "font-weight" | "font-style" | "font-stretch"
+                    | "font-family" | "font-size" | "font-size-adjust" | "font-weight" | "font-style" | "font-stretch"
                     | "font-variant"
-                    | "letter-spacing" | "word-spacing" | "text-anchor" | "text-decoration"
+                    | "letter-spacing" | "word-spacing" | "white-space" | "text-anchor" | "text-decoration"
                     | "dominant-baseline" | "alignment-baseline" | "baseline-shift"
                     | "paint-order" | "vector-effect" | "shape-rendering" | "text-rendering"
                     | "clip-rule" | "color-interpolation" | "color-interpolation-filters" | "cursor"
@@ -3129,18 +3129,23 @@ impl Node {
                 }
             }
 
-            // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
-            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
-            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
+            // SVG 2 (coords.html#TransformProperty): `transform` (on graphics/container elements
+            // and outermost `<svg>`), `patternTransform` (`<pattern>`), and `gradientTransform`
+            // (`<linearGradient>` / `<radialGradient>`) are presentation attributes for `transform`.
             #[cfg(feature = "svg")]
             {
-                if elem.name.ns == ns!(svg)
-                    && *tag == local_name!("svg")
+                let is_transform_attr = elem.name.ns == ns!(svg)
                     && attr.name.ns == ns!()
-                    && *name == local_name!("transform")
-                    && !self.parent.is_some_and(|parent| {
-                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
-                    })
+                    && match (&**tag, &**name) {
+                        ("pattern", "patternTransform")
+                        | ("linearGradient" | "radialGradient", "gradientTransform") => true,
+                        ("svg", "transform") => !self.parent.is_some_and(|parent| {
+                            self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                        }),
+                        (t, "transform") if !matches!(t, "pattern" | "linearGradient" | "radialGradient") => true,
+                        _ => false,
+                    };
+                if is_transform_attr
                     && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
                 {
                     for declaration in parse_svg_presentation_attr("transform", &matrix) {

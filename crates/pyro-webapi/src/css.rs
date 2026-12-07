@@ -2583,7 +2583,7 @@ impl JsClass for CssCounterStyleRule {
 /// where a document or shadow root adopts it (`adoptedStyleSheets`).
 pub struct Constructed {
     /// Its id in the style engine's adopted sheets.
-    id: u64,
+    pub(crate) id: u64,
     page: Weak<PageDom>,
     /// Its constructor document: only that document and its shadow roots
     /// adopt it.
@@ -2611,31 +2611,11 @@ pub struct ImportInfo {
 }
 
 impl Constructed {
-    fn new(page: &Rc<PageDom>, media: String, disabled: bool) -> Rc<Constructed> {
-        static NEXT_SHEET: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_SHEET.fetch_add(1, Ordering::Relaxed);
-        Rc::new(Constructed {
-            id,
-            page: Rc::downgrade(page),
-            document: page.document(),
-            identity: IdentityKey((1 << 56) | (1 << 52), id),
-            model: Rc::new(SheetModel {
-                source: RefCell::default(),
-                edited: Cell::new(false),
-                list: RuleList::default(),
-                namespaces: RefCell::default(),
-                checked: Cell::new(0),
-                margins: RefCell::default(),
-                generation: Cell::new(None),
-            }),
-            media: RefCell::new(media_text(&media)),
-            disabled: Cell::new(disabled),
-            import: None,
-            base_url: None,
-        })
+    pub(crate) fn new(page: &Rc<PageDom>, media: String, disabled: bool) -> Rc<Constructed> {
+        Self::new_with_base(page, media, disabled, None)
     }
 
-    fn new_with_base(page: &Rc<PageDom>, media: String, disabled: bool, base_url: Option<String>) -> Rc<Constructed> {
+    pub(crate) fn new_with_base(page: &Rc<PageDom>, media: String, disabled: bool, base_url: Option<String>) -> Rc<Constructed> {
         static NEXT_SHEET: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_SHEET.fetch_add(1, Ordering::Relaxed);
         Rc::new(Constructed {
@@ -2699,7 +2679,7 @@ impl Constructed {
 
     /// The text the style engine applies: the rules (inside the sheet's
     /// `@media`), nothing while disabled.
-    fn applied_text(&self) -> Rc<str> {
+    pub(crate) fn applied_text(&self) -> Rc<str> {
         let source = self.model.source.borrow();
         let media = self.media.borrow();
         if self.disabled.get() || source.is_empty() {
@@ -2738,7 +2718,7 @@ impl Constructed {
 
     /// `replace(text)`/`replaceSync(text)`: the rules of `text`, but
     /// `@import`s, which constructed sheets do not load.
-    fn replace(&self, text: &str) {
+    pub(crate) fn replace(&self, text: &str) {
         let mut namespaces = Vec::new();
         let rules = parse_rules(text, &mut namespaces)
             .into_iter()
@@ -3147,7 +3127,7 @@ fn resolve_css_urls(source: &str, base: &str) -> String {
     out
 }
 
-fn constructed_wrapper<'s>(s: &Scope<'s>, c: &Rc<Constructed>) -> JsResult<Object<'s>> {
+pub(crate) fn constructed_wrapper<'s>(s: &Scope<'s>, c: &Rc<Constructed>) -> JsResult<Object<'s>> {
     if let Some(o) = s.lookup_identity(c.identity) {
         return Ok(o);
     }
@@ -3622,7 +3602,7 @@ pub(crate) fn style_sheets<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s
 /// Hidden on a document's or shadow root's wrapper: its `adoptedStyleSheets`
 /// array (a proxy) and the array behind it.
 const ADOPTED: &str = "__lpAdoptedSheets";
-const ADOPTED_TARGET: &str = "__lpAdoptedSheetsTarget";
+pub(crate) const ADOPTED_TARGET: &str = "__lpAdoptedSheetsTarget";
 /// Hidden on `navigator`: the realm's proxy factory, made on first use.
 const ADOPTED_FACTORY: &str = "lpAdoptedSheetsArray";
 
@@ -3695,7 +3675,7 @@ const ADOPTED_SET_INDEX_JS: &str = r#"(function (t, i, v) {
 })"#;
 const ADOPTED_SET_INDEX: &str = "lpAdoptedSheetsSetIndex";
 
-fn define_adopted_index(s: &Scope<'_>, page: &Rc<PageDom>, target: Object<'_>, i: u32, v: Value<'_>) -> JsResult<()> {
+pub(crate) fn define_adopted_index(s: &Scope<'_>, page: &Rc<PageDom>, target: Object<'_>, i: u32, v: Value<'_>) -> JsResult<()> {
     let navigator = crate::window::navigator(s, page)?
         .as_object()
         .ok_or_else(|| JsError::Type("adoptedStyleSheets is unavailable".into()))?;
@@ -3753,7 +3733,7 @@ fn adoptable(s: &Scope<'_>, page: &PageDom, scope: NodeId, v: Value<'_>) -> JsRe
 }
 
 /// `scope` adopts `sheets`, in order.
-fn adopt(page: &PageDom, scope: NodeId, sheets: Vec<Rc<Constructed>>) {
+pub(crate) fn adopt(page: &PageDom, scope: NodeId, sheets: Vec<Rc<Constructed>>) {
     let texts = sheets.iter().map(|c| (c.id, c.applied_text())).collect();
     if sheets.is_empty() {
         page.adopted_sheets.borrow_mut().remove(&scope);
@@ -3772,7 +3752,9 @@ fn adoptable_list(s: &Scope<'_>, page: &PageDom, scope: NodeId, list: Object<'_>
 /// `adoptedStyleSheets` of the document or shadow root `n`: one array per
 /// scope and realm, made on first read.
 pub(crate) fn adopted_style_sheets<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
+    crate::css_modules::drain_shadow_adopted(n.page());
     drain_cleared_adopted_sheets(s, n.page());
+    crate::css_modules::flush_adopted_js_sync(s, n.page());
     let holder = crate::node::wrap_node(s, n.page(), n.id)?;
     if let Some(array) = s.get_hidden(holder, ADOPTED)? {
         return Ok(array);

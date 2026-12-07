@@ -27,6 +27,7 @@ pub enum EventInterface {
     InputEvent,
     CompositionEvent,
     TextEvent,
+    TimeEvent,
     BeforeUnloadEvent,
     TimeEvent,
     DeviceMotionEvent,
@@ -130,6 +131,8 @@ pub struct EventFields {
     pub button: i16,
     pub buttons: u16,
     pub related_target: Option<TargetKey>,
+    /// Related target in another same-origin document (cross-document pointer boundary events).
+    pub(crate) related_target_doc: Option<(std::rc::Weak<crate::PageDom>, TargetKey)>,
     pub(crate) pseudo_hit: Option<(TargetKey, pyro_dom::geometry::GeneratedHit)>,
     pub key: String,
     pub code: String,
@@ -502,6 +505,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         EventInterface::InputEvent => s.wrap::<InputEvent>(d, Some(key)),
         EventInterface::CompositionEvent => s.wrap::<CompositionEvent>(d, Some(key)),
         EventInterface::TextEvent => s.wrap::<TextEvent>(d, Some(key)),
+        EventInterface::TimeEvent => s.wrap::<TimeEvent>(d, Some(key)),
         EventInterface::BeforeUnloadEvent => s.wrap::<BeforeUnloadEvent>(d, Some(key)),
         EventInterface::TimeEvent => s.wrap::<TimeEvent>(d, Some(key)),
         EventInterface::DeviceMotionEvent => s.wrap::<DeviceMotionEvent>(d, Some(key)),
@@ -1443,7 +1447,7 @@ impl JsClass for TextEvent {
     }
 }
 
-/// SVG Animations `TimeEvent`: no constructor.
+/// SMIL `TimeEvent`: no constructor, `view`, `detail`, and `initTimeEvent`.
 pub struct TimeEvent;
 impl JsClass for TimeEvent {
     const NAME: &'static str = "TimeEvent";
@@ -1454,7 +1458,7 @@ impl JsClass for TimeEvent {
             if let Some(view) = &e.fields.borrow().view {
                 return Ok(view.get(s));
             }
-            Ok(s.null())
+            Ok(if e.state.borrow().is_trusted { s.global().value() } else { s.null() })
         });
         def.getter("detail", |s, e| Ok(s.number(e.fields.borrow().detail)));
         def.method("initTimeEvent", 1, |s, e, a| {
@@ -1464,7 +1468,7 @@ impl JsClass for TimeEvent {
             }
             init_event_state(e, &ty, false, false);
             let view = view_value(s, a.get(1))?;
-            let detail = f64::from(to_i32(a.get(2))?);
+            let detail = if a.get(2).is_undefined() { 0.0 } else { f64::from(to_i32(a.get(2))?) };
             let mut f = e.fields.borrow_mut();
             f.view = view;
             f.detail = detail;
@@ -1662,8 +1666,24 @@ impl JsClass for FocusEvent {
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(1, |s, nt, a| construct::<FocusEvent>(s, nt, a, EventInterface::FocusEvent, fill_focus));
         def.getter("relatedTarget", |s, e| {
-            let k = e.fields.borrow().related_target;
-            target_value(s, &e.page, k)
+            let (local, doc_ref) = {
+                let f = e.fields.borrow();
+                (f.related_target, f.related_target_doc.clone())
+            };
+            if let Some((doc_weak, rk)) = doc_ref {
+                if let Some(doc_page) = doc_weak.upgrade().filter(|p| !p.is_disposed()) {
+                    let connected = doc_page
+                        .dom
+                        .borrow()
+                        .key_node(rk)
+                        .is_some_and(|n| doc_page.dom.borrow().is_connected(n).unwrap_or(false));
+                    if connected {
+                        return target_value(s, &doc_page, Some(rk));
+                    }
+                }
+                return Ok(s.null());
+            }
+            target_value(s, &e.page, local)
         });
     }
 }
@@ -1682,10 +1702,20 @@ fn modifier_state(f: &EventFields, key: &str) -> bool {
 /// padding edge of its target (the retargeted one a listener sees), or its
 /// page position while it has no rendered target element.
 fn mouse_offset(e: &EventData) -> (f64, f64) {
-    let (x, y) = {
+    let (x, y, non_pointing_click) = {
         let f = e.fields.borrow();
-        (f.client_x, f.client_y)
+        let st = e.state.borrow();
+        let npc = st.is_trusted
+            && e.iface == EventInterface::PointerEvent
+            && f.pointer_id == -1
+            && f.pointer_type.is_empty()
+            && f.client_x == 0.0
+            && f.client_y == 0.0;
+        (f.client_x, f.client_y, npc)
     };
+    if non_pointing_click {
+        return (0.0, 0.0);
+    }
     let target = e.state.borrow().target;
     let layout = e.page.layout();
     let dom = e.page.dom.borrow();
@@ -1768,11 +1798,31 @@ impl JsClass for MouseEvent {
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));
         def.getter("altKey", |s, e| Ok(s.boolean(e.fields.borrow().alt_key)));
         def.getter("metaKey", |s, e| Ok(s.boolean(e.fields.borrow().meta_key)));
+        def.pure_method("getModifierState", 1, |s, e, a| {
+            let k = arg_string(&a, 0, "getModifierState")?;
+            Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
+        });
         def.getter("button", |s, e| Ok(s.number(e.fields.borrow().button as f64)));
         def.getter("buttons", |s, e| Ok(s.number(e.fields.borrow().buttons as f64)));
         def.getter("relatedTarget", |s, e| {
-            let k = e.fields.borrow().related_target;
-            target_value(s, &e.page, k)
+            let (local, doc_ref) = {
+                let f = e.fields.borrow();
+                (f.related_target, f.related_target_doc.clone())
+            };
+            if let Some((doc_weak, rk)) = doc_ref {
+                if let Some(doc_page) = doc_weak.upgrade().filter(|p| !p.is_disposed()) {
+                    let connected = doc_page
+                        .dom
+                        .borrow()
+                        .key_node(rk)
+                        .is_some_and(|n| doc_page.dom.borrow().is_connected(n).unwrap_or(false));
+                    if connected {
+                        return target_value(s, &doc_page, Some(rk));
+                    }
+                }
+                return Ok(s.null());
+            }
+            target_value(s, &e.page, local)
         });
         def.getter("fromElement", |s, e| {
             if e.iface == EventInterface::PointerEvent {
@@ -1908,6 +1958,7 @@ fn coalesced_entry(e: &EventData) -> EventData {
         f.button = o.button;
         f.buttons = o.buttons;
         f.related_target = o.related_target;
+        f.related_target_doc = o.related_target_doc.clone();
         f.pointer_id = o.pointer_id;
         f.pointer_type = o.pointer_type.clone();
         f.is_primary = o.is_primary;
@@ -2010,6 +2061,10 @@ impl JsClass for KeyboardEvent {
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));
         def.getter("altKey", |s, e| Ok(s.boolean(e.fields.borrow().alt_key)));
         def.getter("metaKey", |s, e| Ok(s.boolean(e.fields.borrow().meta_key)));
+        def.pure_method("getModifierState", 1, |s, e, a| {
+            let k = arg_string(&a, 0, "getModifierState")?;
+            Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
+        });
         def.pure_method("getModifierState", 1, |s, e, a| {
             let k = arg_string(&a, 0, "getModifierState")?;
             Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
@@ -2926,6 +2981,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<CompositionEvent>();
     engine.register::<GamepadEvent>();
     engine.register::<TextEvent>();
+    engine.register::<TimeEvent>();
     engine.register::<BeforeUnloadEvent>();
     engine.register::<TimeEvent>();
     engine.register::<DeviceMotionEvent>();
@@ -3021,7 +3077,7 @@ impl JsClass for Touch {
         def.getter("radiusY", |s, t| Ok(s.number(t.point.radius_y)));
         def.getter("rotationAngle", |s, t| Ok(s.number(t.point.rotation_angle)));
         def.getter("force", |s, t| Ok(s.number(t.point.force)));
-        def.getter("altitudeAngle", |s, _t| Ok(s.number(std::f64::consts::FRAC_PI_2)));
+        def.getter("altitudeAngle", |s, _t| Ok(s.number(f64::from(std::f32::consts::FRAC_PI_2))));
         def.getter("azimuthAngle", |s, _t| Ok(s.number(0.0)));
         def.getter("touchType", |s, _t| Ok(s.string("direct")));
     }
@@ -3176,5 +3232,9 @@ impl JsClass for TouchEvent {
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));
         def.getter("altKey", |s, e| Ok(s.boolean(e.fields.borrow().alt_key)));
         def.getter("metaKey", |s, e| Ok(s.boolean(e.fields.borrow().meta_key)));
+        def.pure_method("getModifierState", 1, |s, e, a| {
+            let k = arg_string(&a, 0, "getModifierState")?;
+            Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
+        });
     }
 }

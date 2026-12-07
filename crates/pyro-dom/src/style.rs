@@ -2600,6 +2600,7 @@ impl StyleEngine {
             while let Some(idx) = cur {
                 if dom.n(idx).element().is_some_and(|e| {
                     e.attr("style").is_some()
+                        || (!e.is_html() && e.attr("visibility").is_some())
                         || (e.is_html()
                             && e.attr("hidden").is_some()
                             && matches!(&*e.name.local, "colgroup" | "col" | "thead" | "tbody" | "tfoot" | "tr"))
