@@ -70,6 +70,8 @@ const GLOBALS: &[&str] = &[
     "PressureObserver",
     "PressureRecord",
     "Keyboard",
+    "ClipboardItem",
+    "Clipboard",
     "VirtualKeyboard",
     "Presentation", "PresentationRequest", "PresentationAvailability", "PresentationConnection", "PresentationConnectionAvailableEvent", "PresentationConnectionCloseEvent", "PresentationReceiver", "PresentationConnectionList",
     "DevicePosture", "WakeLock", "WakeLockSentinel", "BatteryManager", "GeolocationPosition", "GeolocationCoordinates",

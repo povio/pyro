@@ -305,7 +305,7 @@ impl JsClass for DataTransfer {
             a.require(2, "DataTransfer.setData")?;
             let format = normalize_format(&dom_string(a.get(0))?);
             let data = dom_string(a.get(1))?;
-            if !d.store.writable() {
+            if !d.store.writable() || format == "downloadurl-list" {
                 return Ok(s.undefined());
             }
             d.store.retain_text(|e| e.ty != format);

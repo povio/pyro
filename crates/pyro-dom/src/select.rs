@@ -910,6 +910,11 @@ impl Dom {
     /// fragment, which the document keeps as an atom (`DocumentData::url_target`).
     fn is_url_target(&self, idx: u32) -> bool {
         let n = self.n(idx);
+        if let NodeKind::Document(d) = &self.n(n.owner_doc).kind {
+            if let Some(target_idx) = d.text_target {
+                return idx == target_idx;
+            }
+        }
         let Some(id) = n.element().and_then(|e| e.id_atom()) else { return false };
         if !n.in_document_tree() {
             return false;

@@ -1056,6 +1056,16 @@ pub trait PageHooks {
     fn request_focus(&self, _target: FocusTarget, _transition: &FocusTransition) -> bool {
         true
     }
+    /// Sequential focus navigation stepped onto a container element (`owner`); attempts to move
+    /// focus into its child document's first/last focusable area.
+    fn focus_child_frame(&self, _owner: NodeId, _backward: bool) -> bool {
+        false
+    }
+    /// Sequential focus navigation hit the boundary of this child document; continues from its
+    /// container element in the parent document.
+    fn exit_frame_focus(&self, _backward: bool) -> bool {
+        false
+    }
     /// Whether this live document is the owner's selected keyboard frame.
     fn is_focused(&self) -> bool {
         true
@@ -1266,6 +1276,10 @@ pub trait PageHooks {
     /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
     fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
         (None, None)
+    }
+    /// Whether the container `<iframe>`/`<frame>` has `scrolling="no"`.
+    fn frame_scrolling_disabled(&self) -> bool {
+        false
     }
     /// HTML § 6.6.6 "flush autofocus candidates": whether every ancestor navigable up to the
     /// top-level traversable is same-origin with this document.
@@ -3293,8 +3307,10 @@ impl PageDom {
         }
         let Some(hooks) = self.hooks() else { return };
         let margins = hooks.frame_margins();
+        let scrolling_disabled = hooks.frame_scrolling_disabled();
         if let Ok(mut dom) = self.dom.try_borrow_mut() {
             dom.set_frame_margins(self.document(), margins);
+            dom.set_frame_scrolling_disabled(self.document(), scrolling_disabled);
         }
     }
 

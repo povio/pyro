@@ -223,13 +223,13 @@ where
     def.getter("customElements", |s, w| crate::custom::registry(s, w.page()));
     def.getter("navigator", |s, w| navigator(s, w.page()));
     def.global_getter("crypto", |s, _w| crate::crypto::crypto_value(s));
+    def.global_getter("orientation", |s, w| Ok(s.number(compat_orientation(w.page()))));
     // [Replaceable]: assignment shadows it with an own data property.
     def.accessor(
         "clientInformation",
         |s, w| navigator(s, w.page()),
         |s, w, value| replace_window_attribute(s, w.page(), "clientInformation", value),
     );
-    def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
     def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
     // `[LegacyWindowAlias=webkitURL]` on URL (URL spec "URL class"): a second name for the same interface
     // object, Window only. Like the interface objects below it is a data property of the global (writable,
@@ -243,7 +243,6 @@ where
         },
         |s, w, v| crate::lazy_module::replace(s, w.page(), "webkitURL", v),
     );
-    def.getter("Clipboard", |s, w| crate::navigator_extras::member(s, w.page(), "Clipboard"));
     // Interfaces made by navigator_extras.js (Keyboard Lock/Map, the Virtual Keyboard API, Permissions): data
     // properties of the global, made on first read (WebIDL: an interface object has no getter). `Keyboard` and
     // `VirtualKeyboard` are [SecureContext] (secure_context.rs removes them from an insecure window).
@@ -261,6 +260,9 @@ where
         )+};
     }
     extras_interface!(
+        "ClipboardItem",
+        "Clipboard",
+        "ClipboardChangeEvent",
         "Keyboard",
         "KeyboardLayoutMap",
         "VirtualKeyboard",
@@ -1015,8 +1017,19 @@ impl JsClass for Navigator {
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
         // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
         def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
-        def.promise_method("setAppBadge", 0, |s, _p, a| set_app_badge(s, a));
-        def.promise_method("clearAppBadge", 0, |s, _p, _a| resolved_undefined(s));
+        def.promise_method("setAppBadge", 0, |s, p, a| {
+            let res = set_app_badge(s, a);
+            if res.is_ok() && !p.is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "Document is not fully active."));
+            }
+            res
+        });
+        def.promise_method("clearAppBadge", 0, |s, p, _a| {
+            if !p.is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "Document is not fully active."));
+            }
+            resolved_undefined(s)
+        });
         def.promise_method("getInstalledRelatedApps", 0, |s, p, _a| {
             if !matches!(p.container(), crate::page::FrameContainer::Top) {
                 return Err(JsError::dom(
@@ -1192,6 +1205,12 @@ impl JsClass for Screen {
             })
         });
     }
+}
+
+/// `window.orientation` (Compatibility Standard): `screen.orientation.angle` mapped onto `[-90, 0, 90, 180]`.
+fn compat_orientation(p: &PageDom) -> f64 {
+    let angle = screen_orientation(p).1;
+    if angle == 270.0 { -90.0 } else { angle }
 }
 
 /// The screen's orientation: an emulated one wins (upstream
@@ -1977,7 +1996,7 @@ fn find_text(page: &Rc<PageDom>, needle: &str, case_sensitive: bool, backwards: 
 pub(crate) fn set_app_badge<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>) -> JsResult<Value<'s>> {
     if let Some(arg) = a.opt(0).filter(|v| !v.is_undefined()) {
         let n = arg.to_number()?;
-        if !n.is_finite() || n < 0.0 || n >= 18446744073709551616.0 {
+        if !n.is_finite() || n < 0.0 || n > 9_007_199_254_740_991.0 {
             return Err(JsError::Type(
                 "Failed to execute 'setAppBadge' on 'Navigator': Value is outside the 'unsigned long long' value range.".into(),
             ));

@@ -204,37 +204,107 @@
   // Same-origin realms share their ClipboardItems (a native slot, not a per-realm WeakMap).
   const itemData = native.itemSlot;
   const itemError = (rest) => new TypeErrorC(`Failed to construct 'ClipboardItem': ${rest}`);
+  const MIME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  const SUPPORTS = new Set(['text/plain', 'text/html', 'image/png', 'text/uri-list', 'image/svg+xml']);
+  const isValidMimeEssence = (essence) => {
+    const slash = essence.indexOf('/');
+    if (slash <= 0 || slash === essence.length - 1 || essence.indexOf('/', slash + 1) !== -1) return false;
+    return MIME_TOKEN.test(essence.slice(0, slash)) && MIME_TOKEN.test(essence.slice(slash + 1));
+  };
+  const parseClipboardMime = (raw, allowParams) => {
+    const str = String(raw);
+    const isCustom = str.startsWith('web ');
+    const rest = isCustom ? str.slice(4) : str;
+    const semi = rest.indexOf(';');
+    if (semi === -1) return isValidMimeEssence(rest) ? { isCustom, essence: rest } : null;
+    if (!allowParams) return null;
+    const essence = rest.slice(0, semi);
+    return isValidMimeEssence(essence) ? { isCustom, essence } : null;
+  };
   class ClipboardItem {
-    constructor(items) {
+    constructor(items, options = {}) {
       if (arguments.length === 0) throw itemError('1 argument required, but only 0 present.');
       if (items === null || typeof items !== 'object') {
         throw itemError('Only objects can be converted to record<K,V> types');
       }
-      const entries = O.keys(items).map((type) => [type, items[type]]);
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw itemError("The provided value is not of type 'ClipboardItemOptions'.");
+      }
+      const ps = options == null || options.presentationStyle === undefined ? 'unspecified' : String(options.presentationStyle);
+      if (ps !== 'unspecified' && ps !== 'inline' && ps !== 'attachment') {
+        throw itemError(`Failed to read the 'presentationStyle' property from 'ClipboardItemOptions': The provided value '${ps}' is not a valid enum value of type PresentationStyle.`);
+      }
+      const entries = [];
+      for (const type of O.keys(items)) {
+        if (!parseClipboardMime(type, true)) {
+          throw itemError(`Invalid MIME type '${type}'.`);
+        }
+        entries.push([type, items[type]]);
+      }
       if (entries.length === 0) throw itemError('Empty dictionary argument');
-      itemData.set(this, { entries, types: freeze(entries.map((e) => e[0])) });
+      itemData.set(this, { entries, types: freeze(entries.map((e) => e[0])), presentationStyle: ps });
+    }
+    get presentationStyle() {
+      if (!itemData.has(this)) throw illegalOp('presentationStyle', 'ClipboardItem');
+      return itemData.get(this).presentationStyle;
     }
     get types() {
+      if (!itemData.has(this)) throw illegalOp('types', 'ClipboardItem');
       return itemData.get(this).types;
     }
     getType(type) {
+      if (!itemData.has(this)) return rejected(illegalOp('getType', 'ClipboardItem'));
       const data = itemData.get(this);
       // An item read from the clipboard is stale once the clipboard changed, even for a type read before.
       if (data.generation !== undefined && data.generation !== native.clipboardGeneration()) {
         return rejected(new DOMExceptionC("Failed to execute 'getType' on 'ClipboardItem': The clipboard changed since this item was read.", 'InvalidStateError'));
       }
-      const entry = data.entries.find((e) => e[0] === String(type));
+      const typeStr = String(type);
+      if (!parseClipboardMime(typeStr, true)) {
+        return rejected(new TypeErrorC(`Failed to execute 'getType' on 'ClipboardItem': Invalid MIME type '${typeStr}'.`));
+      }
+      const entry = data.entries.find((e) => e[0] === typeStr);
       if (!entry) {
         return rejected(new DOMExceptionC("Failed to execute 'getType' on 'ClipboardItem': The type was not found", 'NotFoundError'));
       }
       return resolved(entry[1]).then((v) => (v instanceof BlobC ? v : new BlobC([String(v)], { type: entry[0] })));
     }
     static supports(type) {
-      type = String(type);
-      return type === 'text/plain' || type === 'text/html' || type === 'image/png' || type === 'image/svg+xml' || type.startsWith('web ');
+      const parsed = parseClipboardMime(type, false);
+      return parsed !== null && (parsed.isCustom || SUPPORTS.has(parsed.essence));
     }
   }
+  defineProperty(ClipboardItem, 'supports', { value: ClipboardItem.supports, enumerable: true, writable: true, configurable: true });
   tag(ClipboardItem, 'ClipboardItem');
+
+  const changeEventData = new WeakMap();
+  class ClipboardChangeEvent extends EventC {
+    constructor(type, init = {}) {
+      if (arguments.length === 0) {
+        throw new TypeErrorC("Failed to construct 'ClipboardChangeEvent': 1 argument required, but only 0 present.");
+      }
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'ClipboardChangeEvent': The provided value is not of type 'ClipboardChangeEventInit'.");
+      }
+      super(type, init ?? undefined);
+      const typesRaw = init && init.types !== undefined ? Array.from(init.types, String) : [];
+      const rawId = init && init.changeId !== undefined ? init.changeId : 0n;
+      let changeId;
+      if (typeof rawId === 'bigint') changeId = rawId;
+      else if (typeof rawId === 'number' || typeof rawId === 'string' || typeof rawId === 'boolean') changeId = BigInt(rawId);
+      else changeId = BigInt(String(rawId));
+      changeEventData.set(this, { types: freeze(typesRaw), changeId });
+    }
+    get types() {
+      if (!changeEventData.has(this)) throw illegalOp('types', 'ClipboardChangeEvent');
+      return changeEventData.get(this).types;
+    }
+    get changeId() {
+      if (!changeEventData.has(this)) throw illegalOp('changeId', 'ClipboardChangeEvent');
+      return changeEventData.get(this).changeId;
+    }
+  }
+  tag(ClipboardChangeEvent, 'ClipboardChangeEvent');
 
   const bytesToString = (buffer) => {
     const bytes = new Uint8Array(buffer);
@@ -262,9 +332,9 @@
     }
     return new DOMExceptionC(`Failed to execute '${method}' on 'Clipboard': ${what} permission denied.`, 'NotAllowedError');
   };
-  const store = (method, entries) => {
+  const store = (method, entries, seq) => {
     if (!native.clipboardWritable()) return rejected(denied(method, 'Write'));
-    native.clipboardWrite(stringify(entries));
+    native.clipboardWrite(stringify(entries), seq);
     return undefined;
   };
 
@@ -277,6 +347,7 @@
       clipboards.add(this);
     }
     readText() {
+      if (!clipboards.has(this)) return rejected(illegalOp('readText', 'Clipboard'));
       if (native.detached()) return resolved(undefined);
       const json = native.clipboardRead();
       if (json === null) return rejected(denied('readText', 'Read'));
@@ -284,14 +355,17 @@
       return resolved(entry ? entry[1] : '');
     }
     writeText(text) {
+      if (!clipboards.has(this)) return rejected(illegalOp('writeText', 'Clipboard'));
       if (arguments.length === 0) {
         return rejected(new TypeErrorC("Failed to execute 'writeText' on 'Clipboard': 1 argument required, but only 0 present."));
       }
       text = String(text);
       if (native.detached()) return resolved();
+      native.clipboardCancelPending();
       return resolved().then(() => store('writeText', [['text/plain', text, false]]));
     }
-    read(options) {
+    read(options = {}) {
+      if (!clipboards.has(this)) return rejected(illegalOp('read', 'Clipboard'));
       // ClipboardUnsanitizedFormats: `unsanitized` is a sequence (null is not one); only text/html
       // may be asked for unsanitized.
       try {
@@ -325,6 +399,7 @@
       return resolved([item]);
     }
     write(items) {
+      if (!clipboards.has(this)) return rejected(illegalOp('write', 'Clipboard'));
       if (arguments.length === 0) {
         return rejected(new TypeErrorC("Failed to execute 'write' on 'Clipboard': 1 argument required, but only 0 present."));
       }
@@ -335,25 +410,67 @@
       if (list.some((item) => !itemData.has(item))) {
         return rejected(new TypeErrorC("Failed to execute 'write' on 'Clipboard': Failed to convert value to 'ClipboardItem'."));
       }
+      if (list.length > 1) {
+        return rejected(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Support for multiple ClipboardItems is not implemented.", 'NotAllowedError'));
+      }
       if (native.detached()) return resolved();
       const pending = [];
+      let customCount = 0;
       for (const item of list) {
-        for (const type of item.types) {
+        const data = itemData.get(item);
+        for (const [type, raw] of data.entries) {
           if (!ClipboardItem.supports(type)) {
             return rejected(new DOMExceptionC(`Failed to execute 'write' on 'Clipboard': Type ${type} not supported on write.`, 'NotAllowedError'));
           }
-          pending.push(item.getType(type).then((blob) => (isText(type)
-            ? blob.text().then((data) => [type, data, false])
-            : blob.arrayBuffer().then((buffer) => {
-              // An image is decoded before it is stored: bytes that are not one are a DataError.
-              if (type === 'image/png' && !isPng(buffer)) {
-                throw new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Failed to decode the image/png data.", 'DataError');
+          if (type.startsWith('web ') && ++customCount > 100) {
+            return rejected(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Too many custom formats.", 'NotAllowedError'));
+          }
+          pending.push(resolved(raw).then((v) => {
+            if (!(v instanceof BlobC)) {
+              if (!isText(type) && !type.startsWith('web ')) {
+                throw new TypeErrorC("Failed to execute 'write' on 'Clipboard': Failed to convert value to 'Blob'.");
               }
-              return [type, bytesToString(buffer), true];
-            }))));
+              v = new BlobC([String(v)], { type });
+            } else if (type.startsWith('web ') && v.type !== type && v.type !== type.slice(4)) {
+              throw new DOMExceptionC(`Failed to execute 'write' on 'Clipboard': Blob type ${v.type} does not match custom format ${type}.`, 'NotAllowedError');
+            }
+            return isText(type) || type.startsWith('web text/')
+              ? v.text().then((text) => [type, text, false])
+              : v.arrayBuffer().then((buffer) => {
+                // An image is decoded before it is stored: bytes that are not one are a DataError.
+                if (type === 'image/png' && !isPng(buffer)) {
+                  throw new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Failed to decode the image/png data.", 'DataError');
+                }
+                return [type, bytesToString(buffer), true];
+              });
+          }));
         }
       }
-      return PromiseC.all(pending).then((entries) => store('write', entries));
+      let rejectPending;
+      let resolvePending;
+      const out = new PromiseC((resolve, reject) => {
+        resolvePending = resolve;
+        rejectPending = reject;
+      });
+      const seq = native.clipboardStartWrite(() => {
+        rejectPending(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Clipboard write was superseded.", 'NotAllowedError'));
+      });
+      PromiseC.all(pending).then(
+        (entries) => {
+          if (!native.clipboardIsPending(seq)) {
+            rejectPending(new DOMExceptionC("Failed to execute 'write' on 'Clipboard': Clipboard write was superseded.", 'NotAllowedError'));
+            return;
+          }
+          const res = store('write', entries, seq);
+          if (res && typeof res.then === 'function') res.then(resolvePending, rejectPending);
+          else resolvePending(res);
+        },
+        (err) => {
+          native.clipboardClearPending(seq);
+          rejectPending(err);
+        },
+      );
+      return out;
     }
   }
   const clipboardHandlers = new WeakMap();
@@ -720,15 +837,21 @@
 
   // WebIDL: operations and attributes of an interface are enumerable properties of its prototype, and an interface
   // without a constructor operation has an interface object of length 0 (these classes take a private token).
-  const enumerate = (C) => {
+  const enumerateProto = (C) => {
     for (const k of O.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
       const d = O.getOwnPropertyDescriptor(C.prototype, k);
       d.enumerable = true;
       defineProperty(C.prototype, k, d);
     }
+  };
+  const enumerate = (C) => {
+    enumerateProto(C);
     defineProperty(C, 'length', { value: 0, configurable: true });
   };
+  enumerateProto(ClipboardItem);
+  enumerateProto(ClipboardChangeEvent);
+  enumerate(Clipboard);
   // An `on<type>` EventHandler attribute of an EventTarget of this module; `records` maps each instance to
   // its `{ handler, installed }`. The accessors are made with computed names so they read `get on<type>`.
   const defineHandler = (C, type, records) => {
@@ -2256,9 +2379,8 @@
   };
 
   const clipboardInstance = new Clipboard(token);
-  const fireClipboardChange = (types) => {
-    const ev = new EventC('clipboardchange');
-    defineProperty(ev, 'types', { value: freeze(types), enumerable: true, configurable: true });
+  const fireClipboardChange = (types, changeId) => {
+    const ev = new ClipboardChangeEvent('clipboardchange', { types, changeId });
     clipboardInstance.dispatchEvent(ev);
   };
 
@@ -2311,6 +2433,7 @@
       return managed ??= new NavigatorManagedData(token);
     },
     ClipboardItem,
+    ClipboardChangeEvent,
     Notification,
     Clipboard,
     Permissions,
