@@ -236,6 +236,78 @@ fn main() {
     }
     stats("evaluate handle + releaseObject", handles);
 
+    // 1. Runtime.evaluate with awaitPromise: true on Promise.resolve(42)
+    let mut await_p = Vec::new();
+    for _ in 0..300 {
+        let t = Instant::now();
+        let r = h.call(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({"expression":"Promise.resolve(42)","awaitPromise":true,"returnByValue":true}),
+        );
+        assert_eq!(r["result"]["result"]["value"], 42);
+        await_p.push(t.elapsed());
+    }
+    stats("Runtime.evaluate awaitPromise (resolved)", await_p);
+
+    // 2. Runtime.getProperties (ownProperties: true) on a 20-property object
+    let obj20 = h.call(
+        Some(&session),
+        "Runtime.evaluate",
+        json!({"expression":"({p0:0,p1:1,p2:2,p3:3,p4:4,p5:5,p6:6,p7:7,p8:8,p9:9,p10:10,p11:11,p12:12,p13:13,p14:14,p15:15,p16:16,p17:17,p18:18,p19:19})"}),
+    )["result"]["result"]["objectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut get_props = Vec::new();
+    for _ in 0..300 {
+        let t = Instant::now();
+        let r = h.call(Some(&session), "Runtime.getProperties", json!({"objectId": obj20, "ownProperties": true}));
+        assert!(r["result"]["result"].as_array().is_some_and(|a| a.len() >= 20));
+        get_props.push(t.elapsed());
+    }
+    stats("Runtime.getProperties (20 own props)", get_props);
+    h.call(Some(&session), "Runtime.releaseObject", json!({"objectId": obj20}));
+
+    // 3. Runtime.releaseObjectGroup after creating 10 handles
+    let mut rel_group = Vec::new();
+    for _ in 0..200 {
+        for _ in 0..10 {
+            h.call(Some(&session), "Runtime.evaluate", json!({"expression":"({x:1})","objectGroup":"bench"}));
+        }
+        let t = Instant::now();
+        h.call(Some(&session), "Runtime.releaseObjectGroup", json!({"objectGroup": "bench"}));
+        rel_group.push(t.elapsed());
+    }
+    stats("Runtime.releaseObjectGroup (10 handles)", rel_group);
+
+    // 4. DOM.describeNode (depth: 2) and DOM.resolveNode on backendNodeId
+    h.call(Some(&session), "DOM.enable", json!({}));
+    let body_obj = h.call(Some(&session), "Runtime.evaluate", json!({"expression":"document.body"}))["result"]["result"]
+        ["objectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let desc0 = h.call(Some(&session), "DOM.describeNode", json!({"objectId": body_obj, "depth": 0}));
+    let backend_id = desc0["result"]["node"]["backendNodeId"].as_i64().unwrap();
+    let mut dom_desc = Vec::new();
+    let mut dom_res = Vec::new();
+    for _ in 0..300 {
+        let t = Instant::now();
+        let d = h.call(Some(&session), "DOM.describeNode", json!({"backendNodeId": backend_id, "depth": 2}));
+        assert!(d["result"]["node"]["backendNodeId"].as_i64() == Some(backend_id));
+        dom_desc.push(t.elapsed());
+
+        let t2 = Instant::now();
+        let res = h.call(Some(&session), "DOM.resolveNode", json!({"backendNodeId": backend_id, "objectGroup": "dom"}));
+        assert!(res["result"]["object"]["objectId"].as_str().is_some());
+        dom_res.push(t2.elapsed());
+    }
+    h.call(Some(&session), "Runtime.releaseObjectGroup", json!({"objectGroup": "dom"}));
+    h.call(Some(&session), "Runtime.releaseObject", json!({"objectId": body_obj}));
+    stats("DOM.describeNode (depth: 2)", dom_desc);
+    stats("DOM.resolveNode (backendNodeId)", dom_res);
+
     let mut nav = Vec::new();
     for _ in 0..100 {
         let t = Instant::now();
