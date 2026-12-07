@@ -2475,7 +2475,7 @@ fn merge_across_body(
 fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Point) -> Option<Point> {
     let mut first = layout_block_of(page, dom, from.0, host);
     let second = layout_block_of(page, dom, to.0, host);
-    if first == second {
+    if first == second || in_text_only_element(dom, from.0) || in_text_only_element(dom, to.0) {
         return None;
     }
     if let Some(body) = dom.body(page.document()).ok().flatten().filter(|&b| b != host && dom.contains(host, b).unwrap_or(false)) {
@@ -3231,10 +3231,10 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     let Ok(doc) = dom.node_document(host) else {
         return caret;
     };
-    // Address and preformatted paragraphs continue with a line break.
+    // Address, preformatted, and non-splittable elements continue with a line break.
     let mut ancestor = Some(caret.0);
     while let Some(node) = ancestor {
-        if matches!(local(dom, node).as_str(), "address" | "listing" | "pre") {
+        if matches!(local(dom, node).as_str(), "address" | "listing" | "pre" | "button" | "caption" | "legend") {
             return line_break_at(dom, host, caret);
         }
         if node == host || is_block(dom, node) { break; }
@@ -3379,7 +3379,7 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     // Reconstruct the inline ancestor chain on the right side of the split.
     // The original nodes and their IDs stay in the first paragraph.
     let mut container = if is_text(dom, n) { dom.parent(n).ok().flatten() } else { Some(n) };
-    let rich_paragraph = !anonymous && !inline_box && matches!(tag.as_str(), "p" | "div" | "li");
+    let rich_paragraph = !inline_box && matches!(tag.as_str(), "p" | "div" | "li");
     let padding_break = if rich_paragraph && is_text(dom, n) && off == len(dom, n) {
         next_in_block(dom, block, n).filter(|&br| local(dom, br) == "br"
             && next_in_block(dom, block, br).is_none() && editing_host(dom, br) == Some(host))
