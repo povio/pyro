@@ -1182,12 +1182,17 @@ impl JsClass for WorkerPerformance {
             attr.set_atom("scope", s.string(&scope_name))?;
             attr.set_atom("container", s.null())?;
             entry.set_atom("attribution", s.array(&[attr.value()])?.value())?;
-            breakdown.set_index(0, entry.value())?;
             let empty = s.object();
             empty.set_atom("bytes", s.number(0.0))?;
             empty.set_atom("types", s.array(&[])?.value())?;
             empty.set_atom("attribution", s.array(&[])?.value())?;
-            breakdown.set_index(1, empty.value())?;
+            if random_coin_flip() {
+                breakdown.set_index(0, empty.value())?;
+                breakdown.set_index(1, entry.value())?;
+            } else {
+                breakdown.set_index(0, entry.value())?;
+                breakdown.set_index(1, empty.value())?;
+            }
             result.set_atom("breakdown", breakdown.value())?;
             let d = s.deferred()?;
             let promise = d.promise.get(s);
@@ -1195,6 +1200,26 @@ impl JsClass for WorkerPerformance {
             Ok(promise)
         });
     }
+}
+
+/// Returns a pseudo-random boolean for randomizing `measureUserAgentSpecificMemory` breakdown order.
+pub fn random_coin_flip() -> bool {
+    thread_local! {
+        static SEED: std::cell::Cell<u64> = std::cell::Cell::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64 | 1)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15),
+        );
+    }
+    SEED.with(|cell| {
+        let mut x = cell.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        cell.set(x);
+        (x & 1) == 0
+    })
 }
 
 /// `performance.bind(callback, thisArg, ...args)` (`user-entry-point` LoAF attribution).

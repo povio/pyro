@@ -3865,13 +3865,18 @@ impl JsClass for Performance {
             attr.set_atom("scope", s.string("Window"))?;
             let attrs = s.array(&[attr.value()])?;
             entry.set_atom("attribution", attrs.value())?;
-            breakdown.set_index(0, entry.value())?;
             // Entry 1: spec-required empty breakdown entry.
             let empty = s.object();
             empty.set_atom("bytes", s.number(0.0))?;
             empty.set_atom("types", s.array(&[])?.value())?;
             empty.set_atom("attribution", s.array(&[])?.value())?;
-            breakdown.set_index(1, empty.value())?;
+            if pyro_webapi::performance::random_coin_flip() {
+                breakdown.set_index(0, empty.value())?;
+                breakdown.set_index(1, entry.value())?;
+            } else {
+                breakdown.set_index(0, entry.value())?;
+                breakdown.set_index(1, empty.value())?;
+            }
             result.set_atom("breakdown", breakdown.value())?;
             let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise is not available".into()))?;
             let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;

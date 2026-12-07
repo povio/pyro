@@ -3758,6 +3758,7 @@ struct Names<'a> {
     /// ASCII whitespace is white space (a no-break space belongs to the name), whitespace-only text between
     /// inline elements is kept, and the native sources Chromium has beyond Playwright's apply.
     chrome: bool,
+    aria_owns: std::cell::OnceCell<(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>)>,
 }
 
 impl Names<'_> {
@@ -4166,19 +4167,55 @@ impl Names<'_> {
 
     /// The children of `id` in the flat tree (Chromium names shadow content as it renders): an open shadow root
     /// replaces its host's children, a `<slot>` shows the nodes assigned to it, or its own children as the
-    /// fallback.
+    /// fallback, with `aria-owns` relocations applied.
+    fn aria_owns_map(&self) -> &(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>) {
+        self.aria_owns.get_or_init(|| {
+            let mut owns: HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>> = Default::default();
+            let mut relocated = FxHashSet::default();
+            let style = self.layout.style();
+            for owner in elements(self.dom, self.doc) {
+                if aria_attr(self.dom, owner, "aria-owns").is_none() {
+                    continue;
+                }
+                if hidden_for_aria(self.dom, self.layout, owner, true) {
+                    continue;
+                }
+                for target in id_refs(self.dom, self.doc, owner, "aria-owns").unwrap_or_default() {
+                    if target == owner || self_and_ancestors(self.dom, owner).any(|a| a == target) {
+                        continue;
+                    }
+                    let hidden_all = self_and_ancestors(self.dom, target).any(|a| style.has_display_none(self.dom, a))
+                        || style.has_visibility_hidden_inherited(self.dom, target);
+                    if hidden_all {
+                        continue;
+                    }
+                    if relocated.insert(target) {
+                        owns.entry(owner).or_default().push(target);
+                    }
+                }
+            }
+            (owns, relocated)
+        })
+    }
+
     fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
         let dom = self.dom;
-        if let Some(sr) = open_shadow_root(dom, id) {
-            return dom.children(sr).into_iter().flatten().collect();
-        }
-        if local(dom, id) == Some("slot") {
+        let mut kids = if let Some(sr) = open_shadow_root(dom, id) {
+            dom.children(sr).into_iter().flatten().collect()
+        } else if local(dom, id) == Some("slot") {
             let assigned = dom.assigned_nodes(id, false).unwrap_or_default();
-            if !assigned.is_empty() {
-                return assigned;
-            }
+            if !assigned.is_empty() { assigned } else { dom.children(id).into_iter().flatten().collect() }
+        } else {
+            dom.children(id).into_iter().flatten().collect()
+        };
+        let (owns, relocated) = self.aria_owns_map();
+        if !relocated.is_empty() {
+            kids.retain(|c| !relocated.contains(c));
         }
-        dom.children(id).into_iter().flatten().collect()
+        if let Some(owned) = owns.get(&id) {
+            kids.extend(owned.iter().copied());
+        }
+        kids
     }
 
     /// Playwright's `innerAccumulatedElementText`: child text with a space
@@ -4303,6 +4340,7 @@ impl Names<'_> {
                 && !has_aria_labelledby(dom, id)
                 && aria_attr(dom, id, "aria-label").is_none()
                 && dom.shadow_root(id).ok().flatten().is_none()
+                && aria_attr(dom, id, "aria-owns").is_none()
                 && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
             {
                 let mut children = dom.children(id).into_iter().flatten();
@@ -4337,7 +4375,7 @@ fn name_in(
     if name_prohibited(role, chrome) {
         return String::new();
     }
-    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome };
+    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome, aria_owns: std::cell::OnceCell::new() };
     names.name_for(id, role, false)
 }
 
@@ -5918,6 +5956,7 @@ impl Locator {
                             visited: RefCell::new(visited_set),
                             pseudo_content: &pseudo_content,
                             chrome: false,
+                            aria_owns: std::cell::OnceCell::new(),
                         };
                         let got = names.name_for(el, Some(&role), !self.include_hidden);
                         visited_set = names.visited.into_inner();
