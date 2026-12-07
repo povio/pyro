@@ -1497,6 +1497,29 @@ impl Geometry {
         if rows.next().is_some() {
             return None;
         }
+        drop(add);
+        if acc.is_none() {
+            if let Some(dom_idx) = context.row_groups.iter().position(|g| g.node_id == group) {
+                if let Some(&(_, start_y, height)) =
+                    context.empty_group_boxes.borrow().iter().find(|&&(idx, _, _)| idx == dom_idx)
+                {
+                    if height > 0.0 {
+                        let grid_top = context.grid_box.borrow().map_or(0.0, |(top, _)| f64::from(top));
+                        let local = Rect::new(
+                            columns.0,
+                            f64::from(start_y) + grid_top,
+                            columns.1,
+                            f64::from(start_y + height) + grid_top,
+                        ) + group_offset;
+                        let b = LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed);
+                        let (x, y, w, h) = (unit(b.x), unit(b.y), unit(b.width), unit(b.height));
+                        if w > 0.0 || h > 0.0 {
+                            acc = Some(Rect::new(x, y, x + w, y + h));
+                        }
+                    }
+                }
+            }
+        }
         Some(acc)
     }
 

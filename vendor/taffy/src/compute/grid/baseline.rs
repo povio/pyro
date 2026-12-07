@@ -56,14 +56,17 @@ pub(super) fn resolve_baseline_shims(
                 item.baseline_shim_block_end = 0.0;
                 item.content_baseline_padding.top = 0.0;
                 item.content_baseline_padding.bottom = 0.0;
+                item.baseline_participates.height = false;
             }
             AbstractAxis::Inline => {
                 item.baseline_shim_inline = Line { start: 0.0, end: 0.0 };
                 item.content_baseline_padding.left = 0.0;
                 item.content_baseline_padding.right = 0.0;
+                item.baseline_participates.width = false;
             }
         }
         item.baseline_distance = None;
+        item.baseline_group_max = None;
         if !item.participates_in_baseline_alignment_in(axis) {
             continue;
         }
@@ -138,6 +141,12 @@ pub(super) fn resolve_baseline_shims(
             ),
         };
         let raw = flow.and_then(|_| child_first_baseline(raw, size, overflow));
+        // CSSWG #3046: an item with a percentage size crossing an intrinsic/flexible track still
+        // participates when it exports a real baseline; only a border-box-synthesized baseline
+        // (`raw.is_none()`) has a cyclic dependency on the track size.
+        if raw.is_none() && item.has_cyclic_size_dependency(axis) {
+            continue;
+        }
         // The baseline's distance from the item's border-box start edge in the grid's axis
         let from_start = match (flow, raw) {
             (Some(reversed), Some(baseline)) => {
@@ -185,6 +194,11 @@ pub(super) fn resolve_baseline_shims(
             .fold(f32::NEG_INFINITY, f32::max);
         let shim = group_max - distance;
         let item = &mut items[index];
+        match axis {
+            AbstractAxis::Inline => item.baseline_participates.width = true,
+            AbstractAxis::Block => item.baseline_participates.height = true,
+        }
+        item.baseline_group_max = Some(group_max);
         item.baseline_distance = Some(group_max - extra);
         if item.participates_via_content_baseline(axis) {
             match axis {

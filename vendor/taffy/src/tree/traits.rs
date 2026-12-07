@@ -495,6 +495,43 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
 }
 
 #[cfg(feature = "grid")]
+/// pyro: row-group and row constraints for a table laid out as a grid (`grid_rows_are_table_rows`).
+#[derive(Debug, Clone, Copy)]
+pub struct TableRowGroupSpec {
+    /// First DOM row index belonging to this group (`row_start == row_end` when empty).
+    pub row_start: usize,
+    /// Exclusive end DOM row index belonging to this group.
+    pub row_end: usize,
+    /// Index in the DOM tree's `row_groups` list (`None` for implicit groups of direct `<tr>` children).
+    pub dom_index: Option<usize>,
+    /// Whether this section is a `tbody` (`DisplayInside::TableRowGroup`) or implicit body, which takes
+    /// priority over `thead`/`tfoot` when distributing excess table block size.
+    pub is_tbody: bool,
+    /// Specified CSS length block-size on this row group, if any.
+    pub length_height: Option<f32>,
+    /// Specified CSS percentage block-size on this row group (0.0..=1.0+), if any.
+    pub percent_height: Option<f32>,
+}
+
+#[cfg(feature = "grid")]
+/// pyro: row-group height plan passed into `taffy` grid track sizing for table rows.
+#[derive(Debug, Clone)]
+pub struct TableRowGroupsPlan {
+    /// Row group specifications in visual row order.
+    pub groups: crate::util::sys::Vec<TableRowGroupSpec>,
+    /// Per-DOM-row flag indicating whether the row or a single-row cell has a fixed length height.
+    pub row_constrained: crate::util::sys::Vec<bool>,
+    /// Per-DOM-row percentage height, if specified on the `<tr>`.
+    pub row_percent_height: crate::util::sys::Vec<Option<f32>>,
+    /// Per-DOM-row flag indicating whether `visibility: collapse` applies.
+    pub row_collapsed: crate::util::sys::Vec<bool>,
+    /// Collapsed border gutter subtracted from row track heights in uniform-gutter tables.
+    pub collapsed_gutter: f32,
+    /// Computed heights of empty (`row_start == row_end`) row groups, filled by track sizing.
+    pub empty_group_heights: crate::util::sys::Vec<f32>,
+}
+
+#[cfg(feature = "grid")]
 /// Extends [`LayoutPartialTree`] with getters for the styles required for CSS Grid layout
 pub trait LayoutGridContainer: LayoutPartialTree {
     /// The style type representing the CSS Grid container's styles
@@ -546,6 +583,15 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     fn table_has_baseline_cells(&self, _node_id: NodeId) -> bool {
         false
     }
+
+    /// pyro: row-group height plan for a table's rows (`grid_rows_are_table_rows`), when row-group or
+    /// multi-section height redistribution applies.
+    fn table_row_groups(&self, _node_id: NodeId) -> Option<TableRowGroupsPlan> {
+        None
+    }
+
+    /// pyro: stores `(start_y, height)` for each DOM row group in grid coordinates after layout (`PerformLayout`).
+    fn store_table_empty_group_boxes(&mut self, _node_id: NodeId, _boxes: crate::util::sys::Vec<(usize, f32, f32)>) {}
 
     /// pyro: whether the in-flow child `child_node_id` of a table's grid is a cell aligned on its row's
     /// baseline (`vertical-align: baseline`, CSS 2.1 §17.5.3): its content moves down by its row's baseline

@@ -222,10 +222,18 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      }
  }
  
-@@ -211,6 +298,36 @@
-     }
- }
- 
+@@ -206,7 +293,39 @@
+ pub fn button_input_display(input: stylo::Display) -> stylo::Display {
+     match input.outside() {
+         stylo::DisplayOutside::None => input,
+-        stylo::DisplayOutside::Inline => stylo::Display::InlineBlock,
++        stylo::DisplayOutside::Inline
++        | stylo::DisplayOutside::InternalTable
++        | stylo::DisplayOutside::TableCaption => stylo::Display::InlineBlock,
++        _ => stylo::Display::Block,
++    }
++}
++
 +/// pyro: the display a `<fieldset>` is laid out with (HTML § 15.3.13 "The fieldset and legend
 +/// elements"; Blink's LayoutFieldset): an inline-level one is an inline-block (`inline-flex` and
 +/// `inline-grid` stay), a table or table-internal one a block.
@@ -252,14 +260,10 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
 +        (_, DisplayInside::Grid) => stylo::Display::Grid,
 +        (_, DisplayInside::GridLanes) => stylo::Display::GridLanes,
 +        (_, DisplayInside::FlowRoot | DisplayInside::Layout) => stylo::Display::FlowRoot,
-+        _ => stylo::Display::Block,
-+    }
-+}
-+
- #[inline]
- pub fn is_block(input: stylo::Display) -> bool {
-     self::display(input) == taffy::Display::Block
-@@ -229,11 +346,16 @@
+         _ => stylo::Display::Block,
+     }
+ }
+@@ -229,11 +348,16 @@
          stylo::DisplayInside::Flex => taffy::Display::Flex,
          #[cfg(feature = "grid")]
          stylo::DisplayInside::Grid => taffy::Display::Grid,
@@ -276,7 +280,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::DisplayInside::TableCell => taffy::Display::Block,
          // TODO: Support display:contents in Taffy
          // TODO: Support table layout in Taffy
-@@ -316,7 +438,7 @@
+@@ -316,7 +440,7 @@
  /// <https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Containing_block#identifying_the_containing_block>
  pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
      use style::values::computed::{Perspective, Rotate, Scale, Translate};
@@ -285,7 +289,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
      let box_style = style.get_box();
      if !box_style.transform.0.is_empty()
-@@ -324,6 +446,10 @@
+@@ -324,6 +448,10 @@
          || !matches!(box_style.rotate, Rotate::None)
          || !matches!(box_style.scale, Scale::None)
          || !matches!(box_style.perspective, Perspective::None)
@@ -296,7 +300,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      {
          return true;
      }
-@@ -335,18 +461,23 @@
+@@ -335,18 +463,23 @@
      ) {
          return true;
      }
@@ -327,7 +331,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
      let effects = style.get_effects();
      !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
-@@ -473,14 +604,16 @@
+@@ -473,14 +606,16 @@
          stylo::AlignFlags::FLEX_START => taffy::AlignContent::FLEX_START,
          stylo::AlignFlags::STRETCH => taffy::AlignContent::STRETCH,
          stylo::AlignFlags::FLEX_END => taffy::AlignContent::FLEX_END,
@@ -348,7 +352,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return taffy::AlignContent::NORMAL,
      };
-@@ -517,7 +650,10 @@
+@@ -517,7 +652,10 @@
          (_, stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Bottom)) => {
              taffy::AlignContent::END
          }
@@ -360,7 +364,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          _ => return None,
      };
      align.safety = taffy::AlignmentSafety::Safe;
-@@ -578,10 +714,13 @@
+@@ -578,10 +716,13 @@
  pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<taffy::AlignItems> {
      let mut align = match input.value() {
          stylo::AlignFlags::AUTO => return None,
@@ -375,7 +379,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::AlignFlags::SELF_START => taffy::AlignItems::SELF_START,
          stylo::AlignFlags::SELF_END => taffy::AlignItems::SELF_END,
          stylo::AlignFlags::START => taffy::AlignItems::START,
-@@ -591,10 +730,12 @@
+@@ -591,10 +732,12 @@
          stylo::AlignFlags::RIGHT if is_horiz_rtl => taffy::AlignItems::START,
          stylo::AlignFlags::RIGHT => taffy::AlignItems::END,
          stylo::AlignFlags::CENTER => taffy::AlignItems::CENTER,
@@ -391,7 +395,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return None,
      };
-@@ -739,6 +880,29 @@
+@@ -739,6 +882,29 @@
      }
  }
  
@@ -421,7 +425,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  // CSS Grid styles
  // ===============
  
-@@ -967,6 +1131,8 @@
+@@ -967,6 +1133,8 @@
          display: self::display(display),
          box_sizing: self::box_sizing(style.clone_box_sizing()),
          item_is_table: display.inside() == stylo::DisplayInside::Table,
@@ -430,7 +434,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          item_is_replaced: false,
          item_is_compressible_replaced: false,
          position: self::position(style.clone_position()),
-@@ -974,7 +1140,7 @@
+@@ -974,7 +1142,7 @@
              x: self::overflow(style.clone_overflow_x()),
              y: self::overflow(style.clone_overflow_y()),
          },
@@ -439,7 +443,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          scrollbar_width: 0.0,
          contain: self::contain(style.clone_contain(), style.clone_display()),
  
-@@ -982,6 +1148,10 @@
+@@ -982,6 +1150,10 @@
          float: self::float(style.clone_float()),
          #[cfg(feature = "floats")]
          clear: self::clear(style.clone_clear()),
@@ -450,7 +454,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          size: taffy::Size {
              width: self::dimension(&pos.width),
-@@ -995,7 +1165,21 @@
+@@ -995,7 +1167,21 @@
              width: self::max_size(&pos.max_width),
              height: self::max_size(&pos.max_height),
          },
@@ -473,7 +477,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          inset: self::inset_rect(style),
          margin: taffy::Rect {
-@@ -1031,7 +1215,7 @@
+@@ -1031,7 +1217,7 @@
          justify_content: self::justify_content(
              pos.justify_content,
              pos.flex_direction,
@@ -482,7 +486,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
              display,
          ),
          #[cfg(any(feature = "flexbox", feature = "grid"))]
-@@ -1041,12 +1225,12 @@
+@@ -1041,12 +1227,12 @@
          #[cfg(feature = "grid")]
          justify_items: self::default_item_alignment(
              (pos.justify_items.computed.0).0,

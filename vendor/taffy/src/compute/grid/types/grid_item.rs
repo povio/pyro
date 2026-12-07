@@ -167,6 +167,19 @@ pub(in super::super) struct GridItem {
     /// pyro: the subgrid a virtual item belongs to, and its lines there (origin-zero)
     pub subgrid_owner: Option<NodeId>,
     pub owner_lines: Size<Line<OriginZeroLine>>,
+    /// pyro: per axis (`width`: inline, `height`: block), whether the item actually participated
+    /// in baseline alignment during `resolve_baseline_shims` (false when skipped for synthesized
+    /// cyclic dependency so alignment falls back to `start`/`end` rather than flipped group end).
+    pub baseline_participates: Size<bool>,
+    /// pyro: the unadjusted `group_max` baseline distance from the sizing grid's line in the
+    /// last-resolved baseline pass (`record_subgrid_baselines`).
+    pub baseline_group_max: Option<f32>,
+    /// pyro: the direct subgrid child of the sizing grid that owns this virtual item's baseline in each
+    /// axis of the sizing grid (`width`: Horizontal, `height`: Vertical), and its lines in that subgrid's
+    /// matching own axis (`record_subgrid_baselines`). Handles both single-axis nested and reversed subgrids.
+    pub baseline_owner: Size<Option<(NodeId, Line<OriginZeroLine>)>>,
+    /// pyro: physical side offsets between the sizing grid's lines and `baseline_owner`'s lines.
+    pub baseline_owner_extra: Rect<f32>,
     /// pyro: a virtual item's area in an axis where its subgrid has tracks of its own (`excluded`), from
     /// the sizes that subgrid's last layout gave them; `None` while unknown (indefinite)
     pub standalone_size: Size<Option<f32>>,
@@ -241,6 +254,10 @@ impl GridItem {
             extra_margin: Rect::ZERO,
             subgrid_owner: None,
             owner_lines: Size { width: UNPLACED, height: UNPLACED },
+            baseline_participates: Size { width: false, height: false },
+            baseline_group_max: None,
+            baseline_owner: Size { width: None, height: None },
+            baseline_owner_extra: Rect::ZERO,
             standalone_size: Size::NONE,
         }
     }
@@ -252,12 +269,26 @@ impl GridItem {
     }
 
     /// Whether the item's block size depends on the size of its row(s), creating a cyclic
-    /// dependency with baseline alignment (which affects row sizing). Per
-    /// <https://www.w3.org/TR/css-grid-1/#row-align> such items do not participate in baseline
-    /// alignment and are aligned using their fallback alignment instead.
+    /// dependency with baseline alignment when its baseline is synthesized from its border-box size.
     #[inline(always)]
     pub fn has_cyclic_block_size_dependency(&self) -> bool {
         self.size.height.0.uses_percentage() && (self.crosses_intrinsic_row || self.crosses_flexible_row)
+    }
+
+    /// Whether the item's inline size depends on the size of its column(s), creating a cyclic
+    /// dependency with baseline alignment when its baseline is synthesized from its border-box size.
+    #[inline(always)]
+    pub fn has_cyclic_inline_size_dependency(&self) -> bool {
+        self.size.width.0.uses_percentage() && (self.crosses_intrinsic_column || self.crosses_flexible_column)
+    }
+
+    /// Whether the item has a percentage size dependency in `axis`.
+    #[inline(always)]
+    pub fn has_cyclic_size_dependency(&self, axis: AbstractAxis) -> bool {
+        match axis {
+            AbstractAxis::Block => self.has_cyclic_block_size_dependency(),
+            AbstractAxis::Inline => self.has_cyclic_inline_size_dependency(),
+        }
     }
 
     #[inline(always)]
@@ -265,7 +296,6 @@ impl GridItem {
         !self.excluded.height
             && matches!(self.align_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !self.has_auto_block_margin()
-            && !self.has_cyclic_block_size_dependency()
     }
 
     #[inline(always)]
@@ -273,7 +303,6 @@ impl GridItem {
         !self.excluded.width
             && matches!(self.justify_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !(self.margin.left.is_auto() || self.margin.right.is_auto())
-            && !(self.size.width.0.uses_percentage() && (self.crosses_intrinsic_column || self.crosses_flexible_column))
     }
 
     /// Whether the item participates in baseline alignment in `axis` via `align-content: baseline`
@@ -291,15 +320,12 @@ impl GridItem {
                     && self.baseline_flow.height.is_some()
                     && !self.self_baseline_in_block()
                     && !self.has_auto_block_margin()
-                    && !self.has_cyclic_block_size_dependency()
             }
             AbstractAxis::Inline => {
                 !self.excluded.width
                     && self.baseline_flow.width.is_some()
                     && !self.self_baseline_in_inline()
                     && !(self.margin.left.is_auto() || self.margin.right.is_auto())
-                    && !(self.size.width.0.uses_percentage()
-                        && (self.crosses_intrinsic_column || self.crosses_flexible_column))
             }
         }
     }

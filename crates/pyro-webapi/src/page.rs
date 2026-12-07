@@ -627,6 +627,7 @@ pub struct PageDom {
     pub(crate) adopted_sheets: RefCell<FxHashMap<NodeId, Vec<Rc<crate::css::Constructed>>>>,
     /// The CSS-connected font faces of the document as of an author sheets key (`css_font_faces`).
     css_font_faces: RefCell<Option<(pyro_dom::style::AuthorSheetsKey, Rc<Vec<pyro_dom::font_face::CssFace>>)>>,
+    css_font_faces_tree_version: Cell<u64>,
     /// pyro: the loaded faces of this realm's `FontFaceSet` (a document's or a worker's) for
     /// canvas text, with a generation that changes with them (font_loading.rs `canvasFaces`).
     canvas_faces: RefCell<(u64, Rc<Vec<pyro_canvas::text::WebFace>>)>,
@@ -1587,6 +1588,7 @@ impl PageDom {
             sheet_hrefs: RefCell::default(),
             adopted_sheets: RefCell::new(FxHashMap::default()),
             css_font_faces: RefCell::new(None),
+            css_font_faces_tree_version: Cell::new(u64::MAX),
             canvas_faces: RefCell::new((0, Rc::default())),
             canvas_face_cache: RefCell::new(None),
             svg_text_cache: RefCell::new((0, FxHashMap::default())),
@@ -2915,8 +2917,19 @@ impl PageDom {
     /// The `@font-face` rules of the document's sheets: its CSS-connected `FontFace`s, in order
     /// (sheets in shadow trees left out, as in Chromium).
     pub fn css_font_faces(&self) -> Rc<Vec<pyro_dom::font_face::CssFace>> {
-        let Some(layout) = self.try_layout() else { return Rc::default() };
+        self.sync_frame_viewport();
+        self.sync_viewport_meta();
+        self.resolve_inline_styles();
+        crate::layout_worklet::install_active_host(self);
         let Ok(dom) = self.dom.try_borrow() else { return Rc::default() };
+        let tree_ver = dom.tree_version();
+        if self.css_font_faces_tree_version.get() != tree_ver {
+            if let Ok(mut layout_mut) = self.layout.try_borrow_mut() {
+                layout_mut.style_mut().discover_style_elements(&dom);
+                self.css_font_faces_tree_version.set(tree_ver);
+            }
+        }
+        let Ok(layout) = self.layout.try_borrow() else { return Rc::default() };
         let style = layout.style();
         let key = style.author_sheets_key(&dom);
         if let Some((k, faces)) = &*self.css_font_faces.borrow() {
