@@ -2421,6 +2421,7 @@ impl JsClass for Document {
             Ok(s.undefined())
         });
         def.getter("currentScript", |s, n| node_value(s, n.page(), n.page().current_script_of(n.id)));
+        def.method("ariaNotify", 1, |s, _, a| crate::html::aria_notify(s, a, "Document"));
         def.getter("implementation", |s, n| Ok(crate::html::dom_implementation(s, n)?.value()));
         def.getter("forms", |s, n| {
             Ok(collections::collection(s, n.page(), n.id, CollectionKind::TagName("form".into()))?.value())

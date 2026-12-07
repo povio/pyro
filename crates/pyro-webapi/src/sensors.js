@@ -281,6 +281,22 @@
     get z() { return xyz(need(this, 'z'), 2); }
   }
 
+  const bias = (st) => (st.values === null ? null : 0);
+  class UncalibratedMagnetometer extends Sensor {
+    constructor(init = {}) {
+      const s = setup(null, 'magnetometer', 'xyz', ['magnetometer'], init);
+      constructing = true;
+      super();
+      make(this, 'magnetometer', 'xyz', s.features, ['magnetometer'], s.opts);
+    }
+    get x() { return xyz(need(this, 'x'), 0); }
+    get y() { return xyz(need(this, 'y'), 1); }
+    get z() { return xyz(need(this, 'z'), 2); }
+    get xBias() { return bias(need(this, 'xBias')); }
+    get yBias() { return bias(need(this, 'yBias')); }
+    get zBias() { return bias(need(this, 'zBias')); }
+  }
+
   class AmbientLightSensor extends Sensor {
     constructor(init = {}) {
       const s = setup(null, 'ambient-light', 'single', ['ambient-light-sensor'], init);
@@ -384,6 +400,7 @@
   finish(GravitySensor, 'GravitySensor');
   finish(Gyroscope, 'Gyroscope');
   finish(Magnetometer, 'Magnetometer');
+  finish(UncalibratedMagnetometer, 'UncalibratedMagnetometer');
   finish(AmbientLightSensor, 'AmbientLightSensor');
   finish(OrientationSensor, 'OrientationSensor');
   finish(AbsoluteOrientationSensor, 'AbsoluteOrientationSensor');
@@ -391,6 +408,6 @@
 
   return {
     Sensor, SensorErrorEvent, Accelerometer, LinearAccelerationSensor, GravitySensor, Gyroscope,
-    Magnetometer, AmbientLightSensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
+    Magnetometer, UncalibratedMagnetometer, AmbientLightSensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
   };
 });
