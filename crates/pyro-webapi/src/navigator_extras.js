@@ -720,14 +720,14 @@
 
   // WebIDL: operations and attributes of an interface are enumerable properties of its prototype, and an interface
   // without a constructor operation has an interface object of length 0 (these classes take a private token).
-  const enumerate = (C) => {
+  const enumerate = (C, len = 0) => {
     for (const k of O.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
       const d = O.getOwnPropertyDescriptor(C.prototype, k);
       d.enumerable = true;
       defineProperty(C.prototype, k, d);
     }
-    defineProperty(C, 'length', { value: 0, configurable: true });
+    defineProperty(C, 'length', { value: len, configurable: true });
   };
   // An `on<type>` EventHandler attribute of an EventTarget of this module; `records` maps each instance to
   // its `{ handler, installed }`. The accessors are made with computed names so they read `get on<type>`.
@@ -1107,12 +1107,18 @@
     item(index) {
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('item', 'SpeechGrammarList');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'item' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
+      }
       const i = index >>> 0;
       return i < list.length ? list[i] : null;
     }
-    addFromURI(src, weight = 1) {
+    addFromUri(src, weight = 1) {
       const list = grammarListData.get(this);
-      if (!list) throw illegalOp('addFromURI', 'SpeechGrammarList');
+      if (!list) throw illegalOp('addFromUri', 'SpeechGrammarList');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'addFromUri' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
+      }
       const g = new SpeechGrammar();
       g.src = String(src);
       g.weight = weight === undefined ? 1 : Number(weight);
@@ -1123,6 +1129,9 @@
     addFromString(string, weight = 1) {
       const list = grammarListData.get(this);
       if (!list) throw illegalOp('addFromString', 'SpeechGrammarList');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'addFromString' on 'SpeechGrammarList': 1 argument required, but only 0 present.");
+      }
       const g = new SpeechGrammar();
       g.src = 'data:application/xml,' + encodeURIComponent(String(string));
       g.weight = weight === undefined ? 1 : Number(weight);
@@ -1139,13 +1148,27 @@
   enumerate(SpeechGrammarList);
   tag(SpeechGrammarList, 'SpeechGrammarList');
 
+  const SPEECH_RECO_ERRORS = new Set([
+    'no-speech', 'aborted', 'audio-capture', 'network',
+    'not-allowed', 'service-not-allowed', 'language-not-supported', 'phrases-not-supported',
+  ]);
   const recoErrorData = new WeakMap();
   class SpeechRecognitionErrorEvent extends EventC {
-    constructor(type, init = undefined) {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'SpeechRecognitionErrorEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || init === undefined || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionErrorEvent': parameter 2 is not of type 'SpeechRecognitionErrorEventInit'.");
+      }
+      const err = init.error;
+      if (err === undefined || !SPEECH_RECO_ERRORS.has(String(err))) {
+        throw new TypeErrorC(`Failed to construct 'SpeechRecognitionErrorEvent': Failed to read the 'error' property from 'SpeechRecognitionErrorEventInit': The provided value '${err}' is not a valid enum value of type SpeechRecognitionErrorCode.`);
+      }
       super(type, init);
       ownTag(this, 'SpeechRecognitionErrorEvent');
-      const error = init != null && init.error !== undefined ? String(init.error) : '';
-      const message = init != null && init.message !== undefined ? String(init.message) : '';
+      const error = String(err);
+      const message = init.message !== undefined ? String(init.message) : '';
       recoErrorData.set(this, { error, message });
     }
     get error() {
@@ -1159,8 +1182,187 @@
       return d.message;
     }
   }
-  enumerate(SpeechRecognitionErrorEvent);
+  enumerate(SpeechRecognitionErrorEvent, 2);
   tag(SpeechRecognitionErrorEvent, 'SpeechRecognitionErrorEvent');
+
+  const recoAltData = new WeakMap();
+  class SpeechRecognitionAlternative {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechRecognitionAlternative');
+      ownTag(this, 'SpeechRecognitionAlternative');
+      const opts = args[1] || {};
+      recoAltData.set(this, {
+        transcript: opts.transcript ?? '',
+        confidence: opts.confidence ?? 0,
+      });
+    }
+    get transcript() {
+      const d = recoAltData.get(this);
+      if (!d) throw illegalOp('transcript', 'SpeechRecognitionAlternative');
+      return d.transcript;
+    }
+    get confidence() {
+      const d = recoAltData.get(this);
+      if (!d) throw illegalOp('confidence', 'SpeechRecognitionAlternative');
+      return d.confidence;
+    }
+  }
+  enumerate(SpeechRecognitionAlternative);
+  tag(SpeechRecognitionAlternative, 'SpeechRecognitionAlternative');
+
+  const recoResultData = new WeakMap();
+  class SpeechRecognitionResult {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechRecognitionResult');
+      ownTag(this, 'SpeechRecognitionResult');
+      const opts = args[1] || {};
+      recoResultData.set(this, {
+        items: opts.items || [],
+        isFinal: Boolean(opts.isFinal),
+        speechStartTime: opts.speechStartTime ?? 0,
+        speechEndTime: opts.speechEndTime ?? 0,
+      });
+    }
+    get length() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('length', 'SpeechRecognitionResult');
+      return d.items.length;
+    }
+    item(index) {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('item', 'SpeechRecognitionResult');
+      const i = index >>> 0;
+      return i < d.items.length ? d.items[i] : null;
+    }
+    get isFinal() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('isFinal', 'SpeechRecognitionResult');
+      return d.isFinal;
+    }
+    get speechStartTime() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('speechStartTime', 'SpeechRecognitionResult');
+      return d.speechStartTime;
+    }
+    get speechEndTime() {
+      const d = recoResultData.get(this);
+      if (!d) throw illegalOp('speechEndTime', 'SpeechRecognitionResult');
+      return d.speechEndTime;
+    }
+  }
+  enumerate(SpeechRecognitionResult);
+  tag(SpeechRecognitionResult, 'SpeechRecognitionResult');
+
+  const recoResultListData = new WeakMap();
+  class SpeechRecognitionResultList {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechRecognitionResultList');
+      ownTag(this, 'SpeechRecognitionResultList');
+      recoResultListData.set(this, args[1] || []);
+    }
+    get length() {
+      const list = recoResultListData.get(this);
+      if (!list) throw illegalOp('length', 'SpeechRecognitionResultList');
+      return list.length;
+    }
+    item(index) {
+      const list = recoResultListData.get(this);
+      if (!list) throw illegalOp('item', 'SpeechRecognitionResultList');
+      const i = index >>> 0;
+      return i < list.length ? list[i] : null;
+    }
+  }
+  enumerate(SpeechRecognitionResultList);
+  tag(SpeechRecognitionResultList, 'SpeechRecognitionResultList');
+
+  const recoEventData = new WeakMap();
+  class SpeechRecognitionEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'SpeechRecognitionEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || init === undefined || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionEvent': parameter 2 is not of type 'SpeechRecognitionEventInit'.");
+      }
+      const results = init.results;
+      if (!recoResultListData.has(results)) {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionEvent': Failed to read the 'results' property from 'SpeechRecognitionEventInit': Failed to convert value to 'SpeechRecognitionResultList'.");
+      }
+      super(type, init);
+      ownTag(this, 'SpeechRecognitionEvent');
+      recoEventData.set(this, {
+        resultIndex: init.resultIndex === undefined ? 0 : (init.resultIndex >>> 0),
+        results,
+      });
+    }
+    get resultIndex() {
+      const d = recoEventData.get(this);
+      if (!d) throw illegalOp('resultIndex', 'SpeechRecognitionEvent');
+      return d.resultIndex;
+    }
+    get results() {
+      const d = recoEventData.get(this);
+      if (!d) throw illegalOp('results', 'SpeechRecognitionEvent');
+      return d.results;
+    }
+  }
+  enumerate(SpeechRecognitionEvent, 2);
+  tag(SpeechRecognitionEvent, 'SpeechRecognitionEvent');
+
+  const recoPhraseData = new WeakMap();
+  class SpeechRecognitionPhrase {
+    constructor(phrase, boost = 1.0) {
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionPhrase': 1 argument required, but only 0 present.");
+      }
+      const b = boost === undefined ? 1.0 : Number(boost);
+      if (!Number.isFinite(b)) {
+        throw new TypeErrorC("Failed to construct 'SpeechRecognitionPhrase': The provided float value is non-finite.");
+      }
+      ownTag(this, 'SpeechRecognitionPhrase');
+      recoPhraseData.set(this, { phrase: String(phrase), boost: b });
+    }
+    get phrase() {
+      const d = recoPhraseData.get(this);
+      if (!d) throw illegalOp('phrase', 'SpeechRecognitionPhrase');
+      return d.phrase;
+    }
+    get boost() {
+      const d = recoPhraseData.get(this);
+      if (!d) throw illegalOp('boost', 'SpeechRecognitionPhrase');
+      return d.boost;
+    }
+  }
+  enumerate(SpeechRecognitionPhrase, 1);
+  tag(SpeechRecognitionPhrase, 'SpeechRecognitionPhrase');
+
+  const installedOnDeviceSpeechLangs = new Set();
+  const parseRecognitionOptions = (options, op) => {
+    if (options === null || options === undefined || typeof options !== 'object') {
+      throw new TypeErrorC(`Failed to execute '${op}' on 'SpeechRecognition': 1 argument required.`);
+    }
+    if (!iterable(options.langs)) {
+      throw new TypeErrorC(`Failed to execute '${op}' on 'SpeechRecognition': Failed to read the 'langs' property from 'SpeechRecognitionOptions': Required member is undefined.`);
+    }
+    const langs = [];
+    for (const raw of options.langs) {
+      const tagStr = String(raw);
+      if (!tagStr || /\s/.test(tagStr)) {
+        throw new DOMExceptionC(`Invalid BCP-47 language tag '${tagStr}'.`, 'SyntaxError');
+      }
+      try {
+        Intl.getCanonicalLocales(tagStr);
+      } catch (_e) {
+        throw new DOMExceptionC(`Invalid BCP-47 language tag '${tagStr}'.`, 'SyntaxError');
+      }
+      langs.push(tagStr);
+    }
+    return {
+      langs,
+      processLocally: Boolean(options.processLocally),
+      quality: options.quality === undefined ? 'command' : String(options.quality),
+    };
+  };
 
   const recoData = new WeakMap();
   class SpeechRecognition extends EventTargetC {
@@ -1172,6 +1374,7 @@
         lang: '',
         continuous: false,
         interimResults: false,
+        unspokenPunctuation: false,
         maxAlternatives: 1,
         processLocally: false,
         phrases: [],
@@ -1219,6 +1422,16 @@
       if (!d) throw illegalOp('interimResults', 'SpeechRecognition');
       d.interimResults = Boolean(v);
     }
+    get unspokenPunctuation() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('unspokenPunctuation', 'SpeechRecognition');
+      return d.unspokenPunctuation;
+    }
+    set unspokenPunctuation(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('unspokenPunctuation', 'SpeechRecognition');
+      d.unspokenPunctuation = Boolean(v);
+    }
     get maxAlternatives() {
       const d = recoData.get(this);
       if (!d) throw illegalOp('maxAlternatives', 'SpeechRecognition');
@@ -1249,7 +1462,8 @@
       if (!d) throw illegalOp('phrases', 'SpeechRecognition');
       d.phrases = Array.from(v);
     }
-    start() {
+    start(audioTrack = undefined) {
+      void audioTrack;
       const d = recoData.get(this);
       if (!d) throw illegalOp('start', 'SpeechRecognition');
       if (!native.active()) {
@@ -1288,6 +1502,71 @@
       globalThis.setTimeout(() => {
         self.dispatchEvent(new EventC('end'));
       }, 0);
+    }
+    static available(options) {
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'available' on 'SpeechRecognition': 1 argument required, but only 0 present."));
+      }
+      let parsed;
+      try {
+        parsed = parseRecognitionOptions(options, 'available');
+      } catch (e) {
+        return rejected(e);
+      }
+      if (!native.active()) {
+        return rejected(new DOMExceptionC("Failed to execute 'available' on 'SpeechRecognition': The document is not fully active.", 'InvalidStateError'));
+      }
+      const cross = native.crossOriginSubframe();
+      const policyOk = native.onDeviceSpeechAllowed();
+      return new PromiseC((resolve) => {
+        globalThis.setTimeout(() => {
+          if (parsed.processLocally && (cross || !policyOk)) {
+            resolve('unavailable');
+          } else if (!parsed.processLocally || parsed.langs.length === 0) {
+            resolve('available');
+          } else {
+            const allInstalled = parsed.langs.every((l) => installedOnDeviceSpeechLangs.has(l.split('-')[0].toLowerCase()));
+            resolve(allInstalled ? 'available' : 'downloadable');
+          }
+        }, 0);
+      });
+    }
+    static install(options) {
+      if (arguments.length < 1) {
+        return rejected(new TypeErrorC("Failed to execute 'install' on 'SpeechRecognition': 1 argument required, but only 0 present."));
+      }
+      let parsed;
+      try {
+        parsed = parseRecognitionOptions(options, 'install');
+      } catch (e) {
+        return rejected(e);
+      }
+      if (!native.active()) {
+        return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': The document is not fully active.", 'InvalidStateError'));
+      }
+      if (parsed.processLocally) {
+        if (native.crossOriginSubframe()) {
+          return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': On-device speech recognition cannot be installed in a cross-origin iframe.", 'NotAllowedError'));
+        }
+        if (!native.onDeviceSpeechAllowed()) {
+          return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': Access to the feature 'on-device-speech-recognition' is disallowed by permissions policy.", 'NotAllowedError'));
+        }
+        const allInstalled = parsed.langs.every((l) => installedOnDeviceSpeechLangs.has(l.split('-')[0].toLowerCase()));
+        if (!allInstalled && !native.hasActivation()) {
+          return rejected(new DOMExceptionC("Failed to execute 'install' on 'SpeechRecognition': Must be handling a user gesture to install on-device speech recognition.", 'NotAllowedError'));
+        }
+        for (const l of parsed.langs) installedOnDeviceSpeechLangs.add(l.split('-')[0].toLowerCase());
+      }
+      return new PromiseC((resolve) => {
+        globalThis.setTimeout(() => resolve(true), 0);
+      });
+    }
+  }
+  for (const k of ['available', 'install']) {
+    const d = O.getOwnPropertyDescriptor(SpeechRecognition, k);
+    if (d) {
+      d.enumerable = true;
+      defineProperty(SpeechRecognition, k, d);
     }
   }
   for (const ev of ['audiostart', 'soundstart', 'speechstart', 'speechend', 'soundend', 'audioend', 'result', 'nomatch', 'error', 'start', 'end']) {
@@ -1338,7 +1617,10 @@
     set voice(v) {
       const d = utteranceData.get(this);
       if (!d) throw illegalOp('voice', 'SpeechSynthesisUtterance');
-      d.voice = v === null ? null : v;
+      if (v !== null && v !== undefined && !speechVoiceData.has(v)) {
+        throw new TypeErrorC("Failed to set the 'voice' property on 'SpeechSynthesisUtterance': Failed to convert value to 'SpeechSynthesisVoice'.");
+      }
+      d.voice = v === null || v === undefined ? null : v;
     }
     get volume() {
       const d = utteranceData.get(this);
@@ -1426,7 +1708,7 @@
       return d.name;
     }
   }
-  enumerate(SpeechSynthesisEvent);
+  enumerate(SpeechSynthesisEvent, 2);
   tag(SpeechSynthesisEvent, 'SpeechSynthesisEvent');
 
   const SPEECH_SYNTH_ERRORS = new Set([
@@ -1457,8 +1739,185 @@
       return e;
     }
   }
-  enumerate(SpeechSynthesisErrorEvent);
+  enumerate(SpeechSynthesisErrorEvent, 2);
   tag(SpeechSynthesisErrorEvent, 'SpeechSynthesisErrorEvent');
+
+  const speechVoiceData = new WeakMap();
+  class SpeechSynthesisVoice {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechSynthesisVoice');
+      ownTag(this, 'SpeechSynthesisVoice');
+      const opts = args[1] || {};
+      speechVoiceData.set(this, {
+        voiceURI: opts.voiceURI || 'System',
+        name: opts.name || 'System',
+        lang: opts.lang || 'en-US',
+        localService: opts.localService !== undefined ? Boolean(opts.localService) : true,
+        default: opts.default !== undefined ? Boolean(opts.default) : true,
+      });
+    }
+    get voiceURI() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('voiceURI', 'SpeechSynthesisVoice');
+      return d.voiceURI;
+    }
+    get name() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('name', 'SpeechSynthesisVoice');
+      return d.name;
+    }
+    get lang() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('lang', 'SpeechSynthesisVoice');
+      return d.lang;
+    }
+    get localService() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('localService', 'SpeechSynthesisVoice');
+      return d.localService;
+    }
+    get default() {
+      const d = speechVoiceData.get(this);
+      if (!d) throw illegalOp('default', 'SpeechSynthesisVoice');
+      return d.default;
+    }
+  }
+  enumerate(SpeechSynthesisVoice);
+  tag(SpeechSynthesisVoice, 'SpeechSynthesisVoice');
+
+  const defaultSpeechVoice = new SpeechSynthesisVoice(token, {
+    voiceURI: 'System',
+    name: 'System',
+    lang: 'en-US',
+    localService: true,
+    default: true,
+  });
+
+  const speechSynthData = new WeakMap();
+  const scheduleSpeechSynthesisNext = (st) => {
+    if (st.current || st.paused || st.queue.length === 0) return;
+    const item = st.queue.shift();
+    st.current = item;
+    st.speaking = true;
+    globalThis.setTimeout(() => {
+      if (item.canceled || st.current !== item) {
+        if (st.current === item) st.current = null;
+        if (!st.current) st.speaking = st.queue.length > 0;
+        return;
+      }
+      item.started = true;
+      item.utterance.dispatchEvent(new SpeechSynthesisEvent('start', { utterance: item.utterance }));
+      if (!item.canceled && !st.paused && !item.pausePending && st.current === item) {
+        globalThis.setTimeout(() => finishSpeechSynthesisItem(st, item), 20);
+      }
+    }, 0);
+  };
+  const finishSpeechSynthesisItem = (st, item) => {
+    if (item.canceled || st.paused || item.pausePending || st.current !== item) return;
+    st.current = null;
+    st.speaking = st.queue.length > 0;
+    item.utterance.dispatchEvent(new SpeechSynthesisEvent('end', { utterance: item.utterance }));
+    scheduleSpeechSynthesisNext(st);
+  };
+  class SpeechSynthesis extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SpeechSynthesis');
+      super();
+      ownTag(this, 'SpeechSynthesis');
+      speechSynthData.set(this, {
+        speaking: false,
+        paused: false,
+        queue: [],
+        current: null,
+      });
+    }
+    get pending() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('pending', 'SpeechSynthesis');
+      return st.queue.length > 0;
+    }
+    get speaking() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('speaking', 'SpeechSynthesis');
+      return st.speaking || st.current !== null;
+    }
+    get paused() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('paused', 'SpeechSynthesis');
+      return st.paused;
+    }
+    speak(utterance) {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('speak', 'SpeechSynthesis');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'speak' on 'SpeechSynthesis': 1 argument required, but only 0 present.");
+      }
+      if (!utteranceData.has(utterance)) {
+        throw new TypeErrorC("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'.");
+      }
+      if (!native.hasStickyActivation() && !native.hasActivation()) {
+        globalThis.setTimeout(() => {
+          utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance, error: 'not-allowed' }));
+        }, 0);
+        return;
+      }
+      st.queue.push({ utterance, canceled: false, started: false, pausePending: false });
+      scheduleSpeechSynthesisNext(st);
+    }
+    cancel() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('cancel', 'SpeechSynthesis');
+      const cur = st.current;
+      st.current = null;
+      st.speaking = false;
+      st.paused = false;
+      st.queue.length = 0;
+      if (cur) {
+        cur.canceled = true;
+        if (cur.started) {
+          globalThis.setTimeout(() => {
+            cur.utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance: cur.utterance, error: 'canceled' }));
+          }, 0);
+        }
+      }
+    }
+    pause() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('pause', 'SpeechSynthesis');
+      const cur = st.current;
+      if (!cur || cur.canceled || st.paused || cur.pausePending) return;
+      cur.pausePending = true;
+      globalThis.setTimeout(() => {
+        if (cur.canceled || st.current !== cur) return;
+        cur.pausePending = false;
+        st.paused = true;
+        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('pause', { utterance: cur.utterance }));
+      }, 0);
+    }
+    resume() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('resume', 'SpeechSynthesis');
+      const cur = st.current;
+      if (!cur || cur.canceled) return;
+      if (!st.paused && !cur.pausePending) return;
+      globalThis.setTimeout(() => {
+        if (cur.canceled || st.current !== cur) return;
+        st.paused = false;
+        cur.pausePending = false;
+        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('resume', { utterance: cur.utterance }));
+        globalThis.setTimeout(() => finishSpeechSynthesisItem(st, cur), 0);
+      }, 0);
+    }
+    getVoices() {
+      const st = speechSynthData.get(this);
+      if (!st) throw illegalOp('getVoices', 'SpeechSynthesis');
+      return [defaultSpeechVoice];
+    }
+  }
+  speechHandler(SpeechSynthesis.prototype, 'voiceschanged', speechSynthData, 'SpeechSynthesis');
+  enumerate(SpeechSynthesis);
+  tag(SpeechSynthesis, 'SpeechSynthesis');
+  const speechSynthesisInstance = new SpeechSynthesis(token);
 
   enumerate(NavigatorUAData);
 
@@ -2186,13 +2645,175 @@
 
   // The navigator's [SameObject] members, made when first read.
   // Web MIDI API (https://webaudio.github.io/web-midi-api/)
+  const readonlyMaplike = (name) => {
+    const data = new WeakMap();
+    const mapOf = (self, what) => {
+      const m = data.get(self);
+      if (!m) throw illegalOp(what, name);
+      return m;
+    };
+    class ReadOnlyMap {
+      constructor(...args) {
+        if (args[0] !== token) throw illegal(name);
+        data.set(this, new MapC(args[1] || []));
+      }
+      get size() {
+        return mapOf(this, 'size').size;
+      }
+      entries() {
+        return mapOf(this, 'entries').entries();
+      }
+      keys() {
+        return mapOf(this, 'keys').keys();
+      }
+      values() {
+        return mapOf(this, 'values').values();
+      }
+      forEach(callback, thisArg = undefined) {
+        const m = mapOf(this, 'forEach');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'forEach' on '${name}': 1 argument required, but only 0 present.`);
+        if (typeof callback !== 'function') throw new TypeErrorC(`Failed to execute 'forEach' on '${name}': The callback provided as parameter 1 is not a function.`);
+        for (const [k, v] of m) callback.call(thisArg, v, k, this);
+      }
+      get(key) {
+        const m = mapOf(this, 'get');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'get' on '${name}': 1 argument required, but only 0 present.`);
+        return m.get(`${key}`);
+      }
+      has(key) {
+        const m = mapOf(this, 'has');
+        if (arguments.length === 0) throw new TypeErrorC(`Failed to execute 'has' on '${name}': 1 argument required, but only 0 present.`);
+        return m.has(`${key}`);
+      }
+    }
+    defineProperty(ReadOnlyMap, 'name', { value: name, configurable: true });
+    defineProperty(ReadOnlyMap.prototype, Symbol.iterator, {
+      value: ReadOnlyMap.prototype.entries, writable: true, configurable: true,
+    });
+    enumerate(ReadOnlyMap);
+    tag(ReadOnlyMap, name);
+    return ReadOnlyMap;
+  };
+  const MIDIInputMap = readonlyMaplike('MIDIInputMap');
+  const MIDIOutputMap = readonlyMaplike('MIDIOutputMap');
+
+  const midiPortData = new WeakMap();
+  class MIDIPort extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIPort');
+      super();
+      const opts = args[1] || {};
+      ownTag(this, opts.tag || 'MIDIPort');
+      midiPortData.set(this, {
+        id: opts.id || '',
+        manufacturer: opts.manufacturer ?? null,
+        name: opts.name ?? null,
+        type: opts.type || 'input',
+        version: opts.version ?? null,
+        state: opts.state || 'connected',
+        connection: opts.connection || 'closed',
+      });
+    }
+    get id() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('id', 'MIDIPort');
+      return d.id;
+    }
+    get manufacturer() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('manufacturer', 'MIDIPort');
+      return d.manufacturer;
+    }
+    get name() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('name', 'MIDIPort');
+      return d.name;
+    }
+    get type() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('type', 'MIDIPort');
+      return d.type;
+    }
+    get version() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('version', 'MIDIPort');
+      return d.version;
+    }
+    get state() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('state', 'MIDIPort');
+      return d.state;
+    }
+    get connection() {
+      const d = midiPortData.get(this);
+      if (!d) throw illegalOp('connection', 'MIDIPort');
+      return d.connection;
+    }
+    open() {
+      const d = midiPortData.get(this);
+      if (!d) return rejected(illegalOp('open', 'MIDIPort'));
+      d.connection = 'open';
+      return resolved(this);
+    }
+    close() {
+      const d = midiPortData.get(this);
+      if (!d) return rejected(illegalOp('close', 'MIDIPort'));
+      d.connection = 'closed';
+      return resolved(this);
+    }
+  }
+  speechHandler(MIDIPort.prototype, 'statechange', midiPortData, 'MIDIPort');
+  enumerate(MIDIPort);
+  tag(MIDIPort, 'MIDIPort');
+
+  const midiInputData = new WeakSet();
+  class MIDIInput extends MIDIPort {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIInput');
+      super(token, { ...(args[1] || {}), type: 'input', tag: 'MIDIInput' });
+      midiInputData.add(this);
+    }
+  }
+  speechHandler(MIDIInput.prototype, 'midimessage', midiInputData, 'MIDIInput');
+  enumerate(MIDIInput);
+  tag(MIDIInput, 'MIDIInput');
+
+  const midiOutputData = new WeakSet();
+  class MIDIOutput extends MIDIPort {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIOutput');
+      super(token, { ...(args[1] || {}), type: 'output', tag: 'MIDIOutput' });
+      midiOutputData.add(this);
+    }
+    send(data, timestamp = 0) {
+      if (!midiOutputData.has(this)) throw illegalOp('send', 'MIDIOutput');
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to execute 'send' on 'MIDIOutput': 1 argument required, but only 0 present.");
+      }
+      if (!iterable(data)) {
+        throw new TypeErrorC("Failed to execute 'send' on 'MIDIOutput': The provided value cannot be converted to a sequence.");
+      }
+      for (const _b of data) { /* validate sequence iteration */ }
+      void timestamp;
+    }
+    clear() {
+      if (!midiOutputData.has(this)) throw illegalOp('clear', 'MIDIOutput');
+    }
+  }
+  enumerate(MIDIOutput);
+  tag(MIDIOutput, 'MIDIOutput');
+
   const midiAccessData = new WeakMap();
   class MIDIAccess extends EventTargetC {
     constructor(...args) {
       if (args[0] !== token) throw illegal('MIDIAccess');
       super();
       ownTag(this, 'MIDIAccess');
-      midiAccessData.set(this, { inputs: new Map(), outputs: new Map(), sysexEnabled: !!args[1] });
+      midiAccessData.set(this, {
+        inputs: new MIDIInputMap(token),
+        outputs: new MIDIOutputMap(token),
+        sysexEnabled: !!args[1],
+      });
     }
     get inputs() {
       const s = midiAccessData.get(this);
@@ -2242,8 +2863,37 @@
       return s.data;
     }
   }
-  enumerate(MIDIMessageEvent);
+  enumerate(MIDIMessageEvent, 1);
   tag(MIDIMessageEvent, 'MIDIMessageEvent');
+
+  const midiConnectionEventData = new WeakMap();
+  class MIDIConnectionEvent extends EventC {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) {
+        throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': 1 argument required, but only 0 present.");
+      }
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': The provided value is not of type 'MIDIConnectionEventInit'.");
+      }
+      let port = null;
+      if (init != null && init.port !== undefined && init.port !== null) {
+        if (!midiPortData.has(init.port)) {
+          throw new TypeErrorC("Failed to construct 'MIDIConnectionEvent': Failed to read the 'port' property from 'MIDIConnectionEventInit': Failed to convert value to 'MIDIPort'.");
+        }
+        port = init.port;
+      }
+      super(type, init);
+      ownTag(this, 'MIDIConnectionEvent');
+      midiConnectionEventData.set(this, { port });
+    }
+    get port() {
+      const d = midiConnectionEventData.get(this);
+      if (!d) throw illegalOp('port', 'MIDIConnectionEvent');
+      return d.port;
+    }
+  }
+  enumerate(MIDIConnectionEvent, 1);
+  tag(MIDIConnectionEvent, 'MIDIConnectionEvent');
 
   const requestMIDIAccess = (options = undefined) => {
     if (options !== undefined && options !== null && typeof options !== 'object') {
@@ -2334,8 +2984,14 @@
     Serial,
     SerialPort,
     HID,
+    MIDIInputMap,
+    MIDIOutputMap,
+    MIDIPort,
+    MIDIInput,
+    MIDIOutput,
     MIDIAccess,
     MIDIMessageEvent,
+    MIDIConnectionEvent,
     requestMIDIAccess,
     NavigatorManagedData,
     SyncManager,
@@ -2347,8 +3003,16 @@
     SpeechGrammarList,
     SpeechRecognition,
     SpeechRecognitionErrorEvent,
+    SpeechRecognitionAlternative,
+    SpeechRecognitionResult,
+    SpeechRecognitionResultList,
+    SpeechRecognitionEvent,
+    SpeechRecognitionPhrase,
+    SpeechSynthesis,
+    SpeechSynthesisVoice,
     SpeechSynthesisUtterance,
     SpeechSynthesisEvent,
     SpeechSynthesisErrorEvent,
+    speechSynthesis: speechSynthesisInstance,
   };
 })

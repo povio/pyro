@@ -624,6 +624,50 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation()))
     })?;
     native.set_atom("hasActivation", has_activation.value())?;
+    let has_sticky_activation = s.function("hasStickyActivation", |s, _, _| {
+        Ok(s.boolean(crate::target::page_of(s)?.has_dom_sticky_activation()))
+    })?;
+    native.set_atom("hasStickyActivation", has_sticky_activation.value())?;
+    let cross_origin_subframe = s.function("crossOriginSubframe", |s, _, _| {
+        let mut cur = crate::target::page_of(s)?;
+        let my_origin = crate::storage::tuple_origin(s, &cur);
+        let mut cross = false;
+        while let crate::page::FrameContainer::Frame(parent, _) = cur.container() {
+            let parent_origin = crate::storage::tuple_origin(s, &parent);
+            if my_origin.is_none() || parent_origin.is_none() || my_origin != parent_origin {
+                cross = true;
+                break;
+            }
+            cur = parent;
+        }
+        Ok(s.boolean(cross))
+    })?;
+    native.set_atom("crossOriginSubframe", cross_origin_subframe.value())?;
+    let on_device_speech_allowed = s.function("onDeviceSpeechAllowed", |s, _, _| {
+        let mut cur = crate::target::page_of(s)?;
+        let mut allowed = true;
+        while let crate::page::FrameContainer::Frame(parent, owner) = cur.container() {
+            if let Some(allow_attr) =
+                parent.dom.borrow().element(owner).ok().and_then(|e| e.attr("allow").map(str::to_owned))
+            {
+                for directive in allow_attr.split(';') {
+                    let mut tokens = directive.split_whitespace();
+                    if tokens.next().is_some_and(|f| f.eq_ignore_ascii_case("on-device-speech-recognition"))
+                        && tokens.any(|t| t == "'none'")
+                    {
+                        allowed = false;
+                        break;
+                    }
+                }
+            }
+            if !allowed {
+                break;
+            }
+            cur = parent;
+        }
+        Ok(s.boolean(allowed))
+    })?;
+    native.set_atom("onDeviceSpeechAllowed", on_device_speech_allowed.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature`; a refusal is
     // also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {

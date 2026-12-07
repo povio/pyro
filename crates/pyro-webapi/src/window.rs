@@ -281,8 +281,14 @@ where
         "Serial",
         "SerialPort",
         "HID",
+        "MIDIInputMap",
+        "MIDIOutputMap",
+        "MIDIPort",
+        "MIDIInput",
+        "MIDIOutput",
         "MIDIAccess",
         "MIDIMessageEvent",
+        "MIDIConnectionEvent",
         "NavigatorManagedData",
         "SyncManager",
         "PeriodicSyncManager",
@@ -292,43 +298,31 @@ where
         "SpeechGrammar",
         "SpeechGrammarList",
         "SpeechRecognitionErrorEvent",
+        "SpeechRecognitionAlternative",
+        "SpeechRecognitionResult",
+        "SpeechRecognitionResultList",
+        "SpeechRecognitionEvent",
+        "SpeechRecognitionPhrase",
+        "SpeechSynthesis",
+        "SpeechSynthesisVoice",
         "SpeechSynthesisUtterance",
         "SpeechSynthesisEvent",
         "SpeechSynthesisErrorEvent"
     );
-    macro_rules! speech_alias {
-        ($alias:literal => $target:literal) => {
-            def.global_value_accessor(
-                $alias,
-                |s, w| {
-                    let value = crate::navigator_extras::member(s, w.page(), $target)?;
-                    crate::lazy_module::replace(s, w.page(), $alias, value)?;
-                    Ok(value)
-                },
-                |s, w, v| crate::lazy_module::replace(s, w.page(), $alias, v),
-            );
-        };
-    }
-    speech_alias!("webkitSpeechGrammar" => "SpeechGrammar");
-    speech_alias!("webkitSpeechGrammarList" => "SpeechGrammarList");
-    macro_rules! speech_recognition_global {
-        ($name:literal) => {
-            def.global_value_accessor(
-                $name,
-                |s, w| {
-                    if !w.page().is_fully_active() {
-                        return Ok(s.undefined());
-                    }
-                    let value = crate::navigator_extras::member(s, w.page(), "SpeechRecognition")?;
-                    crate::lazy_module::replace(s, w.page(), $name, value)?;
-                    Ok(value)
-                },
-                |s, w, v| crate::lazy_module::replace(s, w.page(), $name, v),
-            );
-        };
-    }
-    speech_recognition_global!("SpeechRecognition");
-    speech_recognition_global!("webkitSpeechRecognition");
+    def.global_value_accessor(
+        "SpeechRecognition",
+        |s, w| {
+            let page = w.page();
+            if !page.is_fully_active() {
+                return Ok(s.undefined());
+            }
+            let value = crate::navigator_extras::member(s, page, "SpeechRecognition")?;
+            crate::lazy_module::replace(s, page, "SpeechRecognition", value)?;
+            Ok(value)
+        },
+        |s, w, v| crate::lazy_module::replace(s, w.page(), "SpeechRecognition", v),
+    );
+    def.global_getter("speechSynthesis", |s, w| crate::navigator_extras::member(s, w.page(), "speechSynthesis"));
     def.global_getter("crashReport", |s, w| {
         if !w.page().is_fully_active() {
             return Ok(s.null());
@@ -1073,6 +1067,18 @@ impl JsClass for Navigator {
             }
             func.call(None, &args)
         });
+        def.method("getGamepads", 0, |s, p, _a| {
+            if !p.is_fully_active() {
+                return Ok(s.array(&[])?.value());
+            }
+            if !crate::permissions_policy::check_feature(s, p, "gamepad") {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "Failed to execute 'getGamepads' on 'Navigator': Access to the feature \"gamepad\" is disallowed by permissions policy.",
+                ));
+            }
+            Ok(s.array(&[])?.value())
+        });
     }
 }
 
@@ -1650,6 +1656,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
     engine.register::<DevicePosture>();
+    crate::gamepad::register(engine);
 }
 
 /// `window.open(url, target, features)`. A new browsing context opens as a
