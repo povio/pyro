@@ -62,6 +62,8 @@ struct DocFacts {
     local_referrer_policy: Option<pyro_net::ReferrerPolicy>,
     /// Snapshotted base URL for `about:srcdoc` / `about:blank` entries restored on history traversal.
     about_base_url: Option<String>,
+    /// Inherited CSP policy container stored with a local-scheme session history entry.
+    local_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -809,7 +811,8 @@ impl PageNav {
                 let local_required_csp = e.facts.local_required_csp.take();
                 let local_referrer_policy = e.facts.local_referrer_policy;
                 let about_base_url = e.facts.about_base_url.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url };
+                let local_csp = e.facts.local_csp.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -1069,7 +1072,8 @@ impl PageNav {
                     let local_required_csp = e.facts.local_required_csp.take();
                     let local_referrer_policy = e.facts.local_referrer_policy;
                     let about_base_url = e.facts.about_base_url.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url };
+                    let local_csp = e.facts.local_csp.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1201,6 +1205,14 @@ impl PageNav {
         let idx = st.index;
         if let Some(entry) = st.entries.get_mut(idx) {
             entry.facts.about_base_url = base_url;
+        }
+    }
+
+    pub(crate) fn set_current_local_csp(&self, csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.local_csp = csp;
         }
     }
 
@@ -2727,7 +2739,7 @@ fn apply_traversal(
             // (`Sec-Fetch-Site`), while browser-initiated traversals have `None`.
             initiator_origin,
             initiator_document: source_doc,
-            initiator_csp: None,
+            initiator_csp: entry.facts.local_csp.clone(),
             initiator_base_url: entry.facts.about_base_url.clone(),
         };
         if let Some(policy) = entry.facts.local_required_csp.clone() {

@@ -330,6 +330,7 @@ fn event_bytes(event: &NetEvent) -> usize {
             NetEvent::LoadingFailed { error, .. } => match error {
                 crate::NetError::Cors(s)
                 | crate::NetError::Decode(s)
+                | crate::NetError::Incomplete { message: s, .. }
                 | crate::NetError::Other(s)
                 | crate::NetError::Certificate(s)
                 | crate::NetError::Blocked(s)

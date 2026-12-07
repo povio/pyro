@@ -666,6 +666,9 @@ pub enum NetError {
     Cors(String),
     TooLarge,
     Decode(String),
+    /// Body ended early (e.g. truncated before `Content-Length`): carries the wire and decoded
+    /// byte counts received so Resource Timing still reports them.
+    Incomplete { encoded: u64, decoded: u64, message: String },
     /// Request blocked or failed by CDP Fetch.failRequest.
     Blocked(String),
     /// The server certificate did not verify; message is diagnostic only.
@@ -691,6 +694,7 @@ impl NetError {
             NetError::Cors(_) => "net::ERR_FAILED",
             NetError::TooLarge => "net::ERR_INSUFFICIENT_RESOURCES",
             NetError::Decode(_) => "net::ERR_CONTENT_DECODING_FAILED",
+            NetError::Incomplete { .. } => "net::ERR_CONTENT_LENGTH_MISMATCH",
             NetError::Blocked(r) => r,
             NetError::Certificate(_) => "net::ERR_CERT_AUTHORITY_INVALID",
             NetError::Proxy(text) => text,
@@ -702,7 +706,11 @@ impl NetError {
 impl std::fmt::Display for NetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NetError::Cors(m) | NetError::Decode(m) | NetError::Certificate(m) | NetError::Other(m) => {
+            NetError::Cors(m)
+            | NetError::Decode(m)
+            | NetError::Incomplete { message: m, .. }
+            | NetError::Certificate(m)
+            | NetError::Other(m) => {
                 write!(f, "{}: {m}", self.error_text())
             }
             NetError::UnsupportedScheme(s) => write!(f, "{}: {s}", self.error_text()),

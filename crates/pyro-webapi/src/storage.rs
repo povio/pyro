@@ -219,6 +219,35 @@ impl StorageNamespace {
         Self(Rc::new(inner))
     }
 
+    /// A clone of this namespace whose Web Storage areas hold a point-in-time snapshot of `self`
+    /// while sharing the origin-keyed persistent stores (`IndexedDB`, `CacheStorage`, `OPFS`,
+    /// `StorageBuckets`). Used to seed a prerender's isolated `sessionStorage`.
+    pub fn clone_snapshot(&self) -> Self {
+        let ns = Self::with_shared(
+            self.0.indexed_db.clone(),
+            self.0.caches.clone(),
+            self.0.opfs.clone(),
+            self.0.buckets.clone(),
+        );
+        {
+            let mut dst = ns.0.origins.borrow_mut();
+            for (origin, area) in self.0.origins.borrow().iter() {
+                let src = area.borrow();
+                dst.insert(
+                    origin.clone(),
+                    Rc::new(RefCell::new(Area {
+                        id: NEXT_AREA.fetch_add(1, Ordering::Relaxed),
+                        entries: src.entries.clone(),
+                        bytes: src.bytes,
+                        quota: src.quota,
+                        retired: src.retired,
+                    })),
+                );
+            }
+        }
+        ns
+    }
+
     /// A namespace with the default quota holding a copy of `seed`'s entries.
     pub fn seeded(seed: &StorageSeed) -> Self {
         let namespace = Self::default();
@@ -374,6 +403,17 @@ struct Source {
 }
 
 impl StorageData {
+    fn area(&self) -> Rc<RefCell<Area>> {
+        if let Some(source) = &self.1 {
+            if source.session {
+                if let Some(page) = source.page.upgrade() {
+                    return page.session_storage.borrow().area(source.origin.clone());
+                }
+            }
+        }
+        self.0.clone()
+    }
+
     /// Queues `storage` events for a change: `key` None for clear(). Event
     /// fields are Rust strings, so lone surrogates reach listeners as U+FFFD.
     fn changed(&self, key: Option<&[u16]>, old: Option<&[u16]>, new: Option<&[u16]>) {
@@ -474,16 +514,16 @@ impl JsClass for Storage {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("length", |s, data| Ok(s.number(data.0.borrow().entries.len() as f64)));
+        def.getter("length", |s, data| Ok(s.number(data.area().borrow().entries.len() as f64)));
         def.pure_method("key", 1, |s, data, args| {
             args.require(1, "Storage.key")?;
             let index = to_u32(args.get(0))? as usize;
-            Ok(data.0.borrow().entries.get(index).map_or(s.null(), |(key, _)| js_wtf16(s, key)))
+            Ok(data.area().borrow().entries.get(index).map_or(s.null(), |(key, _)| js_wtf16(s, key)))
         });
         def.pure_method("getItem", 1, |s, data, args| {
             args.require(1, "Storage.getItem")?;
             let key = dom_wtf16(args.get(0))?;
-            Ok(data.0.borrow().get(&key).map_or(s.null(), |v| js_wtf16(s, v)))
+            Ok(data.area().borrow().get(&key).map_or(s.null(), |v| js_wtf16(s, v)))
         });
         def.method("setItem", 2, |s, data, args| {
             args.require(2, "Storage.setItem")?;
@@ -500,8 +540,9 @@ impl JsClass for Storage {
             Ok(s.undefined())
         });
         def.method("clear", 0, |s, data, _args| {
+            let area_rc = data.area();
             let had = {
-                let mut area = data.0.borrow_mut();
+                let mut area = area_rc.borrow_mut();
                 let had = !area.entries.is_empty();
                 area.entries.clear();
                 area.bytes = 0;
@@ -528,7 +569,7 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
                 return Err(JsError::Type("Illegal invocation".into()));
             };
             let key = dom_wtf16(a.get(1))?;
-            let val = data.0.borrow().get(&key).map_or_else(|| s.null(), |v| js_wtf16(s, v));
+            let val = data.area().borrow().get(&key).map_or_else(|| s.null(), |v| js_wtf16(s, v));
             Ok(val)
         })?
         .value(),
@@ -564,7 +605,7 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
             let Some(data) = s.unwrap::<Storage>(a.get(0)) else {
                 return Err(JsError::Type("Illegal invocation".into()));
             };
-            let list: Vec<Value<'_>> = data.0.borrow().entries.iter().map(|(k, _)| js_wtf16(s, k)).collect();
+            let list: Vec<Value<'_>> = data.area().borrow().entries.iter().map(|(k, _)| js_wtf16(s, k)).collect();
             let arr = s.array(&list)?;
             Ok(arr.value())
         })?
@@ -596,20 +637,22 @@ pub(crate) fn is_storage<'s>(s: &Scope<'s>, value: Value<'s>) -> bool {
 
 /// `setItem`: no event when the value is unchanged.
 fn set_item(data: &StorageData, key: Wtf16, value: Wtf16) -> JsResult<()> {
-    let old = data.0.borrow().get(&key).map(<[u16]>::to_vec);
+    let area_rc = data.area();
+    let old = area_rc.borrow().get(&key).map(<[u16]>::to_vec);
     if old.as_deref() == Some(value.as_slice()) {
         return Ok(());
     }
-    data.0.borrow_mut().set(key.clone(), value.clone())?;
+    area_rc.borrow_mut().set(key.clone(), value.clone())?;
     data.changed(Some(&key), old.as_deref(), Some(&value));
     Ok(())
 }
 
 /// `removeItem`: no event when the key is absent. Returns whether it was present.
 fn remove_item(data: &StorageData, key: &[u16]) -> bool {
-    let old = data.0.borrow().get(key).map(<[u16]>::to_vec);
+    let area_rc = data.area();
+    let old = area_rc.borrow().get(key).map(<[u16]>::to_vec);
     let Some(old) = old else { return false };
-    data.0.borrow_mut().remove(key);
+    area_rc.borrow_mut().remove(key);
     data.changed(Some(key), Some(&old), None);
     true
 }

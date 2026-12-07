@@ -2876,7 +2876,7 @@ impl Browser {
     pub(crate) fn navigate_frame_with_handling(
         &mut self,
         page: FrameKey,
-        opts: NavigateOpts,
+        mut opts: NavigateOpts,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
         // A tab a prerender was activated in is named by its old id from outside: the documents
@@ -2885,6 +2885,42 @@ impl Browser {
         // A prerender's own navigations stay within its initiator's origin until activation.
         if let Some(result) = self.prerender_gate(page, &opts, history) {
             return result;
+        }
+        // Upgrade Insecure Requests §3.2: upgrade `http:` top-level navigations when the target
+        // or initiator document enforces `upgrade-insecure-requests` on the same host.
+        if page.child.is_none()
+            && opts.initiator_document.is_some()
+            && opts.reason != NavigationReason::History
+            && !matches!(history, HistoryHandling::Traverse)
+        {
+            if let Ok(mut parsed) = url::Url::parse(&opts.url) {
+                if parsed.scheme() == "http" {
+                    let target_host = parsed.host_str().map(str::to_owned);
+                    let matches_upgrade_doc = |dom: &pyro_webapi::PageDom| {
+                        dom.insecure_policy().upgrade
+                            && url::Url::parse(&dom.document_url())
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_owned))
+                                == target_host
+                    };
+                    let target_upgrades = self
+                        .doc(page)
+                        .and_then(|d| d.main_frame.page_dom.clone())
+                        .is_some_and(|dom| matches_upgrade_doc(&dom));
+                    let initiator_upgrades = !target_upgrades
+                        && opts.initiator_document.is_some_and(|init_id| {
+                            self.pages.iter().any(|p| {
+                                p.frames.keys().into_iter().any(|k| {
+                                    p.frames.page_dom(k).is_some_and(|dom| dom.id() == init_id && matches_upgrade_doc(&dom))
+                                })
+                            })
+                        });
+                    if target_upgrades || initiator_upgrades {
+                        let _ = parsed.set_scheme("https");
+                        opts.url = parsed.into();
+                    }
+                }
+            }
         }
         // HTML "navigate" ("checking if unloading is canceled"): the document being left and the
         // documents of its descendant frames are asked first, in tree order (`beforeunload` at
@@ -2942,7 +2978,6 @@ impl Browser {
         };
         // Reloading an error document (its URL is Chrome's error page)
         // fetches the URL it could not reach, as Chrome does.
-        let mut opts = opts;
         if opts.url == ERROR_DOCUMENT_URL {
             if let Some(unreachable) = self.doc(page).and_then(|doc| doc.main_frame.unreachable.clone()) {
                 opts.url = unreachable.url;
@@ -2963,6 +2998,8 @@ impl Browser {
                     referrer,
                     opts.initiator_base_url,
                     opts.referrer_policy,
+                    opts.initiator_csp,
+                    opts.reason,
                     history,
                 );
             }
