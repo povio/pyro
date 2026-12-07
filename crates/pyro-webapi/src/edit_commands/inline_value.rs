@@ -210,10 +210,29 @@ pub(crate) fn retain_replacement_style(
 ) {
     let Some(parent) = dom.parent_element(wrapper).ok().flatten() else { return };
     let Some(element) = dom.parent_element(text).ok().flatten() else { return };
-    for kind in [Kind::Foreground, Kind::Background] {
-        let color = effective(page, dom, kind, text);
-        if color == effective(page, dom, kind, parent) { continue; }
-        if let Some(format) = Format::parse(kind, &color) {
+    let size_bucket = |value: &str| {
+        value.strip_suffix("px").and_then(|v| v.parse::<f32>().ok()).map(|px| {
+            (1 + FONT_PX.windows(2).take_while(|pair| px >= (pair[0] + pair[1]) / 2.).count()).to_string()
+        })
+    };
+    let size_target = editing::editing_host(dom, text)
+        .and_then(|host| script_carrier(page, dom, text, host))
+        .filter(|&(carrier, _)| carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
+        .and_then(|(carrier, _)| dom.parent_element(carrier).ok().flatten())
+        .unwrap_or(text);
+    for kind in [Kind::Foreground, Kind::Background, Kind::Family, Kind::Size] {
+        let target = if kind == Kind::Size { size_target } else { text };
+        let val = effective(page, dom, kind, target);
+        let parent_val = effective(page, dom, kind, parent);
+        let raw = if kind == Kind::Size {
+            let Some(v) = size_bucket(&val) else { continue };
+            if size_bucket(&parent_val).as_deref() == Some(v.as_str()) { continue; }
+            v
+        } else {
+            if val == parent_val { continue; }
+            val
+        };
+        if let Some(format) = Format::parse(kind, &raw) {
             let mut slot = page.typing_values.borrow_mut();
             let pending = pending_at(&mut slot, range);
             if !pending.values.iter().any(|f| f.kind == kind) { pending.values.push(format); }
@@ -229,6 +248,24 @@ pub(crate) fn retain_replacement_style(
         let active = enabled(element);
         if active != enabled(parent) && toggle_state(page, range, tag).is_none() {
             set_toggle(page, range, tag, active);
+        }
+    }
+    let authored = super::decoration::Lines::at(page, dom, text);
+    let base = super::decoration::Lines::at(page, dom, parent);
+    if authored != base {
+        let mut slot = page.typing_values.borrow_mut();
+        let pending = pending_at(&mut slot, range);
+        if pending.decoration.is_none() {
+            pending.decoration = Some(authored);
+        }
+    }
+    if let Some(host) = editing::editing_host(dom, text) {
+        if let Some((carrier, tag)) = script_carrier(page, dom, text, host) {
+            if (carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
+                && toggle_state(page, range, tag).is_none()
+            {
+                set_toggle(page, range, tag, true);
+            }
         }
     }
 }

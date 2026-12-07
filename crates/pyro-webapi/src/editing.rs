@@ -736,6 +736,44 @@ fn delete_range_with_merging(
             start
         };
     }
+    if start.0 == end.0 && !is_text(dom, start.0) && end.1 > start.1 && matches!(local(dom, start.0).as_str(), "ul" | "ol") {
+        let list = start.0;
+        let count = len(dom, list);
+        if end.1 < count {
+            let items: Option<Vec<NodeId>> = (start.1..end.1)
+                .map(|i| {
+                    dom.child_at(list, i).ok().flatten().filter(|&n| {
+                        local(dom, n) == "li" && is_editable(dom, n) && editing_host(dom, n) == Some(host)
+                    })
+                })
+                .collect();
+            if let Some(items) = items {
+                for item in items.into_iter().rev() {
+                    let _ = dom.remove_child(list, item);
+                }
+                return deep_forward(dom, start);
+            }
+        } else if end.1 == start.1 + 1 && end.1 == count {
+            if let Some(child) = selected_child.filter(|&n| {
+                matches!(local(dom, n).as_str(), "ul" | "ol")
+                    && is_editable(dom, n)
+                    && editing_host(dom, n) == Some(host)
+                    && dom.child_count(n).ok() == Some(1)
+                    && dom.first_child(n).ok().flatten().is_some_and(|li| {
+                        local(dom, li) == "li" && placeholder_block(dom, li)
+                    })
+            }) {
+                if let Ok(doc) = dom.node_document(list) {
+                    if let (Ok(li), Ok(br)) = (dom.create_element(doc, "li"), dom.create_element(doc, "br")) {
+                        let _ = dom.append_child(li, br);
+                        let _ = dom.insert_before(list, li, Some(child));
+                        let _ = dom.remove_child(list, child);
+                        return (li, 0);
+                    }
+                }
+            }
+        }
+    }
     let start = deep_forward(dom, start);
     let end = deep_backward(dom, end);
     if crate::range::compare_boundary_points_dom(dom, start, end) >= 0 {
@@ -1346,6 +1384,22 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                     .any(|s| s.ok().flatten().is_some_and(|n| is_text(&dom, n)));
             let rebalance = adjacent_text && whitespace::visible_before_deletion(&dom, from, to);
             let repair = if start == end { whitespace::deletion_repair(page, &dom, host, start, backward) } else { None };
+            if start != end && child_line.is_none() {
+                let first = deep_forward(&dom, start);
+                let last = deep_backward(&dom, end);
+                let block = block_of(&dom, first.0, host);
+                if block_of(&dom, last.0, host) == block {
+                    if let Some(wrapper) = selected_inline_wrapper(&dom, block, first.0, first, last) {
+                        crate::edit_commands::inline_value::retain_replacement_style(
+                            page,
+                            &dom,
+                            (start, end),
+                            first.0,
+                            wrapper,
+                        );
+                    }
+                }
+            }
             let caret = if let Some(plan) = child_line {
                 plan.apply(page, &mut dom, host)
             } else if let Some(caret) = paragraph_join::at_boundary(page, &mut dom, host, start, end, backward) {
@@ -1362,7 +1416,11 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                 caret
             })
         };
-        set_selection(page, caret, caret);
+        if start != end {
+            crate::edit_commands::inline_value::set_break_caret(page, (start, end), caret);
+        } else {
+            set_selection(page, caret, caret);
+        }
         if before != Some((caret, caret)) {
             queue_selectionchange(page);
         }
@@ -1974,7 +2032,10 @@ fn selected_inline_wrapper(dom: &Dom, block: NodeId, leaf: NodeId, start: Point,
     let mut wrapper = None;
     while let Some(el) = dom.parent_element(node).ok()? {
         if el == block || !dom.element(el).ok()?.is_html()
-            || !matches!(local(dom, el).as_str(), "span" | "b" | "strong" | "i" | "em") { break; }
+            || !matches!(
+                local(dom, el).as_str(),
+                "span" | "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "sub" | "sup" | "font"
+            ) { break; }
         let first = deep_forward(dom, (el, 0));
         let last = deep_backward(dom, (el, len(dom, el)));
         if crate::range::compare_boundary_points_dom(dom, start, first) > 0
@@ -1989,7 +2050,7 @@ fn delete_for_paragraph(page: &PageDom, dom: &mut Dom, host: NodeId, start: Poin
     let first = deep_forward(dom, start);
     let last = deep_backward(dom, end);
     let block = block_of(dom, first.0, host);
-    if local(dom, block) != "p" || block_of(dom, last.0, host) != block {
+    if block_of(dom, last.0, host) != block {
         return delete_range(dom, host, start, end, true);
     }
     let left = selected_inline_wrapper(dom, block, first.0, first, last);

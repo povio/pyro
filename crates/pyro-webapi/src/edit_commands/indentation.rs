@@ -121,7 +121,6 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     let first = *nodes.first()?;
     let last = *nodes.last()?;
     let parent = dom.parent(first).ok()??;
-    let at = dom.index_in_parent(first).ok()?;
     let tag = if list(dom, parent) { editing::local(dom, parent) } else { "blockquote".into() };
     // Only join simple adjacent wrappers. Keep cited or independently
     // styled quotations as distinct elements.
@@ -129,8 +128,35 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
         editing::editing_host(dom, n) == Some(host)
             && if tag == "blockquote" { simple_indent(dom, n) } else { list(dom, n) && editing::local(dom, n) == tag }
     };
-    let left = dom.prev_sibling(first).ok()?.filter(|&n| simple(n));
-    let right = dom.next_sibling(last).ok()?.filter(|&n| simple(n));
+    let is_ws = |n: NodeId| {
+        editing::is_text(dom, n) && dom.char_data(n).is_ok_and(|s| s.chars().all(char::is_whitespace))
+    };
+    let mut left_ws = Vec::new();
+    let mut prev = dom.prev_sibling(first).ok()?;
+    while list(dom, parent) && prev.is_some_and(&is_ws) {
+        let n = prev?;
+        left_ws.push(n);
+        prev = dom.prev_sibling(n).ok()?;
+    }
+    left_ws.reverse();
+    let left = prev.filter(|&n| simple(n));
+    let mut right_ws = Vec::new();
+    let mut next = dom.next_sibling(last).ok()?;
+    while list(dom, parent) && next.is_some_and(&is_ws) {
+        let n = next?;
+        right_ws.push(n);
+        next = dom.next_sibling(n).ok()?;
+    }
+    let right = next.filter(|&n| simple(n));
+    let mut move_nodes = Vec::with_capacity(left_ws.len() + nodes.len() + right_ws.len());
+    if left.is_some() {
+        move_nodes.extend(left_ws);
+    }
+    move_nodes.extend_from_slice(nodes);
+    if right.is_some() {
+        move_nodes.extend(right_ws);
+    }
+    let at = dom.index_in_parent(*move_nodes.first()?).ok()?;
     let created = left.is_none() && right.is_none();
     let wrapper = if let Some(el) = left.or(right) {
         el
@@ -141,10 +167,10 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     };
     let offset = if left.is_some() { dom.child_count(wrapper).ok()? } else { 0 };
     let before = if right == Some(wrapper) { dom.first_child(wrapper).ok()? } else { None };
-    for &n in nodes {
+    for &n in &move_nodes {
         dom.insert_before(wrapper, n, before).ok()?;
     }
-    let count = nodes.len() as u32;
+    let count = move_nodes.len() as u32;
     for point in &mut *points {
         if point.0 == parent && point.1 >= at {
             if point.1 <= at + count {
