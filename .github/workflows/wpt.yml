@@ -629,6 +629,69 @@ jobs:
           retention-days: 30
           overwrite: true
 
+  # Full testharness suite (all directories + worker variants via wptserve) on pushes to main and manual runs, so the
+  # docs status pages reflect every testharness improvement rather than only the gate subset.
+  wpt-linux-full:
+    needs: [prepare, build-linux]
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: bench
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Install the runner's dependencies
+        working-directory: bench
+        run: bun install --frozen-lockfile
+      - uses: actions/cache@v4
+        id: wpt-full-cache
+        with:
+          path: wpt-full
+          key: wpt-full-linux-${{ hashFiles('bench/wpt/wpt-revision.txt', 'bench/wpt/fetch-wpt.sh') }}
+      - name: Fetch WPT (full) and wptserve venv
+        run: bench/wpt/fetch-wpt.sh --all --venv wpt-full
+      - uses: actions/download-artifact@v4
+        if: needs.build-linux.result == 'success'
+        with:
+          name: wpt-browser-linux
+      - uses: actions/cache/restore@v4
+        if: needs.build-linux.result != 'success'
+        with:
+          path: browser-linux.tgz
+          key: ${{ needs.prepare.outputs.linux-browser-key }}
+          fail-on-cache-miss: true
+      - run: tar -xzf browser-linux.tgz && browser/pyro version
+      - name: Run full testharness shard ${{ strategy.job-index }} of ${{ strategy.job-total }}
+        env:
+          SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
+          RUNNER_ARGS: ${{ inputs.runner-args }}
+          OUT: wpt-linux-full-shard-${{ strategy.job-index }}.json
+        run: |
+          echo "$(nproc) CPUs, $(free -g | awk '/^Mem:/{print $2}') GB, $(. /etc/os-release && echo "$PRETTY_NAME")"
+          read -r -a extra <<< "$RUNNER_ARGS"
+          bun bench/wpt/gate.mjs run "${extra[@]}" --wpt wpt-full --bin browser/pyro \
+            --server wptserve --testdriver --worker-globals --dirs all \
+            --baseline bench/wpt/full/testharness/ --full \
+            --jobs 8 --slow-jobs 16 --no-rerun \
+            --shard "$SHARD" --out "$OUT" --no-check
+          gzip -9 "$OUT"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: wpt-linux-full-shard-${{ strategy.job-index }}
+          path: wpt-linux-full-shard-${{ strategy.job-index }}.json.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
+
   # Single-job macOS gate: builds (incremental local CARGO_TARGET_DIR on self-hosted) or restores browser/pyro,
   # then runs reftests + gate, crashtests + gate, and the npm client + Playwright suite in one runner allocation.
   macos-gate:
@@ -937,8 +1000,8 @@ jobs:
   # branch as runs/<sha>.json.gz plus index.json, and Chrome stable's results when the WPT revision is new to it. The
   # site rebuilds when this workflow completes (docs.yml, workflow_run).
   status:
-    needs: [gate-linux, macos-gate]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gate-linux.result == 'success' && needs.macos-gate.result == 'success' }}
+    needs: [gate-linux, macos-gate, wpt-linux-full]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gate-linux.result == 'success' && needs.macos-gate.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -965,6 +1028,12 @@ jobs:
         with:
           name: wpt-crashtest-baseline
           path: ${{ runner.temp }}/baselines
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: wpt-linux-full-shard-*
+          path: ${{ runner.temp }}/full-shards
+          merge-multiple: true
       - name: Export the results to the wpt-results branch
         env:
           SHA: ${{ github.sha }}
@@ -976,6 +1045,16 @@ jobs:
             base="$(basename "$f")"
             [ -f "$RUNNER_TEMP/baselines/$base" ] || cp "$f" "$RUNNER_TEMP/baselines/$base"
           done
+          rm -rf "$RUNNER_TEMP/full"
+          cp -R bench/wpt/full "$RUNNER_TEMP/full"
+          shopt -s nullglob
+          gz=("$RUNNER_TEMP/full-shards"/wpt-linux-full-shard-*.json.gz)
+          if [ ${#gz[@]} -gt 0 ]; then
+            gunzip -f "${gz[@]}"
+            bun bench/wpt/gate.mjs update --kind testharness --missing-shards --replace --match . \
+              --baseline bench/wpt/full/testharness/ \
+              --out "$RUNNER_TEMP/full/testharness/" "$RUNNER_TEMP/full-shards"/wpt-linux-full-shard-*.json
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           date="$(git show -s --format=%cI "$SHA")"
@@ -988,7 +1067,7 @@ jobs:
               git worktree add --detach "$RUNNER_TEMP/results" && git -C "$RUNNER_TEMP/results" checkout --orphan wpt-results-new && git -C "$RUNNER_TEMP/results" rm -rfq .
             fi
             bun bench/wpt/status-export.mjs export --data "$RUNNER_TEMP/results" --sha "$SHA" --date "$date" --subject "$subject" \
-              --baselines "$RUNNER_TEMP/baselines" --full bench/wpt/full --chrome
+              --baselines "$RUNNER_TEMP/baselines" --full "$RUNNER_TEMP/full" --chrome
             git -C "$RUNNER_TEMP/results" add -A
             git -C "$RUNNER_TEMP/results" commit -qm "WPT results for ${SHA:0:10}"
             if git -C "$RUNNER_TEMP/results" push origin HEAD:refs/heads/wpt-results; then exit 0; fi
@@ -996,3 +1075,11 @@ jobs:
             sleep $((attempt * 5))
           done
           exit 1
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          name: wpt-full-testharness-baseline
+          path: ${{ runner.temp }}/full/testharness
+          retention-days: 30
+          overwrite: true
