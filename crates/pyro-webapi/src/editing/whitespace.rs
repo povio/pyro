@@ -281,7 +281,11 @@ fn deletes_visible_space(
     if loses_width {
         return true;
     }
-    wraps(page, dom, node) || (ch == ' ' && prefix == "\u{a0}" && suffix.is_empty() && !begin_line && !end_line)
+    wraps(page, dom, node)
+        || (ch == ' '
+            && !begin_line
+            && !end_line
+            && ((prefix == "\u{a0}" && suffix.is_empty()) || (prefix.is_empty() && suffix == "\u{a0}")))
 }
 
 /// Find the rendered split position for an ordinary-space run in the
