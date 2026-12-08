@@ -1591,6 +1591,8 @@ pub(crate) struct PaintChain {
     pub(crate) contexts: Rc<[PaintEntry]>,
     /// The z-auto positioned box whose layer the content belongs to.
     pub(crate) positioned_layer: Option<PaintEntry>,
+    /// The non-positioned float whose pseudo-stacking-context the content belongs to (CSS 2.1 §E.2 Step 5).
+    pub(crate) float_layer: Option<PaintEntry>,
     /// The last box of the chain makes its own layer.
     pub(crate) own_layer: bool,
     /// pyro: the normal-flow phase the chain's in-flow boxes paint in within their layer: 0 with

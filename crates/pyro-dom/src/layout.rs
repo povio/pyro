@@ -3854,6 +3854,9 @@ impl Layout {
         if let Some(layer) = chain.positioned_layer {
             key.push(layer);
         }
+        if let Some(layer) = chain.float_layer {
+            key.push(layer);
+        }
         let own = chain.own_layer;
         // pyro: an in-flow box in the inline-content phase (`PaintChain::flow_phase`) paints over
         // the block backgrounds of its layer, after the boxes of the earlier phase.
@@ -3892,6 +3895,7 @@ impl Layout {
             || transformed
             || translucent
             || isolated;
+        let floating = !context && !positioned && pstyle.get_box().float.is_floating();
         if context {
             let z = z.unwrap_or(0);
             let layer = match z {
@@ -3903,10 +3907,16 @@ impl Layout {
             contexts.push((layer, z, order));
             state.contexts = contexts.into();
             state.positioned_layer = None;
+            state.float_layer = None;
             state.own_layer = true;
             state.flow_phase = 0;
         } else if positioned {
             state.positioned_layer = Some((3, 0, order));
+            state.float_layer = None;
+            state.own_layer = true;
+            state.flow_phase = 0;
+        } else if floating {
+            state.float_layer = Some((2, 1, order));
             state.own_layer = true;
             state.flow_phase = 0;
         } else {
@@ -3914,6 +3924,9 @@ impl Layout {
         }
         let mut key: Vec<PaintEntry> = state.contexts.to_vec();
         if let Some(layer) = state.positioned_layer {
+            key.push(layer);
+        }
+        if let Some(layer) = state.float_layer {
             key.push(layer);
         }
         let own = state.own_layer;
@@ -3989,7 +4002,10 @@ impl Layout {
         if let Some(layer) = chain.positioned_layer {
             key.push(layer);
         }
-        key.push((2, 1, result.get(el).map_or(0, |b| b.order)));
+        if let Some(layer) = chain.float_layer {
+            key.push(layer);
+        }
+        key.push((2, 2, result.get(el).map_or(0, |b| b.order)));
         Some(key.into())
     }
 
@@ -4026,7 +4042,7 @@ impl Layout {
                     .is_some_and(|parent| parent.items_in_phases);
                 state = self.paint_step(dom, node, bounds.order, is_root, state);
                 if in_items_phase && !state.own_layer {
-                    state.flow_phase = 1;
+                    state.flow_phase = 2;
                 }
             }
             result.hit.borrow_mut().chains.insert(node, state.clone());
@@ -4043,11 +4059,13 @@ impl Layout {
         if let Some(rank) = dom.top_layer_rank(node) {
             state.contexts = Rc::from([(5, rank as i32, 0)].as_slice());
             state.positioned_layer = None;
+            state.float_layer = None;
             state.own_layer = true;
             return state;
         }
         let c = self.computed(dom, node);
         let positioned = c.position.is_positioned();
+        let floating = !positioned && self.style.stylo_style(dom, node).is_some_and(|s| s.get_box().float.is_floating());
         let flex_or_grid_item = dom
             .parent_element(node)
             .ok()
@@ -4073,12 +4091,20 @@ impl Layout {
                 state.contexts = contexts.into();
             }
             state.positioned_layer = None;
+            state.float_layer = None;
             state.own_layer = true;
             state.flow_phase = 0;
         } else if positioned {
             // z-auto positioned boxes group their normal content, but their
             // positioned descendants belong to the enclosing real context.
             state.positioned_layer = Some((3, 0, order));
+            state.float_layer = None;
+            state.own_layer = true;
+            state.flow_phase = 0;
+        } else if floating {
+            // Non-positioned floats paint in CSS 2.1 §E.2 Step 5 (over non-positioned block
+            // backgrounds, under inline content) as pseudo-stacking-contexts.
+            state.float_layer = Some((2, 1, order));
             state.own_layer = true;
             state.flow_phase = 0;
         } else {
@@ -4830,7 +4856,7 @@ impl Layout {
                 continue;
             }
             let mut key = self.paint_key(dom, result, el);
-            if all.is_none() && self_hit && !svg_viewport {
+            if self_hit && !svg_viewport {
                 if let Some(tkey) = self.inline_text_paint_key(dom, result, el, geometry, x, y, ignore_x) {
                     if tkey > key {
                         key = tkey;

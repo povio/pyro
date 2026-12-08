@@ -586,6 +586,7 @@ pub const TOUCH_PAN_LEFT: u8 = 1;
 pub const TOUCH_PAN_RIGHT: u8 = 2;
 pub const TOUCH_PAN_UP: u8 = 4;
 pub const TOUCH_PAN_DOWN: u8 = 8;
+pub const TOUCH_PINCH_ZOOM_DENIED: u8 = 16;
 
 /// StyleManager.zig:1536-1540 (`overlay` is Chrome's legacy alias of auto).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3040,6 +3041,9 @@ fn derive_computed(
             }
             if !allows(TouchAction::PAN_Y | TouchAction::PAN_DOWN) {
                 denied |= TOUCH_PAN_DOWN;
+            }
+            if !allows(TouchAction::PINCH_ZOOM) {
+                denied |= TOUCH_PINCH_ZOOM_DENIED;
             }
             denied
         }

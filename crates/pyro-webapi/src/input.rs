@@ -4858,6 +4858,7 @@ fn dispatch_boundary_events_phase(
             }
         }
     }
+    let skip_mouse = touch.is_none() && page.compat_mouse_hovered.take() == Some(target);
     let pending_mouse = PendingMouseBoundary {
         prev_key,
         prev_connected,
@@ -4865,7 +4866,7 @@ fn dispatch_boundary_events_phase(
         tkey,
         entered: entered.clone(),
     };
-    if fire_mouse_now {
+    if fire_mouse_now && !skip_mouse {
         dispatch_mouse_boundary(page, m, &pending_mouse);
     }
     // Interest invokers (`interestfor`) gain interest from what the pointer entered and lose it
@@ -4873,7 +4874,37 @@ fn dispatch_boundary_events_phase(
     if touch.is_none() {
         crate::interest::hover_changed(page, &entered, Some(target));
     }
-    (!fire_mouse_now).then_some(pending_mouse)
+    (!fire_mouse_now && !skip_mouse).then_some(pending_mouse)
+}
+
+/// Compatibility mouse boundary events when `pointerdown` or `pointerup` removed `prev_target` and
+/// retargeted the compatibility mouse event to `target`.
+fn compat_mouse_retarget_boundary(
+    page: &Rc<PageDom>,
+    prev_target: NodeId,
+    prev_tkey: TargetKey,
+    target: NodeId,
+    tkey: TargetKey,
+    m: &MouseInput,
+) {
+    let prev_removed = refresh_hover_trail(page);
+    let prev_connected = !prev_removed && page.dom.borrow().is_connected(prev_target).unwrap_or(false);
+    let prev_chain = if prev_removed {
+        page.hover_trail.borrow().chain.clone()
+    } else {
+        hover_chain(page, prev_target)
+    };
+    let target_chain = hover_chain(page, target);
+    let (left, entered) = boundary_chains(prev_chain, target_chain);
+    let pm = PendingMouseBoundary {
+        prev_key: Some(prev_tkey),
+        prev_connected,
+        left,
+        tkey,
+        entered,
+    };
+    dispatch_mouse_boundary(page, m, &pm);
+    page.compat_mouse_hovered.set(Some(target));
 }
 
 /// The pointer left this document for another frame's content (CDP routes a mouse event to the innermost frame
@@ -5486,9 +5517,17 @@ fn dispatch_mouse_inner(
     } else {
         None
     };
+    let object_latched = if touch.is_none() && locked.is_none() && latched.is_none() && kind != MouseKind::Pressed && kind != MouseKind::Wheel {
+        page.mouse_object_target.get().filter(|&n| {
+            (m.buttons != 0 || kind == MouseKind::Released) && page.dom.borrow().is_connected(n).unwrap_or(false)
+        })
+    } else {
+        None
+    };
     let hit = match locked {
         Some((el, _, _)) => el,
         None if latched.is_some() => latched.unwrap(),
+        None if object_latched.is_some() => object_latched.unwrap(),
         None => pointer_target(page, m.x, m.y, true)
             .or_else(|| {
                 (touch.is_none()
@@ -5637,6 +5676,8 @@ fn dispatch_mouse_inner(
                 let mut c = page.mouse_capture.get();
                 c.buttons_down = true;
                 page.mouse_capture.set(c);
+                let is_object = page.dom.borrow().element(target).is_ok_and(|e| e.is_html() && &*e.name.local == "object");
+                page.mouse_object_target.set(is_object.then_some(target));
             }
             // Any button's press activates `:active`, as in Chrome (WPT css/selectors
             // `active-observable`: right and middle presses too).
@@ -5660,7 +5701,11 @@ fn dispatch_mouse_inner(
             if touch.is_none() && !chorded && press_js_ran && !page.dom.borrow().is_connected(target).unwrap_or(false) {
                 crate::popover::light_dismiss_void(page);
             }
+            let (prev_target, prev_tkey) = (target, tkey);
             let (target, tkey) = if press_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
+            if touch.is_none() && pd && target != prev_target {
+                compat_mouse_retarget_boundary(page, prev_target, prev_tkey, target, tkey, m);
+            }
             let md = if !pd {
                 false
             } else {
@@ -5913,6 +5958,9 @@ fn dispatch_mouse_inner(
             let chorded = touch.is_none() && m.buttons & !m.button.mask() != 0;
             if !chorded {
                 set_active(page, page.document(), None);
+                if touch.is_none() {
+                    page.mouse_object_target.set(None);
+                }
             }
             let mut release_js_ran = chorded;
             if chorded {
@@ -5928,7 +5976,11 @@ fn dispatch_mouse_inner(
                 page.mouse_capture.set(c);
                 crate::pointer_capture::process_pending_capture(page, m);
             }
+            let (prev_target, prev_tkey) = (target, tkey);
             let (target, tkey) = if release_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
+            if touch.is_none() && !chorded && !page.compat_mouse_suppressed.get() && target != prev_target {
+                compat_mouse_retarget_boundary(page, prev_target, prev_tkey, target, tkey, m);
+            }
             let refresh_pseudo = |cur_target: NodeId, cur_pseudo: Option<pyro_dom::geometry::GeneratedHit>| {
                 if cur_pseudo.is_some() && captured.is_none() && locked.is_none() {
                     let dom = page.dom.borrow();
@@ -6122,6 +6174,8 @@ struct ActiveTouch {
     over: std::cell::Cell<NodeId>,
     over_removals: std::cell::Cell<u64>,
     over_chain: std::cell::RefCell<Vec<NodeId>>,
+    /// Per-touch `touch-action` chain for multi-finger gesture checks (`pinch-zoom`).
+    pan_chain: Vec<(NodeId, u8)>,
     /// A scroll took the touch over: no more pointer events for it.
     pointer_cancelled: bool,
 }
@@ -6143,6 +6197,8 @@ pub struct TouchSequence {
     /// pointerdown was canceled: the tap fires no compatibility mouse events.
     mouse_suppressed: bool,
     next_pointer_id: i32,
+    /// Previous completed tap `(time, x, y, click_count)` for touch double-tap (`dblclick`).
+    last_tap: Option<(std::time::Instant, f64, f64, u32)>,
     /// The first touch's target and its flat-tree ancestors with the scroll directions each one's
     /// own `touch-action` denies, read when it came down: later changes of the style do not
     /// matter (WPT pointerevents `pointerevent_touch-action-modified_touch`). Empty when none
@@ -6190,7 +6246,8 @@ impl TouchSequence {
 
     fn reset(&mut self) {
         let next = self.next_pointer_id;
-        *self = TouchSequence { next_pointer_id: next, ..Default::default() };
+        let last_tap = self.last_tap;
+        *self = TouchSequence { next_pointer_id: next, last_tap, ..Default::default() };
     }
 }
 
@@ -6814,8 +6871,9 @@ pub fn dispatch_touch(
         // touchmove (Chrome's touchmove slop suppression).
         let first = &seq.active[0].input;
         let (dx, dy) = (first.x - seq.start.0, first.y - seq.start.1);
-        if !seq.multi && !seq.left_slop && dx.hypot(dy) > TOUCH_SLOP {
+        if !seq.left_slop && dx.hypot(dy) > TOUCH_SLOP {
             seq.left_slop = true;
+            page.touch_long_press.set(page.touch_long_press.get().wrapping_add(1));
         }
         if seq.multi || seq.left_slop {
             let mut targets: Vec<NodeId> = Vec::new();
@@ -6833,7 +6891,22 @@ pub fn dispatch_touch(
             // An uncanceled touchmove out of the slop region starts a scroll
             // (unless touch-action forbids it), which cancels the pointer.
             let mut starts = false;
-            if !seq.multi && !seq.scrolling && !seq.no_pan && !canceled {
+            if seq.multi && seq.left_slop && !seq.scrolling && !seq.no_pan && !canceled {
+                let pinch_allowed = seq.active.iter().all(|t| {
+                    (touch_pan_denied(&t.pan_chain, None) & pyro_dom::style::TOUCH_PINCH_ZOOM_DENIED) == 0
+                });
+                if pinch_allowed {
+                    seq.scrolling = true;
+                    for t in &mut seq.active {
+                        if !t.pointer_cancelled {
+                            t.pointer_cancelled = true;
+                            touch_leave(page, "pointercancel", t, &PointerState::scrolled(), modifiers);
+                        }
+                    }
+                } else {
+                    seq.no_pan = true;
+                }
+            } else if !seq.multi && !seq.scrolling && !seq.no_pan && !canceled {
                 starts = touch_pan_starts(page, &seq.pan_chain, seq.active[0].target, dx, dy);
                 seq.no_pan = !starts;
             }
@@ -6867,15 +6940,18 @@ pub fn dispatch_touch(
         }
     }
     for (input, target) in pressed {
+        let touch_chain = touch_pan_chain(page, target);
         if seq.active.is_empty() {
             seq.reset();
             seq.doc = Some(page.document());
             seq.start = (input.x, input.y);
             // touch-action is what it is as the touch comes down (before pointerdown's
             // listeners run).
-            seq.pan_chain = touch_pan_chain(page, target);
+            seq.pan_chain = touch_chain.clone();
+            page.touch_long_press_fired.set(false);
         } else {
             seq.multi = true;
+            page.touch_long_press.set(page.touch_long_press.get().wrapping_add(1));
         }
         if seq.next_pointer_id < 2 {
             seq.next_pointer_id = 2;
@@ -6891,6 +6967,7 @@ pub fn dispatch_touch(
             over: std::cell::Cell::new(target),
             over_removals: std::cell::Cell::new(page.dom.borrow().removal_count()),
             over_chain: std::cell::RefCell::new(hover_chain(page, target)),
+            pan_chain: touch_chain,
             pointer_cancelled: false,
         };
         seq.next_pointer_id += 1;
@@ -6903,6 +6980,51 @@ pub fn dispatch_touch(
         if !fire_touch_pointer(page, "pointerdown", &t, &state, modifiers) {
             seq.mouse_suppressed = true;
         }
+        if !seq.multi {
+            let lp_token = page.touch_long_press.get().wrapping_add(1);
+            page.touch_long_press.set(lp_token);
+            if let Some(hooks) = page.hooks() {
+                let weak = Rc::downgrade(page);
+                let (lp_id, lp_primary, lp_x, lp_y, lp_target) =
+                    (t.pointer_id, t.primary, t.input.x, t.input.y, t.target);
+                hooks.post_delayed_task(
+                    std::time::Duration::from_millis(500),
+                    Box::new(move || {
+                        let Some(page) = weak.upgrade() else { return };
+                        if page.is_disposed()
+                            || page.touch_long_press.get() != lp_token
+                            || !page.dom.borrow().is_connected(lp_target).unwrap_or(false)
+                        {
+                            return;
+                        }
+                        page.touch_long_press_fired.set(true);
+                        if let Some(k) = key_of(&page, lp_target) {
+                            let ev = EventCore::trusted(&page, EventInterface::PointerEvent, "contextmenu", true, true);
+                            {
+                                let mut f = ev.fields.borrow_mut();
+                                f.client_x = lp_x.round();
+                                f.client_y = lp_y.round();
+                                f.screen_x = f.client_x;
+                                f.screen_y = f.client_y;
+                                f.button = 0;
+                                f.buttons = 0;
+                                f.ctrl_key = modifiers.ctrl;
+                                f.shift_key = modifiers.shift;
+                                f.alt_key = modifiers.alt;
+                                f.meta_key = modifiers.meta;
+                                f.pointer_id = lp_id;
+                                f.pointer_type = "touch".into();
+                                f.is_primary = lp_primary;
+                                f.width = 1.0;
+                                f.height = 1.0;
+                            }
+                            ev.state.borrow_mut().composed = true;
+                            fire(&page, k, &ev);
+                        }
+                    }),
+                );
+            }
+        }
         seq.active.push(t);
         let t = seq.active.last().expect("pushed");
         if !fire_touch_event(page, "touchstart", target, &seq.active, &[t], !seq.scrolling, modifiers) {
@@ -6911,6 +7033,9 @@ pub fn dispatch_touch(
     }
     let mut tap = None;
     let mut released_touches = Vec::new();
+    if !released.is_empty() || kind == TouchKind::Cancel {
+        page.touch_long_press.set(page.touch_long_press.get().wrapping_add(1));
+    }
     for id in released {
         let Some(i) = seq.active.iter().position(|t| t.input.id == id) else { continue };
         let mut t = seq.active.remove(i);
@@ -6940,9 +7065,28 @@ pub fn dispatch_touch(
                 seq.no_tap = true;
             }
         }
-        if seq.active.is_empty() && released_touches.len() == 1 && !seq.multi && !seq.left_slop && !seq.scrolling && !seq.no_tap {
+        let long_pressed = page.touch_long_press_fired.take();
+        if seq.active.is_empty()
+            && released_touches.len() == 1
+            && !seq.multi
+            && !seq.left_slop
+            && !seq.scrolling
+            && !seq.no_tap
+            && !long_pressed
+        {
             let (t, captured_up) = &released_touches[0];
-            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed, *captured_up));
+            let now = std::time::Instant::now();
+            let click_count = match seq.last_tap {
+                Some((prev_t, px, py, count))
+                    if now.duration_since(prev_t) <= std::time::Duration::from_millis(500)
+                        && (t.input.x - px).hypot(t.input.y - py) <= TOUCH_SLOP =>
+                {
+                    count + 1
+                }
+                _ => 1,
+            };
+            seq.last_tap = Some((now, t.input.x, t.input.y, click_count));
+            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed, *captured_up, click_count));
         }
     }
     if kind == TouchKind::Cancel {
@@ -6967,10 +7111,10 @@ pub fn dispatch_touch(
     // A tap: Chrome's gesture tap at the release point (mousemove,
     // mousedown, mouseup, click; the mouse events not when pointerdown was
     // canceled).
-    if let Some((x, y, pointer_id, suppressed, captured_up)) = tap {
+    if let Some((x, y, pointer_id, suppressed, captured_up, click_count)) = tap {
         if !page.is_disposed() {
             let m = MouseInput { x, y, modifiers, ..Default::default() };
-            let down = MouseInput { button: MouseButton::Left, buttons: 1, click_count: 1, ..m.clone() };
+            let down = MouseInput { button: MouseButton::Left, buttons: 1, click_count, ..m.clone() };
             let up = MouseInput { buttons: 0, ..down.clone() };
             if suppressed {
                 // Only the click: the release sees the press target and a
@@ -7422,10 +7566,27 @@ fn start_drag(page: &Rc<PageDom>, pointer_target: NodeId, m: &MouseInput) -> Opt
     {
         return None;
     }
-    // The pointer stream ends: pointercancel, and no click on release.
+    // The pointer stream ends: pointercancel, lostpointercapture (if captured), and no click on release.
     if let Some(key) = key_of(page, pointer_target) {
         let released = MouseInput { buttons: 0, ..m.clone() };
         fire(page, key, &mouse_event(page, EventInterface::PointerEvent, "pointercancel", &released, false));
+        let mut cap = page.mouse_capture.get();
+        cap.pending = None;
+        if let Some(cur) = cap.current.take() {
+            page.mouse_capture.set(cap);
+            if !page.is_disposed() {
+                let connected = {
+                    let dom = page.dom.borrow();
+                    dom.is_connected(cur).unwrap_or(false) && dom.node_document(cur).ok() == Some(page.document())
+                };
+                let at = if connected { cur } else { page.document() };
+                if let Some(k) = key_of(page, at) {
+                    fire(page, k, &mouse_event(page, EventInterface::PointerEvent, "lostpointercapture", &released, false));
+                }
+            }
+        } else {
+            page.mouse_capture.set(cap);
+        }
         // Pointer Events "suppressing a pointer event stream": the cancel is followed by
         // `pointerout` and `pointerleave` (relatedTarget null) as for any pointer that ceases to
         // exist over its target, `pointerleave` along the target's whole ancestor chain.

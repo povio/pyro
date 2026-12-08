@@ -640,6 +640,14 @@ pub struct PageDom {
     pub(crate) pointer_modality: Cell<bool>,
     /// Pointer capture of the mouse (pointerId 1), see `crate::input`.
     pub(crate) mouse_capture: Cell<crate::pointer_capture::MouseCapture>,
+    /// `<object>` element implicitly capturing a mouse drag while a button is down.
+    pub(crate) mouse_object_target: Cell<Option<NodeId>>,
+    /// Compatibility mouse boundary already transitioned to this ancestor after a pointer event removed its child.
+    pub(crate) compat_mouse_hovered: Cell<Option<NodeId>>,
+    /// Active single-touch long-press timer token (incremented to cancel).
+    pub(crate) touch_long_press: Cell<u64>,
+    /// Set when the current touch sequence already fired a long-press `contextmenu`.
+    pub(crate) touch_long_press_fired: Cell<bool>,
     dialog_returns: RefCell<FxHashMap<NodeId, String>>,
     /// Popovers, dialogs and invokers (`popover.rs`).
     pub(crate) popover: crate::popover::PopoverState,
@@ -1720,6 +1728,10 @@ impl PageDom {
             option_typeahead: RefCell::new((None, String::new(), 0.0)),
             pointer_modality: Cell::new(false),
             mouse_capture: Cell::new(Default::default()),
+            mouse_object_target: Cell::new(None),
+            compat_mouse_hovered: Cell::new(None),
+            touch_long_press: Cell::new(0),
+            touch_long_press_fired: Cell::new(false),
             dialog_returns: RefCell::new(FxHashMap::default()),
             popover: Default::default(),
             interest: Default::default(),
