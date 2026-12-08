@@ -1036,13 +1036,14 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
         let dom = page.dom.borrow();
         let layout = page.try_layout();
         let common = common_ancestor(&dom, start.0, end.0).ok();
+        let host = common.and_then(|c| crate::editing::editing_host(&dom, c));
         let mut el = common.and_then(|c| {
             if dom.node_type(c).ok() == Some(NodeType::Element) { Some(c) } else { dom.parent_element(c).ok().flatten() }
         });
         let mut decls = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(cur) = el {
-            if crate::editing::is_block(&dom, cur) {
+            if crate::editing::is_block(&dom, cur) || Some(cur) == host {
                 break;
             }
             if let Ok(Some(raw)) = dom.get_attribute(cur, "style") {

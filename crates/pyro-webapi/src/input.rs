@@ -2244,6 +2244,9 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 return;
             }
             let Some(target) = key_target(page) else { return };
+            if is_text_control(&page.dom.borrow(), target) && !live_rendered_element(page, doc, target) {
+                return;
+            }
             if accesskey_action(page, doc, k) {
                 return;
             }
@@ -2346,6 +2349,9 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         return;
     }
     let Some(target) = key_target(page) else { return };
+    if is_text_control(&page.dom.borrow(), target) && !live_rendered_element(page, doc, target) {
+        return;
+    }
     if k.modifiers.ctrl || k.modifiers.meta {
         return;
     }

@@ -5082,7 +5082,7 @@ fn style_or_separator_enabled(page: &PageDom) -> bool {
     if matches!(target, Some(Target::Control(c)) if editing::editing_host(&dom, c).is_none()) {
         return false;
     }
-    if target.is_none() && editing::selection(page).is_some() {
+    if target.is_none() {
         let doc = page.document();
         return dom.design_mode(doc)
             || dom.descendants(doc).is_ok_and(|mut ds| ds.any(|n| editing::is_editable(&dom, n)));

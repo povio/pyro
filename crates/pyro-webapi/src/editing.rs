@@ -962,8 +962,16 @@ fn delete_range_with_merging_in(
     } else {
         (start, end)
     };
-    let start = deep_forward(dom, start);
-    let end = deep_backward(dom, end);
+    let start = if editing_host(dom, start.0) == Some(host) {
+        editable_edge(dom, start, true)
+    } else {
+        deep_forward(dom, start)
+    };
+    let end = if editing_host(dom, end.0) == Some(host) {
+        editable_edge(dom, end, false)
+    } else {
+        deep_backward(dom, end)
+    };
     if crate::range::compare_boundary_points_dom(dom, start, end) >= 0 {
         return start;
     }
@@ -3600,7 +3608,7 @@ fn step_editable(dom: &Dom, host: NodeId, orig: Point, forward: bool) -> Point {
                 }
                 if local(dom, child) == "br" {
                     if crossed_block {
-                        return (parent, off);
+                        return (parent, child_idx);
                     }
                     crossed_block = true;
                     off = if forward { off + 1 } else { off - 1 };

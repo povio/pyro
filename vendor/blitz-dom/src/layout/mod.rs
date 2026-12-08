@@ -6127,6 +6127,7 @@ fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::N
         _ => nodes[child].primary_styles().is_some_and(|s| {
             s.clone_display() == style::values::specified::box_::Display::None
                 || crate::node::style_is_out_of_flow(&s)
+                || s.get_box().float.is_floating()
         }),
     })
 }
