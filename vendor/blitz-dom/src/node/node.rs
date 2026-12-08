@@ -2698,7 +2698,9 @@ impl Node {
             }
             // pyro: not the box of a `::scroll-button()` (an anonymous `button` node), laid out as
             // any box is (WPT css-overflow `scroll-markers/scroll-buttons-disabled-snapping`).
-            if el.name.local == local_name!("button") && !matches!(self.data, NodeData::AnonymousBlock(_)) {
+            if (el.name.local == local_name!("button") && !matches!(self.data, NodeData::AnonymousBlock(_)))
+                || styles.pseudo() == Some(style::selector_parser::PseudoElement::FileSelectorButton)
+            {
                 flags |= stylo_taffy::StyleFlags::IS_BUTTON;
             }
             if el.is_button_input() {

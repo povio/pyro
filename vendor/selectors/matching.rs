@@ -862,7 +862,13 @@ where
             };
             NextElement::new(element, true)
         },
-        Combinator::Part => NextElement::new(host_for_part(element, context), false),
+        Combinator::Part => {
+            let host = host_for_part(element, context);
+            let featureless = host
+                .as_ref()
+                .is_some_and(|h| Some(h.opaque()) == context.current_host);
+            NextElement::new(host, featureless)
+        },
         Combinator::SlotAssignment => NextElement::new(assigned_slot(element, context), false),
         Combinator::PseudoElement => {
             NextElement::new(element.pseudo_element_originating_element(), false)
@@ -1204,9 +1210,6 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
     scope_matches_featureless_host: bool,
 ) -> MatchesFeaturelessHost {
     let mut matches = MatchesFeaturelessHost::Only;
-    // pyro: `:has()` may be on the host when something else in the compound matches it
-    // (`:host:has(.inner)`, `:has(.inner):host`), not alone (`:has(.inner)`), as in Blink.
-    let mut has = false;
     let mut hosted = false;
     for component in iter {
         match component {
@@ -1217,7 +1220,9 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
             Component::Host(..) | Component::HostContext(..) => hosted = true,
             // Pseudo-elements are allowed to match as well.
             Component::PseudoElement(..) => {},
-            Component::Has(..) => has = true,
+            // pyro: `:has()` may be on the host when something else in the compound matches it
+            // (`:host:has(.inner)`, `:has(.inner):host`), not alone (`:has(.inner)`), as in Blink.
+            Component::Has(..) => {},
             // pyro: the anchor of a `:has()` on the host, reached from its shadow tree (whose
             // first level has the shadow root, standing for the host, as parent).
             Component::RelativeSelectorAnchor => hosted = true,
@@ -1270,7 +1275,7 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
             _ => return MatchesFeaturelessHost::Never,
         }
     }
-    if has && !hosted {
+    if !hosted {
         return MatchesFeaturelessHost::Never;
     }
     matches

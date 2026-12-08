@@ -226,6 +226,8 @@ pub struct FontFaceOverrides {
     /// deadline (100 ms for `optional`, 3100 ms for `fallback`) is not swapped in
     /// (CSS Fonts 4 § 4.10, `NetHandler::block_period`).
     pub swap_deadline: Option<std::time::Duration>,
+    /// Opaque shadow-host identifier for tree-scoped `@font-face` (`0` = document).
+    pub shadow_scope: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -574,6 +576,7 @@ impl ResourceHandler<NestedStylesheetHandler> {
                 inline: self.data.loader.inline.clone(),
                 policies: self.data.loader.policies.clone(),
                 client: self.data.loader.client.clone(),
+                shadow_scope: 0,
             },
         );
 
@@ -718,6 +721,8 @@ pub(crate) struct FontOrigin {
     pub(crate) policies: SheetPolicies,
     /// The client of a frame document's requests (`BaseDocument::request_client`).
     pub(crate) client: Option<String>,
+    /// Opaque shadow-host identifier (`0` = document).
+    pub(crate) shadow_scope: usize,
 }
 
 impl FontOrigin {
@@ -957,6 +962,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                         let id = parley::fontique::FaceSettings { features, variations }.intern();
                         (id != 0).then_some(id)
                     },
+                    shadow_scope: origin.shadow_scope,
                 };
                 Some((src, overrides))
             }

@@ -2660,6 +2660,7 @@ impl BaseDocument {
             inline: Some(self.inline_urls.clone()),
             policies: self.sheet_policies.clone(),
             client: self.request_client(),
+            shadow_scope: 0,
         }
     }
 
@@ -2832,8 +2833,9 @@ impl BaseDocument {
             self.stylesheet_generation += 1;
         }
         self.remove_shadow_stylesheet(node_id);
-        let font_origin = self.font_origin();
+        let mut font_origin = self.font_origin();
         if let Some(host) = host {
+            font_origin.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
             crate::net::fetch_font_face(
                 self.tx.clone(),
                 self.id,
@@ -3491,22 +3493,49 @@ impl BaseDocument {
                 };
                 self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
             }
-            Resource::Font(bytes, overrides) => {
+            Resource::Font(bytes, mut overrides) => {
+                if overrides.shadow_scope == 0
+                    && let Some(host) = res
+                        .node_id
+                        .and_then(|id| self.nodes.get(id))
+                        .and_then(|node| node.containing_shadow_host_id())
+                {
+                    overrides.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
+                }
                 // pyro: SVG text draws with it too (usvg's font database).
                 #[cfg(feature = "svg")]
-                if let Some(family) = &overrides.family_name {
+                if overrides.shadow_scope == 0
+                    && let Some(family) = &overrides.family_name
+                {
                     crate::util::add_web_svg_font(&bytes, family);
                 }
-                let font = crate::util::intern_font_blob(bytes, overrides.family_name.as_deref());
+                let scoped_family = overrides.family_name.as_deref().map(|family| {
+                    if overrides.shadow_scope != 0 {
+                        crate::stylo_to_parley::scoped_family_name(overrides.shadow_scope, family)
+                    } else {
+                        family.to_string()
+                    }
+                });
+                let font = crate::util::intern_font_blob(bytes, scoped_family.as_deref());
                 self.register_font_blob(font, overrides);
             }
-            Resource::LocalFont(candidates, overrides) => {
+            Resource::LocalFont(candidates, mut overrides) => {
+                if overrides.shadow_scope == 0
+                    && let Some(host) = res
+                        .node_id
+                        .and_then(|id| self.nodes.get(id))
+                        .and_then(|node| node.containing_shadow_host_id())
+                {
+                    overrides.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
+                }
                 for candidate in candidates {
                     match candidate {
                         crate::net::FontSourceCandidate::Local(name) => {
                             if let Some(blob) = self.resolve_local_font(&name, &overrides) {
                                 #[cfg(feature = "svg")]
-                                if let Some(family) = &overrides.family_name {
+                                if overrides.shadow_scope == 0
+                                    && let Some(family) = &overrides.family_name
+                                {
                                     crate::util::add_web_svg_font(blob.data(), family);
                                 }
                                 self.register_font_blob(blob, overrides);
@@ -3615,9 +3644,16 @@ impl BaseDocument {
         font: parley::fontique::Blob<u8>,
         overrides: crate::net::FontFaceOverrides,
     ) {
+        let scoped_family = overrides.family_name.as_deref().map(|family| {
+            if overrides.shadow_scope != 0 {
+                crate::stylo_to_parley::scoped_family_name(overrides.shadow_scope, family)
+            } else {
+                family.to_string()
+            }
+        });
         let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
         let info_override = parley::fontique::FontInfoOverride {
-            family_name: overrides.family_name.as_deref(),
+            family_name: scoped_family.as_deref(),
             weight: weight_override,
             width: overrides.width.map(parley::fontique::FontWidth::from_percentage),
             slant_range: overrides.slant_range,

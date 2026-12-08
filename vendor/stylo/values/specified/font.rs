@@ -665,6 +665,7 @@ impl ToComputedValue for FontFamily {
                 families: list.clone(),
                 is_system_font: false,
                 is_initial: false,
+                tree_scope: context.font_tree_scope(),
             },
             FontFamily::System(_) => self.compute_system(context),
         }

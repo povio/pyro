@@ -1073,6 +1073,11 @@ pub trait ElementContext {
         false
     }
 
+    /// Opaque shadow-host identifier for tree-scoped `@font-face` rules (`0` = document scope).
+    fn font_tree_scope(&self, _scope: crate::rule_tree::CascadeLevel) -> usize {
+        0
+    }
+
     /// DOM sibling position if a flattened-tree embedder supplies it directly.
     fn original_sibling_position(&self) -> Option<TreeCountingResult> { None }
 
@@ -1120,6 +1125,12 @@ impl<T: TElement> ElementContext for T {
         condition
             .matches(stylist, *self, originating_element_style, invalidation_flags)
             .to_bool(false)
+    }
+
+    fn font_tree_scope(&self, scope: crate::rule_tree::CascadeLevel) -> usize {
+        scope
+            .get_shadow_root_for_scoped(*self)
+            .map_or(0, |root| root.host().opaque().to_ptr().as_ptr() as usize)
     }
 
     fn original_sibling_position(&self) -> Option<TreeCountingResult> {

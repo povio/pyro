@@ -386,6 +386,8 @@ pub struct FontFamily {
     /// Whether this is the initial font-family that might react to language
     /// changes.
     pub is_initial: bool,
+    /// Opaque shadow-host identifier for tree-scoped `@font-face` (`0` = document).
+    pub tree_scope: usize,
 }
 
 macro_rules! static_font_family {
@@ -396,6 +398,7 @@ macro_rules! static_font_family {
             },
             is_system_font: false,
             is_initial: false,
+            tree_scope: 0,
         });
     };
 }
@@ -435,6 +438,7 @@ impl FontFamily {
             },
             is_system_font: true,
             is_initial: false,
+            tree_scope: 0,
         }
     }
 

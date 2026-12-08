@@ -270,6 +270,15 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    /// Returns the shadow-host identifier for tree-scoped `@font-face` rules (`0` = document).
+    pub fn font_tree_scope(&self) -> usize {
+        if self.in_media_query || self.in_container_query {
+            0
+        } else {
+            self.element_context.font_tree_scope(self.scope)
+        }
+    }
+
     /// Lazily evaluate the container size query, returning the result.
     pub fn get_container_size_query(&self) -> ContainerSizeQueryResult {
         let mut resolved = self.container_size_query.borrow_mut();

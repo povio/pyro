@@ -1865,37 +1865,36 @@ diff -ruN a/device/servo.rs b/device/servo.rs
                  // Deprecated system colors (CSS Color 4) mapped to Canvas.
 diff -ruN a/dom.rs b/dom.rs
 --- a/dom.rs	2026-11-11 19:55:57
-+++ b/dom.rs	2026-12-06 18:41:58
-@@ -498,6 +498,11 @@
- 
++++ b/dom.rs	2026-12-08 16:22:37
+@@ -499,6 +499,11 @@
      /// Get this element's style attribute.
      fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>>;
-+
+ 
 +    /// Original input of the parsed inline block, when the embedder reparses CSS.
 +    fn style_attribute_source(&self) -> Option<&str> {
 +        None
 +    }
- 
++
      /// Get this element's SMIL override declarations.
      fn smil_override(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
-@@ -731,6 +736,12 @@
+         None
+@@ -730,6 +735,12 @@
+     /// blockification on this element.  (This function exists so that Gecko
      /// native anonymous content can opt out of this style fixup.)
      fn skip_item_display_fixup(&self) -> bool;
- 
++
 +    /// pyro: whether this element is a `<fieldset>`'s rendered `<legend>` candidate (called during
 +    /// style adjustment for non-floating, non-OOF, non-`none`/non-`contents` `<legend>` elements).
 +    fn is_rendered_legend(&self) -> bool {
 +        false
 +    }
-+
+ 
      /// Element has a flag that represents whether the element may have any type 
      /// of animations or not to bail out animation stuff early.
-     fn may_have_animations(&self) -> bool;
-@@ -907,6 +918,17 @@
-     /// looking at the element and its ancestors.  (This argument is used
+@@ -908,6 +919,17 @@
      /// to implement matching of `:lang()` against snapshots.)
      fn match_element_lang(&self, override_lang: Option<Option<AttrValue>>, value: &Lang) -> bool;
-+
+ 
 +    /// Returns whether this link element matches `:link-to(...)`.
 +    #[cfg(feature = "servo")]
 +    fn match_link_to(
@@ -1906,13 +1905,15 @@ diff -ruN a/dom.rs b/dom.rs
 +    ) -> bool {
 +        false
 +    }
- 
++
      /// Returns whether this element is the main body element of the HTML
      /// document it is on.
-@@ -952,6 +974,34 @@
+     fn is_html_document_body_element(&self) -> bool;
+@@ -951,7 +973,35 @@
+         &self,
          display: &Display,
      ) -> euclid::default::Size2D<Option<app_units::Au>>;
- 
++
 +    /// Last layout's selected fallback, if any.
 +    fn query_anchored_fallback(&self) -> Option<crate::values::specified::position::PositionTryFallbacksItem> { None }
 +
@@ -1925,7 +1926,7 @@ diff -ruN a/dom.rs b/dom.rs
 +    fn query_scrollable_edges(&self) -> crate::stylesheets::container_rule::ScrollableEdges {
 +        Default::default()
 +    }
-+
+ 
 +    /// pyro: the edges this scroll-state container was last scrolled towards (`scrolled`).
 +    fn query_scrolled_edges(&self) -> crate::stylesheets::container_rule::ScrollableEdges {
 +        Default::default()
@@ -1954,7 +1955,7 @@ diff -ruN a/dom.rs b/dom.rs
      /// Traverse the siblings of the element, returning the element's sibling-index()
      /// and sibling-count(). Also populates `caches` with the sibling-index() and
      /// sibling-count() values for all siblings of this element.
-@@ -1003,7 +1056,27 @@
+@@ -1003,7 +1056,32 @@
  
  /// Provides element-level context needed during style computation.
  pub trait ElementContext {
@@ -1976,6 +1977,11 @@ diff -ruN a/dom.rs b/dom.rs
 +        false
 +    }
 +
++    /// Opaque shadow-host identifier for tree-scoped `@font-face` rules (`0` = document scope).
++    fn font_tree_scope(&self, _scope: crate::rule_tree::CascadeLevel) -> usize {
++        0
++    }
++
 +    /// DOM sibling position if a flattened-tree embedder supplies it directly.
 +    fn original_sibling_position(&self) -> Option<TreeCountingResult> { None }
 +
@@ -1983,7 +1989,7 @@ diff -ruN a/dom.rs b/dom.rs
      fn opaque_element(&self) -> Option<OpaqueElement>;
  
      /// Opaque handle to the element's parent node.
-@@ -1023,6 +1096,36 @@
+@@ -1023,6 +1101,42 @@
  }
  
  impl<T: TElement> ElementContext for T {
@@ -2011,6 +2017,12 @@ diff -ruN a/dom.rs b/dom.rs
 +        condition
 +            .matches(stylist, *self, originating_element_style, invalidation_flags)
 +            .to_bool(false)
++    }
++
++    fn font_tree_scope(&self, scope: crate::rule_tree::CascadeLevel) -> usize {
++        scope
++            .get_shadow_root_for_scoped(*self)
++            .map_or(0, |root| root.host().opaque().to_ptr().as_ptr() as usize)
 +    }
 +
 +    fn original_sibling_position(&self) -> Option<TreeCountingResult> {
@@ -25147,7 +25159,7 @@ diff -ruN a/values/computed/effects.rs b/values/computed/effects.rs
 +}
 diff -ruN a/values/computed/font.rs b/values/computed/font.rs
 --- a/values/computed/font.rs	2026-11-11 19:55:57
-+++ b/values/computed/font.rs	2026-12-08 09:42:35
++++ b/values/computed/font.rs	2026-12-08 16:20:44
 @@ -32,11 +32,14 @@
  use style_traits::{CssWriter, ParseError, ToCss};
  use thin_vec::ThinVec;
@@ -25164,7 +25176,32 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
      FontVariantCaps, FontVariantEmoji, FontVariantPosition, MathShift, MathStyle, MathVariant,
      MozScriptSizeMultiplier,
  };
-@@ -451,11 +454,19 @@
+@@ -383,6 +386,8 @@
+     /// Whether this is the initial font-family that might react to language
+     /// changes.
+     pub is_initial: bool,
++    /// Opaque shadow-host identifier for tree-scoped `@font-face` (`0` = document).
++    pub tree_scope: usize,
+ }
+ 
+ macro_rules! static_font_family {
+@@ -393,6 +398,7 @@
+             },
+             is_system_font: false,
+             is_initial: false,
++            tree_scope: 0,
+         });
+     };
+ }
+@@ -432,6 +438,7 @@
+             },
+             is_system_font: true,
+             is_initial: false,
++            tree_scope: 0,
+         }
+     }
+ 
+@@ -451,11 +458,19 @@
          generic_font_family!(MONOSPACE, Monospace);
          generic_font_family!(CURSIVE, Cursive);
          generic_font_family!(FANTASY, Fantasy);
@@ -25185,7 +25222,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
  
          let family = match generic {
              GenericFontFamily::None => {
-@@ -467,11 +478,18 @@
+@@ -467,11 +482,18 @@
              GenericFontFamily::Monospace => &*MONOSPACE,
              GenericFontFamily::Cursive => &*CURSIVE,
              GenericFontFamily::Fantasy => &*FANTASY,
@@ -25205,7 +25242,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
          };
          debug_assert_eq!(
              *family.families.iter().next().unwrap(),
-@@ -657,9 +675,7 @@
+@@ -657,9 +679,7 @@
      Hash,
      MallocSizeOf,
      PartialEq,
@@ -25215,7 +25252,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
      ToComputedValue,
      ToResolvedValue,
      ToShmem,
-@@ -670,22 +686,89 @@
+@@ -670,22 +690,89 @@
      /// No generic family specified, only for internal usage.
      ///
      /// NOTE(emilio): Gecko code relies on this variant being zero.
@@ -25228,9 +25265,10 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
      Cursive,
      Fantasy,
 -    #[cfg(feature = "gecko")]
-+    // pyro: also for servo (MathML Core's `font-family: math`).
-     Math,
+-    Math,
 -    #[parse(condition = "system_ui_enabled")]
++    // pyro: also for servo (MathML Core's `font-family: math`).
++    Math,
      SystemUi,
 +    UiSerif,
 +    UiSansSerif,
@@ -25310,7 +25348,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
  }
  
  impl GenericFontFamily {
-@@ -694,9 +777,21 @@
+@@ -694,9 +781,21 @@
      /// the user. See bug 789788 and bug 1730098.
      pub(crate) fn valid_for_user_font_prioritization(self) -> bool {
          match self {
@@ -25334,7 +25372,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
              Self::Serif | Self::SansSerif | Self::Monospace => true,
          }
      }
-@@ -1244,6 +1339,12 @@
+@@ -1244,6 +1343,12 @@
      /// The default angle for `font-style: oblique`.
      /// See also https://github.com/w3c/csswg-drafts/issues/2295
      pub const DEFAULT_OBLIQUE_DEGREES: i16 = 14;
@@ -25347,7 +25385,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
  
      /// The `oblique` keyword with the default degrees.
      pub const OBLIQUE: FontStyle = FontStyle(FontStyleFixedPoint {
-@@ -1287,6 +1388,9 @@
+@@ -1287,6 +1392,9 @@
          if *self != Self::OBLIQUE {
              // It's not the default oblique amount, so append the angle in degrees.
              dest.write_char(' ')?;
@@ -25967,7 +26005,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +}
 diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 --- a/values/computed/mod.rs	2026-11-11 19:55:57
-+++ b/values/computed/mod.rs	2026-12-08 16:38:15
++++ b/values/computed/mod.rs	2026-12-08 17:06:20
 @@ -51,7 +51,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -26086,7 +26124,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
      /// The conditions to cache a rule node on the rule cache.
      ///
      /// FIXME(emilio): Drop the refcell.
-@@ -255,6 +264,9 @@
+@@ -255,9 +264,21 @@
  
      /// Caches for evaluation of tree-counting functions.
      pub tree_counting_caches: RefCell<&'a mut TreeCountingCaches>,
@@ -26096,7 +26134,19 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
  }
  
  impl<'a> Context<'a> {
-@@ -282,12 +294,14 @@
++    /// Returns the shadow-host identifier for tree-scoped `@font-face` rules (`0` = document).
++    pub fn font_tree_scope(&self) -> usize {
++        if self.in_media_query || self.in_container_query {
++            0
++        } else {
++            self.element_context.font_tree_scope(self.scope)
++        }
++    }
++
+     /// Lazily evaluate the container size query, returning the result.
+     pub fn get_container_size_query(&self) -> ContainerSizeQueryResult {
+         let mut resolved = self.container_size_query.borrow_mut();
+@@ -282,12 +303,14 @@
              for_smil_animation: false,
              container_info: None,
              for_non_inherited_property: false,
@@ -26111,7 +26161,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          };
          f(&context)
      }
-@@ -324,12 +338,14 @@
+@@ -324,12 +347,14 @@
              for_smil_animation: false,
              container_info,
              for_non_inherited_property: false,
@@ -26126,7 +26176,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          };
  
          f(&context)
-@@ -360,12 +376,14 @@
+@@ -360,12 +385,14 @@
              container_info: None,
              for_smil_animation: false,
              for_non_inherited_property: false,
@@ -26141,7 +26191,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
      }
  
-@@ -388,12 +406,14 @@
+@@ -388,12 +415,14 @@
              container_info: None,
              for_smil_animation,
              for_non_inherited_property: false,
@@ -26156,7 +26206,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
      }
  
-@@ -415,12 +435,14 @@
+@@ -415,12 +444,14 @@
              container_info: None,
              for_smil_animation: false,
              for_non_inherited_property: false,
@@ -26171,12 +26221,10 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
      }
  
-@@ -437,6 +459,17 @@
-     /// Whether the style is for the root element.
-     pub fn is_root_element(&self) -> bool {
+@@ -439,6 +470,17 @@
          self.builder.is_root_element
-+    }
-+
+     }
+ 
 +    /// Collect viewport dependencies for one computation while retaining the element-wide flags.
 +    pub(crate) fn track_viewport_use<T>(&self, compute: impl FnOnce() -> T) -> (T, bool) {
 +        let flag = ComputedValueFlags::USES_VIEWPORT_UNITS;
@@ -26186,10 +26234,12 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +        let used = self.builder.flags().contains(flag);
 +        self.builder.add_flags(previous);
 +        (value, used)
-     }
- 
++    }
++
      /// Queries font metrics.
-@@ -485,6 +518,9 @@
+     pub fn query_font_metrics(
+         &self,
+@@ -485,6 +527,9 @@
      ) -> default::Size2D<Au> {
          self.builder
              .add_flags(ComputedValueFlags::USES_VIEWPORT_UNITS);
@@ -26199,10 +26249,12 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          self.builder
              .device
              .au_viewport_size_for_viewport_unit_resolution(variant)
-@@ -528,6 +564,43 @@
+@@ -526,8 +571,45 @@
+             .add_flags(ComputedValueFlags::USES_SIBLING_INDEX);
+         self.rule_cache_conditions.borrow_mut().set_uncacheable();
          self.resolve_tree_counting_result().sibling_index
-     }
- 
++    }
++
 +    pub(crate) fn lookup_function(&self, stylist: &Stylist, name: &crate::Atom, scope_skip: usize)
 +        -> Option<(Arc<crate::stylesheets::FunctionRule>, usize)> {
 +        self.element_context.lookup_function(stylist, self.current_scope(), name, scope_skip)
@@ -26224,8 +26276,8 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +            self.rule_cache_conditions.borrow_mut().set_uncacheable();
 +        }
 +        matched
-+    }
-+
+     }
+ 
 +    pub(crate) fn matches_function_media(
 +        &self,
 +        stylist: &Stylist,
@@ -26243,7 +26295,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
      /// Returns the random base value for the given random cache key. This constructs a
      /// PRNG seed by hashing the components of the key's specified random cache name,
      /// and then generating a random value from the seed. This ensures that the same
-@@ -546,6 +619,7 @@
+@@ -546,6 +628,7 @@
                  .add_flags(ComputedValueFlags::USES_ELEMENT_SCOPED_RANDOM);
              self.rule_cache_conditions.borrow_mut().set_uncacheable();
              self.element_context.random_seed().hash(&mut hasher);
@@ -26251,12 +26303,10 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
  
          // Returns a float in the range [0, 1).
-@@ -900,6 +974,18 @@
-                 AngleOrPercentage::Percentage(percentage.to_computed_value(context))
-             },
+@@ -902,6 +985,18 @@
              specified::AngleOrPercentage::Angle(angle) => {
-+                AngleOrPercentage::Angle(angle.to_computed_value(context))
-+            },
+                 AngleOrPercentage::Angle(angle.to_computed_value(context))
+             },
 +            specified::AngleOrPercentage::Calc(calc) => {
 +                use specified::calc::Leaf;
 +                let node = calc.node.map_leaves(|leaf| match leaf {
@@ -26267,9 +26317,11 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +                    node,
 +                    clamping_mode: calc.clamping_mode,
 +                }));
-                 AngleOrPercentage::Angle(angle.to_computed_value(context))
-             },
++                AngleOrPercentage::Angle(angle.to_computed_value(context))
++            },
          }
+     }
+     #[inline]
 diff -ruN a/values/computed/position.rs b/values/computed/position.rs
 --- a/values/computed/position.rs	2026-11-11 19:55:57
 +++ b/values/computed/position.rs	2026-12-03 16:05:58
@@ -33352,7 +33404,7 @@ diff -ruN a/values/specified/effects.rs b/values/specified/effects.rs
 +}
 diff -ruN a/values/specified/font.rs b/values/specified/font.rs
 --- a/values/specified/font.rs	2026-11-11 19:55:57
-+++ b/values/specified/font.rs	2026-11-27 23:31:27
++++ b/values/specified/font.rs	2026-12-08 16:20:44
 @@ -20,6 +20,7 @@
  use crate::values::specified::calc::{Leaf, PercentageContext};
  use crate::values::specified::length::{FontBaseSize, LengthUnit, LineHeightBase, PX_PER_PT};
@@ -33495,7 +33547,15 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
  }
  
  #[derive(
-@@ -971,10 +963,10 @@
+@@ -673,6 +665,7 @@
+                 families: list.clone(),
+                 is_system_font: false,
+                 is_initial: false,
++                tree_scope: context.font_tree_scope(),
+             },
+             FontFamily::System(_) => self.compute_system(context),
+         }
+@@ -971,10 +964,10 @@
                          line_height_base,
                      )
                  },
@@ -33508,7 +33568,7 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
                      }
                      #[cfg(feature = "gecko")]
                      {
-@@ -1642,44 +1634,178 @@
+@@ -1642,44 +1635,178 @@
  #[derive(
      Clone,
      Debug,
@@ -33703,7 +33763,7 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
              } else {
                  Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
              },
-@@ -1687,12 +1813,48 @@
+@@ -1687,12 +1814,48 @@
      }
  }
  

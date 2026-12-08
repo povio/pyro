@@ -19,16 +19,43 @@ fn query_for_font_styles<'a>(
 ) -> parley::fontique::Query<'a> {
     use parley::fontique::Attributes;
 
-    let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
     let families = &font_styles.font_family.families;
+    let tree_scope = font_styles.font_family.tree_scope;
     let fallback = stylo_to_parley::fallback_font_family(families);
-    query.set_families(
+    let scoped_names: Vec<String> = if tree_scope != 0 {
         families
             .iter()
             .filter(|family| !stylo_to_parley::is_hidden_family(family))
-            .map(stylo_to_parley::query_font_family)
-            .chain(fallback.map(parley::fontique::QueryFamily::Generic)),
-    );
+            .filter_map(|family| match family {
+                style::values::computed::font::SingleFontFamily::FamilyName(name) => {
+                    Some(stylo_to_parley::scoped_family_name(tree_scope, name.name.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut query_families: Vec<parley::fontique::QueryFamily<'_>> =
+        Vec::with_capacity(scoped_names.len() + families.list.len() + 1);
+    let mut scoped_idx = 0;
+    for family in families.iter() {
+        if stylo_to_parley::is_hidden_family(family) {
+            continue;
+        }
+        if tree_scope != 0
+            && matches!(family, style::values::computed::font::SingleFontFamily::FamilyName(_))
+        {
+            query_families.push(parley::fontique::QueryFamily::Named(&scoped_names[scoped_idx]));
+            scoped_idx += 1;
+        }
+        query_families.push(stylo_to_parley::query_font_family(family));
+    }
+    if let Some(fb) = fallback {
+        query_families.push(parley::fontique::QueryFamily::Generic(fb));
+    }
+    let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
+    query.set_families(query_families);
     query.set_attributes(Attributes {
         width: stylo_to_parley::font_width(font_styles.font_width),
         weight: stylo_to_parley::font_weight(font_styles.font_weight),

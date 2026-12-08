@@ -525,7 +525,14 @@ impl BaseDocument {
 
         let guard = lock.read();
         if matches!(&new_rule, CssRule::FontFace(_) | CssRule::ColorProfile(_)) {
-            let font_origin = self.font_origin();
+            let mut font_origin = self.font_origin();
+            if let Some(host) = self
+                .nodes
+                .get(node_id)
+                .and_then(|node| node.containing_shadow_host_id())
+            {
+                font_origin.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
+            }
             crate::net::fetch_font_face_rules(
                 std::iter::once(&new_rule),
                 self.tx.clone(),
