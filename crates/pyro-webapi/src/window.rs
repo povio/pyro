@@ -487,12 +487,16 @@ where
         },
         |s, w, v| replace_window_attribute(s, w.page(), "screen", v),
     );
-    def.getter("visualViewport", |s, w| {
-        let key = viewport_identity(w.page(), ViewportTarget::VisualViewport);
-        same_object(s, w.page(), key, || {
-            s.wrap::<VisualViewport>(ViewportTargetData::new(w.page(), ViewportTarget::VisualViewport), Some(key))
-        })
-    });
+    def.accessor(
+        "visualViewport",
+        |s, w| {
+            let key = viewport_identity(w.page(), ViewportTarget::VisualViewport);
+            same_object(s, w.page(), key, || {
+                s.wrap::<VisualViewport>(ViewportTargetData::new(w.page(), ViewportTarget::VisualViewport), Some(key))
+            })
+        },
+        |s, w, v| replace_window_attribute(s, w.page(), "visualViewport", v),
+    );
     def.method("getComputedStyle", 1, |s, _, a| {
         let element = s.unwrap::<crate::node::Element>(a.get(0))
             .ok_or_else(|| JsError::Type("Window.getComputedStyle requires an Element".into()))?;

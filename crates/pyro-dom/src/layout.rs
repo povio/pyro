@@ -3929,26 +3929,57 @@ impl Layout {
         dom: &Dom,
         result: &LayoutResult,
         el: NodeId,
+        geometry: &mut HitTestGeometry,
         x: f64,
         y: f64,
         ignore_x: bool,
     ) -> Option<Rc<[PaintEntry]>> {
+        let contains_pt = |r: &Rect| (ignore_x || (x >= r.x && x < r.x + r.width)) && y >= r.y && y < r.y + r.height;
         let mut child = dom.first_child(el).ok().flatten();
         let mut hit_text = false;
+        let mut first_line_rects: Vec<Rect> = Vec::new();
+        let mut min_y = f64::INFINITY;
+        let has_first_line_bg = self
+            .style
+            .stylo_pseudo_style(dom, el, &style::selector_parser::PseudoElement::FirstLine, false)
+            .is_some_and(|fl| {
+                let bg = fl.get_background();
+                bg.background_color.resolve_to_absolute(&fl.slow_clone_color()).alpha > 0.0
+                    || bg.background_image.0.iter().any(|img| !matches!(img, style::values::computed::Image::None))
+            });
         while let Some(id) = child {
             child = dom.next_sibling(id).ok().flatten();
-            if dom.node_type(id) != Ok(crate::NodeType::Text) {
-                continue;
-            }
-            if !dom.char_data(id).is_ok_and(|d| !d.trim().is_empty()) {
-                continue;
-            }
-            if let Some(tr) = self.text_rect(dom, id) {
-                if (ignore_x || (x >= tr.x && x < tr.x + tr.width)) && y >= tr.y && y < tr.y + tr.height {
-                    hit_text = true;
-                    break;
+            if dom.node_type(id) == Ok(crate::NodeType::Text) {
+                if !dom.char_data(id).is_ok_and(|d| !d.trim().is_empty()) {
+                    continue;
+                }
+                if let Some(tr) = self.text_rect(dom, id) {
+                    if contains_pt(&tr) {
+                        hit_text = true;
+                        break;
+                    }
+                    min_y = min_y.min(tr.y);
+                    if has_first_line_bg {
+                        first_line_rects.push(tr);
+                    }
+                }
+            } else if has_first_line_bg && dom.node_type(id) == Ok(crate::NodeType::Element) {
+                let inline_in_flow = self.style.stylo_style(dom, id).is_some_and(|s| {
+                    let b = s.get_box();
+                    !b.display.is_none()
+                        && b.display.outside() == style::values::specified::box_::DisplayOutside::Inline
+                        && !b.position.is_absolutely_positioned()
+                        && !b.float.is_floating()
+                });
+                if inline_in_flow && result.get(id).is_some() {
+                    let cr = self.hit_test_client_rect(dom, result, id, geometry);
+                    min_y = min_y.min(cr.y);
+                    first_line_rects.push(cr);
                 }
             }
+        }
+        if !hit_text && has_first_line_bg {
+            hit_text = first_line_rects.iter().any(|r| r.y <= min_y + 1.0 && contains_pt(r));
         }
         if !hit_text {
             return None;
@@ -4800,7 +4831,7 @@ impl Layout {
             }
             let mut key = self.paint_key(dom, result, el);
             if all.is_none() && self_hit && !svg_viewport {
-                if let Some(tkey) = self.inline_text_paint_key(dom, result, el, x, y, ignore_x) {
+                if let Some(tkey) = self.inline_text_paint_key(dom, result, el, geometry, x, y, ignore_x) {
                     if tkey > key {
                         key = tkey;
                     }

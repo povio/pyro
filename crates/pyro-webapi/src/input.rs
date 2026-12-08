@@ -2676,9 +2676,20 @@ fn keyboard_scroll(page: &Rc<PageDom>, k: &KeyInput) -> bool {
         (start, root)
     };
     // (No borrow is held here: a smooth scroll starts its animation and queues the events.)
+    let mut attempted = Vec::new();
+    let mut moved_boxes = Vec::new();
     let _ = crate::layout_api::perform_scroll(page, crate::layout_api::ScrollBehavior::Auto, &[], |dom, layout| {
-        keyboard_scroll_write(dom, layout, start, root, step, physical, block)
+        let moved = keyboard_scroll_write(dom, layout, start, root, step, physical, block, &mut attempted);
+        moved_boxes = moved.clone();
+        moved
     });
+    // Pressing a scroll key stops an in-progress smooth scroll on the container/viewport it tried
+    // to scroll even if that box is already at its scroll limit and did not move.
+    for target in attempted {
+        if !moved_boxes.contains(&target) {
+            crate::smooth_scroll::cancel(page, target);
+        }
+    }
     true
 }
 
@@ -2693,6 +2704,7 @@ fn keyboard_scroll_write(
     step: KeyScrollStep,
     physical: (i32, i32),
     block: i32,
+    attempted: &mut Vec<Option<NodeId>>,
 ) -> Vec<Option<NodeId>> {
     // The direction (dx, dy) of the scroll, each -1, 0 or 1, for a box of writing mode `wm`: a
     // block-axis key follows the box's block axis (horizontal in a vertical writing mode, toward
@@ -2752,6 +2764,7 @@ fn keyboard_scroll_write(
         let axes = pyro_dom::style::ScrollAxes { x: dir.0 != 0, y: dir.1 != 0 };
         let scrolls = layout.style().overflow_axes(dom, e);
         if (axes.x && scrolls.x) || (axes.y && scrolls.y) {
+            attempted.push(Some(e));
             let size = (layout.client_width(dom, e), layout.client_height(dom, e));
             if scroll(&mut *layout, Some(e), dir, size) {
                 return vec![Some(e)];
@@ -2762,6 +2775,7 @@ fn keyboard_scroll_write(
         }
         cur = flat_parent_element(dom, e);
     }
+    attempted.push(None);
     let wm = root.and_then(|r| layout.style().computed_value(dom, r, "writing-mode")).unwrap_or_default();
     let dir = direction(wm.as_str());
     let (w, h) = layout.window_size();
