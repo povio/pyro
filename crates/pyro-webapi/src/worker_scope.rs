@@ -122,6 +122,7 @@ pub(crate) struct WorkerStart {
     /// The bytes of a `blob:` URL, captured at construction like a download's:
     /// the store is the owner document's and the page may revoke the URL at once.
     script: Option<Bytes>,
+    script_mime: Option<String>,
     net: NetClient,
     poster: RemotePoster,
     shared: Arc<Shared>,
@@ -219,7 +220,11 @@ impl WorkerStart {
     ) -> Option<WorkerStart> {
         let net = page.net.borrow().clone()?;
         let poster = page.remote_poster()?;
-        let script = (url.scheme() == "blob").then(|| page.blob_url(url.as_str()).map(|(bytes, _)| bytes)).flatten();
+        let blob_entry = (url.scheme() == "blob").then(|| page.blob_url(url.as_str())).flatten();
+        let (script, script_mime) = match blob_entry {
+            Some((bytes, mime)) => (Some(bytes), Some(mime)),
+            None => (None, None),
+        };
         let blob_script = url.scheme() == "blob";
         // (A Document-Isolation-Policy's workers inherit it: nothing to check.)
         let owner_embedder = OwnerEmbedder::of(page, false);
@@ -228,6 +233,7 @@ impl WorkerStart {
             url,
             name,
             script,
+            script_mime,
             net,
             poster,
             shared,
@@ -298,6 +304,7 @@ impl WorkerStart {
             url,
             name: String::new(),
             script: Some(script),
+            script_mime: None,
             net,
             poster,
             shared,
@@ -1126,6 +1133,7 @@ struct MainRequest {
     /// The worker is not a secure context: HTML "obtain an embedder policy" gives its script response the
     /// default policy, whatever the response says.
     insecure: bool,
+    module: bool,
 }
 
 /// The script and, when it was fetched, its response's URL.
@@ -1136,16 +1144,30 @@ fn load_main_script(page: &Rc<PageDom>, start: &WorkerStart) -> (Option<String>,
         inherit_embedder: !start.shared_worker && (start.embedder_reporting.dip || start.embedder_reporting.report_only_dip),
         coep_only: start.shared_worker,
         insecure: !(pyro_net::is_potentially_trustworthy_url(&start.url) && (start.creator_secure || start.service.is_some())),
+        module: start.module,
     };
-    let script = load_main_bytes(page, start, &main).map(|bytes| script_text(&bytes));
+    let script = load_main_bytes(page, start, &main).and_then(|(bytes, mime)| {
+        if start.module {
+            let is_wasm = mime
+                .as_deref()
+                .is_some_and(|m| pyro_net::parse_content_type(m).0.eq_ignore_ascii_case("application/wasm"));
+            if is_wasm {
+                Some(crate::wasm_esm::transpile(&bytes))
+            } else {
+                Some(script_text(&bytes))
+            }
+        } else {
+            Some(script_text(&bytes))
+        }
+    });
     (script, main.response_url.take())
 }
 
-fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) -> Option<Bytes> {
-    let bytes = match (&start.script, start.url.scheme()) {
-        (Some(bytes), _) => bytes.clone(),
+fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) -> Option<(Bytes, Option<String>)> {
+    match (&start.script, start.url.scheme()) {
+        (Some(bytes), _) => Some((bytes.clone(), start.script_mime.clone())),
         // A revoked or unknown object URL.
-        (None, "blob") => return None,
+        (None, "blob") => None,
         _ => {
             let fetched = fetch_script(
                 page,
@@ -1195,13 +1217,13 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
             }
             // A module worker's script is a module script: strict MIME
             // checking (HTML "fetch a single module script").
-            if start.module && crate::module_script::mime_error(pyro_js::ModuleType::JavaScript, &mime, "").is_some() {
+            let essence = pyro_net::parse_content_type(&mime).0;
+            if start.module && crate::module_script::mime_error(pyro_js::ModuleType::JavaScript, &essence, "").is_some() {
                 return None;
             }
-            bytes
+            Some((bytes, Some(mime)))
         }
-    };
-    Some(bytes)
+    }
 }
 
 /// HTML "check a global object's embedder policy" for a dedicated or shared worker whose script response has the
@@ -1752,7 +1774,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                             };
                                             let import = referrer_url
                                                 .clone()
-                                                .map(|url| MainRequest { referrer: Some((url, policy)), response_url: RefCell::new(None), inherit_embedder: false, coep_only: false, insecure: false });
+                                                .map(|url| MainRequest { referrer: Some((url, policy)), response_url: RefCell::new(None), inherit_embedder: false, coep_only: false, insecure: false, module: false });
                                             let cache_mode = s
                                                 .global_data::<WorkerGlobalScope>()
                                                 .map_or(pyro_net::CacheMode::Default, |g| g.sw_cache_mode.get());
@@ -1807,10 +1829,17 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                         _ => Err("invalid URL".to_owned()),
                     };
                     match source {
-                        Ok((bytes, mime)) => match crate::module_script::mime_error(ty, &mime, &url) {
-                            None => Ok(script_text(&bytes)),
-                            Some(e) => Err(JsError::Type(e.into())),
-                        },
+                        Ok((bytes, mime)) => {
+                            let decoded = if ty == pyro_js::ModuleType::JavaScript
+                                && pyro_net::parse_content_type(&mime).0.eq_ignore_ascii_case("application/wasm")
+                            {
+                                Ok(crate::wasm_esm::transpile(&bytes))
+                            } else {
+                                crate::module_script::mime_error(ty, &mime, &url)
+                                    .map_or_else(|| Ok(script_text(&bytes)), Err)
+                            };
+                            decoded.map_err(|e| JsError::Type(e.into()))
+                        }
                         Err(_) => Err(JsError::Type(format!("Failed to fetch module: {url}").into())),
                     }
                 }
@@ -1945,6 +1974,8 @@ fn fetch_script(
                     && matches!(head.url.scheme(), "http" | "https")
                     && !head.mime.is_empty()
                     && !pyro_net::is_javascript_mime(&head.mime)
+                    && !(main_request.is_some_and(|m| m.module)
+                        && pyro_net::parse_content_type(&head.mime).0.eq_ignore_ascii_case("application/wasm"))
                 {
                     net.cancel(id);
                     return Err(format!("MIME type ('{}') is not executable", head.mime));

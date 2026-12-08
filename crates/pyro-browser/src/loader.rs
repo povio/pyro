@@ -3281,10 +3281,7 @@ impl ModuleFetcher for PageModuleFetcher {
                     return;
                 }
                 let essence = pyro_net::parse_content_type(&mime).0;
-                let result = match pyro_webapi::module_script::mime_error(ty, &essence, &url) {
-                    Some(e) => Err(e),
-                    None => Ok(pyro_webapi::module_script::utf8_decode(&bytes)),
-                };
+                let result = pyro_webapi::module_script::decode_module_source(ty, &essence, &bytes, &url);
                 complete(b, result);
                 return;
             }
@@ -6249,7 +6246,12 @@ impl Browser {
                                 if let Some(mut doc) = b.doc_mut(page) {
                                     doc.preloads.note_script_response(&request_url, &r.url);
                                 }
-                                Ok(pyro_webapi::module_script::utf8_decode(&r.body))
+                                pyro_webapi::module_script::decode_module_source(
+                                    module.unwrap(),
+                                    &r.mime,
+                                    &r.body,
+                                    &r.url,
+                                )
                             }
                             None => {
                                 // HTML "fetch a classic script": a response that is not CORS-same-origin

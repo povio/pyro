@@ -41,6 +41,7 @@ pub fn dbsc_keys() -> std::sync::Arc<dyn pyro_net::KeyFactory> {
 }
 pub mod css;
 pub mod css_modules;
+mod wasm_esm;
 pub mod csp;
 pub mod custom;
 pub mod data_transfer;

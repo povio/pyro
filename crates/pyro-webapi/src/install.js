@@ -687,6 +687,127 @@
   };
 
   const NativeModule = typeof WebAssembly === 'object' && WebAssembly !== null ? WebAssembly.Module : undefined;
+  if (NativeModule !== undefined) {
+    const wasmObj = WebAssembly;
+    const NativeInstance = wasmObj.Instance;
+    const NativeGlobal = wasmObj.Global;
+    const NativeLinkError = wasmObj.LinkError;
+    const NativeRefError = ReferenceError;
+    const wmHas = WeakMap_.prototype.has;
+    const objectToString = Object.prototype.toString;
+    const strCharCodeAt = String_.prototype.charCodeAt;
+    const byUrl = new Map_();
+    const objToInstance = new WeakMap_();
+    const syncs = [];
+    const syncAll = () => {
+      for (let i = 0; i < syncs.length; i++) syncs[i]();
+    };
+    if (typeof NativeGlobal === 'function' && NativeGlobal.prototype) {
+      const valueDesc = getOwnPropertyDescriptor(NativeGlobal.prototype, 'value');
+      if (valueDesc && typeof valueDesc.set === 'function') {
+        const origSet = valueDesc.set;
+        const valueSetter = named(function (v) {
+          apply(origSet, this, [v]);
+          syncAll();
+        }, 'set value');
+        defineProperty(NativeGlobal.prototype, 'value', {
+          get: valueDesc.get,
+          set: valueSetter,
+          enumerable: valueDesc.enumerable,
+          configurable: valueDesc.configurable,
+        });
+      }
+    }
+    const namespaceInstance = (ns) => {
+      if (ns === null || typeof ns !== 'object' || apply(objectToString, ns, []) !== '[object Module]') {
+        throw new TypeError_('Argument must be a WebAssembly module namespace object');
+      }
+      const keys = ownKeys(ns);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (typeof k !== 'string') continue;
+        let v;
+        try {
+          v = ns[k];
+        } catch {
+          continue;
+        }
+        if ((typeof v === 'function' || (v !== null && typeof v === 'object')) && apply(wmHas, objToInstance, [v])) {
+          return apply(wmGet, objToInstance, [v]);
+        }
+      }
+      throw new TypeError_('Module namespace is not a WebAssembly module');
+    };
+    defineProperty(wasmObj, 'namespaceInstance', {
+      value: namespaceInstance,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const b64 = (s) => {
+      const len = s.length;
+      const pad = len >= 2 && s[len - 2] === '=' ? 2 : (len >= 1 && s[len - 1] === '=' ? 1 : 0);
+      const out = new Uint8Array_((len >> 2) * 3 - pad);
+      const dec = (c) => (c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c === 43 ? 62 : 63);
+      let j = 0;
+      for (let i = 0; i < len; i += 4) {
+        const a = dec(apply(strCharCodeAt, s, [i]));
+        const b = dec(apply(strCharCodeAt, s, [i + 1]));
+        const c = s[i + 2] === '=' ? 0 : dec(apply(strCharCodeAt, s, [i + 2]));
+        const d = s[i + 3] === '=' ? 0 : dec(apply(strCharCodeAt, s, [i + 3]));
+        const n = (a << 18) | (b << 12) | (c << 6) | d;
+        out[j++] = (n >> 16) & 255;
+        if (s[i + 2] !== '=') out[j++] = (n >> 8) & 255;
+        if (s[i + 3] !== '=') out[j++] = n & 255;
+      }
+      return out;
+    };
+    defineProperty(wasmObj, Symbol.for('pyro.wasmEsm'), {
+      value: {
+        __proto__: null,
+        LinkError: NativeLinkError,
+        b64,
+        compile: (bytes, opts) => (opts ? reflectConstruct(NativeModule, [bytes, opts]) : reflectConstruct(NativeModule, [bytes])),
+        inst: (mod, imp) => reflectConstruct(NativeInstance, [mod, imp]),
+        def: (obj, key, val) => defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true }),
+        read: (obj, name) => {
+          try {
+            return obj[name];
+          } catch (e) {
+            if (e instanceof NativeRefError) throw new NativeLinkError(e.message);
+            throw e;
+          }
+        },
+        wrapFn: (fn, inst) => {
+          apply(wmSet, objToInstance, [fn, inst]);
+          const wrapped = new Proxy_(fn, {
+            apply(target, thisArg, args) {
+              try {
+                return apply(target, thisArg, args);
+              } finally {
+                syncAll();
+              }
+            },
+          });
+          apply(wmSet, objToInstance, [wrapped, inst]);
+          return wrapped;
+        },
+        regObj: (obj, inst) => {
+          if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
+            apply(wmSet, objToInstance, [obj, inst]);
+          }
+          return obj;
+        },
+        regUrl: (url, exportsObj) => { apply(mapSet, byUrl, [url, exportsObj]); },
+        getUrl: (url) => apply(mapGet, byUrl, [url]),
+        addSync: (fn) => { syncs[syncs.length] = fn; },
+        syncAll,
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  }
   // WebAssembly.Module is serializable (HTML "serializable objects", WebAssembly Web API
   // "serialization"): JavaScriptCore keeps no copy of a module's bytes, so every module a
   // realm makes (compile, instantiate's `module`, the constructor) is recorded here with a copy

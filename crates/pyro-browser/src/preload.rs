@@ -1697,10 +1697,7 @@ fn preload_outcome(
                 b.report_console_error(page, &e);
                 return Err(e);
             }
-            match pyro_webapi::module_script::mime_error(module.unwrap(), &r.mime, &r.url) {
-                Some(e) => Err(e),
-                None => Ok(pyro_webapi::module_script::utf8_decode(&r.body)),
-            }
+            pyro_webapi::module_script::decode_module_source(module.unwrap(), &r.mime, &r.body, &r.url)
         }
         Ok(r) => {
             if kind == ResourceKind::Script && pyro_net::script_response_blocked(&r.mime, r.nosniff) {
