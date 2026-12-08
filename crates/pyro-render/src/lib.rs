@@ -4527,33 +4527,66 @@ impl Renderer {
         let owner = mirror.node(owner)?;
         let origin = mirror.doc.get_node(owner)?;
         let (before, after, interest_button) = (origin.before(), origin.after(), origin.interest_button());
+        let buttons = origin.scroll_buttons().unwrap_or([None; 4]);
+        let has_scroll_button = buttons.iter().any(Option::is_some);
+        let in_top_layer = mirror.doc.is_in_top_layer(owner);
         if before.is_none()
             && after.is_none()
             && interest_button.is_none()
+            && !has_scroll_button
+            && !in_top_layer
             && !origin.element_data().is_some_and(|e| e.marker_style.is_some() || e.marker_combined_box.is_some())
         {
             return None;
         }
         let scroll = mirror.doc.viewport_scroll();
-        let hit = mirror.doc.hit((x + scroll.x) as f32, (y + scroll.y) as f32)?;
-        let mut id = hit.node_id;
-        let mut marker = false;
-        while id != owner {
-            // Never attribute a hit from another DOM element to this owner.
-            if mirror.key_of(id).is_some() { return None; }
-            let node = mirror.doc.get_node(id)?;
-            let parent = node.parent?;
-            let ancestor = mirror.doc.get_node(parent)?;
-            if ancestor.element_data().is_some_and(|e| e.marker_style == Some(id) || e.marker_combined_box == Some(id)) {
-                marker = true;
+        let hit = mirror.doc.hit((x + scroll.x) as f32, (y + scroll.y) as f32);
+        let mut hit_owner_or_descendant = false;
+        if let Some(hit) = hit {
+            let mut id = hit.node_id;
+            if id == owner {
+                hit_owner_or_descendant = true;
             }
-            if parent == owner {
-                if before == Some(id) { return Some(if marker { BeforeMarker } else { Before }); }
-                if after == Some(id) { return Some(if marker { AfterMarker } else { After }); }
-                if interest_button == Some(id) { return Some(InterestButton); }
-                return marker.then_some(Marker);
+            let mut marker = false;
+            while id != owner {
+                // Never attribute a hit from another DOM element to this owner.
+                if mirror.key_of(id).is_some() {
+                    break;
+                }
+                let Some(node) = mirror.doc.get_node(id) else { break };
+                let Some(parent) = node.parent else { break };
+                let Some(ancestor) = mirror.doc.get_node(parent) else { break };
+                if ancestor.element_data().is_some_and(|e| e.marker_style == Some(id) || e.marker_combined_box == Some(id)) {
+                    marker = true;
+                }
+                if parent == owner {
+                    hit_owner_or_descendant = true;
+                    if before == Some(id) { return Some(if marker { BeforeMarker } else { Before }); }
+                    if after == Some(id) { return Some(if marker { AfterMarker } else { After }); }
+                    if interest_button == Some(id) { return Some(InterestButton); }
+                    if let Some(dir) = buttons.iter().position(|&b| b == Some(id)) {
+                        return Some(ScrollButton(dir as u8));
+                    }
+                    if marker {
+                        return Some(Marker);
+                    }
+                    break;
+                }
+                id = parent;
             }
-            id = parent;
+        }
+        if in_top_layer && !hit_owner_or_descendant {
+            let inside_owner = mirror.geometry.element_box(&mirror.doc, owner).is_some_and(|b| {
+                let (px, py) = if b.fixed { (x, y) } else { (x + scroll.x, y + scroll.y) };
+                px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height
+            });
+            if !inside_owner {
+                if let Some((bx, by, bw, bh)) = mirror.doc.backdrop_css_rect(owner) {
+                    if x >= bx && x < bx + bw && y >= by && y < by + bh {
+                        return Some(Backdrop);
+                    }
+                }
+            }
         }
         None
     }

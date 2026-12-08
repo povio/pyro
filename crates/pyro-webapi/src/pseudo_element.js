@@ -48,8 +48,8 @@
     #element; #parent; #type; #argument; #selector;
     static {
       // For the geometry module: a pseudo-element as [originating element, 1 (::before), 2
-      // (::after) or 3 (any other: no box of its own to measure)]; null for anything else.
-      geometryNode = o => #element in o ? [o.#element, o.#type === '::before' ? 1 : o.#type === '::after' ? 2 : 3] : null;
+      // (::after), 4..7 (::scroll-button), or 3 (any other: no box of its own to measure)]; null for anything else.
+      geometryNode = o => #element in o ? [o.#element, o.#type === '::before' ? 1 : o.#type === '::after' ? 2 : o.#type === '::scroll-button' ? (4 + ['block-start', 'inline-start', 'inline-end', 'block-end'].indexOf(o.#argument)) : 3] : null;
     }
     constructor(key, element, parent, type, argument, selector) {
       if (key !== token) throw new TypeError('Illegal constructor');
@@ -92,6 +92,7 @@
   Object.defineProperty(CSSPseudoElement.prototype,Symbol.toStringTag,{value:'CSSPseudoElement',configurable:true});
   Object.defineProperty(CSSPseudoElement,'length',{value:0});
   function fromHit(element, type, nestedMarker) {
+    if (type.startsWith('::scroll-button(')) return fromElement(element, type);
     const object = handle(element, element, type, null);
     return nestedMarker ? handle(element, object, '::marker', null) : object;
   }

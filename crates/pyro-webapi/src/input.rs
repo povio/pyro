@@ -5767,17 +5767,30 @@ fn dispatch_mouse_inner(
                 crate::pointer_capture::process_pending_capture(page, m);
             }
             let (target, tkey) = if release_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
+            let refresh_pseudo = |cur_target: NodeId, cur_pseudo: Option<pyro_dom::geometry::GeneratedHit>| {
+                if cur_pseudo.is_some() && captured.is_none() && locked.is_none() {
+                    let dom = page.dom.borrow();
+                    let key = pyro_dom::snapshot::render_key(cur_target);
+                    page.layout().synced_geometry_source(&dom).and_then(|g| g.generated_hit(key, m.x, m.y))
+                } else {
+                    cur_pseudo
+                }
+            };
+            let pseudo = if release_js_ran { refresh_pseudo(target, pseudo) } else { pseudo };
             // Only a canceled pointerdown holds back the mouseup (an app's
             // pointerup handler that calls preventDefault does not).
             // (No mouseup, no mouseup default handling: nor a pick.)
             let suppressed = if chorded { page.compat_mouse_suppressed.get() } else { page.compat_mouse_suppressed.replace(false) };
+            let mut mouseup_js_ran = false;
             let mouseup_ok = if suppressed {
                 false
             } else {
                 let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo);
-                release_js_ran |= out != InputEventOutcome::Unheard;
+                mouseup_js_ran = out != InputEventOutcome::Unheard;
+                release_js_ran |= mouseup_js_ran;
                 out != InputEventOutcome::Canceled
             };
+            let pseudo = if mouseup_js_ran { refresh_pseudo(target, pseudo) } else { pseudo };
             // Light dismiss runs once `mouseup` was dispatched, before the click (Chromium; WPT
             // popovers light-dismiss-event-ordering), whatever the listeners did to the event.
             if m.button != MouseButton::Right && locked.is_none() {

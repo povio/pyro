@@ -2814,7 +2814,7 @@ impl Layout {
     /// when it generates none (no `content`, `display: none`).
     pub fn pseudo_geometry_boxes(&self, dom: &Dom, el: NodeId, pseudo: u8) -> Option<GeometryBoxes> {
         self.sync_before_rect_query(dom);
-        if !self.is_visible(dom, el) || !matches!(pseudo, 1 | 2) {
+        if !self.is_visible(dom, el) || !matches!(pseudo, 1 | 2 | 4..=7) {
             return None;
         }
         let source = self.synced_geometry_source(dom)?;
@@ -2836,7 +2836,14 @@ impl Layout {
                 quad[2 * i + 1] += oy;
             }
         }
-        let which = if pseudo == 1 { style::selector_parser::PseudoElement::Before } else { style::selector_parser::PseudoElement::After };
+        let which = match pseudo {
+            1 => style::selector_parser::PseudoElement::Before,
+            2 => style::selector_parser::PseudoElement::After,
+            4 => style::selector_parser::PseudoElement::ScrollButtonBlockStart,
+            5 => style::selector_parser::PseudoElement::ScrollButtonInlineStart,
+            6 => style::selector_parser::PseudoElement::ScrollButtonInlineEnd,
+            _ => style::selector_parser::PseudoElement::ScrollButtonBlockEnd,
+        };
         let inline = self.computed_pseudo_style_value(dom, el, &which, "display") == "inline";
         let quads = if q.fragments.is_empty() { vec![q.border] } else { q.fragments };
         Some(GeometryBoxes { quads, border: q.border_widths, padding: q.padding, margin: q.margin, size: (q.width, q.height), inline })

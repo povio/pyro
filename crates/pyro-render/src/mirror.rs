@@ -721,17 +721,28 @@ impl Mirror {
         if (key >> 59) == 0 {
             return None;
         }
-        // pyro: a `::before` / `::after` box, by its element's key with the pseudo-element in the
-        // top two bits (pyro-dom `snapshot::pseudo_render_key`).
-        let base_key = key & !(3 << 62);
-        let element = self.node(base_key)?;
-        let node = self.doc.get_node(element)?;
-        node.element_data()?;
-        match key >> 62 {
-            1 => node.before(),
-            2 => node.after(),
-            _ => None,
+        // pyro: a `::before` / `::after` / `::scroll-button(...)` box, by its element's key with
+        // the pseudo-element in the top bits (pyro-dom `snapshot::pseudo_render_key`).
+        let tag = key >> 62;
+        if tag != 0 {
+            let base_key = key & !(3 << 62);
+            let element = self.node(base_key)?;
+            let node = self.doc.get_node(element)?;
+            node.element_data()?;
+            return match tag {
+                1 => node.before(),
+                2 => node.after(),
+                _ => None,
+            };
         }
+        let sb_tag = (key >> 59) & 7;
+        if sb_tag >= 4 {
+            let base_key = key & !(7 << 59);
+            let element = self.node(base_key)?;
+            let node = self.doc.get_node(element)?;
+            return node.scroll_buttons().and_then(|buttons| buttons[(sb_tag - 4) as usize]);
+        }
+        None
     }
 
     /// The key of the mirrored Blitz node `id`.
