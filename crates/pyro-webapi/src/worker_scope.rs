@@ -3177,6 +3177,15 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                  get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
                  set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (objTag.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeError('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
                  getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return cloneMeta(fi.meta); }
+                 setMetadata(metadata) {
+                   const fi = efMap.get(this);
+                   if (!fi) throw new TypeError('Illegal invocation');
+                   if (arguments.length < 1 || !metadata || typeof metadata !== 'object') throw new TypeError(\"Failed to execute 'setMetadata' on 'RTCEncodedVideoFrame': 1 argument required.\");
+                   for (const k of Object.keys(metadata)) {
+                     const val = metadata[k];
+                     if (val !== undefined) fi.meta[k] = Array.isArray(val) ? val.slice() : val;
+                   }
+                 }
                }
                Object.defineProperty(RTCEncodedVideoFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedVideoFrame', configurable: true });
                Object.defineProperty(RTCEncodedVideoFrame, '__fromWire', { value: (type, data, meta) => new RTCEncodedVideoFrame(efTok, { type, data, meta }) });
@@ -3202,6 +3211,15 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                  get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
                  set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (objTag.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeError('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
                  getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return cloneMeta(fi.meta); }
+                 setMetadata(metadata) {
+                   const fi = efMap.get(this);
+                   if (!fi) throw new TypeError('Illegal invocation');
+                   if (arguments.length < 1 || !metadata || typeof metadata !== 'object') throw new TypeError(\"Failed to execute 'setMetadata' on 'RTCEncodedAudioFrame': 1 argument required.\");
+                   for (const k of Object.keys(metadata)) {
+                     const val = metadata[k];
+                     if (val !== undefined) fi.meta[k] = Array.isArray(val) ? val.slice() : val;
+                   }
+                 }
                }
                Object.defineProperty(RTCEncodedAudioFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedAudioFrame', configurable: true });
                Object.defineProperty(RTCEncodedAudioFrame, '__fromWire', { value: (data, meta) => new RTCEncodedAudioFrame(efTok, { data, meta }) });

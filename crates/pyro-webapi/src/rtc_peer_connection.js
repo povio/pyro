@@ -1486,6 +1486,15 @@
     get data() { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedVideoFrame'); return fi.data; }
     set data(v) { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedVideoFrame'); if (O.prototype.toString.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeErrorC('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
     getMetadata() { const fi = encodedFrames.get(this); if (!fi) throw invocation('getMetadata', 'RTCEncodedVideoFrame'); return cloneFrameMeta(fi.meta); }
+    setMetadata(metadata) {
+      const fi = encodedFrames.get(this);
+      if (!fi) throw invocation('setMetadata', 'RTCEncodedVideoFrame');
+      if (arguments.length < 1 || !metadata || typeof metadata !== 'object') throw new TypeErrorC("Failed to execute 'setMetadata' on 'RTCEncodedVideoFrame': 1 argument required.");
+      for (const k of O.keys(metadata)) {
+        const val = metadata[k];
+        if (val !== undefined) fi.meta[k] = Array.isArray(val) ? val.slice() : val;
+      }
+    }
   }
   idl(RTCEncodedVideoFrame, 'RTCEncodedVideoFrame');
   O.defineProperty(RTCEncodedVideoFrame, '__fromWire', { value: (type, data, meta) => new RTCEncodedVideoFrame(token, { type, data, meta }) });
@@ -1511,6 +1520,15 @@
     get data() { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedAudioFrame'); return fi.data; }
     set data(v) { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedAudioFrame'); if (O.prototype.toString.call(v) !== '[object ArrayBuffer]' || v.resizable) throw new TypeErrorC('data must be a non-resizable ArrayBuffer.'); fi.data = v; }
     getMetadata() { const fi = encodedFrames.get(this); if (!fi) throw invocation('getMetadata', 'RTCEncodedAudioFrame'); return cloneFrameMeta(fi.meta); }
+    setMetadata(metadata) {
+      const fi = encodedFrames.get(this);
+      if (!fi) throw invocation('setMetadata', 'RTCEncodedAudioFrame');
+      if (arguments.length < 1 || !metadata || typeof metadata !== 'object') throw new TypeErrorC("Failed to execute 'setMetadata' on 'RTCEncodedAudioFrame': 1 argument required.");
+      for (const k of O.keys(metadata)) {
+        const val = metadata[k];
+        if (val !== undefined) fi.meta[k] = Array.isArray(val) ? val.slice() : val;
+      }
+    }
   }
   idl(RTCEncodedAudioFrame, 'RTCEncodedAudioFrame');
   O.defineProperty(RTCEncodedAudioFrame, '__fromWire', { value: (data, meta) => new RTCEncodedAudioFrame(token, { data, meta }) });
