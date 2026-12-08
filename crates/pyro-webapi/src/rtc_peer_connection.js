@@ -1616,7 +1616,7 @@
       senderTrack: null, senderEnc: null, senderCodec: null,
       capabilities: () => ({}),
       settings: () => {
-        if (!source.senderTrack) return {};
+        if (!source.senderTrack) return kind === 'video' ? { width: 0, height: 0 } : {};
         const s = source.senderTrack.getSettings ? source.senderTrack.getSettings() : {};
         if (kind === 'audio') {
           if (source.senderCodec && source.senderCodec.name && source.senderCodec.name.toLowerCase() === 'opus') {

@@ -3552,10 +3552,10 @@ impl LengthSpace<'_> {
         }
         let (fa, fb) = ((self.factor)(a.1), (self.factor)(b.1));
         if fa == 0.0 || fb == 0.0 {
-            return if t < 0.5 { a } else { b };
+            return if t <= 0.5 { a } else { b };
         }
         let user = fa * a.0 + (fb * b.0 - fa * a.0) * t;
-        if t < 0.5 { (user / fa, a.1) } else { (user / fb, b.1) }
+        if t <= 0.5 { (user / fa, a.1) } else { (user / fb, b.1) }
     }
     fn add_one(&self, a: (f64, u16), b: (f64, u16)) -> (f64, u16) {
         if a.1 == b.1 {
@@ -3628,11 +3628,11 @@ impl Space for AngleSpace {
     fn lerp(&self, a: &AngleVal, b: &AngleVal, t: f64) -> AngleVal {
         match (a, b) {
             (AngleVal::Angle(x), AngleVal::Angle(y)) => {
-                let unit = if t < 0.5 { x.unit } else { y.unit };
+                let unit = if t <= 0.5 { x.unit } else { y.unit };
                 let degrees = x.degrees() + (y.degrees() - x.degrees()) * t;
                 AngleVal::Angle(Angle { value: Angle::clamp(degrees / Angle::factor(unit)), unit })
             }
-            _ if t < 0.5 => a.clone(),
+            _ if t <= 0.5 => a.clone(),
             _ => b.clone(),
         }
     }

@@ -2527,7 +2527,10 @@ impl Dom {
         // Nothing focused: the body, or null without one (as Chromium, which does not fall back to
         // the document element: WPT html/editing/focus focusing-disconnected-noop).
         if root == doc {
-            return Ok(in_tree.or(self.body(doc)?));
+            let fallback = self.body(doc)?.or_else(|| {
+                self.document_element(doc).ok().flatten().filter(|&el| !self.element(el).is_ok_and(|e| e.is_html()))
+            });
+            return Ok(in_tree.or(fallback));
         }
         Ok(in_tree)
     }
