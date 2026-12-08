@@ -1014,6 +1014,9 @@ impl BaseDocument {
         let scale = self.viewport().scale_f64();
         let document_root = self.try_root_element().map(|node| node.id);
         for (origin, root) in roots {
+            if Some(origin) != document_root && Self::clipped_by_ancestor(self, origin, x, y) {
+                continue;
+            }
             // (Transforms and the paint order of the boxes, as painting has them.)
             self.resolve_transition_transforms(root);
             self.build_transition_paint_tree(root);
@@ -1033,6 +1036,34 @@ impl BaseDocument {
         None
     }
 
+fn clipped_by_ancestor(doc: &BaseDocument, origin: NodeId, doc_x: f32, doc_y: f32) -> bool {
+    use style::values::specified::box_::Overflow;
+    let mut cur = doc.nodes[origin].containing_block().or(doc.nodes[origin].parent);
+    while let Some(id) = cur {
+        let Some(node) = doc.get_node(id) else { break };
+        if let Some(style) = node.primary_styles() {
+            let b = style.get_box();
+            let clip_x = !matches!(b.overflow_x, Overflow::Visible);
+            let clip_y = !matches!(b.overflow_y, Overflow::Visible);
+            if clip_x || clip_y {
+                let pos = node.absolute_position(0.0, 0.0);
+                let l = node.final_layout();
+                let left = pos.x + l.border.left;
+                let top = pos.y + l.border.top;
+                let right = pos.x + l.size.width - l.border.right;
+                let bottom = pos.y + l.size.height - l.border.bottom;
+                if (clip_x && (doc_x < left || doc_x >= right))
+                    || (clip_y && (doc_y < top || doc_y >= bottom))
+                {
+                    return true;
+                }
+            }
+        }
+        cur = node.containing_block().or(node.parent);
+    }
+    false
+}
+
     /// pyro: the elements whose boxes a running transition paints as its pseudo-elements instead of
     /// themselves (the captured elements that are still there): they, and what they contain, are not
     /// painted and so not hit (css-view-transitions-1 "rendering": a captured element is not rendered
@@ -1044,7 +1075,7 @@ impl BaseDocument {
         let document_root = self.try_root_element().map(|node| node.id);
         trees
             .iter()
-            .flat_map(|(origin, tree)| tree.live_participants.iter().copied().filter(move |id| id != origin))
+            .flat_map(|(_origin, tree)| tree.live_participants.iter().copied())
             .filter(|id| Some(*id) != document_root)
             .collect()
     }
