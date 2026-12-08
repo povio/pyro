@@ -279,7 +279,16 @@ fn autofocus_delegate(page: &PageDom, root: NodeId) -> Option<NodeId> {
             .filter(|&d| dom.has_attribute(d, "autofocus").unwrap_or(false))
             .collect::<Vec<_>>()
     };
-    candidates.into_iter().find(|&d| focusable_rendered(page, d))
+    candidates.into_iter().find_map(|d| {
+        if focusable_rendered(page, d) {
+            return Some(d);
+        }
+        let layout = page.layout();
+        let dom = page.dom.borrow();
+        dom.is_delegates_focus_host(d)
+            .then(|| dom.focus_delegate(d, &|n| crate::input::is_focusable_area(&layout, &dom, n)))
+            .flatten()
+    })
 }
 
 // ----- popover validity, show and hide ----------------------------------------
@@ -1219,6 +1228,7 @@ fn closed_by(dom: &Dom, el: NodeId) -> ClosedBy {
 /// element takes focus (WPT the-dialog-element/dialog-focusing-steps-prevent-autofocus).
 fn dialog_focusing_steps(page: &Rc<PageDom>, dialog: NodeId) {
     if page.dom.borrow().is_inert(dialog) {
+        crate::input::run_focus_fixup(page);
         return;
     }
     focus_dialog_target(page, dialog);
@@ -1227,10 +1237,12 @@ fn dialog_focusing_steps(page: &Rc<PageDom>, dialog: NodeId) {
 
 fn focus_dialog_target(page: &Rc<PageDom>, dialog: NodeId) {
     if let Some(control) = autofocus_delegate(page, dialog) {
-        if control != dialog {
+        if control == dialog {
+            focus_forced(page, dialog);
+        } else {
             crate::input::focus_element(page, control);
-            return;
         }
+        return;
     }
     // HTML "focus delegate" for a dialog: the first sequentially focusable descendant, or the
     // focus delegate of a `delegatesFocus` shadow host met first (any focusable area in its

@@ -3145,15 +3145,15 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_positive_ulong!(def, "size", "size", 20);
     // HTML: `width` and `height` of an `<input type=image>` are an image's (the rendered size, else
     // the attribute, else the natural size, even in contents `content-visibility` skips: WPT
-    // css-contain `content-visibility-input-image`); any other type reflects the attribute.
+    // css-contain `content-visibility-input-image`); any other type returns 0.
     def.accessor(
         "width",
-        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, true)? } else { int_attr(n, "width", 0, 0)? })),
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, true)? } else { 0.0 })),
         |_s, n, v| set_ulong(n, "width", to_u32(v)?, 0),
     );
     def.accessor(
         "height",
-        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, false)? } else { int_attr(n, "height", 0, 0)? })),
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, false)? } else { 0.0 })),
         |_s, n, v| set_ulong(n, "height", to_u32(v)?, 0),
     );
     def.getter("form", form_value);
