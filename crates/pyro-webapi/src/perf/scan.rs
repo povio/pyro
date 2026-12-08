@@ -493,7 +493,18 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
     // Lay out now: what arrived for layout since the last walk is then seen by this one, and
     // `Layout::geometry_stale` is false until something else arrives.
     layout.synced_geometry_source(&dom);
-    let viewport = (f64::from(layout.inner_width()), f64::from(layout.inner_height()));
+    let viewport = dom
+        .document_element(page.document())
+        .ok()
+        .flatten()
+        .map(|root| {
+            (
+                layout.metric_css(&dom, root, pyro_dom::layout::Metric::ClientWidth),
+                layout.metric_css(&dom, root, pyro_dom::layout::Metric::ClientHeight),
+            )
+        })
+        .filter(|&(w, h)| w > 0.0 && h > 0.0)
+        .unwrap_or_else(|| (f64::from(layout.inner_width()), f64::from(layout.inner_height())));
     let view = Rect { x: 0.0, y: 0.0, width: viewport.0, height: viewport.1 };
     let shown = CheckVisibilityOptions { check_visibility: true, check_opacity: true };
     let visible_el = |el: NodeId| layout.check_visibility(&dom, el, shown);

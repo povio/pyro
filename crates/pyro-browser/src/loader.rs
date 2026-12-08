@@ -7698,16 +7698,11 @@ impl Browser {
 /// promise's rejection, so after the microtasks the evaluation queued (it
 /// runs inside a microtask, where they do not drain on return).
 fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi::PageDom>>, url: &str, reported_error: Rc<dyn Fn()>) {
-    // Long Animation Frames: the module's evaluation (and the microtasks after it) is one entry.
-    let _span = bindings.map(|dom| {
-        pyro_webapi::perf::script::ScriptSpan::begin_always(
-            dom,
-            scope,
-            pyro_webapi::perf::script::ScriptKind::ModuleScript,
-            pyro_webapi::perf::script::Invoker::Url(url),
-            None,
-        )
-    });
+    // Long Animation Frames: the module's evaluation (and the microtasks after it) settles on
+    // the promise returned by `link_and_evaluate_module`, so finish the span when it settles.
+    let span = Rc::new(RefCell::new(
+        bindings.and_then(|dom| pyro_webapi::perf::script::OwnedModuleScriptSpan::begin(dom, url)),
+    ));
     let evaluated = match bindings {
         Some(dom) => dom.with_destructive_writes_ignored(|| scope.link_and_evaluate_module(url)),
         None => scope.link_and_evaluate_module(url),
@@ -7717,18 +7712,35 @@ fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi
     let thrown = reported_error.clone();
     let root_url_1 = url.to_owned();
     let root_url_2 = url.to_owned();
+    let span_ok = span.clone();
+    let span_err = span.clone();
     let report = move |s: &pyro_js::Scope<'_>, e: pyro_js::Value<'_>| {
+        if let Some(sp) = span_err.borrow_mut().take() {
+            sp.finish();
+        }
         s.note_module_evaluation_error(e);
         s.report_module_exception(&JsError::thrown(Persistent::new(s, e)), &root_url_1);
         reported_error();
     };
     let reported = match evaluated {
-        Ok(promise) => scope.then(promise, |_s, _v| {}, report),
+        Ok(promise) => scope.then(
+            promise,
+            move |_s, _v| {
+                if let Some(sp) = span_ok.borrow_mut().take() {
+                    sp.finish();
+                }
+            },
+            report,
+        ),
         Err(JsError::Thrown(error)) => {
             // A microtask later, as a rejection would be reported.
+            let span_thrown = span.clone();
             scope.then(
                 scope.undefined(),
                 move |s, _v| {
+                    if let Some(sp) = span_thrown.borrow_mut().take() {
+                        sp.finish();
+                    }
                     s.note_module_evaluation_error(error.get(s));
                     s.report_module_exception(&JsError::Thrown(error), &root_url_2);
                     thrown();
@@ -7736,7 +7748,12 @@ fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi
                 |_s, _v| {},
             )
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            if let Some(sp) = span.borrow_mut().take() {
+                sp.finish();
+            }
+            Err(e)
+        }
     };
     if let Err(e) = reported {
         scope.report_exception(&e);

@@ -198,21 +198,6 @@ impl Drop for ScriptSpan<'_, '_> {
         if self.counts_top_level {
             super::loaf::note_top_level_script(self.page, start);
         }
-        let Some(end) = self.page.event_time() else { return };
-        let duration = end - start;
-        if duration < MIN_SCRIPT_MS {
-            return;
-        }
-        RECORDED.with(|n| n.set(n.get() + 1));
-        let micros = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
-        let pause = micros(PAUSED_MICROS.with(|p| p.get()), self.paused).min(duration);
-        let forced = micros(pyro_dom::layout::sync_micros(), self.synced).min(duration - pause);
-        let (now_style, now_layout) = pyro_dom::layout::sync_style_and_layout_micros();
-        let mut forced_style = micros(now_style, self.synced_style).min(forced);
-        let forced_layout = micros(now_layout, self.synced_layout).min((forced - forced_style).max(0.0));
-        if forced_style + forced_layout > forced {
-            forced_style = (forced - forced_layout).max(0.0);
-        }
         // A bound function's name ("bound f") names its target, whose script may be another
         // origin's: hidden, as an opaque script's function name is.
         let function_name = self
@@ -228,25 +213,130 @@ impl Drop for ScriptSpan<'_, '_> {
             }
             Invoker::UserEntryPoint => (function_name.clone(), String::new(), -1, -1, -1),
         };
-        super::loaf::push_script(
+        finish_script_record(
             self.page,
-            ScriptRecord {
-                kind: self.kind,
-                invoker,
-                source_url,
-                function_name,
-                char_position,
-                source_line,
-                source_column,
-                start,
-                duration,
-                pause,
-                forced_style_and_layout: forced,
-                forced_style,
-                forced_layout,
-            },
+            self.kind,
+            invoker,
+            source_url,
+            function_name,
+            char_position,
+            source_line,
+            source_column,
+            start,
+            self.paused,
+            self.synced,
+            self.synced_style,
+            self.synced_layout,
         );
     }
+}
+
+/// Owned script span for async module evaluation, which finishes when the evaluation promise settles.
+pub struct OwnedModuleScriptSpan {
+    page: std::rc::Rc<PageDom>,
+    url: String,
+    start: f64,
+    paused: u64,
+    synced: u64,
+    synced_style: u64,
+    synced_layout: u64,
+}
+
+impl OwnedModuleScriptSpan {
+    /// Starts timing a module script evaluation when LoAF is enabled and `page` has an event clock.
+    pub fn begin(page: &std::rc::Rc<PageDom>, url: &str) -> Option<Self> {
+        if !super::loaf::ENABLED {
+            return None;
+        }
+        let start = page.event_time()?;
+        TIMED.with(|n| n.set(n.get() + 1));
+        let (synced_style, synced_layout) = pyro_dom::layout::sync_style_and_layout_micros();
+        let url = if url.starts_with("\u{1}inline-module-") {
+            url.split_once(' ').map_or(url, |(_, base)| base)
+        } else {
+            url
+        };
+        Some(Self {
+            page: page.clone(),
+            url: url.to_owned(),
+            start,
+            paused: PAUSED_MICROS.with(|p| p.get()),
+            synced: pyro_dom::layout::sync_micros(),
+            synced_style,
+            synced_layout,
+        })
+    }
+
+    /// Finishes timing and records the module script entry if it met `MIN_SCRIPT_MS`.
+    pub fn finish(self) {
+        super::loaf::note_top_level_script(&self.page, self.start);
+        finish_script_record(
+            &self.page,
+            ScriptKind::ModuleScript,
+            self.url.clone(),
+            self.url,
+            String::new(),
+            0,
+            1,
+            1,
+            self.start,
+            self.paused,
+            self.synced,
+            self.synced_style,
+            self.synced_layout,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_script_record(
+    page: &PageDom,
+    kind: ScriptKind,
+    invoker: String,
+    source_url: String,
+    function_name: String,
+    char_position: i32,
+    source_line: i32,
+    source_column: i32,
+    start: f64,
+    paused: u64,
+    synced: u64,
+    synced_style: u64,
+    synced_layout: u64,
+) {
+    let Some(end) = page.event_time() else { return };
+    let duration = end - start;
+    if duration < MIN_SCRIPT_MS {
+        return;
+    }
+    RECORDED.with(|n| n.set(n.get() + 1));
+    let micros = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
+    let pause = micros(PAUSED_MICROS.with(|p| p.get()), paused).min(duration);
+    let forced = micros(pyro_dom::layout::sync_micros(), synced).min(duration - pause);
+    let (now_style, now_layout) = pyro_dom::layout::sync_style_and_layout_micros();
+    let mut forced_style = micros(now_style, synced_style).min(forced);
+    let forced_layout = micros(now_layout, synced_layout).min((forced - forced_style).max(0.0));
+    if forced_style + forced_layout > forced {
+        forced_style = (forced - forced_layout).max(0.0);
+    }
+    super::loaf::push_script(
+        page,
+        ScriptRecord {
+            kind,
+            invoker,
+            source_url,
+            function_name,
+            char_position,
+            source_line,
+            source_column,
+            start,
+            duration,
+            pause,
+            forced_style_and_layout: forced,
+            forced_style,
+            forced_layout,
+        },
+    );
 }
 
 /// `<TAG>#id.on<type>` for an element with an id, `<TAG>[src="…"].on<type>` with a `src`, else
