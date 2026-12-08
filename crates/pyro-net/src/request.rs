@@ -378,6 +378,9 @@ pub struct Request {
     pub keepalive: bool,
     /// True when a `Destination::Iframe` navigation was initiated by a `<frame>` element (`"frame"`).
     pub is_frame_element: bool,
+    /// True when a `<link rel="prefetch" as="fetch">` set `destination` to `Destination::Fetch`
+    /// (`Sec-Fetch-Dest: fetch` rather than `"empty"` as for `fetch()` / `<link rel="preload" as="fetch">`).
+    pub is_prefetch_as_fetch: bool,
     /// True when a `Destination::Image` request has the `"imageset"` initiator (`<img srcset>` or
     /// `<picture>`), which Mixed Content §4.1 treats as blockable rather than auto-upgradeable.
     pub is_imageset: bool,
@@ -570,6 +573,7 @@ impl Request {
             keepalive: false,
             initiator_origin: None,
             is_frame_element: false,
+            is_prefetch_as_fetch: false,
             is_imageset: false,
             is_reload_navigation: false,
             is_history_navigation: false,

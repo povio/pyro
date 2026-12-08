@@ -1435,6 +1435,7 @@ fn render_svg_document_scene(
     width: f32,
     height: f32,
     page: &pyro_raster::PageRasters,
+    fragment: Option<&str>,
 ) -> bool {
     use blitz_dom::HtmlParserProvider as _;
     let vp_w = width.ceil().max(1.0) as u32;
@@ -1464,6 +1465,10 @@ fn render_svg_document_scene(
         return false;
     };
     let mut base = document.inner_mut();
+    if let Some(frag) = fragment.filter(|f| !f.is_empty()) {
+        let target = base.get_element_by_id(frag);
+        base.set_url_target(target);
+    }
     base.resolve(0.0);
     // SVG images drawn onto a canvas must never paint `:visited` link styles.
     let _unvisited = blitz_dom::node::UnvisitedPaint::enter();
@@ -1477,6 +1482,7 @@ fn render_svg_document_scene(
 fn render_svg_canvas_image(
     bytes: &[u8],
     target: Option<(u32, u32)>,
+    fragment: Option<&str>,
     page: &pyro_raster::PageRasters,
 ) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
     let _scope = anyrender_svg::PageRasterScope::enter(page);
@@ -1529,12 +1535,13 @@ fn render_svg_canvas_image(
     let viewport = kurbo::Affine::new([viewport.sx, viewport.ky, viewport.kx, viewport.sy, viewport.tx, viewport.ty].map(f64::from));
     // Recorded, then replayed as a page is (the replay applies filter graphs and backdrops).
     let mut scene = Scene::new();
-    let rendered_foreign = bytes.len() <= (256 << 10)
-        && memchr_foreign_object(bytes)
+    let use_document = memchr_foreign_object(bytes) || fragment.is_some_and(|f| !f.is_empty());
+    let rendered_doc = bytes.len() <= (256 << 10)
+        && use_document
         && std::str::from_utf8(bytes)
             .ok()
-            .is_some_and(|text| render_svg_document_scene(&mut scene, text, width, height, page));
-    if !rendered_foreign {
+            .is_some_and(|text| render_svg_document_scene(&mut scene, text, width, height, page, fragment));
+    if !rendered_doc {
         if let Some(c) = svg.intrinsic_dimensions.root_background {
             let color = peniko::Color::from_rgba8(c.red, c.green, c.blue, c.alpha);
             let rect = kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
@@ -1549,17 +1556,22 @@ fn render_svg_canvas_image(
     Some((rgba, w, h, charge))
 }
 
-fn svg_canvas_image(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
-    render_svg_canvas_image(bytes, None, page)
+fn svg_canvas_image(
+    bytes: &[u8],
+    fragment: Option<&str>,
+    page: &pyro_raster::PageRasters,
+) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
+    render_svg_canvas_image(bytes, None, fragment, page)
 }
 
 fn svg_canvas_image_at_size(
     bytes: &[u8],
     width: u32,
     height: u32,
+    fragment: Option<&str>,
     page: &pyro_raster::PageRasters,
 ) -> Option<(Vec<u8>, pyro_raster::Reservation)> {
-    let (rgba, _, _, charge) = render_svg_canvas_image(bytes, Some((width, height)), page)?;
+    let (rgba, _, _, charge) = render_svg_canvas_image(bytes, Some((width, height)), fragment, page)?;
     Some((rgba, charge))
 }
 
@@ -9771,7 +9783,7 @@ mod svg_shape_alpha_tests {
             </div>
           </foreignObject>
         </svg>"#;
-        let (rgba, w, h, _charge) = super::svg_canvas_image(svg.as_bytes(), &Default::default()).expect("svg");
+        let (rgba, w, h, _charge) = super::svg_canvas_image(svg.as_bytes(), None, &Default::default()).expect("svg");
         assert_eq!((w, h), (200, 50));
         let idx = (25 * w as usize + 100) * 4;
         assert_eq!(&rgba[idx..idx + 4], &[0, 255, 0, 255]);

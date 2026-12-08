@@ -677,6 +677,42 @@ impl HttpCache {
         }
     }
 
+    /// Whether a final response to `method` for `url` may be stored (RFC 9111 §3).
+    pub fn storable_request(
+        &self,
+        method: &http::Method,
+        url: &Url,
+        status: StatusCode,
+        response: &HeaderMap,
+        request: &HeaderMap,
+        mode: CacheMode,
+    ) -> bool {
+        if *method == http::Method::GET {
+            return self.storable(status, response, request, mode);
+        }
+        if !matches!(*method, http::Method::POST | http::Method::PATCH) || self.shared {
+            return false;
+        }
+        // RFC 9111 §3 / §4.4: responses to POST/PATCH may only be stored (for subsequent GET/HEAD)
+        // when they include explicit freshness information AND a `Content-Location` that resolves
+        // to the same URI as the effective request URI (ignoring fragments).
+        let Some(cl_raw) = response.get(header::CONTENT_LOCATION).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let Ok(mut cl) = url.join(cl_raw.trim()) else {
+            return false;
+        };
+        cl.set_fragment(None);
+        let mut req_uri = url.clone();
+        req_uri.set_fragment(None);
+        if cl != req_uri {
+            return false;
+        }
+        let resp = Directives::parse(response, false);
+        let explicit = resp.max_age.is_some() || response.contains_key(header::EXPIRES);
+        explicit && self.storable(status, response, request, mode)
+    }
+
     /// Whether a final response may be stored (RFC 9111 §3, plus the scope above).
     pub fn storable(&self, status: StatusCode, response: &HeaderMap, request: &HeaderMap, mode: CacheMode) -> bool {
         if !self.enabled() || mode == CacheMode::NoStore {

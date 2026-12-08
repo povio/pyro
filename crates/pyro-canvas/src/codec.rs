@@ -16,10 +16,10 @@ pub fn decode(bytes: &[u8]) -> Option<Pixmap> {
 }
 
 /// Rasterizes an SVG image at its natural size: premultiplied RGBA rows, and the width and height.
-pub type SvgDecoder = fn(&[u8], &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)>;
+pub type SvgDecoder = fn(&[u8], Option<&str>, &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)>;
 
 /// Rasterizes an SVG image at the requested target pixel dimensions `(width, height)`.
-pub type SvgSizedDecoder = fn(&[u8], u32, u32, &pyro_raster::PageRasters) -> Option<(Vec<u8>, pyro_raster::Reservation)>;
+pub type SvgSizedDecoder = fn(&[u8], u32, u32, Option<&str>, &pyro_raster::PageRasters) -> Option<(Vec<u8>, pyro_raster::Reservation)>;
 
 static SVG_DECODER: std::sync::OnceLock<SvgDecoder> = std::sync::OnceLock::new();
 static SVG_SIZED_DECODER: std::sync::OnceLock<SvgSizedDecoder> = std::sync::OnceLock::new();
@@ -42,10 +42,21 @@ pub fn decode_svg_bitmap_at_size(
     height: u32,
     page: &pyro_raster::PageRasters,
 ) -> Option<crate::Bitmap> {
+    decode_svg_bitmap_at_size_with_fragment(bytes, width, height, None, page)
+}
+
+/// Like [`decode_svg_bitmap_at_size`], applying `fragment` as the SVG `:target` element id.
+pub fn decode_svg_bitmap_at_size_with_fragment(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    fragment: Option<&str>,
+    page: &pyro_raster::PageRasters,
+) -> Option<crate::Bitmap> {
     if !valid_size(width, height) {
         return None;
     }
-    let (rgba, charge) = SVG_SIZED_DECODER.get()?(bytes, width, height, page)?;
+    let (rgba, charge) = SVG_SIZED_DECODER.get()?(bytes, width, height, fragment, page)?;
     let pixmap = crate::pixmap_from_premultiplied(rgba, width, height)?;
     let mut bitmap = crate::Bitmap::new(pixmap)?;
     bitmap.page_charge = Some(std::sync::Arc::new(charge));
@@ -74,7 +85,7 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
     // pyro: an SVG image, rasterized at its natural size by the registered decoder.
     if let Some(decoder) = SVG_DECODER.get().filter(|_| looks_like_svg(bytes)) {
-        let (rgba, w, h, _charge) = decoder(bytes, &Default::default())?;
+        let (rgba, w, h, _charge) = decoder(bytes, None, &Default::default())?;
         return crate::pixmap_from_premultiplied(rgba, w, h);
     }
     if pyro_raster::is_imageio_format(bytes) {
@@ -116,8 +127,18 @@ pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
 }
 
 pub fn decode_bitmap(bytes: &[u8], oriented: bool, page: &pyro_raster::PageRasters) -> Option<crate::Bitmap> {
+    decode_bitmap_with_fragment(bytes, oriented, None, page)
+}
+
+/// Like [`decode_bitmap`], applying `fragment` as the SVG `:target` element id when decoding SVG bytes.
+pub fn decode_bitmap_with_fragment(
+    bytes: &[u8],
+    oriented: bool,
+    fragment: Option<&str>,
+    page: &pyro_raster::PageRasters,
+) -> Option<crate::Bitmap> {
     let (pixmap, charge) = if looks_like_svg(bytes) {
-        let (rgba, width, height, charge) = SVG_DECODER.get()?(bytes, page)?;
+        let (rgba, width, height, charge) = SVG_DECODER.get()?(bytes, fragment, page)?;
         (crate::pixmap_from_premultiplied(rgba, width, height)?, charge)
     } else {
         let (stored_width, stored_height) = if pyro_raster::is_imageio_format(bytes) {

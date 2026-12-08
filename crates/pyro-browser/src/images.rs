@@ -977,6 +977,7 @@ impl Browser {
                 if let Some((bytes, clean)) = image.bytes {
                     if request_state.0 != 0 || bindings.wants_image_bytes() {
                         bindings.set_image_bytes(node, bytes.bytes().clone(), clean);
+                        bindings.set_image_fragment(node, image.fragment.clone());
                     }
                 }
                 bindings.image_loaded(node, raw_src.as_deref().unwrap_or(""), true);
@@ -1351,6 +1352,7 @@ impl Browser {
         // chain went to another origin, though it ended at the document's.
         let clean = raster.as_ref().is_some_and(|r| cors || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url)));
         if outcome.is_some() && density == 1.0 {
+            let frag = raster.as_ref().and_then(|r| url::Url::parse(&r.url).ok()).and_then(|u| u.fragment().map(str::to_owned));
             bindings.remember_available_image(
                 &request_url,
                 cors_state,
@@ -1359,13 +1361,16 @@ impl Browser {
                     natural,
                     reported,
                     bytes: raster.as_ref().and_then(|r| bindings.retain_image_source(r.body.clone())).map(|bytes| (bytes, clean)),
+                    fragment: frag,
                 },
             );
         }
         // Canvas drawing decodes the pixels from the bytes, when the
         // document may draw images (it has a canvas or used canvas APIs).
         if let Some(r) = raster.filter(|_| cors || bindings.wants_image_bytes()) {
+            let frag = url::Url::parse(&r.url).ok().and_then(|u| u.fragment().map(str::to_owned));
             bindings.set_image_bytes(node, r.body, clean);
+            bindings.set_image_fragment(node, frag);
         }
         bindings.image_loaded(node, &src, decodable);
         let mut suppress_error = false;
@@ -2181,6 +2186,7 @@ impl Browser {
                 }
                 if let Some((w, h)) = raster_dims {
                     let clean = cors != 0 || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url));
+                    let frag = url::Url::parse(&r.url).ok().and_then(|u| u.fragment().map(str::to_owned));
                     bindings.remember_available_image(
                         &url,
                         cors,
@@ -2189,6 +2195,7 @@ impl Browser {
                             natural: Some((w, h)),
                             reported: None,
                             bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
+                            fragment: frag,
                         },
                     );
                 }

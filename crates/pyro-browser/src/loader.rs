@@ -844,6 +844,8 @@ impl ResourceLoader for NetLoader {
         }
         req.is_frame_element = request.kind == ResourceKind::Iframe
             && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
+        req.is_prefetch_as_fetch = request.kind == ResourceKind::Prefetch
+            && matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch)));
         req.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed

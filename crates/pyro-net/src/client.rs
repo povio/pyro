@@ -718,7 +718,9 @@ impl Shared {
         if crate::cookies::is_trustworthy(&req.url) {
             h.insert(SEC_FETCH_SITE, HeaderValue::from_static(site.as_str()));
             h.insert(SEC_FETCH_MODE, HeaderValue::from_static(crate::referrer::fetch_mode(req.mode, req.destination)));
-            let dest = if req.destination == Destination::Iframe && req.is_frame_element {
+            let dest = if req.is_prefetch_as_fetch {
+                "fetch"
+            } else if req.destination == Destination::Iframe && req.is_frame_element {
                 "frame"
             } else {
                 crate::referrer::fetch_dest(req.destination)
@@ -3355,8 +3357,15 @@ impl Io {
                 // pyro: a credentialless context's responses (made with its own, empty cookie jar and
                 // authentication) neither come from nor go into the caches the normal partition shares.
                 && req.defaults.ephemeral_cookies.is_none();
+            // RFC 9111 §3 allows caching responses to POST/PATCH when they carry explicit
+            // freshness information and a `Content-Location` matching the effective request URI.
+            let storable_unsafe = matches!(method, Method::POST | Method::PATCH)
+                && partition.is_some()
+                && !req.cross_site_prefetch
+                && pause_response.is_none()
+                && req.defaults.ephemeral_cookies.is_none();
             let request_time = wall_time();
-            let sent = if cacheable { Some(headers.clone()) } else { None };
+            let sent = if cacheable || storable_unsafe { Some(headers.clone()) } else { None };
             // The dictionary this hop offered, which `dcb` and `dcz` decode with.
             let offered = headers
                 .get(crate::dictionary::AVAILABLE_DICTIONARY)
@@ -3925,7 +3934,7 @@ impl Io {
                     // A redirect with an explicit lifetime is stored (its body is not).
                     if let Some(sent) = sent.as_ref() {
                         let mut cache = self.shared.cache.lock().unwrap();
-                        if cache.storable(status, &resp_headers, sent, cache_mode) {
+                        if cache.storable_request(&method, &url, status, &resp_headers, sent, cache_mode) {
                             cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol, 0);
                         }
                     }
@@ -4405,7 +4414,7 @@ impl Io {
             let mut dictionary_body: Option<Vec<u8>> = registration.as_ref().map(|_| Vec::new());
             let (store, mut max_entry) = {
                 let cache = self.shared.cache.lock().unwrap();
-                let store = sent.as_ref().is_some_and(|s| cache.storable(status, &resp_headers, s, cache_mode));
+                let store = sent.as_ref().is_some_and(|s| cache.storable_request(&method, &url, status, &resp_headers, s, cache_mode));
                 (store.then(|| resp_headers.clone()), if store { cache.max_entry_bytes() } else { 0 })
             };
             let shared_store = shared_assets.filter(|s| {

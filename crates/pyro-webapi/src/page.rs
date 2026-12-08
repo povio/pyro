@@ -67,12 +67,15 @@ pub struct AvailableImage {
     pub reported: Option<(f64, f64)>,
     /// A raster image's encoded bytes and whether its pixels may be read back.
     pub bytes: Option<(std::sync::Arc<pyro_raster::SourceLease>, bool)>,
+    /// URL `#fragment` from the final response URL, used for SVG `:target` selection.
+    pub fragment: Option<String>,
 }
 
 /// A loaded `<img>`'s encoded bytes ([`PageDom::set_image_bytes`]).
 struct ImageBytes {
     bytes: std::sync::Arc<pyro_raster::SourceLease>,
     clean: bool,
+    fragment: Option<String>,
     /// The decoded pixels once a canvas used them (`Some(None)`: they do
     /// not decode).
     decoded: Option<Option<pyro_canvas::Bitmap>>,
@@ -5102,6 +5105,7 @@ impl PageDom {
         }
         if let Some((bytes, clean)) = image.bytes {
             self.set_image_bytes(el, bytes.bytes().clone(), clean);
+            self.set_image_fragment(el, image.fragment.clone());
         }
         true
     }
@@ -5146,6 +5150,7 @@ impl PageDom {
         };
         let Some((bytes, clean)) = image.bytes else { return false };
         self.set_image_bytes(el, bytes.bytes().clone(), clean);
+        self.set_image_fragment(el, image.fragment.clone());
         self.image_bytes.borrow().contains_key(&el)
     }
 
@@ -5190,8 +5195,24 @@ impl PageDom {
         let Some(bytes) = self.retain_image_source(bytes) else { return };
         let (encoded, decoded) = self.image_bytes_kept.get();
         self.image_bytes_kept.set((encoded + bytes.bytes().len(), decoded));
-        if let Some(old) = map.insert(el, ImageBytes { bytes, clean, decoded: None, decoded_oriented: false }) {
+        if let Some(old) = map.insert(el, ImageBytes { bytes, clean, fragment: None, decoded: None, decoded_oriented: false }) {
             self.uncount_image_bytes(&old);
+        }
+    }
+
+    /// Records the final `#fragment` target id on an already-stored image entry for `el`.
+    pub fn set_image_fragment(&self, el: NodeId, fragment: Option<String>) {
+        if let Ok(mut map) = self.image_bytes.try_borrow_mut() {
+            if let Some(entry) = map.get_mut(&el) {
+                if entry.fragment != fragment {
+                    if let Some(decoded) = entry.decoded.take() {
+                        let (encoded, kept) = self.image_bytes_kept.get();
+                        let old = decoded.as_ref().map_or(0, |b| b.byte_len());
+                        self.image_bytes_kept.set((encoded, kept.saturating_sub(old)));
+                    }
+                    entry.fragment = fragment;
+                }
+            }
         }
     }
 
@@ -5261,7 +5282,12 @@ impl PageDom {
         }
         entry.decoded_oriented = oriented;
         let budget = self.raster_budget()?;
-        let bitmap = pyro_canvas::codec::decode_bitmap(entry.bytes.bytes(), oriented, &budget)?;
+        let bitmap = pyro_canvas::codec::decode_bitmap_with_fragment(
+            entry.bytes.bytes(),
+            oriented,
+            entry.fragment.as_deref(),
+            &budget,
+        )?;
         let (encoded, decoded) = self.image_bytes_kept.get();
         if decoded + bitmap.byte_len() <= MAX_IMAGE_DECODED_KEPT {
             self.image_bytes_kept.set((encoded, decoded + bitmap.byte_len()));

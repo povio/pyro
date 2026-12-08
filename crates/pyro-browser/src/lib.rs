@@ -2088,6 +2088,7 @@ impl Browser {
                                     if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
                                         let clean = cors || (!r.opaque && browser.image_origin_clean(frame, &r.url));
                                         let natural = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
+                                        let frag = url::Url::parse(&r.url).ok().and_then(|u| u.fragment().map(str::to_owned));
                                         bindings.remember_available_image(
                                             &req_url,
                                             0,
@@ -2096,6 +2097,7 @@ impl Browser {
                                                 natural,
                                                 reported: None,
                                                 bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
+                                                fragment: frag,
                                             },
                                         );
                                     }
