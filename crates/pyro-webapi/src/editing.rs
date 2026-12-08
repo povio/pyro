@@ -1001,6 +1001,7 @@ fn delete_range_with_merging_in(
             }
         }
     }
+    let (orig_start, orig_end) = (start, end);
     let (start, end) = if merge_blocks {
         page.map_or((start, end), |p| target_range::trim_collapsed_boundary_ws(p, dom, host, start, end))
     } else {
@@ -1016,16 +1017,23 @@ fn delete_range_with_merging_in(
     } else {
         deep_backward(dom, end)
     };
-    if crate::range::compare_boundary_points_dom(dom, start, end) >= 0 {
+    let block_at = |dom: &Dom, n| page.map_or_else(|| block_of(dom, n, host), |p| layout_block_of(p, dom, n, host));
+    let orig_start_block = block_at(dom, orig_start.0);
+    let orig_end_block = block_at(dom, orig_end.0);
+    let crossed = crate::range::compare_boundary_points_dom(dom, start, end) >= 0;
+    let merge_crossed = crossed && merge_blocks && orig_start != orig_end && orig_start_block != orig_end_block;
+    if crossed && !merge_crossed {
         return start;
     }
     let start_table = ancestor_named(dom, host, start.0, &["table"]);
     let end_table = ancestor_named(dom, host, end.0, &["table"]);
-    let block_at = |dom: &Dom, n| page.map_or_else(|| block_of(dom, n, host), |p| layout_block_of(p, dom, n, host));
-    let start_block = block_at(dom, start.0);
-    let end_block = block_at(dom, end.0);
+    let start_block = if merge_crossed { orig_start_block } else { block_at(dom, start.0) };
+    let mut end_block = if merge_crossed { orig_end_block } else { block_at(dom, end.0) };
+    if !crossed && merge_blocks && start_block == end_block && orig_start_block != orig_end_block && orig_end_block == host {
+        end_block = orig_end_block;
+    }
     let mut start_fallback = None;
-    if start.0 == end.0 && is_text(dom, start.0) {
+    if !crossed && start.0 == end.0 && is_text(dom, start.0) {
         let _ = dom.replace_data(start.0, start.1, end.1 - start.1, "");
         if placeholder && len(dom, start.0) == 0 {
             if let Some(fallback) = prune_empty_inline(dom, host, start_block, start.0) {
@@ -1044,29 +1052,32 @@ fn delete_range_with_merging_in(
         }
     } else {
         // Compute nodes strictly between start and end while end is still connected.
-        let between: Vec<NodeId> = dom
-            .descendants(host)
-            .map(|d| d.collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|&n| {
-                n != host
-                    && ((is_editable(dom, n) && editing_host(dom, n) == Some(host))
-                        || (merge_blocks
-                            && dom
-                                .parent(n)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|p| is_editable(dom, p) && editing_host(dom, p) == Some(host))))
-                    && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
-                    && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
-                    && !dom.contains(n, start.0).unwrap_or(false)
-                    && !dom.contains(n, end.0).unwrap_or(false)
-                    && !(matches!(local(dom, n).as_str(), "td" | "th" | "tr" | "tbody" | "thead" | "tfoot")
-                        && ancestor_named(dom, host, n, &["table"])
-                            .is_some_and(|t| Some(t) == start_table || Some(t) == end_table))
-            })
-            .collect();
+        let between: Vec<NodeId> = if crossed {
+            Vec::new()
+        } else {
+            dom.descendants(host)
+                .map(|d| d.collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&n| {
+                    n != host
+                        && ((is_editable(dom, n) && editing_host(dom, n) == Some(host))
+                            || (merge_blocks
+                                && dom
+                                    .parent(n)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|p| is_editable(dom, p) && editing_host(dom, p) == Some(host))))
+                        && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
+                        && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
+                        && !dom.contains(n, start.0).unwrap_or(false)
+                        && !dom.contains(n, end.0).unwrap_or(false)
+                        && !(matches!(local(dom, n).as_str(), "td" | "th" | "tr" | "tbody" | "thead" | "tfoot")
+                            && ancestor_named(dom, host, n, &["table"])
+                                .is_some_and(|t| Some(t) == start_table || Some(t) == end_table))
+                })
+                .collect()
+        };
         let start_at_block_begin = start == editable_edge(dom, (start_block, 0), true);
         let start_at_anon_begin = start_block == host
             && start.1 == 0
@@ -1078,11 +1089,13 @@ fn delete_range_with_merging_in(
                 }
                 branch == host || dom.prev_sibling(branch).ok().flatten().is_none_or(|p| is_block(dom, p))
             };
-        if is_text(dom, start.0) && is_editable(dom, start.0) {
-            let _ = dom.replace_data(start.0, start.1, u32::MAX, "");
-        }
-        if is_text(dom, end.0) && is_editable(dom, end.0) {
-            let _ = dom.replace_data(end.0, 0, end.1, "");
+        if !crossed {
+            if is_text(dom, start.0) && is_editable(dom, start.0) {
+                let _ = dom.replace_data(start.0, start.1, u32::MAX, "");
+            }
+            if is_text(dom, end.0) && is_editable(dom, end.0) {
+                let _ = dom.replace_data(end.0, 0, end.1, "");
+            }
         }
         // Prune empty inline wrappers left behind when end.0 (e.g. a single space inside
         // `<span style="white-space:pre;"> </span>` or trailing link/font span) was emptied.
@@ -4285,7 +4298,7 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
             };
             idx as usize
         };
-        let is_container_boundary = |c: NodeId| is_block(dom, c) || matches!(local(dom, c).as_str(), "table" | "xmp");
+        let is_container_boundary = |c: NodeId| is_layout_block(page, dom, c) || matches!(local(dom, c).as_str(), "table" | "xmp");
         let mut begin = at.min(children.len());
         while begin > 0 && !is_container_boundary(children[begin - 1]) {
             begin -= 1;
@@ -4293,6 +4306,19 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
         let mut end = at.min(children.len());
         while end < children.len() && !is_container_boundary(children[end]) {
             end += 1;
+        }
+        let is_collapsible_ws = |n: NodeId| {
+            is_text(dom, n)
+                && whitespace::collapses(page, dom, n)
+                && dom.char_data(n).is_ok_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+        };
+        if container == host {
+            while begin < at && end > begin + 1 && is_collapsible_ws(children[begin]) {
+                begin += 1;
+            }
+            while end > at && end > begin + 1 && is_collapsible_ws(children[end - 1]) {
+                end -= 1;
+            }
         }
         if dom.insert_before(container, wrapper, children.get(begin).copied()).is_err() {
             return caret;
@@ -4335,7 +4361,7 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
         }
     }
     let mut leading_space_caret = None;
-    if !anonymous && !inline_box && matches!(tag.as_str(), "p" | "div") {
+    if !inline_box && matches!(tag.as_str(), "p" | "div") {
         if let Some((point, after_split)) = whitespace::prepare_paragraph_split(page, dom, block, caret) {
             caret = point;
             leading_space_caret = after_split;
@@ -4504,11 +4530,21 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     let keep_formatting = formatted_edge.is_some();
     unwrap_single_child_anchors(dom, new_block, keep_formatting);
     unwrap_single_child_anchors(dom, block, keep_formatting);
-    placeholder_if_empty(dom, block);
+    if leading_space_caret.is_none() && matches!(tag.as_str(), "p" | "div") {
+        if let Ok(Some(first)) = dom.first_child(new_block) {
+            if is_text(dom, first)
+                && whitespace::collapses(page, dom, first)
+                && dom.char_data(first).is_ok_and(|s| s.starts_with(' ') && s.as_bytes().get(1).is_some_and(|&b| !b.is_ascii_whitespace()))
+            {
+                let _ = dom.replace_data(first, 0, 1, "\u{a0}");
+            }
+        }
+    }
+    placeholder_if_empty_in(Some(page), dom, block);
     ensure_invisible_block_break(page, dom, block);
     if let Some(point) = leading_space_caret.or(empty_caret) { return point; }
     if let Some(text) = following_text { return (text, 0); }
-    let new_caret = placeholder_if_empty(dom, new_block).unwrap_or_else(|| {
+    let new_caret = placeholder_if_empty_in(Some(page), dom, new_block).unwrap_or_else(|| {
         if dom.first_child(new_block).ok().flatten().is_some_and(|c| in_text_only_element(dom, c) && !target_range::rendered(page, dom, c)) {
             (new_block, 0)
         } else {
