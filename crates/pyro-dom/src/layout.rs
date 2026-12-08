@@ -2532,6 +2532,7 @@ impl Layout {
             || style.get_svg().mask_image.0.iter().any(|image| !matches!(image, Image::None))
             || !matches!(style.get_border().border_image_source, Image::None)
             || !matches!(style.get_counters().content, Content::Normal | Content::None)
+            || (style.get_box().display.is_list_item() && !matches!(style.get_list().list_style_image, Image::None))
     }
 
     /// pyro: the border box of `el`'s `::before` (`which` 1) or `::after` (2) in client

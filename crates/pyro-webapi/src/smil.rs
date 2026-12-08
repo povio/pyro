@@ -2303,15 +2303,20 @@ fn events_for(timed: &Timed, ivs: &[Interval], time: f64, seeking: bool, st: &mu
             }
         }
         if timed.dur_ms.is_finite() {
-            // The repeats before the end (none at it), up to now.
+            // The repeats before the end (none at it), up to now; skipped iterations coalesce into
+            // one repeatEvent for the latest iteration reached.
+            let mut last_repeat = None;
             for _ in 0..MAX_REPEAT_EVENTS {
                 let next = st.iteration.saturating_add(1);
                 let at = iv.begin + f64::from(next) * timed.dur_ms;
                 if at >= iv.end || at > time || next == u32::MAX {
                     break;
                 }
-                due.push(("repeatEvent", next));
+                last_repeat = Some(next);
                 st.iteration = next;
+            }
+            if let Some(n) = last_repeat {
+                due.push(("repeatEvent", n));
             }
         }
         if iv.end <= time && !st.ended {
