@@ -275,8 +275,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // `OffscreenCanvas.getElementImageDefaultSize`.
     let element_size = s.function("offscreenElementImageSize", |s, _this, a| {
         let page = crate::target::page_of(s)?;
-        let canvas = placeholder_of(a.get(0))?.and_then(|placeholder| canvas_of_placeholder(&page, &placeholder));
-        crate::html_in_canvas::offscreen_default_size(s, &page, canvas, a.get(1))
+        let placeholder = placeholder_of(a.get(0))?;
+        let canvas = placeholder.as_ref().and_then(|p| canvas_of_placeholder(&page, p));
+        let owner = placeholder.as_ref().and_then(|p| p.owner);
+        crate::html_in_canvas::offscreen_default_size(s, &page, canvas, owner, a.get(1))
     })?;
     natives.set_atom("offscreenElementImageSize", element_size.value())?;
     // offscreenUpdateElementGeometry(placeholder or null, element, options): HTML-in-Canvas

@@ -4956,7 +4956,7 @@ impl BaseDocument {
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
-        let mut source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
+        let mut source = self.with_root_svg_view(node_id, self.with_cross_svg_references_in(self.with_svg_sprites(source), self.owner_drawable_canvas(node_id)));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
         // which makes the whole `filter` value invalid) — including filters referenced from
         // outside `node_id` (e.g. inside an external `<mask>`).
@@ -5118,9 +5118,30 @@ impl BaseDocument {
         source
     }
 
+    /// pyro: returns the nearest ancestor `<canvas content=drawable>` of `node_id` (or `None`
+    /// if `node_id` is outside any drawable canvas subtree).
+    pub fn owner_drawable_canvas(&self, mut node_id: NodeId) -> Option<NodeId> {
+        loop {
+            let node = self.get_node(node_id)?;
+            if let Some(el) = node.element_data()
+                && el.name.ns == markup5ever::ns!(html)
+                && &*el.name.local == "canvas"
+                && el.attrs().iter().any(|a| &*a.name.local == "content" && a.value.eq_ignore_ascii_case("drawable"))
+            {
+                return Some(node_id);
+            }
+            node_id = node.parent?;
+        }
+    }
+
     /// Searches the owning document when serializing a cross-SVG fragment (`with_cross_svg_references`).
     #[cfg(feature = "svg")]
-    pub(crate) fn with_cross_svg_references(&self, mut svg: String) -> String {
+    pub(crate) fn with_cross_svg_references(&self, svg: String) -> String {
+        self.with_cross_svg_references_in(svg, None)
+    }
+
+    #[cfg(feature = "svg")]
+    fn with_cross_svg_references_in(&self, mut svg: String, canvas_owner: Option<NodeId>) -> String {
         if !svg.contains("(#") && !svg.contains("href=\"#") {
             return svg;
         }
@@ -5205,6 +5226,13 @@ impl BaseDocument {
             // not rendered, its resources neither; WPT css-contain
             // `content-visibility/content-visibility-svg-gradient`).
             if !resource || self.skipped_by_content_visibility(node.id) {
+                continue;
+            }
+            if privacy
+                && canvas_owner.is_some()
+                && node.element_data().is_some_and(|d| &*d.name.local == "filter")
+                && self.owner_drawable_canvas(node.id) != canvas_owner
+            {
                 continue;
             }
             // A `<use>` target that is no resource is written as a descendant of the `<defs>`.

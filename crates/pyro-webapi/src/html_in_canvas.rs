@@ -875,26 +875,44 @@ pub(crate) fn default_size<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId
 /// `OffscreenCanvas.getElementImageDefaultSize(elementImage)`: an ElementImage of the canvas whose
 /// control this OffscreenCanvas took (`canvas`), in that canvas grid's units. An Element is the
 /// canvas element's to measure, and a standalone OffscreenCanvas has no canvas: InvalidStateError.
-pub(crate) fn offscreen_default_size<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: Option<NodeId>, target: Value<'s>) -> pyro_js::JsResult<Value<'s>> {
+pub(crate) fn offscreen_default_size<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    canvas: Option<NodeId>,
+    owner: Option<(usize, NodeId)>,
+    target: Value<'s>,
+) -> pyro_js::JsResult<Value<'s>> {
     let Some(image) = s.unwrap::<ElementImageClass>(target) else {
         return Err(match element_of(s, page, target) {
             Ok(_) => invalid_state("An Element can only be measured by its <canvas>."),
             Err(error) => error,
         });
     };
-    let Some(canvas) = canvas else { return Err(invalid_state("The OffscreenCanvas has no canvas to take the ElementImage from.")) };
-    let layout = page.layout();
-    let dom = page.dom.borrow();
-    if !is_drawable_canvas(&dom, canvas) {
-        return Err(invalid_state("The canvas's content is not drawable."));
-    }
+    let owner = match (canvas, owner) {
+        (Some(canvas), _) => {
+            let dom = page.dom.borrow();
+            if !is_drawable_canvas(&dom, canvas) {
+                return Err(invalid_state("The canvas's content is not drawable."));
+            }
+            owner_key(page, canvas)
+        }
+        (None, Some(owner)) => owner,
+        (None, None) => return Err(invalid_state("The OffscreenCanvas has no canvas to take the ElementImage from.")),
+    };
     if image.closed.get() {
         return Err(invalid_state("The ElementImage is closed."));
     }
-    if image.owner != owner_key(page, canvas) {
+    if image.owner != owner {
         return Err(invalid_state("The ElementImage was captured from a different canvas."));
     }
-    let (sx, sy) = grid_scale(&layout, &dom, canvas);
+    let (sx, sy) = match canvas {
+        Some(canvas) => {
+            let layout = page.layout();
+            let dom = page.dom.borrow();
+            grid_scale(&layout, &dom, canvas)
+        }
+        None => (1.0, 1.0),
+    };
     let out = s.object();
     out.set_atom("width", s.number(image.width * sx))?;
     out.set_atom("height", s.number(image.height * sy))?;
