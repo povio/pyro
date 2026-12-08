@@ -1007,8 +1007,13 @@ fn delete_range_with_merging_in(
             .into_iter()
             .filter(|&n| {
                 n != host
-                    && is_editable(dom, n)
-                    && editing_host(dom, n) == Some(host)
+                    && ((is_editable(dom, n) && editing_host(dom, n) == Some(host))
+                        || (merge_blocks
+                            && dom
+                                .parent(n)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|p| is_editable(dom, p) && editing_host(dom, p) == Some(host))))
                     && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
                     && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
                     && !dom.contains(n, start.0).unwrap_or(false)
@@ -1908,6 +1913,9 @@ fn delete_content(
         if let Some(caret) = outdent_blockquote_at_caret(page, dom, host, start) {
             return caret;
         }
+        if let Some(caret) = outdent_first_list_item_at_caret(page, dom, host, start) {
+            return caret;
+        }
         if let Some(caret) = unwrap_link_before_caret(page, dom, host, start, from) {
             return caret;
         }
@@ -2019,12 +2027,18 @@ fn delete_content(
                     }
                 }
                 let anchor = if dom.is_connected(from.0).unwrap_or(false) { from } else { start };
+                let crossed_block = dom.is_connected(anchor.0).unwrap_or(false)
+                    && dom.is_connected(start.0).unwrap_or(false)
+                    && layout_block_of(page, dom, anchor.0, host) != layout_block_of(page, dom, start.0, host);
                 if from != start && dom.is_connected(from.0).unwrap_or(false)
                     && layout_block_of(page, dom, from.0, host) == layout_block_of(page, dom, start.0, host)
                 {
                     let block = block_of(dom, from.0, host);
                     let (a, b) = if backward { (from, start) } else { (start, from) };
                     remove_skipped_between(page, dom, host, block, a, b, true, false);
+                }
+                if backward && crossed_block && dom.is_connected(start.0).unwrap_or(false) {
+                    return start;
                 }
                 let block = layout_block_of(page, dom, anchor.0, host);
                 return placeholder_if_empty_in(Some(page), dom, block).unwrap_or(anchor);
@@ -2378,6 +2392,115 @@ fn outdent_blockquote_at_caret(_page: &PageDom, dom: &mut Dom, host: NodeId, sta
         let _ = dom.remove_node(bq);
     }
     Some(start)
+}
+
+/// Backspace at the very start of the first item of a list outdents that item
+/// into its outer list (or default paragraph separator) rather than merging it
+/// into preceding inline content.
+fn outdent_first_list_item_at_caret(page: &PageDom, dom: &mut Dom, host: NodeId, start: Point) -> Option<Point> {
+    let mut cur = if is_text(dom, start.0) { dom.parent_element(start.0).ok()? } else { Some(start.0) };
+    let mut item = None;
+    while let Some(el) = cur {
+        if el == host || matches!(local(dom, el).as_str(), "td" | "th" | "caption") {
+            break;
+        }
+        if matches!(local(dom, el).as_str(), "li" | "dt" | "dd") && editing_host(dom, el) == Some(host) {
+            item = Some(el);
+            break;
+        }
+        cur = dom.parent_element(el).ok().flatten();
+    }
+    let item = item?;
+    if dom.prev_sibling(item).ok()?.is_some() {
+        return None;
+    }
+    // Check that caret lies at the start of `item` before any nested list/block,
+    // without descending past an intervening block boundary inside `item` if another block precedes caret.
+    if deep_forward(dom, (item, 0)) != deep_forward(dom, start) {
+        return None;
+    }
+    let list = dom.parent_element(item).ok()??;
+    if list == host || editing_host(dom, list) != Some(host) {
+        return None;
+    }
+    let item_tag = local(dom, item);
+    let list_tag = local(dom, list);
+    let valid = if item_tag == "li" {
+        matches!(list_tag.as_str(), "ol" | "ul")
+    } else {
+        list_tag == "dl"
+    };
+    if !valid {
+        return None;
+    }
+    let list_parent = dom.parent_element(list).ok()??;
+    if list_parent != host && editing_host(dom, list_parent) != Some(host) {
+        return None;
+    }
+    let item_kids: Vec<NodeId> = dom.children(item).ok()?.collect();
+    let saved = paragraph_join::snapshot_styles(page, dom, &item_kids);
+
+    let caret = if item_tag == "li" && matches!(local(dom, list_parent).as_str(), "ol" | "ul") {
+        // Nested list directly inside another list: lift `<li>` out before `list`.
+        dom.insert_before(list_parent, item, Some(list)).ok()?;
+        if dom.child_count(list).ok() == Some(0) {
+            let _ = dom.remove_child(list_parent, list);
+        }
+        start
+    } else if item_tag == "li" && local(dom, list_parent) == "li" {
+        // Nested list inside a parent `<li>`: lift into parent `<li>`'s list.
+        let Some(outer_list) = dom.parent_element(list_parent).ok().flatten()
+            .filter(|&ol| matches!(local(dom, ol).as_str(), "ol" | "ul") && editing_host(dom, ol) == Some(host))
+        else {
+            return None;
+        };
+        let insert_ref = if dom.prev_sibling(list).ok()?.is_some() {
+            dom.next_sibling(list_parent).ok()?
+        } else {
+            Some(list_parent)
+        };
+        dom.insert_before(outer_list, item, insert_ref).ok()?;
+        if dom.child_count(list).ok() == Some(0) {
+            let _ = dom.remove_child(list_parent, list);
+        }
+        if dom.child_count(list_parent).ok() == Some(0) {
+            let _ = dom.remove_child(outer_list, list_parent);
+        }
+        start
+    } else {
+        // Outdent into a `defaultParagraphSeparator` block (`<div>` or `<p>`),
+        // unless preceded directly by another list (whose items join across the boundary).
+        if let Some(prev) = dom.prev_sibling(list).ok()? {
+            if matches!(local(dom, prev).as_str(), "ol" | "ul" | "dl") {
+                return None;
+            }
+            // Remove a single trailing `<br>` ending the preceding inline run (`foo<br><ol>...`).
+            if local(dom, prev) == "br"
+                && editing_host(dom, prev) == Some(host)
+                && dom.prev_sibling(prev).ok()?.is_some_and(|p| local(dom, p) != "br" && !is_layout_block(page, dom, p))
+            {
+                let _ = dom.remove_child(list_parent, prev);
+            }
+        }
+        let doc = dom.node_document(list).ok()?;
+        let sep = dom.document_data(doc).ok()?.default_paragraph_separator;
+        let para = dom.create_element(doc, sep).ok()?;
+        dom.insert_before(list_parent, para, Some(list)).ok()?;
+        for k in item_kids {
+            let _ = dom.append_child(para, k);
+        }
+        let _ = dom.remove_child(list, item);
+        if dom.child_count(list).ok() == Some(0) {
+            let _ = dom.remove_child(list_parent, list);
+        }
+        if dom.contains(para, start.0).unwrap_or(false) {
+            start
+        } else {
+            deep_forward(dom, (para, 0))
+        }
+    };
+    paragraph_join::apply_preserved_styles(page, dom, saved);
+    Some(caret)
 }
 
 fn unwrap_link_before_caret(page: &PageDom, dom: &mut Dom, host: NodeId, start: Point, from: Point) -> Option<Point> {

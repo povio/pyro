@@ -475,7 +475,31 @@ pub(super) fn deletion_plan(
                     || in_text_only_element(dom, to.0)
                     || cell(dom, host, from.0) != cell(dom, host, to.0)))
         {
-            (p, p)
+            let br_target = if backward && cell(dom, host, from.0) != cell(dom, host, to.0) && cell(dom, host, to.0).is_some() {
+                if local(dom, from.0) == "br" && editing_host(dom, from.0) == Some(host) {
+                    dom.parent(from.0).ok().flatten().zip(dom.index_in_parent(from.0).ok()).map(|(bp, bi)| (bp, bi, from.0))
+                } else if !is_text(dom, from.0) && from.1 > 0 {
+                    dom.child_at(from.0, from.1 - 1).ok().flatten()
+                        .filter(|&c| local(dom, c) == "br" && editing_host(dom, c) == Some(host))
+                        .map(|c| (from.0, from.1 - 1, c))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((bp, bi, br)) = br_target.filter(|&(bp, _, br)| {
+                (bp == host || matches!(local(dom, bp).as_str(), "td" | "th"))
+                    && dom
+                        .prev_sibling(br)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|prev| local(dom, prev) != "br" && !is_layout_block(page, dom, prev))
+            }) {
+                ((bp, bi), (bp, bi + 1))
+            } else {
+                (p, p)
+            }
         } else {
             if from.0 == to.0 && to.1 == from.1 + 1 {
                 if let Ok(Some(child)) = dom.child_at(from.0, from.1) {
