@@ -957,7 +957,7 @@ fn delete_range_with_merging_in(
             }
         }
     }
-    let (start, end) = if placeholder && merge_blocks {
+    let (start, end) = if merge_blocks {
         page.map_or((start, end), |p| target_range::trim_collapsed_boundary_ws(p, dom, host, start, end))
     } else {
         (start, end)
@@ -1157,6 +1157,23 @@ fn delete_range_with_merging_in(
                     }
                 }
                 if !joined_first_line {
+                    if let (Some(p), Some(b)) = (page, before) {
+                        let last_in_end = editable_edge(dom, (end_block, len(dom, end_block)), false);
+                        if is_text(dom, last_in_end.0) {
+                            if let Some(ws_start) = target_range::trailing_collapsed_ws_start(p, dom, host, last_in_end.0) {
+                                let n_len = len(dom, last_in_end.0);
+                                let _ = dom.replace_data(last_in_end.0, ws_start, n_len - ws_start, "");
+                            }
+                        }
+                        if let Ok(Some(next)) = dom.next_sibling(b) {
+                            let first_after = editable_edge(dom, (next, 0), true);
+                            if is_text(dom, first_after.0) {
+                                if let Some(ws_end) = target_range::leading_collapsed_ws_end(p, dom, host, first_after.0) {
+                                    let _ = dom.replace_data(first_after.0, 0, ws_end, "");
+                                }
+                            }
+                        }
+                    }
                     let kids: Vec<NodeId> = dom.children(end_block).map(|c| c.collect()).unwrap_or_default();
                     let preserve_styles = !matches!(local(dom, start_block).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                         && !matches!(local(dom, end_block).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
@@ -1507,7 +1524,7 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
             } else if let Some(plan) = child_line::Deletion::plan(page, &dom, host, start, end, false) {
                 plan.apply(page, &mut dom, host)
             } else {
-                delete_range(&mut dom, host, start, end, false)
+                delete_range_in(page, &mut dom, host, start, end, false)
             };
             let mut caret = caret;
             if text.starts_with('\n') && dom.element(caret.0).is_ok_and(|el| el.is_html() && pyro_dom::serialize::is_void(el.local_name())) {

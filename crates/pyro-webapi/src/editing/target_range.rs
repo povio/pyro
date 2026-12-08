@@ -248,7 +248,7 @@ fn block_edge_side(page: &PageDom, dom: &Dom, host: NodeId, mut node: NodeId, fo
     }
 }
 
-fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+pub(super) fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
     if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, false) {
         return None;
     }
@@ -258,7 +258,7 @@ fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeI
     (end > 0).then(|| pyro_dom::dom::utf16_len(&text[..end]))
 }
 
-fn trailing_collapsed_ws_start(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+pub(super) fn trailing_collapsed_ws_start(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
     if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, true) {
         return None;
     }
