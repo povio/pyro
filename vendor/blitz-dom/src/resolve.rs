@@ -1989,12 +1989,16 @@ impl BaseDocument {
                     }
                 }
                 if let Some(padding) = scroll_padding {
-                    let padded = self.padded_inflow_box(child_id, children, padding, scale);
-                    // (A child empty in both axes adds nothing, before it is mapped into a column.)
-                    if padded != Rect::ZERO {
-                        let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
-                        if !is_wholly_unreachable(padded) {
-                            overflow = unite_overflow(overflow, padded.union(scrollport));
+                    let has_transform = self.nodes[child_id].transform().is_some()
+                        || self.nodes[child_id].plane_3d().is_some_and(|p| p.places_by_local || p.crosses_viewer);
+                    if !has_transform {
+                        let padded = self.padded_inflow_box(child_id, children, padding, scale);
+                        // (A child empty in both axes adds nothing, before it is mapped into a column.)
+                        if padded != Rect::ZERO {
+                            let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
+                            if !is_wholly_unreachable(padded) {
+                                overflow = unite_overflow(overflow, padded.union(scrollport));
+                            }
                         }
                     }
                 } else if is_self_padded && !in_columns && !in_vertical_columns && float_clip_bottom.is_none() {

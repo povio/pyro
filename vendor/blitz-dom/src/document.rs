@@ -1903,10 +1903,15 @@ impl BaseDocument {
         for id in blocks { self.nodes[id].insert_damage(crate::layout::damage::ONLY_RELAYOUT); }
     }
     pub fn commit_anchor_frame(&mut self) {
-        if self.anchor_pending_options.is_empty() { return; }
         for id in self.anchor_pending_options.drain() {
             if let Some((index,_)) = self.anchor_last_option.get(&id) { self.anchor_rendered_options.insert(id,*index); }
             else { self.anchor_rendered_options.remove(&id); }
+        }
+        let sub_docs: Vec<NodeId> = self.sub_document_nodes.iter().copied().collect();
+        for node_id in sub_docs {
+            if let Some(sub) = self.nodes.get_mut(node_id).and_then(|node| node.subdoc_mut()) {
+                sub.inner_mut().commit_anchor_frame();
+            }
         }
     }
     pub fn anchor_index_work(&self) -> u64 { self.anchor_index.borrow().work.get() }
