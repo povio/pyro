@@ -57463,7 +57463,7 @@ diff --git a/packages/blitz-dom/src/layout/shape_outside.rs b/packages/blitz-dom
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/shape_outside.rs
-@@ -0,0 +1,1130 @@
+@@ -0,0 +1,1141 @@
 +//! pyro: a float's float area from `shape-outside` (CSS Shapes 1 § 3), as rows of its margin box
 +//! with the shape's horizontal extent in each, for Taffy's float context
 +//! (`BlockContext::place_shaped_floated_box`): line boxes beside the float wrap around the shape.
@@ -57916,6 +57916,8 @@ new file mode 100644
 +    let edges = path_edges(path, region);
 +    let top = |e: &(Point, Point)| e.0.y.min(e.1.y);
 +    let bottom = |e: &(Point, Point)| e.0.y.max(e.1.y);
++    let shape_y0 = edges.iter().map(top).fold(f64::INFINITY, f64::min);
++    let shape_y1 = edges.iter().map(bottom).fold(f64::NEG_INFINITY, f64::max);
 +    // The edges by their top, swept down the rows: each row looks only at the edges in it.
 +    let mut order: Vec<usize> = (0..edges.len()).filter(|&i| bottom(&edges[i]) + m >= 0.0).collect();
 +    order.sort_by(|&i, &j| top(&edges[i]).total_cmp(&top(&edges[j])));
@@ -57945,7 +57947,10 @@ new file mode 100644
 +        for &i in &active {
 +            let (a, b) = edges[i];
 +            let mirror = |p: Point| Point::new(-p.x, p.y);
-+            if let (Some(r), Some(l)) = (edge_max_x(a, b, y, y1, m), edge_max_x(mirror(a), mirror(b), y, y1, m)) {
++            if let (Some(r), Some(l)) = (
++                edge_max_x(a, b, y, y1, m, shape_y0, shape_y1),
++                edge_max_x(mirror(a), mirror(b), y, y1, m, shape_y0, shape_y1),
++            ) {
 +                take(-l, r);
 +            }
 +        }
@@ -57983,7 +57988,7 @@ new file mode 100644
 +/// The rightmost x of the points within `m` of the edge `a`-`b` whose y is in the row `y0..y1`
 +/// (`None`: none is). With no margin an edge only touching the row's top or bottom is not in it,
 +/// nor is a horizontal edge (the area has no height there; the other edges bound it).
-+fn edge_max_x(a: Point, b: Point, y0: f64, y1: f64, m: f64) -> Option<f64> {
++fn edge_max_x(a: Point, b: Point, y0: f64, y1: f64, m: f64, shape_y0: f64, shape_y1: f64) -> Option<f64> {
 +    let (top, bottom) = if a.y <= b.y { (a, b) } else { (b, a) };
 +    let dy = bottom.y - top.y;
 +    let horizontal = dy.abs() < 1e-9;
@@ -57991,8 +57996,14 @@ new file mode 100644
 +    let x_at = |y: f64| if horizontal { top.x.max(bottom.x) } else { top.x + k * (y - top.y) };
 +    let mut best: Option<f64> = None;
 +    let mut take = |v: f64| best = Some(best.map_or(v, |b: f64| b.max(v)));
-+    // The part of the edge in the row.
-+    let inside = if m > 0.0 { bottom.y >= y0 && top.y <= y1 } else { !horizontal && bottom.y > y0 && top.y < y1 };
++    // The part of the edge in the row. A horizontal edge strictly inside the shape's vertical
++    // extent (such as a `notch` corner's midpoint step) is included in the row it touches.
++    let interior_horizontal = horizontal && top.y > shape_y0 + 1e-6 && top.y < shape_y1 - 1e-6 && top.y >= y0 && top.y <= y1;
++    let inside = if m > 0.0 {
++        bottom.y >= y0 && top.y <= y1
++    } else {
++        interior_horizontal || (!horizontal && bottom.y > y0 && top.y < y1)
++    };
 +    if inside {
 +        let (from, to) = (top.y.max(y0), bottom.y.min(y1));
 +        take(x_at(from).max(x_at(to)) + m.max(0.0));
