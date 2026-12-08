@@ -187,8 +187,14 @@ const emulationCommands = {
       ? s.send('Emulation.setDeviceMetricsOverride', { width: 0, height: 0, deviceScaleFactor: 0, mobile: false, screenOrientation: { type, angle } })
       : s.send('Emulation.clearDeviceMetricsOverride'));
   },
+  async 'bidi.emulation.set_scrollbar_type_override'(ctx, [p]) {
+    await eachPage(ctx, p, (s) => s.send('Emulation.setScrollbarTypeOverride', p.scrollbarType != null ? { scrollbarType: p.scrollbarType } : {}));
+  },
   async 'bidi.emulation.set_touch_override'(ctx, [p]) {
     await eachPage(ctx, p, (s) => s.send('Emulation.setTouchEmulationEnabled', p.maxTouchPoints != null ? { enabled: true, maxTouchPoints: p.maxTouchPoints } : { enabled: false }));
+  },
+  async 'bidi.emulation.set_viewport_meta_override'(ctx, [p]) {
+    await eachPage(ctx, p, (s) => s.send('Emulation.setViewportMetaOverride', p.viewportMeta != null ? { viewportMeta: p.viewportMeta } : {}));
   },
   async 'bidi.emulation.set_media_features_override'(ctx, [p]) {
     const evaluated = { 'prefers-color-scheme': ['light', 'dark'], 'prefers-reduced-motion': ['reduce', 'no-preference'] };
@@ -285,4 +291,71 @@ for (const [ev] of BT_EVENTS) {
   };
 }
 
-export const commands = { ...logCommands, ...permissionCommands, ...emulationCommands, ...bluetoothCommands };
+const userAgentClientHintsCommands = {
+  async 'bidi.user_agent_client_hints.set_client_hints_override'(ctx, [p]) {
+    await eachPage(ctx, p, async (s) => {
+      if (p.clientHints == null) {
+        await s.send('Emulation.setUserAgentOverride', { userAgent: '' });
+        return;
+      }
+      const ua = await s.send('Runtime.evaluate', { expression: 'navigator.userAgent', returnByValue: true }).then((r) => r.result.value, () => '');
+      const c = p.clientHints;
+      await s.send('Emulation.setUserAgentOverride', {
+        userAgent: ua || 'Mozilla/5.0',
+        userAgentMetadata: {
+          brands: c.brands,
+          fullVersionList: c.fullVersionList,
+          platform: c.platform ?? '',
+          platformVersion: c.platformVersion ?? '',
+          architecture: c.architecture ?? '',
+          model: c.model ?? '',
+          mobile: Boolean(c.mobile),
+          bitness: c.bitness,
+          wow64: Boolean(c.wow64),
+          formFactors: c.formFactors,
+        },
+      });
+    });
+  },
+};
+
+const preloadCommands = (() => {
+  function preloadTable(ctx) {
+    return ctx.shared('bidi.speculation', () => {
+      const t = { subs: new Map(), next: 1, seq: 0, attached: new Set(), ctxId: new Map(), chain: Promise.resolve() };
+      const deliver = (page, payload) => {
+        t.chain = t.chain.then(async () => {
+          const subs = [...t.subs.values()].filter((s) => !s.pages || s.pages.has(page));
+          const id = ++t.seq;
+          for (const s of subs) await ctx.emit(s.frame, 'bidi.speculation.prefetch_status_updated', { id, payload });
+        }).catch(() => {});
+      };
+      t.attach = async (page) => {
+        if (t.attached.has(page)) return;
+        t.attached.add(page);
+        t.ctxId.set(page, t.ctxId.size + 1);
+        const s = await ctx.sessionOf(page);
+        s.on('Preload.prefetchStatusUpdated', (e) => {
+          deliver(page, { context: String(t.ctxId.get(page)), url: e.url, status: e.status });
+        });
+        await s.send('Preload.enable').catch(() => {});
+      };
+      return t;
+    });
+  }
+  return {
+    async 'bidi.speculation.prefetch_status_updated.subscribe'(ctx, [params]) {
+      const t = preloadTable(ctx);
+      const pages = params && params.contexts === null ? null : new Set(await targets(ctx, params));
+      const id = t.next++;
+      t.subs.set(id, { id, frame: ctx.frame, pages });
+      await Promise.all([...(pages ?? ctx.context.pages())].map((page) => t.attach(page).catch(() => {})));
+      return { id };
+    },
+    async 'bidi.speculation.prefetch_status_updated.unsubscribe'(ctx, [id]) {
+      preloadTable(ctx).subs.delete(id);
+    },
+  };
+})();
+
+export const commands = { ...logCommands, ...permissionCommands, ...emulationCommands, ...userAgentClientHintsCommands, ...bluetoothCommands, ...preloadCommands };

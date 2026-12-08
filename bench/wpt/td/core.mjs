@@ -172,7 +172,7 @@ async function actions(env, sources) {
   for (const s of sources) {
     if (s.type !== 'pointer') continue;
     if (s.parameters?.pointerType === 'touch') {
-      if (!touchState.has(s.id)) touchState.set(s.id, { id: touchState.size, x: 0, y: 0, down: false });
+      if (!touchState.has(s.id)) touchState.set(s.id, { id: touchState.size, x: 0, y: 0, down: false, radiusX: 1, radiusY: 1, force: 0.5 });
       touches.set(s, touchState.get(s.id));
     } else {
       // Click count, as Chrome's WebDriver counts it: a press of the same button at the same spot within 500 ms of the
@@ -187,7 +187,9 @@ async function actions(env, sources) {
       pointers.set(s, devices.get(s.id));
     }
   }
-  const points = () => [...touchState.values()].filter((t) => t.down).map((t) => ({ x: t.x, y: t.y, id: t.id }));
+  const points = () => [...touchState.values()].filter((t) => t.down).map((t) => ({
+    x: t.x, y: t.y, id: t.id, radiusX: t.radiusX, radiusY: t.radiusY, force: t.force,
+  }));
   // A pointer event over CDP (a pen, or a mouse button Playwright's mouse has not).
   const cdp = async (dev, pen, type, a, x, y, button, extra = {}) => {
     const buttons = [...dev.buttons].reduce((m, b) => m | (BUTTON_BITS[b] ?? 0), 0);
@@ -231,6 +233,9 @@ async function actions(env, sources) {
         return { x: at.x, y: at.y };
       };
       if (tp && (a.type === 'pointerMove' || a.type === 'pointerDown' || a.type === 'pointerUp' || a.type === 'pointerCancel')) {
+        if (a.width !== undefined) tp.radiusX = a.width / 2;
+        if (a.height !== undefined) tp.radiusY = a.height / 2;
+        if (a.pressure !== undefined) tp.force = a.pressure;
         if (a.type === 'pointerMove') {
           const t = await target(), d = a.duration ?? 0;
           if (tp.down) moves.push({ tp, from: { x: tp.x, y: tp.y }, to: t, d });
@@ -240,7 +245,7 @@ async function actions(env, sources) {
           if (!tp.down) { tp.down = true; hasDown = true; }
         } else if (a.type === 'pointerUp') {
           if (tp.down) {
-            ups.push({ x: tp.x, y: tp.y, id: tp.id });
+            ups.push({ x: tp.x, y: tp.y, id: tp.id, radiusX: tp.radiusX, radiusY: tp.radiusY, force: tp.force });
             tp.down = false;
           }
         } else if (points().length) {
@@ -348,16 +353,43 @@ const keyboardOf = (ctx) => keyboard(ctx.page, ctx.session, ctx.shared('kbd-held
 
 export const commands = {
   click: (ctx, c) => serial(ctx, async () => {
-    if (c.at.window) {
-      // An element of a popup this page opened (testdriver-vendor.js `center`): click in that page's viewport.
-      const page = await ctx.windowPage({ window: c.at.window });
-      if (!page) throw new Error('no such window');
+    const page = c.at.window ? await ctx.windowPage({ window: c.at.window }) : ctx.page;
+    if (!page) throw new Error('no such window');
+    if (c.at.frame === undefined) {
       await page.mouse.click(c.at.x, c.at.y);
       return;
     }
-    const m = c.at.frame === undefined ? await ctx.off() : await frameMap(await markedFrame(ctx.page, c.at.frame));
+    const m = await frameMap(await markedFrame(page, c.at.frame));
     const at = apply(m, c.at.x, c.at.y);
-    await ctx.page.mouse.click(at.x, at.y);
+    await page.mouse.click(at.x, at.y);
+  }),
+  set_files: (ctx, c) => serial(ctx, async () => {
+    const id = String(c.id).replace(/[^\w-]/g, '');
+    const session = await ctx.session();
+    const found = await session.send('Runtime.evaluate', {
+      expression: `(() => {
+        const sel = '[data-pyro-td-file="${id}"]';
+        const search = (doc) => {
+          const el = doc.querySelector(sel);
+          if (el) return el;
+          for (const f of doc.querySelectorAll('iframe, frame')) {
+            let d = null;
+            try { d = f.contentDocument; } catch {}
+            const found = d && search(d);
+            if (found) return found;
+          }
+          return null;
+        };
+        return search(document);
+      })()`,
+    });
+    const objectId = found.result?.objectId;
+    if (!objectId) throw new Error('testdriver: no such file input');
+    try {
+      await session.send('DOM.setFileInputFiles', { objectId, files: c.files });
+    } finally {
+      await session.send('Runtime.releaseObject', { objectId }).catch(() => {});
+    }
   }),
   send_keys: (ctx, c) => serial(ctx, async () => {
     await ctx.off();

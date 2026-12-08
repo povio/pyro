@@ -3488,7 +3488,7 @@ impl PageDom {
     }
 
     fn apply_effective_viewport(&self, viewport: pyro_dom::media::Viewport) {
-        self.mobile.set(viewport.mobile);
+        self.mobile.set(viewport.viewport_meta.unwrap_or(viewport.mobile));
         let mut layout = self.layout.borrow_mut();
         layout.set_viewport(viewport);
         if self.mobile.get() {

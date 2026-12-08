@@ -125,6 +125,12 @@ pub struct Viewport {
     /// one) and is shown at a page scale ([`crate::viewport_meta`]). Child
     /// frames ignore it.
     pub mobile: bool,
+    /// Per-page scrollbar gutter mode override (CDP `Emulation.setScrollbarTypeOverride`).
+    /// `None` uses the process default ([`blitz_dom::current_scrollbar_mode`]).
+    pub classic_scrollbars: Option<bool>,
+    /// Per-page viewport `<meta>` processing override (CDP `Emulation.setViewportMetaOverride`).
+    /// `None` follows `mobile`.
+    pub viewport_meta: Option<bool>,
 }
 
 impl Default for Viewport {
@@ -148,6 +154,8 @@ impl Default for Viewport {
             orientation: None,
             print: false,
             mobile: false,
+            classic_scrollbars: None,
+            viewport_meta: None,
         }
     }
 }

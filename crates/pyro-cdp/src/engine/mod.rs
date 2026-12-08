@@ -369,6 +369,8 @@ pub(crate) struct Session {
     pub(crate) fedcm_enabled: bool,
     /// `BluetoothEmulation.enableEvents` of this session: it receives Bluetooth BiDi simulation events.
     pub(crate) bluetooth_enabled: bool,
+    /// `Preload.enable` of this session: it receives `Preload.prefetchStatusUpdated` events.
+    pub(crate) preload_enabled: bool,
     /// Runtime.addBinding names: their calls are reported to this session.
     pub(crate) bindings: Vec<String>,
     fetch: fetch::FetchSession,
@@ -1017,6 +1019,7 @@ impl EngineHost {
         self.flush_webauthn();
         self.flush_fedcm();
         self.flush_bluetooth();
+        self.flush_preload();
         self.poll_coverage();
         // `Pyro.run` request steps wait on the log these observations fill.
         if self.waiters.log_changed {
@@ -1096,6 +1099,7 @@ impl EngineHost {
             "WebAuthn" => self.webauthn_domain(action, cmd),
             "FedCm" => self.fedcm_domain(action, cmd),
             "BluetoothEmulation" => self.bluetooth_domain(action, cmd),
+            "Preload" => self.preload_domain(action, cmd),
             "Accessibility" => self.accessibility_domain(action, cmd),
             "Profiler" => self.profiler_domain(action, cmd),
             "Debugger" => self.debugger_domain(action, cmd),
@@ -1288,6 +1292,8 @@ impl EngineHost {
             "setPressureSourceOverrideEnabled" | "setPressureStateOverride" | "setPressureDataOverride" => self.pressure_override(action, cmd),
             "setSensorOverrideEnabled" | "setSensorOverrideReadings" | "getOverriddenSensorInformation" => self.sensor_override(action, cmd),
             "setDevicePostureOverride" | "clearDevicePostureOverride" => self.device_posture_override(action, cmd),
+            "setScrollbarTypeOverride" => self.scrollbar_type_override(cmd),
+            "setViewportMetaOverride" => self.viewport_meta_override(cmd),
             "setVirtualTimePolicy" => self.set_virtual_time_policy(cmd),
             // Touch input (Input.dispatchTouchEvent) is always accepted, as in
             // Chrome; this sets `navigator.maxTouchPoints` (default 1) and,
@@ -1533,6 +1539,44 @@ impl EngineHost {
             pyro_js::JsError::Type(message) => CdpError::invalid_params(message),
             other => remote::js_to_cdp(other),
         })
+    }
+
+    fn preload_domain(&mut self, action: &str, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<serde_json::Value>> {
+        match action {
+            "enable" => {
+                self.session_mut(cmd.session_id)?.preload_enabled = true;
+                Ok(Some(serde_json::json!({})))
+            }
+            "disable" => {
+                self.session_mut(cmd.session_id)?.preload_enabled = false;
+                Ok(Some(serde_json::json!({})))
+            }
+            _ => Err(CdpError::unsupported(&cmd.command.method)),
+        }
+    }
+
+    fn flush_preload(&mut self) {
+        let events = self.thread.browser.take_prefetch_events();
+        if events.is_empty() || !self.sessions.values().any(|s| s.preload_enabled) {
+            return;
+        }
+        for (page_id, url, status) in events {
+            let Some(context) = self.pages.values().find(|p| p.id == page_id).map(|p| p.context) else {
+                continue;
+            };
+            let sessions: Vec<String> = self
+                .pages
+                .values()
+                .filter(|p| p.context == context)
+                .flat_map(|p| p.sessions.iter())
+                .filter(|s| self.sessions.get(*s).is_some_and(|s| s.preload_enabled))
+                .cloned()
+                .collect();
+            if !sessions.is_empty() {
+                let params = serde_json::json!({ "url": url, "status": status });
+                self.event_to("Preload.prefetchStatusUpdated", &params, &sessions);
+            }
+        }
     }
 }
 
@@ -1824,6 +1868,7 @@ impl Host for EngineHost {
                 webauthn_enabled: false,
                 fedcm_enabled: false,
                 bluetooth_enabled: false,
+                preload_enabled: false,
                 bindings: Vec::new(),
                 fetch: fetch::FetchSession::default(),
                 handles: Rc::new(RefCell::new(HandleTable::new(self.handle_budget.clone()))),

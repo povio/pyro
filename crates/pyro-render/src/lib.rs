@@ -1127,6 +1127,11 @@ pub fn set_classic_scrollbars(classic: bool) {
     });
 }
 
+/// Whether classic scrollbars are the process default.
+pub fn default_classic_scrollbars() -> bool {
+    blitz_dom::current_scrollbar_mode() == blitz_dom::ScrollbarMode::Classic
+}
+
 /// Adds the font file at `path` (TTF/OTF/TTC) to the fonts of every page and
 /// inline SVG in this process, as if it were installed (`serve --font`; WPT's
 /// runner installs Ahem). Reads the file now and loads nothing else: call it
@@ -1272,6 +1277,8 @@ pub struct Renderer {
     resources: net::ResourceCache,
     /// Persistent documents of [`Live`] snapshots, by page.
     mirrors: PageMap<mirror::Mirror>,
+    /// Per-page scrollbar gutter overrides (`None` follows process default).
+    classic_scrollbars: PageMap<Option<bool>>,
     /// Animated values to sample into a page's persistent document at its
     /// next sync ([`Renderer::set_animations`]).
     animations: PageMap<Arc<AnimationFrame>>,
@@ -1804,6 +1811,7 @@ impl Renderer {
             gpu: None,
             resources: net::ResourceCache::default(),
             mirrors: PageMap::default(),
+            classic_scrollbars: PageMap::default(),
             animations: PageMap::default(),
             timeline_scroll: PageMap::default(),
             pointer: PageMap::default(),
@@ -1900,6 +1908,7 @@ impl Renderer {
     /// Drops the persistent document of `page` (closed, or gone) and what was told for it.
     pub fn forget(&mut self, page: u64) {
         self.forget_document(page);
+        self.classic_scrollbars.remove(&page);
         self.timeline_scroll.remove(&page);
         self.pointer.remove(&page);
         self.focused_scroll_group.remove(&page);
@@ -2451,6 +2460,15 @@ impl Renderer {
         }
     }
 
+    /// Overrides whether `page` lays out with classic scrollbar gutters (`None` uses the process default).
+    pub fn set_page_classic_scrollbars(&mut self, page: u64, classic: Option<bool>) {
+        self.classic_scrollbars.insert(page, classic);
+    }
+
+    fn effective_classic_scrollbars(&self, page: u64) -> bool {
+        self.classic_scrollbars.get(&page).copied().flatten().unwrap_or_else(default_classic_scrollbars)
+    }
+
     fn mirror_with_visit(
         &mut self,
         snap: &Snapshot,
@@ -2459,7 +2477,9 @@ impl Renderer {
         style_only: bool,
         visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
     ) -> MirrorStats {
-        let key = viewport_key(snap);
+        let classic = self.effective_classic_scrollbars(live.page);
+        let mut key = viewport_key(snap);
+        key.7 = classic;
         let reason = match self.mirrors.get_mut(&live.page) {
             None => Some(Rebuild::First),
             Some(m)
@@ -2484,6 +2504,7 @@ impl Renderer {
                     m.doc.set_viewport(viewport_of(snap));
                     m.doc.set_media_environment(snap.media_environment);
                     m.doc.set_media_type(media_type(snap.print));
+                    m.doc.set_classic_scrollbars(classic);
                     m.viewport = key;
                 }
                 m.doc.set_frame_table(snap.frames.clone());
@@ -2534,6 +2555,7 @@ impl Renderer {
         };
         match built {
             Ok(mut m) => {
+                m.doc.set_classic_scrollbars(classic);
                 m.has_system_fonts = !style_only;
                 if let Some(placeholders) = self.canvas_placeholders.get(&live.page) {
                     m.apply_canvas_placeholders(placeholders);
@@ -8554,10 +8576,10 @@ fn update_mirror_viewport(m: &mut mirror::Mirror, viewport: (u32, u32, f64, bool
     true
 }
 
-pub type ViewportKey = (u32, u32, u64, bool, bool, InputCapabilities, MediaEnvironment);
+pub type ViewportKey = (u32, u32, u64, bool, bool, InputCapabilities, MediaEnvironment, bool);
 
 fn viewport_key(snap: &Snapshot) -> ViewportKey {
-    (snap.width, snap.height, snap.device_scale_factor.to_bits(), snap.dark, snap.print, snap.input, snap.media_environment)
+    (snap.width, snap.height, snap.device_scale_factor.to_bits(), snap.dark, snap.print, snap.input, snap.media_environment, default_classic_scrollbars())
 }
 
 fn media_type(print: bool) -> style::media_queries::MediaType {

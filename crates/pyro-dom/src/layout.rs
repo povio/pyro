@@ -1451,7 +1451,7 @@ impl Layout {
     }
 
     fn apply_viewport(&mut self) {
-        if !self.device.mobile {
+        if !self.device.viewport_meta.unwrap_or(self.device.mobile) {
             self.mobile = None;
             self.style.set_viewport(self.device.clone());
             return;

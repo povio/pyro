@@ -106,13 +106,13 @@
     const { w, at } = point(el);
     if (w !== window) {
       try {
-        if (w === w.top && w.top !== window.top) {
-          // The top window of another page (a popup this page opened): the click goes to that page, in its own viewport.
+        if (w.top !== window.top) {
+          // A popup this page opened: the click goes to that page, in its own viewport (and any nested iframe in it).
           const id = String(++marks);
-          w.__pyroTdWindow = id;
-          undo.push(() => { try { delete w.__pyroTdWindow; } catch {} });
+          w.top.__pyroTdWindow = id;
+          undo.push(() => { try { delete w.top.__pyroTdWindow; } catch {} });
           at.window = id;
-          return at;
+          if (w === w.top) return at;
         }
         if (w === w.top) at.frame = 'main';
         else {
@@ -146,12 +146,19 @@
     try { return await call({ cmd: 'click', at: center(el, undo) }); } finally { undo.forEach((f) => f()); }
   };
 
-  internal.send_keys = (el, keys) => {
+  internal.send_keys = async (el, keys) => {
     // WebDriver's Element Send Keys focuses the element (it does not click it), then types. It scrolls nothing
     // itself: scrolling `<body>` into view (as `center` does) moved the viewport to the end of a tall page before
     // the key was sent, so a keyboard scroll test saw the document scroll first (css-overflow/keyboard-scroll.html).
+    // For `<input type="file">`, WebDriver sets the file list directly instead of focusing/typing.
     // (An element of another realm or without a box is fine: only its focus matters.)
     if (!(el && el.nodeType === 1)) throw new Error('testdriver: not an element');
+    if (el.localName === 'input' && el.type === 'file') {
+      const id = 'file' + ++marks + Math.random().toString(36).slice(2, 8);
+      el.setAttribute('data-pyro-td-file', id);
+      try { return await call({ cmd: 'set_files', id, files: String(keys).split('\n') }); }
+      finally { try { el.removeAttribute('data-pyro-td-file'); } catch {} }
+    }
     if (document.activeElement !== el) el.focus();
     return call({ cmd: 'send_keys', keys: String(keys) });
   };
@@ -236,8 +243,11 @@
   } });
   def('bidi.emulation.set_locale_override', { check: (p = {}) => { if (p.locale != null && typeof p.locale !== 'string') throw bidiError('locale must be a string'); } });
   def('bidi.emulation.set_screen_orientation_override', { check: (p = {}) => { if (p.screenOrientation != null && (typeof p.screenOrientation !== 'object' || !['portrait', 'landscape'].includes(p.screenOrientation.natural) || typeof p.screenOrientation.type !== 'string')) throw bidiError('screenOrientation must have a natural orientation and a type'); } });
+  def('bidi.emulation.set_scrollbar_type_override', { check: (p = {}) => { if (p.scrollbarType != null && !['classic', 'overlay'].includes(p.scrollbarType)) throw bidiError('scrollbarType must be "classic", "overlay", or null'); } });
   def('bidi.emulation.set_touch_override', { check: (p = {}) => { if (p.maxTouchPoints != null && !(Number.isInteger(p.maxTouchPoints) && p.maxTouchPoints >= 1)) throw bidiError('maxTouchPoints must be an integer of at least 1'); } });
+  def('bidi.emulation.set_viewport_meta_override', { check: (p = {}) => { if (p.viewportMeta != null && typeof p.viewportMeta !== 'boolean') throw bidiError('viewportMeta must be a boolean or null'); } });
   def('bidi.emulation.set_media_features_override', { check: (p = {}) => { if (p.features != null && (typeof p.features !== 'object' || Array.isArray(p.features))) throw bidiError('features must be an object'); } });
+  def('bidi.user_agent_client_hints.set_client_hints_override', { check: (p = {}) => { if (p.clientHints != null && (typeof p.clientHints !== 'object' || Array.isArray(p.clientHints))) throw bidiError('clientHints must be an object or null'); } });
 
   // WebDriver BiDi Bluetooth (td/bidi.mjs -> CDP BluetoothEmulation.*).
   for (const cmd of [
@@ -265,6 +275,26 @@
       async subscribe(params = {}) {
         const { id } = await rpc(`bidi.bluetooth.${ev}.subscribe`, [params ?? {}]);
         return () => rpc(`bidi.bluetooth.${ev}.unsubscribe`, [id]);
+      },
+      on(callback) { return evListeners.add(callback), () => evListeners.delete(callback); },
+    };
+  }
+
+  // WebDriver BiDi Speculation (td/bidi.mjs -> CDP Preload.prefetchStatusUpdated).
+  internal.bidi.speculation ??= {};
+  {
+    const evListeners = new Set();
+    const evSeen = new Set();
+    onEvent('bidi.speculation.prefetch_status_updated', (e) => {
+      if (evSeen.has(e.id)) return;
+      evSeen.add(e.id);
+      if (evSeen.size > 4096) evSeen.delete(evSeen.values().next().value);
+      for (const fn of [...evListeners]) { try { fn(e.payload); } catch (err) { setTimeout(() => { throw err; }); } }
+    });
+    internal.bidi.speculation.prefetch_status_updated = {
+      async subscribe(params = {}) {
+        const { id } = await rpc('bidi.speculation.prefetch_status_updated.subscribe', [params ?? {}]);
+        return () => rpc('bidi.speculation.prefetch_status_updated.unsubscribe', [id]);
       },
       on(callback) { return evListeners.add(callback), () => evListeners.delete(callback); },
     };

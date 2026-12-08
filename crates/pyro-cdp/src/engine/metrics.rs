@@ -118,6 +118,44 @@ impl EngineHost {
         Ok(Some(json!({})))
     }
 
+    /// `Emulation.setScrollbarTypeOverride`: per-page classic vs overlay scrollbar gutters (`None` restores process default).
+    pub(super) fn scrollbar_type_override(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<Value>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct P {
+            scrollbar_type: Option<String>,
+        }
+        let p: P = cmd.command.params()?;
+        let classic = match p.scrollbar_type.as_deref() {
+            None | Some("") => None,
+            Some("classic") => Some(true),
+            Some("overlay") => Some(false),
+            Some(other) => return Err(CdpError::invalid_params(format!("Invalid scrollbarType '{other}'"))),
+        };
+        let id = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
+        let mut viewport =
+            self.thread.browser.page(id).ok_or_else(|| CdpError::server("page is gone"))?.viewport().clone();
+        viewport.classic_scrollbars = classic;
+        self.thread.browser.set_viewport(id, viewport).map_err(remote::js_to_cdp)?;
+        Ok(Some(json!({})))
+    }
+
+    /// `Emulation.setViewportMetaOverride`: overrides `<meta name="viewport">` processing on this page (`None` follows `mobile`).
+    pub(super) fn viewport_meta_override(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<Value>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct P {
+            viewport_meta: Option<bool>,
+        }
+        let p: P = cmd.command.params()?;
+        let id = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
+        let mut viewport =
+            self.thread.browser.page(id).ok_or_else(|| CdpError::server("page is gone"))?.viewport().clone();
+        viewport.viewport_meta = p.viewport_meta;
+        self.thread.browser.set_viewport(id, viewport).map_err(remote::js_to_cdp)?;
+        Ok(Some(json!({})))
+    }
+
     /// Resizes the page's viewport (the `viewport` run step): `innerWidth`
     /// and `innerHeight` change at once, `resize` fires at the next safe point.
     pub(super) fn resize_viewport(&mut self, page: PageKey, width: u32, height: u32) -> CdpResult<()> {

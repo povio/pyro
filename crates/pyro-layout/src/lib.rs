@@ -717,6 +717,7 @@ impl BlitzGeometry {
                 hover: v.hover,
             },
             pyro_render::media_environment(v),
+            v.classic_scrollbars.unwrap_or_else(pyro_render::default_classic_scrollbars),
         );
         let now = (dom.version(), style.observation_stamp(dom).1, viewport, style.invalidations());
         let last = self.synced.replace(Some(now));
@@ -746,7 +747,7 @@ impl BlitzGeometry {
             same_base = { let previous = self.snapshot_base.borrow(); previous.0 == base.text && previous.1 == location }
                 && self.snapshot_quirks.get()
                     == (dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document()));
-            let same_media = vp.5 == viewport.5 && vp.6 == viewport.6;
+            let same_media = vp.5 == viewport.5 && vp.6 == viewport.6 && vp.7 == viewport.7;
             if let (Some(restyled), true) = (restyled, same_media && same_base) {
                 let profiling = pyro_render::profiling::on();
                 let no_dom_changes = version == now.0 && restyled.is_empty();
@@ -856,6 +857,7 @@ impl BlitzGeometry {
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
                     r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                     let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
                         let t = pyro_render::profiling::on().then(Instant::now);
@@ -888,6 +890,7 @@ impl BlitzGeometry {
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
                     r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                     if style_only {
                         r.sync_style(&snap, &fetcher).ok()
@@ -2021,6 +2024,7 @@ pub fn paint_viewport_capture(
             hover: v.hover,
         },
         pyro_render::media_environment(v),
+        v.classic_scrollbars.unwrap_or_else(pyro_render::default_classic_scrollbars),
     );
 
     // Fast path: check if the browser thread's Mirror is already at the exact state cached

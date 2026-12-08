@@ -212,6 +212,7 @@ struct Entry {
 /// chain before deciding whether the cached final response can still be served.
 struct PendingRevalidation {
     id: u64,
+    page: PageId,
     context: ContextId,
     entry_url: Url,
     via_worker: bool,
@@ -239,6 +240,17 @@ pub(crate) struct PrefetchCache {
     activations: Vec<(String, Activation)>,
     /// Prefetches re-validating stale `Cookie-Indices` redirect hops while a navigation waits.
     revalidations: Vec<PendingRevalidation>,
+    /// Preload status updates (`pending`, `ready`, `success`, `failure`) awaiting CDP delivery.
+    events: Vec<(PageId, String, &'static str)>,
+}
+
+impl PrefetchCache {
+    fn push_event(&mut self, page: PageId, url: &Url, status: &'static str) {
+        if self.events.len() >= 256 {
+            self.events.remove(0);
+        }
+        self.events.push((page, url.to_string(), status));
+    }
 }
 
 /// Returns true when the response's `Vary` header includes `cookie` (case-insensitive).
@@ -575,10 +587,12 @@ impl Browser {
         let Some(document_url) = self.document_url_of(page) else { return };
         let initiator = without_fragment(document_url.clone());
         if !pyro_net::cookies::is_trustworthy(&candidate.url) {
+            self.prefetches.push_event(page.page, &candidate.url, "failure");
             return;
         }
         let mut url = candidate.url.clone();
         if !url.username().is_empty() || url.password().is_some() {
+            self.prefetches.push_event(page.page, &url, "failure");
             return;
         }
         let has_fragment = url.fragment().is_some();
@@ -589,6 +603,7 @@ impl Browser {
         }
         let cross_origin = url.origin() != document_url.origin();
         if cross_origin && candidate.requires.contains(&Requirement::AnonymousClientIpWhenCrossOrigin) {
+            self.prefetches.push_event(page.page, &url, "failure");
             return;
         }
         let cross_site = pyro_net::cookies::partition_key(&url) != pyro_net::cookies::partition_key(&document_url);
@@ -597,6 +612,7 @@ impl Browser {
             .or_else(|| frame.page_dom.as_ref().map(|d| d.referrer_policy()))
             .unwrap_or_default();
         if cross_site && !cross_site_policy_ok(policy) {
+            self.prefetches.push_event(page.page, &url, "failure");
             return;
         }
         // A same-site prefetch of a URL a service worker controls goes through its `fetch` event
@@ -604,11 +620,13 @@ impl Browser {
         // the initiator's credentials context).
         let via_worker = self.navigation_service_worker_controls(page.page, &url);
         if cross_site && via_worker {
+            self.prefetches.push_event(page.page, &url, "failure");
             return;
         }
         // Chrome refuses a cross-site prefetch of a URL the user has cookies for: its response,
         // made without them, would be served to a navigation that sends them.
         if cross_site && self.prefetch_has_cookies(context, &[&url]) {
+            self.prefetches.push_event(page.page, &url, "failure");
             return;
         }
         self.sweep_prefetches();
@@ -621,7 +639,10 @@ impl Browser {
                 let check = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Prefetch);
                 match pyro_webapi::csp::check_request(dom, check, None) {
                     Ok(guard) => guard,
-                    Err(_) => return,
+                    Err(_) => {
+                        self.prefetches.push_event(page.page, &url, "failure");
+                        return;
+                    }
                 }
             }
             None => None,
@@ -687,6 +708,7 @@ impl Browser {
             part: None,
             initiator_url: None,
         };
+        self.prefetches.push_event(page.page, &url, "pending");
         // Redirect hops the guard refused are reported at the document when the fetch ends.
         let reporting = request.csp.clone().zip(frame.page_dom.clone());
         let cancel = loader.fetch_cancellable(
@@ -848,6 +870,9 @@ impl Browser {
             .map(|(resource, head)| Prefetched { resource, head, activation: Activation { context: entry.context, cookies: Vec::new(), beacon } });
         match (waiter, resource) {
             (Some((target, waiter)), resource) => {
+                if resource.is_some() {
+                    self.prefetches.push_event(entry.page, &entry.url, "ready");
+                }
                 let cookies_ok = self.context_net(entry.context).is_none_or(|net| {
                     let final_ok = final_cookies.as_ref().is_none_or(|rec| {
                         let url = resource
@@ -868,9 +893,15 @@ impl Browser {
                     r.activation.cookies = entry.cookies.take();
                     r
                 });
+                self.prefetches.push_event(
+                    entry.page,
+                    &entry.url,
+                    if resource.is_some() { "success" } else { "failure" },
+                );
                 waiter(self, resource);
             }
             (None, Some(resource)) if self.prefetches.ready_bytes(&entry) + resource.resource.body.len() <= MAX_DOCUMENT_BYTES => {
+                self.prefetches.push_event(entry.page, &entry.url, "ready");
                 entry.nvs = nvs;
                 entry.hops = hops;
                 entry.cookie_indices = final_cookies;
@@ -878,7 +909,9 @@ impl Browser {
                 self.prefetches.entries.insert(at.min(self.prefetches.entries.len()), entry);
             }
             // Nothing usable, or over the document's budget.
-            (None, _) => {}
+            (None, _) => {
+                self.prefetches.push_event(entry.page, &entry.url, "failure");
+            }
         }
     }
 
@@ -937,7 +970,8 @@ impl Browser {
             .or_else(|| self.prefetches.entries.iter().position(|e| matching(e)))?;
         let entry = &self.prefetches.entries[at];
         if self.prefetch_cleared(entry.context, entry.started, &[&entry.url]) {
-            self.prefetches.entries.remove(at);
+            let removed = self.prefetches.entries.remove(at);
+            self.prefetches.push_event(removed.page, &removed.url, "failure");
             return None;
         }
         // Cookies may have appeared since the prefetch was made without them (cross-site): the
@@ -950,7 +984,8 @@ impl Browser {
             };
             urls.extend(final_url.as_ref());
             if self.prefetch_has_cookies(entry.context, &urls) {
-                self.prefetches.entries.remove(at);
+                let removed = self.prefetches.entries.remove(at);
+                self.prefetches.push_event(removed.page, &removed.url, "failure");
                 return None;
             }
         }
@@ -969,7 +1004,8 @@ impl Browser {
                 .as_ref()
                 .is_some_and(|rec| !cookie_indices_match(net, &final_url, rec))
             {
-                self.prefetches.entries.remove(at);
+                let removed = self.prefetches.entries.remove(at);
+                self.prefetches.push_event(removed.page, &removed.url, "failure");
                 return None;
             }
             entry.hops.iter().position(|h| {
@@ -989,6 +1025,7 @@ impl Browser {
             let id = entry.id;
             self.prefetches.revalidations.push(PendingRevalidation {
                 id,
+                page: entry.page,
                 context: entry.context,
                 entry_url: entry.url,
                 via_worker: entry.via_worker,
@@ -1003,6 +1040,7 @@ impl Browser {
             });
             return Some(Claim::Pending(id, started));
         }
+        self.prefetches.push_event(entry.page, &entry.url, "success");
         rebase_timing(&mut prefetched.resource, started);
         serve_at(&mut prefetched, &entry.url, &opts.url, entry.via_worker);
         Some(Claim::Ready(prefetched))
@@ -1030,9 +1068,19 @@ impl Browser {
     fn complete_revalidation(&mut self, id: u64, outcome: Option<Prefetched>) {
         let Some(pos) = self.prefetches.revalidations.iter().position(|r| r.id == id) else { return };
         let reval = self.prefetches.revalidations.remove(pos);
+        self.prefetches.push_event(
+            reval.page,
+            &reval.entry_url,
+            if outcome.is_some() { "success" } else { "failure" },
+        );
         if let Some(waiter) = reval.waiter {
             waiter(self, outcome);
         }
+    }
+
+    /// Drains pending speculation-rules prefetch status updates for CDP `Preload.prefetchStatusUpdated`.
+    pub fn take_prefetch_events(&mut self) -> Vec<(PageId, String, &'static str)> {
+        std::mem::take(&mut self.prefetches.events)
     }
 
     fn revalidate_next_hop(&mut self, id: u64, idx: usize) {
