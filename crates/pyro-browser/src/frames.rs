@@ -3041,8 +3041,20 @@ impl CrossLocationData {
                         }
                     }
                 }
-                let activation =
-                    source_host.frame(source).and_then(|f| f.page_dom).is_some_and(|d| d.has_transient_activation());
+                let (sticky, activation) = source_host
+                    .frame(source)
+                    .and_then(|f| f.page_dom)
+                    .map_or((false, false), |d| (d.has_sticky_activation(), d.has_transient_activation()));
+                if self.target.child.is_none()
+                    && source != self.target
+                    && !source_host.same_origin(source, self.target)
+                    && !sticky
+                {
+                    return Err(JsError::dom(
+                        "SecurityError",
+                        "The frame attempting navigation is not allowed to navigate the top-level browsing context without user activation.",
+                    ));
+                }
                 source_host.allowed_by_sandboxing(source, self.target, activation)
             } else {
                 // Another page's navigable (a popup): neither an ancestor nor the source's top.
