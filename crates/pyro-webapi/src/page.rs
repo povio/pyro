@@ -442,6 +442,8 @@ pub struct PageDom {
     /// The document response's `Last-Modified` header as Unix milliseconds, set by the
     /// embedder at commit (`document.lastModified`).
     last_modified: std::cell::Cell<Option<f64>>,
+    /// Per-document `Last-Modified` timestamps (Unix ms) for non-main documents such as XHR `responseXML`.
+    doc_last_modified: RefCell<FxHashMap<NodeId, f64>>,
     /// The committed document response's HTTP status code (`0` for local/opaque responses).
     document_status: std::cell::Cell<u16>,
     pub(crate) reflected_url_base: RefCell<Option<crate::html::ReflectedUrlBase>>,
@@ -1887,6 +1889,7 @@ impl PageDom {
             pending_image_csp: RefCell::new(FxHashMap::default()),
             referrer: Default::default(),
             last_modified: std::cell::Cell::new(None),
+            doc_last_modified: RefCell::new(FxHashMap::default()),
             document_status: std::cell::Cell::new(0),
             reflected_url_base: RefCell::new(None),
             hooks: RefCell::new(None),
@@ -5924,6 +5927,16 @@ impl PageDom {
     /// [`PageDom::set_last_modified`]'s time.
     pub(crate) fn last_modified(&self) -> Option<f64> {
         self.last_modified.get()
+    }
+
+    pub(crate) fn set_doc_last_modified(&self, doc: NodeId, ms: f64) {
+        if ms.is_finite() {
+            self.doc_last_modified.borrow_mut().insert(doc, ms);
+        }
+    }
+
+    pub(crate) fn doc_last_modified(&self, doc: NodeId) -> Option<f64> {
+        self.doc_last_modified.borrow().get(&doc).copied()
     }
     /// Records the committed document response's HTTP status code (`0` for non-HTTP responses).
     pub fn set_document_status(&self, status: u16) {

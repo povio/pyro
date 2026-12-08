@@ -862,7 +862,12 @@ pub fn blur_element(page: &Rc<PageDom>, el: NodeId) {
     if !is_adjusted_focused_element(page, el) {
         return;
     }
-    if let Some(token) = request_focus(page, FocusTarget::Blur(el), false) {
+    let target = if is_frame_owner(&page.dom.borrow(), el) {
+        FocusTarget::Window
+    } else {
+        FocusTarget::Blur(el)
+    };
+    if let Some(token) = request_focus(page, target, false) {
         // Owner callbacks may already have changed the active element.
         if is_adjusted_focused_element(page, el) {
             blur_document_with_transition(page, &token);

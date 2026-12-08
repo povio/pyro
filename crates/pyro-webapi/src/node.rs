@@ -2662,7 +2662,11 @@ impl JsClass for Document {
         // user's local time zone (the realm's `Date` does the zone conversion).
         def.getter("lastModified", |s, n| {
             let page = n.page();
-            let ms = (page.document() == n.id).then(|| page.last_modified()).flatten().unwrap_or_else(|| {
+            let ms = (page.document() == n.id)
+                .then(|| page.last_modified())
+                .flatten()
+                .or_else(|| page.doc_last_modified(n.id))
+                .unwrap_or_else(|| {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
             });
             let date = s.date(ms)?;

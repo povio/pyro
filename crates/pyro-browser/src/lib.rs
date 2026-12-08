@@ -4249,6 +4249,34 @@ impl Browser {
         true
     }
 
+    /// Defers `task` onto the matching parked `PageDom` if `loader` belongs to a document
+    /// currently in `page_id`'s BFCache (top-level or child frame). Returns `true` if deferred.
+    pub(crate) fn defer_bfcache_task_for_loader(
+        &self,
+        page_id: PageId,
+        loader: &LoaderId,
+        task: Box<dyn FnOnce()>,
+    ) -> bool {
+        let Some(p) = self.page(page_id) else {
+            return false;
+        };
+        for entry in &p.bfcache {
+            if entry.loader_id == *loader {
+                entry.page_dom.defer_bfcache_task(task);
+                return true;
+            }
+            for child in entry.children.values() {
+                if child.main_frame.loader_id == *loader {
+                    if let Some(cd) = &child.main_frame.page_dom {
+                        cd.defer_bfcache_task(task);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Evaluates BFCache eligibility and builds the `NotRestoredReasons` tree for `page_id`'s
     /// current top-level document and its descendant iframes.
     fn evaluate_bfcache_and_nrr(
