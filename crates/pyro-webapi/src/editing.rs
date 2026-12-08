@@ -359,14 +359,6 @@ pub fn editing_host(dom: &Dom, node: NodeId) -> Option<NodeId> {
             break;
         }
         host = Some(c);
-        // In a designMode document the body is the editing host of its content, as in browsers
-        // (HTML names the document element; Chromium and Gecko edit inside the body and never
-        // remove it): `delete` after `selectAll` empties the body, it does not remove it.
-        if editable_attr(dom, c).is_none()
-            && dom.node_document(c).is_ok_and(|doc| dom.design_mode(doc) && dom.body(doc).ok().flatten() == Some(c))
-        {
-            break;
-        }
         cur = dom.parent_element(c).ok().flatten();
     }
     host
@@ -1299,6 +1291,14 @@ fn delete_range_with_merging_in(
                 if dom.is_connected(cell).unwrap_or(false) {
                     let _ = placeholder_if_empty_in(page, dom, cell);
                 }
+            }
+        }
+        if !merge_ok
+            && local(dom, start_block) == "li"
+            && dom.is_connected(start_block).unwrap_or(false)
+        {
+            if let Ok(Some(left_list)) = dom.parent_element(start_block) {
+                let _ = merge_adjacent_lists(dom, host, left_list);
             }
         }
     }
@@ -2432,6 +2432,13 @@ fn delete_content(
                     }
                 }
                 let anchor = if dom.is_connected(from.0).unwrap_or(false) { from } else { start };
+                if backward && start == end && !is_text(dom, anchor.0) {
+                    if let Some(prev) = anchor.1.checked_sub(1).and_then(|i| dom.child_at(anchor.0, i).ok().flatten()) {
+                        if let Some(end_of_prev) = merge_adjacent_lists(dom, host, prev) {
+                            return end_of_prev;
+                        }
+                    }
+                }
                 let crossed_block = dom.is_connected(anchor.0).unwrap_or(false)
                     && dom.is_connected(start.0).unwrap_or(false)
                     && layout_block_of(page, dom, anchor.0, host) != layout_block_of(page, dom, start.0, host);
@@ -2486,6 +2493,42 @@ fn collapse_whitespace_only_list_item(page: &PageDom, dom: &mut Dom, host: NodeI
         let _ = dom.remove_child(block, n);
     }
     placeholder_if_empty(dom, block).unwrap_or(caret)
+}
+
+fn merge_adjacent_lists(dom: &mut Dom, host: NodeId, left: NodeId) -> Option<Point> {
+    let tag = local(dom, left);
+    if !matches!(tag.as_str(), "ol" | "ul")
+        || !dom.element(left).is_ok_and(|el| el.is_html())
+        || editing_host(dom, left) != Some(host)
+        || !is_editable(dom, left)
+    {
+        return None;
+    }
+    let right = dom.next_sibling(left).ok().flatten()?;
+    if local(dom, right) != tag
+        || !dom.element(right).is_ok_and(|el| el.is_html())
+        || editing_host(dom, right) != Some(host)
+        || !is_editable(dom, right)
+    {
+        return None;
+    }
+    let last_item = dom.last_child(left).ok().flatten();
+    let mut moved = false;
+    while let Ok(Some(child)) = dom.first_child(right) {
+        if dom.append_child(left, child).is_err() {
+            break;
+        }
+        moved = true;
+    }
+    if dom.child_count(right).ok() == Some(0) {
+        if let Ok(Some(p)) = dom.parent(right) {
+            let _ = dom.remove_child(p, right);
+        }
+    }
+    if !moved {
+        return None;
+    }
+    last_item.map(|item| editable_edge(dom, (item, len(dom, item)), false))
 }
 
 fn adjacent_list_boundary(page: &PageDom, dom: &Dom, host: NodeId, from: Point, to: Point) -> Option<NodeId> {
@@ -3939,6 +3982,26 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
             }
             _ => None,
         }
+    });
+    let point = point.or_else(|| {
+        let name = local(dom, void);
+        if name == "iframe" && void != host && target_range::rendered(page, dom, void) {
+            let parent = dom.parent_element(void).ok()??;
+            let index = dom.index_in_parent(void).ok()?;
+            return Some((parent, index));
+        }
+        if matches!(name.as_str(), "table" | "thead" | "tbody" | "tfoot" | "tr" | "colgroup" | "col") {
+            let mut cur = void;
+            while cur != host {
+                if local(dom, cur) == "table" && dom.element(cur).is_ok_and(|e| e.is_html()) {
+                    let parent = dom.parent_element(cur).ok()??;
+                    let index = dom.index_in_parent(cur).ok()?;
+                    return Some((parent, index));
+                }
+                cur = dom.parent_element(cur).ok()??;
+            }
+        }
+        None
     });
     let Some(caret) = point.or_else(|| paragraph_point(dom, host, caret)) else { return caret };
 

@@ -2587,15 +2587,89 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                 if tag == "b" && !use_css { resolve_relative_bold(page, &mut dom, parent, w); }
                 last_wrapper = Some(w);
             }
-            if (tag == "b" && !use_css || matches!(tag, "sub" | "sup")) && !texts.is_empty() {
+            if (tag == "b" || matches!(tag, "sub" | "sup")) && !texts.is_empty() {
                 let plain = |dom: &Dom, el| local_html(dom, el, tag) && dom.attributes(el).is_ok_and(|attrs| attrs.is_empty());
-                if let Some(wrapper) = last_wrapper.filter(|&w| plain(&dom, w)) {
-                    if let Some(left) = dom.prev_sibling(wrapper).ok().flatten().filter(|&el| plain(&dom, el)) {
-                        merge_inline_siblings(&mut dom, left, wrapper);
+                let is_bold_css_span = |dom: &Dom, el| {
+                    tag == "b"
+                        && use_css
+                        && local_html(dom, el, "span")
+                        && dom.attributes(el).is_ok_and(|attrs| attrs.len() == 1)
+                        && dom.get_attribute(el, "style").ok().flatten().is_some_and(|s| {
+                            let decls = crate::css::parse_declarations(s);
+                            matches!(decls.as_slice(), [d] if d.name == "font-weight" && d.value == "bold")
+                        })
+                };
+                let unwrap_nested_bold = |dom: &mut Dom, el: NodeId| -> bool {
+                    if tag != "b"
+                        || !dom.element(el).is_ok_and(|e| {
+                            e.is_html()
+                                && matches!(
+                                    &**e.local_name(),
+                                    "i" | "em" | "u" | "s" | "strike" | "font" | "sub" | "sup"
+                                )
+                        })
+                        || dom.child_count(el).ok() != Some(1)
+                    {
+                        return false;
                     }
-                    if let Some(right) = dom.next_sibling(wrapper).ok().flatten().filter(|&el| plain(&dom, el)) {
-                        merge_inline_siblings(&mut dom, wrapper, right);
+                    let Some(inner) = dom.first_child(el).ok().flatten() else { return false };
+                    if !plain(dom, inner) {
+                        return false;
                     }
+                    if let Ok(Some(raw)) = dom.get_attribute(el, "style") {
+                        if pyro_dom::stylo::declarations::DeclarationBlock::parse(raw)
+                            .names()
+                            .iter()
+                            .any(|n| n == "font-weight")
+                        {
+                            return false;
+                        }
+                    }
+                    while let Ok(Some(c)) = dom.first_child(inner) {
+                        if dom.insert_before(el, c, Some(inner)).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = dom.remove_node(inner);
+                    true
+                };
+                if let Some(mut wrapper) = last_wrapper.filter(|&w| plain(&dom, w) || is_bold_css_span(&dom, w)) {
+                    let mut absorbed_nested_b = false;
+                    while let Some(left) = dom.prev_sibling(wrapper).ok().flatten() {
+                        if !use_css && plain(&dom, left) {
+                            merge_inline_siblings(&mut dom, left, wrapper);
+                        } else if unwrap_nested_bold(&mut dom, left) {
+                            absorbed_nested_b = true;
+                            let first = dom.first_child(wrapper).ok().flatten();
+                            let _ = dom.insert_before(wrapper, left, first);
+                        } else {
+                            break;
+                        }
+                    }
+                    while let Some(right) = dom.next_sibling(wrapper).ok().flatten() {
+                        if !use_css && plain(&dom, right) {
+                            merge_inline_siblings(&mut dom, wrapper, right);
+                        } else if unwrap_nested_bold(&mut dom, right) {
+                            absorbed_nested_b = true;
+                            let _ = dom.append_child(wrapper, right);
+                        } else {
+                            break;
+                        }
+                    }
+                    if absorbed_nested_b && is_bold_css_span(&dom, wrapper) {
+                        let mut empty = [(wrapper, 0), (wrapper, 0)];
+                        let _ = dom.remove_attribute(wrapper, "style");
+                        if let Some(renamed) = indentation::rename(&mut dom, wrapper, "b", &mut empty) {
+                            wrapper = renamed;
+                        }
+                        while let Some(left) = dom.prev_sibling(wrapper).ok().flatten().filter(|&el| plain(&dom, el)) {
+                            merge_inline_siblings(&mut dom, left, wrapper);
+                        }
+                        while let Some(right) = dom.next_sibling(wrapper).ok().flatten().filter(|&el| plain(&dom, el)) {
+                            merge_inline_siblings(&mut dom, wrapper, right);
+                        }
+                    }
+                    let _ = wrapper;
                 }
             }
             if let Some(value) = href.filter(|_| !collapsed) {
