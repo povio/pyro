@@ -128,18 +128,31 @@ pub(crate) struct TypingValues {
     values: Vec<Format>,
     decoration: Option<super::decoration::Lines>,
     toggles: Vec<(&'static str, bool)>,
+    link: Option<String>,
 }
 
 fn pending_at(slot: &mut Option<TypingValues>, range: (Point, Point)) -> &mut TypingValues {
     if slot.as_ref().is_none_or(|v| v.range != range) {
-        *slot = Some(TypingValues { range, values: Vec::new(), decoration: None, toggles: Vec::new() });
+        *slot = Some(TypingValues {
+            range,
+            values: Vec::new(),
+            decoration: None,
+            toggles: Vec::new(),
+            link: None,
+        });
     }
     slot.as_mut().unwrap()
 }
 
+pub(super) fn set_link(page: &PageDom, range: (Point, Point), href: &str) {
+    let mut slot = page.typing_values.borrow_mut();
+    pending_at(&mut slot, range).link = Some(href.to_owned());
+}
+
 pub(crate) fn has_pending_toggle(page: &PageDom, range: (Point, Point)) -> bool {
-    page.typing_values.borrow().as_ref().is_some_and(|p| p.range == range
-        && (p.decoration.is_some() || !p.toggles.is_empty()))
+    page.typing_values.borrow().as_ref().is_some_and(|p| {
+        p.range == range && (p.decoration.is_some() || !p.toggles.is_empty() || p.link.is_some())
+    })
 }
 
 pub(super) fn toggle_state(page: &PageDom, range: (Point, Point), tag: &str) -> Option<bool> {
@@ -1294,7 +1307,8 @@ pub(crate) fn format_typed(
         enabled != active
     });
     let decoration = pending.decoration.filter(|&lines| lines != super::decoration::Lines::at(page, dom, end.0));
-    if pending.values.is_empty() && pending.toggles.is_empty() && decoration.is_none() {
+    let link = pending.link.take();
+    if pending.values.is_empty() && pending.toggles.is_empty() && decoration.is_none() && link.is_none() {
         *slot = None;
         return Some(end);
     }
@@ -1306,6 +1320,7 @@ pub(crate) fn format_typed(
         dom.split_text(end.0, end.1).ok()?;
     }
     let typed = if end.1 > units { dom.split_text(end.0, end.1 - units).ok()? } else { end.0 };
+    let original_parent = dom.parent_element(typed).ok().flatten();
     let mut value_wrapper = None;
     let has_size = pending.values.iter().any(|fmt| fmt.kind == Kind::Size);
     for fmt in &pending.values {
@@ -1361,6 +1376,24 @@ pub(crate) fn format_typed(
         let parent = dom.parent_element(target).ok()??;
         dom.insert_before(parent, wrapper, Some(target)).ok()?;
         dom.append_child(wrapper, target).ok()?;
+    }
+    if let Some(href) = link {
+        let mut target = typed;
+        while let Some(p) = dom.parent_element(target).ok().flatten() {
+            if Some(p) == original_parent || p == host || dom.child_count(p).ok() != Some(1) {
+                break;
+            }
+            target = p;
+        }
+        if let Some(existing) = super::ancestor_named(dom, target, host, &["a"]) {
+            let _ = dom.set_attribute(existing, "href", &href);
+        } else if let (Some(parent), Ok(doc)) = (dom.parent_element(target).ok().flatten(), dom.node_document(target)) {
+            if let Ok(a) = dom.create_element(doc, "a") {
+                let _ = dom.set_attribute(a, "href", &href);
+                let _ = dom.insert_before(parent, a, Some(target));
+                let _ = dom.append_child(a, target);
+            }
+        }
     }
     *slot = None;
     Some((typed, units))
@@ -1448,13 +1481,7 @@ pub(super) fn format_spaced_run(page: &Rc<PageDom>, host: NodeId, command: &str,
     editing::apply_edit(page, host, input_type, (command == "createlink").then_some(value), None, |page| {
         let mut dom = page.dom.borrow_mut();
         if repeated && command == "createlink" {
-            // Reapplying even the same href replaces the selected anchor.
-            // Moving the original children retains both selection endpoints.
-            let Ok(link) = dom.create_element(page.document(), "a") else { return };
-            let _ = dom.set_attribute(link, "href", value);
-            let _ = dom.insert_before(host, link, Some(parent));
-            for unit in units { let _ = dom.append_child(link, unit); }
-            let _ = dom.remove_child(host, parent);
+            let _ = dom.set_attribute(parent, "href", value);
         } else if repeated {
             let mut points = [start, end];
             for unit in units {

@@ -729,7 +729,8 @@ fn placeholder_if_empty_in(page: Option<&PageDom>, dom: &mut Dom, block: NodeId)
     let has_content = dom.descendants(block).ok()?.any(|d| {
         d != block
             && (is_text(dom, d) && dom.char_length(d).unwrap_or(0) > 0
-                || (!is_text(dom, d) && (!is_container(dom, d) || html_select(dom, d) || editable_attr(dom, d) == Some(false))))
+                || (dom.node_type(d).ok() == Some(NodeType::Element)
+                    && (!is_container(dom, d) || html_select(dom, d) || editable_attr(dom, d) == Some(false))))
     });
     if has_content {
         return None;
@@ -760,7 +761,9 @@ fn placeholder_if_empty_in(page: Option<&PageDom>, dom: &mut Dom, block: NodeId)
     }
     let kids: Vec<NodeId> = dom.children(target).ok()?.collect();
     for k in kids {
-        let _ = dom.remove_child(target, k);
+        if dom.node_type(k).ok() != Some(NodeType::Comment) {
+            let _ = dom.remove_child(target, k);
+        }
     }
     // Inline editing hosts (e.g. `<span contenteditable>`) do not get a `<br>` placeholder when emptied.
     if !block_box {
@@ -953,6 +956,53 @@ fn delete_range_with_merging_in(
                         return (li, 0);
                     }
                 }
+            }
+        }
+    }
+    if start.0 == end.0 && !is_text(dom, start.0) && end.1 > start.1 {
+        let kids: Option<Vec<NodeId>> = (start.1..end.1)
+            .map(|i| dom.child_at(start.0, i).ok().flatten())
+            .collect();
+        let all_editable_blocks = kids.as_ref().is_some_and(|nodes| {
+            nodes.iter().all(|&c| {
+                let tag = local(dom, c);
+                let block_el = is_block(dom, c) || page.is_some_and(|p| is_layout_block(p, dom, c));
+                block_el
+                    && !matches!(tag.as_str(), "ul" | "ol" | "dl" | "li" | "dt" | "dd" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th")
+                    && is_editable(dom, c)
+                    && editing_host(dom, c) == Some(host)
+                    && dom.descendants(c).ok().is_some_and(|mut ds| ds.all(|d| is_editable(dom, d)))
+            })
+        });
+        if all_editable_blocks {
+            if let Some(nodes) = kids {
+                for c in nodes {
+                    let _ = dom.remove_child(start.0, c);
+                }
+                return start;
+            }
+        }
+    }
+    if merge_blocks && !is_text(dom, start.0) {
+        if let Some(child) = dom.child_at(start.0, start.1).ok().flatten().filter(|&c| {
+            let tag = local(dom, c);
+            let block_el = is_block(dom, c) || page.is_some_and(|p| is_layout_block(p, dom, c));
+            block_el
+                && !matches!(tag.as_str(), "ul" | "ol" | "dl" | "li" | "dt" | "dd" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th")
+                && is_editable(dom, c)
+                && editing_host(dom, c) == Some(host)
+                && dom.contains(c, end.0).unwrap_or(false)
+                && dom.descendants(c).ok().is_some_and(|mut ds| ds.all(|d| is_editable(dom, d)))
+                && (end == (c, len(dom, c)) || end == editable_edge(dom, (c, len(dom, c)), false))
+        }) {
+            if let Ok(doc) = dom.node_document(start.0) {
+                if placeholder {
+                    if let Ok(br) = dom.create_element(doc, "br") {
+                        let _ = dom.insert_before(start.0, br, Some(child));
+                    }
+                }
+                let _ = dom.remove_child(start.0, child);
+                return start;
             }
         }
     }
@@ -3356,13 +3406,39 @@ fn formatted_split_edge_before(dom: &Dom, block: NodeId, point: Point, padding_b
     if !is_text(dom, node) || len(dom, node) == 0 { return None; }
     let trailing = offset == len(dom, node);
     if (!trailing && offset != 0) || dom.parent(node).ok()? == Some(block) { return None; }
+    let text_node = node;
+    let mut seen_non_anchor = false;
+    let mut seen_anchor = false;
     loop {
         let neighbor = if trailing { dom.next_sibling(node) } else { dom.prev_sibling(node) };
         if neighbor.ok()?.is_some_and(|sibling| !trailing || Some(sibling) != padding_break) { return None; }
         node = dom.parent_element(node).ok()??;
-        if node == block { return Some(trailing); }
-        if !dom.element(node).ok()?.is_html() || !matches!(local(dom, node).as_str(),
+        if node == block {
+            if seen_anchor {
+                if !seen_non_anchor {
+                    return None;
+                }
+                if trailing && dom.char_data(text_node).ok().is_some_and(|s| s.ends_with('\u{00a0}')) {
+                    return None;
+                }
+            }
+            return Some(trailing);
+        }
+        if !dom.element(node).ok()?.is_html() {
+            return None;
+        }
+        let name = local(dom, node);
+        if name == "a" {
+            // An outer `<a>` around formatting (e.g. `<a href=foo><b>foo[]</b></a>`)
+            // does not carry formatting into the new empty paragraph.
+            if seen_non_anchor {
+                return None;
+            }
+            seen_anchor = true;
+        } else if matches!(name.as_str(),
             "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "sub" | "sup" | "font" | "span") {
+            seen_non_anchor = true;
+        } else {
             return None;
         }
     }
@@ -3789,6 +3865,20 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
         split_from = dom.next_sibling(parent).ok().flatten();
         container = dom.parent(parent).ok().flatten();
     }
+    if formatted_edge.is_none() {
+        let mut prune = text_parent;
+        while let Some(el) = prune.filter(|&n| n != block && dom.child_count(n).ok() == Some(0)) {
+            let parent_el = dom.parent(el).ok().flatten();
+            if local(dom, el) == "a" {
+                if let Some(p) = parent_el {
+                    let _ = dom.remove_child(p, el);
+                }
+                prune = parent_el;
+            } else {
+                break;
+            }
+        }
+    }
     let parent = dom.parent(block).ok().flatten().unwrap_or(host);
     let next = dom.next_sibling(block).ok().flatten();
     if let Some((item, list)) = list_item {
@@ -3813,16 +3903,31 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     }
     // A break at the end of a link is the new paragraph's placeholder.
     // Starting the next line inside that link would continue its href.
-    let mut only_child = new_block;
-    let mut inside_link = false;
-    while dom.child_count(only_child).ok() == Some(1) {
-        let Ok(Some(child)) = dom.first_child(only_child) else { break };
-        inside_link |= local(dom, only_child) == "a";
-        only_child = child;
-    }
-    if inside_link && local(dom, only_child) == "br" {
-        let _ = dom.replace_all(new_block, Some(only_child));
-    }
+    let unwrap_single_child_anchors = |dom: &mut Dom, root: NodeId, keep_formatting: bool| {
+        let mut only_child = root;
+        let mut anchors = Vec::new();
+        while dom.child_count(only_child).ok() == Some(1) {
+            let Ok(Some(child)) = dom.first_child(only_child) else { break };
+            if local(dom, only_child) == "a" {
+                anchors.push(only_child);
+            }
+            only_child = child;
+        }
+        if !anchors.is_empty() && local(dom, only_child) == "br" {
+            if !keep_formatting {
+                let _ = dom.replace_all(root, Some(only_child));
+            } else {
+                for a in anchors.into_iter().rev() {
+                    if let (Ok(Some(parent)), Ok(Some(child))) = (dom.parent(a), dom.first_child(a)) {
+                        let _ = dom.replace_child(parent, child, a);
+                    }
+                }
+            }
+        }
+    };
+    let keep_formatting = formatted_edge.is_some();
+    unwrap_single_child_anchors(dom, new_block, keep_formatting);
+    unwrap_single_child_anchors(dom, block, keep_formatting);
     placeholder_if_empty(dom, block);
     if let Some(point) = leading_space_caret.or(empty_caret) { return point; }
     if let Some(text) = following_text { return (text, 0); }

@@ -428,8 +428,16 @@ impl Flat {
                         }
                         _ if editing::is_block(dom, child) => {
                             self.sep();
-                            self.marks.push((self.units.len() as u32, (child, 0)));
+                            let mark_start = self.units.len() as u32;
+                            let prev_texts = self.texts.len();
+                            let prev_marks = self.marks.len();
                             self.walk(page, dom, child);
+                            if self.units.len() as u32 == mark_start
+                                && self.texts.len() == prev_texts
+                                && self.marks.len() == prev_marks
+                            {
+                                self.marks.push((mark_start, (child, 0)));
+                            }
                             self.sep();
                         }
                         _ => self.walk(page, dom, child),
@@ -2024,7 +2032,7 @@ fn prepare_overridden_bold(page: &PageDom, dom: &mut Dom, host: NodeId, text: No
                 let mut points = [(text, 0), (text, editing::len(dom, text))];
                 neutralize_bold(dom, outer, &mut points)?;
             }
-            if css && dom.child_count(span).ok()? == 1 {
+            if css && dom.child_count(span).ok()? == 1 && !dom.has_attribute(span, "class").ok()? {
                 style.set("font-weight", "bold", false)?;
                 dom.set_attribute(span, "style", &style.css_text()).ok()?;
                 return Some(true);
@@ -2180,41 +2188,30 @@ fn unlink_styled_fragment(dom: &mut Dom, anchor: NodeId, text: NodeId, whole: bo
     Some(())
 }
 
-/// Replace the selected part of an existing link. The original anchor
-/// retains its suffix, while an unselected prefix keeps the ID.
-fn relink_text(dom: &mut Dom, host: NodeId, text: NodeId, href: &str, entire_run: Option<NodeId>) -> Option<NodeId> {
-    let anchor = ancestor_named(dom, text, host, &["a"])?;
-    let parent = dom.parent_element(anchor).ok()??;
-    let branch = alignment::split_edge(dom, anchor, text, false, &mut [])?;
-    alignment::split_edge(dom, anchor, text, true, &mut [])?;
-    let doc = dom.node_document(anchor).ok()?;
-    let replacement = dom.create_element(doc, "a").ok()?;
-    dom.set_attribute(replacement, "href", href).ok()?;
-    let style = dom.get_attribute(anchor, "style").ok()?.map(str::to_owned);
-    if dom.prev_sibling(branch).ok()?.is_some() {
-        let prefix = dom.clone_node(anchor, false, None).ok()?;
-        dom.insert_before(parent, prefix, Some(anchor)).ok()?;
-        while let Some(child) = dom.first_child(anchor).ok()?.filter(|&n| n != branch) {
-            dom.append_child(prefix, child).ok()?;
+/// Update editable `<a href>` ancestors to `href` and rename `<a ...>` anchors
+/// without `href` (such as `<a name=abc>`) to `<span>` so new links won't nest.
+fn prepare_links_for_selection(dom: &mut Dom, host: NodeId, texts: &[NodeId], href: &str) {
+    let mut anchors = Vec::new();
+    for &text in texts {
+        let mut cur = dom.parent_element(text).ok().flatten();
+        while let Some(el) = cur {
+            if el == host {
+                break;
+            }
+            if local_html(dom, el, "a") && editing::is_editable(dom, el) && !anchors.contains(&el) {
+                anchors.push(el);
+            }
+            cur = dom.parent_element(el).ok().flatten();
         }
     }
-    dom.remove_attribute(anchor, "id").ok()?;
-    let outside = if let Some(style) = style.as_deref().filter(|_| entire_run == Some(anchor)) {
-        // A selection confined to this link inherits the old presentation
-        // outside the new link. Its own link color can therefore take effect.
-        dom.append_child(replacement, branch).ok()?;
-        link_style_shell(dom, doc, replacement, style)?
-    } else {
-        let content = match style.as_deref() {
-            Some(style) => link_style_shell(dom, doc, branch, style)?,
-            None => branch,
-        };
-        dom.append_child(replacement, content).ok()?;
-        replacement
-    };
-    dom.insert_before(parent, outside, Some(anchor)).ok()?;
-    if dom.child_count(anchor).ok()? == 0 { dom.remove_node(anchor).ok()?; }
-    Some(replacement)
+    for a in anchors {
+        if dom.has_attribute(a, "href").unwrap_or(false) {
+            let _ = dom.set_attribute(a, "href", href);
+        } else {
+            let mut empty_points = [(a, 0); 2];
+            let _ = indentation::rename(dom, a, "span", &mut empty_points);
+        }
+    }
 }
 
 /// Move the left link's children into a matching right link. Keep their
@@ -2382,6 +2379,12 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
         texts.retain(|&text| accepts_html_formatting(&dom, text));
         texts
     };
+    if collapsed {
+        if let (true, Some(href)) = (tag == "a", href) {
+            inline_value::set_link(page, (start, end), href);
+            return;
+        }
+    }
     if !collapsed && selected.is_empty() {
         // A selected `img` is a formattable leaf too (HTML Editing: "formattable node"):
         // createLink wraps it in the link.
@@ -2397,19 +2400,11 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
         let mut wrapped_svg = false;
         let texts = {
             let mut dom = page.dom.borrow_mut();
-            let texts = if collapsed {
-                // createLink at a caret inserts the URL as the link's text.
-                let p = editing::insert_at(&mut dom, start, href.unwrap_or(""));
-                if p.0 == start.0 && p.1 > start.1 {
-                    let inserted = inline_texts(page, &dom, host, start, p);
-                    split_texts(&mut dom, inserted, start, p)
-                } else {
-                    vec![p.0]
-                }
-            } else {
-                split_texts(&mut dom, selected, start, end)
-            };
+            let texts = split_texts(&mut dom, selected, start, end);
             let texts = include_paragraph_breaks(page, &dom, host, texts);
+            if let Some(value) = href {
+                prepare_links_for_selection(&mut dom, host, &texts, value);
+            }
             let Ok(doc) = dom.node_document(host) else {
                 return;
             };
@@ -2432,10 +2427,6 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                     _ => style.value("text-decoration-line").split_whitespace().any(|v| v == "line-through"),
                 }
             });
-            let single_link = href.and_then(|_| {
-                let link = ancestor_named(&dom, *texts.first()?, host, &["a"])?;
-                dom.contains(link, *texts.last()?).ok()?.then_some(link)
-            });
             let plain_trailing_carrier = |dom: &Dom, t: NodeId, next: Option<NodeId>| {
                 dom.parent_element(t).ok().flatten().filter(|&el| {
                     el != host
@@ -2446,12 +2437,6 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                 })
             };
             for (index, &t) in texts.iter().enumerate() {
-                if let Some(value) = href.filter(|_| !collapsed) {
-                    if let Some(link) = relink_text(&mut dom, host, t, value, single_link) {
-                        last_wrapper = Some(link);
-                        continue;
-                    }
-                }
                 if mixed_run {
                     if let Some(w) = last_wrapper.and_then(|wrapper| extend_mixed_inline(&mut dom, wrapper, t, tag, use_css)) {
                         last_wrapper = Some(w);
@@ -2476,13 +2461,37 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                     prepare_overridden_bold(page, &mut dom, host, t, use_css)
                         .or_else(|| prepare_numeric_bold(page, &mut dom, host, t, use_css))
                 } else { None };
-                let carried = prepared.unwrap_or_else(|| carriers.iter().any(|c| ancestor_named(&dom, t, host, &[c]).is_some()));
+                let carried = prepared.unwrap_or_else(|| {
+                    if href.is_some() {
+                        ancestor_named(&dom, t, host, &["a"]).is_some()
+                    } else {
+                        carriers.iter().any(|c| ancestor_named(&dom, t, host, &[c]).is_some())
+                    }
+                });
                 if carried && (!mixed_italic || dom.parent_element(t).ok().flatten().is_some_and(|el|
                     FontToggle::Italic.active(&page.layout().computed_style_value(&dom, el, "font-style")))) {
                     if !use_css && last_wrapper.is_none() {
                         last_wrapper = plain_trailing_carrier(&dom, t, next_selected);
                     }
                     continue;
+                }
+                if matches!(tag, "b" | "i" | "u") && last_wrapper.is_none() && editing::is_text(&dom, t) {
+                    if let Some(sibling) = dom.next_sibling(t).ok().flatten().filter(|&sib| {
+                        local_html(&dom, sib, "span")
+                            && next_selected.is_some_and(|n| dom.first_child(sib).ok().flatten() == Some(n) && dom.child_count(sib).ok().unwrap_or(0) > 1)
+                            && dom.attributes(sib).is_ok_and(|a| a.len() == 1 && a[0].name.local == markup5ever::local_name!("style"))
+                            && {
+                                let style = dom.get_attribute(sib, "style").ok().flatten().unwrap_or("");
+                                let decls = crate::css::parse_declarations(style);
+                                let (p, v) = inline_css(tag).unwrap();
+                                matches!(decls.as_slice(), [d] if (d.name == p || p == "text-decoration" && d.name == "text-decoration-line") && d.value == v)
+                            }
+                    }) {
+                        let first = dom.first_child(sibling).ok().flatten();
+                        let _ = dom.insert_before(sibling, t, first);
+                        last_wrapper = Some(sibling);
+                        continue;
+                    }
                 }
                 let unit = if unit == t {
                     let skip = if href.is_some() { &["a"][..] } else { carriers };
@@ -2719,6 +2728,55 @@ fn hoist(dom: &mut Dom, node: NodeId, anc: NodeId) {
     }
 }
 
+/// After hoisting a selected run out of an inline format element, normalize
+/// the remaining split fragments to match `styleWithCSS`.
+fn normalize_split_fragment(dom: &mut Dom, frag: NodeId, css: bool, after_selected: bool, multi_text: bool) {
+    if !dom.element(frag).is_ok_and(|el| el.is_html()) {
+        return;
+    }
+    let tag = editing::local(dom, frag);
+    if css {
+        let convert = match tag.as_str() {
+            "b" | "i" => true,
+            "u" => after_selected || multi_text,
+            "strike" => after_selected,
+            _ => false,
+        };
+        if convert && dom.attributes(frag).is_ok_and(|attrs| attrs.is_empty()) {
+            if let Some((prop, val)) = inline_css(&tag) {
+                let mut empty_points = [(frag, 0); 2];
+                if let Some(span) = indentation::rename(dom, frag, "span", &mut empty_points) {
+                    let _ = dom.set_attribute(span, "style", &format!("{prop}: {val};"));
+                }
+            }
+        }
+    } else if tag == "span"
+        && dom
+            .attributes(frag)
+            .is_ok_and(|attrs| attrs.len() == 1 && attrs[0].name.local == markup5ever::local_name!("style"))
+    {
+        let target = dom.get_attribute(frag, "style").ok().flatten().and_then(|s| {
+            let decls = crate::css::parse_declarations(s);
+            let [d] = decls.as_slice() else { return None };
+            if d.name.eq_ignore_ascii_case("font-weight")
+                && (d.value.eq_ignore_ascii_case("bold") || d.value == "700")
+            {
+                Some("b")
+            } else if d.name.eq_ignore_ascii_case("font-style") && d.value.eq_ignore_ascii_case("italic") {
+                Some("i")
+            } else {
+                None
+            }
+        });
+        if let Some(replacement) = target {
+            let mut empty_points = [(frag, 0); 2];
+            if let Some(el) = indentation::rename(dom, frag, replacement, &mut empty_points) {
+                let _ = dom.remove_attribute(el, "style");
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FontToggle {
     Bold,
@@ -2757,7 +2815,6 @@ impl FontToggle {
 
     fn can_override_inline(self, tag: &str) -> bool {
         matches!(tag, "span" | "i" | "em" | "u" | "s" | "strong" | "b")
-            || matches!(self, Self::Italic) && matches!(tag, "cite" | "var" | "dfn")
     }
 }
 
@@ -3114,7 +3171,11 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                         }
                         continue;
                     }
-                    if !whole && t == first.0 && first.0 != last.0 && dom.contains(a, last.0).unwrap_or(false)
+                    let contains_block_child = matches!(editing::local(&dom, a).as_str(), "b" | "strong" | "i" | "em") && {
+                        let blk = editing::block_of(&dom, t, owner);
+                        blk != owner && dom.contains(a, blk).unwrap_or(false)
+                    };
+                    if !whole && !contains_block_child && t == first.0 && first.0 != last.0 && dom.contains(a, last.0).unwrap_or(false)
                         && editing::editing_host(&dom, last.0) == Some(owner)
                     {
                         // Isolate the whole selected middle before unwrapping
@@ -3194,6 +3255,46 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                             }
                         }
                         continue;
+                    } else if input_type != "formatRemove"
+                        && matches!(editing::local(&dom, a).as_str(), "b" | "strong" | "i" | "em")
+                        && !dom.attributes(a).is_ok_and(|attrs| attrs.is_empty())
+                        && crate::range::compare_boundary_points_dom(&dom, begins, first) < 0
+                        && crate::range::compare_boundary_points_dom(&dom, last, ends) < 0
+                    {
+                        let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+                        let font = if matches!(editing::local(&dom, a).as_str(), "b" | "strong") {
+                            FontToggle::Bold
+                        } else {
+                            FontToggle::Italic
+                        };
+                        let doc = page.document();
+                        let children: Vec<NodeId> = dom.children(a).into_iter().flatten().collect();
+                        let mut points = [first, last];
+                        if let Some(span) = indentation::rename(&mut dom, a, "span", &mut points) {
+                            let mut run: Option<NodeId> = None;
+                            for child in children {
+                                let has_sel = texts.contains(&child) || texts.iter().any(|&sel| dom.contains(child, sel).unwrap_or(false));
+                                if has_sel {
+                                    run = None;
+                                    continue;
+                                }
+                                let w = match run {
+                                    Some(w) => w,
+                                    None => {
+                                        let Ok(w) = dom.create_element(doc, if css { "span" } else { font.tag() }) else { break };
+                                        if css {
+                                            if let Some((p, v)) = inline_css(font.tag()) {
+                                                let _ = dom.set_attribute(w, "style", &format!("{p}: {v};"));
+                                            }
+                                        }
+                                        let _ = dom.insert_before(span, w, Some(child));
+                                        run = Some(w);
+                                        w
+                                    }
+                                };
+                                let _ = dom.append_child(w, child);
+                            }
+                        }
                     } else {
                         let neutral = if keep_attrs {
                             let Ok(doc) = dom.node_document(a) else { break };
@@ -3206,11 +3307,36 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                             }
                             dom.attributes(span).is_ok_and(|attrs| !attrs.is_empty()).then_some(span)
                         } else { None };
+                        let a_parent = dom.parent(a).ok().flatten();
+                        let orig_prev = a_parent.and_then(|_| dom.prev_sibling(a).ok().flatten());
+                        let orig_next = a_parent.and_then(|_| dom.next_sibling(a).ok().flatten());
                         hoist(&mut dom, t, a);
                         if let Some(span) = neutral {
                             if let Ok(Some(parent)) = dom.parent(t) {
                                 let _ = dom.insert_before(parent, span, Some(t));
                                 let _ = dom.append_child(span, t);
+                            }
+                        } else if input_type != "formatRemove" {
+                            if let Some(parent) = a_parent {
+                                let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+                                let mut frags = Vec::new();
+                                let mut cur = match orig_prev {
+                                    Some(p) => dom.next_sibling(p).ok().flatten(),
+                                    None => dom.first_child(parent).ok().flatten(),
+                                };
+                                while let Some(n) = cur {
+                                    if Some(n) == orig_next {
+                                        break;
+                                    }
+                                    cur = dom.next_sibling(n).ok().flatten();
+                                    if n != t && !dom.contains(n, t).unwrap_or(false) {
+                                        frags.push(n);
+                                    }
+                                }
+                                for frag in frags {
+                                    let after_selected = crate::range::compare_boundary_points_dom(&dom, (frag, 0), (t, 0)) > 0;
+                                    normalize_split_fragment(&mut dom, frag, css, after_selected, texts.len() > 1);
+                                }
                             }
                         }
                     }
