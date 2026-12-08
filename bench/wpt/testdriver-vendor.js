@@ -239,6 +239,37 @@
   def('bidi.emulation.set_touch_override', { check: (p = {}) => { if (p.maxTouchPoints != null && !(Number.isInteger(p.maxTouchPoints) && p.maxTouchPoints >= 1)) throw bidiError('maxTouchPoints must be an integer of at least 1'); } });
   def('bidi.emulation.set_media_features_override', { check: (p = {}) => { if (p.features != null && (typeof p.features !== 'object' || Array.isArray(p.features))) throw bidiError('features must be an object'); } });
 
+  // WebDriver BiDi Bluetooth (td/bidi.mjs -> CDP BluetoothEmulation.*).
+  for (const cmd of [
+    'handle_request_device_prompt', 'simulate_adapter', 'disable_simulation',
+    'simulate_preconnected_peripheral', 'simulate_gatt_connection_response',
+    'simulate_gatt_disconnection', 'simulate_service', 'simulate_characteristic',
+    'simulate_characteristic_response', 'simulate_descriptor', 'simulate_descriptor_response',
+  ]) def(`bidi.bluetooth.${cmd}`);
+  internal.bidi.bluetooth ??= {};
+  for (const ev of [
+    'request_device_prompt_updated',
+    'gatt_connection_attempted',
+    'characteristic_event_generated',
+    'descriptor_event_generated',
+  ]) {
+    const evListeners = new Set();
+    const evSeen = new Set();
+    onEvent(`bidi.bluetooth.${ev}`, (e) => {
+      if (evSeen.has(e.id)) return;
+      evSeen.add(e.id);
+      if (evSeen.size > 4096) evSeen.delete(evSeen.values().next().value);
+      for (const fn of [...evListeners]) { try { fn(e.payload); } catch (err) { setTimeout(() => { throw err; }); } }
+    });
+    internal.bidi.bluetooth[ev] = {
+      async subscribe(params = {}) {
+        const { id } = await rpc(`bidi.bluetooth.${ev}.subscribe`, [params ?? {}]);
+        return () => rpc(`bidi.bluetooth.${ev}.unsubscribe`, [id]);
+      },
+      on(callback) { return evListeners.add(callback), () => evListeners.delete(callback); },
+    };
+  }
+
   internal.action_sequence = async (sources, context = null) => {
     // Element origins become the viewport coordinates of the element's center (in its own frame: `at.frame`).
     // WebDriver computes an element origin's center when the action is performed, not when the sequence is

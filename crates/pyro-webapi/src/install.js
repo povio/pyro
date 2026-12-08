@@ -1152,6 +1152,7 @@
     const ABP = ArrayBuffer.prototype, DVP = DataView.prototype;
     const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject;
     const wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has, WeakMap_ = WeakMap;
+    const WeakRef_ = WeakRef, wrDeref = WeakRef.prototype.deref;
     const Map_ = Map, Number_ = Number, DataView_ = DataView, BigInt_ = BigInt;
     return freeze({
       __proto__: null,
@@ -1178,6 +1179,8 @@
       weakMapGet: (map, key) => apply(wmGet, map, [key]),
       weakMapSet: (map, key, value) => { apply(wmSet, map, [key, value]); },
       weakMapHas: (map, key) => apply(wmHas, map, [key]),
+      newWeakRef: (value) => new WeakRef_(value),
+      weakRefDeref: (wr) => apply(wrDeref, wr, []),
       symbolIterator, symbolToStringTag: toStringTag,
       mathTrunc: Math.trunc,
       // The realm's global object (`globalThis` is a property the page can replace), its timer and Event, and EventTarget's

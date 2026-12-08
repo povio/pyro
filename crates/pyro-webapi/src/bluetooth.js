@@ -4,12 +4,14 @@
   'use strict';
   const {
     apply, TypeError: TypeErrorC, Number: NumberC, String: StringC, ArrayBuffer: ArrayBufferC,
-    DataView: DataViewC, Map: MapC, isFinite: isFiniteC, mathTrunc, domException,
-    defineProperty, getOwnPropertyDescriptor: ownDescriptor, getOwnPropertyNames, keys: objectKeys, append,
-    freeze, create, setPrototypeOf, isArray, isView, abLength, abSlice, viewBuffer, viewOffset,
-    viewLength, dvBuffer, dvOffset, dvLength, strCharCodeAt, strSlice, strToLowerCase,
-    promiseResolve, promiseReject, newWeakMap, weakMapGet, weakMapSet, weakMapHas,
-    symbolIterator, symbolToStringTag, Event: EventC, EventTarget: EventTargetC,
+    DataView: DataViewC, Uint8Array: Uint8ArrayC, Promise: PromiseC, Map: MapC, isFinite: isFiniteC,
+    mathTrunc, domException, defineProperty, getOwnPropertyDescriptor: ownDescriptor,
+    getOwnPropertyNames, keys: objectKeys, append, freeze, create, setPrototypeOf, isArray, isView,
+    abLength, abSlice, viewBuffer, viewOffset, viewLength, dvBuffer, dvOffset, dvLength,
+    strCharCodeAt, strSlice, strToLowerCase, promiseResolve, promiseReject,
+    newWeakMap, weakMapGet, weakMapSet, weakMapHas, newWeakRef, weakRefDeref,
+    jsonParse, jsonStringify, symbolIterator, symbolToStringTag,
+    Event: EventC, EventTarget: EventTargetC, dispatchEvent,
   } = I;
 
   const isObj = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
@@ -92,6 +94,8 @@
   const mapGet = MapC.prototype.get;
   const mapHas = MapC.prototype.has;
   const mapSet = MapC.prototype.set;
+  const mapDelete = MapC.prototype.delete;
+  const mapClear = MapC.prototype.clear;
   const mapForEach = MapC.prototype.forEach;
   const mapSize = ownDescriptor(MapC.prototype, 'size').get;
 
@@ -437,128 +441,460 @@
   }
   idl(BluetoothCharacteristicProperties, 'BluetoothCharacteristicProperties');
 
+  // ---- Native async ops and device cache ------------------------------------------------------
+  let nextOpId = 1;
+  const pendingOps = new MapC();
+  const deviceCache = new MapC(); // address -> WeakRef(BluetoothDevice)
+
+  const makeError = (name, message) => {
+    if (name === 'TypeError') return new TypeErrorC(message);
+    return domException(name || 'NotSupportedError', message || 'Bluetooth operation failed.');
+  };
+
+  const toByteArray = (v, what) => {
+    const ab = copyBufferSource(v, what);
+    const u8 = new Uint8ArrayC(ab);
+    const out = [];
+    for (let i = 0; i < u8.length; i++) append(out, u8[i]);
+    return out;
+  };
+
+  const toDataView = (arr) => {
+    const len = arr ? arr.length : 0;
+    const u8 = new Uint8ArrayC(len);
+    for (let i = 0; i < len; i++) u8[i] = arr[i];
+    return new DataViewC(u8.buffer);
+  };
+
+  const utf8ByteLength = (s) => {
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = apply(strCharCodeAt, s, [i]);
+      if (c < 0x80) bytes += 1;
+      else if (c < 0x800) bytes += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const next = apply(strCharCodeAt, s, [i + 1]);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  };
+
+  const resolveGattUuid = (arg, table, what, cls, kind, kindPlural, ex) => {
+    if (typeof arg === 'number') return formatUuidAlias(toUint32(arg));
+    const s = StringC(arg);
+    if (isUuidString(s)) return s;
+    const alias = table[s];
+    if (alias !== undefined) return formatUuidAlias(alias);
+    throw new TypeErrorC(
+      `Failed to execute '${what}' on '${cls}': Invalid ${kind} name: '${s}'. It must be a valid UUID alias (e.g. 0x1234), UUID (lowercase hex characters e.g. '00001234-0000-1000-8000-00805f9b34fb'), or recognized standard name from https://www.bluetooth.com/specifications/gatt/${kindPlural} e.g. '${ex}'.`
+    );
+  };
+
+  const liveDevice = (address) => {
+    const wr = apply(mapGet, deviceCache, [address]);
+    return wr ? weakRefDeref(wr) : undefined;
+  };
+
+  const getOrCreateDevice = (info) => {
+    const existing = liveDevice(info.address);
+    if (existing) {
+      const ds = weakMapGet(BRAND, existing);
+      ds.name = info.name === undefined ? null : info.name;
+      const gs = weakMapGet(BRAND, ds.gatt);
+      gs.connected = !!info.connected;
+      if (info.connGen !== undefined) gs.connGen = info.connGen;
+      return existing;
+    }
+    const gatt = create(BluetoothRemoteGATTServer.prototype);
+    const dev = new BluetoothDevice(token);
+    weakMapSet(BRAND, gatt, {
+      __cls: 'BluetoothRemoteGATTServer',
+      device: dev,
+      address: info.address,
+      connected: !!info.connected,
+      connGen: info.connGen || 0,
+      servicesCache: new MapC(),
+    });
+    weakMapSet(BRAND, dev, {
+      __cls: 'BluetoothDevice',
+      id: info.id,
+      address: info.address,
+      name: info.name === undefined ? null : info.name,
+      gatt,
+      watching: false,
+    });
+    apply(mapSet, deviceCache, [info.address, newWeakRef(dev)]);
+    return dev;
+  };
+
+  const invalidateGatt = (gattState, connGen) => {
+    gattState.connected = false;
+    if (connGen !== undefined) gattState.connGen = connGen;
+    else gattState.connGen += 1;
+    gattState.servicesCache = new MapC();
+  };
+
+  N.registerListener((payloadJson) => {
+    const msg = jsonParse(payloadJson);
+    if (msg.kind === 'op') {
+      const pending = apply(mapGet, pendingOps, [msg.opId]);
+      if (!pending) return;
+      apply(mapDelete, pendingOps, [msg.opId]);
+      if (msg.ok) pending.resolve(msg.value);
+      else pending.reject(makeError(msg.name, msg.message));
+      return;
+    }
+    if (msg.kind === 'disconnected') {
+      const dev = liveDevice(msg.address);
+      if (!dev) return;
+      const ds = weakMapGet(BRAND, dev);
+      const gs = weakMapGet(BRAND, ds.gatt);
+      const wasConnected = gs.connected;
+      invalidateGatt(gs, msg.connGen);
+      if (wasConnected) {
+        const ev = new EventC('gattserverdisconnected', { bubbles: true });
+        apply(dispatchEvent, dev, [ev]);
+      }
+      return;
+    }
+    if (msg.kind === 'disabled') {
+      const it = apply(mapEntries, deviceCache, []);
+      for (let step = it.next(); !step.done; step = it.next()) {
+        const dev = weakRefDeref(step.value[1]);
+        if (dev) {
+          const gs = weakMapGet(BRAND, weakMapGet(BRAND, dev).gatt);
+          invalidateGatt(gs);
+        }
+      }
+      const opIt = apply(mapEntries, pendingOps, []);
+      for (let step = opIt.next(); !step.done; step = opIt.next()) {
+        step.value[1].reject(domException('NetworkError', 'Bluetooth simulation disabled.'));
+      }
+      apply(mapClear, pendingOps, []);
+    }
+  });
+
+  const makeProps = (p) => {
+    const obj = create(BluetoothCharacteristicProperties.prototype);
+    weakMapSet(BRAND, obj, {
+      __cls: 'BluetoothCharacteristicProperties',
+      broadcast: !!(p && p.broadcast),
+      read: !!(p && p.read),
+      writeWithoutResponse: !!(p && p.writeWithoutResponse),
+      write: !!(p && p.write),
+      notify: !!(p && p.notify),
+      indicate: !!(p && p.indicate),
+      authenticatedSignedWrites: !!(p && p.authenticatedSignedWrites),
+      reliableWrite: !!(p && p.reliableWrite),
+      writableAuxiliaries: !!(p && p.writableAuxiliaries),
+    });
+    return obj;
+  };
+
+  const makeService = (gattState, uuid) => {
+    const cached = apply(mapGet, gattState.servicesCache, [uuid]);
+    if (cached) return cached;
+    const svc = new BluetoothRemoteGATTService(token);
+    weakMapSet(BRAND, svc, {
+      __cls: 'BluetoothRemoteGATTService',
+      device: gattState.device,
+      address: gattState.address,
+      uuid,
+      isPrimary: true,
+      connGen: gattState.connGen,
+      charsCache: new MapC(),
+    });
+    apply(mapSet, gattState.servicesCache, [uuid, svc]);
+    return svc;
+  };
+
+  const makeCharacteristic = (svcState, info) => {
+    const cached = apply(mapGet, svcState.charsCache, [info.uuid]);
+    if (cached) return cached;
+    const ch = new BluetoothRemoteGATTCharacteristic(token);
+    weakMapSet(BRAND, ch, {
+      __cls: 'BluetoothRemoteGATTCharacteristic',
+      service: svcState.self,
+      address: svcState.address,
+      serviceUuid: svcState.uuid,
+      uuid: info.uuid,
+      properties: makeProps(info.properties),
+      value: null,
+      connGen: svcState.connGen,
+      descsCache: new MapC(),
+    });
+    apply(mapSet, svcState.charsCache, [info.uuid, ch]);
+    return ch;
+  };
+
+  const makeDescriptor = (chState, uuid) => {
+    const cached = apply(mapGet, chState.descsCache, [uuid]);
+    if (cached) return cached;
+    const desc = create(BluetoothRemoteGATTDescriptor.prototype);
+    weakMapSet(BRAND, desc, {
+      __cls: 'BluetoothRemoteGATTDescriptor',
+      characteristic: chState.self,
+      address: chState.address,
+      serviceUuid: chState.serviceUuid,
+      charUuid: chState.uuid,
+      uuid,
+      value: null,
+      connGen: chState.connGen,
+    });
+    apply(mapSet, chState.descsCache, [uuid, desc]);
+    return desc;
+  };
+
   class BluetoothRemoteGATTDescriptor {
     constructor() { throw illegal('BluetoothRemoteGATTDescriptor'); }
     get characteristic() { return brandOf(this, 'BluetoothRemoteGATTDescriptor', 'characteristic').characteristic; }
     get uuid() { return brandOf(this, 'BluetoothRemoteGATTDescriptor', 'uuid').uuid; }
     get value() { return brandOf(this, 'BluetoothRemoteGATTDescriptor', 'value').value; }
     readValue() {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTDescriptor', 'readValue');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTDescriptor', 'readValue');
+          const opId = nextOpId++;
+          N.defer(() => {
+            try {
+              const res = jsonParse(N.startDescOp(st.address, st.connGen, st.serviceUuid, st.charUuid, st.uuid, 'read', null, opId));
+              if (!res.ok) return reject(makeError(res.name, res.message));
+              apply(mapSet, pendingOps, [opId, {
+                resolve: (v) => {
+                  const dv = toDataView(v && v.data);
+                  st.value = dv;
+                  resolve(dv);
+                },
+                reject,
+              }]);
+            } catch (e) {
+              reject(e);
+            }
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     writeValue(value) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTDescriptor', 'writeValue');
-        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'writeValue' on 'BluetoothRemoteGATTDescriptor': 1 argument required.");
-        copyBufferSource(value, "Failed to execute 'writeValue' on 'BluetoothRemoteGATTDescriptor'");
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTDescriptor', 'writeValue');
+          if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'writeValue' on 'BluetoothRemoteGATTDescriptor': 1 argument required.");
+          const bytes = toByteArray(value, "Failed to execute 'writeValue' on 'BluetoothRemoteGATTDescriptor'");
+          const opId = nextOpId++;
+          N.defer(() => {
+            try {
+              const res = jsonParse(N.startDescOp(st.address, st.connGen, st.serviceUuid, st.charUuid, st.uuid, 'write', jsonStringify(bytes), opId));
+              if (!res.ok) return reject(makeError(res.name, res.message));
+              apply(mapSet, pendingOps, [opId, { resolve: () => resolve(undefined), reject }]);
+            } catch (e) {
+              reject(e);
+            }
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
   }
   idl(BluetoothRemoteGATTDescriptor, 'BluetoothRemoteGATTDescriptor');
 
   class BluetoothRemoteGATTCharacteristic extends EventTargetC {
-    constructor() { throw illegal('BluetoothRemoteGATTCharacteristic'); }
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BluetoothRemoteGATTCharacteristic');
+      super();
+    }
     get service() { return brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'service').service; }
     get uuid() { return brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'uuid').uuid; }
     get properties() { return brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'properties').properties; }
     get value() { return brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'value').value; }
     getDescriptor(descriptor) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'getDescriptor');
-        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getDescriptor' on 'BluetoothRemoteGATTCharacteristic': 1 argument required.");
-        resolveUuid(descriptor, DESCRIPTORS, 'getDescriptor');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'getDescriptor');
+          if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getDescriptor' on 'BluetoothRemoteGATTCharacteristic': 1 argument required.");
+          const uuid = resolveGattUuid(descriptor, DESCRIPTORS, 'getDescriptor', 'BluetoothRemoteGATTCharacteristic', 'Descriptor', 'descriptors', 'gatt.characteristic_user_description');
+          N.defer(() => {
+            const res = jsonParse(N.getDescriptors(st.address, st.connGen, st.serviceUuid, st.uuid, uuid));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            st.self = this;
+            resolve(makeDescriptor(st, res.uuids[0]));
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     getDescriptors(descriptor = undefined) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'getDescriptors');
-        if (descriptor !== undefined) resolveUuid(descriptor, DESCRIPTORS, 'getDescriptors');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'getDescriptors');
+          const uuid = descriptor !== undefined
+            ? resolveGattUuid(descriptor, DESCRIPTORS, 'getDescriptors', 'BluetoothRemoteGATTCharacteristic', 'Descriptor', 'descriptors', 'gatt.characteristic_user_description')
+            : null;
+          N.defer(() => {
+            const res = jsonParse(N.getDescriptors(st.address, st.connGen, st.serviceUuid, st.uuid, uuid));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            st.self = this;
+            const out = [];
+            for (let i = 0; i < res.uuids.length; i++) append(out, makeDescriptor(st, res.uuids[i]));
+            resolve(out);
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     readValue() {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'readValue');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'readValue');
+          const opId = nextOpId++;
+          N.defer(() => {
+            const res = jsonParse(N.startCharOp(st.address, st.connGen, st.serviceUuid, st.uuid, 'read', null, opId));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            apply(mapSet, pendingOps, [opId, {
+              resolve: (v) => {
+                const dv = toDataView(v && v.data);
+                st.value = dv;
+                const ev = new EventC('characteristicvaluechanged', { bubbles: true });
+                apply(dispatchEvent, this, [ev]);
+                resolve(dv);
+              },
+              reject,
+            }]);
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     writeValue(value) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'writeValue');
-        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'writeValue' on 'BluetoothRemoteGATTCharacteristic': 1 argument required.");
-        copyBufferSource(value, "Failed to execute 'writeValue' on 'BluetoothRemoteGATTCharacteristic'");
-        throw notSupported('Bluetooth GATT is not supported.');
-      });
+      return writeImpl(this, 'write', 'writeValue', arguments.length, value);
     }
     writeValueWithResponse(value) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'writeValueWithResponse');
-        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'writeValueWithResponse' on 'BluetoothRemoteGATTCharacteristic': 1 argument required.");
-        copyBufferSource(value, "Failed to execute 'writeValueWithResponse' on 'BluetoothRemoteGATTCharacteristic'");
-        throw notSupported('Bluetooth GATT is not supported.');
-      });
+      return writeImpl(this, 'write-with-response', 'writeValueWithResponse', arguments.length, value);
     }
     writeValueWithoutResponse(value) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'writeValueWithoutResponse');
-        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'writeValueWithoutResponse' on 'BluetoothRemoteGATTCharacteristic': 1 argument required.");
-        copyBufferSource(value, "Failed to execute 'writeValueWithoutResponse' on 'BluetoothRemoteGATTCharacteristic'");
-        throw notSupported('Bluetooth GATT is not supported.');
-      });
+      return writeImpl(this, 'write-without-response', 'writeValueWithoutResponse', arguments.length, value);
     }
     startNotifications() {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'startNotifications');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'startNotifications');
+          const opId = nextOpId++;
+          N.defer(() => {
+            const res = jsonParse(N.startCharOp(st.address, st.connGen, st.serviceUuid, st.uuid, 'subscribe-to-notifications', null, opId));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            apply(mapSet, pendingOps, [opId, { resolve: () => resolve(this), reject }]);
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     stopNotifications() {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'stopNotifications');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTCharacteristic', 'stopNotifications');
+          const opId = nextOpId++;
+          N.defer(() => {
+            const res = jsonParse(N.startCharOp(st.address, st.connGen, st.serviceUuid, st.uuid, 'unsubscribe-from-notifications', null, opId));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            apply(mapSet, pendingOps, [opId, { resolve: () => resolve(this), reject }]);
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
   }
+  const writeImpl = (self, opType, methodName, argc, value) => new PromiseC((resolve, reject) => {
+    try {
+      const st = brandOf(self, 'BluetoothRemoteGATTCharacteristic', methodName);
+      if (argc < 1) throw new TypeErrorC(`Failed to execute '${methodName}' on 'BluetoothRemoteGATTCharacteristic': 1 argument required.`);
+      const bytes = toByteArray(value, `Failed to execute '${methodName}' on 'BluetoothRemoteGATTCharacteristic'`);
+      const opId = nextOpId++;
+      N.defer(() => {
+        const res = jsonParse(N.startCharOp(st.address, st.connGen, st.serviceUuid, st.uuid, opType, jsonStringify(bytes), opId));
+        if (!res.ok) return reject(makeError(res.name, res.message));
+        if (!res.pending) return resolve(undefined);
+        apply(mapSet, pendingOps, [opId, { resolve: () => resolve(undefined), reject }]);
+      });
+    } catch (e) {
+      reject(e);
+    }
+  });
   handler(BluetoothRemoteGATTCharacteristic, 'characteristicvaluechanged', (o) => brandOf(o, 'BluetoothRemoteGATTCharacteristic', 'oncharacteristicvaluechanged'));
   idl(BluetoothRemoteGATTCharacteristic, 'BluetoothRemoteGATTCharacteristic');
 
   class BluetoothRemoteGATTService extends EventTargetC {
-    constructor() { throw illegal('BluetoothRemoteGATTService'); }
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BluetoothRemoteGATTService');
+      super();
+    }
     get device() { return brandOf(this, 'BluetoothRemoteGATTService', 'device').device; }
     get uuid() { return brandOf(this, 'BluetoothRemoteGATTService', 'uuid').uuid; }
     get isPrimary() { return brandOf(this, 'BluetoothRemoteGATTService', 'isPrimary').isPrimary; }
     getCharacteristic(characteristic) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTService', 'getCharacteristic');
-        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getCharacteristic' on 'BluetoothRemoteGATTService': 1 argument required.");
-        resolveUuid(characteristic, CHARACTERISTICS, 'getCharacteristic');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTService', 'getCharacteristic');
+          if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getCharacteristic' on 'BluetoothRemoteGATTService': 1 argument required.");
+          const uuid = resolveGattUuid(characteristic, CHARACTERISTICS, 'getCharacteristic', 'BluetoothRemoteGATTService', 'Characteristic', 'characteristics', 'aerobic_heart_rate_lower_limit');
+          N.defer(() => {
+            const res = jsonParse(N.getCharacteristics(st.address, st.connGen, st.uuid, uuid));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            st.self = this;
+            resolve(makeCharacteristic(st, res.characteristics[0]));
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     getCharacteristics(characteristic = undefined) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTService', 'getCharacteristics');
-        if (characteristic !== undefined) resolveUuid(characteristic, CHARACTERISTICS, 'getCharacteristics');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTService', 'getCharacteristics');
+          const uuid = characteristic !== undefined
+            ? resolveGattUuid(characteristic, CHARACTERISTICS, 'getCharacteristics', 'BluetoothRemoteGATTService', 'Characteristic', 'characteristics', 'aerobic_heart_rate_lower_limit')
+            : null;
+          N.defer(() => {
+            const res = jsonParse(N.getCharacteristics(st.address, st.connGen, st.uuid, uuid));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            st.self = this;
+            const out = [];
+            for (let i = 0; i < res.characteristics.length; i++) append(out, makeCharacteristic(st, res.characteristics[i]));
+            resolve(out);
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     getIncludedService(service) {
       return run(() => {
         brandOf(this, 'BluetoothRemoteGATTService', 'getIncludedService');
         if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getIncludedService' on 'BluetoothRemoteGATTService': 1 argument required.");
-        resolveUuid(service, SERVICES, 'getIncludedService');
-        throw notSupported('Bluetooth GATT is not supported.');
+        resolveGattUuid(service, SERVICES, 'getIncludedService', 'BluetoothRemoteGATTService', 'Service', 'services', 'alert_notification');
+        throw notFound('No Included Services found in service.');
       });
     }
     getIncludedServices(service = undefined) {
       return run(() => {
         brandOf(this, 'BluetoothRemoteGATTService', 'getIncludedServices');
-        if (service !== undefined) resolveUuid(service, SERVICES, 'getIncludedServices');
-        throw notSupported('Bluetooth GATT is not supported.');
+        if (service !== undefined) resolveGattUuid(service, SERVICES, 'getIncludedServices', 'BluetoothRemoteGATTService', 'Service', 'services', 'alert_notification');
+        throw notFound('No Included Services found in service.');
       });
     }
   }
@@ -571,43 +907,106 @@
   class BluetoothRemoteGATTServer {
     constructor() { throw illegal('BluetoothRemoteGATTServer'); }
     get device() { return brandOf(this, 'BluetoothRemoteGATTServer', 'device').device; }
-    get connected() { return brandOf(this, 'BluetoothRemoteGATTServer', 'connected').connected; }
+    get connected() {
+      const st = brandOf(this, 'BluetoothRemoteGATTServer', 'connected');
+      return st.connected && jsonParse(N.connStatus(st.address)).connected;
+    }
     connect() {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTServer', 'connect');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTServer', 'connect');
+          const opId = nextOpId++;
+          N.defer(() => {
+            const res = jsonParse(N.gattConnect(st.address, opId));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            if (res.done) {
+              st.connected = true;
+              st.connGen = res.connGen;
+              return resolve(this);
+            }
+            apply(mapSet, pendingOps, [opId, {
+              resolve: (v) => {
+                st.connected = true;
+                st.connGen = v.connGen;
+                resolve(this);
+              },
+              reject,
+            }]);
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     disconnect() {
-      brandOf(this, 'BluetoothRemoteGATTServer', 'disconnect').connected = false;
+      const st = brandOf(this, 'BluetoothRemoteGATTServer', 'disconnect');
+      const wasConnected = st.connected;
+      invalidateGatt(st);
+      N.gattDisconnect(st.address);
+      if (wasConnected) {
+        const ev = new EventC('gattserverdisconnected', { bubbles: true });
+        apply(dispatchEvent, st.device, [ev]);
+      }
     }
     getPrimaryService(service) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTServer', 'getPrimaryService');
-        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getPrimaryService' on 'BluetoothRemoteGATTServer': 1 argument required.");
-        resolveUuid(service, SERVICES, 'getPrimaryService');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTServer', 'getPrimaryService');
+          if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getPrimaryService' on 'BluetoothRemoteGATTServer': 1 argument required.");
+          const uuid = resolveGattUuid(service, SERVICES, 'getPrimaryService', 'BluetoothRemoteGATTServer', 'Service', 'services', 'alert_notification');
+          N.defer(() => {
+            if (!st.connected) {
+              return reject(domException('NetworkError', 'GATT Server is disconnected. Cannot retrieve services. (Re)connect first with `device.gatt.connect`.'));
+            }
+            const res = jsonParse(N.getPrimaryServices(st.address, st.connGen, uuid));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            resolve(makeService(st, res.uuids[0]));
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     getPrimaryServices(service = undefined) {
-      return run(() => {
-        brandOf(this, 'BluetoothRemoteGATTServer', 'getPrimaryServices');
-        if (service !== undefined) resolveUuid(service, SERVICES, 'getPrimaryServices');
-        throw notSupported('Bluetooth GATT is not supported.');
+      return new PromiseC((resolve, reject) => {
+        try {
+          const st = brandOf(this, 'BluetoothRemoteGATTServer', 'getPrimaryServices');
+          const uuid = service !== undefined
+            ? resolveGattUuid(service, SERVICES, 'getPrimaryServices', 'BluetoothRemoteGATTServer', 'Service', 'services', 'alert_notification')
+            : null;
+          N.defer(() => {
+            if (!st.connected) {
+              return reject(domException('NetworkError', 'GATT Server is disconnected. Cannot retrieve services. (Re)connect first with `device.gatt.connect`.'));
+            }
+            const res = jsonParse(N.getPrimaryServices(st.address, st.connGen, uuid));
+            if (!res.ok) return reject(makeError(res.name, res.message));
+            const out = [];
+            for (let i = 0; i < res.uuids.length; i++) append(out, makeService(st, res.uuids[i]));
+            resolve(out);
+          });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
   }
   idl(BluetoothRemoteGATTServer, 'BluetoothRemoteGATTServer');
 
   class BluetoothDevice extends EventTargetC {
-    constructor() { throw illegal('BluetoothDevice'); }
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BluetoothDevice');
+      super();
+    }
     get id() { return brandOf(this, 'BluetoothDevice', 'id').id; }
     get name() { return brandOf(this, 'BluetoothDevice', 'name').name; }
     get gatt() { return brandOf(this, 'BluetoothDevice', 'gatt').gatt; }
     get watchingAdvertisements() { return brandOf(this, 'BluetoothDevice', 'watchingAdvertisements').watching; }
     forget() {
       return run(() => {
-        brandOf(this, 'BluetoothDevice', 'forget');
+        const st = brandOf(this, 'BluetoothDevice', 'forget');
+        N.forgetDevice(st.address);
+        const gs = weakMapGet(BRAND, st.gatt);
+        invalidateGatt(gs);
         return undefined;
       });
     }
@@ -708,11 +1107,173 @@
   idl(BluetoothLEScanPermissionResult, 'BluetoothLEScanPermissionResult');
 
   // ---- Bluetooth ------------------------------------------------------------------------------
-  const checkAccess = () => {
-    if (!N.active()) throw security('The document is not fully active.');
-    if (N.opaqueTop()) throw security('Access to Web Bluetooth API is denied from an opaque origin.');
-    if (!N.allowed(true)) throw security('Access to the feature "bluetooth" is disallowed by permissions policy.');
+  const checkAccess = (what) => {
+    if (!N.active()) throw security(`Failed to execute '${what}' on 'Bluetooth': The document is not fully active.`);
+    if (N.opaqueTop()) throw security(`Failed to execute '${what}' on 'Bluetooth': Access to Web Bluetooth API is denied from an opaque origin.`);
+    if (!N.allowed(true)) throw security(`Failed to execute '${what}' on 'Bluetooth': Access to the feature "bluetooth" is disallowed by permissions policy.`);
   };
+
+  const iterateArray = (val, fn, what) => {
+    if (!isObj(val) || typeof val[symbolIterator] !== 'function') {
+      throw new TypeErrorC(`Failed to execute 'requestDevice' on 'Bluetooth': ${what} is not iterable.`);
+    }
+    const out = [];
+    const it = val[symbolIterator]();
+    for (let step = it.next(); !step.done; step = it.next()) append(out, fn(step.value));
+    return out;
+  };
+
+  const canonicalizeDataFilter = (entry, what) => {
+    if (!isObj(entry)) throw new TypeErrorC(`Failed to execute 'requestDevice' on 'Bluetooth': Invalid ${what} filter.`);
+    const hasPrefix = entry.dataPrefix !== undefined;
+    const hasMask = entry.mask !== undefined;
+    let dataPrefix = [];
+    if (hasPrefix) {
+      dataPrefix = toByteArray(entry.dataPrefix, "Failed to execute 'requestDevice' on 'Bluetooth'");
+      if (dataPrefix.length === 0) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'dataPrefix' cannot be empty.");
+      }
+    }
+    let mask = [];
+    if (hasMask) {
+      if (!hasPrefix) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'mask' requires 'dataPrefix'.");
+      }
+      mask = toByteArray(entry.mask, "Failed to execute 'requestDevice' on 'Bluetooth'");
+      if (mask.length !== dataPrefix.length) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'mask' size must equal 'dataPrefix' size.");
+      }
+    } else if (hasPrefix) {
+      for (let i = 0; i < dataPrefix.length; i++) append(mask, 0xff);
+    }
+    return { dataPrefix, mask };
+  };
+
+  const canonicalizeFilter = (f) => {
+    if (!isObj(f)) throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Filter must be an object.");
+    const out = { services: null, name: null, namePrefix: null, manufacturerData: [], serviceData: [] };
+    let hasMember = false;
+    if (f.services !== undefined) {
+      hasMember = true;
+      out.services = iterateArray(
+        f.services,
+        (u) => resolveGattUuid(u, SERVICES, 'requestDevice', 'Bluetooth', 'Service', 'services', 'alert_notification'),
+        "'services'"
+      );
+      if (out.services.length === 0) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'services' member must be non-empty.");
+      }
+    }
+    if (f.name !== undefined) {
+      hasMember = true;
+      const s = StringC(f.name);
+      if (utf8ByteLength(s) > 248) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': A device name can't be longer than 248 bytes.");
+      }
+      out.name = s;
+    }
+    if (f.namePrefix !== undefined) {
+      hasMember = true;
+      const s = StringC(f.namePrefix);
+      if (s.length === 0) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'namePrefix' cannot be empty.");
+      }
+      if (utf8ByteLength(s) > 248) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': A device name can't be longer than 248 bytes.");
+      }
+      out.namePrefix = s;
+    }
+    if (f.manufacturerData !== undefined) {
+      hasMember = true;
+      const seenCompanies = new MapC();
+      out.manufacturerData = iterateArray(f.manufacturerData, (m) => {
+        if (!isObj(m) || m.companyIdentifier === undefined) {
+          throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'companyIdentifier' is required.");
+        }
+        const n = NumberC(m.companyIdentifier);
+        if (!isFiniteC(n) || n < 0 || n > 65535) {
+          throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Value is outside the 'unsigned short' value range.");
+        }
+        const companyIdentifier = mathTrunc(n);
+        if (apply(mapHas, seenCompanies, [companyIdentifier])) {
+          throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Manufacturer data company identifier must be unique.");
+        }
+        apply(mapSet, seenCompanies, [companyIdentifier, true]);
+        const df = canonicalizeDataFilter(m, 'manufacturerData');
+        return { companyIdentifier, dataPrefix: df.dataPrefix, mask: df.mask };
+      }, "'manufacturerData'");
+      if (out.manufacturerData.length === 0) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'manufacturerData' member must be non-empty.");
+      }
+    }
+    if (f.serviceData !== undefined) {
+      hasMember = true;
+      const seenServices = new MapC();
+      out.serviceData = iterateArray(f.serviceData, (sd) => {
+        if (!isObj(sd) || sd.service === undefined) {
+          throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'service' is required.");
+        }
+        const service = resolveGattUuid(sd.service, SERVICES, 'requestDevice', 'Bluetooth', 'Service', 'services', 'alert_notification');
+        if (apply(mapHas, seenServices, [service])) {
+          throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Service data UUID must be unique.");
+        }
+        apply(mapSet, seenServices, [service, true]);
+        const df = canonicalizeDataFilter(sd, 'serviceData');
+        return { service, dataPrefix: df.dataPrefix, mask: df.mask };
+      }, "'serviceData'");
+      if (out.serviceData.length === 0) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'serviceData' member must be non-empty.");
+      }
+    }
+    if (!hasMember) {
+      throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': A filter must restrict the devices in some way.");
+    }
+    return out;
+  };
+
+  const canonicalizeOptions = (opts) => {
+    const acceptAll = !!opts.acceptAllDevices;
+    const hasFilters = opts.filters !== undefined;
+    if (opts.exclusionFilters !== undefined && !hasFilters) {
+      throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'filters' member must be present if 'exclusionFilters' is present.");
+    }
+    if (acceptAll === hasFilters) {
+      throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Either 'filters' should be present or 'acceptAllDevices' should be true, but not both.");
+    }
+    let filters = [];
+    if (hasFilters) {
+      filters = iterateArray(opts.filters, canonicalizeFilter, "'filters'");
+      if (filters.length === 0) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'filters' member must be non-empty to find any devices.");
+      }
+    }
+    let exclusionFilters = [];
+    if (opts.exclusionFilters !== undefined) {
+      exclusionFilters = iterateArray(opts.exclusionFilters, canonicalizeFilter, "'exclusionFilters'");
+      if (exclusionFilters.length === 0) {
+        throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': 'exclusionFilters' member must be non-empty to exclude any device.");
+      }
+    }
+    let optionalServices = [];
+    if (opts.optionalServices !== undefined) {
+      optionalServices = iterateArray(
+        opts.optionalServices,
+        (u) => resolveGattUuid(u, SERVICES, 'requestDevice', 'Bluetooth', 'Service', 'services', 'alert_notification'),
+        "'optionalServices'"
+      );
+    }
+    if (opts.optionalManufacturerData !== undefined) {
+      iterateArray(opts.optionalManufacturerData, (cid) => {
+        const n = NumberC(cid);
+        if (!isFiniteC(n) || n < 0 || n > 65535) {
+          throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Value is outside the 'unsigned short' value range.");
+        }
+        return mathTrunc(n);
+      }, "'optionalManufacturerData'");
+    }
+    return { filters, exclusionFilters, acceptAllDevices: acceptAll, optionalServices };
+  };
+
   class Bluetooth extends EventTargetC {
     constructor(...args) {
       if (args[0] !== token) throw illegal('Bluetooth');
@@ -725,7 +1286,7 @@
         brandOf(this, 'Bluetooth', 'getAvailability');
         return N.whenActivated(() => {
           if (!N.active() || N.opaqueTop() || !N.allowed(false)) return false;
-          return false;
+          return N.getAvailability();
         });
       });
     }
@@ -733,32 +1294,45 @@
       return run(() => {
         brandOf(this, 'Bluetooth', 'getDevices');
         return N.whenActivated(() => {
-          checkAccess();
-          return [];
+          checkAccess('getDevices');
+          const list = jsonParse(N.getDevices());
+          const out = [];
+          for (let i = 0; i < list.length; i++) append(out, getOrCreateDevice(list[i]));
+          return out;
         });
       });
     }
     requestDevice(options = {}) {
-      return run(() => {
-        brandOf(this, 'Bluetooth', 'requestDevice');
-        return N.whenActivated(() => {
-          checkAccess();
+      return new PromiseC((resolve, reject) => {
+        try {
+          brandOf(this, 'Bluetooth', 'requestDevice');
+          checkAccess('requestDevice');
+          if (!N.hasActivation()) {
+            throw security("Failed to execute 'requestDevice' on 'Bluetooth': Must be handling a user gesture to show a permission request.");
+          }
           const opts = options === undefined || options === null ? {} : options;
           if (!isObj(opts)) throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': The provided value is not of type 'RequestDeviceOptions'.");
-          const acceptAll = !!opts.acceptAllDevices;
-          const hasFilters = opts.filters !== undefined;
-          if (acceptAll === hasFilters) {
-            throw new TypeErrorC("Failed to execute 'requestDevice' on 'Bluetooth': Either 'filters' should be present or 'acceptAllDevices' should be true, but not both.");
+          const canon = canonicalizeOptions(opts);
+          const opId = nextOpId++;
+          apply(mapSet, pendingOps, [opId, {
+            resolve: (info) => resolve(getOrCreateDevice(info)),
+            reject,
+          }]);
+          const res = jsonParse(N.requestDevice(jsonStringify(canon), opId));
+          if (!res.ok) {
+            apply(mapDelete, pendingOps, [opId]);
+            reject(makeError(res.name, res.message));
           }
-          throw notFound('User cancelled the requestDevice() chooser.');
-        });
+        } catch (e) {
+          reject(e);
+        }
       });
     }
     requestLEScan(options = {}) {
       return run(() => {
         brandOf(this, 'Bluetooth', 'requestLEScan');
         return N.whenActivated(() => {
-          checkAccess();
+          checkAccess('requestLEScan');
           const opts = options === undefined || options === null ? {} : options;
           if (!isObj(opts)) throw new TypeErrorC("Failed to execute 'requestLEScan' on 'Bluetooth': The provided value is not of type 'BluetoothLEScanOptions'.");
           throw notSupported('Bluetooth LE scanning is not supported.');

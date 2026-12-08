@@ -208,4 +208,81 @@ const emulationCommands = {
   },
 };
 
-export const commands = { ...logCommands, ...permissionCommands, ...emulationCommands };
+// ---- bluetooth
+
+const BT_EVENTS = [
+  ['request_device_prompt_updated', 'BluetoothEmulation.requestDevicePromptUpdated'],
+  ['gatt_connection_attempted', 'BluetoothEmulation.gattConnectionAttempted'],
+  ['characteristic_event_generated', 'BluetoothEmulation.characteristicEventGenerated'],
+  ['descriptor_event_generated', 'BluetoothEmulation.descriptorEventGenerated'],
+];
+
+function btTable(ctx) {
+  return ctx.shared('bidi.bluetooth', () => {
+    const t = { subs: new Map(), next: 1, seq: 0, attached: new Set(), ctxId: new Map(), chain: Promise.resolve() };
+    const deliver = (eventName, page, raw) => {
+      const { pageId: _ignored, ...rest } = raw ?? {};
+      const payload = { context: String(t.ctxId.get(page) ?? ''), ...rest };
+      t.chain = t.chain.then(async () => {
+        const subs = [...t.subs.values()].filter((s) => s.eventName === eventName && (!s.pages || s.pages.has(page)));
+        const id = ++t.seq;
+        for (const s of subs) await ctx.emit(s.frame, `bidi.bluetooth.${eventName}`, { id, payload });
+      }).catch(() => {});
+    };
+    t.attach = async (page) => {
+      if (t.attached.has(page)) return;
+      t.attached.add(page);
+      t.ctxId.set(page, t.ctxId.size + 1);
+      const s = await ctx.sessionOf(page);
+      for (const [bidiName, cdpName] of BT_EVENTS) {
+        s.on(cdpName, (e) => deliver(bidiName, page, e));
+      }
+      await s.send('BluetoothEmulation.enableEvents');
+    };
+    ctx.context.on('page', (page) => {
+      if ([...t.subs.values()].some((x) => !x.pages)) t.attach(page).catch(() => {});
+    });
+    return t;
+  });
+}
+
+async function btSend(ctx, method, params = {}) {
+  const { context, ...rest } = params ?? {};
+  const [page] = await targets(ctx, context != null ? { contexts: [context] } : {});
+  const s = page === ctx.page ? await ctx.session() : await ctx.context.newCDPSession(page);
+  try {
+    return await s.send(`BluetoothEmulation.${method}`, rest);
+  } finally {
+    if (page !== ctx.page) await s.detach().catch(() => {});
+  }
+}
+
+const bluetoothCommands = {
+  'bidi.bluetooth.handle_request_device_prompt': (ctx, [p]) => btSend(ctx, 'handleRequestDevicePrompt', p),
+  'bidi.bluetooth.simulate_adapter': (ctx, [p]) => btSend(ctx, 'simulateAdapter', p),
+  'bidi.bluetooth.disable_simulation': (ctx, [p]) => btSend(ctx, 'disableSimulation', p),
+  'bidi.bluetooth.simulate_preconnected_peripheral': (ctx, [p]) => btSend(ctx, 'simulatePreconnectedPeripheral', p),
+  'bidi.bluetooth.simulate_gatt_connection_response': (ctx, [p]) => btSend(ctx, 'simulateGattConnectionResponse', p),
+  'bidi.bluetooth.simulate_gatt_disconnection': (ctx, [p]) => btSend(ctx, 'simulateGattDisconnection', p),
+  'bidi.bluetooth.simulate_service': (ctx, [p]) => btSend(ctx, 'simulateService', p),
+  'bidi.bluetooth.simulate_characteristic': (ctx, [p]) => btSend(ctx, 'simulateCharacteristic', p),
+  'bidi.bluetooth.simulate_characteristic_response': (ctx, [p]) => btSend(ctx, 'simulateCharacteristicResponse', p),
+  'bidi.bluetooth.simulate_descriptor': (ctx, [p]) => btSend(ctx, 'simulateDescriptor', p),
+  'bidi.bluetooth.simulate_descriptor_response': (ctx, [p]) => btSend(ctx, 'simulateDescriptorResponse', p),
+};
+
+for (const [ev] of BT_EVENTS) {
+  bluetoothCommands[`bidi.bluetooth.${ev}.subscribe`] = async (ctx, [params]) => {
+    const t = btTable(ctx);
+    const pages = params && params.contexts === null ? null : new Set(await targets(ctx, params));
+    const id = t.next++;
+    t.subs.set(id, { id, eventName: ev, frame: ctx.frame, pages });
+    await Promise.all([...(pages ?? ctx.context.pages())].map((page) => t.attach(page).catch(() => {})));
+    return { id };
+  };
+  bluetoothCommands[`bidi.bluetooth.${ev}.unsubscribe`] = async (ctx, [id]) => {
+    btTable(ctx).subs.delete(id);
+  };
+}
+
+export const commands = { ...logCommands, ...permissionCommands, ...emulationCommands, ...bluetoothCommands };

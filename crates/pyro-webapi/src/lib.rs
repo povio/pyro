@@ -81,6 +81,7 @@ pub(crate) mod pointer_lock;
 pub mod permissions_policy;
 mod battery;
 mod bluetooth;
+mod bluetooth_emulation;
 mod gamepad;
 mod wake_lock;
 mod webmcp;

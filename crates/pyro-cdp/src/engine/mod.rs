@@ -38,6 +38,7 @@ mod virtual_time;
 mod wallet;
 mod webauthn;
 mod fedcm;
+mod bluetooth;
 mod worker;
 #[cfg(not(feature = "render"))]
 mod screenshot {
@@ -366,6 +367,8 @@ pub(crate) struct Session {
     pub(crate) webauthn_enabled: bool,
     /// `FedCm.enable` of this session: it receives the FedCM dialog's events and its commands answer the dialog.
     pub(crate) fedcm_enabled: bool,
+    /// `BluetoothEmulation.enableEvents` of this session: it receives Bluetooth BiDi simulation events.
+    pub(crate) bluetooth_enabled: bool,
     /// Runtime.addBinding names: their calls are reported to this session.
     pub(crate) bindings: Vec<String>,
     fetch: fetch::FetchSession,
@@ -1013,6 +1016,7 @@ impl EngineHost {
         self.flush_fetch();
         self.flush_webauthn();
         self.flush_fedcm();
+        self.flush_bluetooth();
         self.poll_coverage();
         // `Pyro.run` request steps wait on the log these observations fill.
         if self.waiters.log_changed {
@@ -1091,6 +1095,7 @@ impl EngineHost {
             "Security" => self.security_domain(action, cmd),
             "WebAuthn" => self.webauthn_domain(action, cmd),
             "FedCm" => self.fedcm_domain(action, cmd),
+            "BluetoothEmulation" => self.bluetooth_domain(action, cmd),
             "Accessibility" => self.accessibility_domain(action, cmd),
             "Profiler" => self.profiler_domain(action, cmd),
             "Debugger" => self.debugger_domain(action, cmd),
@@ -1754,15 +1759,17 @@ impl Host for EngineHost {
         }
         let mut webauthn = false;
         let mut fedcm = false;
+        let mut bluetooth = false;
         for session in &state.sessions {
             self.pending.cancel_session(session);
             if let Some(session) = self.sessions.remove(session) {
                 webauthn |= session.webauthn_enabled;
                 fedcm |= session.fedcm_enabled;
+                bluetooth |= session.bluetooth_enabled;
                 session.handles.borrow_mut().clear();
             }
         }
-        if webauthn || fedcm {
+        if webauthn || fedcm || bluetooth {
             let services = self.thread.browser.page(state.id).and_then(|p| self.thread.browser.context_services(p.context));
             if let Some(services) = services {
                 if webauthn {
@@ -1770,6 +1777,9 @@ impl Host for EngineHost {
                 }
                 if fedcm {
                     self.fedcm_release(state.context, &services);
+                }
+                if bluetooth {
+                    self.bluetooth_release(state.context, &services);
                 }
             }
         }
@@ -1813,6 +1823,7 @@ impl Host for EngineHost {
                 intercept_file_chooser: false,
                 webauthn_enabled: false,
                 fedcm_enabled: false,
+                bluetooth_enabled: false,
                 bindings: Vec::new(),
                 fetch: fetch::FetchSession::default(),
                 handles: Rc::new(RefCell::new(HandleTable::new(self.handle_budget.clone()))),
@@ -1891,6 +1902,7 @@ impl Host for EngineHost {
         self.coverage_session_detached(page, session_id);
         let webauthn = self.sessions.get(session_id).is_some_and(|s| s.webauthn_enabled);
         let fedcm = self.sessions.get(session_id).is_some_and(|s| s.fedcm_enabled);
+        let bluetooth = self.sessions.get(session_id).is_some_and(|s| s.bluetooth_enabled);
         if let Some(session) = self.sessions.remove(session_id) {
             session.handles.borrow_mut().clear();
         }
@@ -1900,6 +1912,9 @@ impl Host for EngineHost {
         }
         if fedcm {
             self.fedcm_session_gone(page);
+        }
+        if bluetooth {
+            self.bluetooth_session_gone(page);
         }
         self.update_runtime_wanted();
         self.update_network_subscriptions();
