@@ -1325,6 +1325,13 @@ impl ElementData {
         }
     }
 
+    pub fn canvas_data_mut(&mut self) -> Option<&mut CanvasData> {
+        match &mut self.special_data {
+            SpecialElementData::Canvas(data) => Some(&mut **data),
+            _ => None,
+        }
+    }
+
     pub fn sub_doc_data(&self) -> Option<&dyn Document> {
         match &self.special_data {
             SpecialElementData::SubDocument(data) => Some(data.as_ref()),
@@ -1798,6 +1805,7 @@ impl ImageResourceData {
 #[derive(Debug, Clone)]
 pub struct CanvasData {
     pub custom_paint_source_id: u64,
+    pub placeholder_size: Option<(u32, u32)>,
 }
 
 impl std::fmt::Debug for SpecialElementData {

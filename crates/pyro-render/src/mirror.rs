@@ -379,6 +379,18 @@ impl Mirror {
         Ok(mirror)
     }
 
+    pub(crate) fn apply_canvas_placeholders(&mut self, placeholders: &[(u64, (u32, u32))]) {
+        if placeholders.is_empty() {
+            return;
+        }
+        let mut m = self.doc.mutate();
+        for &(key, size) in placeholders {
+            if let Some(id) = lookup_node(&self.dom_slots, &self.extra_nodes, key) {
+                m.set_canvas_placeholder_size(id, Some(size));
+            }
+        }
+    }
+
     /// Builds the document directly from a zero-copy `Dom::visit_render_tree` stream
     /// without allocating an intermediate `RenderTree` (`Vec<RenderNode>`) or `Vec<(QualName, String)>`.
     pub(crate) fn build_from_visit(

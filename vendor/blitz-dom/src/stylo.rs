@@ -2952,7 +2952,14 @@ impl Node {
                     _ => None,
                 }
             };
-            if let (Some(w), Some(h)) = (dimension(local_name!("width")), dimension(local_name!("height"))) {
+            let (w, h) = if *tag == local_name!("canvas")
+                && let Some((pw, ph)) = elem.canvas_data().and_then(|c| c.placeholder_size)
+            {
+                (Some(pw as f32), Some(ph as f32))
+            } else {
+                (dimension(local_name!("width")), dimension(local_name!("height")))
+            };
+            if let (Some(w), Some(h)) = (w, h) {
                 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
                 use style::values::generics::ratio::Ratio;
                 use style::values::specified::NonNegativeNumber;

@@ -1276,13 +1276,22 @@ fn visited_dependent_filter(dom: &pyro_dom::Dom, el: NodeId, markup: &str) -> bo
     false
 }
 
-/// A canvas element's bitmap size: its `width`/`height` attributes.
-fn canvas_size(page: &PageDom, canvas: NodeId) -> (u32, u32) {
+/// A canvas element's content-attribute bitmap size (`width`/`height` attributes).
+fn canvas_attr_size(page: &PageDom, canvas: NodeId) -> (u32, u32) {
     let dom = page.dom.borrow();
     let attr = |name: &str, default: u32| {
         crate::html::canvas_dimension(dom.get_attribute(canvas, name).ok().flatten().as_deref(), default)
     };
     (attr("width", 300), attr("height", 150))
+}
+
+/// A canvas element's bitmap size: its placeholder's size if transferred to an
+/// OffscreenCanvas, else its `width`/`height` attributes.
+fn canvas_size(page: &PageDom, canvas: NodeId) -> (u32, u32) {
+    if let Some(frame) = placeholder_frame(page, canvas) {
+        return (frame.width, frame.height);
+    }
+    canvas_attr_size(page, canvas)
 }
 
 #[derive(Clone, Copy)]
@@ -4044,6 +4053,13 @@ impl ContextData {
             };
             let shift = baseline_shift(state.text_baseline, &layout);
             let ink = layout.ink.unwrap_or_default();
+            let font_size = state.font.size;
+            let (em_ascent, em_descent) = if ascent + descent > 0.0 {
+                let em_asc = font_size * ascent / (ascent + descent);
+                (em_asc, font_size - em_asc)
+            } else {
+                (font_size / 2.0, font_size / 2.0)
+            };
             let values = [
                 width,
                 -(start + ink.x0),
@@ -4052,8 +4068,8 @@ impl ContextData {
                 descent + shift,
                 -ink.y0 - shift,
                 ink.y1 + shift,
-                ascent - shift,
-                descent + shift,
+                em_ascent - shift,
+                em_descent + shift,
                 hanging_baseline(&layout) - shift,
                 -shift,
                 ideographic_baseline(&layout) - shift,
@@ -4608,13 +4624,14 @@ fn sync_placeholder_sizes(page: &PageDom) {
                     let frame = placeholder.frame();
                     (frame.width, frame.height)
                 };
-                (canvas_size(page, *canvas) != (w, h)).then_some((*canvas, w, h))
+                (canvas_attr_size(page, *canvas) != (w, h)).then_some((*canvas, w, h))
             })
             .collect()
     };
     for (canvas, w, h) in resized {
-        let (cw, ch) = canvas_size(page, canvas);
+        let (cw, ch) = canvas_attr_size(page, canvas);
         let mut dom = page.dom.borrow_mut();
+        dom.set_canvas_placeholder_size(canvas, w, h);
         if cw != w {
             let _ = dom.set_attribute(canvas, "width", &w.to_string());
         }
@@ -4697,6 +4714,7 @@ pub(crate) fn transfer_control_to_offscreen<'s>(
         owner: Some(crate::html_in_canvas::owner_key(page, canvas)),
     });
     page.canvas_placeholders.borrow_mut().push((canvas, placeholder.clone()));
+    page.dom.borrow_mut().set_canvas_placeholder_size(canvas, w, h);
     page.canvas_used.set(true);
     let handle = placeholder_object(s, placeholder)?;
     // "transferControlToOffscreen" steps: the OffscreenCanvas inherits the canvas's language and direction.

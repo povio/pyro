@@ -756,6 +756,7 @@ impl BlitzGeometry {
                             let mut r = r.try_borrow_mut().ok()?;
                             let r = r.as_mut()?;
                             guarded(r, self.page, |r| {
+                                r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                                 r.sync_dom_fast(
                                     self.page,
                                     &changes,
@@ -812,6 +813,7 @@ impl BlitzGeometry {
                             if let Some(frames) = frames.as_ref() {
                                 r.set_frame_table(self.page, frames.clone());
                             }
+                            r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                             r.sync_delta_with_anchors(
                                 self.page,
                                 &ops,
@@ -845,6 +847,7 @@ impl BlitzGeometry {
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                     let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
                         let t = pyro_render::profiling::on().then(Instant::now);
                         let sheets = RefCell::new(HashMap::new());
@@ -876,6 +879,7 @@ impl BlitzGeometry {
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                     if style_only {
                         r.sync_style(&snap, &fetcher).ok()
                     } else {

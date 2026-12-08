@@ -2919,6 +2919,16 @@ impl LayoutPassState<'_> {
                                 && let Some((w, h)) = cross_fade_natural_size(cf, element_data.content_cross_fade_images(), style_ref)
                             {
                                 (IntrinsicSizes { width: Some(w), height: Some(h), ratio: Some(w / h) }, DEFAULT_OBJECT_SIZE)
+                            } else if let Some((w, h)) = element_data.canvas_data().and_then(|c| c.placeholder_size) {
+                                let (w, h) = (w as f32, h as f32);
+                                (
+                                    IntrinsicSizes {
+                                        width: Some(w),
+                                        height: Some(h),
+                                        ratio: (w > 0.0 && h > 0.0).then_some(w / h),
+                                    },
+                                    DEFAULT_OBJECT_SIZE,
+                                )
                             } else {
                                 tag_intrinsic_sizes(element_data, attr_size)
                             }

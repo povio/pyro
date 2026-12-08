@@ -1094,6 +1094,28 @@ impl DocumentMutator<'_> {
         self.mutations_occurred |= node_is_in_document;
     }
 
+    /// Sets the OffscreenCanvas placeholder intrinsic size on a `<canvas>` element.
+    pub fn set_canvas_placeholder_size(&mut self, node_id: NodeId, size: Option<(u32, u32)>) -> bool {
+        let Some(el) = self.doc.nodes[node_id].element_data_mut() else {
+            return false;
+        };
+        let current = el.canvas_data().and_then(|c| c.placeholder_size);
+        if current == size {
+            return false;
+        }
+        if let Some(canvas) = el.canvas_data_mut() {
+            canvas.placeholder_size = size;
+        } else if let Some(s) = size {
+            el.special_data = SpecialElementData::Canvas(Box::new(CanvasData {
+                custom_paint_source_id: 0,
+                placeholder_size: Some(s),
+            }));
+        }
+        self.doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+        self.mutations_occurred |= self.doc.nodes[node_id].flags.is_in_document();
+        true
+    }
+
     /// Remove the node from it's parent but don't drop it
     pub fn remove_node(&mut self, node_id: NodeId) {
         // A removed element inside a `:has()` argument changes its anchors.
@@ -2680,6 +2702,7 @@ impl<'doc> DocumentMutator<'doc> {
                 self.recompute_is_animating = true;
                 let canvas_data = SpecialElementData::Canvas(Box::new(CanvasData {
                     custom_paint_source_id,
+                    placeholder_size: None,
                 }));
                 node.element_data_mut().unwrap().special_data = canvas_data;
             }

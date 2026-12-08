@@ -1286,6 +1286,8 @@ pub struct Renderer {
     /// pyro: each page's focused scroll marker group (its scroll container's key, and whether the
     /// focus ring shows) as last told ([`Renderer::set_focused_scroll_group`]).
     focused_scroll_group: PageMap<(u64, bool)>,
+    /// OffscreenCanvas placeholder intrinsic sizes (`(render_key, (w, h))`), by page.
+    canvas_placeholders: PageMap<Vec<(u64, (u32, u32))>>,
     /// pyro: the pages whose selection changed what `content-visibility: auto` holds relevant
     /// since the last [`Renderer::set_interaction_states`].
     cv_selection_changed: std::collections::HashSet<u64>,
@@ -1735,6 +1737,7 @@ impl Renderer {
             timeline_scroll: PageMap::default(),
             pointer: PageMap::default(),
             focused_scroll_group: PageMap::default(),
+            canvas_placeholders: PageMap::default(),
             cv_selection_changed: Default::default(),
             scroll_directions: PageMap::default(),
             snapped: PageMap::default(),
@@ -2418,7 +2421,14 @@ impl Renderer {
                     None => m.apply(&live.tree, &snap.sheets),
                 };
                 match res {
-                    Ok(mutations) => return MirrorStats { rebuilt: None, mutations, pages: self.mirrors.len() as u32 },
+                    Ok(mutations) => {
+                        if let (Some(m), Some(placeholders)) =
+                            (self.mirrors.get_mut(&live.page), self.canvas_placeholders.get(&live.page))
+                        {
+                            m.apply_canvas_placeholders(placeholders);
+                        }
+                        return MirrorStats { rebuilt: None, mutations, pages: self.mirrors.len() as u32 };
+                    }
                     Err(reason) => Some(reason),
                 }
             }
@@ -2454,6 +2464,9 @@ impl Renderer {
         match built {
             Ok(mut m) => {
                 m.has_system_fonts = !style_only;
+                if let Some(placeholders) = self.canvas_placeholders.get(&live.page) {
+                    m.apply_canvas_placeholders(placeholders);
+                }
                 let count = m.doc.tree().len() as u32;
                 self.mirrors.insert(live.page, m);
                 MirrorStats { rebuilt: reason, mutations: if mutations > 0 { mutations } else { count }, pages: self.mirrors.len() as u32 }
@@ -6110,6 +6123,21 @@ impl Renderer {
 
     /// pyro: HTML-in-Canvas: pushes updated `<canvas>` bitmaps into `page`'s live mirror so a
     /// synchronous `drawElementImage` of a nested canvas sees what was just drawn into it.
+    /// Updates OffscreenCanvas placeholder intrinsic sizes for `page`.
+    pub fn set_canvas_placeholders(&mut self, page: u64, placeholders: &[(u64, (u32, u32))]) {
+        if placeholders.is_empty() && self.canvas_placeholders.get(&page).is_none() {
+            return;
+        }
+        if placeholders.is_empty() {
+            self.canvas_placeholders.remove(&page);
+        } else {
+            self.canvas_placeholders.insert(page, placeholders.to_vec());
+        }
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.apply_canvas_placeholders(placeholders);
+        }
+    }
+
     pub fn set_page_canvases(&mut self, page: u64, canvases: &[CanvasImage]) {
         if let Some(m) = self.mirrors.get_mut(&page) {
             m.set_canvases(canvases);

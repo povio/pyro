@@ -255,6 +255,9 @@ pub(crate) fn natural_ratio(element: &ElementData) -> Option<f32> {
             subdoc_svg_ratio(sub_doc.as_ref()).and_then(usable)
         }
         _ if element.name.local == local_name!("canvas") => {
+            if let Some((w, h)) = element.canvas_data().and_then(|c| c.placeholder_size) {
+                return usable(w as f32 / h as f32);
+            }
             let attr = |name| element.attr(name).and_then(|value| value.trim().parse::<f32>().ok());
             usable(attr(local_name!("width")).unwrap_or(300.0) / attr(local_name!("height")).unwrap_or(150.0))
         }

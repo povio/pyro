@@ -353,6 +353,8 @@ pub struct Dom {
     /// Explicitly reflected ARIA element references (e.g. `el.ariaLabelledByElements = [...]`)
     /// mirrored from `PageDom` so accessibility / `id_refs` can read them with `referenceTarget`.
     pub(crate) aria_explicit_refs: rustc_hash::FxHashMap<(NodeId, &'static str), Vec<NodeId>>,
+    /// OffscreenCanvas placeholder intrinsic sizes (`transferControlToOffscreen()`), by node.
+    pub(crate) canvas_placeholder_sizes: rustc_hash::FxHashMap<NodeId, (u32, u32)>,
     /// The document each iframe shows as the renderer paints it (by slot): its render HTML, URL and
     /// scroll position (`set_frame_documents`, snapshot `srcdoc` + `data-pyro-frame-*`).
     pub(crate) frame_documents: rustc_hash::FxHashMap<u32, FrameDocument>,
@@ -556,6 +558,7 @@ impl Dom {
             smil_classes: Default::default(),
             script_texts: Default::default(),
             aria_explicit_refs: Default::default(),
+            canvas_placeholder_sizes: Default::default(),
             frame_documents: Default::default(),
             snapshot_nonces: Default::default(),
             sheet_policies: Default::default(),
@@ -4934,6 +4937,27 @@ impl Dom {
             return None;
         }
         self.aria_explicit_refs.iter().find_map(|(&(nid, a), v)| (nid == id && a == attr).then_some(v.as_slice()))
+    }
+
+    /// Records the OffscreenCanvas placeholder intrinsic size for a `<canvas>` element.
+    pub fn set_canvas_placeholder_size(&mut self, id: NodeId, w: u32, h: u32) {
+        if self.canvas_placeholder_sizes.insert(id, (w, h)) != Some((w, h)) {
+            self.bump();
+            if let Ok((i, _)) = self.live(id) {
+                self.note(Change::State(i));
+            }
+        }
+    }
+
+    /// Returns `(render_key, (width, height))` for live OffscreenCanvas placeholder `<canvas>` elements.
+    pub fn canvas_placeholder_sizes(&self) -> Vec<(u64, (u32, u32))> {
+        if self.canvas_placeholder_sizes.is_empty() {
+            return Vec::new();
+        }
+        self.canvas_placeholder_sizes
+            .iter()
+            .filter_map(|(&id, &size)| self.live(id).ok().map(|_| (crate::snapshot::render_key(id), size)))
+            .collect()
     }
 
     /// Set both the CSSOM serialization and the style parser's backing in one DOM mutation.
