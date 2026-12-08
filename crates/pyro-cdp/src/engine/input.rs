@@ -355,7 +355,10 @@ impl EngineHost {
                                     };
                                     input::flush_mouse_capture_lost(press_doc, &flush_mouse);
                                 }
-                                if input::mouse_has_capture(press_doc) || press_chain.len() > 1 {
+                                let native_dragging = self.pages.get(&cmd.page).is_some_and(|state| state.native_drag.is_some());
+                                let drag_leaving_frame = native_dragging
+                                    || (kind == MouseKind::Moved && p.buttons & 1 != 0 && input::drag_pending(press_doc));
+                                if !drag_leaving_frame && (input::mouse_has_capture(press_doc) || press_chain.len() > 1) {
                                     if let Some(captured_frames) = self.transform_chain(&press_chain, p.x, p.y) {
                                         frames_buf = captured_frames;
                                     }
