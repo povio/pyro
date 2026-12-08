@@ -107065,7 +107065,7 @@ diff --git a/packages/blitz-dom/src/view_transition.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/view_transition.rs
-@@ -0,0 +1,1220 @@
+@@ -0,0 +1,1251 @@
 +use crate::{BaseDocument, ElementData, NodeData, NodeId};
 +use markup5ever::{QualName, local_name, ns};
 +use style::context::CascadeInputs;
@@ -107623,6 +107623,19 @@ new file mode 100644
 +            }
 +        }
 +        for (index,item) in tree.nodes.iter().enumerate() {
++            let mut hidden = false;
++            let mut cur = Some(item.id);
++            while let Some(nid) = cur {
++                let Some(node) = self.nodes.get(nid) else { break };
++                if node.primary_styles().is_some_and(|s| s.get_box().display.is_none()) {
++                    hidden = true;
++                    break;
++                }
++                cur = node.parent;
++            }
++            if hidden {
++                continue;
++            }
 +            let style = self.nodes.get(item.id)?.primary_styles()?;
 +            let mut animated = false;
 +            for name in style.get_ui().animation_name_iter() {
@@ -108245,19 +108258,37 @@ new file mode 100644
 +                {
 +                    let Some(mut style) = self.sample_transition_style(*origin,parent,item.pseudo.clone(),style,&item.samples,tree.group_frames.get(&item.id),&mut budget) else { complete = false; break; };
 +                    if !item.scripted.is_empty() {
-+                        let block = Arc::new(self.guard.wrap(style::properties::declaration_block::parse_style_attribute(
++                        let parsed = style::properties::declaration_block::parse_style_attribute(
 +                            &item.scripted,
 +                            &self.url.url_extra_data(),
 +                            None,
 +                            self.stylist.quirks_mode(),
 +                            style::stylesheets::CssRuleType::Style,
-+                        )));
++                        );
 +                        let _thread = crate::stylo::LayoutThreadScope::enter();
 +                        if let Some(parent_style) = self.nodes.get(parent).and_then(|n| n.primary_styles()) {
 +                            let guard = self.guard.read();
 +                            let guards = StylesheetGuards::same(&guard);
++                            let level = CascadeLevel::new(CascadeOrigin::Animations);
++                            let block = if let Some(source) = style
++                                .rules()
++                                .self_and_ancestors()
++                                .find(|n| n.cascade_level() == level)
++                                .and_then(|n| n.style_source())
++                            {
++                                let mut combined = style::properties::PropertyDeclarationBlock::new();
++                                for d in source.read(level.guard(&guards)).declarations().iter() {
++                                    combined.push(d.clone(), style::properties::Importance::Normal);
++                                }
++                                for d in parsed.normal_declaration_iter() {
++                                    combined.push(d.clone(), style::properties::Importance::Normal);
++                                }
++                                Arc::new(self.guard.wrap(combined))
++                            } else {
++                                Arc::new(self.guard.wrap(parsed))
++                            };
 +                            if let Some(rules) = self.stylist.rule_tree().update_rule_at_level(
-+                                CascadeLevel::new(CascadeOrigin::Animations),
++                                level,
 +                                LayerOrder::root(),
 +                                Some(block.borrow_arc()),
 +                                style.rules(),

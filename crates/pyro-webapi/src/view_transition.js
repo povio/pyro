@@ -434,15 +434,21 @@
     animate(st);
   }
 
-  function syncSample(scope) {
-    const self = active.get(scope);
-    if (!self) return;
-    const st = states.get(self);
+  function syncOne(st) {
     if (!st || st.phase !== 'animating' || !st.runs) return;
+    syncGeometry(st.root, st.scope);
     const entries = transitionAnimations(st.root, true);
-    if (entries === null) return;
-    st.runs.sync(entries);
+    st.runs.sync(entries === null ? [] : entries);
     native.sample(st.root, st.runs.sample(), st.runs.scripted());
+  }
+
+  function syncSample(scope) {
+    if (scope === undefined) {
+      for (const st of live) syncOne(st);
+      return;
+    }
+    const self = active.get(scope);
+    if (self) syncOne(states.get(self));
   }
 
   function skipAll() {

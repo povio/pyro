@@ -696,6 +696,13 @@ pub(crate) fn sync_if_active(s: &Scope<'_>, page: &Rc<PageDom>, el: pyro_dom::No
     }
 }
 
+pub(crate) fn sync_all_if_active(s: &Scope<'_>, page: &Rc<PageDom>) {
+    let Ok(Some(module)) = MODULE.existing(s, page) else { return };
+    if let Ok(Some(func)) = module.get("syncSample").and_then(|v| Ok(v.as_object())) {
+        let _ = func.call(None, &[]);
+    }
+}
+
 pub(crate) fn skip_all_for_bfcache(s: &Scope<'_>, page: &Rc<PageDom>) {
     let Ok(Some(module)) = MODULE.existing(s, page) else { return };
     if let Ok(Some(func)) = module.get("skipAll").and_then(|v| Ok(v.as_object())) {

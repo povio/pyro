@@ -754,6 +754,7 @@ pub(crate) fn element_animations<'s>(
 ) -> JsResult<Value<'s>> {
     let mut out = Vec::new();
     let opt = a.get(0);
+    crate::view_transition::sync_all_if_active(s, page);
     if let Some(module) = with_css_runs(s, page)? {
         let res = call(module, "elementAnimations", &[el, opt])?;
         if let Some(arr) = res.as_object() {
@@ -770,6 +771,7 @@ pub(crate) fn element_animations<'s>(
 /// `Document.getAnimations()` and `ShadowRoot.getAnimations()`.
 pub(crate) fn root_animations<'s>(s: &Scope<'s>, page: &Rc<PageDom>, root: Value<'s>) -> JsResult<Value<'s>> {
     let mut out = Vec::new();
+    crate::view_transition::sync_all_if_active(s, page);
     if let Some(module) = with_css_runs(s, page)? {
         let res = call(module, "rootAnimations", &[root])?;
         if let Some(arr) = res.as_object() {
