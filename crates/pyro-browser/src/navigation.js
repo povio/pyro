@@ -301,6 +301,7 @@
         sourceElement: init.sourceElement ?? null,
         handlers: [],
         precommit: [],
+        deferHandlers: [],
         trusted: false,
         dispatching: false,
         // HTML NavigateEvent "interception state" and "scroll behavior".
@@ -380,6 +381,30 @@
         throw invalidState("Failed to execute 'scroll' on 'NavigateEvent': scroll() may only be called after commit, and only once.");
       }
       processScroll(d);
+    }
+    deferPageSwap(options = undefined) {
+      const d = eventData.get(this);
+      if (d === undefined) throw new TypeErrorC('Illegal invocation');
+      if (!native.active()) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': The document is not fully active.");
+      }
+      if (!d.trusted) {
+        throw new DOMExceptionC("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may only be called on a trusted event.", 'SecurityError');
+      }
+      if (!d.dispatching) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may only be called while the navigate event is being dispatched.");
+      }
+      if (d.navigationType === 'traverse') {
+        throw new DOMExceptionC("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may not be called on a traverse navigation.", 'SecurityError');
+      }
+      if (this.defaultPrevented) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may not be called on a canceled event.");
+      }
+      const handler = options === undefined || options === null ? undefined : options.handler;
+      if (typeof handler !== 'function') {
+        throw new TypeErrorC("Failed to execute 'deferPageSwap' on 'NavigateEvent': Failed to read the 'handler' property: The provided value is not a function.");
+      }
+      d.deferHandlers.push(handler);
     }
   }
   for (const key of ['navigationType', 'destination', 'canIntercept', 'userInitiated', 'hashChange', 'signal', 'formData', 'downloadRequest', 'info', 'hasUAVisualTransition', 'sourceElement']) {
@@ -793,6 +818,10 @@
       }
       return 'intercept';
     }
+    if (d.deferHandlers.length > 0) {
+      o.deferHandlers = d.deferHandlers;
+      return 'deferPageSwap';
+    }
     // A download (`<a download>`) is not a navigation that commits or fails: once its event was not
     // canceled or intercepted, nothing is ongoing, and neither `navigatesuccess` nor `navigateerror` follows.
     if (downloadRequest !== null && ongoing === o) {
@@ -950,6 +979,25 @@
     if (decision === 'cancel') return apiResult(result);
     if (decision === 'defer') {
       runPrecommit(ongoing);
+      return apiResult(result);
+    }
+    if (decision === 'deferPageSwap') {
+      const o = ongoing;
+      const resume = () => {
+        if (ongoing !== o || !native.active()) return;
+        if (type === 'reload') {
+          native.reload();
+        } else if (native.navigate(url, type === 'replace', state, explicitPush)) {
+          onCommit(type);
+        }
+      };
+      PromiseC.all(o.deferHandlers.map((h) => {
+        try {
+          return PromiseC.resolve(h());
+        } catch (e) {
+          return PromiseC.reject(e);
+        }
+      })).then(resume, resume);
       return apiResult(result);
     }
     if (decision === 'intercept') {
