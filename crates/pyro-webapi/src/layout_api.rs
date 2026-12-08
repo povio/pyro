@@ -639,7 +639,7 @@ pub fn content_visibility_events(page: &Rc<PageDom>) {
         let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else { return };
         let states = layout.content_visibility_auto_states(&dom);
         // (What listeners change from here on is read again: `schedule_content_visibility_check`.)
-        page.cv_auto_check.set((page.cv_auto_check.get().0, Some((dom.version(), layout.scroll_generation()))));
+        page.cv_auto_check.set((page.cv_auto_check.get().0, Some(layout.observation_stamp(&dom))));
         states
     };
     let mut changed: Vec<(NodeId, bool)> = {
@@ -708,7 +708,7 @@ pub(crate) fn schedule_content_visibility_check(page: &Rc<PageDom>) {
         if !dom.listens_for(TYPE) && !dom.has_pending_inline_handlers() {
             return;
         }
-        if stamp == Some((dom.version(), layout.scroll_generation())) {
+        if stamp == Some(layout.observation_stamp(&dom)) {
             return;
         }
     }
@@ -1694,7 +1694,12 @@ pub(crate) fn offset_parent<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'
 
 pub(crate) fn inner_text<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
     let page = n.page();
-    let t = page.dom.borrow().inner_text(page.layout().style(), n.id).js()?;
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    if layout.style().has_content_visibility_auto() {
+        let _ = layout.synced_geometry_source(&dom);
+    }
+    let t = dom.inner_text(layout.style(), n.id).js()?;
     Ok(s.string(&t))
 }
 

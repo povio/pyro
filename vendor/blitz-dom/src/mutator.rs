@@ -432,12 +432,27 @@ impl DocumentMutator<'_> {
         if !is_lp_state(name) {
             return;
         }
+        let bits = crate::has_invalidation::pyro_state_bits(value);
+        let focused = bits.contains(ElementState::FOCUS);
+        if focused && self.doc.focus_node_id != Some(node_id) {
+            self.doc.focus_node_id = Some(node_id);
+            self.doc.cv_scroll = None;
+            if !self.doc.cv_auto.is_empty() {
+                self.doc.nodes[node_id].mark_ancestors_dirty();
+            }
+        } else if !focused && self.doc.focus_node_id == Some(node_id) {
+            self.doc.focus_node_id = None;
+            self.doc.cv_scroll = None;
+            if !self.doc.cv_auto.is_empty() {
+                self.doc.nodes[node_id].mark_ancestors_dirty();
+            }
+        }
         let node = &mut self.doc.nodes[node_id];
         let Some(el) = node.element_data() else { return };
         if el.name.local != local_name!("select") {
             return;
         }
-        let open = crate::has_invalidation::pyro_state_bits(value).contains(ElementState::OPEN);
+        let open = bits.contains(ElementState::OPEN);
         if el.element_state.contains(ElementState::OPEN) != open {
             node.insert_damage(ALL_DAMAGE);
             node.mark_ancestors_dirty();

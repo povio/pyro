@@ -2233,6 +2233,11 @@ impl StyleEngine {
         external.as_ref()?.0.element_displayed(crate::snapshot::render_key(el))
     }
 
+    /// Whether the layout engine currently tracks any `content-visibility: auto` elements.
+    pub fn has_content_visibility_auto(&self) -> bool {
+        self.external.borrow().as_ref().is_some_and(|(source, _)| source.has_content_visibility_auto())
+    }
+
     /// pyro: whether `el` skips its own contents (CSS Contain 2 § 4.1): `content-visibility: hidden`
     /// on it, or `auto` while the layout engine finds it not relevant to the user.
     pub fn skips_own_contents(&self, dom: &Dom, el: NodeId) -> bool {
@@ -2252,7 +2257,7 @@ impl StyleEngine {
         // below is made for none of an observer's many targets); nothing skips `el` or its
         // ancestors; or `el` is not the one skipping, so an ancestor is; or `el` skips its own
         // contents and an ancestor skips it too.
-        if !self.external.borrow().as_ref().is_some_and(|(source, _)| source.has_content_visibility_auto()) {
+        if !self.has_content_visibility_auto() {
             return false;
         }
         if !self.engine_skips_contents(dom, el, true) {

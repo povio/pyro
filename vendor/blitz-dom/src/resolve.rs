@@ -285,6 +285,12 @@ impl BaseDocument {
             {
                 self.resolve_deferred_tasks();
                 self.flush_pending_style_images();
+                if !self.cv_resolving && !self.cv_auto.is_empty() && self.update_content_visibility() {
+                    self.cv_resolving = true;
+                    self.resolve_in_flush(current_time_for_animations);
+                    self.cv_resolving = false;
+                    return;
+                }
                 paint_only = true;
                 break;
             }

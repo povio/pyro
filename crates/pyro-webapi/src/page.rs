@@ -344,9 +344,9 @@ pub struct PageDom {
     /// pyro: whether each `content-visibility: auto` element skipped its contents when its
     /// `contentvisibilityautostatechange` last fired (`layout_api::content_visibility_events`).
     pub(crate) cv_auto_states: RefCell<std::collections::HashMap<NodeId, bool>>,
-    /// pyro: whether a paced check of those states is queued, and the DOM version and scroll
-    /// generation they were last read at (`layout_api::schedule_content_visibility_check`).
-    pub(crate) cv_auto_check: Cell<(bool, Option<(u64, u64)>)>,
+    /// pyro: whether a paced check of those states is queued, and the layout observation stamp
+    /// they were last read at (`layout_api::schedule_content_visibility_check`).
+    pub(crate) cv_auto_check: Cell<(bool, Option<((u64, u64, u32, u32), u64)>)>,
     /// The DOM version scroll offsets were last re-clamped at, and whether a
     /// re-clamp is queued for the next frame (`layout_api::clamp_scrolls`).
     pub(crate) scroll_clamp: Cell<(Option<u64>, bool)>,
