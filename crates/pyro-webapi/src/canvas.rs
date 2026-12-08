@@ -125,7 +125,7 @@ where
         "ImageBitmapRenderingContext",
         "OffscreenCanvas",
     );
-    def.method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
+    def.promise_method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
 }
 
 fn call_create_image_bitmap<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: Args<'s>) -> JsResult<Value<'s>> {
@@ -160,7 +160,7 @@ where
         "ImageBitmapRenderingContext",
         "OffscreenCanvas",
     );
-    def.method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
+    def.promise_method("createImageBitmap", 1, |s, w, a| call_create_image_bitmap(s, WindowHost::page(w), a));
     crate::lazy_module::lazy_globals!(
         def,
         crate::webxr::MODULE,

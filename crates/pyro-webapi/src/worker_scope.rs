@@ -2378,6 +2378,7 @@ impl JsClass for WorkerGlobalScope {
             "ContentIndex",
         );
         def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
+        def.method("structuredClone", 1, |s, _g, args| crate::structured_clone::invoke_public(s, &args));
     }
 }
 
@@ -2566,6 +2567,15 @@ impl JsClass for WorkerNavigator {
         def.getter("hardwareConcurrency", |s, _ua| Ok(s.number(4.0)));
         def.getter("onLine", |s, _ua| Ok(s.boolean(true)));
         def.getter("language", |s, _ua| Ok(s.string("en-US")));
+        def.getter("languages", |s, _ua| {
+            let arr = s.array(&[s.string("en-US")])?;
+            if let Some(obj) = s.global().get_atom("Object")?.as_object() {
+                if let Some(freeze) = obj.get_atom("freeze")?.as_object() {
+                    let _ = freeze.call(None, &[arr.value()]);
+                }
+            }
+            Ok(arr.value())
+        });
         def.getter("locks", |s, _ua| crate::web_locks::locks(s, &crate::target::page_of(s)?));
         def.getter("usb", |s, _ua| crate::usb::usb(s, &crate::target::page_of(s)?));
         def.getter("serial", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "serial"));

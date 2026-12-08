@@ -225,7 +225,23 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
     // Native users (MessagePort, postMessage) keep the original, unaffected
     // by page reassignment of `structuredClone`; released with the realm/page.
     page.structured_clones.borrow_mut().insert(s.realm_id(), Persistent::new(s, internal));
+    if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
+        || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
+        || s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_some()
+    {
+        s.keep_value("structured clone public", public);
+        return Ok(());
+    }
     s.global().set_atom("structuredClone", public)
+}
+
+pub(crate) fn invoke_public<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::Value<'s>> {
+    let f = s
+        .kept_value("structured clone public")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| JsError::dom("NotSupportedError", "structuredClone is unavailable in this realm"))?;
+    let argv: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
+    f.call(None, &argv)
 }
 
 pub(crate) fn realm_clone<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
