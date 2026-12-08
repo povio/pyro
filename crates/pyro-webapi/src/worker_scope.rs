@@ -2256,7 +2256,7 @@ impl JsClass for WorkerGlobalScope {
                         url,
                         Destination::Script,
                         RequestMode::NoCors,
-                        Credentials::SameOrigin,
+                        Credentials::Include,
                         false,
                         None,
                         guard.clone(),

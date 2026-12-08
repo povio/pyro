@@ -2835,9 +2835,10 @@ impl Io {
         spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
-        self.send_with_hints(method, url, headers, spelled, body, None, None).await
+        self.send_with_hints(method, url, headers, spelled, body, None, None, true).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_with_hints(
         &self,
         method: Method,
@@ -2849,6 +2850,7 @@ impl Io {
         body: Option<Bytes>,
         mut on_early_hints: Option<&mut (dyn FnMut(HeaderMap) + '_)>,
         pool_key: Option<&PoolKey>,
+        allow_421_retry: bool,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
         // On a tunnel the proxy sees this header at CONNECT, and it must not
         // reach the target. An absolute-form request carries it itself.
@@ -2930,7 +2932,7 @@ impl Io {
             }
         }
         note_served(&result);
-        let resend_421 = matches!(&result, Ok(resp) if resp.status() == StatusCode::MISDIRECTED_REQUEST);
+        let resend_421 = allow_421_retry && matches!(&result, Ok(resp) if resp.status() == StatusCode::MISDIRECTED_REQUEST);
         let resend = resend_421
             || (matches!(&result, Err(e) if connection_ended(e))
                 && connection_of(&captured).is_some_and(|state| state.responses() > 0 && state.since_write() == 0));
@@ -3326,7 +3328,7 @@ impl Io {
                     }
                     let _permit = self.origin_semaphore(&url).acquire_owned().await;
                     let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
-                    let resp = self.send_with_hints(Method::OPTIONS, &url, ph, &[], None, None, pool_key.as_ref()).await?;
+                    let resp = self.send_with_hints(Method::OPTIONS, &url, ph, &[], None, None, pool_key.as_ref(), true).await?;
                     let status = resp.status().as_u16();
                     let rh = resp.headers().clone();
                     // Only the head counts: a preflight body is not waited for (one that never
@@ -3614,10 +3616,11 @@ impl Io {
                     deliver(sink, ResponseEvent::EarlyHints { url: url.clone(), headers: hdrs });
                 };
                 let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+                let allow_421 = !(req.body_from_stream && req.body.is_some());
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints), pool_key.as_ref()).await
+                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
                 } else {
-                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints), pool_key.as_ref()).await
+                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {

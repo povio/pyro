@@ -1378,6 +1378,7 @@ fn fetch_call<'s>(
                 crate::service_worker::route(&page, &net, id, request, sink);
             };
             let can_claim = csp_dest.is_none()
+                && !request.keepalive
                 && request.method == Method::GET
                 && request.body.is_none()
                 && request.headers.is_empty()

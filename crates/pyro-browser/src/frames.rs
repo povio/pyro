@@ -1305,7 +1305,7 @@ impl FrameHost {
                 return Ok(());
             }
             let documents = self.subtree_documents(old_key);
-            let unload = documents.first().is_some_and(|d| pyro_webapi::permissions_policy::feature_allowed(d, "unload"));
+            let unload = documents.first().is_some_and(|d| pyro_webapi::permissions_policy::unload_allowed(d));
             for (i, document) in documents.iter().enumerate() {
                 pyro_webapi::lifecycle::removed(document, i == 0 && unload);
             }
