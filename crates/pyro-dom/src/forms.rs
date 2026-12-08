@@ -2467,7 +2467,7 @@ impl Dom {
                 // A select's button (its first child button) is part of the select, which takes
                 // the focus (customizable select).
                 "button" => !self.is_select_button_idx(i),
-                "select" | "textarea" | "iframe" => true,
+                "select" | "textarea" | "iframe" | "menuitem" => true,
                 // A media element showing its controls takes the focus itself (Chrome's
                 // `HTMLMediaElement::SupportsFocus`; its internal controls are not separate stops here).
                 "video" | "audio" => e.attr_local(&local_name!("controls")).is_some(),

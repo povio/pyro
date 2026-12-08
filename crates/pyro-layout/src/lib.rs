@@ -1615,7 +1615,7 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.grid_item_starts(self.page, owner))).unwrap_or_default())
     }
 
-    fn grid_lanes_items(&self, owner: u64) -> Vec<(u64, u16, u16, f32, f32)> {
+    fn grid_lanes_items(&self, owner: u64) -> Vec<pyro_dom::geometry::GridLanesItem> {
         RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.grid_lanes_items(self.page, owner))).unwrap_or_default())
     }
 

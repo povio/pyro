@@ -43,7 +43,7 @@ impl Dom {
         let el = self.element(id)?;
         let default_zero = if el.is_html() {
             match &*el.name.local {
-                "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea" => true,
+                "a" | "area" | "button" | "frame" | "iframe" | "input" | "menuitem" | "object" | "select" | "textarea" => true,
                 // Permission elements are buttons: a tab stop (the user may focus them).
                 "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
                 "summary" => self.is_details_summary(id),
@@ -216,7 +216,7 @@ impl<'a> FocusNavigation<'a> {
                     (ReadingFlow::SourceOrder, DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) => ReadingFlow::SourceOrder,
                     (f @ (ReadingFlow::FlexFlow | ReadingFlow::FlexVisual), DisplayInside::Flex) => f,
                     (f @ (ReadingFlow::GridOrder | ReadingFlow::GridRows | ReadingFlow::GridColumns), DisplayInside::Grid) => f,
-                    (f @ (ReadingFlow::GridLanesOrder | ReadingFlow::GridLanesTrack), DisplayInside::GridLanes) => f,
+                    (f @ (ReadingFlow::GridLanesOrder | ReadingFlow::GridLanesTrack | ReadingFlow::GridLanesFlow), DisplayInside::GridLanes) => f,
                     _ => ReadingFlow::Normal,
                 }
             });
@@ -300,7 +300,7 @@ impl<'a> FocusNavigation<'a> {
                 }
             }
         }
-        if flow == ReadingFlow::GridLanesTrack {
+        if matches!(flow, ReadingFlow::GridLanesTrack | ReadingFlow::GridLanesFlow) {
             let container = self.id_of(owner);
             if let (Some(style), Some(source)) = (layout.style().stylo_style(self.dom, container), layout.synced_geometry_source(self.dom)) {
                 use style::values::specified::position::GridLanesDirection;
@@ -313,16 +313,97 @@ impl<'a> FocusNavigation<'a> {
                     matches!(pos.grid_template_columns, style::values::computed::GridTemplateComponent::None)
                         && !matches!(pos.grid_template_rows, style::values::computed::GridTemplateComponent::None)
                 };
-                let ltr = style.writing_mode.is_bidi_ltr();
-                for (key, row, column, x, y) in source.grid_lanes_items(crate::snapshot::render_key(container)) {
-                    let track = usize::from(if is_rows { row } else { column });
-                    let coord = if is_rows {
-                        if ltr { f64::from(x) } else { -f64::from(x) }
-                    } else {
-                        f64::from(y)
-                    };
-                    let stack = ((coord * 16.0) + 1e7).clamp(0.0, usize::MAX as f64 - 1.0).round() as usize;
-                    placements.insert(key, (track, stack));
+                let wm = style.writing_mode;
+                let (is_x, reverse_coord) = match (is_rows, wm.is_vertical()) {
+                    (true, false) => (true, !wm.is_bidi_ltr()),
+                    (false, false) => (false, false),
+                    (false, true) => (true, !wm.is_vertical_lr()),
+                    (true, true) => (false, !wm.is_bidi_ltr()),
+                };
+                let items = source.grid_lanes_items(crate::snapshot::render_key(container));
+                if flow == ReadingFlow::GridLanesTrack {
+                    for it in items {
+                        let track = usize::from(if is_rows { it.row_start } else { it.column_start });
+                        let raw = if is_x { f64::from(it.x) } else { f64::from(it.y) };
+                        let coord = if reverse_coord { -raw } else { raw };
+                        let stack = ((coord * 16.0) + 1e7).clamp(0.0, usize::MAX as f64 - 1.0).round() as usize;
+                        placements.insert(it.key, (track, stack));
+                    }
+                } else {
+                    let mut entries: Vec<(u64, usize, f64, f64)> = items
+                        .into_iter()
+                        .map(|it| {
+                            let track = usize::from(if is_rows { it.row_start } else { it.column_start });
+                            let (pos, len) = if is_x {
+                                (f64::from(it.x), f64::from(it.width))
+                            } else {
+                                (f64::from(it.y), f64::from(it.height))
+                            };
+                            let (start, end) = if reverse_coord { (-(pos + len), -pos) } else { (pos, pos + len) };
+                            (it.key, track, start, end)
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| {
+                        a.1.cmp(&b.1)
+                            .then_with(|| a.2.total_cmp(&b.2))
+                            .then_with(|| a.3.total_cmp(&b.3))
+                    });
+                    // Partition placed items into across-track reading rows/columns using the 2/3-overlap rule.
+                    let mut remaining = entries;
+                    let mut rank = 0usize;
+                    let mut prev_end: Option<f64> = None;
+                    while !remaining.is_empty() {
+                        let mut row_start = f64::INFINITY;
+                        let mut row_end = f64::NEG_INFINITY;
+                        let mut last_track = None;
+                        for &(_, track, s, e) in &remaining {
+                            if last_track != Some(track) {
+                                last_track = Some(track);
+                                row_start = row_start.min(s);
+                                row_end = row_end.max(e);
+                            }
+                        }
+                        let region_start = prev_end.unwrap_or(row_start);
+                        let reg_len = row_end - region_start;
+                        let mut next_remaining = Vec::with_capacity(remaining.len());
+                        let mut row_taken = 0usize;
+                        let mut cur_track = None;
+                        let mut stop_track = false;
+                        for item in remaining {
+                            let (key, track, s, e) = item;
+                            if cur_track != Some(track) {
+                                cur_track = Some(track);
+                                stop_track = false;
+                            }
+                            let len = e - s;
+                            let overlap = (e.min(row_end) - s.max(row_start)).max(0.0);
+                            let in_row = len <= 0.0 || overlap * 3.0 >= len * 2.0 - 1e-4;
+                            if !stop_track && in_row {
+                                placements.insert(key, (rank, 0));
+                                rank += 1;
+                                row_taken += 1;
+                                if reg_len > 0.0 && (e - region_start) * 3.0 > reg_len * 2.0 + 1e-4 {
+                                    stop_track = true;
+                                }
+                            } else {
+                                next_remaining.push(item);
+                            }
+                        }
+                        if row_taken == 0 {
+                            let (best_idx, _) = next_remaining
+                                .iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| a.2.total_cmp(&b.2).then_with(|| a.1.cmp(&b.1)))
+                                .unwrap();
+                            let (key, _, _, e) = next_remaining.remove(best_idx);
+                            placements.insert(key, (rank, 0));
+                            rank += 1;
+                            prev_end = Some(e);
+                        } else {
+                            prev_end = Some(row_end);
+                        }
+                        remaining = next_remaining;
+                    }
                 }
             }
         }
@@ -339,7 +420,11 @@ impl<'a> FocusNavigation<'a> {
             let out_of_flow = is_order_flow(flow)
                 && style.as_ref().is_some_and(|s| s.get_box().position.is_absolutely_positioned());
             let order = if flow == ReadingFlow::SourceOrder || out_of_flow { 0 } else { style.as_ref().map_or(0, |s| s.get_position().order) };
-            let default_pos = if flow == ReadingFlow::GridLanesTrack { (usize::MAX, usize::MAX) } else { (0, 0) };
+            let default_pos = if matches!(flow, ReadingFlow::GridLanesTrack | ReadingFlow::GridLanesFlow) {
+                (usize::MAX, usize::MAX)
+            } else {
+                (0, 0)
+            };
             let position = placements.get(&crate::snapshot::render_key(id)).copied().unwrap_or(default_pos);
             (out_of_flow, reading, position, order)
         });
@@ -544,6 +629,49 @@ impl<'a> FocusNavigation<'a> {
             let mut targets = self.radio_targets.borrow_mut();
             for &o in &options {
                 targets.insert(o, target);
+            }
+            return target == Some(i);
+        }
+        if self.html_local(i) == Some(&local_name!("menuitem")) {
+            let mut a = self.n(i).parent;
+            let mut menubar = NIL;
+            while a != NIL {
+                match self.html_local(a).map(|l| &**l) {
+                    Some("menulist") => return true,
+                    Some("menubar") => { menubar = a; break; }
+                    _ => a = self.n(a).parent,
+                }
+            }
+            if menubar == NIL {
+                return true;
+            }
+            if let Some(target) = self.radio_targets.borrow().get(&i) {
+                return *target == Some(i);
+            }
+            let mut items = Vec::new();
+            let mut stack = vec![menubar];
+            let mut sub = Vec::new();
+            while let Some(node) = stack.pop() {
+                sub.clear();
+                let mut c = self.n(node).first_child;
+                while c != NIL {
+                    if !self.html_local(c).is_some_and(|l| &**l == "menulist") {
+                        if self.html_local(c) == Some(&local_name!("menuitem")) {
+                            items.push(c);
+                        }
+                        sub.push(c);
+                    }
+                    c = self.n(c).next;
+                }
+                stack.extend(sub.iter().rev().copied());
+            }
+            let target = items
+                .iter()
+                .copied()
+                .find(|&m| area(self.id_of(m)) && self.tabindex_attr(m).unwrap_or(0) >= 0);
+            let mut targets = self.radio_targets.borrow_mut();
+            for &m in &items {
+                targets.insert(m, target);
             }
             return target == Some(i);
         }

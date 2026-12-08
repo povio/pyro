@@ -858,6 +858,18 @@ pub struct PaintWorkletImage {
     pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
+/// Placed in-flow `grid-lanes` item with track starts and unfragmented local border-box geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct GridLanesItem {
+    pub key: u64,
+    pub row_start: u16,
+    pub column_start: u16,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// The engine laying the document out (Blitz in `render` builds).
 pub trait GeometrySource {
     fn set_transition_samples(&self, _root: u64, _values: &[(usize,usize,f64)]) -> bool { true }
@@ -1133,7 +1145,7 @@ pub trait GeometrySource {
 
     fn grid_item_starts(&self, _owner: u64) -> Vec<(u64, u16, u16)> { Vec::new() }
 
-    fn grid_lanes_items(&self, _owner: u64) -> Vec<(u64, u16, u16, f32, f32)> { Vec::new() }
+    fn grid_lanes_items(&self, _owner: u64) -> Vec<GridLanesItem> { Vec::new() }
 
     fn fieldset_legend_extra(&self, _owner: u64) -> f64 { 0.0 }
 

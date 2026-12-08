@@ -4669,14 +4669,22 @@ impl Renderer {
     }
 
     /// Placed in-flow `grid-lanes` items with track starts and unfragmented local coordinates.
-    pub fn grid_lanes_items(&self, page: u64, owner: u64) -> Vec<(u64, u16, u16, f32, f32)> {
+    pub fn grid_lanes_items(&self, page: u64, owner: u64) -> Vec<pyro_dom::geometry::GridLanesItem> {
         let Some(mirror) = self.mirrors.get(&page) else { return Vec::new() };
         let items = mirror.node(owner).and_then(|id| mirror.doc.get_node(id)).and_then(|node| node.placed_grid_items());
         items.into_iter().flatten().filter_map(|item| {
             let child_id = blitz_dom::NodeId::from_u64(item.node.into());
             let key = mirror.key_of(child_id)?;
-            let loc = mirror.doc.get_node(child_id)?.final_layout().location;
-            Some((key, item.row_start, item.column_start, loc.x, loc.y))
+            let layout = mirror.doc.get_node(child_id)?.final_layout();
+            Some(pyro_dom::geometry::GridLanesItem {
+                key,
+                row_start: item.row_start,
+                column_start: item.column_start,
+                x: layout.location.x,
+                y: layout.location.y,
+                width: layout.size.width,
+                height: layout.size.height,
+            })
         }).collect()
     }
 
