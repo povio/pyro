@@ -563,6 +563,18 @@ impl BaseDocument {
         Some(self.physical_unrounded_layout(*child_id).size.height + if border_box { inset } else { 0.0 })
     }
 
+    pub fn rendered_try_style(&self, node_id: NodeId) -> Option<ServoArc<ComputedValues>> {
+        let node = self.get_node(node_id)?;
+        if !node.flags.is_in_document() || !node.is_out_of_flow() {
+            return None;
+        }
+        let styles = node.primary_styles()?;
+        if styles.get_position().position_try_fallbacks.value.0.is_empty() {
+            return None;
+        }
+        self.rendered_position_try_style(node_id, node, &styles)
+    }
+
     /// The style of the `position-try-fallbacks` option the latest layout chose for `node` (`None`: the
     /// box's own declarations are in use).
     /// pyro: the option the latest layout chose, also before a frame commits it (Chrome's getComputedStyle

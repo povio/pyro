@@ -4775,6 +4775,20 @@ impl Renderer {
         evals.into_iter().filter_map(|e| Some((m.key_of(e.node)?, e.before, e.after))).collect()
     }
 
+    pub fn rendered_try_style(
+        &self,
+        page: u64,
+        key: u64,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let m = self.mirrors.get(&page)?;
+        m.doc.rendered_try_style(m.node(key)?)
+    }
+
+    pub fn position_try_keys(&self, page: u64) -> Vec<u64> {
+        let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
+        m.doc.position_try_nodes().into_iter().filter_map(|id| m.key_of(id)).collect()
+    }
+
     pub fn take_style_changes(
         &mut self,
         page: u64,

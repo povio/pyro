@@ -1267,6 +1267,14 @@ pub trait GeometrySource {
     fn anchor_used(&self, _key: u64) -> Option<[Option<f32>; 10]> {
         None
     }
+    /// pyro: the `position-try-fallbacks` style the latest layout chose for `key`, if any.
+    fn rendered_try_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        None
+    }
+    /// pyro: the keys of elements that currently have an active `position-try-fallbacks` option.
+    fn position_try_keys(&self) -> Vec<u64> {
+        Vec::new()
+    }
     /// The elements whose style was replaced since the last call, by key,
     /// with the style before and after (and 1 or 2 for a change of its `::before` or `::after`, 0
     /// of its own); recorded while the engine's

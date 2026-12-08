@@ -825,6 +825,7 @@ pub struct BaseDocument {
     pub(crate) anchor_rendered_options: HashMap<NodeId, usize>,
     pub(crate) anchor_area_snapshots: RefCell<HashMap<NodeId, ((NodeId, NodeId, style::values::specified::position::PositionArea, Option<usize>), taffy::Point<f32>)>>,
     pub(crate) anchor_pending_options: HashSet<NodeId>,
+    pub(crate) in_anchor_trial: bool,
     /// pyro: the used px of each anchored element's `anchor()`/`anchor-size()` insets and sizes
     /// as its last layout resolved them ([`ANCHOR_USED_SLOTS`]), and, for the ones whose values
     /// changed since the last [`Self::take_anchor_evals`], their values as of that call: a CSS
@@ -1252,6 +1253,7 @@ impl BaseDocument {
             anchor_rendered_options: Default::default(),
             anchor_area_snapshots: Default::default(),
             anchor_pending_options: Default::default(),
+            in_anchor_trial: false,
             anchor_used: Default::default(),
             anchor_used_changed: Default::default(),
             scroll_marker_groups: false,
@@ -3080,20 +3082,32 @@ impl BaseDocument {
         self.anchor_used.borrow().get(&node).copied()
     }
 
-    /// pyro: records the used px of an anchored element's `anchor()`/`anchor-size()` value in
-    /// slot `slot` ([`ANCHOR_USED_SLOTS`]), as its layout resolved it.
-    pub(crate) fn record_anchor_used(&self, node: NodeId, slot: usize, px: f32) {
+    pub(crate) fn record_anchor_used_opt(&self, node: NodeId, slot: usize, px: Option<f32>) {
         let mut used = self.anchor_used.borrow_mut();
-        let values = used.entry(node).or_insert([None; ANCHOR_USED_SLOTS]);
-        if values[slot] == Some(px) {
+        let Some(values) = (if px.is_some() {
+            Some(used.entry(node).or_insert([None; ANCHOR_USED_SLOTS]))
+        } else {
+            used.get_mut(&node)
+        }) else {
+            return;
+        };
+        if values[slot] == px {
             return;
         }
         self.anchor_used_changed.borrow_mut().entry(node).or_insert(*values);
-        values[slot] = Some(px);
+        values[slot] = px;
     }
 
-    /// pyro: drops the used `anchor()`/`anchor-size()` px recorded for `node`
-    /// ([`Self::record_anchor_used`]): the next ones it records start no transition from them.
+    pub fn position_try_nodes(&self) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = self.anchor_rendered_options.keys().copied().collect();
+        for &id in self.anchor_last_option.keys() {
+            if !self.anchor_rendered_options.contains_key(&id) {
+                nodes.push(id);
+            }
+        }
+        nodes
+    }
+
     /// pyro: upgrade a style-only document's empty `FontContext` to the
     /// renderer's full system `FontContext` before its first layout/paint.
     pub fn replace_font_ctx(&mut self, mut font_ctx: FontContext) {
@@ -3105,12 +3119,6 @@ impl BaseDocument {
         self.thread_layout_contexts.clear();
         if self.nodes.geometry_generation() > 0 {
             self.mark_all_damaged();
-        }
-    }
-
-    pub(crate) fn forget_anchor_used(&self, node: NodeId) {
-        if self.anchor_used.borrow_mut().remove(&node).is_some() {
-            self.anchor_used_changed.borrow_mut().remove(&node);
         }
     }
 

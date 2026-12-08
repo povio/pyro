@@ -248,6 +248,10 @@ pub(crate) struct State {
     marker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
     /// Last computed `::picker(select)` style of `<select>` elements matching animation/transition rules.
     picker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
+    /// Last computed `::backdrop` style of top-layer elements matching `::backdrop` rules.
+    backdrop_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
+    /// Last rendered `@position-try` fallback style of out-of-flow elements.
+    try_style_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
 }
 
 /// A CSS animation or transition `getAnimations()` lists.
@@ -375,6 +379,8 @@ impl State {
         self.hidden_content.borrow_mut().clear();
         self.marker_before.borrow_mut().clear();
         self.picker_before.borrow_mut().clear();
+        self.backdrop_before.borrow_mut().clear();
+        self.try_style_before.borrow_mut().clear();
         self.scripted.borrow_mut().clear();
         self.smil.clear();
         self.bump();
@@ -1431,7 +1437,10 @@ fn transitions_from_changes(
     let rules = state.rules(dom, style);
     let has_marker_rules = rules.has_marker_rules();
     let has_picker_rules = rules.has_picker_rules();
-    if changes.is_empty() && evals.is_empty() && !has_marker_rules && !has_picker_rules {
+    let has_backdrop_rules = rules.has_backdrop_rules();
+    let try_nodes = style.position_try_nodes(dom);
+    let has_try = !try_nodes.is_empty() || !state.try_style_before.borrow().is_empty();
+    if changes.is_empty() && evals.is_empty() && !has_marker_rules && !has_picker_rules && !has_backdrop_rules && !has_try {
         return;
     }
     // Process ancestors before descendants (and elements before their pseudo-elements) so a
@@ -1448,6 +1457,8 @@ fn transitions_from_changes(
 
     let mut starting = Starting::default();
     let mut hidden = FxHashSet::default();
+    let mut try_handled = FxHashSet::default();
+    let mut newly_shown = FxHashSet::default();
     let mut active_nodes: FxHashSet<NodeId> = state
         .transitions
         .borrow()
@@ -1611,6 +1622,21 @@ fn transitions_from_changes(
             }
             continue;
         }
+        let (before, now) = if !displays_none(&now) {
+            if let Some(try_now) = style.rendered_try_style(el) {
+                try_handled.insert(el);
+                let prev_try = state.try_style_before.borrow_mut().insert(el, try_now.clone());
+                (prev_try.unwrap_or(before), try_now)
+            } else if let Some(prev_try) = state.try_style_before.borrow_mut().remove(&el) {
+                try_handled.insert(el);
+                (prev_try, now)
+            } else {
+                (before, now)
+            }
+        } else {
+            state.try_style_before.borrow_mut().remove(&el);
+            (before, now)
+        };
         let (before, now) = anchor_px_styles(style, el, before, now, evals.remove(&el));
         before_nodes.insert(el, before.clone());
         let (was_none, is_none) = (displays_none(&before), displays_none(&now));
@@ -1646,6 +1672,7 @@ fn transitions_from_changes(
                 let (suppressed, resampled) = ancestor_suppression(&starting, &active_nodes, &before_nodes, el, None, &before, &now);
                 start_transitions_of(state, dom, style, &rules, el, None, &before, &now, now_ms, &suppressed, resampled.as_ref(), &mut starting);
             } else if was_none && !is_none && !was_content {
+                newly_shown.insert(el);
                 // Shown from `display: none`: no before-change style, but its starting style
                 // (`@starting-style`) stands for one (css-transitions-2 §3.2).
                 if let Some(start) = style.starting_style(dom, el) {
@@ -1670,6 +1697,38 @@ fn transitions_from_changes(
         }
         if starting.timelines.len() > prev_len {
             active_nodes.insert(el);
+        }
+    }
+    if has_try {
+        let mut seen = FxHashSet::default();
+        let tracked: Vec<NodeId> = state.try_style_before.borrow().keys().copied().collect();
+        for el in try_nodes.into_iter().chain(tracked) {
+            if !seen.insert(el) || try_handled.contains(&el) {
+                continue;
+            }
+            if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
+                state.try_style_before.borrow_mut().remove(&el);
+                continue;
+            }
+            let Some(primary) = style.stylo_style(dom, el) else {
+                state.try_style_before.borrow_mut().remove(&el);
+                continue;
+            };
+            if let Some(try_now) = style.rendered_try_style(el) {
+                let prev = state.try_style_before.borrow_mut().insert(el, try_now.clone());
+                let eff_before = if let Some(p) = prev {
+                    p
+                } else if !newly_shown.contains(&el) {
+                    primary
+                } else {
+                    continue;
+                };
+                let (before, now) = anchor_px_styles(style, el, eff_before, try_now, evals.remove(&el));
+                start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
+            } else if let Some(prev) = state.try_style_before.borrow_mut().remove(&el) {
+                let (before, now) = anchor_px_styles(style, el, prev, primary, evals.remove(&el));
+                start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
+            }
         }
     }
     // An element whose `anchor()`/`anchor-size()` px changed with no style change (its anchor
@@ -1756,6 +1815,46 @@ fn transitions_from_changes(
                         &mut starting,
                     );
                 }
+            }
+        }
+    }
+    if has_backdrop_rules {
+        let mut seen = FxHashSet::default();
+        let tracked: Vec<NodeId> = state.backdrop_before.borrow().keys().copied().collect();
+        for el in dom.top_layer().iter().copied().chain(tracked) {
+            if !seen.insert(el) {
+                continue;
+            }
+            if !dom.is_connected(el).unwrap_or(false)
+                || !dom.in_top_layer(el)
+                || hidden.contains(&el)
+                || displays_none_or_hidden(dom, style, el)
+            {
+                state.backdrop_before.borrow_mut().remove(&el);
+                continue;
+            }
+            let Some(b_now) = style.pseudo_style(dom, el, PseudoElement::Backdrop, true) else {
+                state.backdrop_before.borrow_mut().remove(&el);
+                continue;
+            };
+            let prev = state.backdrop_before.borrow_mut().insert(el, b_now.clone());
+            let before = prev.or_else(|| style.pseudo_starting_style(dom, el, PseudoElement::Backdrop));
+            if let Some(b_before) = before {
+                let empty = FxHashSet::default();
+                start_transitions_of(
+                    state,
+                    dom,
+                    style,
+                    &rules,
+                    el,
+                    Some(PseudoElement::Backdrop),
+                    &b_before,
+                    &b_now,
+                    now_ms,
+                    &empty,
+                    None,
+                    &mut starting,
+                );
             }
         }
     }
@@ -1890,9 +1989,17 @@ fn cancel_orphaned_transitions(
                         return false;
                     }
                 }
+                if pseudo == PseudoElement::Backdrop
+                    && (!dom.is_alive(transition.el)
+                        || !dom.is_connected(transition.el).unwrap_or(false)
+                        || !dom.in_top_layer(transition.el)
+                        || displays_none_or_hidden(dom, style, transition.el))
+                {
+                    return true;
+                }
                 dom.is_alive(transition.el)
                     && style
-                        .pseudo_style(dom, transition.el, pseudo, false)
+                        .pseudo_style(dom, transition.el, pseudo, pseudo == PseudoElement::Backdrop)
                         .is_none_or(|s| !pyro_dom::timing::generates_pseudo_box_for(pseudo, &s))
             });
         if !gone && !pseudo_gone {

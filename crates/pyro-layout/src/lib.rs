@@ -1817,6 +1817,19 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.anchor_used(self.page, key))
     }
 
+    fn rendered_try_style(&self, key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.rendered_try_style(self.page, key))
+    }
+
+    fn position_try_keys(&self) -> Vec<u64> {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| r.position_try_keys(self.page)))
+                .unwrap_or_default()
+        })
+    }
+
     fn take_anchor_evals(&self) -> Vec<(u64, [Option<f32>; 10], [Option<f32>; 10])> {
         RENDERER.with(|r| {
             r.try_borrow_mut()

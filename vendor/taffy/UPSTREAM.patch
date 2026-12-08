@@ -16224,7 +16224,7 @@ index bb954acf..ec2e6feb 100644
  }
  
 diff --git a/src/compute/oof.rs b/src/compute/oof.rs
-index 2c6179a4..307ac1bb 100644
+index 2c6179a4..709035b4 100644
 --- a/src/compute/oof.rs
 +++ b/src/compute/oof.rs
 @@ -15,7 +15,7 @@ use crate::tree::{
@@ -16432,7 +16432,7 @@ index 2c6179a4..307ac1bb 100644
      );
  
      #[cfg(feature = "content_size")]
-@@ -501,15 +566,64 @@ pub(crate) struct OofBoxLayout {
+@@ -501,15 +566,93 @@ pub(crate) struct OofBoxLayout {
  pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      tree: &mut Tree,
      candidate: OofCandidate,
@@ -16483,6 +16483,35 @@ index 2c6179a4..307ac1bb 100644
 +    direction: Direction, container_overflow: Point<Overflow>, viewport_scrollable: Point<bool>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
 +    trial: bool, before_layout: impl FnOnce(&mut Tree, &LayoutInput),
 +) -> Result<OofBoxLayout, (bool, Size<f32>)> {
++    if trial {
++        tree.set_anchor_trial(true);
++    }
++    let result = solve_oof_box_inner(
++        tree,
++        candidate,
++        anchor_container,
++        area_size,
++        area_offset,
++        direction,
++        container_overflow,
++        viewport_scrollable,
++        #[cfg(feature = "grid")]
++        grid_owner,
++        trial,
++        before_layout,
++    );
++    if trial {
++        tree.set_anchor_trial(false);
++    }
++    result
++}
++
++#[allow(clippy::too_many_arguments)]
++fn solve_oof_box_inner<Tree: LayoutContainingBlock>(
++    tree: &mut Tree, candidate: OofCandidate, anchor_container: Option<NodeId>, area_size: Size<f32>, area_offset: Point<f32>,
++    direction: Direction, container_overflow: Point<Overflow>, viewport_scrollable: Point<bool>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
++    trial: bool, before_layout: impl FnOnce(&mut Tree, &LayoutInput),
++) -> Result<OofBoxLayout, (bool, Size<f32>)> {
 +    let anchor_container = anchor_container.filter(|_| tree.uses_anchor_queries(candidate.node));
      let child_style = tree.get_oof_item_style(candidate.node);
  
@@ -16497,7 +16526,7 @@ index 2c6179a4..307ac1bb 100644
      // If the current node is a grid container then the box is positioned relative to the
      // grid area determined by its grid-placement properties (which falls back to the passed
      // area for `auto` placement)
-@@ -535,12 +649,30 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -535,12 +678,30 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          }
          _ => (area_size, area_offset),
      };
@@ -16529,7 +16558,7 @@ index 2c6179a4..307ac1bb 100644
      let padding = child_style.padding().resolve_or_zero(Some(area_width), |val, basis| tree.calc(val, basis));
      let border = child_style.border().resolve_or_zero(Some(area_width), |val, basis| tree.calc(val, basis));
      let padding_border_sum = (padding + border).sum_axes();
-@@ -552,29 +684,47 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -552,29 +713,47 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      let right = child_style.inset().right.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
      let top = child_style.inset().top.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
      let bottom = child_style.inset().bottom.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
@@ -16582,7 +16611,7 @@ index 2c6179a4..307ac1bb 100644
      let item_direction = child_style.direction();
      // Taffy only supports the `horizontal-tb` writing mode, so only the inline axis can be reversed.
      // `auto` (`None`) behaves as `normal` for absolutely positioned boxes: it does not defer to the
-@@ -583,28 +733,74 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -583,28 +762,74 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          child_style.justify_self().unwrap_or(AlignSelf::NORMAL).resolve_self_relative(item_direction, direction, true);
      let align_self =
          child_style.align_self().unwrap_or(AlignSelf::NORMAL).resolve_self_relative(item_direction, direction, false);
@@ -16667,7 +16696,7 @@ index 2c6179a4..307ac1bb 100644
          inset: Line { start: left, end: right },
          margin: Line { start: margin.left, end: margin.right },
          static_position: static_position.x,
-@@ -612,10 +808,15 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -612,10 +837,15 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          safety: justify_self.safety,
          is_inline: true,
          reversed: direction.is_rtl(),
@@ -16684,7 +16713,7 @@ index 2c6179a4..307ac1bb 100644
          inset: Line { start: top, end: bottom },
          margin: Line { start: margin.top, end: margin.bottom },
          static_position: static_position.y,
-@@ -623,7 +824,11 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -623,7 +853,11 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          safety: align_self.safety,
          is_inline: false,
          reversed: false,
@@ -16697,7 +16726,7 @@ index 2c6179a4..307ac1bb 100644
      };
      let stretch_fit_size = Size { width: horizontal.stretch_fit_size(), height: vertical.stretch_fit_size() };
      // The space available to the box's border box is its stretch-fit size (the IMCB minus its
-@@ -649,8 +854,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -649,8 +883,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
              &mut known_dimensions,
              size_style,
              area_size,
@@ -16707,7 +16736,7 @@ index 2c6179a4..307ac1bb 100644
              SizingMode::ContentSize,
          );
          known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
-@@ -691,8 +895,196 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -691,8 +924,196 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
          }
      }
  
@@ -16904,7 +16933,7 @@ index 2c6179a4..307ac1bb 100644
          _ => {
              let measured_size = tree.measure_child_size_both(
                  candidate.node,
-@@ -702,23 +1094,113 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -702,23 +1123,116 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
                  SizingMode::ContentSize,
                  Line::FALSE,
              );
@@ -17011,6 +17040,9 @@ index 2c6179a4..307ac1bb 100644
 +        extra_padding: Rect::ZERO,
      };
      before_layout(tree, &layout_input);
++    if !trial {
++        tree.prepare_oof_children(candidate.node);
++    }
      let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
 +    let calc_size = tree.uses_calc_size(candidate.node);
 +    let final_size = Size {
@@ -17020,7 +17052,7 @@ index 2c6179a4..307ac1bb 100644
  
      // Resolve auto margins <https://www.w3.org/TR/css-position-3/#abspos-margins>
      let horizontal_margin = horizontal.resolve_margins(final_size.width);
-@@ -731,17 +1213,42 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -731,17 +1245,42 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      };
  
      // Align the margin box within the IMCB <https://www.w3.org/TR/css-position-3/#abspos-alignment>
@@ -17068,7 +17100,7 @@ index 2c6179a4..307ac1bb 100644
  
      let layout = Layout {
          order: candidate.order,
-@@ -756,14 +1263,14 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -756,14 +1295,14 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      };
      tree.set_unrounded_layout(candidate.node, &layout);
  
@@ -17085,7 +17117,7 @@ index 2c6179a4..307ac1bb 100644
  }
  
  /// Perform final layout on the out-of-flow candidates for which the current node is the
-@@ -798,10 +1305,27 @@ pub(crate) fn perform_oof_layout(
+@@ -798,10 +1337,27 @@ pub(crate) fn perform_oof_layout(
      direction: Direction,
      claims: ContainingBlockClaims,
      container_overflow: Point<Overflow>,
@@ -17113,7 +17145,7 @@ index 2c6179a4..307ac1bb 100644
      #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
      let mut absolute_overflow_rect = Rect::ZERO;
      #[cfg(feature = "content_size")]
-@@ -828,7 +1352,8 @@ pub(crate) fn perform_oof_layout(
+@@ -828,7 +1384,8 @@ pub(crate) fn perform_oof_layout(
      // to the work list (Blink-style re-sweep).
      let mut worklist: Vec<OofCandidate> = Vec::new();
      for candidate in candidates {
@@ -17123,7 +17155,7 @@ index 2c6179a4..307ac1bb 100644
              worklist.push(*candidate);
          } else {
              unclaimed.push(*candidate);
-@@ -851,17 +1376,23 @@ pub(crate) fn perform_oof_layout(
+@@ -851,17 +1408,23 @@ pub(crate) fn perform_oof_layout(
              overflow,
              #[cfg(feature = "content_size")]
              contain,
@@ -17158,7 +17190,7 @@ index 2c6179a4..307ac1bb 100644
          let location = layout.location;
          let final_size = layout.size;
  
-@@ -870,9 +1401,11 @@ pub(crate) fn perform_oof_layout(
+@@ -870,9 +1433,11 @@ pub(crate) fn perform_oof_layout(
          let mut surfaced = surfaced;
          if !surfaced.is_empty() {
              surfaced.translate(location);
@@ -17172,7 +17204,7 @@ index 2c6179a4..307ac1bb 100644
                  } else {
                      unclaimed.push(*surfaced_candidate);
                  }
-@@ -900,7 +1433,7 @@ pub(crate) fn perform_oof_layout(
+@@ -900,7 +1465,7 @@ pub(crate) fn perform_oof_layout(
  
  #[cfg(test)]
  mod tests {
@@ -17181,7 +17213,7 @@ index 2c6179a4..307ac1bb 100644
      use crate::geometry::{Line, Point, Rect, Size};
      use crate::style::AlignmentSafety;
      use crate::tree::{AxisStaticAlign, AxisStaticEdge, AxisStaticPosition};
-@@ -911,7 +1444,7 @@ mod tests {
+@@ -911,7 +1476,7 @@ mod tests {
          safety: AlignmentSafety,
          fallback: AxisStaticEdge,
      ) -> AxisStaticPosition {
@@ -17190,7 +17222,7 @@ index 2c6179a4..307ac1bb 100644
      }
  
      fn resolve_x(sp_x: AxisStaticPosition, width: f32, margin: Rect<f32>) -> f32 {
-@@ -963,6 +1496,38 @@ mod tests {
+@@ -963,6 +1528,38 @@ mod tests {
          assert_eq!(resolve_x(sp_x, 120.0, NO_MARGIN), -10.0);
      }
  
@@ -18639,7 +18671,7 @@ index 983e40d2..c61cca9e 100644
      }
  }
 diff --git a/src/tree/traits.rs b/src/tree/traits.rs
-index 7d4adf22..1d9e7dbc 100644
+index 7d4adf22..21b00652 100644
 --- a/src/tree/traits.rs
 +++ b/src/tree/traits.rs
 @@ -188,6 +188,55 @@ pub trait LayoutPartialTree: TraversePartialTree {
@@ -18724,7 +18756,7 @@ index 7d4adf22..1d9e7dbc 100644
  }
  
  /// Extends [`LayoutPartialTree`] with the operations needed by the out-of-flow positioning pass
-@@ -221,6 +284,75 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
+@@ -221,6 +284,81 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
      /// Interpreted in the containing block's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_>;
  
@@ -18760,6 +18792,12 @@ index 7d4adf22..1d9e7dbc 100644
 +
 +    /// Activates the position-try option at `index` for `node`.
 +    fn set_position_try_option(&mut self, _node: NodeId, _index: Option<usize>) -> bool { false }
++
++    /// pyro: marks whether `solve_oof_box` is currently running a speculative position-try trial.
++    fn set_anchor_trial(&mut self, _trial: bool) {}
++
++    /// pyro: hook called on an out-of-flow box right before laying out its children (when `!trial`).
++    fn prepare_oof_children(&mut self, _node: NodeId) {}
 +
 +    /// Anchor-dependent preferred, minimum and maximum dimensions, and margins.
 +    fn oof_anchor_sizes(&self, _node: NodeId, _container: NodeId, _basis: Size<f32>) -> Option<([Size<Option<f32>>; 3], crate::Rect<Option<f32>>)> { None }
@@ -18800,7 +18838,7 @@ index 7d4adf22..1d9e7dbc 100644
      /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.
      ///
      /// This is called (exactly once) for each node laid out with `RunMode::PerformLayout`, before
-@@ -228,6 +360,9 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
+@@ -228,6 +366,9 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
      /// so that lists recorded by previous layout runs do not persist.
      fn clear_hoisted_children(&mut self, node_id: NodeId);
  
@@ -18810,7 +18848,7 @@ index 7d4adf22..1d9e7dbc 100644
      /// Append to the list of out-of-flow boxes whose containing block is `node_id`.
      ///
      /// This is called by each containing block for the boxes it lays out, and by
-@@ -239,6 +374,25 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
+@@ -239,6 +380,25 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
      /// implementing paint/hit-testing traversals.
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]);
  
@@ -18836,7 +18874,7 @@ index 7d4adf22..1d9e7dbc 100644
      /// Read back the detailed layout information most recently recorded for `node_id`
      /// (as stored by [`LayoutGridContainer::set_detailed_grid_info`]).
      ///
-@@ -290,6 +444,16 @@ pub trait RoundTree: TraverseTree {
+@@ -290,6 +450,16 @@ pub trait RoundTree: TraverseTree {
      /// Get the nth out-of-flow box whose containing block is `node_id`
      /// (as recorded by [`LayoutContainingBlock::add_hoisted_children`])
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId;
@@ -18853,7 +18891,7 @@ index 7d4adf22..1d9e7dbc 100644
  }
  
  /// Trait used by the `print_tree` method which prints a debug representation
-@@ -314,6 +478,13 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
+@@ -314,6 +484,13 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
      where
          Self: 'a;
  
@@ -18867,7 +18905,7 @@ index 7d4adf22..1d9e7dbc 100644
      /// Get the container's styles
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_>;
  
-@@ -323,6 +494,43 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
+@@ -323,6 +500,43 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
      fn get_flexbox_child_style(&self, child_node_id: NodeId) -> Self::FlexboxItemStyle<'_>;
  }
  
@@ -18911,7 +18949,7 @@ index 7d4adf22..1d9e7dbc 100644
  #[cfg(feature = "grid")]
  /// Extends [`LayoutPartialTree`] with getters for the styles required for CSS Grid layout
  pub trait LayoutGridContainer: LayoutPartialTree {
-@@ -344,6 +552,96 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -344,6 +558,96 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_>;
  
@@ -19008,7 +19046,7 @@ index 7d4adf22..1d9e7dbc 100644
      /// Set the node's detailed grid information
      ///
      /// Implementing this method is optional. Doing so allows you to access details about the the grid such as
-@@ -351,6 +649,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -351,6 +655,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: DetailedGridInfo<Self::CustomIdent>) {
          debug_log!("LayoutGridContainer::set_detailed_grid_info called");
      }
@@ -19031,7 +19069,7 @@ index 7d4adf22..1d9e7dbc 100644
  }
  
  #[cfg(feature = "block_layout")]
-@@ -373,6 +687,218 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
+@@ -373,6 +693,218 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_>;
  
@@ -19250,7 +19288,7 @@ index 7d4adf22..1d9e7dbc 100644
      /// Compute the specified node's size or full layout given the specified constraints
      #[cfg(feature = "block_layout")]
      fn compute_block_child_layout(
-@@ -403,6 +929,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -403,6 +935,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          sizing_mode: SizingMode,
          axis: AbsoluteAxis,
          vertical_margins_are_collapsible: Line<bool>,
@@ -19283,7 +19321,7 @@ index 7d4adf22..1d9e7dbc 100644
      ) -> f32 {
          self.compute_child_layout(
              node_id,
-@@ -415,6 +967,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -415,6 +973,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: axis.into(),
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -19291,7 +19329,7 @@ index 7d4adf22..1d9e7dbc 100644
              },
          )
          .size
-@@ -444,6 +997,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -444,6 +1003,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -19299,7 +19337,7 @@ index 7d4adf22..1d9e7dbc 100644
              },
          )
          .size
-@@ -459,6 +1013,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -459,6 +1019,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          available_space: Size<AvailableSpace>,
          sizing_mode: SizingMode,
          vertical_margins_are_collapsible: Line<bool>,
@@ -19330,7 +19368,7 @@ index 7d4adf22..1d9e7dbc 100644
      ) -> LayoutOutput {
          self.compute_child_layout(
              node_id,
-@@ -471,6 +1049,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -471,6 +1055,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::PerformLayout,
                  vertical_margins_are_collapsible,

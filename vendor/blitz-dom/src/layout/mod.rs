@@ -4370,6 +4370,111 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         }
     }
 
+    fn set_anchor_trial(&mut self, trial: bool) {
+        self.in_anchor_trial = trial;
+    }
+
+    fn prepare_oof_children(&mut self, id: NodeId) {
+        use style::computed_value_flags::ComputedValueFlags;
+        use style::values::computed::{CSSPixelLength, LengthPercentage, length::{MaxSize, Size}, position::Inset};
+        use style::values::generics::NonNegative;
+        let dom_id = dom_node_id(id);
+        let Some(px) = self.anchor_used.borrow().get(&dom_id).copied() else {
+            return;
+        };
+        let Some(parent_style) = self
+            .try_styles
+            .get(&id)
+            .cloned()
+            .or_else(|| self.nodes.get(dom_id)?.primary_styles().map(|s| (*s).clone()))
+        else {
+            return;
+        };
+        let children: Vec<crate::NodeId> = self
+            .nodes
+            .get(dom_id)
+            .map(|n| n.children.to_vec())
+            .unwrap_or_default();
+        let parent_pos = parent_style.get_position();
+        let is_anchor_inset = |v: &Inset| {
+            matches!(
+                v,
+                Inset::AnchorFunction(_) | Inset::AnchorSizeFunction(_) | Inset::AnchorContainingCalcFunction(_)
+            )
+        };
+        let is_anchor_size = |v: &Size| {
+            matches!(v, Size::AnchorSizeFunction(_) | Size::AnchorContainingCalcFunction(_))
+        };
+        let is_anchor_max = |v: &MaxSize| {
+            matches!(v, MaxSize::AnchorSizeFunction(_) | MaxSize::AnchorContainingCalcFunction(_))
+        };
+        for cid in children {
+            let child_tid = taffy_node_id(cid);
+            let Some(base_child) = self
+                .try_styles
+                .get(&child_tid)
+                .cloned()
+                .or_else(|| self.nodes.get(cid)?.primary_styles().map(|s| (*s).clone()))
+            else {
+                continue;
+            };
+            if !base_child.flags.contains(ComputedValueFlags::INHERITS_RESET_STYLE) {
+                continue;
+            }
+            let cpos = base_child.get_position();
+            let mut changed = false;
+            let mut updated = base_child.clone();
+            {
+                let pos = style::servo_arc::Arc::make_mut(&mut updated).mutate_position();
+                let mut set_inset = |slot: usize, cur: &Inset, par: &Inset, assign: &mut Inset| {
+                    if let Some(val) = px[slot]
+                        && is_anchor_inset(cur)
+                        && cur == par
+                    {
+                        *assign = Inset::LengthPercentage(LengthPercentage::new_length(CSSPixelLength::new(val)));
+                        changed = true;
+                    }
+                };
+                set_inset(0, &cpos.left, &parent_pos.left, &mut pos.left);
+                set_inset(1, &cpos.right, &parent_pos.right, &mut pos.right);
+                set_inset(2, &cpos.top, &parent_pos.top, &mut pos.top);
+                set_inset(3, &cpos.bottom, &parent_pos.bottom, &mut pos.bottom);
+                let mut set_size = |slot: usize, cur: &Size, par: &Size, assign: &mut Size| {
+                    if let Some(val) = px[slot]
+                        && is_anchor_size(cur)
+                        && cur == par
+                    {
+                        *assign = Size::LengthPercentage(NonNegative(LengthPercentage::new_length(
+                            CSSPixelLength::new(val.max(0.0)),
+                        )));
+                        changed = true;
+                    }
+                };
+                set_size(4, &cpos.width, &parent_pos.width, &mut pos.width);
+                set_size(5, &cpos.height, &parent_pos.height, &mut pos.height);
+                set_size(6, &cpos.min_width, &parent_pos.min_width, &mut pos.min_width);
+                set_size(7, &cpos.min_height, &parent_pos.min_height, &mut pos.min_height);
+                let mut set_max = |slot: usize, cur: &MaxSize, par: &MaxSize, assign: &mut MaxSize| {
+                    if let Some(val) = px[slot]
+                        && is_anchor_max(cur)
+                        && cur == par
+                    {
+                        *assign = MaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(
+                            CSSPixelLength::new(val.max(0.0)),
+                        )));
+                        changed = true;
+                    }
+                };
+                set_max(8, &cpos.max_width, &parent_pos.max_width, &mut pos.max_width);
+                set_max(9, &cpos.max_height, &parent_pos.max_height, &mut pos.max_height);
+            }
+            if changed {
+                self.try_styles.insert(child_tid, updated);
+                self.nodes[cid].clear_layout_cache();
+            }
+        }
+    }
+
     fn set_position_try_option(&mut self, id: NodeId, index: Option<usize>) -> bool {
         let dom_id = dom_node_id(id);
         // Clear any previously inherited child fallback styles for this anchored element.
@@ -4489,14 +4594,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             taffy::Size { width:max(&pos.max_width,true),height:max(&pos.max_height,false) }
         ];
         // pyro: the used px, for CSS transitions of the values (`BaseDocument::take_anchor_evals`).
-        if !node.flags.contains(NodeFlags::POSITION_TRY_OPTIONS) {
+        if !self.in_anchor_trial {
             for (i, s) in sizes.iter().enumerate() {
-                if let Some(px) = s.width { self.record_anchor_used(node.id, 4 + 2 * i, px); }
-                if let Some(px) = s.height { self.record_anchor_used(node.id, 5 + 2 * i, px); }
+                self.record_anchor_used_opt(node.id, 4 + 2 * i, s.width);
+                self.record_anchor_used_opt(node.id, 5 + 2 * i, s.height);
             }
-        } else {
-            // (A box with position-try options: its used values are not recorded, so none go stale.)
-            self.forget_anchor_used(node.id);
         }
         Some((sizes.map(|size| wm.logical_size(size)),wm.logical_rect(taffy::Rect { left:margin(&margins.margin_left,true),right:margin(&margins.margin_right,true),top:margin(&margins.margin_top,false),bottom:margin(&margins.margin_bottom,false) })))
     }
@@ -4575,12 +4677,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         };
         let insets = taffy::Rect { left:resolve(&pos.left,PhysicalSide::Left), right:resolve(&pos.right,PhysicalSide::Right), top:resolve(&pos.top,PhysicalSide::Top), bottom:resolve(&pos.bottom,PhysicalSide::Bottom) };
         // pyro: the used px, for CSS transitions of the values (`BaseDocument::take_anchor_evals`).
-        if !node.flags.contains(NodeFlags::POSITION_TRY_OPTIONS) {
+        if !self.in_anchor_trial {
             for (slot, px) in [insets.left, insets.right, insets.top, insets.bottom].into_iter().enumerate() {
-                if let Some(px) = px { self.record_anchor_used(node.id, slot, px); }
+                self.record_anchor_used_opt(node.id, slot, px);
             }
-        } else {
-            self.forget_anchor_used(node.id);
         }
         wm.logical_rect(insets)
     }

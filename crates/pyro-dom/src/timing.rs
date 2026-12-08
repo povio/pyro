@@ -623,6 +623,10 @@ impl TimingRules {
         self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::PickerSelect))
     }
 
+    pub fn has_backdrop_rules(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::Backdrop))
+    }
+
     pub fn marker_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
         self.pseudo_candidates(dom, doc, PseudoElement::Marker)
     }

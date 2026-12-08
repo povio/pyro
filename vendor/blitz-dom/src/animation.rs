@@ -914,10 +914,17 @@ impl BaseDocument {
     /// style now: the before-change style of a pseudo-element that had no box. `None`: no
     /// `@starting-style` rule applies to it, or it has no style.
     pub fn pseudo_starting_style(&self, id: crate::NodeId, pseudo: u8) -> Option<ServoArc<ComputedValues>> {
-        let which = PSEUDOS.get(usize::from(pseudo.checked_sub(1)?))?;
         let node = self.nodes.get(id)?;
         let primary = node.primary_styles().map(|s| (*s).clone())?;
-        let style = node.borrow_data()?.styles.pseudos.get(which).cloned()?;
+        let (which, style) = if pseudo == 4 {
+            let which = &style::selector_parser::PseudoElement::Backdrop;
+            let style = self.pseudo_element_style_in_tree(id, which, false, false)?;
+            (which, style)
+        } else {
+            let which = PSEUDOS.get(usize::from(pseudo.checked_sub(1)?))?;
+            let style = node.borrow_data()?.styles.pseudos.get(which).cloned()?;
+            (which, style)
+        };
         if !style::rule_tree::RuleTree::has_starting_style(style.rules()) {
             return None;
         }

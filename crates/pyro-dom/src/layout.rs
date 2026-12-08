@@ -2133,7 +2133,9 @@ impl Layout {
         let Some(crate::animation::TransitionValue::Style(sample)) = self.style.transition_value(el, prop) else {
             return 0.0;
         };
-        let Some(base) = self.style.stylo_style(dom, el) else { return 0.0 };
+        let Some(base) = self.style.rendered_try_style(el).or_else(|| self.style.stylo_style(dom, el)) else {
+            return 0.0;
+        };
         let px_of = |s: &style::properties::ComputedValues| -> Option<f32> {
             use style::values::computed::{length::Size, position::Inset};
             let pos = s.get_position();
@@ -2343,10 +2345,8 @@ impl Layout {
             return None;
         }
         let self_position = self.position_of(dom, el);
-        // A fixed box has no offset parent unless an ancestor establishes its containing block (a transform,
-        // filter, containment ...; CSSOM View §offsetParent, as Chromium does); then it is the nearest ancestor
-        // that can hold an absolutely positioned box (WPT css-grid abspos/positioned-grid-items-should-not-take-up-space-001).
-        if self_position == Position::Fixed && !self.has_fixed_containing_block(dom, idx) {
+        // Top-layer boxes and viewport-fixed boxes have the initial containing block and no offset parent.
+        if dom.in_top_layer(el) || (self_position == Position::Fixed && !self.has_fixed_containing_block(dom, idx)) {
             return None;
         }
         let self_static = !self_position.is_positioned();
@@ -5128,6 +5128,17 @@ impl Layout {
     }
 
     /// pyro: the viewport's scroll range on each axis ([`Self::viewport_x_reversed`]).
+    fn viewport_y_reversed(&self, dom: &Dom) -> bool {
+        let doc = self.style.document();
+        let root = dom.document_element(doc).ok().flatten();
+        let root_wm = root.and_then(|r| self.style.stylo_style(dom, r)).map(|s| s.writing_mode);
+        let wm = match root_wm {
+            Some(wm) if wm.is_vertical() => Some(wm),
+            _ => dom.body(doc).ok().flatten().and_then(|b| self.style.stylo_style(dom, b)).map(|s| s.writing_mode).or(root_wm),
+        };
+        wm.is_some_and(|wm| wm.is_vertical() && !wm.is_bidi_ltr())
+    }
+
     fn viewport_scroll_range(&self, dom: &Dom) -> ((i32, i32), (i32, i32)) {
         let (w, h) = self.document_extent(dom);
         let (vw, vh) = self.without_scrollbars(dom, self.window_size());
@@ -5135,17 +5146,7 @@ impl Layout {
         let limit = |size: f64, visible: f64| (round_layout_unit(size) - round_layout_unit(visible)).clamp(0.0, i32::MAX as f64) as i32;
         let (mx, my) = (limit(w, vw), limit(h, vh));
         let x = if self.viewport_x_reversed(dom) { (-mx, 0) } else { (0, mx) };
-        let y_reversed = {
-            let doc = self.style.document();
-            let root = dom.document_element(doc).ok().flatten();
-            let root_wm = root.and_then(|r| self.style.stylo_style(dom, r)).map(|s| s.writing_mode);
-            let wm = match root_wm {
-                Some(wm) if wm.is_vertical() => Some(wm),
-                _ => dom.body(doc).ok().flatten().and_then(|b| self.style.stylo_style(dom, b)).map(|s| s.writing_mode).or(root_wm),
-            };
-            wm.is_some_and(|wm| wm.is_vertical() && !wm.is_bidi_ltr())
-        };
-        let y = if y_reversed { (-my, 0) } else { (0, my) };
+        let y = if self.viewport_y_reversed(dom) { (-my, 0) } else { (0, my) };
         (x, y)
     }
 
@@ -5182,8 +5183,10 @@ impl Layout {
         // which needs a layout: one at or before the origin lands there, so `scrollTo(0, 0)` lays
         // nothing out.)
         let leftward = left.is_some_and(|l| l != 0) && self.viewport_x_reversed(dom);
-        let past = |l: i32| if leftward { l < 0 } else { l > 0 };
-        let (rx, ry) = if left.is_some_and(past) || top.is_some_and(|t| t > 0) {
+        let past_x = |l: i32| if leftward { l < 0 } else { l > 0 };
+        let top_reversed = top.is_some_and(|t| t != 0) && self.viewport_y_reversed(dom);
+        let past_y = |t: i32| if top_reversed { t < 0 } else { t > 0 };
+        let (rx, ry) = if left.is_some_and(past_x) || top.is_some_and(past_y) {
             self.viewport_scroll_range(dom)
         } else {
             ((0, 0), (0, 0))
@@ -8471,6 +8474,7 @@ impl Layout {
             style::selector_parser::PseudoElement::Before => Some(crate::style::PseudoElement::Before),
             style::selector_parser::PseudoElement::After => Some(crate::style::PseudoElement::After),
             style::selector_parser::PseudoElement::Marker => Some(crate::style::PseudoElement::Marker),
+            style::selector_parser::PseudoElement::Backdrop => Some(crate::style::PseudoElement::Backdrop),
             _ => None,
         };
         // Fast path for `getComputedStyle(el, '::before' | '::after').content`

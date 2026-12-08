@@ -317,6 +317,12 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     /// Activates the position-try option at `index` for `node`.
     fn set_position_try_option(&mut self, _node: NodeId, _index: Option<usize>) -> bool { false }
 
+    /// pyro: marks whether `solve_oof_box` is currently running a speculative position-try trial.
+    fn set_anchor_trial(&mut self, _trial: bool) {}
+
+    /// pyro: hook called on an out-of-flow box right before laying out its children (when `!trial`).
+    fn prepare_oof_children(&mut self, _node: NodeId) {}
+
     /// Anchor-dependent preferred, minimum and maximum dimensions, and margins.
     fn oof_anchor_sizes(&self, _node: NodeId, _container: NodeId, _basis: Size<f32>) -> Option<([Size<Option<f32>>; 3], crate::Rect<Option<f32>>)> { None }
 

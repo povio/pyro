@@ -945,8 +945,9 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         if keyframes.frames.is_empty() {
             continue;
         }
-        // On the element's `::before`/`::after`/`::picker(select)`: at its transitions level.
+        // On the element's `::before`/`::after`/`::backdrop`/`::picker(select)`: at its transitions level.
         let level = match Pseudo::of(t.pseudo()) {
+            Pseudo::Backdrop => Level::Backdrop,
             Pseudo::PickerSelect => Level::PickerTransition,
             p => match p.generated_index() {
                 Some(i) => Level::PseudoTransition(i),

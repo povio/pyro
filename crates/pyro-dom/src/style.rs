@@ -1388,6 +1388,25 @@ impl StyleEngine {
         external.as_ref()?.0.anchor_used(crate::snapshot::render_key(el))
     }
 
+    pub fn rendered_try_style(&self, el: NodeId) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let external = self.external.borrow();
+        external.as_ref()?.0.rendered_try_style(crate::snapshot::render_key(el))
+    }
+
+    pub fn position_try_nodes(&self, dom: &Dom) -> Vec<NodeId> {
+        let external = self.external.borrow();
+        let Some((source, _)) = &*external else { return Vec::new() };
+        source
+            .position_try_keys()
+            .into_iter()
+            .filter_map(|key| {
+                let el = crate::geometry::node_of(dom, key)?;
+                self.owns(dom, el)?;
+                Some(el)
+            })
+            .collect()
+    }
+
     /// pyro: the elements of this document whose used `anchor()`/`anchor-size()` px changed since
     /// the last call, with their px then and now
     /// ([`crate::geometry::GeometrySource::take_anchor_evals`]). Elements gone from `dom` are left
@@ -1523,7 +1542,8 @@ impl StyleEngine {
         let which = match pseudo {
             PseudoElement::Before => 1,
             PseudoElement::After => 2,
-            PseudoElement::Marker | PseudoElement::PickerSelect | PseudoElement::Backdrop => return None,
+            PseudoElement::Backdrop => 4,
+            PseudoElement::Marker | PseudoElement::PickerSelect => return None,
         };
         self.owns(dom, el)?;
         self.engine_styled(dom)?;

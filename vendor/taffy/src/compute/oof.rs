@@ -613,6 +613,35 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     direction: Direction, container_overflow: Point<Overflow>, viewport_scrollable: Point<bool>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
     trial: bool, before_layout: impl FnOnce(&mut Tree, &LayoutInput),
 ) -> Result<OofBoxLayout, (bool, Size<f32>)> {
+    if trial {
+        tree.set_anchor_trial(true);
+    }
+    let result = solve_oof_box_inner(
+        tree,
+        candidate,
+        anchor_container,
+        area_size,
+        area_offset,
+        direction,
+        container_overflow,
+        viewport_scrollable,
+        #[cfg(feature = "grid")]
+        grid_owner,
+        trial,
+        before_layout,
+    );
+    if trial {
+        tree.set_anchor_trial(false);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_oof_box_inner<Tree: LayoutContainingBlock>(
+    tree: &mut Tree, candidate: OofCandidate, anchor_container: Option<NodeId>, area_size: Size<f32>, area_offset: Point<f32>,
+    direction: Direction, container_overflow: Point<Overflow>, viewport_scrollable: Point<bool>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
+    trial: bool, before_layout: impl FnOnce(&mut Tree, &LayoutInput),
+) -> Result<OofBoxLayout, (bool, Size<f32>)> {
     let anchor_container = anchor_container.filter(|_| tree.uses_anchor_queries(candidate.node));
     let child_style = tree.get_oof_item_style(candidate.node);
 
@@ -1195,6 +1224,9 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         extra_padding: Rect::ZERO,
     };
     before_layout(tree, &layout_input);
+    if !trial {
+        tree.prepare_oof_children(candidate.node);
+    }
     let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
     let calc_size = tree.uses_calc_size(candidate.node);
     let final_size = Size {
