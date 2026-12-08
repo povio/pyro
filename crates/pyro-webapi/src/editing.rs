@@ -1174,6 +1174,9 @@ fn delete_range_with_merging_in(
                             }
                         }
                     }
+                    if let Some(p) = page {
+                        let _ = paragraph_join::push_down_merged_block_styles(p, dom, host, start_block, end_block, (end_block, 0));
+                    }
                     let kids: Vec<NodeId> = dom.children(end_block).map(|c| c.collect()).unwrap_or_default();
                     let preserve_styles = !matches!(local(dom, start_block).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                         && !matches!(local(dom, end_block).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
@@ -2571,6 +2574,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                 break;
             }
             remove_skipped_between(page, dom, host, host, from, to, false, true);
+            let _ = paragraph_join::push_down_merged_block_styles(page, dom, host, first, second, to);
             let moved = paragraph_join::join_anonymous_right(page, dom, host, first, source, seam)?;
             if let Some(br) = trailing_break {
                 let br_parent = dom.parent(br).ok().flatten();
@@ -2824,8 +2828,10 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
             }
     });
     if has_later_line && !same_list {
+        let _ = paragraph_join::push_down_merged_block_styles(page, dom, host, first, second, to);
         paragraph_join::join_first_line(page, dom, host, second, first, None, from)?;
     } else {
+        let _ = paragraph_join::push_down_merged_block_styles(page, dom, host, first, second, to);
         // A single complete paragraph can move its existing nodes, keeping
         // their identities, attributes and formatting elements. Stop before any
         // unrendered element (e.g. `visibility: hidden` form control) so it

@@ -502,12 +502,49 @@ const TEXT_STYLE: &[&str] = &[
     "word-spacing",
     "text-transform",
     "direction",
+    "text-decoration-line",
 ];
+
+fn effective_decorations(page: &PageDom, dom: &Dom, mut el: NodeId) -> String {
+    let layout = page.layout();
+    let mut underline = false;
+    let mut strike = false;
+    loop {
+        let val = layout.computed_style_value(dom, el, "text-decoration-line");
+        for tok in val.split_whitespace() {
+            match tok {
+                "underline" => underline = true,
+                "line-through" => strike = true,
+                _ => {}
+            }
+        }
+        let Some(p) = dom.parent_element(el).ok().flatten() else { break };
+        el = p;
+    }
+    match (underline, strike) {
+        (true, true) => "underline line-through",
+        (true, false) => "underline",
+        (false, true) => "line-through",
+        (false, false) => "none",
+    }
+    .to_owned()
+}
 
 pub(super) fn text_style(page: &PageDom, dom: &Dom, node: NodeId) -> Option<Vec<String>> {
     let el = if is_text(dom, node) { dom.parent_element(node).ok()?? } else { node };
     let layout = page.layout();
-    Some(TEXT_STYLE.iter().map(|name| layout.computed_style_value(dom, el, name)).collect())
+    Some(
+        TEXT_STYLE
+            .iter()
+            .map(|name| {
+                if *name == "text-decoration-line" {
+                    effective_decorations(page, dom, el)
+                } else {
+                    layout.computed_style_value(dom, el, name)
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Snapshot pre-move computed styles for a list of sibling nodes and their descendants.
@@ -565,7 +602,15 @@ fn preserve_line_style(
         .iter()
         .zip(source)
         .zip(&after)
-        .filter_map(|((&name, want), got)| (!want.is_empty() && want != got).then_some((name, want)))
+        .filter_map(|((&name, want), got)| {
+            if want.is_empty() || want == got {
+                return None;
+            }
+            if name == "text-decoration-line" && want == "none" {
+                return None;
+            }
+            Some((name, want))
+        })
         .collect();
     if differences.is_empty() {
         return Some(());
@@ -582,6 +627,8 @@ fn preserve_line_style(
         let mut font_face: Option<&str> = None;
         let mut wrap_b = false;
         let mut wrap_i = false;
+        let mut wrap_u = false;
+        let mut wrap_s = false;
         for &(name, value) in &differences {
             match name {
                 "color" => {
@@ -594,6 +641,15 @@ fn preserve_line_style(
                 "font-family" => font_face = Some(value.as_str()),
                 "font-weight" if crate::edit_commands::numeric_bold_weight(value) => wrap_b = true,
                 "font-style" if value.starts_with("italic") || value.starts_with("oblique") => wrap_i = true,
+                "text-decoration-line" => {
+                    for part in value.split_whitespace() {
+                        match part {
+                            "underline" => wrap_u = true,
+                            "line-through" => wrap_s = true,
+                            _ => {}
+                        }
+                    }
+                }
                 _ => rest.push((name, value)),
             }
         }
@@ -616,6 +672,16 @@ fn preserve_line_style(
         }
         if wrap_i {
             if let Some(el) = wrap_legacy(dom, target, "i", &[]) {
+                target = el;
+            }
+        }
+        if wrap_u {
+            if let Some(el) = wrap_legacy(dom, target, "u", &[]) {
+                target = el;
+            }
+        }
+        if wrap_s {
+            if let Some(el) = wrap_legacy(dom, target, "s", &[]) {
                 target = el;
             }
         }
@@ -651,20 +717,132 @@ fn preserve_line_style(
         style.push(';');
     };
     for &(name, value) in &rest {
-        append(&mut style, name, value, false);
+        let css_name = if name == "text-decoration-line" { "text-decoration" } else { name };
+        append(&mut style, css_name, value, false);
     }
     dom.set_attribute(el, "style", &style).ok()?;
     // A contextual important rule on the destination may take precedence.
     let mut overridden = false;
     for (name, value) in rest {
-        if page.layout().computed_style_value(dom, el, name) != *value {
-            append(&mut style, name, value, true);
+        let cur = if name == "text-decoration-line" {
+            effective_decorations(page, dom, el)
+        } else {
+            page.layout().computed_style_value(dom, el, name)
+        };
+        if cur != *value {
+            let css_name = if name == "text-decoration-line" { "text-decoration" } else { name };
+            append(&mut style, css_name, value, true);
             overridden = true;
         }
     }
     if overridden {
         dom.set_attribute(el, "style", &style).ok()?;
     }
+    Some(())
+}
+
+/// Push inline block styles from `first` (and its block ancestors below the
+/// common ancestor with `second`) down onto `first`'s children so merging
+/// blocks does not leak `first`'s styling onto `second`'s moved content.
+pub(super) fn push_down_merged_block_styles(
+    page: &PageDom,
+    dom: &mut Dom,
+    host: NodeId,
+    first: NodeId,
+    second: NodeId,
+    to: Point,
+) -> Option<()> {
+    use pyro_dom::stylo::declarations::DeclarationBlock;
+    if first == host
+        || first == second
+        || super::is_user_input()
+        || matches!(local(dom, first).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+    {
+        return Some(());
+    }
+    let mut lca = second;
+    while lca != host && !dom.contains(lca, first).ok()? {
+        let Some(p) = dom.parent_element(lca).ok()? else {
+            lca = host;
+            break;
+        };
+        lca = p;
+    }
+    let mut ancestors = Vec::new();
+    let mut cur = first;
+    while cur != lca {
+        if !is_editable(dom, cur)
+            || matches!(
+                local(dom, cur).as_str(),
+                "li" | "dt" | "dd" | "td" | "th" | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    | "ul" | "ol" | "dl" | "table" | "tbody" | "tr"
+            )
+        {
+            break;
+        }
+        ancestors.push(cur);
+        let Some(p) = dom.parent_element(cur).ok()? else { break };
+        cur = p;
+    }
+    if ancestors.is_empty() {
+        return Some(());
+    }
+    let to_el = if is_text(dom, to.0) {
+        dom.parent_element(to.0).ok()?.unwrap_or(second)
+    } else if dom.node_type(to.0).ok() == Some(NodeType::Element) {
+        to.0
+    } else {
+        second
+    };
+    let layout = page.layout();
+    let mut strip_decoration = false;
+    let mut strip_props: Vec<&'static str> = Vec::new();
+    let declared_prop = |dom: &Dom, prop: &str| {
+        ancestors.iter().any(|&a| {
+            dom.get_attribute(a, "style")
+                .ok()
+                .flatten()
+                .is_some_and(|raw| !DeclarationBlock::parse(raw).value(prop).is_empty())
+        })
+    };
+    if (declared_prop(dom, "text-decoration") || declared_prop(dom, "text-decoration-line"))
+        && effective_decorations(page, dom, first) != effective_decorations(page, dom, to_el)
+    {
+        strip_decoration = true;
+    }
+    for prop in ["color", "font-family", "font-size", "font-weight", "font-style"] {
+        if declared_prop(dom, prop)
+            && layout.computed_style_value(dom, to_el, prop) == layout.computed_style_value(dom, lca, prop)
+            && layout.computed_style_value(dom, to_el, prop) != layout.computed_style_value(dom, first, prop)
+        {
+            strip_props.push(prop);
+        }
+    }
+    if !strip_decoration && strip_props.is_empty() {
+        return Some(());
+    }
+    let first_kids: Vec<NodeId> = dom.children(first).ok()?.collect();
+    let saved = snapshot_styles(page, dom, &first_kids);
+    for anc in ancestors {
+        let Ok(Some(raw)) = dom.get_attribute(anc, "style") else { continue };
+        let mut style = DeclarationBlock::parse(raw);
+        let mut changed = false;
+        if strip_decoration {
+            changed |= style.remove("text-decoration");
+            changed |= style.remove("text-decoration-line");
+        }
+        for prop in &strip_props {
+            changed |= style.remove(prop);
+        }
+        if changed {
+            if style.is_empty() {
+                let _ = dom.remove_attribute(anc, "style");
+            } else {
+                let _ = dom.set_attribute(anc, "style", &style.css_text());
+            }
+        }
+    }
+    apply_preserved_styles(page, dom, saved);
     Some(())
 }
 

@@ -809,10 +809,17 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
         let dom = page.dom.borrow();
         nodes.iter().all(|&n| editing::is_text(&dom, n) && (kind != Kind::Background || inline_paint_scope(page, &dom, host, n))) && nodes.iter().any(|&n| {
             value_carrier(&dom, n, host, &fmt).is_some_and(|carrier| {
-                matches!(kind, Kind::Foreground | Kind::Background) || needs.contains(&true) || editing::local(&dom, carrier) == "span"
-                    || kind == Kind::Family && dom.document_data(page.document()).is_ok_and(|d| d.style_with_css)
-                        && !DeclarationBlock::parse(dom.get_attribute(carrier, "style").ok().flatten().unwrap_or(""))
-                            .value("font-family").is_empty()
+                let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+                matches!(kind, Kind::Foreground | Kind::Background)
+                    || needs.contains(&true)
+                    || editing::local(&dom, carrier) == "span"
+                    || editing::local(&dom, carrier) == "font"
+                        && (css
+                            || kind == Kind::Size
+                                && dom.child_count(carrier).ok() == Some(1)
+                                && (n != start.0 || start.1 == 0)
+                                && (n != end.0 || end.1 == editing::len(&dom, n))
+                                && dom.get_attribute(carrier, "size").ok().flatten() != fmt.legacy.as_deref())
             })
         })
     };
