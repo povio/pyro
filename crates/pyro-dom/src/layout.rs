@@ -3038,21 +3038,49 @@ impl Layout {
     /// [`Layout::geometry_boxes`] of `el`'s `::before` (`pseudo` 1) or `::after` (2) box: `None`
     /// when it generates none (no `content`, `display: none`).
     pub fn pseudo_geometry_boxes(&self, dom: &Dom, el: NodeId, pseudo: u8) -> Option<GeometryBoxes> {
+        self.pseudo_geometry_boxes_with_arg(dom, el, pseudo, None)
+    }
+
+    pub fn pseudo_geometry_boxes_with_arg(&self, dom: &Dom, el: NodeId, pseudo: u8, arg: Option<&str>) -> Option<GeometryBoxes> {
         self.sync_before_rect_query(dom);
-        if !self.is_visible(dom, el) || !matches!(pseudo, 1 | 2 | 4..=7) {
+        if !self.is_visible(dom, el) || !matches!(pseudo, 1 | 2 | 4..=17) {
             return None;
         }
         let source = self.synced_geometry_source(dom)?;
-        let mut q = source.element_quads(crate::snapshot::pseudo_render_key(el, pseudo))?;
+        let mut q = if matches!(pseudo, 13..=17) {
+            use style::selector_parser::PseudoElement;
+            use style::{ArcSlice, Atom};
+            let name = || arg.map(|a| ArcSlice::from_iter(std::iter::once(Atom::from(a))));
+            let vt = match pseudo {
+                13 => PseudoElement::ViewTransition,
+                14 => PseudoElement::ViewTransitionGroup(name()?),
+                15 => PseudoElement::ViewTransitionPair(name()?),
+                16 => PseudoElement::ViewTransitionOld(name()?),
+                _ => PseudoElement::ViewTransitionNew(name()?),
+            };
+            source.transition_pseudo_quads(crate::snapshot::render_key(el), &vt)?
+        } else {
+            source.element_quads(crate::snapshot::pseudo_render_key(el, pseudo))?
+        };
         // The pseudo-element's box moves as `el`'s content does: by the scroll offsets of `el`
-        // and its ancestors, and the sticky shift of `el`.
-        let (mut dx, mut dy) = self.ancestor_scroll_offset(dom, el);
-        if let Some(&(x, y)) = self.element_scroll.get(&el) {
-            let (kx, ky) = self.scroller_scale(dom, el, (x, y));
-            dx += x as f64 * kx;
-            dy += y as f64 * ky;
+        // and its ancestors, and the sticky shift of `el` (except view-transition root/scroll-marker).
+        let (mut dx, mut dy) = if matches!(pseudo, 11..=17) {
+            (0.0, 0.0)
+        } else {
+            let (mut dx, mut dy) = self.ancestor_scroll_offset(dom, el);
+            if let Some(&(x, y)) = self.element_scroll.get(&el) {
+                let (kx, ky) = self.scroller_scale(dom, el, (x, y));
+                dx += x as f64 * kx;
+                dy += y as f64 * ky;
+            }
+            (dx, dy)
+        };
+        if matches!(pseudo, 11 | 12) {
+            // `::scroll-marker` lives inside `::scroll-marker-group` on the scroll container, so its
+            // quads from `element_quads` are already in document coords.
+            let _ = (&mut dx, &mut dy);
         }
-        let (kx, ky) = self.sticky_shift_lazy(dom, el);
+        let (kx, ky) = if matches!(pseudo, 11..=17) { (0.0, 0.0) } else { self.sticky_shift_lazy(dom, el) };
         let (sx, sy) = if q.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
         let (ox, oy) = (kx - sx - dx, ky - sy - dy);
         for quad in std::iter::once(&mut q.border).chain(q.fragments.iter_mut()) {
@@ -3061,15 +3089,22 @@ impl Layout {
                 quad[2 * i + 1] += oy;
             }
         }
-        let which = match pseudo {
-            1 => style::selector_parser::PseudoElement::Before,
-            2 => style::selector_parser::PseudoElement::After,
-            4 => style::selector_parser::PseudoElement::ScrollButtonBlockStart,
-            5 => style::selector_parser::PseudoElement::ScrollButtonInlineStart,
-            6 => style::selector_parser::PseudoElement::ScrollButtonInlineEnd,
-            _ => style::selector_parser::PseudoElement::ScrollButtonBlockEnd,
+        let inline = if matches!(pseudo, 13..=17) {
+            false
+        } else {
+            let which = match pseudo {
+                1 => style::selector_parser::PseudoElement::Before,
+                2 => style::selector_parser::PseudoElement::After,
+                4 => style::selector_parser::PseudoElement::ScrollButtonBlockStart,
+                5 => style::selector_parser::PseudoElement::ScrollButtonInlineStart,
+                6 => style::selector_parser::PseudoElement::ScrollButtonInlineEnd,
+                7 => style::selector_parser::PseudoElement::ScrollButtonBlockEnd,
+                8..=10 => style::selector_parser::PseudoElement::Marker,
+                11 => style::selector_parser::PseudoElement::ScrollMarker,
+                _ => style::selector_parser::PseudoElement::ScrollMarkerGroup,
+            };
+            self.computed_pseudo_style_value(dom, el, &which, "display") == "inline"
         };
-        let inline = self.computed_pseudo_style_value(dom, el, &which, "display") == "inline";
         let quads = if q.fragments.is_empty() { vec![q.border] } else { q.fragments };
         Some(GeometryBoxes { quads, border: q.border_widths, padding: q.padding, margin: q.margin, size: (q.width, q.height), inline })
     }

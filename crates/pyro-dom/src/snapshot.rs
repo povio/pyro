@@ -297,7 +297,9 @@ impl Dom {
 /// pyro: the render key of `id`'s `::before` (`pseudo` 1), `::after` (2), or `::scroll-button(...)`
 /// (4..=7) box: the element's with the pseudo-element in its top bits (which generations never reach).
 pub fn pseudo_render_key(id: NodeId, pseudo: u8) -> u64 {
-    if pseudo >= 4 {
+    if pseudo >= 8 {
+        render_key(id) | ((pseudo as u64 & 0x1f) << 54)
+    } else if pseudo >= 4 {
         render_key(id) | ((pseudo as u64 & 7) << 59)
     } else {
         render_key(id) | ((pseudo as u64 & 3) << 62)

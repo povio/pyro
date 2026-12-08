@@ -1361,7 +1361,7 @@ impl JsClass for UiEvent {
             Ok(s.undefined())
         });
         def.getter("pseudoTarget", |s, e| {
-            let Some((owner, hit)) = e.fields.borrow().pseudo_hit else { return Ok(s.null()) };
+            let Some((owner, hit)) = e.fields.borrow().pseudo_hit.clone() else { return Ok(s.null()) };
             let state = e.state.borrow();
             if !state.is_trusted || !state.dispatching || state.current_target.is_none() || state.target != Some(owner) {
                 return Ok(s.null());

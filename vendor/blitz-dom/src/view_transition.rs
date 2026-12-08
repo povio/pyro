@@ -1010,6 +1010,35 @@ impl BaseDocument {
     /// point through to the ones below it and then the page). `None`: no transition tree is up, or the
     /// point is over none of its boxes.
     pub fn transition_pseudo_hit(&mut self, x: f32, y: f32) -> Option<NodeId> {
+        self.transition_hit_node(x, y).map(|(origin, _)| origin)
+    }
+
+    /// pyro: the CSS selector of the view-transition pseudo-element of `origin` hit at (`x`, `y`).
+    pub fn transition_pseudo_hit_selector(&mut self, origin: NodeId, x: f32, y: f32) -> Option<String> {
+        use cssparser::ToCss;
+        let (hit_origin, hit_id) = self.transition_hit_node(x, y)?;
+        if hit_origin != origin {
+            return None;
+        }
+        let tree = self.transition_trees.as_ref()?.get(&origin)?;
+        let item = tree.nodes.iter().find(|node| node.id == hit_id)?;
+        Some(item.pseudo.to_css_string())
+    }
+
+    /// pyro: the node ID of a view-transition pseudo-element of `origin` and whether `origin` is
+    /// the document root (positioned against the viewport).
+    pub fn transition_pseudo_node(&self, origin: NodeId, pseudo: &PseudoElement) -> Option<(NodeId, bool)> {
+        let tree = self.transition_trees.as_ref()?.get(&origin)?;
+        let item = tree.nodes.iter().find(|node| node.pseudo.matches_transition_selector(pseudo))?;
+        let styles = self.nodes.get(item.id)?.primary_styles()?;
+        if stylo_taffy::CopyStyleGetters::clone_display(&**styles).is_none() {
+            return None;
+        }
+        let is_root = Some(origin) == self.try_root_element().map(|n| n.id);
+        Some((item.id, is_root))
+    }
+
+    fn transition_hit_node(&mut self, x: f32, y: f32) -> Option<(NodeId, NodeId)> {
         let roots: Vec<(NodeId, NodeId)> = self.transition_trees.as_ref()?.iter().filter_map(|(origin, tree)| Some((*origin, tree.nodes.first()?.id))).collect();
         let scale = self.viewport().scale_f64();
         let document_root = self.try_root_element().map(|node| node.id);
@@ -1029,8 +1058,8 @@ impl BaseDocument {
                 let at = self.nodes[origin].absolute_position(0.0, 0.0);
                 (x - at.x, y - at.y)
             };
-            if self.nodes[root].hit(x, y, scale).is_some() {
-                return Some(origin);
+            if let Some(hit) = self.nodes[root].hit(x, y, scale) {
+                return Some((origin, hit.node_id));
             }
         }
         None

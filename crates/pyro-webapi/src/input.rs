@@ -5056,7 +5056,7 @@ fn fire_pointer_move(
             if let Some(b) = button {
                 f.button = b;
             }
-            f.pseudo_hit = hit.map(|hit| (target, hit));
+            f.pseudo_hit = hit.clone().map(|hit| (target, hit));
         }
         fire(page, target, &ev);
         if page.is_disposed() {
@@ -6156,7 +6156,7 @@ fn dispatch_mouse_inner(
             // not fired (Chrome 134; WPT pointerevents/pointermove_after_pointerover_target_removed);
             // its compatibility `mousemove` goes to the nearest connected ancestor.
             if touch.is_none() && !target_removed {
-                fire_pointer_move(page, tkey, m, None, pseudo, locked.is_some(), pending_mouse.take(), skip_raw);
+                fire_pointer_move(page, tkey, m, None, pseudo.clone(), locked.is_some(), pending_mouse.take(), skip_raw);
             } else if let Some(pm) = pending_mouse.take() {
                 dispatch_mouse_boundary(page, m, &pm);
             }
@@ -6167,7 +6167,7 @@ fn dispatch_mouse_inner(
             // nearest ancestor still in the document, as in Chrome.
             let (target, tkey) = live_target(page, target, tkey);
             if !(page.compat_mouse_suppressed.get() && m.buttons != 0) {
-                fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo);
+                fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo.clone());
             }
             if let Some((_, x0, y0)) = page.opened_select_on_down.get() {
                 if (m.x - x0).abs() > 0.5 || (m.y - y0).abs() > 0.5 {
@@ -6209,14 +6209,14 @@ fn dispatch_mouse_inner(
             note_link_pointer_down(page, target);
             let mut press_js_ran = chorded;
             let pd = if chorded {
-                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo, locked.is_some(), None, false);
+                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo.clone(), locked.is_some(), None, false);
                 // A pointermove cannot suppress the compatibility mouse events; a canceled
                 // pointerdown of the first button keeps suppressing them for the whole chord.
                 !page.compat_mouse_suppressed.get()
             } else if touch.is_some() {
                 true
             } else {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo.clone());
                 press_js_ran |= out != InputEventOutcome::Unheard;
                 out != InputEventOutcome::Canceled
             };
@@ -6233,7 +6233,7 @@ fn dispatch_mouse_inner(
             let md = if !pd {
                 false
             } else {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo.clone());
                 press_js_ran |= out != InputEventOutcome::Unheard;
                 out != InputEventOutcome::Canceled
             };
@@ -6267,7 +6267,7 @@ fn dispatch_mouse_inner(
             }
             page.set_button_press_target(m.button, Some(target));
             remember_press(page, target);
-            page.pressed_pseudo.set(pseudo);
+            page.pressed_pseudo.set(pseudo.clone());
             note_buttons(page, m);
             if m.button == MouseButton::Left && pd && md {
                 menu_open_on_press(page, target);
@@ -6397,7 +6397,7 @@ fn dispatch_mouse_inner(
             // A press on a customizable select's button opens or closes its picker; one on an
             // option of a list box picks it.
             if pd && md && m.button == MouseButton::Left && !page.is_disposed() {
-                let opened = crate::popover::select_picker_mousedown(page, target, pseudo);
+                let opened = crate::popover::select_picker_mousedown(page, target, pseudo.clone());
                 page.opened_select_on_down.set(opened.map(|s| (s, m.x, m.y)));
                 listbox_option_mousedown(page, target, touch.is_some());
             }
@@ -6492,9 +6492,9 @@ fn dispatch_mouse_inner(
             }
             let mut release_js_ran = chorded;
             if chorded {
-                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo, locked.is_some(), None, false);
+                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo.clone(), locked.is_some(), None, false);
             } else if touch.is_none() {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerup", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerup", m, true, pseudo.clone());
                 release_js_ran |= out != InputEventOutcome::Unheard;
                 // Implicit release right after pointerup: lostpointercapture
                 // before the compatibility mouseup and the click.
@@ -6527,7 +6527,7 @@ fn dispatch_mouse_inner(
             let mouseup_ok = if suppressed {
                 false
             } else {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo.clone());
                 mouseup_js_ran = out != InputEventOutcome::Unheard;
                 release_js_ran |= mouseup_js_ran;
                 out != InputEventOutcome::Canceled
@@ -6581,9 +6581,9 @@ fn dispatch_mouse_inner(
                 };
                 let ev = mouse_event(page, EventInterface::PointerEvent, name, m, true);
                 let click_pseudo = if pressed == Some(ct) && ct == target {
-                    pressed_pseudo.and_then(|p| p.common(pseudo?))
+                    pressed_pseudo.and_then(|p| p.common(pseudo.clone()?))
                 } else { None };
-                ev.fields.borrow_mut().pseudo_hit = click_pseudo.map(|p| (tkey, p));
+                ev.fields.borrow_mut().pseudo_hit = click_pseudo.clone().map(|p| (tkey, p));
                 ev.state.borrow_mut().composed = true;
                 if let Some(id) = touch {
                     let mut f = ev.fields.borrow_mut();

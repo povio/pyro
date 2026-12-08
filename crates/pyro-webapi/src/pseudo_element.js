@@ -47,9 +47,19 @@
   class CSSPseudoElement {
     #element; #parent; #type; #argument; #selector;
     static {
-      // For the geometry module: a pseudo-element as [originating element, 1 (::before), 2
-      // (::after), 4..7 (::scroll-button), or 3 (any other: no box of its own to measure)]; null for anything else.
-      geometryNode = o => #element in o ? [o.#element, o.#type === '::before' ? 1 : o.#type === '::after' ? 2 : o.#type === '::scroll-button' ? (4 + ['block-start', 'inline-start', 'inline-end', 'block-end'].indexOf(o.#argument)) : 3] : null;
+      const vt = { '::view-transition': 13, '::view-transition-group': 14, '::view-transition-image-pair': 15, '::view-transition-old': 16, '::view-transition-new': 17 };
+      geometryNode = o => {
+        if (!(#element in o)) return null;
+        let code = 3;
+        if (o.#type === '::before') code = 1;
+        else if (o.#type === '::after') code = 2;
+        else if (o.#type === '::scroll-button') code = 4 + ['block-start', 'inline-start', 'inline-end', 'block-end'].indexOf(o.#argument);
+        else if (o.#type === '::marker') code = o.#parent === o.#element ? 8 : o.#parent.#type === '::before' ? 9 : o.#parent.#type === '::after' ? 10 : 3;
+        else if (o.#type === '::scroll-marker') code = 11;
+        else if (o.#type === '::scroll-marker-group') code = 12;
+        else if (o.#type in vt) code = vt[o.#type];
+        return [o.#element, code, o.#argument];
+      };
     }
     constructor(key, element, parent, type, argument, selector) {
       if (key !== token) throw new TypeError('Illegal constructor');
@@ -92,7 +102,7 @@
   Object.defineProperty(CSSPseudoElement.prototype,Symbol.toStringTag,{value:'CSSPseudoElement',configurable:true});
   Object.defineProperty(CSSPseudoElement,'length',{value:0});
   function fromHit(element, type, nestedMarker) {
-    if (type.startsWith('::scroll-button(')) return fromElement(element, type);
+    if (type.startsWith('::scroll-button(') || type.startsWith('::view-transition')) return fromElement(element, type);
     const object = handle(element, element, type, null);
     return nestedMarker ? handle(element, object, '::marker', null) : object;
   }

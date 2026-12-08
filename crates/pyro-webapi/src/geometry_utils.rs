@@ -71,6 +71,7 @@ struct Target {
     page: Rc<PageDom>,
     id: NodeId,
     pseudo: u8,
+    argument: Option<String>,
 }
 
 /// `value` as a GeometryNode; `None` when it is none (a TypeError for the caller).
@@ -78,7 +79,7 @@ fn describe<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Target>> {
     if let Some((page, id)) = crate::node_from_value(s, value) {
         let kind = page.dom.borrow().node_type(id).js()?;
         return Ok(matches!(kind, NodeType::Element | NodeType::Text | NodeType::CDataSection | NodeType::Document)
-            .then_some(Target { page, id, pseudo: 0 }));
+            .then_some(Target { page, id, pseudo: 0, argument: None }));
     }
     if !value.is_object() {
         return Ok(None);
@@ -87,7 +88,9 @@ fn describe<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Target>> {
     let parts = crate::pseudo_element::MODULE.helper(s, &here, "geometryNode", &[value])?;
     let Some(parts) = parts.as_object() else { return Ok(None) };
     let Some((page, id)) = crate::node_from_value(s, parts.get_index(0)?) else { return Ok(None) };
-    Ok(Some(Target { page, id, pseudo: parts.get_index(1)?.to_number()? as u8 }))
+    let arg_val = parts.get_index(2)?;
+    let argument = if arg_val.is_null() || arg_val.is_undefined() { None } else { Some(arg_val.to_string()?) };
+    Ok(Some(Target { page, id, pseudo: parts.get_index(1)?.to_number()? as u8, argument }))
 }
 
 /// Whether two documents can script each other (same origin, and the same agent cluster: documents
@@ -175,7 +178,7 @@ fn boxes_of(target: &Target) -> Option<GeometryBoxes> {
             Some(GeometryBoxes { quads: vec![[0.0, 0.0, w, 0.0, w, h, 0.0, h]], border: [0.0; 4], padding: [0.0; 4], margin: [0.0; 4], size: (w, h), inline: false })
         }
         NodeType::Element if target.pseudo == 0 => layout.geometry_boxes(&dom, target.id),
-        NodeType::Element => layout.pseudo_geometry_boxes(&dom, target.id, target.pseudo),
+        NodeType::Element => layout.pseudo_geometry_boxes_with_arg(&dom, target.id, target.pseudo, target.argument.as_deref()),
         _ => {
             let rects = layout.text_range_rects(&dom, target.id, 0, u32::MAX);
             let first = rects.first()?;

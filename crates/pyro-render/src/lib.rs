@@ -4646,25 +4646,40 @@ impl Renderer {
     pub fn generated_hit(&mut self, page: u64, owner: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::GeneratedHit> {
         use pyro_dom::geometry::GeneratedHit::*;
         self.unforce_hidden_contents(page);
+        let owner_key = owner;
+        let scroll = {
+            let mirror = self.mirrors.get_mut(&page)?;
+            let scroll = mirror.doc.viewport_scroll();
+            let owner_id = mirror.node(owner_key)?;
+            if let Some(sel) = mirror.doc.transition_pseudo_hit_selector(owner_id, (x + scroll.x) as f32, (y + scroll.y) as f32) {
+                return Some(ViewTransition(sel));
+            }
+            scroll
+        };
         let mirror = self.mirrors.get_mut(&page)?;
-        let owner = mirror.node(owner)?;
+        let owner = mirror.node(owner_key)?;
         let origin = mirror.doc.get_node(owner)?;
         let (before, after, picker, interest_button) =
             (origin.before(), origin.after(), origin.picker(), origin.interest_button());
         let buttons = origin.scroll_buttons().unwrap_or([None; 4]);
         let has_scroll_button = buttons.iter().any(Option::is_some);
+        let has_scroll_marker = origin.scroll_marker().is_some();
+        let has_outside_marker = origin.element_data().is_some_and(|e| {
+            e.list_item_data().is_some_and(|item| matches!(item.position, blitz_dom::node::ListItemLayoutPosition::Outside(_)))
+        });
         let in_top_layer = mirror.doc.is_in_top_layer(owner);
         if before.is_none()
             && after.is_none()
             && picker.is_none()
             && interest_button.is_none()
             && !has_scroll_button
+            && !has_scroll_marker
+            && !has_outside_marker
             && !in_top_layer
             && !origin.element_data().is_some_and(|e| e.marker_style.is_some() || e.marker_combined_box.is_some())
         {
             return None;
         }
-        let scroll = mirror.doc.viewport_scroll();
         let hit = mirror.doc.hit((x + scroll.x) as f32, (y + scroll.y) as f32);
         let mut hit_owner_or_descendant = false;
         if let Some(hit) = hit {
@@ -4674,6 +4689,13 @@ impl Renderer {
             }
             let mut marker = false;
             while id != owner {
+                if let Some(node) = mirror.doc.get_node(id) {
+                    if let Some((pseudo, pseudo_owner)) = node.scroll_pseudo() {
+                        if pseudo_owner == owner && pseudo.is_scroll_marker() {
+                            return Some(ScrollMarker);
+                        }
+                    }
+                }
                 // Never attribute a hit from another DOM element to this owner.
                 if mirror.key_of(id).is_some() {
                     break;
@@ -4701,6 +4723,10 @@ impl Renderer {
                 id = parent;
             }
         }
+        if has_outside_marker && self.list_marker_owner_at(page, x + scroll.x, y + scroll.y) == Some(owner_key) {
+            return Some(Marker);
+        }
+        let mirror = self.mirrors.get_mut(&page)?;
         if in_top_layer && !hit_owner_or_descendant {
             let inside_owner = mirror.geometry.element_box(&mirror.doc, owner).is_some_and(|b| {
                 let (px, py) = if b.fixed { (x, y) } else { (x + scroll.x, y + scroll.y) };
@@ -5306,6 +5332,39 @@ impl Renderer {
         px.is_finite()
             .then(|| format!("{}px", pyro_dom::computed::fmt_num(f64::from(px))))
     }
+}
+
+fn outside_marker_quads(m: &mirror::Mirror, id: blitz_dom::NodeId) -> Option<BoxQuads> {
+    use blitz_dom::node::{ListItemLayoutPosition, Marker};
+    let node = m.doc.get_node(id)?;
+    let list_item_data = node.element_data()?.list_item_data();
+    let item = list_item_data.as_deref()?;
+    let ListItemLayoutPosition::Outside(ref layout) = item.position else { return None };
+    let style = node.primary_styles()?;
+    let b = m.geometry.element_box(&m.doc, id)?;
+    let scale = layout.scale().max(1e-6);
+    let (w, h, gap) = match item.marker {
+        Marker::Image { width, height } => (f64::from(width), f64::from(height), f64::from(item.image_gap)),
+        Marker::Char(_) => (f64::from(layout.full_width() / scale), f64::from(layout.height() / scale), 8.0),
+        Marker::String(_) => (f64::from(layout.full_width() / scale), f64::from(layout.height() / scale), 0.0),
+    };
+    let rtl = !style.writing_mode.is_bidi_ltr();
+    let x = if rtl { b.x + b.width + gap } else { b.x - (w + gap) };
+    let y = b.y + b.border[0] + b.padding[0];
+    Some(BoxQuads {
+        border: [x, y, x + w, y, x + w, y + h, x, y + h],
+        transformed: false,
+        border_widths: [0.0; 4],
+        padding: [0.0; 4],
+        margin: [0.0; 4],
+        width: w,
+        height: h,
+        fragments: Vec::new(),
+        fixed: b.fixed,
+    })
+}
+
+impl Renderer {
 
     /// `false` while no element of `page`'s persistent document has been
     /// styled with a generated `::before` / `::after`: then
@@ -5327,7 +5386,60 @@ impl Renderer {
     /// [`BoxQuads`]).
     pub fn element_quads(&self, page: u64, key: u64) -> Option<BoxQuads> {
         let m = self.mirrors.get(&page)?;
-        m.geometry.element_quads(&m.doc, m.node(key)?)
+        if let Some(id) = m.node(key) {
+            if let Some(q) = m.geometry.element_quads(&m.doc, id) {
+                return Some(q);
+            }
+        }
+        let ext_tag = (key >> 54) & 0x1f;
+        if matches!(ext_tag, 8..=10) {
+            let base_id = m.node(key & !(0x1f << 54))?;
+            let target_id = match ext_tag {
+                8 => base_id,
+                9 => m.doc.get_node(base_id)?.before()?,
+                _ => m.doc.get_node(base_id)?.after()?,
+            };
+            return outside_marker_quads(m, target_id);
+        }
+        None
+    }
+
+    pub fn transition_pseudo_quads(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> Option<BoxQuads> {
+        let m = self.mirrors.get(&page)?;
+        let origin = m.node(key)?;
+        let (node_id, is_root) = m.doc.transition_pseudo_node(origin, pseudo)?;
+        let node = m.doc.get_node(node_id)?;
+        let l = node.final_layout();
+        let pos = node.absolute_position(0.0, 0.0);
+        let (ox, oy) = if is_root {
+            (0.0_f64, 0.0_f64)
+        } else {
+            let b = m.geometry.element_box(&m.doc, origin)?;
+            (b.x, b.y)
+        };
+        let x = ox + pos.x as f64;
+        let y = oy + pos.y as f64;
+        let w = l.size.width as f64;
+        let h = l.size.height as f64;
+        let border = [l.border.top as f64, l.border.right as f64, l.border.bottom as f64, l.border.left as f64];
+        let padding = [l.padding.top as f64, l.padding.right as f64, l.padding.bottom as f64, l.padding.left as f64];
+        let margin = [l.margin.top as f64, l.margin.right as f64, l.margin.bottom as f64, l.margin.left as f64];
+        Some(BoxQuads {
+            border: [x, y, x + w, y, x + w, y + h, x, y + h],
+            transformed: false,
+            border_widths: border,
+            padding,
+            margin,
+            width: w,
+            height: h,
+            fragments: Vec::new(),
+            fixed: is_root,
+        })
     }
 
     /// pyro: how the box `key` under a transform answers a hit test at `(x, y)` (document CSS px):

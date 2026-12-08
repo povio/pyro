@@ -103,8 +103,8 @@ pub struct ExternalGeometry {
 }
 
 /// Generated box identified by the renderer for an already selected DOM owner.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton, ScrollButton(u8), Backdrop, PickerSelect }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton, ScrollButton(u8), ScrollMarker, ScrollMarkerGroup, Backdrop, PickerSelect, ViewTransition(String) }
 
 impl GeneratedHit {
     /// The common pseudo ancestor for a press and release on the same DOM owner.
@@ -114,11 +114,12 @@ impl GeneratedHit {
             (a, b) if a == b => Some(a),
             (Before, BeforeMarker) | (BeforeMarker, Before) => Some(Before),
             (After, AfterMarker) | (AfterMarker, After) => Some(After),
+            (ViewTransition(_), ViewTransition(_)) => Some(ViewTransition("::view-transition".into())),
             _ => None,
         }
     }
 
-    pub fn selectors(self) -> (&'static str, bool) {
+    pub fn selectors(&self) -> (&str, bool) {
         use GeneratedHit::*;
         match self {
             Before => ("::before", false), BeforeMarker => ("::before", true),
@@ -128,8 +129,11 @@ impl GeneratedHit {
             ScrollButton(1) => ("::scroll-button(inline-start)", false),
             ScrollButton(2) => ("::scroll-button(inline-end)", false),
             ScrollButton(_) => ("::scroll-button(block-end)", false),
+            ScrollMarker => ("::scroll-marker", false),
+            ScrollMarkerGroup => ("::scroll-marker-group", false),
             Backdrop => ("::backdrop", false),
             PickerSelect => ("::picker(select)", false),
+            ViewTransition(sel) => (sel.as_str(), false),
         }
     }
 }
@@ -1008,6 +1012,10 @@ pub trait GeometrySource {
     /// One element's boxes as quads as of the last sync (`None`: not
     /// rendered, or the engine does not report them).
     fn element_quads(&self, _key: u64) -> Option<ExternalQuads> {
+        None
+    }
+    /// One view-transition pseudo-element's boxes as quads as of the last sync.
+    fn transition_pseudo_quads(&self, _key: u64, _pseudo: &style::selector_parser::PseudoElement) -> Option<ExternalQuads> {
         None
     }
     /// pyro: how a box under a transform answers a hit test at the point `(x, y)` (document CSS

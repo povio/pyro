@@ -2080,8 +2080,14 @@ impl Geometry {
                         let top = line_block_start(doc, root_id, line_origin, &line.metrics(), scale);
                         origin = shift(top) * origin;
                     }
+                    let phantom = line.metrics().advance == 0.0
+                        && !line.items().any(|item| matches!(item, parley::PositionedLayoutItem::InlineBox(b) if !b.kind.is_span_edge() || b.width > 0.0));
                     for item in line.items() {
-                        let (start, r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
+                        let (start, mut r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
+                        if phantom {
+                            r.x1 = r.x0;
+                            r.y1 = r.y0;
+                        }
                         let scaled = |r: Rect| Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale);
                         let slot = items.len() as u32;
                         // The element the fragment starts in and its ancestors below the root.
@@ -2158,8 +2164,14 @@ impl Geometry {
                 let top = line_block_start(doc, root_id, line_origin, &line.metrics(), scale);
                 origin = shift(top) * origin;
             }
+            let phantom = line.metrics().advance == 0.0
+                && !line.items().any(|item| matches!(item, parley::PositionedLayoutItem::InlineBox(b) if !b.kind.is_span_edge() || b.width > 0.0));
             for item in line.items() {
                 let (start, mut r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
+                if phantom {
+                    r.x1 = r.x0;
+                    r.y1 = r.y0;
+                }
                 if within(start) {
                     let origin = inline_item_origin(doc, root_id, start, text, t, origin);
                     if start == Some(id) {

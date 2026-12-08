@@ -1399,17 +1399,12 @@ impl GeometrySource for BlitzGeometry {
 
     fn element_quads(&self, key: u64) -> Option<pyro_dom::layout::ExternalQuads> {
         let q = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_quads(self.page, key))?;
-        Some(pyro_dom::layout::ExternalQuads {
-            border: q.border,
-            transformed: q.transformed,
-            border_widths: q.border_widths,
-            padding: q.padding,
-            margin: q.margin,
-            width: q.width,
-            height: q.height,
-            fragments: q.fragments,
-            fixed: q.fixed,
-        })
+        Some(external_quads(q))
+    }
+
+    fn transition_pseudo_quads(&self, key: u64, pseudo: &style::selector_parser::PseudoElement) -> Option<pyro_dom::layout::ExternalQuads> {
+        let q = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.transition_pseudo_quads(self.page, key, pseudo))?;
+        Some(external_quads(q))
     }
 
     fn hit_plane(&self, key: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::HitPlane> {
@@ -2657,5 +2652,19 @@ mod tests {
         assert_eq!(color(&layout), "rgb(0, 255, 0)", "after replace_all(child)");
         dom.borrow_mut().replace_all(host, None).unwrap();
         assert_eq!(color(&layout), "rgb(0, 0, 255)", "after replace_all(None)");
+    }
+}
+
+fn external_quads(q: pyro_render::BoxQuads) -> pyro_dom::layout::ExternalQuads {
+    pyro_dom::layout::ExternalQuads {
+        border: q.border,
+        transformed: q.transformed,
+        border_widths: q.border_widths,
+        padding: q.padding,
+        margin: q.margin,
+        width: q.width,
+        height: q.height,
+        fragments: q.fragments,
+        fixed: q.fixed,
     }
 }

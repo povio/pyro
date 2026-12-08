@@ -723,11 +723,11 @@ impl Mirror {
         if let Some(id) = lookup_node(&self.dom_slots, &self.extra_nodes, key) {
             return Some(id);
         }
-        if (key >> 59) == 0 {
+        if (key >> 54) == 0 {
             return None;
         }
-        // pyro: a `::before` / `::after` / `::scroll-button(...)` box, by its element's key with
-        // the pseudo-element in the top bits (pyro-dom `snapshot::pseudo_render_key`).
+        // pyro: a `::before` / `::after` / `::scroll-button(...)` / `::marker` / `::scroll-marker`
+        // box, by its element's key with the pseudo-element in the top bits (pyro-dom `snapshot::pseudo_render_key`).
         let tag = key >> 62;
         if tag != 0 {
             let base_key = key & !(3 << 62);
@@ -747,6 +747,26 @@ impl Mirror {
             let element = self.node(base_key)?;
             let node = self.doc.get_node(element)?;
             return node.scroll_buttons().and_then(|buttons| buttons[(sb_tag - 4) as usize]);
+        }
+        let ext_tag = (key >> 54) & 0x1f;
+        if ext_tag >= 8 {
+            let base_key = key & !(0x1f << 54);
+            let element = self.node(base_key)?;
+            let node = self.doc.get_node(element)?;
+            let marker_of = |id: NodeId| {
+                self.doc
+                    .get_node(id)?
+                    .element_data()
+                    .and_then(|e| e.marker_combined_box.or(e.marker_style))
+            };
+            return match ext_tag {
+                8 => marker_of(element),
+                9 => marker_of(node.before()?),
+                10 => marker_of(node.after()?),
+                11 => node.scroll_marker(),
+                12 => node.scroll_marker_group(),
+                _ => None,
+            };
         }
         None
     }
