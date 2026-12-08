@@ -387,6 +387,8 @@ pub struct ControlState {
     pub selection: (u32, u32),
     /// Selection explicitly set (otherwise caret sits at the end of value).
     pub selection_set: bool,
+    /// Monotonic counter bumped on every `set_selection_range` call (even when the endpoints match).
+    pub selection_generation: u32,
     /// Selection direction script gave (`true`: backward), with the
     /// selection it was given for: any other selection has direction "none".
     pub(crate) selection_direction: Option<(bool, (u32, u32))>,

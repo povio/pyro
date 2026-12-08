@@ -5573,6 +5573,7 @@ fn dispatch_mouse_inner(
             };
             page.drag_candidate.set(source.map(|s| (s, m.x, m.y)));
             // Default action of mousedown: focus the nearest focusable ancestor.
+            let focus_sel_gen = page.dom.borrow().control_selection_generation(target);
             if pd && md && !pseudo_focused {
                 let focus_target = {
                     let layout = page.layout();
@@ -5671,7 +5672,9 @@ fn dispatch_mouse_inner(
                     // regardless of `user-select` (used `user-select` is always `contain` on controls).
                     let control_offset = {
                         let dom = page.dom.borrow();
-                        if crate::editing::is_text_entry_control(&dom, target) {
+                        if crate::editing::is_text_entry_control(&dom, target)
+                            && dom.control_selection_generation(target) == focus_sel_gen
+                        {
                             let value = dom.value(target).unwrap_or_default();
                             let utf16_len = pyro_dom::dom::utf16_len(&value);
                             let layout = page.layout();

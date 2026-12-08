@@ -2714,7 +2714,7 @@
         throw new TypeErrorC('colorFormat requires WebGL2.');
       }
       if (d.textureType === 'texture-array' && !gl.isV2) {
-        throw new TypeErrorC("textureType 'texture-array' requires WebGL2.");
+        throw dom("textureType 'texture-array' requires WebGL2.", 'InvalidStateError');
       }
       if (d.textureType !== 'texture-array' && d.layout === 'stereo') {
         d.layout = 'stereo-left-right';

@@ -2047,6 +2047,14 @@ impl Dom {
         Ok(self.selection_snapshot(id)?.range)
     }
 
+    pub fn control_selection_generation(&self, id: NodeId) -> u32 {
+        self.check(id)
+            .ok()
+            .and_then(|i| self.n(i).element())
+            .and_then(|e| e.control())
+            .map_or(0, |c| c.selection_generation)
+    }
+
     pub fn set_selection_range(&mut self, id: NodeId, start: u32, end: u32) -> DomResult<()> {
         let len = utf16_len(&self.edit_text(self.check(id)?)?);
         let end = end.min(len);
@@ -2054,6 +2062,7 @@ impl Dom {
         let c = self.control_state_mut(id)?;
         c.selection = (start, end);
         c.selection_set = true;
+        c.selection_generation = c.selection_generation.wrapping_add(1);
         Ok(())
     }
 

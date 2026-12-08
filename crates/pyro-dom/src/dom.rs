@@ -4627,6 +4627,7 @@ impl Dom {
                     Box::new(ControlState {
                         selection: (0, 0),
                         selection_set: false,
+                        selection_generation: 0,
                         selection_direction: None,
                         selectedcontent_option: None,
                         // `<output>` has no cloning steps: a clone's default value is its text.
