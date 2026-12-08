@@ -59,6 +59,9 @@ pub(crate) struct State {
     /// The elements hit testing finds in their canvas, oldest first: drawn
     /// (or given a transform) since; a later draw puts one last (on top).
     hittable: Vec<(NodeId, NodeId)>,
+    /// Non-zero scroll positions observed on the last paint step, so scrolling a
+    /// drawn element or its descendant invalidates its canvas.
+    scroll_positions: Vec<(NodeId, (i32, i32))>,
 }
 
 pub(crate) type Shared = RefCell<State>;
@@ -311,6 +314,24 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         state.canvases.retain(|&c| dom.is_connected(c).unwrap_or(false) && is_drawable_canvas(&dom, c));
         for iframe in in_frames {
             state.attribute(&dom, &rendered, iframe, false);
+        }
+        if !state.canvases.is_empty() {
+            let current_scrolls: Vec<(NodeId, (i32, i32))> = layout
+                .scroll_positions()
+                .into_iter()
+                .filter_map(|(id, pos)| id.map(|n| (n, pos)))
+                .collect();
+            let prev_scrolls = std::mem::replace(&mut state.scroll_positions, current_scrolls.clone());
+            for &(node, pos) in &current_scrolls {
+                if prev_scrolls.iter().find(|&&(n, _)| n == node).map_or((0, 0), |&(_, p)| p) != pos {
+                    state.attribute(&dom, &rendered, node, false);
+                }
+            }
+            for &(node, pos) in &prev_scrolls {
+                if pos != (0, 0) && !current_scrolls.iter().any(|&(n, _)| n == node) {
+                    state.attribute(&dom, &rendered, node, false);
+                }
+            }
         }
         // A running CSS animation or transition repaints its element each frame, with no write to
         // the DOM for the journal to show (a paused or finished one does not).
