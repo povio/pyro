@@ -2904,22 +2904,18 @@
     abort() {
       const d = bgFetchRegData.get(this);
       if (!d) return rejected(illegalOp('abort', 'BackgroundFetchRegistration'));
-      return resolved(false);
+      return d.abort ? resolved(d.abort()) : resolved(false);
     }
     match(request, options = undefined) {
       const d = bgFetchRegData.get(this);
       if (!d) return rejected(illegalOp('match', 'BackgroundFetchRegistration'));
       if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'match' on 'BackgroundFetchRegistration': 1 argument required."));
-      void request;
-      void options;
-      return resolved(undefined);
+      return d.match ? resolved(d.match(request, options)) : resolved(undefined);
     }
     matchAll(request = undefined, options = undefined) {
       const d = bgFetchRegData.get(this);
       if (!d) return rejected(illegalOp('matchAll', 'BackgroundFetchRegistration'));
-      void request;
-      void options;
-      return resolved([]);
+      return d.matchAll ? resolved(d.matchAll(request, options)) : resolved([]);
     }
   }
   speechHandler(BackgroundFetchRegistration.prototype, 'progress', bgFetchRegData, 'BackgroundFetchRegistration');
@@ -4446,6 +4442,8 @@
     BackgroundFetchManager,
     BackgroundFetchRegistration,
     BackgroundFetchRecord,
+    makeBackgroundFetchRegistration: (state) => new BackgroundFetchRegistration(token, state),
+    makeBackgroundFetchRecord: (state) => new BackgroundFetchRecord(token, state),
     SpeechGrammar,
     SpeechGrammarList,
     SpeechRecognition,

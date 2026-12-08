@@ -174,6 +174,34 @@ pub(crate) enum QueryKind {
     Navigate { client_id: String, url: String },
 }
 
+pub(crate) struct BgFetchRecordPayload {
+    pub req_url: String,
+    pub req_method: String,
+    pub req_headers: Vec<(String, String)>,
+    pub req_body: Option<Vec<u8>>,
+    pub ok: bool,
+    pub aborted: bool,
+    pub res_url: String,
+    pub res_status: u16,
+    pub res_status_text: String,
+    pub res_kind: String,
+    pub res_headers: Vec<(String, String)>,
+    pub res_body: Vec<u8>,
+}
+
+pub(crate) struct BgFetchEventPayload {
+    pub reg_id: u64,
+    pub id: String,
+    pub event_type: String,
+    pub upload_total: u64,
+    pub uploaded: u64,
+    pub download_total: u64,
+    pub downloaded: u64,
+    pub result: String,
+    pub failure_reason: String,
+    pub records: Vec<BgFetchRecordPayload>,
+}
+
 /// What a worker's thread tells the browser thread.
 pub(crate) enum SwUp {
     /// The script ran (`false`: it did not load or threw).
@@ -225,6 +253,10 @@ pub(crate) enum SwUp {
         /// The sender's origin key (the event's origin).
         origin_key: String,
         queued: crate::service_worker_scope::Queued,
+    },
+    BackgroundFetchDone {
+        reg_id: u64,
+        id: String,
     },
 }
 
@@ -1878,6 +1910,22 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
                 entry.2 = is_module;
             } else {
                 list.push((url, bytes, is_module));
+            }
+        }
+        SwUp::BackgroundFetchDone { reg_id, id } => {
+            if let Some(reg) = version.registration.upgrade() {
+                if let Some(context) = reg.context.upgrade() {
+                    for client in context.service_workers.live_clients() {
+                        let Some(page) = client.page.upgrade() else { continue };
+                        if !reg.shares_storage(&client) {
+                            continue;
+                        }
+                        let id = id.clone();
+                        post_to_module(&page, false, move |s, glue| {
+                            call(s, glue, "bgFetchDone", &[s.number(reg_id as f64), s.string(&id)]);
+                        });
+                    }
+                }
             }
         }
     }
@@ -3838,6 +3886,22 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
     })?;
     native.set_atom("whenActivated", when_activated.value())?;
+    native.set_atom("makeBackgroundFetchRegistration", crate::navigator_extras::member(s, &page, "makeBackgroundFetchRegistration")?)?;
+    native.set_atom("makeBackgroundFetchRecord", crate::navigator_extras::member(s, &page, "makeBackgroundFetchRecord")?)?;
+    native.set_atom("makeBgResponse", s.function("makeBgResponse", |s, _, a| make_bg_response(s, &a))?.value())?;
+    native.set_atom(
+        "dispatchBackgroundFetchEvent",
+        s.function("dispatchBackgroundFetchEvent", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let reg_id = a.get(0).to_number()? as u64;
+            let payload = read_bg_fetch_payload(s, reg_id, a.get(1))?;
+            if let Some(active) = same_origin_registration(&page, reg_id).and_then(|reg| reg.active.borrow().clone()) {
+                active.run(move |s, _| crate::service_worker_scope::background_fetch_event(s, payload));
+            }
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
     let initial = s.object();
     let controller = client.as_ref().and_then(|c| c.controller.borrow().clone());
     initial.set_atom("controller", controller.map_or_else(|| s.null(), |v| s.string(&v.json())))?;
@@ -3861,6 +3925,87 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         }
     }
     Ok(module_obj)
+}
+
+pub(crate) fn make_bg_response<'s>(s: &Scope<'s>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    let url = a.get(0).to_string()?;
+    let status = a.get(1).to_number()? as u16;
+    let status_text = a.get(2).to_string()?;
+    let kind = a.get(3).to_string()?;
+    let headers = read_header_pairs(a.get(4))?;
+    let body_bytes = crate::encoding::buffer_source_bytes(s, a.get(5))?.unwrap_or_default();
+    let body = (!body_bytes.is_empty()).then(|| vec![Bytes::from(body_bytes)]);
+    crate::response::stored_with_internal_head(
+        s,
+        None,
+        &kind,
+        &url,
+        status,
+        status_text,
+        headers,
+        false,
+        false,
+        body,
+        None,
+        None,
+    )
+}
+
+fn read_header_pairs(val: Value<'_>) -> JsResult<Vec<(String, String)>> {
+    let Some(arr) = val.as_object() else { return Ok(Vec::new()) };
+    let len = arr.get_atom("length")?.to_number()? as u32;
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let pair = arr.get_index(i)?;
+        let Some(pair_obj) = pair.as_object() else { continue };
+        out.push((pair_obj.get_index(0)?.to_string()?, pair_obj.get_index(1)?.to_string()?));
+    }
+    Ok(out)
+}
+
+fn read_bg_fetch_payload(s: &Scope<'_>, reg_id: u64, val: Value<'_>) -> JsResult<BgFetchEventPayload> {
+    let obj = val.as_object().ok_or(JsError::Type("Expected background fetch payload".into()))?;
+    let recs_val = obj.get_atom("records")?;
+    let recs_arr = recs_val.as_object().ok_or(JsError::Type("Expected records array".into()))?;
+    let len = recs_arr.get_atom("length")?.to_number()? as u32;
+    let mut records = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let item = recs_arr.get_index(i)?.as_object().ok_or(JsError::Type("Expected record object".into()))?;
+        let req_body = {
+            let v = item.get_atom("reqBody")?;
+            if v.is_nullish() { None } else { crate::encoding::buffer_source_bytes(s, v)? }
+        };
+        let res_body = {
+            let v = item.get_atom("resBody")?;
+            if v.is_nullish() { Vec::new() } else { crate::encoding::buffer_source_bytes(s, v)?.unwrap_or_default() }
+        };
+        records.push(BgFetchRecordPayload {
+            req_url: item.get_atom("reqUrl")?.to_string()?,
+            req_method: item.get_atom("reqMethod")?.to_string()?,
+            req_headers: read_header_pairs(item.get_atom("reqHeaders")?)?,
+            req_body,
+            ok: item.get_atom("ok")?.to_bool(),
+            aborted: item.get_atom("aborted")?.to_bool(),
+            res_url: item.get_atom("resUrl")?.to_string()?,
+            res_status: item.get_atom("resStatus")?.to_number()? as u16,
+            res_status_text: item.get_atom("resStatusText")?.to_string()?,
+            res_kind: item.get_atom("resKind")?.to_string()?,
+            res_headers: read_header_pairs(item.get_atom("resHeaders")?)?,
+            res_body,
+        });
+    }
+    Ok(BgFetchEventPayload {
+        reg_id,
+        id: obj.get_atom("id")?.to_string()?,
+        event_type: obj.get_atom("eventType")?.to_string()?,
+        upload_total: obj.get_atom("uploadTotal")?.to_number()? as u64,
+        uploaded: obj.get_atom("uploaded")?.to_number()? as u64,
+        download_total: obj.get_atom("downloadTotal")?.to_number()? as u64,
+        downloaded: obj.get_atom("downloaded")?.to_number()? as u64,
+        result: obj.get_atom("result")?.to_string()?,
+        failure_reason: obj.get_atom("failureReason")?.to_string()?,
+        records,
+    })
 }
 
 /// `navigator.serviceWorker`: the realm's container in a secure context,

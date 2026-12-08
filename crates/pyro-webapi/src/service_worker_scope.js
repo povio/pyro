@@ -1090,6 +1090,7 @@
   }
   tag(BackgroundFetchEvent, 'BackgroundFetchEvent');
 
+  const bgFetchUiUpdated = new WeakSet();
   class BackgroundFetchUpdateUIEvent extends BackgroundFetchEvent {
     constructor(type, init) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'BackgroundFetchUpdateUIEvent': 2 arguments required, but only ${arguments.length} present.`);
@@ -1098,11 +1099,95 @@
     }
     updateUI(options = undefined) {
       if (!(this instanceof BackgroundFetchUpdateUIEvent)) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      const d = extendData.get(this);
+      if (!d || !d.internal || (!d.dispatching && d.pendingCount === 0)) {
+        return PromiseC.reject(new DOMExceptionC("Failed to execute 'updateUI' on 'BackgroundFetchUpdateUIEvent': The event is not active.", 'InvalidStateError'));
+      }
+      if (bgFetchUiUpdated.has(this)) {
+        return PromiseC.reject(new DOMExceptionC("Failed to execute 'updateUI' on 'BackgroundFetchUpdateUIEvent': updateUI() may only be called once.", 'InvalidStateError'));
+      }
+      bgFetchUiUpdated.add(this);
       void options;
       return PromiseC.resolve(undefined);
     }
   }
   tag(BackgroundFetchUpdateUIEvent, 'BackgroundFetchUpdateUIEvent');
+
+  const bgStripUrl = (url, ignoreSearch) => {
+    const hashIdx = url.indexOf('#');
+    const noHash = hashIdx === -1 ? url : url.slice(0, hashIdx);
+    if (!ignoreSearch) return noHash;
+    const qIdx = noHash.indexOf('?');
+    return qIdx === -1 ? noHash : noHash.slice(0, qIdx);
+  };
+  const makeSwBgRecord = (rec) => {
+    const reqInit = { method: rec.reqMethod, headers: rec.reqHeaders };
+    if (rec.reqBody !== null && rec.reqMethod !== 'GET' && rec.reqMethod !== 'HEAD') {
+      reqInit.body = rec.reqBody;
+    }
+    const request = new RequestC(rec.reqUrl, reqInit);
+    let cachedResponseReady = null;
+    return native.makeBackgroundFetchRecord({
+      request,
+      get responseReady() {
+        if (!cachedResponseReady) {
+          cachedResponseReady = rec.ok
+            ? PromiseC.resolve(native.makeBgResponse(rec.resUrl, rec.resStatus, rec.resStatusText, rec.resKind, rec.resHeaders, rec.resBody))
+            : PromiseC.reject(rec.aborted
+                ? new DOMExceptionC('The fetch was aborted.', 'AbortError')
+                : new TypeErrorC('Failed to fetch'));
+        }
+        return cachedResponseReady;
+      },
+    });
+  };
+  const matchSwBgRecords = (records, request, options, single) => {
+    const opts = options || {};
+    const ignoreSearch = !!opts.ignoreSearch;
+    const ignoreMethod = !!opts.ignoreMethod;
+    let targetUrl = null;
+    let targetMethod = 'GET';
+    if (request !== undefined) {
+      const targetReq = new RequestC(request);
+      targetUrl = bgStripUrl(targetReq.url, ignoreSearch);
+      targetMethod = targetReq.method;
+    }
+    const out = [];
+    for (const rec of records) {
+      if (targetUrl !== null) {
+        if (bgStripUrl(rec.reqUrl, ignoreSearch) !== targetUrl) continue;
+        if (!ignoreMethod && rec.reqMethod !== targetMethod) continue;
+      }
+      const record = makeSwBgRecord(rec);
+      if (single) return record;
+      out.push(record);
+    }
+    return single ? undefined : out;
+  };
+  function dispatchBackgroundFetch(meta, rawRecords) {
+    const state = {
+      id: meta.id,
+      uploadTotal: meta.uploadTotal,
+      uploaded: meta.uploaded,
+      downloadTotal: meta.downloadTotal,
+      downloaded: meta.downloaded,
+      result: meta.result,
+      failureReason: meta.failureReason,
+      recordsAvailable: true,
+      abort: () => false,
+      match: (request, options) => matchSwBgRecords(rawRecords, request, options, true),
+      matchAll: (request, options) => matchSwBgRecords(rawRecords, request, options, false),
+    };
+    const reg = native.makeBackgroundFetchRegistration(state);
+    const event = meta.eventType === 'backgroundfetchabort'
+      ? new BackgroundFetchEvent(meta.eventType, { registration: reg })
+      : new BackgroundFetchUpdateUIEvent(meta.eventType, { registration: reg });
+    const d = dispatch(event, true);
+    settled(d).then(
+      () => native.bgFetchDone(meta.regId, meta.id),
+      () => native.bgFetchDone(meta.regId, meta.id),
+    );
+  }
 
   class CanMakePaymentEvent extends ExtendableEvent {
     constructor(type, init = undefined) {
@@ -1362,6 +1447,7 @@
     raceFailed,
     dispatchMessage,
     dispatchMessageError,
+    dispatchBackgroundFetch,
     reply,
     replyValue,
   };

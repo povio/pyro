@@ -25,6 +25,31 @@
   const EventC = Event;
   const DOMExceptionC = DOMException;
   const TypeErrorC = TypeError;
+  const fetchC = typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined;
+  const RequestC = typeof globalThis.Request === 'function' ? globalThis.Request : undefined;
+  const URLC = typeof globalThis.URL === 'function' ? globalThis.URL : undefined;
+  const AbortControllerC = typeof globalThis.AbortController === 'function' ? globalThis.AbortController : undefined;
+  const Uint8ArrayC = Uint8Array;
+  const QuotaExceededErrorC = typeof globalThis.QuotaExceededError === 'function' ? globalThis.QuotaExceededError : DOMExceptionC;
+  const MAX_BG_FETCH_QUOTA = 1024 * 1024 * 1024;
+  const bgStripUrl = (url, ignoreSearch) => {
+    const hashIdx = url.indexOf('#');
+    const noHash = hashIdx === -1 ? url : url.slice(0, hashIdx);
+    if (!ignoreSearch) return noHash;
+    const qIdx = noHash.indexOf('?');
+    return qIdx === -1 ? noHash : noHash.slice(0, qIdx);
+  };
+  const isAllowedBgUrl = (rawUrl) => {
+    try {
+      const u = new URLC(rawUrl);
+      if (u.protocol === 'https:') return true;
+      if (u.protocol !== 'http:') return false;
+      const host = u.hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host.endsWith('.localhost');
+    } catch {
+      return false;
+    }
+  };
   const setTimeoutC = typeof setTimeout === 'function' ? setTimeout : undefined;
   const addListener = EventTargetC.prototype.addEventListener;
   const dispatchEvent = EventTargetC.prototype.dispatchEvent;
@@ -211,7 +236,7 @@
         id: r.id, seq: -1, scope: r.scope, updateViaCache: r.updateViaCache,
         installing: null, waiting: null, active: null, preload: new NavigationPreloadManager(token, r.id),
         notifications: [], pushManager: null, sync: null, periodicSync: null, backgroundFetch: null,
-        paymentManager: null, bgFetches: new Map(),
+        paymentManager: null, bgFetches: new Map(), bgDoneFetches: new Map(),
       });
     }
     get scope() {
@@ -305,6 +330,132 @@
       const d = registrationData.get(this);
       if (!d) throw illegal('ServiceWorkerRegistration.backgroundFetch');
       if (!d.backgroundFetch) {
+        const makeBgRecord = (rec) => {
+          const reqInit = { method: rec.reqMethod, headers: rec.reqHeaders };
+          if (rec.reqBody !== null && rec.reqMethod !== 'GET' && rec.reqMethod !== 'HEAD') {
+            reqInit.body = rec.reqBody;
+          }
+          const request = new RequestC(rec.reqUrl, reqInit);
+          let cachedResponseReady = null;
+          return native.makeBackgroundFetchRecord({
+            request,
+            get responseReady() {
+              if (!cachedResponseReady) {
+                cachedResponseReady = new PromiseC((resolve, reject) => {
+                  if (rec.settled) {
+                    if (rec.ok) {
+                      resolve(native.makeBgResponse(rec.resUrl, rec.resStatus, rec.resStatusText, rec.resKind, rec.resHeaders, rec.resBody));
+                    } else {
+                      reject(rec.aborted ? new DOMExceptionC('The fetch was aborted.', 'AbortError') : new TypeErrorC('Failed to fetch'));
+                    }
+                  } else {
+                    rec.waiters.push({ resolve, reject });
+                  }
+                });
+              }
+              return cachedResponseReady;
+            },
+          });
+        };
+        const matchBgRecords = (entry, request, options, single) => {
+          const opts = options || {};
+          const ignoreSearch = !!opts.ignoreSearch;
+          const ignoreMethod = !!opts.ignoreMethod;
+          let targetUrl = null;
+          let targetMethod = 'GET';
+          if (request !== undefined) {
+            const targetReq = new RequestC(request);
+            targetUrl = bgStripUrl(targetReq.url, ignoreSearch);
+            targetMethod = targetReq.method;
+          }
+          const out = [];
+          for (const rec of entry.records) {
+            if (targetUrl !== null) {
+              if (bgStripUrl(rec.reqUrl, ignoreSearch) !== targetUrl) continue;
+              if (!ignoreMethod && rec.reqMethod !== targetMethod) continue;
+            }
+            const record = makeBgRecord(rec);
+            if (single) return record;
+            out.push(record);
+          }
+          return single ? undefined : out;
+        };
+        const finishBgEntry = (entry, eventType) => {
+          d.bgFetches.delete(entry.id);
+          if (typeof native.dispatchBackgroundFetchEvent === 'function') {
+            native.dispatchBackgroundFetchEvent(d.id, {
+              regId: d.id,
+              id: entry.id,
+              eventType,
+              uploadTotal: entry.uploadTotal,
+              uploaded: entry.uploaded,
+              downloadTotal: entry.downloadTotal,
+              downloaded: entry.downloaded,
+              result: entry.result,
+              failureReason: entry.failureReason,
+              records: entry.records.map((rec) => ({
+                reqUrl: rec.reqUrl,
+                reqMethod: rec.reqMethod,
+                reqHeaders: rec.reqHeaders,
+                reqBody: rec.reqBody,
+                ok: rec.ok,
+                aborted: rec.aborted,
+                resUrl: rec.resUrl,
+                resStatus: rec.resStatus,
+                resStatusText: rec.resStatusText,
+                resKind: rec.resKind,
+                resHeaders: rec.resHeaders,
+                resBody: rec.resBody,
+              })),
+            });
+          }
+        };
+        const makeReg = (entry) => {
+          const r = native.makeBackgroundFetchRegistration({
+            get id() { return entry.id; },
+            get uploadTotal() { return entry.uploadTotal; },
+            get uploaded() { return entry.uploaded; },
+            get downloadTotal() { return entry.downloadTotal; },
+            get downloaded() { return entry.downloaded; },
+            get result() { return entry.result; },
+            get failureReason() { return entry.failureReason; },
+            get recordsAvailable() { return entry.recordsAvailable; },
+            abort: () => {
+              if (entry.aborted || entry.finished) return PromiseC.resolve(false);
+              entry.aborted = true;
+              entry.result = 'failure';
+              entry.failureReason = 'aborted';
+              for (const rec of entry.records) {
+                if (!rec.settled) {
+                  rec.settled = true;
+                  rec.ok = false;
+                  rec.aborted = true;
+                  const err = new DOMExceptionC('The fetch was aborted.', 'AbortError');
+                  for (const w of rec.waiters.splice(0)) w.reject(err);
+                }
+              }
+              if (entry.controller) entry.controller.abort();
+              finishBgEntry(entry, 'backgroundfetchabort');
+              return PromiseC.resolve(true);
+            },
+            match: (request, options = undefined) => {
+              try {
+                return PromiseC.resolve(matchBgRecords(entry, request, options, true));
+              } catch (e) {
+                return PromiseC.reject(e);
+              }
+            },
+            matchAll: (request = undefined, options = undefined) => {
+              try {
+                return PromiseC.resolve(matchBgRecords(entry, request, options, false));
+              } catch (e) {
+                return PromiseC.reject(e);
+              }
+            },
+          });
+          entry.targets.add(r);
+          return r;
+        };
         const bfm = Object.create(globalThis.BackgroundFetchManager ? globalThis.BackgroundFetchManager.prototype : Object.prototype);
         defineProperty(bfm, 'fetch', {
           value: function fetch(id, requests, options = undefined) {
@@ -315,8 +466,43 @@
               if (d.active === null) {
                 return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': No active worker."));
               }
+              let reqInputs;
+              try {
+                if (requests === null || requests === undefined) {
+                  throw new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': requests cannot be null.");
+                }
+                if (typeof requests !== 'string' && typeof requests[Symbol.iterator] === 'function') {
+                  reqInputs = Array.from(requests);
+                } else {
+                  reqInputs = [requests];
+                }
+                if (reqInputs.length === 0) {
+                  throw new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': requests cannot be empty.");
+                }
+              } catch (e) {
+                return PromiseC.reject(e);
+              }
+              const reqs = [];
+              try {
+                for (const item of reqInputs) {
+                  const req = new RequestC(item);
+                  if (req.mode === 'no-cors') {
+                    throw new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': Requests must not be in no-cors mode.");
+                  }
+                  reqs.push(req);
+                }
+              } catch (e) {
+                return PromiseC.reject(e);
+              }
               const opts = options == null ? {} : options;
               const downloadTotal = opts.downloadTotal === undefined ? 0 : Number(opts.downloadTotal) || 0;
+              if (downloadTotal > MAX_BG_FETCH_QUOTA) {
+                return PromiseC.reject(new QuotaExceededErrorC('Download total exceeds the storage quota.', QuotaExceededErrorC === DOMExceptionC ? 'QuotaExceededError' : undefined));
+              }
+              if (d.bgFetches.has(idStr)) {
+                return PromiseC.reject(new TypeErrorC(`Failed to execute 'fetch' on 'BackgroundFetchManager': There already is a registration for '${idStr}'.`));
+              }
+              const controller = AbortControllerC ? new AbortControllerC() : null;
               const entry = {
                 id: idStr,
                 uploadTotal: 0,
@@ -326,23 +512,131 @@
                 result: '',
                 failureReason: '',
                 recordsAvailable: true,
+                aborted: false,
+                finished: false,
+                hasBadStatus: false,
+                hasFetchError: false,
+                controller,
+                records: [],
+                targets: new Set(),
               };
               d.bgFetches.set(idStr, entry);
-              const makeReg = () => {
-                const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
-                for (const [k, v] of Object.entries(entry)) {
-                  defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
+              return PromiseC.all(reqs.map((req) => (
+                req.body !== null ? req.clone().arrayBuffer() : PromiseC.resolve(null)
+              ))).then((bodies) => {
+                if (entry.aborted) {
+                  throw new DOMExceptionC('The fetch was aborted.', 'AbortError');
                 }
-                defineProperty(r, 'abort', {
-                  value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
-                  enumerable: true, configurable: true, writable: true,
-                });
-                defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
-                defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
-                return r;
-              };
-              void requests;
-              return PromiseC.resolve(makeReg());
+                let uploadTotal = 0;
+                for (let i = 0; i < reqs.length; i++) {
+                  const req = reqs[i];
+                  const buf = bodies[i];
+                  const reqBody = buf !== null ? new Uint8ArrayC(buf) : null;
+                  if (reqBody) uploadTotal += reqBody.byteLength;
+                  entry.records.push({
+                    reqUrl: req.url,
+                    reqMethod: req.method,
+                    reqHeaders: Array.from(req.headers.entries()),
+                    reqBody,
+                    reqMode: req.mode,
+                    reqCredentials: req.credentials,
+                    settled: false,
+                    ok: false,
+                    aborted: false,
+                    resUrl: req.url,
+                    resStatus: 0,
+                    resStatusText: '',
+                    resKind: 'basic',
+                    resHeaders: [],
+                    resBody: new Uint8ArrayC(0),
+                    waiters: [],
+                  });
+                }
+                entry.uploadTotal = uploadTotal;
+                entry.allRecordsDone = true;
+                d.bgDoneFetches.set(idStr, entry);
+                let remaining = entry.records.length;
+                const checkAllFinished = () => {
+                  if (entry.aborted || entry.finished) return;
+                  if (--remaining > 0) return;
+                  entry.finished = true;
+                  if (entry.hasFetchError) {
+                    entry.result = 'failure';
+                    entry.failureReason = 'fetch-error';
+                    finishBgEntry(entry, 'backgroundfetchfail');
+                  } else if (entry.hasBadStatus) {
+                    entry.result = 'failure';
+                    entry.failureReason = 'bad-status';
+                    finishBgEntry(entry, 'backgroundfetchfail');
+                  } else {
+                    entry.result = 'success';
+                    entry.failureReason = '';
+                    finishBgEntry(entry, 'backgroundfetchsuccess');
+                  }
+                };
+                for (const rec of entry.records) {
+                  if (!isAllowedBgUrl(rec.reqUrl)) {
+                    PromiseC.resolve().then(() => {
+                      if (entry.aborted || rec.settled) return;
+                      rec.settled = true;
+                      rec.ok = false;
+                      entry.hasFetchError = true;
+                      const err = new TypeErrorC('Blocked URL scheme for Background Fetch.');
+                      for (const w of rec.waiters.splice(0)) w.reject(err);
+                      checkAllFinished();
+                    });
+                    continue;
+                  }
+                  const fetchInit = {
+                    method: rec.reqMethod,
+                    headers: rec.reqHeaders,
+                    mode: rec.reqMode,
+                    credentials: rec.reqCredentials,
+                  };
+                  if (rec.reqBody !== null && rec.reqMethod !== 'GET' && rec.reqMethod !== 'HEAD') {
+                    fetchInit.body = rec.reqBody;
+                  }
+                  if (controller) fetchInit.signal = controller.signal;
+                  fetchC(rec.reqUrl, fetchInit).then((res) => (
+                    res.arrayBuffer().then((resBuf) => {
+                      if (entry.aborted || rec.settled) return;
+                      rec.settled = true;
+                      rec.ok = true;
+                      rec.resUrl = res.url;
+                      rec.resStatus = res.status;
+                      rec.resStatusText = res.statusText;
+                      rec.resKind = res.type || 'basic';
+                      rec.resHeaders = Array.from(res.headers.entries());
+                      rec.resBody = new Uint8ArrayC(resBuf);
+                      if (res.status < 200 || res.status >= 300) {
+                        entry.hasBadStatus = true;
+                        rec.resBody = new Uint8ArrayC(0);
+                      }
+                      if (rec.reqBody) entry.uploaded += rec.reqBody.byteLength;
+                      entry.downloaded += rec.resBody.byteLength;
+                      for (const w of rec.waiters.splice(0)) {
+                        w.resolve(native.makeBgResponse(rec.resUrl, rec.resStatus, rec.resStatusText, rec.resKind, rec.resHeaders, rec.resBody));
+                      }
+                      for (const target of entry.targets) {
+                        dispatchEvent.call(target, new EventC('progress'));
+                      }
+                      checkAllFinished();
+                    })
+                  )).catch(() => {
+                    if (entry.aborted || rec.settled) return;
+                    rec.settled = true;
+                    rec.ok = false;
+                    entry.hasFetchError = true;
+                    const err = new TypeErrorC('Failed to fetch');
+                    for (const w of rec.waiters.splice(0)) w.reject(err);
+                    checkAllFinished();
+                  });
+                }
+                return makeReg(entry);
+              }, (err) => {
+                d.bgFetches.delete(idStr);
+                throw err;
+              });
             });
           },
           configurable: true, writable: true, enumerable: true,
@@ -354,17 +648,7 @@
             if (!idStr) return PromiseC.reject(new TypeErrorC("Failed to execute 'get' on 'BackgroundFetchManager': id cannot be empty."));
             const entry = d.bgFetches.get(idStr);
             if (!entry) return PromiseC.resolve(undefined);
-            const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
-            for (const k of Object.keys(entry)) {
-              defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
-            }
-            defineProperty(r, 'abort', {
-              value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
-              enumerable: true, configurable: true, writable: true,
-            });
-            defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
-            defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
-            return PromiseC.resolve(r);
+            return PromiseC.resolve(makeReg(entry));
           },
           configurable: true, writable: true, enumerable: true,
         });
@@ -676,6 +960,17 @@
     },
     startMessages() {
       startMessages();
+    },
+    bgFetchDone(regId, bfId) {
+      const reg = registrations.get(regId);
+      if (!reg) return;
+      const d = registrationData.get(reg);
+      if (!d) return;
+      const entry = d.bgDoneFetches.get(bfId);
+      if (entry) {
+        entry.recordsAvailable = false;
+        d.bgDoneFetches.delete(bfId);
+      }
     },
   };
 })

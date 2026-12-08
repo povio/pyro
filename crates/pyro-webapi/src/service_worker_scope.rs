@@ -536,6 +536,40 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("done", done.value())?;
+    let p_bg = poster.clone();
+    let bg_done = s.function("bgFetchDone", move |s, _, a| {
+        let reg_id = a.get(0).to_number()? as u64;
+        let id = a.get(1).to_string()?;
+        up(&p_bg, SwUp::BackgroundFetchDone { reg_id, id });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("bgFetchDone", bg_done.value())?;
+    native.set_atom(
+        "makeBackgroundFetchRegistration",
+        s.function("makeBackgroundFetchRegistration", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let ctor = crate::navigator_extras::member(s, &page, "makeBackgroundFetchRegistration")?;
+            ctor.as_object()
+                .ok_or(JsError::ContextDestroyed)?
+                .call(None, &[a.get(0)])
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "makeBackgroundFetchRecord",
+        s.function("makeBackgroundFetchRecord", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let ctor = crate::navigator_extras::member(s, &page, "makeBackgroundFetchRecord")?;
+            ctor.as_object()
+                .ok_or(JsError::ContextDestroyed)?
+                .call(None, &[a.get(0)])
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "makeBgResponse",
+        s.function("makeBgResponse", |s, _, a| crate::service_worker::make_bg_response(s, &a))?.value(),
+    )?;
     let observe = s.function("observeFetch", |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         PENDING.with(|pending| {
@@ -1366,6 +1400,57 @@ pub(crate) fn registration_state(s: &Scope<'_>, json: &str, update_found: bool) 
 
 pub(crate) fn lifecycle(s: &Scope<'_>, kind: Lifecycle) {
     call_event(s, if kind == Lifecycle::Install { "install" } else { "activate" }, &[]);
+}
+
+pub(crate) fn background_fetch_event(s: &Scope<'_>, payload: crate::service_worker::BgFetchEventPayload) {
+    let build = (|| -> JsResult<(Value<'_>, Value<'_>)> {
+        let meta = s.object();
+        meta.set_atom("regId", s.number(payload.reg_id as f64))?;
+        meta.set_atom("id", s.string(&payload.id))?;
+        meta.set_atom("eventType", s.string(&payload.event_type))?;
+        meta.set_atom("uploadTotal", s.number(payload.upload_total as f64))?;
+        meta.set_atom("uploaded", s.number(payload.uploaded as f64))?;
+        meta.set_atom("downloadTotal", s.number(payload.download_total as f64))?;
+        meta.set_atom("downloaded", s.number(payload.downloaded as f64))?;
+        meta.set_atom("result", s.string(&payload.result))?;
+        meta.set_atom("failureReason", s.string(&payload.failure_reason))?;
+
+        fn make_headers<'a>(s: &Scope<'a>, pairs: &[(String, String)]) -> JsResult<Value<'a>> {
+            let mut list = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let p = s.array(&[s.string(k), s.string(v)])?;
+                list.push(p.value());
+            }
+            Ok(s.array(&list)?.value())
+        }
+
+        let mut recs = Vec::with_capacity(payload.records.len());
+        for rec in &payload.records {
+            let item = s.object();
+            item.set_atom("reqUrl", s.string(&rec.req_url))?;
+            item.set_atom("reqMethod", s.string(&rec.req_method))?;
+            item.set_atom("reqHeaders", make_headers(s, &rec.req_headers)?)?;
+            let req_body = match &rec.req_body {
+                Some(bytes) => crate::encoding::uint8_array(s, bytes)?,
+                None => s.null(),
+            };
+            item.set_atom("reqBody", req_body)?;
+            item.set_atom("ok", s.boolean(rec.ok))?;
+            item.set_atom("aborted", s.boolean(rec.aborted))?;
+            item.set_atom("resUrl", s.string(&rec.res_url))?;
+            item.set_atom("resStatus", s.number(f64::from(rec.res_status)))?;
+            item.set_atom("resStatusText", s.string(&rec.res_status_text))?;
+            item.set_atom("resKind", s.string(&rec.res_kind))?;
+            item.set_atom("resHeaders", make_headers(s, &rec.res_headers)?)?;
+            item.set_atom("resBody", crate::encoding::uint8_array(s, &rec.res_body)?)?;
+            recs.push(item.value());
+        }
+        Ok((meta.value(), s.array(&recs)?.value()))
+    })();
+    match build {
+        Ok((meta, recs)) => call_event(s, "dispatchBackgroundFetch", &[meta, recs]),
+        Err(err) => s.report_exception(&err),
+    }
 }
 
 pub(crate) fn reply(s: &Scope<'_>, id: u64, result: Result<String, (String, String)>) {
