@@ -778,7 +778,8 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             (candidate, 0)
         };
         let collapsed_inter_block_ws = is_text(dom, edge.0)
-            && layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host)
+            && (layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host)
+                || (p.0 == host && !is_text(dom, p.0)))
             && super::whitespace::collapses(page, dom, edge.0)
             && dom.char_data(edge.0).ok().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
             && page.layout().text_rect(dom, edge.0).is_none_or(|r| r.width == 0.0);
@@ -847,10 +848,32 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
     if !is_container(dom, sibling) || is_atomic_replaced(dom, sibling) {
         // A trailing break holding open its block is not a character. A
         // forward deletion can instead cross the next paragraph boundary.
-        if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n)) {
-            let block = layout_block_of(page, dom, sibling, host);
+        let block = layout_block_of(page, dom, sibling, host);
+        let trailing_collapsed_only = |start_node: NodeId| {
+            let mut cur = next_in_block(dom, host, start_node);
+            while let Some(n) = cur {
+                if layout_block_of(page, dom, n, host) != block {
+                    break;
+                }
+                let ok_ws = is_text(dom, n)
+                    && super::whitespace::collapses(page, dom, n)
+                    && dom.char_data(n).ok().is_some_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+                    && page.layout().text_rect(dom, n).is_none_or(|r| r.width == 0.0);
+                if !ok_ws && rendered(page, dom, n) {
+                    return false;
+                }
+                cur = next_in_block(dom, host, n);
+            }
+            true
+        };
+        if local(dom, sibling) == "br"
+            && (next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n))
+                || (block != host && trailing_collapsed_only(sibling)))
+        {
             if !backward {
-                let after = {
+                let after = if block != host {
+                    dom.parent(block).ok().flatten().zip(dom.index_in_parent(block).ok()).map(|(p, i)| (p, i + 1))
+                } else {
                     let mut cur = sibling;
                     loop {
                         let Some(p_cur) = dom.parent(cur).ok().flatten() else { break None };

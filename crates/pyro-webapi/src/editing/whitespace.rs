@@ -342,6 +342,29 @@ pub(super) fn trim_leading_space_for_typing(page: &PageDom, dom: &mut Dom, caret
 /// Collapse pre-existing insignificant ASCII spaces in the whitespace run
 /// around `caret` before typing space characters so collapsed trailing or
 /// repeated spaces do not materialize as extra `&nbsp;`s.
+pub(super) fn trim_space_before_lf(page: &PageDom, dom: &mut Dom, caret: Point) -> Point {
+    let (node, offset) = caret;
+    if !editing::is_text(dom, node) || !collapses(page, dom, node) || !crate::edit_commands::newlines_significant_in(page, dom, node) {
+        return caret;
+    }
+    let Ok(text) = dom.char_data(node).map(str::to_owned) else { return caret };
+    let Ok((byte, _)) = pyro_dom::dom::utf16_range(&text, offset, 0) else { return caret };
+    if !text[byte..].starts_with('\n') {
+        return caret;
+    }
+    let spaces = text[..byte].bytes().rev().take_while(|&b| b == b' ').count();
+    if spaces == 0 {
+        return caret;
+    }
+    let cut_u16 = pyro_dom::dom::utf16_len(&text[..byte - spaces]);
+    let count_u16 = offset - cut_u16;
+    if dom.replace_data(node, cut_u16, count_u16, "").is_ok() {
+        (node, cut_u16)
+    } else {
+        caret
+    }
+}
+
 pub(super) fn collapse_spaces_for_typing(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, part: &str) -> Point {
     if part.is_empty() || !part.chars().all(|c| c == ' ') {
         return caret;

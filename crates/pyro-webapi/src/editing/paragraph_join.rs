@@ -315,7 +315,7 @@ pub(super) fn at_boundary(
         {
             return None;
         }
-        return join_anonymous_right(page, dom, host, left, right, visible_seam);
+        return join_anonymous_right(page, dom, host, host, left, right, visible_seam);
     }
     if !at_edge {
         return None;
@@ -904,6 +904,7 @@ pub(super) fn join_anonymous_right(
     page: &PageDom,
     dom: &mut Dom,
     host: NodeId,
+    container: NodeId,
     left: NodeId,
     right: NodeId,
     seam: Point,
@@ -939,7 +940,7 @@ pub(super) fn join_anonymous_right(
             return Some(seam);
         }
     }
-    let start = (host, dom.index_in_parent(right).ok()?);
+    let start = (container, dom.index_in_parent(right).ok()?);
     let mut node = right;
     let mut styles = Vec::new();
     let end = 'siblings: loop {
@@ -957,7 +958,7 @@ pub(super) fn join_anonymous_right(
                 // contained nodes move with their identity and attributes.
                 let mut ancestor = dom.parent_element(descendant).ok()?;
                 while let Some(el) = ancestor {
-                    if el == host {
+                    if el == container {
                         break;
                     }
                     if dom.get_attribute(el, "id").ok()?.is_some() {
@@ -973,11 +974,11 @@ pub(super) fn join_anonymous_right(
             styles.push(text_style(page, dom, descendant)?);
         }
         let Some(next) = dom.next_sibling(node).ok()? else {
-            break LineEnd::Boundary((host, dom.index_in_parent(node).ok()? + 1));
+            break LineEnd::Boundary((container, dom.index_in_parent(node).ok()? + 1));
         };
         node = next;
     };
-    let fragment = extract_line(dom, host, start, end)?;
+    let fragment = extract_line(dom, container, start, end)?;
     let moved: Vec<_> = dom.descendants(fragment).ok()?.skip(1).collect();
     dom.append_child(left, fragment).ok()?;
     if !matches!(local(dom, left).as_str(), "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {

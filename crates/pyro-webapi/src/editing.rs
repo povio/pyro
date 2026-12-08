@@ -1244,8 +1244,26 @@ fn delete_range_with_merging_in(
                     } else {
                         Vec::new()
                     };
+                    let insert_break = before.is_some()
+                        && !kids.is_empty()
+                        && (is_block(dom, end_block) || page.is_some_and(|p| is_layout_block(p, dom, end_block)))
+                        && !kids.last().is_some_and(|&k| local(dom, k) == "br")
+                        && before
+                            .and_then(|b| dom.next_sibling(b).ok().flatten())
+                            .is_some_and(|next| {
+                                let blk = is_block(dom, next) || page.is_some_and(|p| is_layout_block(p, dom, next));
+                                !blk && (dom.node_type(next).ok() == Some(NodeType::Element)
+                                    || (is_text(dom, next) && len(dom, next) > 0))
+                            });
                     for k in kids {
                         let _ = dom.insert_before(start_block, k, before);
+                    }
+                    if insert_break {
+                        if let Ok(doc) = dom.node_document(start_block) {
+                            if let Ok(br) = dom.create_element(doc, "br") {
+                                let _ = dom.insert_before(start_block, br, before);
+                            }
+                        }
                     }
                     if let Some(p) = page {
                         paragraph_join::apply_preserved_styles(p, dom, saved);
@@ -1685,6 +1703,11 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                     };
                     whitespace::consume_padding_lf(page, &mut dom, host, point, start == end);
                     let point = whitespace::trim_leading_space_for_typing(page, &mut dom, point);
+                    let point = if !part.starts_with(' ') {
+                        whitespace::trim_space_before_lf(page, &mut dom, point)
+                    } else {
+                        point
+                    };
                     let point = whitespace::collapse_spaces_for_typing(page, &mut dom, host, point, part);
                     let inserted_end = insert_at_point_in(Some(page), &mut dom, point, part, true);
                     consume_trailing_padding_br(page, &mut dom, host, inserted_end, part, start == end);
@@ -2179,15 +2202,47 @@ fn delete_content(
                     "img" | "canvas" | "video" | "iframe" | "object" | "meter" | "progress" | "audio"
                 ) && is_editable(dom, child)
                     && page.layout().computed_style_value(dom, child, "display").starts_with("inline");
+                let removed_editable = is_editable(dom, child);
+                let mut fallback_left_point = None;
+                if from.0 != host {
+                    let mut cur = from;
+                    while cur.0 != host && cur.1 == 0 {
+                        let Ok(Some(p)) = dom.parent(cur.0) else { break };
+                        let Ok(idx) = dom.index_in_parent(cur.0) else { break };
+                        cur = (p, idx);
+                    }
+                    if cur != from {
+                        fallback_left_point = Some(cur);
+                    }
+                }
                 if dom.remove_child(from.0, child).is_ok() && replaced {
                     whitespace::after_replaced_element(page, dom, host, from);
                 }
+                if !removed_block && !removed_editable && from.1 > 0 {
+                    if let Ok(Some(ws)) = dom.child_at(from.0, from.1 - 1) {
+                        if is_text(dom, ws)
+                            && dom.prev_sibling(ws).ok().flatten().is_none()
+                            && dom.next_sibling(ws).ok().flatten().is_some_and(|n| is_layout_block(page, dom, n))
+                            && whitespace::collapses(page, dom, ws)
+                            && dom.char_data(ws).is_ok_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+                        {
+                            let _ = dom.remove_child(from.0, ws);
+                        }
+                    }
+                }
                 if from.0 != host && dom.child_count(from.0).ok() == Some(0) {
+                    if fallback_left_point.is_none() {
+                        if let (Ok(Some(gp)), Ok(idx)) = (dom.parent(from.0), dom.index_in_parent(from.0)) {
+                            fallback_left_point = Some((gp, idx));
+                        }
+                    }
                     prune_empty_ancestors(dom, host, host, from.0);
                 }
                 if removed_block && !removed_hr && dom.is_connected(start.0).unwrap_or(false) {
-                    let left = if dom.is_connected(from.0).unwrap_or(false) {
+                    let left = if dom.is_connected(from.0).unwrap_or(false) && from.1 > 0 {
                         editable_edge(dom, from, false)
+                    } else if let Some(fb) = fallback_left_point.filter(|p| dom.is_connected(p.0).unwrap_or(false)) {
+                        editable_edge(dom, fb, false)
                     } else {
                         editable_edge(dom, start, false)
                     };
@@ -2839,12 +2894,17 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
             return Some(caret);
         }
     }
-    if second == host {
+    let flex_grid = |n| matches!(
+        page.layout().computed_style_value(dom, n, "display").as_str(),
+        "flex" | "inline-flex" | "grid" | "inline-grid"
+    );
+    if second == host || (dom.contains(second, first).ok()? && !flex_grid(second)) {
+        let container = second;
         let mut top = first;
         let mut at_end = true;
-        while top != host {
+        while top != container {
             let Some(p) = dom.parent(top).ok()? else { at_end = false; break };
-            if p == host { break; }
+            if p == container { break; }
             let mut next = dom.next_sibling(top).ok()?;
             while let Some(sib) = next {
                 if is_text(dom, sib) || dom.node_type(sib).ok() == Some(NodeType::Element) {
@@ -2855,15 +2915,15 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
             if next.is_some() { at_end = false; break; }
             top = p;
         }
-        if at_end && dom.parent(top).ok()? == Some(host) {
+        if at_end && dom.parent(top).ok()? == Some(container) {
             let mut source = to.0;
-            while source != host && dom.parent(source).ok()?? != host {
+            while source != container && dom.parent(source).ok()?? != container {
                 source = dom.parent(source).ok()??;
             }
-            if source == host {
-                if let Ok(Some(br)) = dom.child_at(host, to.1) {
+            if source == container {
+                if let Ok(Some(br)) = dom.child_at(container, to.1) {
                     if local(dom, br) == "br" && editing_host(dom, br) == Some(host) {
-                        let _ = dom.remove_child(host, br);
+                        let _ = dom.remove_child(container, br);
                         return Some(if placeholder_block_in(page, dom, first) {
                             (first, 0)
                         } else {
@@ -2896,7 +2956,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
             }
             remove_skipped_between(page, dom, host, host, from, to, false, true);
             let _ = paragraph_join::push_down_merged_block_styles(page, dom, host, first, second, to);
-            let moved = paragraph_join::join_anonymous_right(page, dom, host, first, source, seam)?;
+            let moved = paragraph_join::join_anonymous_right(page, dom, host, container, first, source, seam)?;
             if let Some(br) = trailing_break {
                 let br_parent = dom.parent(br).ok().flatten();
                 dom.remove_node(br).ok()?;
@@ -2909,7 +2969,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
     }
     if dom.contains(second, first).ok()?
         && second != host
-        && matches!(page.layout().computed_style_value(dom, second, "display").as_str(), "flex" | "inline-flex" | "grid" | "inline-grid")
+        && flex_grid(second)
     {
         let mut cur = to.0;
         let mut moved = false;
@@ -2930,14 +2990,14 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                 }
             }
             let Some(p) = next_up else { break };
-            if p == second { break; }
+            if p == second || !dom.is_connected(p).unwrap_or(false) { break; }
             cur = p;
         }
         return moved.then_some(from);
     }
     if dom.contains(first, second).ok()?
         && first != host
-        && matches!(page.layout().computed_style_value(dom, first, "display").as_str(), "flex" | "inline-flex" | "grid" | "inline-grid")
+        && flex_grid(first)
     {
         let dest = if is_text(dom, from.0) { dom.parent(from.0).ok()?? } else { from.0 };
         let before = if is_text(dom, from.0) { dom.next_sibling(from.0).ok()? } else { None };
@@ -2951,13 +3011,14 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         }
         return Some(from);
     }
-    if first == host && !dom.contains(second, first).ok()? {
+    if !dom.contains(second, first).ok()? && (first == host || dom.contains(first, second).ok()?) {
+        let container = first;
         let mut top = second;
         while let Some(p) = dom.parent(top).ok()? {
-            if p == host { break; }
+            if p == container { break; }
             top = p;
         }
-        if dom.parent(top).ok()? == Some(host) {
+        if dom.parent(top).ok()? == Some(container) {
             let mut seam = from;
             let mut br_to_remove = None;
             if let Some(mut cur) = dom.prev_sibling(top).ok()? {
@@ -2978,7 +3039,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                 let mut check = br;
                 while before_br.is_none() {
                     let Some(p) = dom.parent(check).ok()? else { break };
-                    if p == host || is_layout_block(page, dom, p) { break; }
+                    if p == container || is_layout_block(page, dom, p) { break; }
                     before_br = dom.prev_sibling(p).ok()?;
                     check = p;
                 }
@@ -2986,12 +3047,12 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                 if before_br.is_none_or(|n| is_layout_block(page, dom, n) || local(dom, n) == "br") {
                     dom.remove_node(br).ok()?;
                     if let Some(p) = br_parent {
-                        prune_empty_ancestors(dom, host, host, p);
+                        prune_empty_ancestors(dom, host, container, p);
                     }
                     return Some(to);
                 }
                 if let (Ok(Some(mut bp)), Ok(mut bi)) = (dom.parent(br), dom.index_in_parent(br)) {
-                    while bi == 0 && bp != host && !is_layout_block(page, dom, bp) {
+                    while bi == 0 && bp != container && !is_layout_block(page, dom, bp) {
                         let Ok(Some(gp)) = dom.parent(bp) else { break };
                         bi = dom.index_in_parent(bp).unwrap_or(0);
                         bp = gp;
@@ -3000,7 +3061,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                 }
                 dom.remove_node(br).ok()?;
                 if let Some(p) = br_parent {
-                    prune_empty_ancestors(dom, host, host, p);
+                    prune_empty_ancestors(dom, host, container, p);
                 }
             }
             let second_parent = dom.parent(second).ok()?;
@@ -3008,12 +3069,12 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
             if placeholder_block_in(page, dom, second) || dom.child_count(second).ok() == Some(0) {
                 dom.remove_node(second).ok()?;
                 if let Some(p) = second_parent {
-                    prune_empty_ancestors(dom, host, host, p);
+                    prune_empty_ancestors(dom, host, container, p);
                 }
                 whitespace::after_join(page, dom, host, seam);
                 return Some(seam);
             }
-            let res = paragraph_join::join_first_line(page, dom, host, second, host, Some(top), seam);
+            let res = paragraph_join::join_first_line(page, dom, host, second, container, Some(top), seam);
             if !dom.is_connected(second).unwrap_or(false) {
                 if let Some(p) = second_parent {
                     prune_empty_ancestors(dom, host, host, p);
@@ -3045,10 +3106,17 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         return None;
     }
     if placeholder_block_in(page, dom, first)
-        && dom.parent(first).ok()? == dom.parent(second).ok()?
+        && first != host
+        && (dom.parent(first).ok()? == dom.parent(second).ok()?
+            || (!matches!(local(dom, first).as_str(), "li" | "dt" | "dd" | "td" | "th")
+                && !dom.contains(first, second).unwrap_or(false)))
         && editable_edge(dom, (second, 0), true) == editable_edge(dom, to, true)
     {
+        let first_parent = dom.parent(first).ok().flatten();
         dom.remove_node(first).ok()?;
+        if let Some(p) = first_parent {
+            prune_empty_ancestors(dom, host, second, p);
+        }
         whitespace::after_join(page, dom, host, to);
         return Some(to);
     }
@@ -3072,6 +3140,15 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
     }
     // An empty following paragraph contributes no line content.
     if placeholder_block_in(page, dom, second) || dom.child_count(second).ok() == Some(0) {
+        if let Ok(Some(ws)) = dom.next_sibling(first) {
+            if is_text(dom, ws)
+                && dom.next_sibling(ws).ok().flatten() == Some(second)
+                && whitespace::collapses(page, dom, ws)
+                && dom.char_data(ws).ok().is_some_and(|s| s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
+            {
+                let _ = dom.remove_node(ws);
+            }
+        }
         let second_parent = dom.parent(second).ok()?;
         if local(dom, first) == "li"
             && local(dom, second) == "li"
@@ -3105,6 +3182,39 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
             if let Ok(Some(last)) = dom.child_at(from.0, from.1 - 1) {
                 if local(dom, last) == "br" && editing_host(dom, last) == Some(host) {
                     from = deep_backward(dom, (from.0, from.1 - 1));
+                }
+            }
+        } else {
+            let tail = dom.last_child(first).ok().flatten();
+            let (ws_tail, br) = match tail {
+                Some(n) if is_text(dom, n)
+                    && whitespace::collapses(page, dom, n)
+                    && dom.char_data(n).ok().is_some_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+                    && page.layout().text_rect(dom, n).is_none_or(|r| r.width == 0.0) =>
+                {
+                    (Some(n), dom.prev_sibling(n).ok().flatten())
+                }
+                other => (None, other),
+            };
+            if let Some(br) = br.filter(|&b| {
+                local(dom, b) == "br"
+                    && editing_host(dom, b) == Some(host)
+                    && dom.prev_sibling(b).ok().flatten().is_some()
+            }) {
+                let br_pos = dom.parent(br).ok().flatten().zip(dom.index_in_parent(br).ok());
+                if let Some((parent, idx)) = br_pos {
+                    let at_tail = ws_tail == Some(from.0)
+                        || crate::range::compare_boundary_points_dom(dom, from, (parent, idx)) >= 0
+                        || (is_text(dom, from.0)
+                            && from.1 == len(dom, from.0)
+                            && next_in_block(dom, host, from.0) == Some(br));
+                    if at_tail {
+                        if let Some(ws) = ws_tail {
+                            let _ = dom.remove_node(ws);
+                        }
+                        let _ = dom.remove_node(br);
+                        from = deep_backward(dom, (parent, idx));
+                    }
                 }
             }
         }
@@ -4290,6 +4400,66 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
     }
     let mut kids: Vec<NodeId> = dom.children(frag).map(|c| c.collect()).unwrap_or_default();
     let Some(&last) = kids.last() else { return caret };
+    let mut caret = caret;
+    let visible_insert = kids.iter().any(|&k| dom.node_type(k).ok() != Some(NodeType::Comment));
+    if !sanitize && visible_insert {
+        whitespace::consume_padding_lf(page, dom, host, caret, true);
+        let first_space = kids
+            .first()
+            .is_some_and(|&k| is_text(dom, k) && dom.char_data(k).is_ok_and(|s| s.starts_with(' ')));
+        if !first_space {
+            caret = whitespace::trim_space_before_lf(page, dom, caret);
+        }
+    }
+    let unstyled_br_span = |dom: &Dom, n: NodeId| -> Option<NodeId> {
+        if !dom.element(n).is_ok_and(|el| el.is_html())
+            || local(dom, n) != "span"
+            || !dom.attributes(n).ok()?.is_empty()
+        {
+            return None;
+        }
+        let mut br = None;
+        for c in dom.children(n).ok()? {
+            if local(dom, c) == "br" && br.is_none() {
+                br = Some(c);
+            } else if dom.node_type(c).ok() != Some(NodeType::Comment) {
+                return None;
+            }
+        }
+        br
+    };
+    let only_comments_and = |dom: &Dom, parent: NodeId, target: NodeId| -> bool {
+        dom.children(parent)
+            .ok()
+            .is_some_and(|mut cs| cs.all(|c| c == target || dom.node_type(c).ok() == Some(NodeType::Comment)))
+    };
+    if !sanitize && !is_text(dom, caret.0) && caret.0 != host {
+        if let Some((span, br)) = dom
+            .child_at(caret.0, caret.1)
+            .ok()
+            .flatten()
+            .and_then(|span| unstyled_br_span(dom, span).map(|br| (span, br)))
+            .filter(|&(span, _)| only_comments_and(dom, caret.0, span))
+        {
+            let _ = dom.insert_before(caret.0, br, Some(span));
+            let _ = dom.remove_child(caret.0, span);
+            if let Ok(idx) = dom.index_in_parent(br) {
+                caret = (caret.0, idx);
+            }
+        } else if caret.1 > 0 {
+            if let Some((span, br)) = dom
+                .child_at(caret.0, caret.1 - 1)
+                .ok()
+                .flatten()
+                .and_then(|span| unstyled_br_span(dom, span).map(|br| (span, br)))
+                .filter(|&(span, _)| only_comments_and(dom, caret.0, span))
+            {
+                if let Ok(idx) = dom.index_in_parent(br) {
+                    caret = (span, idx);
+                }
+            }
+        }
+    }
     let frag_has_li = kids.iter().any(|&n| local(dom, n) == "li");
     let frag_has_dt_dd = kids.iter().any(|&n| matches!(local(dom, n).as_str(), "dt" | "dd"));
     let frag_has_block = kids.iter().any(|&n| is_block(dom, n) || matches!(local(dom, n).as_str(), "hr" | "li" | "dt" | "dd"));
@@ -4475,8 +4645,29 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
         (parent, before)
     };
     // Content replaces an empty block's placeholder <br>.
-    let placeholder =
-        before.filter(|&b| local(dom, b) == "br" && dom.child_count(parent).unwrap_or(0) == 1 && parent != host);
+    let placeholder = if parent != host {
+        let mut br = None;
+        let mut sole = true;
+        if let Ok(cs) = dom.children(parent) {
+            for c in cs {
+                if local(dom, c) == "br" && br.is_none() {
+                    br = Some(c);
+                } else if dom.node_type(c).ok() != Some(NodeType::Comment) {
+                    sole = false;
+                    break;
+                }
+            }
+        } else {
+            sole = false;
+        }
+        if sole && br.is_some_and(|b| before.is_none() || before == Some(b)) {
+            br
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let inserted_kids = kids.clone();
     for k in kids {
         let _ = dom.insert_before(parent, k, before);
@@ -4509,6 +4700,8 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
         });
         if !keep_br {
             let _ = dom.remove_child(parent, br);
+        } else if is_block(dom, parent) {
+            let _ = dom.append_child(parent, br);
         }
     }
     if is_text(dom, last) {
@@ -4619,7 +4812,7 @@ pub(crate) fn insert_replaced_element(page: &Rc<PageDom>, host: NodeId, image_sr
     let (node, offset) = if start == end {
         start
     } else {
-        let caret = delete_range_with_merging(&mut dom, host, start, end, false, image_src.is_some());
+        let caret = delete_range_with_merging_in(Some(page), &mut dom, host, start, end, false, image_src.is_some());
         let block = block_of(&dom, caret.0, host);
         let in_href_link = image_src.is_none()
             && ancestor_named(&dom, host, caret.0, &["a"])
