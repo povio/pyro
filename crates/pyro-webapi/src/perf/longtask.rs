@@ -136,7 +136,8 @@ fn attribution<'s>(s: &Scope<'s>, entry: &LongTaskData, this: pyro_js::Object<'s
     if let Some(list) = s.get_hidden(this, ATTRIBUTION_KEY)?.filter(|v| !v.is_undefined()) {
         return Ok(list);
     }
-    let base = PerformanceEntryData::new("unknown", "taskattribution", 0.0, 0.0);
+    let mut base = PerformanceEntryData::new("unknown", "taskattribution", 0.0, 0.0);
+    base.navigation_id = entry.base.navigation_id;
     let item = s.wrap::<TaskAttributionTiming>(LongTaskData { base, container: entry.container.clone() }, None)?;
     let list = s.frozen_array(&[item.value()])?;
     s.set_hidden(this, ATTRIBUTION_KEY, list)?;

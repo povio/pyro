@@ -377,6 +377,8 @@ pub fn restore_from_bfcache(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
+    let new_nav_id = page.timeline().allocate_navigation_id();
+    page.timeline().adopt_navigation_id(new_nav_id);
     let was_hidden = page.is_hidden();
     page.set_hidden(false);
     if page.scripting_disabled() {
