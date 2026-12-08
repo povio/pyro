@@ -400,6 +400,33 @@
   };
   const resizable = getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')?.get;
   const growable = sharedProto ? getOwnPropertyDescriptor(sharedProto, 'growable')?.get : undefined;
+  // Returns true if `value` is a fixed-length BufferSource (rejects resizable ArrayBuffers and growable SharedArrayBuffers).
+  const checkFixedBufferSource = value => {
+    let buffer;
+    if (isView(value)) {
+      buffer = apply(apply(viewName, value, []) === undefined ? dataViewBuffer : viewBuffer, value, []);
+    } else {
+      try {
+        apply(bufferLength, value, []);
+        buffer = value;
+      } catch (_) {
+        if (!sharedLength) return false;
+        try {
+          apply(sharedLength, value, []);
+          buffer = value;
+        } catch (_) {
+          return false;
+        }
+      }
+    }
+    let variable = false;
+    if (resizable) {
+      try { variable = apply(resizable, buffer, []); }
+      catch (_) { if (growable) variable = apply(growable, buffer, []); }
+    }
+    if (variable) throw new TypeError_('Resizable or growable buffers are not allowed here.');
+    return true;
+  };
   // Web IDL [AllowShared] Uint8Array, without [AllowResizable].
   const encodeIntoCapacity = view => {
     if (apply(viewName, view, []) !== 'Uint8Array') throw new TypeError_('Expected a Uint8Array');
@@ -1257,7 +1284,7 @@
     highlightPrimitives,
     rtcPrimitives,
     blobParts,
-    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
+    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, checkFixedBufferSource, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
     mutationOptions,
     intersection: [intersectionThresholds, freeze],
     formData: [formDataPopulated, formDataIteratorPopulated],

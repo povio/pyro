@@ -622,7 +622,7 @@ impl Xhr {
                 // URLSearchParams, whose bytes are always UTF-8 (WPT
                 // xhr/send-usp, xhr/setrequestheader-content-type).
                 (Bytes::from(params.serialize()), "application/x-www-form-urlencoded;charset=UTF-8".into(), true)
-            } else if let Some(bytes) = crate::encoding::buffer_source_bytes(s, body)? {
+            } else if let Some(bytes) = crate::encoding::fixed_buffer_source_bytes(s, body)? {
                 (Bytes::from(bytes), String::new(), false)
             } else {
                 (Bytes::from(dom_string(body)?), "text/plain;charset=UTF-8".into(), true)

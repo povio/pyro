@@ -985,7 +985,7 @@ pub(crate) fn extract_body(s: &Scope<'_>, body: Value<'_>) -> JsResult<(Bytes, S
         (blob.bytes.clone(), blob.mime.clone())
     } else if let Some(params) = s.unwrap::<crate::url_search_params::URLSearchParams>(body) {
         (Bytes::from(params.serialize()), "application/x-www-form-urlencoded;charset=UTF-8".into())
-    } else if let Some(bytes) = crate::encoding::buffer_source_bytes(s, body)? {
+    } else if let Some(bytes) = crate::encoding::fixed_buffer_source_bytes(s, body)? {
         (Bytes::from(bytes), String::new())
     } else {
         (Bytes::from(dom_string(body)?), "text/plain;charset=UTF-8".into())

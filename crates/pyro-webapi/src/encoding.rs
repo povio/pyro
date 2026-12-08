@@ -50,6 +50,16 @@ fn check_exc(s: &Scope<'_>, exc: sys::JSValueRef) -> JsResult<()> {
 
 /// Copies the bytes viewed by an ArrayBuffer, TypedArray or DataView.
 /// Returns `None` when `v` is not a BufferSource.
+/// Rejects resizable `ArrayBuffer` and growable `SharedArrayBuffer` per WebIDL when `[AllowResizable]` is absent.
+pub fn fixed_buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u8>>> {
+    if v.is_object() && !encoding_helper(s, "checkFixedBufferSource")?.call(None, &[v])?.to_bool() {
+        return Ok(None);
+    }
+    buffer_source_bytes(s, v)
+}
+
+/// Copies the bytes viewed by an ArrayBuffer, TypedArray or DataView.
+/// Returns `None` when `v` is not a BufferSource.
 pub fn buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u8>>> {
     let Some(obj) = v.as_object() else { return Ok(None) };
     let ctx = s.ctx();
