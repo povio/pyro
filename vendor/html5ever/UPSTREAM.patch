@@ -231,7 +231,7 @@ index f18e40e..3062c6c 100644
          },
  
 diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
-index 803a398..7bb52a5 100644
+index 803a398..6dbe709 100644
 --- a/src/tree_builder/mod.rs
 +++ b/src/tree_builder/mod.rs
 @@ -88,6 +88,13 @@ pub struct TreeBuilder<Handle, Sink> {
@@ -336,7 +336,7 @@ index 803a398..7bb52a5 100644
  
              // 15.
              // FIXME: Is there a way to avoid cloning the attributes twice here (once on their own,
-@@ -932,9 +955,34 @@ where
+@@ -932,9 +955,36 @@ where
              .expect("no current element");
  
          self.sink.pop(&elem);
@@ -350,7 +350,9 @@ index 803a398..7bb52a5 100644
 +    /// steps run for implicitly closed options and at EOF too
 +    /// (servo/html5ever#712).
 +    fn popped_off_stack(&self, elem: &Handle) {
-+        if self.html_elem_named(elem, local_name!("option")) {
++        if self.html_elem_named(elem, local_name!("option"))
++            || self.html_elem_named(elem, local_name!("select"))
++        {
 +            self.sink.maybe_clone_an_option_into_selectedcontent(elem);
 +        }
 +    }
@@ -371,7 +373,7 @@ index 803a398..7bb52a5 100644
      fn remove_from_stack(&self, elem: &Handle) {
          let position = self
              .open_elems
-@@ -944,6 +992,7 @@ where
+@@ -944,6 +994,7 @@ where
          if let Some(position) = position {
              self.open_elems.borrow_mut().remove(position);
              self.sink.pop(elem);
@@ -379,7 +381,7 @@ index 803a398..7bb52a5 100644
          }
      }
  
-@@ -1112,6 +1161,13 @@ where
+@@ -1112,6 +1163,13 @@ where
          *elem_name.ns() == ns!(html) && *elem_name.local_name() == name
      }
  
@@ -393,7 +395,7 @@ index 803a398..7bb52a5 100644
      fn in_html_elem_named(&self, name: LocalName) -> bool {
          self.open_elems
              .borrow()
-@@ -1167,7 +1223,10 @@ where
+@@ -1167,7 +1225,10 @@ where
          TagSet: Fn(ExpandedName) -> bool,
      {
          while !self.current_node_in(&tag_set) {
@@ -405,7 +407,7 @@ index 803a398..7bb52a5 100644
          }
      }
  
-@@ -1180,9 +1239,11 @@ where
+@@ -1180,9 +1241,11 @@ where
          let mut n = 0;
          loop {
              n += 1;
@@ -418,7 +420,7 @@ index 803a398..7bb52a5 100644
                      if pred(self.sink.elem_name(&elem).expanded()) {
                          break;
                      }
-@@ -1385,7 +1446,8 @@ where
+@@ -1385,7 +1448,8 @@ where
          let qname = QualName::new(None, ns, name);
          let form_is_associatable = form_associatable(qname.expanded())
              && self.form_elem.borrow().is_some()
@@ -428,7 +430,7 @@ index 803a398..7bb52a5 100644
              && !(listed(qname.expanded())
                  && attrs
                      .iter()
-@@ -1581,7 +1643,7 @@ where
+@@ -1581,7 +1645,7 @@ where
              // mis-nested tags
              self.unexpected(&tag);
          }
@@ -437,7 +439,7 @@ index 803a398..7bb52a5 100644
      }
  
      fn handle_misnested_a_tags(&self, tag: &Tag) {
-@@ -1850,7 +1912,18 @@ where
+@@ -1850,7 +1914,18 @@ where
          }
          self.adjust_foreign_attributes(&mut tag);
          if tag.self_closing {
@@ -457,7 +459,7 @@ index 803a398..7bb52a5 100644
              self.insert_element(
                  PushFlag::NoPush,
                  current_ns,
-@@ -1874,7 +1947,10 @@ where
+@@ -1874,7 +1949,10 @@ where
      fn unexpected_start_tag_in_foreign_content(&self, tag: Tag) -> ProcessResult<Handle> {
          self.unexpected(&tag);
          while !self.current_node_in(|n| {

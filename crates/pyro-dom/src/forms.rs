@@ -1571,6 +1571,10 @@ impl Dom {
     /// elements: a selected option of a select with enabled
     /// selectedcontent elements has its children cloned into them.
     pub(crate) fn maybe_clone_option_into_selectedcontent(&mut self, opt: u32) {
+        if self.html_local(opt) == Some(&local_name!("select")) {
+            self.selectedcontent_select_popped(opt);
+            return;
+        }
         if self.html_local(opt) != Some(&local_name!("option")) {
             return;
         }
@@ -1634,7 +1638,7 @@ impl Dom {
         }
         out
     }
-    fn is_multiple(&self, select: u32) -> bool {
+    pub(crate) fn is_multiple(&self, select: u32) -> bool {
         self.n(select).element().unwrap().attr_local(&local_name!("multiple")).is_some()
     }
     /// Whether `el` is an HTML `<select>` rendering as a drop-down box (not

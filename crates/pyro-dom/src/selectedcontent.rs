@@ -165,11 +165,46 @@ impl Dom {
         }
     }
 
+    /// Fills `sc` with `<div>` wrappers containing clones of each selected
+    /// option's children for `<select multiple>`.
+    fn fill_selectedcontent_multiple(&mut self, select: u32, sc: u32) {
+        let was = std::mem::replace(&mut self.selectedcontent_updating, true);
+        let options = self.selected_options_idx(select);
+        let _: DomResult<()> = (|| {
+            let sc_id = self.id_of(sc);
+            if options.is_empty() {
+                if self.n(sc).first_child != NIL {
+                    self.replace_all(sc_id, None)?;
+                }
+                return Ok(());
+            }
+            let doc = self.id_of(self.n(sc).owner_doc);
+            let fragment = self.create_fragment(doc)?;
+            for opt in options {
+                let div = self.create_element(doc, "div")?;
+                let children: Vec<NodeId> = self.child_idx_iter(opt).map(|c| self.id_of(c)).collect();
+                for child in children {
+                    let clone = self.clone_node(child, true, None)?;
+                    self.append_child(div, clone)?;
+                }
+                self.append_child(fragment, div)?;
+            }
+            self.replace_all(sc_id, Some(fragment))
+        })();
+        self.selectedcontent_updating = was;
+    }
+
+    /// Whether `select` is a `<select multiple>` that updates `<selectedcontent>`
+    /// (dropdown `<select multiple size="1">`, not a multi-select listbox).
+    fn is_multiple_selectedcontent(&self, select: u32) -> bool {
+        self.is_multiple(select) && self.is_select_dropdown_box_idx(select)
+    }
+
     /// The parser inserted node `n` (`<selectedcontent>` or `<option>`).
     pub(crate) fn selectedcontent_parsed(&mut self, n: u32) {
         if self.html_local(n) == Some(&local_name!("option")) {
             let select = self.option_nearest_ancestor_select(n);
-            if select != NIL {
+            if select != NIL && !self.is_multiple(select) {
                 self.update_select_selectedcontent(select, false);
             }
             return;
@@ -178,7 +213,10 @@ impl Dom {
             return;
         }
         let select = self.selectedcontent_select(n);
-        if select == NIL {
+        if select == NIL || self.is_multiple(select) {
+            if select != NIL {
+                self.note_selectedcontent_option(select, NIL);
+            }
             return;
         }
         if let Some(option) = self.selectedcontent_shown_option(select) {
@@ -186,6 +224,14 @@ impl Dom {
             self.note_selectedcontent_option(select, option);
         } else {
             self.note_selectedcontent_option(select, NIL);
+        }
+    }
+
+    /// The parser popped `</select>`: fill `<selectedcontent>`s of a
+    /// `<select multiple size="1">` once all its `<selectedcontent>`s and `<option>`s exist.
+    pub(crate) fn selectedcontent_select_popped(&mut self, select: u32) {
+        if self.html_local(select) == Some(&local_name!("select")) && self.is_multiple_selectedcontent(select) {
+            self.update_select_selectedcontent(select, true);
         }
     }
 
@@ -215,6 +261,16 @@ impl Dom {
             return;
         }
         self.set_selectedcontent_flags(select, Some(false), Some(false));
+        if self.is_multiple_selectedcontent(select) {
+            self.note_selectedcontent_option(select, NIL);
+            for sc in self.select_selectedcontents(select) {
+                self.fill_selectedcontent_multiple(select, sc);
+                if self.selectedcontent_flushing && !self.selectedcontent_filled_in_flush.contains(&sc) {
+                    self.selectedcontent_filled_in_flush.push(sc);
+                }
+            }
+            return;
+        }
         let Some(option) = self.selectedcontent_shown_option(select) else { return };
         let shown = self.n(select).element().and_then(|e| e.control()).and_then(|c| c.selectedcontent_option);
         if !force && shown == Some(option) {
@@ -365,6 +421,8 @@ impl Dom {
         }
         if pending {
             self.update_select_selectedcontent(select, false);
+        } else if self.is_multiple_selectedcontent(select) {
+            self.fill_selectedcontent_multiple(select, sc);
         } else if let Some(option) = self.selectedcontent_shown_option(select) {
             self.fill_one_selectedcontent(select, option, sc);
         }

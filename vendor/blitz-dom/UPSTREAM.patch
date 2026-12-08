@@ -376,7 +376,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
     (select only has native appearance here) */
  select {
-@@ -116,22 +375,146 @@
+@@ -116,22 +375,147 @@
      line-height: initial;
  }
  
@@ -400,14 +400,15 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +        background-color: transparent;
 +        color: inherit;
 +        font: inherit;
-+        text-align: inherit;
 +        line-height: inherit;
 +        letter-spacing: inherit;
 +        word-spacing: inherit;
++        text-shadow: inherit;
 +        padding-block: 0.25em;
 +        padding-inline: 0.5em;
 +        min-inline-size: calc-size(auto, max(size, 24px));
 +        min-block-size: calc-size(auto, max(size, 24px, 1lh));
++        user-select: none;
 +        cursor: default;
 +    }
 +
@@ -421,7 +422,6 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +        background-color: transparent;
 +        color: inherit;
 +        font: inherit;
-+        text-align: inherit;
 +        line-height: inherit;
 +        letter-spacing: inherit;
 +        word-spacing: inherit;
@@ -431,6 +431,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +
 +    select:disabled {
 +        color: color-mix(in oklab, currentcolor 50%, transparent);
++        cursor: not-allowed;
 +    }
 +
 +    select:hover:not(:disabled) {
@@ -476,12 +477,12 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +        min-block-size: 1lh;
 +        max-block-size: stretch;
 +        overflow: auto;
-+        position-area: block-end span-inline-end;
++        position-area: self-end span-self-end;
 +        position-try-order: most-block-size;
 +        position-try-fallbacks:
-+            block-start span-inline-end,
-+            block-end span-inline-start,
-+            block-start span-inline-start;
++            self-start span-self-end,
++            self-end span-self-start,
++            self-start span-self-start;
 +    }
 +}
 +
@@ -530,7 +531,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* Button-flavored inputs clip their contents to the border box and never
-@@ -142,6 +525,8 @@
+@@ -142,6 +526,8 @@
  input[type="reset"],
  input[type="button"] {
      overflow: clip !important;
@@ -539,7 +540,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  input[type="file"] {
-@@ -150,6 +535,198 @@
+@@ -150,6 +536,198 @@
      background-color: transparent;
  }
  
@@ -738,7 +739,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/#the-fieldset-and-legend-elements */
  fieldset {
      display: block;
-@@ -169,14 +746,183 @@
+@@ -169,14 +747,183 @@
      padding-inline-end: 2px;
  }
  
@@ -923,7 +924,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* To ensure http://www.w3.org/TR/REC-html40/struct/dirlang.html#style-bidi:
   *
   * "When a block element that does not have a dir attribute is transformed to
-@@ -186,13 +932,15 @@
+@@ -186,13 +933,15 @@
   * inherited value) to the transformed element."
   *
   * and the rules in http://dev.w3.org/html5/spec/rendering.html#rendering
@@ -940,7 +941,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  caption,
  center,
  col,
-@@ -202,7 +950,6 @@
+@@ -202,7 +951,6 @@
  div,
  dl,
  dt,
@@ -948,7 +949,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  figcaption,
  figure,
  footer,
-@@ -216,7 +963,6 @@
+@@ -216,7 +964,6 @@
  header,
  hgroup,
  hr,
@@ -956,7 +957,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  legend,
  li,
  listing,
-@@ -249,15 +995,17 @@
+@@ -249,15 +996,17 @@
      unicode-bidi: isolate;
  }
  
@@ -979,7 +980,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      unicode-bidi: plaintext;
  }
  
-@@ -287,9 +1035,10 @@
+@@ -287,9 +1036,10 @@
      margin: 8px;
  }
  
@@ -992,7 +993,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      display: block;
      margin-block-start: 1em;
      margin-block-end: 1em;
-@@ -367,6 +1116,42 @@
+@@ -367,6 +1117,42 @@
      margin-block-end: 2.33em;
  }
  
@@ -1035,7 +1036,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  listing {
      display: block;
      font-family: -moz-fixed;
-@@ -397,15 +1182,20 @@
+@@ -397,15 +1183,20 @@
      text-indent: 0;
  }
  
@@ -1058,7 +1059,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  td[nowrap],
  th[nowrap] {
      white-space: nowrap;
-@@ -419,7 +1209,7 @@
+@@ -419,7 +1210,7 @@
       in what authors should expect */
  
  /* Put this first so 'border' and 'frame' rules can override it. */
@@ -1067,7 +1068,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-width: thin;
      border-style: hidden;
  }
-@@ -428,49 +1218,49 @@
+@@ -428,49 +1219,49 @@
        A border with a given value should, of course, pass that value
        as the border-width in pixels -> attr mapping */
  
@@ -1132,7 +1133,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-style: outset;
  }
  
-@@ -479,56 +1269,56 @@
+@@ -479,56 +1270,56 @@
  
  /* 'border' cell borders first */
  
@@ -1216,7 +1217,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -536,26 +1326,26 @@
+@@ -536,26 +1327,26 @@
  }
  
  
@@ -1251,7 +1252,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -569,6 +1359,19 @@
+@@ -569,6 +1360,19 @@
      text-align: center;
  }
  
@@ -1271,7 +1272,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  table[align="center"]>caption {
      margin-inline-start: auto;
      margin-inline-end: auto;
-@@ -721,8 +1524,8 @@
+@@ -721,8 +1525,8 @@
  }
  
  mark {
@@ -1282,7 +1283,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* titles */
-@@ -762,6 +1565,17 @@
+@@ -762,6 +1566,17 @@
      text-align: match-parent;
  }
  
@@ -1300,7 +1301,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* nested lists have no top/bottom margins */
  :is(ul, ol, dir, menu, dl) ul,
  :is(ul, ol, dir, menu, dl) ol,
-@@ -807,9 +1621,8 @@
+@@ -807,9 +1622,8 @@
      display: block;
  }
  
@@ -1312,7 +1313,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  
  /* Note that we only intend for the alt content to show up if the image is
   * broken. But non-broken images/inputs will have a replaced box, and thus we
-@@ -826,22 +1639,87 @@
+@@ -826,22 +1640,87 @@
      color: blue;
  }
  
@@ -1401,7 +1402,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  spacer {
      position: static ! important;
      float: none ! important;
-@@ -851,6 +1729,33 @@
+@@ -851,6 +1730,33 @@
      user-select: none;
  }
  
@@ -1435,7 +1436,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  iframe:focus-visible,
  body:focus-visible,
  html:focus-visible {
-@@ -886,9 +1791,16 @@
+@@ -886,9 +1792,16 @@
      display: none;
  }
  
@@ -1454,7 +1455,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  iframe:fullscreen {
-@@ -897,6 +1809,39 @@
+@@ -897,6 +1810,39 @@
      padding: unset !important;
  }
  
@@ -1494,7 +1495,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* Details and summary
   * https://html.spec.whatwg.org/#the-details-and-summary-elements
   *
-@@ -916,10 +1861,15 @@
+@@ -916,10 +1862,15 @@
      list-style-type: disclosure-open;
  }
  
@@ -1514,7 +1515,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* media elements */
-@@ -935,7 +1885,7 @@
+@@ -935,7 +1886,7 @@
  }
  
  audio:not([controls]) {
@@ -1523,7 +1524,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  audio[controls] {
-@@ -992,12 +1942,23 @@
+@@ -992,12 +1943,23 @@
      height: -moz-fit-content;
  }
  
@@ -1548,7 +1549,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      position: fixed;
      overflow: auto;
      visibility: visible;
-@@ -1017,6 +1978,10 @@
+@@ -1017,6 +1979,10 @@
      display: inline-block;
      vertical-align: text-bottom;
      text-align: start;
@@ -1559,7 +1560,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  marquee:is([direction="up"], [direction="down"]) {
-@@ -1082,9 +2047,9 @@
+@@ -1082,9 +2048,9 @@
      font-size: unset;
  }
  
@@ -1571,7 +1572,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +2093,291 @@
+@@ -1128,37 +2094,291 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */

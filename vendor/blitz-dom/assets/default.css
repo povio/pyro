@@ -393,14 +393,15 @@ select {
         background-color: transparent;
         color: inherit;
         font: inherit;
-        text-align: inherit;
         line-height: inherit;
         letter-spacing: inherit;
         word-spacing: inherit;
+        text-shadow: inherit;
         padding-block: 0.25em;
         padding-inline: 0.5em;
         min-inline-size: calc-size(auto, max(size, 24px));
         min-block-size: calc-size(auto, max(size, 24px, 1lh));
+        user-select: none;
         cursor: default;
     }
 
@@ -414,7 +415,6 @@ select {
         background-color: transparent;
         color: inherit;
         font: inherit;
-        text-align: inherit;
         line-height: inherit;
         letter-spacing: inherit;
         word-spacing: inherit;
@@ -424,6 +424,7 @@ select {
 
     select:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
+        cursor: not-allowed;
     }
 
     select:hover:not(:disabled) {
@@ -469,12 +470,12 @@ select {
         min-block-size: 1lh;
         max-block-size: stretch;
         overflow: auto;
-        position-area: block-end span-inline-end;
+        position-area: self-end span-self-end;
         position-try-order: most-block-size;
         position-try-fallbacks:
-            block-start span-inline-end,
-            block-end span-inline-start,
-            block-start span-inline-start;
+            self-start span-self-end,
+            self-end span-self-start,
+            self-start span-self-start;
     }
 }
 
