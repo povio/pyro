@@ -616,18 +616,32 @@ fn painted_size(page: &PageDom, layout: &pyro_dom::layout::Layout, dom: &Dom, ca
     })
 }
 
-/// The canvas grid's units per CSS px: its bitmap size over the painted size of the bitmap
-/// inside its content box (accounting for `object-fit`).
-fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64) {
+/// Parses one axis of CSS `object-position` (`50%` or `10px`) against the leftover space
+/// `free = container_dim - painted_dim`. Defaults to centered (`0.5 * free`).
+fn parse_object_position_axis(token: &str, free: f64, zoom: f64) -> f64 {
+    let t = token.trim();
+    if let Some(pct) = t.strip_suffix('%').and_then(|n| n.trim().parse::<f64>().ok()) {
+        return free * (pct / 100.0);
+    }
+    if let Some(px) = t.strip_suffix("px").and_then(|n| n.trim().parse::<f64>().ok()) {
+        return px * zoom;
+    }
+    free * 0.5
+}
+
+/// The canvas grid's units per CSS px (`sx, sy`), the painted bitmap's offset `(ox, oy)` inside
+/// the canvas content box in client px (accounting for `object-fit` and `object-position`), and
+/// the content box size `(cw, ch)`.
+fn bitmap_box(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64, f64, f64, f64, f64) {
     let bitmap = |name: &str, default: u32| {
         f64::from(crate::html::canvas_dimension(dom.get_attribute(canvas, name).ok().flatten().as_deref(), default))
     };
     let bw = bitmap("width", 300);
     let bh = bitmap("height", 150);
     let rect = layout.bounding_client_rect(dom, canvas);
+    let zoom = effective_zoom(layout, dom, canvas);
     let (cw, ch) = match layout.geometry_boxes(dom, canvas) {
         Some(b) => {
-            let zoom = effective_zoom(layout, dom, canvas);
             let inset_x = (b.border[1] + b.border[3] + b.padding[1] + b.padding[3]) * zoom;
             let inset_y = (b.border[0] + b.border[2] + b.padding[0] + b.padding[2]) * zoom;
             ((rect.width - inset_x).max(0.0), (rect.height - inset_y).max(0.0))
@@ -644,10 +658,11 @@ fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (
             let s = (cw / bw).max(ch / bh);
             (bw * s, bh * s)
         }
-        Some("none") => (bw, bh),
+        Some("none") => (bw * zoom, bh * zoom),
         Some("scale-down") if bw > 0.0 && bh > 0.0 && cw > 0.0 && ch > 0.0 => {
-            if bw <= cw && bh <= ch {
-                (bw, bh)
+            let (zw, zh) = (bw * zoom, bh * zoom);
+            if zw <= cw && zh <= ch {
+                (zw, zh)
             } else {
                 let s = (cw / bw).min(ch / bh);
                 (bw * s, bh * s)
@@ -655,8 +670,24 @@ fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (
         }
         _ => (cw, ch),
     };
+    let (ox, oy) = if matches!(object_fit.as_deref(), Some("contain" | "cover" | "none" | "scale-down")) {
+        let pos = layout.style().computed_value(dom, canvas, "object-position").unwrap_or_default();
+        let mut parts = pos.split_whitespace();
+        let px = parts.next().map_or((cw - pw) * 0.5, |t| parse_object_position_axis(t, cw - pw, zoom));
+        let py = parts.next().map_or((ch - ph) * 0.5, |t| parse_object_position_axis(t, ch - ph, zoom));
+        (px, py)
+    } else {
+        (0.0, 0.0)
+    };
     let scale = |bitmap: f64, css: f64| if css > 0.0 { bitmap / css } else { 1.0 };
-    (scale(bw, pw), scale(bh, ph))
+    (scale(bw, pw), scale(bh, ph), ox, oy, cw, ch)
+}
+
+/// The canvas grid's units per CSS px: its bitmap size over the painted size of the bitmap
+/// inside its content box (accounting for `object-fit`).
+fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64) {
+    let (sx, sy, _, _, _, _) = bitmap_box(layout, dom, canvas);
+    (sx, sy)
 }
 
 /// Public wrapper of [`grid_scale`] for `drawElementImage` default destination sizing.
@@ -987,8 +1018,9 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
         let state = page.html_in_canvas.borrow();
         state.transforms.iter().find(|(_, e, _)| *e == el).map(|(c, _, v)| (*c, v.clone()))
     };
-    let (canvas, values, anchor) = if let Some((c, v)) = direct {
-        (c, v, el)
+    let has_drawn = direct.is_some();
+    let (canvas, values, anchor, drawn_origin) = if let Some((c, v)) = direct {
+        (c, v, el, true)
     } else if is_drawable {
         // Every `[drawable]` element inside a `<canvas content=drawable>` has a default
         // identity canvas transform relative to the canvas's content box (does not inherit
@@ -1003,7 +1035,7 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
             cur = dom.parent(p).ok().flatten();
         }
         let Some(c) = enclosing else { return rect };
-        (c, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0], el)
+        (c, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0], el, has_drawn)
     } else {
         // Non-drawable descendant: inherit the nearest ancestor's canvas transform.
         let state = page.html_in_canvas.borrow();
@@ -1014,7 +1046,7 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
         let mut inherited = None;
         while let Some(p) = cur {
             if let Some((c, _, v)) = state.transforms.iter().find(|(_, e, _)| *e == p) {
-                inherited = Some((*c, v.clone(), p));
+                inherited = Some((*c, v.clone(), p, true));
                 break;
             }
             if is_drawable_canvas(&dom, p) {
@@ -1031,11 +1063,19 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
     use pyro_dom::geometry::{LEFT, TOP};
     let source = layout.synced_geometry_source(&dom);
     let element_box = |id: NodeId| source.and_then(|source| source.element_box(pyro_dom::snapshot::render_key(id)));
-    // The canvas's content box origin in client coordinates.
+    // The canvas's content box origin in client coordinates, shifted by the painted bitmap offset
+    // when placed via `drawElementImage`.
     let canvas_rect = layout.bounding_client_rect(&dom, canvas);
-    let (inset_x, inset_y) =
-        element_box(canvas).map_or((0.0, 0.0), |b| (b.border[LEFT] + b.padding[LEFT], b.border[TOP] + b.padding[TOP]));
-    let origin = (canvas_rect.x + inset_x, canvas_rect.y + inset_y);
+    let canvas_zoom = effective_zoom(&layout, &dom, canvas);
+    let (inset_x, inset_y) = element_box(canvas)
+        .map_or((0.0, 0.0), |b| ((b.border[LEFT] + b.padding[LEFT]) * canvas_zoom, (b.border[TOP] + b.padding[TOP]) * canvas_zoom));
+    let (ox, oy) = if drawn_origin {
+        let (_, _, ox, oy, _, _) = bitmap_box(&layout, &dom, canvas);
+        (ox, oy)
+    } else {
+        (0.0, 0.0)
+    };
+    let origin = (canvas_rect.x + inset_x + ox, canvas_rect.y + inset_y + oy);
     // Where the element's box starts relative to the anchored drawable's untransformed origin.
     let local = if anchor == el {
         element_box(el).map_or((0.0, 0.0), |b| match b.layout_origin {
@@ -1086,10 +1126,12 @@ fn inside_clip(page: &PageDom, canvas: NodeId, element: NodeId, laid_out: &pyro_
             use pyro_dom::geometry::{LEFT, TOP};
             let source = layout.synced_geometry_source(&dom);
             let canvas_rect = layout.bounding_client_rect(&dom, canvas);
+            let canvas_zoom = effective_zoom(&layout, &dom, canvas);
             let (inset_x, inset_y) = source
                 .and_then(|source| source.element_box(pyro_dom::snapshot::render_key(canvas)))
-                .map_or((0.0, 0.0), |b| (b.border[LEFT] + b.padding[LEFT], b.border[TOP] + b.padding[TOP]));
-            let (px, py) = (x - (canvas_rect.x + inset_x) - e * zoom, y - (canvas_rect.y + inset_y) - f * zoom);
+                .map_or((0.0, 0.0), |b| ((b.border[LEFT] + b.padding[LEFT]) * canvas_zoom, (b.border[TOP] + b.padding[TOP]) * canvas_zoom));
+            let (_, _, ox, oy, _, _) = bitmap_box(&layout, &dom, canvas);
+            let (px, py) = (x - (canvas_rect.x + inset_x + ox) - e * zoom, y - (canvas_rect.y + inset_y + oy) - f * zoom);
             let det = a * d - b * c;
             if det.abs() < 1e-12 {
                 return false;
@@ -1114,7 +1156,7 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
     let candidates: Vec<(NodeId, NodeId)> = page.html_in_canvas.borrow().hittable.iter().rev().copied().collect();
     let mut placed: Vec<(NodeId, NodeId)> = Vec::new();
     for (canvas, element) in candidates {
-        let rect = {
+        let (rect, in_canvas_content) = {
             let layout = page.layout();
             let dom = page.dom.borrow();
             if !dom.is_connected(element).unwrap_or(false)
@@ -1124,8 +1166,22 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
             {
                 continue;
             }
-            layout.bounding_client_rect(&dom, element)
+            use pyro_dom::geometry::{LEFT, TOP};
+            let canvas_rect = layout.bounding_client_rect(&dom, canvas);
+            let canvas_zoom = effective_zoom(&layout, &dom, canvas);
+            let (inset_x, inset_y) = layout
+                .geometry_boxes(&dom, canvas)
+                .map_or((0.0, 0.0), |b| ((b.border[LEFT] + b.padding[LEFT]) * canvas_zoom, (b.border[TOP] + b.padding[TOP]) * canvas_zoom));
+            let (_, _, _, _, cw, ch) = bitmap_box(&layout, &dom, canvas);
+            let in_box = x >= canvas_rect.x + inset_x
+                && x < canvas_rect.x + inset_x + cw
+                && y >= canvas_rect.y + inset_y
+                && y < canvas_rect.y + inset_y + ch;
+            (layout.bounding_client_rect(&dom, element), in_box)
         };
+        if !in_canvas_content {
+            continue;
+        }
         let laid_out = rect;
         let rect = transformed_rect(page, element, rect);
         if x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height && inside_clip(page, canvas, element, &laid_out, x, y) {
