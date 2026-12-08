@@ -3931,6 +3931,14 @@ pub(crate) fn install_worker_globals(s: &Scope<'_>, page: &Rc<PageDom>) -> JsRes
     for name in ["ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "NavigationPreloadManager"] {
         replace(s, page, name, m.get_atom(name)?)?;
     }
+    if let Some(proto) = m
+        .get_atom("ServiceWorkerRegistration")?
+        .as_object()
+        .and_then(|c| c.get_atom("prototype").ok())
+        .and_then(|p| p.as_object())
+    {
+        proto.delete("cookies")?;
+    }
     Ok(())
 }
 

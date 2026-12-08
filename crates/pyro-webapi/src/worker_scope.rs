@@ -2016,6 +2016,7 @@ pub(crate) fn mark_sw_installed(s: &Scope<'_>) {
 }
 
 fn set_timer<'s>(s: &Scope<'s>, g: &ScopeData, a: Args<'s>, repeat: bool) -> JsResult<Value<'s>> {
+    a.require(1, if repeat { "WorkerGlobalScope.setInterval" } else { "WorkerGlobalScope.setTimeout" })?;
     let handler = a.get(0);
     let delay = a.get(1).to_number()?;
     let delay = if delay.is_finite() && delay > 0.0 { delay.min(i32::MAX as f64) as u64 } else { 0 };
@@ -2146,6 +2147,16 @@ impl JsClass for WorkerGlobalScope {
         // CSS Font Loading: `FontFace` and the worker's `FontFaceSet`.
         crate::font_loading::define_globals(def);
         crate::typed_om::define_globals(def);
+        def.global_value_accessor(
+            "CSS",
+            |s, g| {
+                let value = worker_css_namespace(s)?;
+                crate::typed_om::add_factories(s, &g.target.page, value)?;
+                crate::lazy_module::replace(s, &g.target.page, "CSS", value)?;
+                Ok(value)
+            },
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "CSS", value),
+        );
         crate::trusted_types::define_globals(def);
         def.getter("fonts", |s, g| crate::font_loading::fonts(s, &g.target.page));
         crate::storage_manager::define_globals(def);
@@ -2615,6 +2626,21 @@ fn observer_interface<'s>(s: &Scope<'s>, g: &ScopeData, name: &str) -> JsResult<
     let value = module.get(name)?;
     crate::lazy_module::replace(s, &g.target.page, name, value)?;
     Ok(value)
+}
+
+/// The `CSS` namespace object exposed to workers (CSS Typed OM unit/value factories).
+fn worker_css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
+    let o = s.object();
+    if let (Some(define), Some(tag)) = (
+        s.global().get_atom("Object")?.as_object().and_then(|obj| obj.get_atom("defineProperty").ok()).and_then(|f| f.as_object()),
+        s.global().get_atom("Symbol")?.as_object().and_then(|sym| sym.get_atom("toStringTag").ok()),
+    ) {
+        let desc = s.object();
+        desc.set_atom("value", s.string("CSS"))?;
+        desc.set_atom("configurable", s.boolean(true))?;
+        define.call(None, &[o.value(), tag, desc.value()])?;
+    }
+    Ok(o.value())
 }
 
 /// The worker realm's `performance`.
