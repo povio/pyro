@@ -776,6 +776,12 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
         if !matches!(kind, Kind::Foreground | Kind::Background) { return false; }
         let lower = value.trim().to_ascii_lowercase();
         if lower == "currentcolor" {
+            if start != end {
+                if kind == Kind::Foreground {
+                    super::record_unchanged_foreground(page, host);
+                }
+                editing::input_event(page, host, "input", kind.input_type(), Some(&lower), false);
+            }
             return false;
         }
         let data = if matches!(lower.as_str(), "inherit" | "initial" | "reset") {
@@ -844,6 +850,9 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
         })
     };
     if italic_family.is_none() && !rewrite_runs && !needs.contains(&true) {
+        if kind == Kind::Family && start != end {
+            editing::input_event(page, host, "input", fmt.input_type(), Some(value), false);
+        }
         return true;
     }
     super::record_host_edit(page, host, fmt.input_type());

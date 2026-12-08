@@ -321,6 +321,9 @@ pub fn is_editable(dom: &Dom, node: NodeId) -> bool {
     } else {
         dom.parent_element(node).ok().flatten()
     };
+    if cur.is_some_and(|el| dom.is_inert(el)) {
+        return false;
+    }
     while let Some(c) = cur {
         if let Some(v) = editable_attr(dom, c) {
             return v;
@@ -1252,7 +1255,7 @@ fn delete_range_with_merging_in(
                     } else {
                         Vec::new()
                     };
-                    let insert_break = before.is_some()
+                    let insert_break = before.is_some_and(|b| b == end_block)
                         && !kids.is_empty()
                         && (is_block(dom, end_block) || page.is_some_and(|p| is_layout_block(p, dom, end_block)))
                         && !kids.last().is_some_and(|&k| local(dom, k) == "br")
@@ -1646,7 +1649,16 @@ fn select_edit_range(page: &PageDom, host: NodeId, start: Point, end: Point) -> 
     {
         return None;
     }
-    if selection(page).is_some_and(|(anchor, _)| inside_select(dom, anchor.0)) && s_ctrl.is_none() && e_ctrl.is_none() {
+    if selection(page).is_some_and(|(anchor, _)| {
+        let anc_el = if dom.node_type(anchor.0).ok() == Some(NodeType::Element) {
+            Some(anchor.0)
+        } else {
+            dom.parent_element(anchor.0).ok().flatten()
+        };
+        inside_select(dom, anchor.0) || anc_el.is_some_and(|el| dom.is_inert(el))
+    }) && s_ctrl.is_none()
+        && e_ctrl.is_none()
+    {
         return None;
     }
     let after_select = |sel: NodeId| -> Option<Point> {
@@ -1864,8 +1876,24 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
     let Some((start, end)) = selection_range(page) else { return };
     let current_owner = selection_host(&page.dom.borrow(), start, end);
     let (host, start, end) = if original_selection == Some((start, end)) && original_owner == current_owner {
-        let (start, end) = host_range(page, host);
-        (host, start, end)
+        let dom = page.dom.borrow();
+        let inert_in_host = |n| {
+            let el = if dom.node_type(n).ok() == Some(NodeType::Element) {
+                Some(n)
+            } else {
+                dom.parent_element(n).ok().flatten()
+            };
+            el.is_some_and(|e| dom.is_inert(e)) && (n == host || dom.contains(host, n).unwrap_or(false))
+        };
+        let partial_in_host = (editing_host(&dom, start.0) == Some(host) && inert_in_host(end.0))
+            || (editing_host(&dom, end.0) == Some(host) && inert_in_host(start.0));
+        drop(dom);
+        if partial_in_host {
+            (host, start, end)
+        } else {
+            let (start, end) = host_range(page, host);
+            (host, start, end)
+        }
     } else {
         let Some(host) = current_owner else { return };
         (host, start, end)

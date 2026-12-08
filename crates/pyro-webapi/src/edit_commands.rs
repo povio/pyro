@@ -1370,12 +1370,23 @@ fn command_target(page: &PageDom) -> Option<Target> {
         }
     }
     drop(dom);
-    let (start, _) = editing::selection_range(page)?;
+    let (start, end) = editing::selection_range(page)?;
     let dom = page.dom.borrow();
     if crate::edit_context::effective_host(&dom, start.0).is_some() {
         return None;
     }
     editing::editing_host(&dom, start.0)
+        .or_else(|| {
+            let start_el = if dom.node_type(start.0).ok() == Some(pyro_dom::NodeType::Element) {
+                Some(start.0)
+            } else {
+                dom.parent_element(start.0).ok().flatten()
+            };
+            editing::editing_host(&dom, end.0).filter(|&h| {
+                start_el.is_some_and(|e| dom.is_inert(e))
+                    && (start.0 == h || dom.contains(h, start.0).unwrap_or(false))
+            })
+        })
         .or_else(|| {
             let doc = page.document();
             (start.0 == doc && dom.design_mode(doc))
@@ -1535,6 +1546,7 @@ pub(crate) fn exec_command(page: &Rc<PageDom>, doc: NodeId, command: &str, value
         }
         "copy" => return crate::clipboard::run(page, Action::Copy, EditSource::Script),
         "cut" => return crate::clipboard::run(page, Action::Cut, EditSource::Script),
+        "paste" => return editing::without_beforeinput(|| crate::clipboard::run(page, Action::Paste, EditSource::Script)),
         "undo" => return undo(page, true, EditSource::Script),
         "redo" => return undo(page, false, EditSource::Script),
         "selectall" => {

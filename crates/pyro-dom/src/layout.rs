@@ -4980,7 +4980,9 @@ impl Layout {
                     }
                     let generated_only = pseudo == style::selector_parser::PseudoElement::PickerSelect;
                     let Some(pstyle) = self.style.stylo_pseudo_style(dom, el, &pseudo, generated_only) else { continue };
-                    if pstyle.get_inherited_ui().pointer_events == style::computed_values::pointer_events::T::None
+                    if self.style.is_inert(dom, el)
+                        || pstyle.get_inherited_ui().interactivity == style::values::specified::ui::Interactivity::Inert
+                        || pstyle.get_inherited_ui().pointer_events == style::computed_values::pointer_events::T::None
                         || pstyle.get_inherited_box().visibility != style::computed_values::visibility::T::Visible
                     {
                         continue;
