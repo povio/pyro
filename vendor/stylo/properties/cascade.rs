@@ -339,7 +339,8 @@ where
         .add_flags(stylist.get_custom_property_initial_values_flags());
 
     let using_cached_reset_properties;
-    let ignore_colors = context.builder.device.forced_colors().is_active();
+    let ignore_colors = !UNFORCED_COLORS.with(|c| c.get())
+        && context.builder.device.forced_colors().is_active();
     let mut cascade = Cascade::new(first_line_reparenting, stylist, ignore_colors);
     let mut declarations = Default::default();
     let mut shorthand_cache = ShorthandsWithPropertyReferencesCache::default();
@@ -467,6 +468,25 @@ where
     context.builder.build()
 }
 
+std::thread_local! {
+    static UNFORCED_COLORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with forced-colors property overrides suppressed, keeping `@media (forced-colors)`
+/// intact for `element.computedStyleMap()`.
+/// Returns true while forced colors are temporarily suppressed for unforced computed style resolution.
+pub fn unforced_colors_active() -> bool {
+    UNFORCED_COLORS.with(|c| c.get())
+}
+
+/// Runs `f` with forced colors temporarily suppressed for CSS Typed OM computed style resolution.
+pub fn with_unforced_colors<R>(f: impl FnOnce() -> R) -> R {
+    let prev = UNFORCED_COLORS.with(|c| c.replace(true));
+    let out = f();
+    UNFORCED_COLORS.with(|c| c.set(prev));
+    out
+}
+
 /// For ignored colors mode, we sometimes want to do something equivalent to
 /// "revert-or-initial", where we `revert` for a given origin, but then apply a
 /// given initial value if nothing in other origins did override it.
@@ -517,12 +537,16 @@ fn tweak_when_ignoring_colors(
         return;
     }
 
-    // Always honor colors if forced-color-adjust is set to none.
+    // Always honor colors if forced-color-adjust is set to none or preserve-parent-color
+    // (preserve-parent-color behaves like none for non-color properties and keeps explicit author colors).
     let forced = *context
         .builder
         .get_inherited_text()
         .get_forced_color_adjust();
-    if forced == computed::ForcedColorAdjust::None {
+    if matches!(
+        forced,
+        computed::ForcedColorAdjust::None | computed::ForcedColorAdjust::PreserveParentColor
+    ) {
         return;
     }
 
@@ -624,6 +648,17 @@ fn tweak_when_ignoring_colors(
                         return;
                     }
                 },
+            }
+        },
+        PropertyDeclaration::AccentColor(ref accent) => {
+            match accent {
+                crate::values::generics::color::GenericColorOrAuto::Auto => return,
+                crate::values::generics::color::GenericColorOrAuto::Color(color)
+                    if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) =>
+                {
+                    return;
+                },
+                _ => {},
             }
         },
         PropertyDeclaration::ColumnRuleColor(ref rule_color)
@@ -1172,6 +1207,22 @@ impl<'a> Cascade<'a> {
 
         if !context.builder.effective_zoom_for_inheritance.is_one() {
             self.recompute_zoom_dependent_inherited_lengths(context);
+        }
+
+        if self.ignore_colors
+            && *context.builder.get_inherited_text().get_forced_color_adjust()
+                != computed::ForcedColorAdjust::None
+        {
+            let emoji = context.builder.get_font().slow_clone_font_variant_emoji();
+            if matches!(
+                emoji,
+                computed::FontVariantEmoji::Normal | computed::FontVariantEmoji::Unicode
+            ) {
+                context
+                    .builder
+                    .mutate_font()
+                    .set_font_variant_emoji(computed::FontVariantEmoji::Text);
+            }
         }
     }
 
@@ -1960,6 +2011,17 @@ impl<'a> Cascade<'a> {
                 );
             }
         }
+        if self.ignore_colors
+            && *context.builder.get_inherited_text().get_forced_color_adjust()
+                != computed::ForcedColorAdjust::None
+        {
+            let light_dark = specified::color::ColorScheme::light_dark();
+            context.builder.color_scheme = light_dark.bits;
+            context
+                .builder
+                .mutate_inherited_ui()
+                .set_color_scheme(light_dark);
+        }
         if !self.deferred_parsed_custom.is_empty() {
             self.apply_deferred_parsed_custom(context);
         }
@@ -1986,6 +2048,18 @@ impl<'a> Cascade<'a> {
             }
         }
         self.apply_one_prioritary_property(context, decls, cache, id, attribute_tracker);
+        if matches!(id, PrioritaryPropertyId::ColorScheme)
+            && self.ignore_colors
+            && *context.builder.get_inherited_text().get_forced_color_adjust()
+                != computed::ForcedColorAdjust::None
+        {
+            let light_dark = specified::color::ColorScheme::light_dark();
+            context.builder.color_scheme = light_dark.bits;
+            context
+                .builder
+                .mutate_inherited_ui()
+                .set_color_scheme(light_dark);
+        }
     }
 
     /// Cascade a given custom property declaration.
@@ -3123,6 +3197,12 @@ fn substitute_all(
                     // TODO(emilio): Merge with the cycle detection loop instead?
                     let previous = context.computed_context.for_font_affecting_property;
                     context.computed_context.for_font_affecting_property |= inherited_font_basis;
+                    let old_scope = context.computed_context.scope;
+                    if matches!(var, VarType::Custom(..))
+                        && let Some(priority) = context.cascade.custom_winning_priority.get(name)
+                    {
+                        context.computed_context.scope = priority.cascade_level();
+                    }
                     if let Some(revert_kind) = substitute_references_if_needed_and_apply(
                         name,
                         kind,
@@ -3135,6 +3215,7 @@ fn substitute_all(
                             context.reverted_after_sub.push((name.clone(), revert_kind));
                         }
                     }
+                    context.computed_context.scope = old_scope;
                     context.computed_context.for_font_affecting_property = previous;
                 }
             },

@@ -1139,6 +1139,10 @@ pub trait GeometrySource {
     fn element_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// One element's computed style with forced colors suppressed (for CSS Typed OM).
+    fn element_unforced_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        None
+    }
     fn generated_hit(&self, _owner: u64, _x: f64, _y: f64) -> Option<GeneratedHit> { None }
 
     fn flex_reading_positions(&self, _owner: u64) -> Vec<(u64, usize, usize)> { Vec::new() }

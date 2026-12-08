@@ -2764,6 +2764,8 @@ fn pseudo_name(pseudo: Option<PseudoElement>) -> &'static str {
         Some(PseudoElement::Marker) => "::marker",
         Some(PseudoElement::PickerSelect) => "::picker(select)",
         Some(PseudoElement::Backdrop) => "::backdrop",
+        Some(PseudoElement::FirstLetter) => "::first-letter",
+        Some(PseudoElement::FirstLine) => "::first-line",
     }
 }
 

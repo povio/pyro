@@ -195,6 +195,10 @@ pub struct ElementRareData {
     /// pyro: the values of the animations in effect on the element's `::backdrop` (sampled by
     /// `BaseDocument::sample_animations`), which paint cascades on the backdrop's style.
     pub sampled_backdrop: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on the element's `::first-letter`.
+    pub sampled_first_letter: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on the element's `::first-line`.
+    pub sampled_first_line: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the values of the animations in effect on an `<option>`'s `::checkmark`.
     pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
@@ -269,6 +273,8 @@ impl Default for ElementRareData {
             sampled_animations: None,
             sampled_marker: None,
             sampled_backdrop: None,
+            sampled_first_letter: None,
+            sampled_first_line: None,
             sampled_checkmark: None,
             sampled_picker_icon: None,
             sampled_picker: (None, None),
@@ -893,6 +899,16 @@ impl ElementData {
     #[inline]
     pub fn sampled_backdrop(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
         self.rare().and_then(|r| r.sampled_backdrop.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_first_letter(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_first_letter.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_first_line(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_first_line.as_ref())
     }
 
     #[inline]

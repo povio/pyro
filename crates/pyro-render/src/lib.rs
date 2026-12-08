@@ -4561,6 +4561,18 @@ impl Renderer {
         self.element_style_resolved(page, key).map(|(style, _)| style)
     }
 
+    /// Resolve the element's unforced computed style (with `forced-colors` suppressed)
+    /// for CSS Typed OM `computedStyleMap()`.
+    pub fn element_unforced_style(
+        &self,
+        page: u64,
+        key: u64,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        m.doc.resolve_unforced_style(id)
+    }
+
     /// [`Renderer::element_style`], and whether it was resolved on demand
     /// (the element is in a `display: none` subtree, so Stylo kept none):
     /// such a style holds until the document changes.

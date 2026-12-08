@@ -3,7 +3,6 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 COUNTED_UNKNOWN_PROPERTIES = [
-    "-webkit-tap-highlight-color",
     "-webkit-user-drag",
     "-webkit-user-modify",
     "-webkit-margin-before",
@@ -22,7 +21,6 @@ COUNTED_UNKNOWN_PROPERTIES = [
     "background-repeat-x",
     "-webkit-padding-end",
     "background-repeat-y",
-    "-webkit-text-emphasis-color",
     "-webkit-margin-top-collapse",
     "-webkit-rtl-ordering",
     "-webkit-padding-before",

@@ -358,6 +358,8 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                     current: el.current.iter().map(effect).collect(),
                     marker: el.marker.iter().map(effect).collect(),
                     backdrop: el.backdrop.iter().map(effect).collect(),
+                    first_letter: el.first_letter.iter().map(effect).collect(),
+                    first_line: el.first_line.iter().map(effect).collect(),
                     checkmark: el.checkmark.iter().map(effect).collect(),
                     picker_icon: el.picker_icon.iter().map(effect).collect(),
                     pseudos: std::array::from_fn(|i| b::PseudoEffects {
@@ -1602,6 +1604,10 @@ impl GeometrySource for BlitzGeometry {
             self.undisplayed.borrow_mut().insert(key, style.clone());
         }
         Some(style)
+    }
+
+    fn element_unforced_style(&self, key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_unforced_style(self.page, key))
     }
 
     fn generated_hit(&self, owner: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::GeneratedHit> {

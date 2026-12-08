@@ -17,7 +17,7 @@ use crate::stylesheets::function_rule::FunctionStatement;
 use crate::values::computed::ToComputedValue;
 use cssparser::{Delimiter, Parser};
 use servo_arc::Arc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use style_traits::{ParseError, StyleParseErrorKind};
@@ -48,6 +48,7 @@ pub(crate) struct Frame {
     parameters: RefCell<Vec<Option<Value>>>,
     locals: RefCell<Vec<(Name, Binding)>>,
     resolving: RefCell<Vec<usize>>,
+    cycle_detected: Cell<bool>,
 }
 
 fn owned(v: Substitution, source: &VariableValue) -> Value {
@@ -311,7 +312,11 @@ impl FunctionCall {
         let mut ancestors = parent.clone();
         let mut depth = 0;
         while let Some(f) = ancestors {
-            if Arc::ptr_eq(&f.rule, &rule) || depth >= 64 {
+            if Arc::ptr_eq(&f.rule, &rule) {
+                f.cycle_detected.set(true);
+                return Err(());
+            }
+            if depth >= 64 {
                 return Err(());
             }
             ancestors = f.parent.clone();
@@ -330,12 +335,14 @@ impl FunctionCall {
             parameters: RefCell::new(vec![None; rule.parameters.len()]),
             locals: Default::default(),
             resolving: Default::default(),
+            cycle_detected: Cell::new(false),
             seed: hasher.finish(),
             rule,
             result: result.clone(),
             scope_skip,
             parent,
         });
+        let mut supplied_args = Vec::with_capacity(frame.rule.parameters.len());
         for (index, param) in frame.rule.parameters.iter().enumerate() {
             let previous_units = std::mem::take(&mut cx.function_units);
             let arg = self.arguments.get(index);
@@ -351,25 +358,44 @@ impl FunctionCall {
                     frame.typed(Some(&param.name), (value, taint), Some(&param.syntax), cx)
                 });
             cx.function_units = previous_units;
-            let binding = match (supplied, &param.default) {
-                (Some(v), _) => Binding::Ready(Some(v)),
-                (None, Some(default)) => Binding::Pending(default.clone()),
-                (None, None) => Binding::Ready(None),
-            };
-            frame.locals.borrow_mut().push((param.name.clone(), binding));
+            supplied_args.push(supplied);
+            // Every parameter shadows the calling element's custom property of the same name
+            // immediately, before any default is resolved, so earlier defaults referencing later
+            // parameters become guaranteed-invalid instead of seeing outer/element bindings.
+            frame.locals.borrow_mut().push((param.name.clone(), Binding::Ready(None)));
         }
-        // The argument rule is cascaded as a set. Every parameter shadows its
-        // outer namesake, and defaults can depend on either earlier or later parameters.
-        for (index, param) in frame.rule.parameters.iter().enumerate() {
-            let value = frame.local(index, &param.name, cx);
+        for (index, (param, supplied)) in frame.rule.parameters.iter().zip(supplied_args).enumerate() {
+            let value = if let Some(v) = supplied {
+                frame.locals.borrow_mut()[index].1 = Binding::Ready(Some(v.clone()));
+                Some(v)
+            } else if let Some(default) = &param.default {
+                frame.locals.borrow_mut()[index].1 = Binding::Pending(default.clone());
+                frame.local(index, &param.name, cx)
+            } else {
+                None
+            };
             frame.parameters.borrow_mut()[index] = value;
         }
+        if frame.cycle_detected.get() {
+            return Err(());
+        }
         frame.locals.borrow_mut().clear();
+        let local_names: Vec<Name> = resolved_locals.iter().map(|(n, _)| n.clone()).collect();
         frame
             .locals
             .borrow_mut()
             .extend(resolved_locals.into_iter().map(|(n, v)| (n, Binding::Pending(v))));
+        // Evaluate all active locals to detect cycles through unreferenced locals.
+        for (index, name) in local_names.iter().enumerate() {
+            let _ = frame.local(index, name, cx);
+            if frame.cycle_detected.get() {
+                return Err(());
+            }
+        }
         let v = frame.substitute(&result, cx).ok_or(())?;
+        if frame.cycle_detected.get() {
+            return Err(());
+        }
         let (v, tainted) = frame.typed(None, v, Some(&frame.rule.returns), cx).ok_or(())?;
         cx.function_units |= v.references.flags & ReferenceFlags::NON_CUSTOM;
         Ok(Substitution::from_value(v, tainted))

@@ -1319,6 +1319,20 @@ impl ColorScheme {
         }
     }
 
+    /// Returns `light dark` (used when forced-colors mode forces color-scheme).
+    pub fn light_dark() -> Self {
+        Self {
+            idents: crate::ArcSlice::from_iter(
+                [
+                    CustomIdent(crate::Atom::from("light")),
+                    CustomIdent(crate::Atom::from("dark")),
+                ]
+                .into_iter(),
+            ),
+            bits: ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK,
+        }
+    }
+
     /// Returns the raw bitfield.
     pub fn raw_bits(&self) -> u8 {
         self.bits.bits()

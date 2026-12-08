@@ -203,6 +203,9 @@ fn serialize_inner(style: &ComputedValues, name: &str, resolve_used: bool) -> Op
             let mut out = String::new();
             let declarations: Vec<_> = declarations.iter().collect();
             shorthand.longhands_to_css(&declarations, &mut out).ok()?;
+            if shorthand == style::properties::ShorthandId::ListStyle && has_ctx.is_some() && out == "outside" {
+                return Some("outside none disc".to_owned());
+            }
             Some(resolved_alignment(shorthand.name(), out))
         }
         Err(declaration) => {

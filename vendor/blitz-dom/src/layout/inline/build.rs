@@ -1002,9 +1002,17 @@ fn push_inside_marker(
             clone: false,
         });
     }
+    let empty_after_marker = node.before().is_none()
+        && node.after().is_none()
+        && node.children.iter().all(|&id| match &nodes[id].data {
+            crate::node::NodeData::Comment { .. } => true,
+            crate::node::NodeData::Text(t) => t.content.bytes().all(|b| b.is_ascii_whitespace()),
+            _ => nodes[id].primary_styles().is_some_and(|s| s.get_box().display.is_none()),
+        });
     let inline_item = node
         .primary_styles()
-        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline);
+        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline)
+        || empty_after_marker;
     let space = if inline_item { '\u{a0}' } else { ' ' };
     match marker {
         _ if combined.is_some() => {}

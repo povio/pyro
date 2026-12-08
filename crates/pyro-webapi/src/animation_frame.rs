@@ -330,10 +330,14 @@ pub(crate) enum Pseudo {
     PickerIcon,
     /// pyro: a `<select>`'s `::picker(select)`.
     PickerSelect,
+    /// pyro: an element's `::first-letter`.
+    FirstLetter,
+    /// pyro: an element's `::first-line`.
+    FirstLine,
 }
 
 impl Pseudo {
-    /// animations.js's code: 0 none, 1 `::marker`, 2 `::before`, 3 `::after`, 4 `::backdrop`, 5 `::checkmark`, 6 `::picker-icon`, 7 `::picker(select)`.
+    /// animations.js's code: 0 none, 1 `::marker`, 2 `::before`, 3 `::after`, 4 `::backdrop`, 5 `::checkmark`, 6 `::picker-icon`, 7 `::picker(select)`, 8 `::first-letter`, 9 `::first-line`.
     pub(crate) fn from_code(code: f64) -> Pseudo {
         match code as i32 {
             1 => Pseudo::Marker,
@@ -343,6 +347,8 @@ impl Pseudo {
             5 => Pseudo::Checkmark,
             6 => Pseudo::PickerIcon,
             7 => Pseudo::PickerSelect,
+            8 => Pseudo::FirstLetter,
+            9 => Pseudo::FirstLine,
             _ => Pseudo::None,
         }
     }
@@ -356,6 +362,8 @@ impl Pseudo {
             Some(pyro_dom::style::PseudoElement::Marker) => Pseudo::Marker,
             Some(pyro_dom::style::PseudoElement::PickerSelect) => Pseudo::PickerSelect,
             Some(pyro_dom::style::PseudoElement::Backdrop) => Pseudo::Backdrop,
+            Some(pyro_dom::style::PseudoElement::FirstLetter) => Pseudo::FirstLetter,
+            Some(pyro_dom::style::PseudoElement::FirstLine) => Pseudo::FirstLine,
         }
     }
 
@@ -594,6 +602,8 @@ impl Builder {
             Level::Current => e.current.push(effect),
             Level::Marker => e.marker.push(effect),
             Level::Backdrop => e.backdrop.push(effect),
+            Level::FirstLetter => e.first_letter.push(effect),
+            Level::FirstLine => e.first_line.push(effect),
             Level::Checkmark => e.checkmark.push(effect),
             Level::PickerIcon => e.picker_icon.push(effect),
             Level::PseudoTransition(i) => e.pseudos[i].transitions.push(effect),
@@ -615,6 +625,10 @@ enum Level {
     Marker,
     /// pyro: in effect on the element's `::backdrop` (`ElementAnimations::backdrop`).
     Backdrop,
+    /// pyro: in effect on the element's `::first-letter` (`ElementAnimations::first_letter`).
+    FirstLetter,
+    /// pyro: in effect on the element's `::first-line` (`ElementAnimations::first_line`).
+    FirstLine,
     /// pyro: in effect on an `<option>`'s `::checkmark` (`ElementAnimations::checkmark`).
     Checkmark,
     /// pyro: in effect on a `<select>`'s `::picker-icon` (`ElementAnimations::picker_icon`).
@@ -1107,6 +1121,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             (Pseudo::None, level) => level,
             (Pseudo::Marker, Level::Animation) => Level::Marker,
             (Pseudo::Backdrop, Level::Animation) => Level::Backdrop,
+            (Pseudo::FirstLetter, Level::Animation) => Level::FirstLetter,
+            (Pseudo::FirstLine, Level::Animation) => Level::FirstLine,
             (Pseudo::Checkmark, Level::Animation) => Level::Checkmark,
             (Pseudo::PickerIcon, Level::Animation) => Level::PickerIcon,
             (Pseudo::PickerSelect, Level::Animation) => Level::PickerAnimation,
@@ -1142,6 +1158,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             (Pseudo::None, level) => level,
             (Pseudo::Marker, Level::Animation) => Level::Marker,
             (Pseudo::Backdrop, Level::Animation) => Level::Backdrop,
+            (Pseudo::FirstLetter, Level::Animation) => Level::FirstLetter,
+            (Pseudo::FirstLine, Level::Animation) => Level::FirstLine,
             (Pseudo::Checkmark, Level::Animation) => Level::Checkmark,
             (Pseudo::PickerIcon, Level::Animation) => Level::PickerIcon,
             (Pseudo::PickerSelect, Level::Animation) => Level::PickerAnimation,

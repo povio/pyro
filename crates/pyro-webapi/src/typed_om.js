@@ -1691,7 +1691,7 @@
   };
   const attributeStyleMap = (el) => declarationMap(declOf(el));
   // `element.computedStyleMap()`: the element's computed values (`getComputedStyle`).
-  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?)-(width|color)|accent-color|background-color|caret-color|column-rule-color|fill-color|flood-color|lighting-color|outline-color|stop-color|text-decoration-color|text-emphasis-color|font-stretch)$/;
+  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?)-(width|color)|color|-webkit-tap-highlight-color|-webkit-text-emphasis-color|accent-color|background-color|caret-color|column-rule-color|fill-color|flood-color|lighting-color|outline-color|stop-color|text-decoration-color|text-emphasis-color|font-stretch)$/;
   // Standard names precede vendor-prefixed names, then custom names. Chrome orders custom
   // names by UTF-16 code unit (so `--💩`, a surrogate pair, sorts before `--豈` U+F900),
   // which is what css-typed-om's computed iterable test expects.

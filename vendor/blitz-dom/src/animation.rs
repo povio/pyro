@@ -230,6 +230,10 @@ pub struct ElementEffects {
     /// pyro: animations in effect on a top-layer element's `::backdrop`: their values go into
     /// the backdrop's style (`ElementData::sampled_backdrop`, paint).
     pub backdrop: Vec<Effect>,
+    /// pyro: animations in effect on the element's `::first-letter`.
+    pub first_letter: Vec<Effect>,
+    /// pyro: animations in effect on the element's `::first-line`.
+    pub first_line: Vec<Effect>,
     /// pyro: animations in effect on an `<option>`'s `::checkmark`.
     pub checkmark: Vec<Effect>,
     /// pyro: animations in effect on a `<select>`'s `::picker-icon`.
@@ -269,6 +273,8 @@ impl ElementEffects {
             && self.current.is_empty()
             && self.marker.is_empty()
             && self.backdrop.is_empty()
+            && self.first_letter.is_empty()
+            && self.first_line.is_empty()
             && self.checkmark.is_empty()
             && self.picker_icon.is_empty()
             && self.pseudos.iter().all(PseudoEffects::is_empty)
@@ -280,6 +286,8 @@ impl ElementEffects {
         self.own()
             .chain(&self.marker)
             .chain(&self.backdrop)
+            .chain(&self.first_letter)
+            .chain(&self.first_line)
             .chain(&self.checkmark)
             .chain(&self.picker_icon)
     }
@@ -355,6 +363,10 @@ struct Sampled {
     marker: Option<AnimationValueMap>,
     /// pyro: the values of the effects on the element's `::backdrop`.
     backdrop: Option<AnimationValueMap>,
+    /// pyro: the values of the effects on the element's `::first-letter`.
+    first_letter: Option<AnimationValueMap>,
+    /// pyro: the values of the effects on the element's `::first-line`.
+    first_line: Option<AnimationValueMap>,
     checkmark: Option<AnimationValueMap>,
     picker_icon: Option<AnimationValueMap>,
     /// pyro: the values of the effects on `::before` and `::after` (animations, transitions).
@@ -1240,6 +1252,18 @@ impl BaseDocument {
             values
         }));
         let backdrop = block(sampled.backdrop);
+        let restrict = |map: Option<AnimationValueMap>, pseudo: style::selector_parser::PseudoElement| {
+            block(map.map(|mut values| {
+                let restriction = pseudo.property_restriction();
+                values.retain(|property, _| match property.as_borrowed() {
+                    PropertyDeclarationId::Longhand(id) => id.flags().contains(restriction),
+                    PropertyDeclarationId::Custom(..) => true,
+                });
+                values
+            }))
+        };
+        let first_letter = restrict(sampled.first_letter, style::selector_parser::PseudoElement::FirstLetter);
+        let first_line = restrict(sampled.first_line, style::selector_parser::PseudoElement::FirstLine);
         let checkmark = block(sampled.checkmark);
         let picker_icon = block(sampled.picker_icon);
         let [(before_a, before_t), (after_a, after_t)] = sampled.pseudos;
@@ -1255,6 +1279,37 @@ impl BaseDocument {
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
         }
+        let Some(data) = node.element_data_mut() else {
+            return;
+        };
+        let mut first_letter_changed = false;
+        let mut first_line_changed = false;
+        if data.sampled_first_letter().is_some() || first_letter.is_some() {
+            first_letter_changed = true;
+            data.rare_mut().sampled_first_letter = first_letter;
+            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
+            node.mark_damaged();
+        }
+        let Some(data) = node.element_data_mut() else {
+            return;
+        };
+        if data.sampled_first_line().is_some() || first_line.is_some() {
+            first_line_changed = true;
+            data.rare_mut().sampled_first_line = first_line;
+            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
+            node.mark_damaged();
+        }
+        if first_letter_changed {
+            self.first_letter_styles = true;
+            crate::layout::first_letter::style_changed(self, id);
+        }
+        if first_line_changed {
+            self.first_line_styles = true;
+            crate::layout::first_line::style_changed(self, id);
+        }
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
         let Some(data) = node.element_data_mut() else {
             return;
         };
@@ -1956,6 +2011,8 @@ fn sample_with_overrides(
         transitions: level(&element.effects.transitions, easings),
         marker: level(&element.effects.marker, easings),
         backdrop: level(&element.effects.backdrop, easings),
+        first_letter: level(&element.effects.first_letter, easings),
+        first_line: level(&element.effects.first_line, easings),
         checkmark: level(&element.effects.checkmark, easings),
         picker_icon: level(&element.effects.picker_icon, easings),
         pseudos: [pseudo(0, easings), pseudo(1, easings)],

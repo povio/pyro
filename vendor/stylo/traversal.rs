@@ -235,8 +235,10 @@ pub fn resolve_style<E>(
 where
     E: TElement,
 {
+    let ignore_existing = crate::properties::unforced_colors_active();
     debug_assert!(
-        rule_inclusion == RuleInclusion::DefaultOnly
+        ignore_existing
+            || rule_inclusion == RuleInclusion::DefaultOnly
             || pseudo.is_some_and(|p| p.is_before_or_after())
             || element.borrow_data().is_none_or(|d| !d.has_styles()),
         "Why are we here?"
@@ -254,7 +256,8 @@ where
     let mut style = None;
     let mut ancestor = element.traversal_parent();
     while let Some(current) = ancestor {
-        if rule_inclusion == RuleInclusion::All
+        if !ignore_existing
+            && rule_inclusion == RuleInclusion::All
             && let Some(data) = current.borrow_data()
             && let Some(ancestor_style) = data.styles.get_primary()
         {

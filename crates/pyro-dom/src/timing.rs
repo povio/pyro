@@ -1362,7 +1362,9 @@ fn stylo_pseudo(pseudo: PseudoElement) -> style::selector_parser::PseudoElement 
         PseudoElement::After => style::selector_parser::PseudoElement::After,
         PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
         PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
-        PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
+        PseudoElement::Backdrop | PseudoElement::FirstLetter | PseudoElement::FirstLine => {
+            style::selector_parser::PseudoElement::Backdrop
+        }
     }
 }
 

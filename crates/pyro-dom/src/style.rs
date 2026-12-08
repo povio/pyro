@@ -81,6 +81,8 @@ pub enum PseudoElement {
     Marker,
     PickerSelect,
     Backdrop,
+    FirstLetter,
+    FirstLine,
 }
 
 impl PseudoElement {
@@ -96,6 +98,10 @@ impl PseudoElement {
             Some(PseudoElement::Marker)
         } else if text.starts_with("::") && name.eq_ignore_ascii_case("picker(select)") {
             Some(PseudoElement::PickerSelect)
+        } else if name.eq_ignore_ascii_case("first-letter") {
+            Some(PseudoElement::FirstLetter)
+        } else if name.eq_ignore_ascii_case("first-line") {
+            Some(PseudoElement::FirstLine)
         } else {
             None
         }
@@ -1193,6 +1199,8 @@ impl StyleEngine {
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
             PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
             PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
+            PseudoElement::FirstLetter => style::selector_parser::PseudoElement::FirstLetter,
+            PseudoElement::FirstLine => style::selector_parser::PseudoElement::FirstLine,
         }
     }
 
@@ -1493,6 +1501,21 @@ impl StyleEngine {
         })
     }
 
+    pub fn stylo_unforced_style(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        self.owns(dom, el)?;
+        self.engine_styled(dom)?;
+        let external = self.external.borrow();
+        let style = external.as_ref()?.0.element_unforced_style(crate::snapshot::render_key(el))?;
+        Some(match style.pyro_unvisited_view() {
+            Some(view) => style::servo_arc::Arc::new(view),
+            None => style,
+        })
+    }
+
     /// `false` when no element of the document has a generated `::before` /
     /// `::after` (styles brought up to `dom` first): then
     /// [`Self::stylo_pseudo_style`] with `generated_only` answers `None` for
@@ -1544,7 +1567,10 @@ impl StyleEngine {
             PseudoElement::Before => 1,
             PseudoElement::After => 2,
             PseudoElement::Backdrop => 4,
-            PseudoElement::Marker | PseudoElement::PickerSelect => return None,
+            PseudoElement::Marker
+            | PseudoElement::PickerSelect
+            | PseudoElement::FirstLetter
+            | PseudoElement::FirstLine => return None,
         };
         self.owns(dom, el)?;
         self.engine_styled(dom)?;
@@ -1693,6 +1719,8 @@ impl StyleEngine {
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
             PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
             PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
+            PseudoElement::FirstLetter => style::selector_parser::PseudoElement::FirstLetter,
+            PseudoElement::FirstLine => style::selector_parser::PseudoElement::FirstLine,
         };
         self.stylo_pseudo_style(dom, el, &pseudo, !synthesize)
     }
@@ -2559,7 +2587,13 @@ impl StyleEngine {
     }
 
     pub fn typed_om_computed_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {
-        let style = self.stylo_style(dom, el)?;
+        let style = if self.viewport.forced_colors
+            && !matches!(name, "accent-color" | "color-scheme" | "font-variant-emoji" | "forced-color-adjust")
+        {
+            self.stylo_unforced_style(dom, el).or_else(|| self.stylo_style(dom, el))?
+        } else {
+            self.stylo_style(dom, el)?
+        };
         crate::stylo::serialize_typed_computed(&style, name)
     }
 

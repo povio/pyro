@@ -2935,6 +2935,14 @@ animation_type = "none"
 spec = "Nonstandard"
 affects = "layout"
 
+[-webkit-tap-highlight-color]
+type = "Color"
+initial = "computed::Color::TRANSPARENT_BLACK"
+struct = "inherited_ui"
+ignored_when_colors_disabled = true
+spec = "https://compat.spec.whatwg.org/#the-webkit-tap-highlight-color"
+affects = "paint"
+
 [-webkit-text-fill-color]
 type = "Color"
 initial = "computed_value::T::currentcolor()"
@@ -3168,6 +3176,7 @@ type = "Color"
 initial = "computed_value::T::currentcolor()"
 struct = "inherited_text"
 servo_pref = "layout.css.text-emphasis.enabled"
+extra_prefixes = ["webkit"]
 ignored_when_colors_disabled = true
 spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-color"
 affects = "paint"

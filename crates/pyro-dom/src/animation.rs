@@ -125,6 +125,10 @@ pub struct ElementAnimations {
     /// Script animations in effect on a top-layer element's `::backdrop`: their values go into
     /// the backdrop's style.
     pub backdrop: Vec<Effect>,
+    /// Script animations in effect on the element's `::first-letter`.
+    pub first_letter: Vec<Effect>,
+    /// Script animations in effect on the element's `::first-line`.
+    pub first_line: Vec<Effect>,
     /// Script animations in effect on an `<option>`'s `::checkmark`.
     pub checkmark: Vec<Effect>,
     /// Script animations in effect on a `<select>`'s `::picker-icon`.

@@ -667,6 +667,8 @@ fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Objec
                     Some(pyro_dom::style::PseudoElement::Marker) => s.string("::marker"),
                     Some(pyro_dom::style::PseudoElement::PickerSelect) => s.string("::picker(select)"),
                     Some(pyro_dom::style::PseudoElement::Backdrop) => s.string("::backdrop"),
+                    Some(pyro_dom::style::PseudoElement::FirstLetter) => s.string("::first-letter"),
+                    Some(pyro_dom::style::PseudoElement::FirstLine) => s.string("::first-line"),
                 },
                 match &run.timeline {
                     Some((text, start, end)) => s.array(&[s.string(text), s.string(start), s.string(end)])?.value(),
