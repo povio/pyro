@@ -1950,6 +1950,15 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
                 if client.controller.borrow().as_ref().is_some_and(|c| Rc::ptr_eq(c, version)) {
                     continue;
                 }
+                if client.page.upgrade().is_some_and(|p| p.bfcache_gate().evict_if_bfcached("serviceworker-clients-claim")) {
+                    if let Some(old) = client.controller.borrow().as_ref().and_then(|v| v.registration.upgrade()) {
+                        if !losers.iter().any(|r| Rc::ptr_eq(r, &old)) {
+                            losers.push(old);
+                        }
+                    }
+                    set_controller(&client, None);
+                    continue;
+                }
                 // The registration that controlled it until now (Clients.claim step 3.2.3).
                 if let Some(old) = client.controller.borrow().as_ref().and_then(|v| v.registration.upgrade()) {
                     if !losers.iter().any(|r| Rc::ptr_eq(r, &old)) {
@@ -1997,7 +2006,8 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
                     .live_clients()
                     .into_iter()
                     .filter(|client| {
-                        registration.shares_storage(client)
+                        client.page.upgrade().is_some_and(|p| !p.bfcache_gate().is_in_bfcache())
+                            && registration.shares_storage(client)
                             && (include_uncontrolled
                                 || client.controller.borrow().as_ref().is_some_and(|c| Rc::ptr_eq(c, version)))
                     })
@@ -2039,7 +2049,11 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
         QueryKind::Get(id) => Ok(registry
             .live_clients()
             .iter()
-            .find(|c| c.id == id && registration.shares_storage(c))
+            .find(|c| {
+                c.id == id
+                    && registration.shares_storage(c)
+                    && c.page.upgrade().is_some_and(|p| !p.bfcache_gate().is_in_bfcache())
+            })
             .map(|c| client_json(c))
             .or_else(|| {
                 registry
@@ -2278,6 +2292,9 @@ fn post_to_client(
             return;
         }
         let Some(page) = client.page.upgrade() else { return };
+        if page.bfcache_gate().evict_if_bfcached("serviceworker-client-postmessage") {
+            return;
+        }
         let (json, origin) = (version.json(), registration.origin.clone());
         post_to_module(&page, true, move |s, glue| {
             drop(queued);
@@ -2493,6 +2510,19 @@ fn unregister(registration: &Rc<Registration>) -> bool {
         return false;
     }
     let Some(context) = registration.context.upgrade() else { return false };
+    for client in context.service_workers.live_clients() {
+        let controlled_by_reg = client
+            .controller
+            .borrow()
+            .as_ref()
+            .and_then(|v| v.registration.upgrade())
+            .is_some_and(|r| r.id == registration.id);
+        if controlled_by_reg
+            && client.page.upgrade().is_some_and(|p| p.bfcache_gate().evict_if_bfcached("serviceworker-unregister"))
+        {
+            set_controller(&client, None);
+        }
+    }
     context.service_workers.remove(registration);
     if !registration.is_busy() {
         registration.clear_and_notify();

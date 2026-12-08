@@ -85,6 +85,7 @@ struct SharedInner {
     needs_prefetch: Cell<bool>,
     can_start: Cell<bool>,
     clients: RefCell<Vec<Client>>,
+    bfcache_clients: Arc<Mutex<Vec<std::sync::Weak<crate::page::BfCacheGate>>>>,
     /// The worker as a service worker client.
     /// Held for its strong `Rc` so `service_worker`'s `Weak<WorkerClient>` stays live.
     #[allow(dead_code)]
@@ -238,6 +239,13 @@ pub(crate) fn dispose(page: &PageDom) {
         let empty = {
             let mut clients = worker.clients.borrow_mut();
             clients.retain(|c| c.page.upgrade().is_some_and(|p| !std::ptr::eq(Rc::as_ptr(&p), page) && !p.is_disposed()));
+            let mut gates = worker.bfcache_clients.lock().unwrap();
+            gates.clear();
+            for c in clients.iter() {
+                if let Some(p) = c.page.upgrade() {
+                    gates.push(Arc::downgrade(p.bfcache_gate()));
+                }
+            }
             clients.is_empty()
         };
         if empty && !worker.extended_lifetime {
@@ -512,8 +520,10 @@ pub(crate) fn construct<'s>(
                 Box::new(move || !alive.closing.load(Ordering::Acquire)),
             );
             let control = sw_client.as_ref().map(|c| c.link());
+            let bfcache_clients = Arc::new(Mutex::new(Vec::new()));
             let disabled_features = worker_policy.disabled_features().to_vec();
             let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).map(|mut start| {
+                start.bfcache_owner = crate::page::BfCacheOwner::Shared(bfcache_clients.clone());
                 start.control = control;
                 start.shared_worker = true;
                 start.policy = worker_policy;
@@ -573,6 +583,7 @@ pub(crate) fn construct<'s>(
                 needs_prefetch: Cell::new(false),
                 can_start: Cell::new(!page.is_prerendering()),
                 clients: RefCell::new(Vec::new()),
+                bfcache_clients,
                 sw_client,
             });
             WORKERS.with(|w| w.borrow_mut().insert(key, worker.clone()));
@@ -618,6 +629,7 @@ pub(crate) fn construct<'s>(
         }
     };
     worker.clients.borrow_mut().push(client);
+    worker.bfcache_clients.lock().unwrap().push(Arc::downgrade(page.bfcache_gate()));
     if matches!(*worker.state.borrow(), State::Failed) {
         worker.fail_later();
         return Ok(object);

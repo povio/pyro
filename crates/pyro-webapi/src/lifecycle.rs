@@ -409,6 +409,9 @@ pub fn restore_from_bfcache(page: &Rc<PageDom>) {
     for task in page.take_bfcache_deferred() {
         task();
     }
+    for task in page.bfcache_gate().take_deferred() {
+        task();
+    }
 }
 
 /// HTML "prompt to unload" for a document about to be navigated away from:

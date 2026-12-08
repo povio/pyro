@@ -217,6 +217,8 @@ pub(crate) struct WorkerStart {
     pub(crate) control: Option<Arc<crate::service_worker::ControlLink>>,
     /// Resource Timing `initiatorUrl` for the worker's main script fetch (owner's active script URL).
     initiator_url: String,
+    /// BFCache residency state inherited from the creator document (or shared worker client list).
+    pub(crate) bfcache_owner: crate::page::BfCacheOwner,
 }
 
 impl WorkerStart {
@@ -292,6 +294,7 @@ impl WorkerStart {
             csp: Default::default(),
             control: None,
             initiator_url: crate::resource_timing::current_initiator_url(Some(s)).unwrap_or_else(|| page.document_url()),
+            bfcache_owner: page.bfcache_owner(),
         })
     }
 
@@ -364,6 +367,7 @@ impl WorkerStart {
             csp: Default::default(),
             control: None,
             initiator_url: String::new(),
+            bfcache_owner: crate::page::BfCacheOwner::None,
         })
     }
 }
@@ -983,6 +987,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_context_services(Rc::new(crate::navigator_extras::ContextServices::for_worker(
         start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(), start.usb.clone(),
     )));
+    page.set_bfcache_owner(start.bfcache_owner.clone());
     page.set_origin_key_override(start.blob_origin.clone());
     page.set_storage_access_granted(start.storage_access);
     page.blob_storage_access.set(start.blob_access);

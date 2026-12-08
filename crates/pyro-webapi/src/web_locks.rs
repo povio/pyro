@@ -143,7 +143,24 @@ fn forget(page_id: u64, id: u64) -> Option<Callbacks> {
     })
 }
 
-fn deliver(route: &Client) {
+fn deliver(route: &Arc<Client>) {
+    if route.owner.is_in_bfcache() {
+        let route_arc = route.clone();
+        if let Some(post) = route.poster.clone() {
+            let deferred: Box<dyn FnOnce() + Send> = Box::new(move || {
+                post(Box::new(move || deliver(&route_arc)));
+            });
+            if route.owner.defer_if_bfcached(deferred).is_ok() {
+                return;
+            }
+        } else {
+            let target = CLIENTS.with(|c| c.borrow().get(&route.page).and_then(|c| c.page.upgrade()));
+            if let Some(page) = target {
+                page.defer_bfcache_task(Box::new(move || deliver(&route_arc)));
+                return;
+            }
+        }
+    }
     let Some(notice) = route.next_notice() else { return };
     let id = match notice { Notice::Grant(id) | Notice::Stolen(id) => id };
     let callback = match notice {
@@ -234,7 +251,7 @@ fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>>
             let mut clients = clients.borrow_mut();
             let client = clients.entry(page.id()).or_insert_with(|| LocalClient {
                 page: Rc::downgrade(&page),
-                route: Arc::new(Client::new(page.id(), page.remote_poster())),
+                route: Arc::new(Client::with_owner(page.id(), page.remote_poster(), page.bfcache_owner())),
                 requests: FxHashMap::default(),
             });
             client.requests.insert(id, callbacks);
@@ -300,9 +317,10 @@ fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>>
         let page = crate::target::page_of(s)?;
         let bucket_arg = a.get(0);
         let bucket = if bucket_arg.is_nullish() { None } else { Some(bucket_arg.to_number()? as u64) };
-        let rows = manager_key_in(s, &page, UNPARTITIONED, bucket)
-            .map(|key| page.context_services().web_locks.query(&key))
+        let (rows, wake) = manager_key_in(s, &page, UNPARTITIONED, bucket)
+            .map(|key| page.context_services().web_locks.query_evicting(&key))
             .unwrap_or_default();
+        dispatch(wake);
         let list = |rows: &[(String, &'static str, String)]| -> JsResult<Value<'_>> {
             let mut items = pyro_js::RootedVec::new();
             for (name, mode, client) in rows {

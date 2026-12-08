@@ -525,6 +525,9 @@ pub struct PageDom {
     keyboard_locked: Cell<bool>,
     /// Thread-safe BFCache residency/eviction state shared with BroadcastChannel, WebLocks, etc.
     bfcache_gate: Arc<BfCacheGate>,
+    /// Owner BFCache residency state (either this document's own gate, a dedicated worker's creator
+    /// gate, or the set of connected document gates for a shared worker).
+    bfcache_owner: RefCell<BfCacheOwner>,
     /// Closures (e.g. WebSocket events arriving while parked) deferred until BFCache restore.
     bfcache_deferred: RefCell<Vec<Box<dyn FnOnce()>>>,
     /// `PerformanceNavigationTiming.notRestoredReasons` for this document (set on non-BFCache traversal).
@@ -1052,11 +1055,22 @@ pub struct DownloadRequest {
 /// Thread-safe gate tracking whether a document (and its workers) is currently parked in BFCache,
 /// and whether an external event (Web Locks contention, BroadcastChannel message, OPFS handle, IDB
 /// `versionchange`, Clear-Site-Data, Service Worker) has evicted it.
-#[derive(Default)]
 pub struct BfCacheGate {
     in_bfcache: AtomicBool,
     evicted: AtomicBool,
     eviction_reason: Mutex<Option<String>>,
+    deferred: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Default for BfCacheGate {
+    fn default() -> Self {
+        Self {
+            in_bfcache: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
+            eviction_reason: Mutex::new(None),
+            deferred: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl BfCacheGate {
@@ -1070,6 +1084,24 @@ impl BfCacheGate {
 
     pub fn is_in_bfcache(&self) -> bool {
         self.in_bfcache.load(Ordering::Acquire)
+    }
+
+    /// Queues a cross-thread task if the document is currently parked in BFCache.
+    /// Returns `Err(task)` if the document is no longer in BFCache so the caller can run it immediately.
+    pub fn defer_if_bfcached(&self, task: Box<dyn FnOnce() + Send>) -> Result<(), Box<dyn FnOnce() + Send>> {
+        if !self.is_in_bfcache() {
+            return Err(task);
+        }
+        let mut queue = self.deferred.lock().unwrap();
+        if !self.is_in_bfcache() {
+            return Err(task);
+        }
+        queue.push(task);
+        Ok(())
+    }
+
+    pub fn take_deferred(&self) -> Vec<Box<dyn FnOnce() + Send>> {
+        std::mem::take(&mut *self.deferred.lock().unwrap())
     }
 
     /// Marks the parked entry evicted if it is currently in BFCache; returns `true` if evicted.
@@ -1091,6 +1123,68 @@ impl BfCacheGate {
 
     pub fn eviction_reason(&self) -> Option<String> {
         self.eviction_reason.lock().unwrap().clone()
+    }
+}
+
+/// Thread-safe handle to the BFCache residency state of the document(s) keeping a context alive.
+#[derive(Clone, Default)]
+pub enum BfCacheOwner {
+    #[default]
+    None,
+    Single(Arc<BfCacheGate>),
+    Shared(Arc<Mutex<Vec<std::sync::Weak<BfCacheGate>>>>),
+}
+
+impl BfCacheOwner {
+    pub fn is_in_bfcache(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Single(g) => g.is_in_bfcache(),
+            Self::Shared(list) => {
+                let mut guard = list.lock().unwrap();
+                let mut live = Vec::with_capacity(guard.len());
+                guard.retain(|w| match w.upgrade() {
+                    Some(g) => {
+                        live.push(g);
+                        true
+                    }
+                    None => false,
+                });
+                !live.is_empty() && live.iter().all(|g| g.is_in_bfcache())
+            }
+        }
+    }
+
+    pub fn evict_if_bfcached(&self, reason: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Single(g) => g.evict_if_bfcached(reason),
+            Self::Shared(list) => {
+                let mut guard = list.lock().unwrap();
+                let mut live = Vec::with_capacity(guard.len());
+                guard.retain(|w| match w.upgrade() {
+                    Some(g) => {
+                        live.push(g);
+                        true
+                    }
+                    None => false,
+                });
+                if live.is_empty() || !live.iter().all(|g| g.is_in_bfcache()) {
+                    return false;
+                }
+                for g in live {
+                    g.evict_if_bfcached(reason);
+                }
+                true
+            }
+        }
+    }
+
+    pub fn defer_if_bfcached(&self, task: Box<dyn FnOnce() + Send>) -> Result<(), Box<dyn FnOnce() + Send>> {
+        match self {
+            Self::Single(g) => g.defer_if_bfcached(task),
+            _ => Err(task),
+        }
     }
 }
 
@@ -1808,6 +1902,7 @@ impl PageDom {
             live_media_tracks: Cell::new(0),
             keyboard_locked: Cell::new(false),
             bfcache_gate: Arc::new(BfCacheGate::default()),
+            bfcache_owner: RefCell::new(BfCacheOwner::None),
             bfcache_deferred: RefCell::new(Vec::new()),
             not_restored_reasons: RefCell::new(None),
             svg_images_broken: RefCell::new(FxHashMap::default()),
@@ -5253,6 +5348,17 @@ impl PageDom {
 
     pub fn bfcache_gate(&self) -> &Arc<BfCacheGate> {
         &self.bfcache_gate
+    }
+
+    pub fn bfcache_owner(&self) -> BfCacheOwner {
+        match &*self.bfcache_owner.borrow() {
+            BfCacheOwner::None => BfCacheOwner::Single(self.bfcache_gate.clone()),
+            other => other.clone(),
+        }
+    }
+
+    pub fn set_bfcache_owner(&self, owner: BfCacheOwner) {
+        *self.bfcache_owner.borrow_mut() = owner;
     }
 
     pub fn defer_bfcache_task(&self, f: Box<dyn FnOnce()>) {
